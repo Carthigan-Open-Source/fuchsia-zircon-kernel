@@ -1,9 +1,0 @@
-library fidl.test.inheritance;
-
-protocol super {
-    foo(string s) -> (int64 y);
-};
-
-protocol sub {
-    compose super;
-};

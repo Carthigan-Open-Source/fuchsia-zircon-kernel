@@ -1,4 +1,0 @@
-library someotherlibrary;
-
-struct ReferenceMe {
-};

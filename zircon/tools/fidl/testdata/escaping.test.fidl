@@ -1,5 +1,0 @@
-library fidl.test.escaping;
-
-/// "pleaseescapethisdocommentproperly"
-struct DocCommentWithQuotes {
-};

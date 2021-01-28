@@ -1,7 +1,0 @@
-library middle;
-
-using bottom;
-
-protocol Middle {
-    GetFoo() -> (bottom.Foo foo);
-};

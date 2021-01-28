@@ -1,7 +1,0 @@
-library fidl.test.structdefaultvalueenumlibraryreference;
-
-using dependent;
-
-struct Foo {
-    dependent.MyEnum field = dependent.MyEnum.A;
-};

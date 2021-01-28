@@ -1,7 +1,0 @@
-library fidl.test.foreigntypeinresponseusedthroughcompose;
-
-using middle;
-
-protocol Top {
-    compose middle.Middle;
-};

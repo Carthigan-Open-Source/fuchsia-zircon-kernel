@@ -1,5 +1,0 @@
-library fidl.test.error;
-
-protocol Example {
-    foo(string s) -> (int64 y) error uint32;
-};

@@ -1,4 +1,0 @@
-library exampleusing;
-
-struct Empty {
-};

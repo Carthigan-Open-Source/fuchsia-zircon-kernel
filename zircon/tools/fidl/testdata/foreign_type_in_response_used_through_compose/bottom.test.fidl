@@ -1,5 +1,0 @@
-library bottom;
-
-struct Foo {
-    int32 a;
-};

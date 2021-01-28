@@ -1,7 +1,0 @@
-library fidl.test.transitivedependenciescompose;
-
-using middle;
-
-protocol Top {
-    compose middle.Middle;
-};

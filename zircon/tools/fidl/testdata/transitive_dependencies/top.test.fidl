@@ -1,7 +1,0 @@
-library fidl.test.transitivedependencies;
-
-using middle;
-
-struct Baz {
-    middle.Bar g;
-};
