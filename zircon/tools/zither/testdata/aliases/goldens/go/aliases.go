@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 // DO NOT EDIT.
-// Generated from FIDL library `zither.type.aliases` by zither, a Fuchsia platform tool.
+// Generated from FIDL library `zither.aliases` by zither, a Fuchsia platform tool.
 
 package aliases
 
@@ -56,10 +56,10 @@ type ArrayAlias = [4]uint32
 
 type NestedArrayAlias = [4][8]Struct
 
-// Type alias with a one-line comment.
+// Alias with a one-line comment.
 type AliasWithOneLineComment = bool
 
-// Type alias
+// Alias
 //
 //	with
 //	    a

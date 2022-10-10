@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-library zither.type.aliases;
+library zither.aliases;
 
 alias BoolAlias = bool;
 alias Int8Alias = int8;
@@ -41,16 +41,16 @@ alias ArrayAlias = array<uint32, 4>;
 
 alias NestedArrayAlias = array<array<Struct, 8>, 4>;
 
-// TODO(fxbug.dev/105758, fxbug.dev/91360): Type aliases are currently broken.
+// TODO(fxbug.dev/105758, fxbug.dev/91360): Aliases are currently broken.
 // Exercise more complicated alias declarations when fixed:
 // * alias of alias
 // * array of aliases
 // * struct member of alias type
 
-/// Type alias with a one-line comment.
+/// Alias with a one-line comment.
 alias AliasWithOneLineComment = bool;
 
-/// Type alias
+/// Alias
 ///     with
 ///         a
 ///           many-line
