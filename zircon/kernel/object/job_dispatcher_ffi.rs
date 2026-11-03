@@ -8,6 +8,7 @@ use super::channel_dispatcher::ChannelDispatcher;
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::job_dispatcher::JobDispatcher;
+use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -177,6 +178,18 @@ unsafe extern "C" {
     ///
     /// `job` must point to a valid `JobDispatcher`.
     pub(crate) fn cpp_job_dispatcher_parent(job: *const JobDispatcher) -> *mut JobDispatcher;
+
+    /// Initializes `out_policy` with a copy of `job`'s policy.
+    ///
+    /// # Safety
+    ///
+    /// `job` must point to a valid `JobDispatcher` whose lock is not held by the calling thread,
+    /// and `out_policy` must point to valid, aligned, non-overlapping uninitialized memory for a
+    /// `JobPolicy`.
+    pub(crate) fn cpp_job_dispatcher_get_policy(
+        job: *const JobDispatcher,
+        out_policy: *mut MaybeUninit<JobPolicy>,
+    );
 
     /// Recursively walks the job/process tree rooted at `job`, invoking `on_job` and `on_process`
     /// (with `ctx`) on each node. Returns false if any callback returns false; returns true

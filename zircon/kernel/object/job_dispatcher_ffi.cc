@@ -182,6 +182,12 @@ FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_parent(const JobDispatcher* 
   return fbl::ExportToRawPtr(&parent);
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_job_dispatcher_get_policy(const JobDispatcher* job,
+                                                     ffi::Uninitialized<JobPolicy>* out_policy) {
+  out_policy->Initialize(job->GetPolicy());
+}
+
 }  // extern "C"
 
 namespace {

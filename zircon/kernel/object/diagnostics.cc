@@ -13,7 +13,6 @@
 #include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
-#include <kernel/deadline.h>
 #include <kernel/ffi.h>
 #include <object/channel_dispatcher.h>
 #include <object/handle.h>
@@ -51,28 +50,6 @@ class ProcessWalker final : public JobEnumerator {
 template <typename ProcessCallbackType>
 ProcessWalker<ProcessCallbackType> MakeProcessWalker(ProcessCallbackType cb) {
   return ProcessWalker<ProcessCallbackType>(cb);
-}
-
-// Machinery to walk over a job tree and run a callback on each job.
-template <typename JobCallbackType>
-class JobWalker final : public JobEnumerator {
- public:
-  JobWalker(JobCallbackType cb) : cb_(cb) {}
-  JobWalker(const JobWalker&) = delete;
-  JobWalker(JobWalker&& other) : cb_(other.cb_) {}
-
- private:
-  bool OnJob(JobDispatcher* job) final {
-    cb_(job);
-    return true;
-  }
-
-  const JobCallbackType cb_;
-};
-
-template <typename JobCallbackType>
-JobWalker<JobCallbackType> MakeJobWalker(JobCallbackType cb) {
-  return JobWalker<JobCallbackType>(cb);
 }
 
 const char* ObjectTypeToString(zx_obj_type_t type) {
@@ -260,107 +237,6 @@ void FormatHandleRightsMask(zx_rights_t rights, char* buf, size_t buf_len) {
            HasRights(rights, ZX_RIGHT_MANAGE_JOB), HasRights(rights, ZX_RIGHT_MANAGE_PROCESS),
            HasRights(rights, ZX_RIGHT_MANAGE_THREAD), HasRights(rights, ZX_RIGHT_APPLY_PROFILE),
            HasRights(rights, ZX_RIGHT_MANAGE_SOCKET));
-}
-
-struct JobPolicyNameValue {
-  const char* name;
-  uint32_t value;
-};
-
-#define ENTRY(x) \
-  JobPolicyNameValue { #x, x }
-
-constexpr ktl::array<JobPolicyNameValue, ZX_POL_MAX> kJobPolicies = {
-    ENTRY(ZX_POL_BAD_HANDLE),  ENTRY(ZX_POL_WRONG_OBJECT),
-    ENTRY(ZX_POL_VMAR_WX),     ENTRY(ZX_POL_NEW_ANY),
-    ENTRY(ZX_POL_NEW_VMO),     ENTRY(ZX_POL_NEW_CHANNEL),
-    ENTRY(ZX_POL_NEW_EVENT),   ENTRY(ZX_POL_NEW_EVENTPAIR),
-    ENTRY(ZX_POL_NEW_PORT),    ENTRY(ZX_POL_NEW_SOCKET),
-    ENTRY(ZX_POL_NEW_FIFO),    ENTRY(ZX_POL_NEW_TIMER),
-    ENTRY(ZX_POL_NEW_PROCESS), ENTRY(ZX_POL_NEW_PROFILE),
-    ENTRY(ZX_POL_NEW_PAGER),   ENTRY(ZX_POL_AMBIENT_MARK_VMO_EXEC),
-    ENTRY(ZX_POL_NEW_IOB),     ENTRY(ZX_POL_NEW_SAMPLER),
-};
-
-static_assert(kJobPolicies.size() == ZX_POL_MAX, "Missing Policy Id");
-
-const char* PolicyActionToString(uint32_t action) {
-  if (action >= ZX_POL_ACTION_MAX) {
-    return "INVALID ACTION";
-  }
-
-  switch (action) {
-    case ZX_POL_ACTION_ALLOW:
-      return "Allow";
-    case ZX_POL_ACTION_DENY:
-      return "Deny";
-    case ZX_POL_ACTION_ALLOW_EXCEPTION:
-      return "Allow+Exception";
-    case ZX_POL_ACTION_DENY_EXCEPTION:
-      return "Deny+Exception";
-    case ZX_POL_ACTION_KILL:
-      return "Kill";
-    default:
-      return "Unknown";
-  }
-}
-
-const char* PolicyOverrideToString(uint32_t override_val) {
-  switch (override_val) {
-    case ZX_POL_OVERRIDE_ALLOW:
-      return "Allow override";
-    case ZX_POL_OVERRIDE_DENY:
-      return "Deny override";
-    default:
-      return "Unknown";
-  }
-}
-
-const char* SlackModeToString(slack_mode mode) {
-  switch (mode) {
-    case TIMER_SLACK_CENTER:
-      return "TIMER_SLACK_CENTER";
-    case TIMER_SLACK_EARLY:
-      return "TIMER_SLACK_EARLY";
-    case TIMER_SLACK_LATE:
-      return "TIMER_SLACK_LATE";
-    default:
-      return "Unknown";
-  }
-}
-
-void DumpJobPolicies(JobDispatcher* job) {
-  char jname[ZX_MAX_NAME_LEN] = {0};
-  [[maybe_unused]] zx_status_t status = job->get_name(jname);
-  DEBUG_ASSERT(status == ZX_OK);
-  printf("job %" PRIu64 " ('%s') Basic Policies:\n", job->get_koid(), jname);
-  printf("%-30s\t%-15s\t%-15s\n", "Policy", "Action", "Override");
-
-  JobPolicy policy = job->GetPolicy();
-
-  for (size_t i = 0; i < kJobPolicies.size(); i++) {
-    uint32_t action = policy.QueryBasicPolicy(kJobPolicies[i].value);
-    uint32_t policy_override = policy.QueryBasicPolicyOverride(kJobPolicies[i].value);
-
-    printf("%-30s\t%-15s\t%-15s\n", kJobPolicies[i].name, PolicyActionToString(action),
-           PolicyOverrideToString(policy_override));
-  }
-
-  printf("Slack Policy:\n");
-  const TimerSlack slack = policy.GetTimerSlack();
-  printf("mode: %s\n", SlackModeToString(slack.mode()));
-  printf("duration: %" PRId64 "ns\n", slack.amount());
-}
-
-void DumpJobPolicies(zx_koid_t id) {
-  auto walker = MakeJobWalker([id](JobDispatcher* job) {
-    if (job->get_koid() != id) {
-      return;
-    }
-
-    DumpJobPolicies(job);
-  });
-  GetRootJobDispatcher()->EnumerateChildrenRecursive(&walker);
 }
 
 void DumpProcessHandles(zx_koid_t id) {
@@ -966,9 +842,6 @@ void DumpProcessMemoryUsage(const char* prefix, size_t min_bytes) {
 }  // namespace
 
 extern "C" {
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_job_policies(zx_koid_t id) { DumpJobPolicies(id); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_process_handles(zx_koid_t id) { DumpProcessHandles(id); }

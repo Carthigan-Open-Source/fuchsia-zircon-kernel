@@ -19,12 +19,14 @@ use super::job_dispatcher_ffi::{
     cpp_job_dispatcher_create, cpp_job_dispatcher_create_debug_exceptionate,
     cpp_job_dispatcher_create_root_job, cpp_job_dispatcher_enumerate_children,
     cpp_job_dispatcher_enumerate_children_recursive, cpp_job_dispatcher_exceptionate,
-    cpp_job_dispatcher_get_info, cpp_job_dispatcher_get_runtime_stats, cpp_job_dispatcher_kill,
+    cpp_job_dispatcher_get_info, cpp_job_dispatcher_get_policy,
+    cpp_job_dispatcher_get_runtime_stats, cpp_job_dispatcher_kill,
     cpp_job_dispatcher_kill_job_with_kill_on_oom, cpp_job_dispatcher_lookup_job_by_id,
     cpp_job_dispatcher_lookup_process_by_id, cpp_job_dispatcher_parent,
     cpp_job_dispatcher_set_basic_policy_v1, cpp_job_dispatcher_set_basic_policy_v2,
     cpp_job_dispatcher_set_kill_on_oom, cpp_job_dispatcher_set_timer_slack_policy,
 };
+use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
 
 /// Job signal active when a job has no child jobs and no child processes.
@@ -257,6 +259,21 @@ impl JobDispatcher {
         let ptr = unsafe { cpp_job_dispatcher_parent(core::ptr::from_ref(self)) };
         // SAFETY: `ptr` is exported via `fbl::ExportToRawPtr` with an acquired refcount, or null.
         unsafe { fbl::RefPtr::try_from_raw(ptr) }
+    }
+
+    /// Returns a copy of this job's policy.
+    ///
+    /// Must not be called with this job's lock held.
+    #[inline]
+    pub fn get_policy(&self) -> JobPolicy {
+        let mut policy = MaybeUninit::<JobPolicy>::uninit();
+        // SAFETY: `self` is a valid `JobDispatcher` reference and `&raw mut policy` points to
+        // valid, aligned stack storage that `cpp_job_dispatcher_get_policy` unconditionally
+        // initializes before returning.
+        unsafe {
+            cpp_job_dispatcher_get_policy(core::ptr::from_ref(self), &raw mut policy);
+            policy.assume_init()
+        }
     }
 
     /// Recursively walks the job/process tree and invokes `je` methods on each

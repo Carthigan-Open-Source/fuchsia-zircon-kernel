@@ -28,7 +28,7 @@ use zx_types::{
 
 #[cfg(console_enabled)]
 use super::diagnostics_ffi::{
-    dump_all_peer_dispatchers, dump_all_vm_objects, dump_handles_for_koid, dump_job_policies,
+    dump_all_peer_dispatchers, dump_all_vm_objects, dump_handles_for_koid,
     dump_orphaned_mapped_vmos, dump_orphaned_slices, dump_peer_dispatchers_by_koid,
     dump_process_address_space, dump_process_handles, dump_process_memory_usage,
     dump_process_vm_objects, dump_vm_object_cow_tree, kill_process,
@@ -41,6 +41,8 @@ use super::job_dispatcher::{JobDispatcher, JobEnumerator};
 use super::singleton::get_root_job_dispatcher;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
+#[cfg(console_enabled)]
+use crate::kernel::deadline::SlackMode;
 #[cfg(console_enabled)]
 use crate::kernel::thread;
 #[cfg(console_enabled)]
@@ -61,7 +63,13 @@ use zx_types::{
     ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
     ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD,
     ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_UPPER_BOUND, ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR,
-    ZX_OBJ_TYPE_VMO,
+    ZX_OBJ_TYPE_VMO, ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY,
+    ZX_POL_ACTION_DENY_EXCEPTION, ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX,
+    ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_BAD_HANDLE, ZX_POL_MAX, ZX_POL_NEW_ANY,
+    ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
+    ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
+    ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
+    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, zx_koid_t,
 };
 
 /// Abstraction around writing `zx_info_vmo_t`s to user space. As there are multiple versions of the
@@ -555,6 +563,119 @@ fn dump_job_list() {
 }
 
 #[cfg(console_enabled)]
+struct JobPolicyNameValue {
+    name: &'static str,
+    value: u32,
+}
+
+#[cfg(console_enabled)]
+macro_rules! entry {
+    ($x:ident) => {
+        JobPolicyNameValue { name: stringify!($x), value: $x }
+    };
+}
+
+#[cfg(console_enabled)]
+const JOB_POLICIES: [JobPolicyNameValue; ZX_POL_MAX as usize] = [
+    entry!(ZX_POL_BAD_HANDLE),
+    entry!(ZX_POL_WRONG_OBJECT),
+    entry!(ZX_POL_VMAR_WX),
+    entry!(ZX_POL_NEW_ANY),
+    entry!(ZX_POL_NEW_VMO),
+    entry!(ZX_POL_NEW_CHANNEL),
+    entry!(ZX_POL_NEW_EVENT),
+    entry!(ZX_POL_NEW_EVENTPAIR),
+    entry!(ZX_POL_NEW_PORT),
+    entry!(ZX_POL_NEW_SOCKET),
+    entry!(ZX_POL_NEW_FIFO),
+    entry!(ZX_POL_NEW_TIMER),
+    entry!(ZX_POL_NEW_PROCESS),
+    entry!(ZX_POL_NEW_PROFILE),
+    entry!(ZX_POL_NEW_PAGER),
+    entry!(ZX_POL_AMBIENT_MARK_VMO_EXEC),
+    entry!(ZX_POL_NEW_IOB),
+    entry!(ZX_POL_NEW_SAMPLER),
+];
+
+// Missing Policy Id.
+#[cfg(console_enabled)]
+zr::static_assert!(JOB_POLICIES.len() == ZX_POL_MAX as usize);
+
+#[cfg(console_enabled)]
+fn policy_action_to_string(action: u32) -> &'static str {
+    if action >= ZX_POL_ACTION_MAX {
+        return "INVALID ACTION";
+    }
+
+    match action {
+        ZX_POL_ACTION_ALLOW => "Allow",
+        ZX_POL_ACTION_DENY => "Deny",
+        ZX_POL_ACTION_ALLOW_EXCEPTION => "Allow+Exception",
+        ZX_POL_ACTION_DENY_EXCEPTION => "Deny+Exception",
+        ZX_POL_ACTION_KILL => "Kill",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(console_enabled)]
+fn policy_override_to_string(override_val: u32) -> &'static str {
+    match override_val {
+        ZX_POL_OVERRIDE_ALLOW => "Allow override",
+        ZX_POL_OVERRIDE_DENY => "Deny override",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(console_enabled)]
+fn slack_mode_to_string(mode: SlackMode) -> &'static str {
+    match mode {
+        SlackMode::Center => "TIMER_SLACK_CENTER",
+        SlackMode::Early => "TIMER_SLACK_EARLY",
+        SlackMode::Late => "TIMER_SLACK_LATE",
+    }
+}
+
+#[cfg(console_enabled)]
+fn dump_job_policies(job: &JobDispatcher) {
+    let mut jname = [0u8; ZX_MAX_NAME_LEN];
+    let status = job.get_name(&mut jname);
+    debug_assert!(status.is_ok());
+    kprintln!("job {:u} ('{:s}') Basic Policies:", job.get_koid(), c_name(&jname));
+    kprintln!("{:<30s}\t{:<15s}\t{:<15s}", "Policy", "Action", "Override");
+
+    let policy = job.get_policy();
+
+    for job_policy in &JOB_POLICIES {
+        let action = policy.query_basic_policy(job_policy.value);
+        let policy_override = policy.query_basic_policy_override(job_policy.value);
+
+        kprintln!(
+            "{:<30s}\t{:<15s}\t{:<15s}",
+            job_policy.name,
+            policy_action_to_string(action),
+            policy_override_to_string(policy_override)
+        );
+    }
+
+    kprintln!("Slack Policy:");
+    let slack = policy.get_timer_slack();
+    kprintln!("mode: {:s}", slack_mode_to_string(slack.mode()));
+    kprintln!("duration: {}ns", slack.amount().0);
+}
+
+#[cfg(console_enabled)]
+fn dump_job_policies_by_koid(id: zx_koid_t) {
+    let mut walker = make_job_walker(|job: &JobDispatcher| {
+        if job.get_koid() != id {
+            return;
+        }
+
+        dump_job_policies(job);
+    });
+    get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+#[cfg(console_enabled)]
 const MB: usize = 1024 * 1024;
 
 #[cfg(console_enabled)]
@@ -708,7 +829,7 @@ unsafe extern "C" fn cmd_diagnostics(argc: c_int, argv: *const CmdArgs, _flags: 
             if argc < 3 {
                 break 'usage;
             }
-            dump_job_policies(argv[2].arg_uint);
+            dump_job_policies_by_koid(argv[2].arg_uint);
         } else if argv[1].as_str() == "hwd" {
             if argc == 3 {
                 HWD_LIMIT.store(argv[2].arg_uint as usize, Ordering::Relaxed);
