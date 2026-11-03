@@ -44,7 +44,6 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys:acpi",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:boot-zbi",
       "//zircon/kernel/phys:main",
