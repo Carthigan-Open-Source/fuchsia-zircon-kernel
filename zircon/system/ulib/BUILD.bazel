@@ -10,6 +10,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
     ],
 )
