@@ -7,6 +7,36 @@
 
 extern "C" {
 
+syscall_result wrapper_channel_create(SafeSyscallArgument<uint32_t>::RawType arg_options,
+                                      SafeSyscallArgument<zx_handle_t*>::RawType arg_out0,
+                                      SafeSyscallArgument<zx_handle_t*>::RawType arg_out1,
+                                      uint64_t pc);
+syscall_result wrapper_channel_create(SafeSyscallArgument<uint32_t>::RawType arg_options,
+                                      SafeSyscallArgument<zx_handle_t*>::RawType arg_out0,
+                                      SafeSyscallArgument<zx_handle_t*>::RawType arg_out1,
+                                      uint64_t pc) {
+  return do_syscall(
+      ZX_SYS_channel_create, pc, &VDso::ValidSyscallPC::channel_create, [&]() -> uint64_t {
+        zx_handle_t out_handle_out0 = ZX_HANDLE_INVALID;
+        zx_handle_t out_handle_out1 = ZX_HANDLE_INVALID;
+        auto result = sys_channel_create(SafeSyscallArgument<uint32_t>::Sanitize(arg_options),
+                                         &out_handle_out0, &out_handle_out1);
+        if (result != ZX_OK)
+          return result;
+        result = make_user_out_ptr(SafeSyscallArgument<zx_handle_t*>::Sanitize(arg_out0))
+                     .copy_to_user(out_handle_out0);
+        if (result != ZX_OK) {
+          Thread::Current::SignalPolicyException(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0u);
+        }
+        result = make_user_out_ptr(SafeSyscallArgument<zx_handle_t*>::Sanitize(arg_out1))
+                     .copy_to_user(out_handle_out1);
+        if (result != ZX_OK) {
+          Thread::Current::SignalPolicyException(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0u);
+        }
+        return result;
+      });
+}
+
 syscall_result wrapper_channel_read(SafeSyscallArgument<zx_handle_t>::RawType arg_handle,
                                     SafeSyscallArgument<uint32_t>::RawType arg_options,
                                     SafeSyscallArgument<void*>::RawType arg_bytes,

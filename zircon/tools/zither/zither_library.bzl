@@ -419,6 +419,8 @@ def _zither_kernel_sources_impl(
         paths.join(output_dir, output_namespace, "category.inc"),
         paths.join(output_dir, output_namespace, "kernel.inc"),
         paths.join(output_dir, output_namespace, "kernel-wrappers.inc"),
+        paths.join(output_dir, output_namespace, "kernel_wrappers.rs"),
+        paths.join(output_dir, output_namespace, "syscall_numbers.rs"),
         paths.join(output_dir, output_namespace, "syscall_sigs.rs"),
         paths.join(output_dir, output_namespace, "syscalls.inc"),
         paths.join(output_dir, output_namespace, "zx-syscall-numbers.h"),
@@ -651,6 +653,9 @@ _SUPPORTED_ZITHER_BACKEND_INFO = {
     # Internal kernel bindings.
     "kernel": {
         "formatter": _CLANG_FORMAT,
+        # TODO(https://fxbug.dev/454449781): Pass `_RUSTFMT` as the
+        # `-rust-formatter` for the backend's Rust outputs once it is
+        # available, mirroring `rust_formatter` in zither_library.gni.
         "output_namespace": {
             "prefix_parts": [
                 "lib",
