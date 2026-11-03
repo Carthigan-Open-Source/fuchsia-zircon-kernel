@@ -2025,7 +2025,7 @@ mod vmo_rs {
             let mut rand = TestRand::new(state.vmo.addr() as u32);
 
             // Randomly decide between try-lock and lock.
-            if rand.random_bool(0.5) {
+            if rand.random() {
                 if let Err(status) = vmo.try_lock_range(0, K_SIZE) {
                     return status.into_raw();
                 }
@@ -2036,7 +2036,7 @@ mod vmo_rs {
             }
 
             // Randomly decide whether to unlock, or leave the vmo locked.
-            if rand.random_bool(0.5) {
+            if rand.random() {
                 if let Err(status) = vmo.unlock_range(0, K_SIZE) {
                     return status.into_raw();
                 }
@@ -2258,10 +2258,10 @@ mod vmo_rs {
             expect_ok!(vmo.try_lock_range(0, (i as u64 + 1) * PAGE_SIZE));
             expect_ok!(vmo.commit_range(0, (i as u64 + 1) * PAGE_SIZE));
 
-            if rand.random_bool(0.5) {
+            if rand.random() {
                 expect_ok!(vmo.unlock_range(0, (i as u64 + 1) * PAGE_SIZE));
 
-                if rand.random_bool(0.5) {
+                if rand.random() {
                     // Discarded pages won't show up under locked or unlocked counts.
                     let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
                     let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
