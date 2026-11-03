@@ -8,10 +8,21 @@
 
 #include <kernel/ffi.h>
 #include <ktl/memory.h>
+#include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/vm_address_region.h>
 #include <vm/vm_address_region_ffi.h>
 #include <vm/vm_object.h>
+
+static_assert(ktl::is_trivially_copy_constructible_v<VmAddressRegionSubregionsCursor>);
+static_assert(ktl::is_trivially_move_constructible_v<VmAddressRegionSubregionsCursor>);
+static_assert(ktl::is_trivially_copy_assignable_v<VmAddressRegionSubregionsCursor>);
+static_assert(ktl::is_trivially_move_assignable_v<VmAddressRegionSubregionsCursor>);
+static_assert(ktl::is_trivially_destructible_v<VmAddressRegionSubregionsCursor>);
+static_assert(sizeof(ffi::Uninitialized<VmAddressRegionSubregionsCursor>) ==
+              sizeof(VmAddressRegionSubregionsCursor));
+static_assert(alignof(ffi::Uninitialized<VmAddressRegionSubregionsCursor>) ==
+              alignof(VmAddressRegionSubregionsCursor));
 
 CppVmAddressRegionEnumerator::CppVmAddressRegionEnumerator(VmAddressRegionEnumeratorType type,
                                                            VmAddressRegion& vmar, vaddr_t min_addr,
@@ -118,6 +129,24 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_replace_region(
     VmAddressRegion* vmar, VmAddressRegionOrMapping* prev,
     VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
   vmar->subregions_.ReplaceRegion(prev, fbl::RefPtr(region));
+}
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_left_of(
+    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
+  out_cursor->Initialize(vmar->subregions_.LeftOf(region));
+}
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_right_of(
+    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
+  out_cursor->Initialize(vmar->subregions_.RightOf(region));
+}
+FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_cursor_is_valid(
+    const VmAddressRegionSubregionsCursor* cursor) {
+  return cursor->iter.IsValid();
+}
+FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cursor_get(
+    const VmAddressRegionSubregionsCursor* cursor) {
+  return (*cursor->iter).second;
 }
 FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar)
     TA_NO_THREAD_SAFETY_ANALYSIS {

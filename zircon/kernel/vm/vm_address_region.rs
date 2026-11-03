@@ -1210,8 +1210,46 @@ pub(super) mod region_list {
     use super::{VmAddressRegion, VmAddressRegionOrMapping, bindings};
     use crate::kernel::types::VAddr;
     use core::ffi::c_void;
+    use core::marker::PhantomData;
     use ksync::LockToken;
+    use zr::Opaque;
     use zx_status::Status;
+
+    struct Cursor<'a> {
+        raw: Opaque<bindings::VmAddressRegionSubregionsCursor>,
+        _vmar: PhantomData<&'a VmAddressRegion>,
+    }
+
+    impl<'a> Cursor<'a> {
+        /// # Safety
+        ///
+        /// `init` initializes the cursor it is passed to a cursor into the region list of a VMAR,
+        /// and the VMAR is live and its region list is not modified for `'a`.
+        #[inline]
+        unsafe fn new(init: impl FnOnce(*mut bindings::VmAddressRegionSubregionsCursor)) -> Self {
+            let raw = Opaque::uninit();
+            init(raw.get());
+            Self { raw, _vmar: PhantomData }
+        }
+
+        #[inline]
+        fn is_valid(&self) -> bool {
+            // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_is_valid(self.raw.get()) }
+        }
+
+        #[inline]
+        fn get(&self) -> Option<&'a VmAddressRegionOrMapping> {
+            if !self.is_valid() {
+                return None;
+            }
+            // SAFETY: `self.raw` is a valid cursor into a live region list, and is not stale.
+            let raw =
+                unsafe { bindings::cpp_vm_address_region_subregions_cursor_get(self.raw.get()) };
+            // SAFETY: `raw` points to a child of the VMAR that is live for `'a`.
+            Some(unsafe { &*raw.cast::<VmAddressRegionOrMapping>() })
+        }
+    }
 
     /// Find the region that covers `addr`, returns `None` if not found.
     #[inline]
@@ -1317,6 +1355,58 @@ pub(super) mod region_list {
                 region.raw.get(),
             )
         }
+    }
+
+    /// Request the region to the left of the given region.
+    ///
+    /// # Safety
+    ///
+    /// `region` is a child of `vmar`.
+    #[inline]
+    pub(in crate::vm) unsafe fn left_of<'a>(
+        vmar: &'a VmAddressRegion,
+        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        region: &VmAddressRegionOrMapping,
+    ) -> Option<&'a VmAddressRegionOrMapping> {
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `region` is a child
+        // of `vmar`, the aspace lock is held for `'a`, `out` is valid for writes, and the closure
+        // initializes `out` to a cursor into the region list of `vmar`.
+        let cursor = unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_left_of(
+                    vmar.as_ffi_ptr(),
+                    region.raw.get(),
+                    out.cast(),
+                )
+            })
+        };
+        cursor.get()
+    }
+
+    /// Request the region to the right of the given region.
+    ///
+    /// # Safety
+    ///
+    /// `region` is a child of `vmar`.
+    #[inline]
+    pub(in crate::vm) unsafe fn right_of<'a>(
+        vmar: &'a VmAddressRegion,
+        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        region: &VmAddressRegionOrMapping,
+    ) -> Option<&'a VmAddressRegionOrMapping> {
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `region` is a child
+        // of `vmar`, the aspace lock is held for `'a`, `out` is valid for writes, and the closure
+        // initializes `out` to a cursor into the region list of `vmar`.
+        let cursor = unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_right_of(
+                    vmar.as_ffi_ptr(),
+                    region.raw.get(),
+                    out.cast(),
+                )
+            })
+        };
+        cursor.get()
     }
 
     /// Returns whether the region list is empty.

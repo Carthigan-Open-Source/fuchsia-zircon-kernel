@@ -27,7 +27,6 @@
 namespace {
 
 KCOUNTER(vm_mapping_attribution_queries, "vm.attributed_memory.mapping.queries")
-KCOUNTER(vm_mappings_merged, "vm.aspace.mapping.merged_neighbors")
 
 }  // namespace
 
@@ -93,193 +92,6 @@ zx_status_t VmMapping::DestroyLockedObject(DestroyUnmap unmap,
 
 void VmMapping::ActivateNoInsertLocked() { rust_vm_mapping_activate_no_insert_locked(this); }
 
-fbl::RefPtr<VmMapping> VmMapping::TryMergeRightNeighborLocked(VmMapping* right_candidate)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  // Take a reference to ourself, so that we do not get destructed if we drop the last reference to
-  // ourself due to erasing from our parent.
-  fbl::RefPtr<VmMapping> self(this);
-
-  AssertHeld(right_candidate->lock_ref());
-  AssertHeld(right_candidate->region_lock_ref());
-
-  // This code is tolerant of many 'miss calls' if mappings aren't mergeable or are not neighbours
-  // etc, but the caller should not be attempting to merge if these mappings are not actually from
-  // the same vmar parent. Doing so indicates something structurally wrong with the hierarchy.
-  DEBUG_ASSERT(parent_locked() == right_candidate->parent_locked());
-
-  // Should not be able to have the same parent yet have gotten a different memory priority.
-  DEBUG_ASSERT(memory_priority_locked() == right_candidate->memory_priority_locked());
-
-  // These tests are intended to be ordered such that we fail as fast as possible. As such testing
-  // for mergeability, which we commonly expect to succeed and not fail, is done last.
-
-  // Need to refer to the same object.
-  if (object_locked().get() != right_candidate->object_locked().get()) {
-    return nullptr;
-  }
-  DEBUG_ASSERT(private_clone() == right_candidate->private_clone());
-  // Aspace and VMO ranges need to be contiguous. Validate that the right candidate is actually to
-  // the right in addition to checking that base+size lines up for single scenario where
-  // base()+size() can overflow and becomes zero.
-  if (base() + size() != right_candidate->base() || right_candidate->base() < base()) {
-    return nullptr;
-  }
-  if (object_offset() + size() != right_candidate->object_offset()) {
-    return nullptr;
-  }
-  // All flags need to be consistent.
-  if (flags() != right_candidate->flags()) {
-    return nullptr;
-  }
-  // Although we can combine the protect_region_list_rest_ of the two mappings, we require that they
-  // be of the same cacheability, as this is an assumption that mapping has a single cacheability
-  // type. Since all protection regions have the same cacheability we can check any arbitrary one in
-  // each of the mappings. Note that this check is technically redundant, since a VMO can only have
-  // one kind of cacheability and we already know this is the same VMO, but some extra paranoia here
-  // does not hurt.
-  if ((first_region_arch_mmu_flags_locked() & ARCH_MMU_FLAG_CACHE_MASK) !=
-      (right_candidate->first_region_arch_mmu_flags_locked() & ARCH_MMU_FLAG_CACHE_MASK)) {
-    return nullptr;
-  }
-
-  // Only merge live mappings.
-  if (state_locked() != LifeCycleState::ALIVE ||
-      right_candidate->state_locked() != LifeCycleState::ALIVE) {
-    return nullptr;
-  }
-  // Both need to be mergeable.
-  if (mergeable_locked() == Mergeable::NO || right_candidate->mergeable_locked() == Mergeable::NO) {
-    return nullptr;
-  }
-
-  fbl::RefPtr<VmObject> vmo = object_locked();
-  btree::BTree<vaddr_t, arch_mmu_flags_t> prot_ranges;
-  fbl::RefPtr<VmMapping> new_mapping = fbl::ImportFromRawPtr(rust_vm_mapping_create_with_ranges(
-      parent_locked(), private_clone(), base(), size() + right_candidate->size(), flags(),
-      fbl::ExportToRawPtr(&vmo), object_offset(), 0, &prot_ranges, Mergeable::YES));
-  if (!new_mapping) {
-    return nullptr;
-  }
-  AssertHeld(new_mapping->lock_ref());
-
-  const MemoryPriority old_priority = memory_priority_locked();
-  // Although it is somewhat awkward and verbose, we use a lambda here instead of just a subscope to
-  // prevent the usages of `AssertHeld` from 'leaking' beyond the actual guard scope.
-  const bool failure = [&]() TA_REQ(lock()) TA_REQ(right_candidate->lock()) TA_REQ(
-                           new_mapping->lock()) {
-    // Although it was safe to read size() without holding the object lock, we need to acquire it
-    // to perform changes.
-    Guard<CriticalMutex> guard{AliasedLock, object_locked()->lock(),
-                               right_candidate->object_locked()->lock()};
-
-    AssertHeld(new_mapping->object_lock_ref());
-    zx_status_t status = new_mapping->object_locked()->AddMappingLocked(new_mapping.get());
-    if (status != ZX_OK) {
-      return true;
-    }
-
-    // Attempt to copy all the protection ranges first as this might fail due to an allocation.
-    // If it fails we can still abort with a fairly minor roll-back procedure.
-    if (MergeProtectionRangesLocked(*right_candidate) != ZX_OK) {
-      new_mapping->object_locked()->RemoveMappingLocked(new_mapping.get());
-      // On failure roll back any protection ranges that might have been inserted. Erase cannot
-      // fail.
-      ClearProtectionRangeTransitionsLocked(base() + size(),
-                                            base() + size() + right_candidate->size());
-      return true;
-    }
-
-    AssertHeld(region_lock_ref());
-
-    new_mapping->set_first_region_arch_mmu_flags_locked(first_region_arch_mmu_flags_locked());
-    new_mapping->rest_protection_ranges_ = ktl::move(rest_protection_ranges_);
-
-    AssertHeld(right_candidate->region_lock_ref());
-    // First destroy the right hand mapping, and remove it from the parent.
-    status = right_candidate->DestroyLockedObject(DestroyUnmap::No, DestroyRemoveFromParent::Yes);
-    ASSERT(status == ZX_OK);
-    AssertHeld(parent_locked()->lock_ref());
-    AssertHeld(parent_locked()->region_lock_ref());
-    // To avoid activate_locked from failing we use ReplaceRegion to swap the left mapping for
-    // the new mapping in the subregions_ list. This temporarily results in the subregions_
-    // list having overlapping mappings and an unactivated mapping, but as we hold both the main
-    // lock and subregion lock over the entire operation this state cannot be observed.
-    parent_locked()->subregions_.ReplaceRegion(
-        this, fbl::RefPtr<VmAddressRegionOrMapping>(new_mapping.get()));
-    status = DestroyLockedObject(DestroyUnmap::No, DestroyRemoveFromParent::No);
-    ASSERT(status == ZX_OK);
-    AssertHeld(new_mapping->region_lock_ref());
-    new_mapping->ActivateNoInsertLocked();
-    return false;
-  }();
-  if (failure) {
-    return nullptr;
-  }
-
-  new_mapping->SetMemoryPriorityLocked(old_priority);
-
-  vm_mappings_merged.Add(1);
-  return new_mapping;
-}
-
-void VmMapping::TryMergeNeighborsLocked() {
-  AssertCanary();
-
-  // Check that this mapping is mergeable and is currently in the correct lifecycle state.
-  if (mergeable_locked() == Mergeable::NO || state_locked() != LifeCycleState::ALIVE) {
-    return;
-  }
-  // As a VmMapping if we we are alive we by definition have a parent.
-  DEBUG_ASSERT(parent_locked());
-
-  // We expect there to be a RefPtr to us held beyond the one for the wavl tree ensuring that we
-  // cannot trigger our own destructor should we remove ourselves from the hierarchy.
-  DEBUG_ASSERT(ref_count_debug() > 1);
-
-  AssertHeld(parent_locked()->lock_ref());
-  AssertHeld(parent_locked()->region_lock_ref());
-
-  // Find our two merge candidates.
-  fbl::RefPtr<VmMapping> left, right;
-  if (auto left_candidate = parent_locked()->subregions_.LeftOf(this); left_candidate.IsValid()) {
-    left = (*left_candidate).second->as_vm_mapping();
-  }
-  if (auto right_candidate = parent_locked()->subregions_.RightOf(this);
-      right_candidate.IsValid()) {
-    right = (*right_candidate).second->as_vm_mapping();
-  }
-
-  // Attempt to merge with each candidate. Any successful merge will produce a new mapping and
-  // invalidate this.
-  if (right) {
-    right = TryMergeRightNeighborLocked(right.get());
-  }
-  if (left) {
-    // We either merge the left with our result of the right merge, or if that was not successful
-    // with |this|.
-    AssertHeld(left->lock_ref());
-    AssertHeld(left->region_lock_ref());
-    left->TryMergeRightNeighborLocked(right ? right.get() : this);
-  }
-}
-
-void VmMapping::MarkMergeable(fbl::RefPtr<VmMapping> mapping) {
-  Guard<CriticalMutex> region_guard{mapping->region_lock()};
-  Guard<CriticalMutex> guard{mapping->lock()};
-  // Now that we have the lock check this mapping is still alive and we haven't raced with some
-  // kind of destruction.
-  if (mapping->state_locked() != LifeCycleState::ALIVE) {
-    return;
-  }
-  // Skip marking any vdso segments mergeable. Although there is currently only one vdso segment and
-  // so it would never actually get merged, marking it mergeable is technically incorrect.
-  if (mapping->aspace()->vdso_code_mapping_ == mapping) {
-    return;
-  }
-  mapping->set_mergeable_locked(Mergeable::YES);
-  mapping->TryMergeNeighborsLocked();
-}
-
 template <bool SplitOnUnmap>
 void VmMapping::SetMemoryPriorityLocked(VmAddressRegion::MemoryPriority priority) {
   if constexpr (SplitOnUnmap) {
@@ -291,16 +103,10 @@ void VmMapping::SetMemoryPriorityLocked(VmAddressRegion::MemoryPriority priority
 template void VmMapping::SetMemoryPriorityLocked<false>(VmAddressRegion::MemoryPriority);
 template void VmMapping::SetMemoryPriorityLocked<true>(VmAddressRegion::MemoryPriority);
 
-template <bool SplitOnUnmap>
-void VmMapping::SetMemoryPriorityDefaultLockedObject() {
-  if constexpr (SplitOnUnmap) {
-    rust_vm_mapping_set_mem_priority_default_locked_object_split(this);
-  } else {
-    rust_vm_mapping_set_mem_priority_default_locked_object(this);
-  }
+template <>
+void VmMapping::SetMemoryPriorityDefaultLockedObject<true>() {
+  rust_vm_mapping_set_mem_priority_default_locked_object_split(this);
 }
-template void VmMapping::SetMemoryPriorityDefaultLockedObject<false>();
-template void VmMapping::SetMemoryPriorityDefaultLockedObject<true>();
 
 zx::result<fbl::RefPtr<VmMapping>> VmMapping::ForceWritable() {
   AssertCanary();

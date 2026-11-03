@@ -49,6 +49,7 @@ use zx_types::zx_status_t;
 
 define_kcounter!(VM_MAPPINGS_STATE_DEAD, "vm.aspace.mapping.state.dead", Sum);
 define_kcounter!(VM_MAPPINGS_PROTECT_NO_WRITE, "vm.aspace.mapping.protect_without_write", Sum);
+define_kcounter!(VM_MAPPINGS_MERGED, "vm.aspace.mapping.merged_neighbors", Sum);
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -684,12 +685,37 @@ impl VmMapping {
         unsafe { &*bindings::cpp_vm_mapping_state(self.as_ffi_ptr()).cast() }
     }
 
-    /// Marks a mapping as eligible for merging with adjacent compatible mappings.
+    /// Marks this mapping as being a candidate for merging, and will immediately attempt to merge
+    /// with any neighboring mappings. Making a mapping mergeable essentially indicates that you
+    /// will no longer use this specific `VmMapping` instance to refer to the referenced region, and
+    /// will access the region via the parent vmar in the future, and so the region merely needs to
+    /// remain valid through some `VmMapping`.
+    /// For this the function requires you to hand in your last remaining `RefPtr` to the mapping.
     pub fn mark_mergeable(mapping: RefPtr<VmMapping>) {
-        // SAFETY: `RefPtr::into_raw` transfers ownership of the reference to `ImportFromRawPtr`.
-        unsafe {
-            bindings::cpp_vm_mapping_mark_mergeable(RefPtr::into_raw(mapping).cast_mut().cast())
+        ksync::lock!(let mut region_guard = mapping.region_lock().lock());
+        ksync::lock!(let mut guard = mapping.lock().lock());
+        // Now that we have the lock check this mapping is still alive and we haven't raced with
+        // some kind of destruction.
+        if mapping.state_locked(guard.token()) != LifeCycleState::Alive {
+            hint::cold_path();
+            return;
         }
+        // Skip marking any vdso segments mergeable. Although there is currently only one vdso
+        // segment and so it would never actually get merged, marking it mergeable is technically
+        // incorrect.
+        if ptr::eq(
+            mapping.aspace().vdso_code_mapping_locked(guard.token()),
+            RefPtr::as_ptr(&mapping),
+        ) {
+            hint::cold_path();
+            return;
+        }
+        mapping.set_mergeable_locked(guard.as_mut().token_mut(), Mergeable::Yes);
+        Self::try_merge_neighbors_locked(
+            &mapping,
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+        );
     }
 
     /// Returns the offset into the underlying VMO for this mapping.
@@ -2088,6 +2114,280 @@ impl VmMapping {
         Ok(())
     }
 
+    /// Attempts to merge this and the given mapping into a new one. This only succeeds if the
+    /// candidate is placed just after `this`, both in the aspace and the vmo. See implementation
+    /// for the full requirements for merging to succeed. The candidate and this must be held as a
+    /// `RefPtr` by the caller so that this function does not trigger any `VmMapping` destructor by
+    /// dropping the last reference when removing from the parent vmar. If merging is successful
+    /// the newly created and installed mapping is returned, otherwise `None` is returned.
+    ///
+    /// # Safety
+    ///
+    /// `this` and `right_candidate` must have the same parent.
+    unsafe fn try_merge_right_neighbor_locked(
+        this: &RefPtr<Self>,
+        right_candidate: &RefPtr<Self>,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+    ) -> Option<RefPtr<VmMapping>> {
+        // The caller's `RefPtr` keeps us alive in case we drop the last one when erasing from our
+        // parent.
+        debug_assert!(right_candidate.lock_is_held());
+        debug_assert!(right_candidate.region_lock_is_held());
+
+        // This code is tolerant of many 'miss calls' if mappings aren't mergeable or are not
+        // neighbors etc, but the caller should not be attempting to merge if these mappings are
+        // not actually from the same vmar parent. Doing so indicates something structurally wrong
+        // with the hierarchy.
+        debug_assert!(
+            this.parent_locked(aspace_token) == right_candidate.parent_locked(aspace_token)
+        );
+
+        // Should not be able to have the same parent yet have gotten a different memory priority.
+        debug_assert!(
+            this.memory_priority_locked(aspace_token)
+                == right_candidate.memory_priority_locked(aspace_token)
+        );
+
+        // These tests are intended to be ordered such that we fail as fast as possible. As such
+        // testing for mergeability, which we commonly expect to succeed and not fail, is done last.
+
+        // Need to refer to the same object.
+        if this.object_locked(aspace_token).as_ref().map_or(ptr::null(), RefPtr::as_ptr)
+            != right_candidate
+                .object_locked(aspace_token)
+                .as_ref()
+                .map_or(ptr::null(), RefPtr::as_ptr)
+        {
+            return None;
+        }
+        debug_assert!(this.state().private_clone == right_candidate.state().private_clone);
+        // Aspace and VMO ranges need to be contiguous. Validate that the right candidate is
+        // actually to the right in addition to checking that base+size lines up for single
+        // scenario where `base() + size()` can overflow and becomes zero.
+        if this.base().0.wrapping_add(this.size()) != right_candidate.base().0
+            || right_candidate.base().0 < this.base().0
+        {
+            return None;
+        }
+        if this.object_offset().wrapping_add(this.size() as u64) != right_candidate.object_offset()
+        {
+            return None;
+        }
+        // All flags need to be consistent.
+        if this.flags() != right_candidate.flags() {
+            return None;
+        }
+        // Although we can combine the rest protection ranges of the two mappings, we require
+        // that they be of the same cacheability, as this is an assumption that mapping has a single
+        // cacheability type. Since all protection regions have the same cacheability we can check
+        // any arbitrary one in each of the mappings. Note that this check is technically
+        // redundant, since a VMO can only have one kind of cacheability and we already know this
+        // is the same VMO, but some extra paranoia here does not hurt.
+        if (this.first_region_arch_mmu_flags_locked(aspace_token) & ARCH_MMU_FLAG_CACHE_MASK)
+            != (right_candidate.first_region_arch_mmu_flags_locked(aspace_token)
+                & ARCH_MMU_FLAG_CACHE_MASK)
+        {
+            hint::cold_path();
+            return None;
+        }
+
+        // Only merge live mappings.
+        if this.state_locked(aspace_token) != LifeCycleState::Alive
+            || right_candidate.state_locked(aspace_token) != LifeCycleState::Alive
+        {
+            hint::cold_path();
+            return None;
+        }
+        // Both need to be mergeable.
+        if this.mergeable_locked(aspace_token) == Mergeable::No
+            || right_candidate.mergeable_locked(aspace_token) == Mergeable::No
+        {
+            return None;
+        }
+
+        // SAFETY: The parent points to a live `VmAddressRegion`.
+        let parent = unsafe { &*this.parent_locked(aspace_token) };
+        // SAFETY: An `Alive` mapping always has a backing `object`.
+        let vmo = unsafe { this.object_locked(aspace_token).clone().unwrap_unchecked() };
+        let object = RefPtr::as_ptr(&vmo);
+        stack_pin_init!(let prot_ranges = ProtectionRanges::new());
+        let Some(new_mapping) = Self::create_with_ranges(
+            parent,
+            this.state().private_clone,
+            this.base().0,
+            this.size() + right_candidate.size(),
+            this.flags(),
+            vmo,
+            this.object_offset(),
+            0,
+            prot_ranges,
+            Mergeable::Yes,
+        ) else {
+            hint::cold_path();
+            return None;
+        };
+        debug_assert!(new_mapping.lock_is_held());
+
+        let old_priority = this.memory_priority_locked(aspace_token);
+        {
+            // SAFETY: `object` points to a live `VmObject` that is kept alive across both
+            // `destroy_locked_object` calls by the cloned `RefPtr<VmObject>` in `new_mapping`.
+            let object = unsafe { object.as_ref_unchecked() };
+            // Although it was safe to read `size()` without holding the object lock, we need to
+            // acquire it to perform changes.
+            ksync::lock!(let mut guard = object.lock_ref().lock());
+            let object_token = guard.as_mut().token_mut();
+
+            debug_assert!(new_mapping.object_lock_is_held(aspace_token));
+            if object.add_mapping_locked(object_token, &new_mapping).is_err() {
+                hint::cold_path();
+                return None;
+            }
+
+            // Attempt to copy all the protection ranges first as this might fail due to an
+            // allocation. If it fails we can still abort with a fairly minor roll-back
+            // procedure.
+            // SAFETY: `right_candidate` is not `this`, and `right_candidate.base()` and the
+            // keys of the protection ranges of `right_candidate` are distinct from each other
+            // and absent from the protection ranges of `this`.
+            if unsafe {
+                this.merge_protection_ranges_locked(aspace_token, object_token, right_candidate)
+            }
+            .is_err()
+            {
+                hint::cold_path();
+                object.remove_mapping_locked(object_token, &new_mapping);
+                // On failure roll back any protection ranges that might have been inserted.
+                // Erase cannot fail.
+                this.clear_protection_range_transitions_locked(
+                    aspace_token,
+                    object_token,
+                    this.base().0.wrapping_add(this.size()),
+                    this.base().0.wrapping_add(this.size()).wrapping_add(right_candidate.size()),
+                );
+                return None;
+            }
+
+            debug_assert!(this.region_lock_is_held());
+
+            new_mapping.set_first_region_arch_mmu_flags_locked(
+                aspace_token,
+                object_token,
+                this.first_region_arch_mmu_flags_locked(aspace_token),
+            );
+            // SAFETY: `new_mapping` is not `this`.
+            let (mut to, mut from) = unsafe {
+                new_mapping.rest_protection_ranges_pair_mut_locked(this, aspace_token, object_token)
+            };
+            to.move_from(&mut from);
+
+            debug_assert!(right_candidate.region_lock_is_held());
+            // First destroy the right hand mapping, and remove it from the parent.
+            let status = Self::destroy_locked_object(
+                right_candidate,
+                region_token,
+                aspace_token,
+                object_token,
+                DestroyUnmap::No,
+                DestroyRemoveFromParent::Yes,
+            );
+            assert!(status.is_ok());
+            debug_assert!(parent.lock_is_held());
+            debug_assert!(parent.region_lock_is_held());
+            // To avoid `activate_locked` from failing we use `replace_region` to swap the left
+            // mapping for the new mapping in the subregions list. This temporarily results in
+            // the subregions list having overlapping mappings and an unactivated mapping, but
+            // as we hold both the main lock and subregion lock over the entire operation this
+            // state cannot be observed.
+            // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference,
+            // and `new_mapping` has the same base as `this` and does not overlap with any other
+            // child of `parent`.
+            unsafe {
+                region_list::replace_region(parent, region_token, aspace_token, this, &new_mapping)
+            };
+            let status = Self::destroy_locked_object(
+                this,
+                region_token,
+                aspace_token,
+                object_token,
+                DestroyUnmap::No,
+                DestroyRemoveFromParent::No,
+            );
+            assert!(status.is_ok());
+            debug_assert!(new_mapping.region_lock_is_held());
+            new_mapping.activate_no_insert_locked(region_token, aspace_token, object_token);
+        }
+
+        new_mapping.set_memory_priority_locked::<false>(aspace_token, old_priority);
+
+        VM_MAPPINGS_MERGED.add(1);
+        Some(new_mapping)
+    }
+
+    /// Attempts to merge this mapping with any neighbors. It is the responsibility of the caller to
+    /// ensure a `RefPtr` to this is being held, as on return `this` may be in the dead state and
+    /// have removed itself from the hierarchy, dropping a `RefPtr`.
+    #[inline]
+    fn try_merge_neighbors_locked(
+        this: &RefPtr<Self>,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+    ) {
+        this.state().canary.assert();
+
+        // Check that this mapping is mergeable and is currently in the correct lifecycle state.
+        if this.mergeable_locked(aspace_token) == Mergeable::No
+            || this.state_locked(aspace_token) != LifeCycleState::Alive
+        {
+            hint::cold_path();
+            return;
+        }
+        // As a `VmMapping` if we are alive we by definition have a parent.
+        debug_assert!(!this.parent_locked(aspace_token).is_null());
+
+        // We expect there to be a `RefPtr` to us held beyond the one for the wavl tree ensuring
+        // that we cannot trigger our own destructor should we remove ourselves from the hierarchy.
+        debug_assert!(this.ref_count().ref_count_debug() > 1);
+
+        // SAFETY: The parent points to a live `VmAddressRegion`.
+        let parent = unsafe { &*this.parent_locked(aspace_token) };
+        debug_assert!(parent.lock_is_held());
+        debug_assert!(parent.region_lock_is_held());
+
+        // Find our two merge candidates.
+        // SAFETY: `this` is a child of `parent`.
+        let left = unsafe { region_list::left_of(parent, aspace_token, this) }
+            .and_then(VmAddressRegionOrMapping::as_vm_mapping);
+        // SAFETY: `this` is a child of `parent`.
+        let mut right = unsafe { region_list::right_of(parent, aspace_token, this) }
+            .and_then(VmAddressRegionOrMapping::as_vm_mapping);
+
+        // Attempt to merge with each candidate. Any successful merge will produce a new mapping and
+        // invalidate this.
+        if let Some(candidate) = right {
+            // SAFETY: `this` and `candidate` are both children of `parent`.
+            right = unsafe {
+                Self::try_merge_right_neighbor_locked(this, &candidate, region_token, aspace_token)
+            };
+        }
+        if let Some(left) = left {
+            // We either merge the left with our result of the right merge, or if that was not
+            // successful with `this`.
+            debug_assert!(left.lock_is_held());
+            debug_assert!(left.region_lock_is_held());
+            // SAFETY: `left` and `right.as_ref().unwrap_or(this)` are both children of `parent`.
+            unsafe {
+                Self::try_merge_right_neighbor_locked(
+                    &left,
+                    right.as_ref().unwrap_or(this),
+                    region_token,
+                    aspace_token,
+                )
+            };
+        }
+    }
+
     #[inline(never)]
     pub(super) fn dump_locked(
         &self,
@@ -2247,6 +2547,7 @@ impl VmMapping {
 
     /// Wrapper for `activate_locked` that does not insert into the parent region, and
     /// therefore cannot fail.
+    #[inline]
     fn activate_no_insert_locked(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -3760,19 +4061,6 @@ pub unsafe extern "C" fn rust_vm_mapping_mergeable_locked(this: &VmMapping) -> M
 
 /// # Safety
 ///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_mergeable_locked(
-    this: &VmMapping,
-    mergeable: Mergeable,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    this.set_mergeable_locked(&mut token, mergeable);
-}
-
-/// # Safety
-///
 /// The aspace lock or the object lock is held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_first_region_arch_mmu_flags(
@@ -3780,21 +4068,6 @@ pub unsafe extern "C" fn rust_vm_mapping_first_region_arch_mmu_flags(
 ) -> ArchMmuFlags {
     // SAFETY: The aspace lock or the object lock is held by the caller.
     unsafe { *this.state().first_region_arch_mmu_flags.get() }
-}
-
-/// # Safety
-///
-/// The aspace lock and the object lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_first_region_arch_mmu_flags(
-    this: &VmMapping,
-    flags: ArchMmuFlags,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let mut object_token = unsafe { LockToken::new() };
-    this.set_first_region_arch_mmu_flags_locked(&aspace_token, &mut object_token, flags);
 }
 
 /// # Safety
@@ -3830,6 +4103,7 @@ pub extern "C" fn rust_vm_mapping_decommit_range(
 /// # Safety
 ///
 /// The aspace lock is held and the object lock is not held.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_locked(
     this: &VmMapping,
@@ -3851,18 +4125,6 @@ pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_locked_split(
     // SAFETY: The aspace lock is held by the caller.
     let mut token = unsafe { LockToken::new() };
     this.set_memory_priority_locked::<true>(&mut token, priority);
-}
-
-/// # Safety
-///
-/// The aspace lock and the object lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_default_locked_object(this: &VmMapping) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let object_token = unsafe { LockToken::new() };
-    this.set_memory_priority_default_locked_object::<false>(&mut aspace_token, &object_token);
 }
 
 /// # Safety
@@ -4122,41 +4384,9 @@ pub unsafe extern "C" fn rust_vm_mapping_debug_unmap(
     Status::result_into_raw(unsafe { this.debug_unmap(base, size) })
 }
 
-/// # Safety
-///
-/// The aspace lock and the object lock of `this` and of `right` are held, `right` is not
-/// `this`, and `right.base()` and the keys of the protection ranges of `right` are distinct from
-/// each other and absent from the protection ranges of `this`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_merge_protection_ranges_locked(
-    this: &VmMapping,
-    right: &VmMapping,
-) -> zx_status_t {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let mut object_token = unsafe { LockToken::new() };
-    // SAFETY: `right` is not `this`, and `right.base()` and the keys of the protection ranges of
-    // `right` are distinct from each other and absent from the protection ranges of `this`.
-    Status::result_into_raw(unsafe {
-        this.merge_protection_ranges_locked(&mut aspace_token, &mut object_token, right)
-    })
-}
-
-/// # Safety
-///
-/// The aspace lock and the object lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_clear_protection_range_transitions_locked(
-    this: &VmMapping,
-    base: usize,
-    end: usize,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let mut object_token = unsafe { LockToken::new() };
-    this.clear_protection_range_transitions_locked(&mut aspace_token, &mut object_token, base, end);
+pub extern "C" fn rust_vm_mapping_mark_mergeable(mapping: RefPtr<VmMapping>) {
+    VmMapping::mark_mergeable(mapping);
 }
 
 #[unsafe(no_mangle)]
