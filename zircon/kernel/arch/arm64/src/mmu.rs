@@ -44,7 +44,7 @@ use core::pin::Pin;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use debug::{dprintf, ltracef, tracef};
+use debug::{dprintf, ltrace, ltracef, tracef};
 use init::{LK_INIT_LEVEL_KERNEL, LK_INIT_LEVEL_THREADING, LK_INIT_LEVEL_VM, LkInitLevel};
 use ksync::{KMutex, lock};
 use lazy_init::LazyInit;
@@ -91,6 +91,10 @@ const MMU_USER_PAGE_SIZE_SHIFT: u32 = bindings::MMU_USER_PAGE_SIZE_SHIFT;
 const MMU_GUEST_SIZE_SHIFT: u32 = bindings::MMU_GUEST_SIZE_SHIFT;
 const MMU_GUEST_TOP_SHIFT: u32 = bindings::kMmuGuestTopShift;
 const MMU_GUEST_PAGE_SIZE_SHIFT: u32 = bindings::MMU_GUEST_PAGE_SIZE_SHIFT;
+
+zr::static_assert!(MMU_KERNEL_PAGE_SIZE_SHIFT == page::SHIFT as u32);
+zr::static_assert!(MMU_USER_PAGE_SIZE_SHIFT == page::SHIFT as u32);
+zr::static_assert!(MMU_GUEST_PAGE_SIZE_SHIFT == page::SHIFT as u32);
 
 const MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT: u32 = bindings::MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT;
 
@@ -445,9 +449,42 @@ const fn add_parity(mut pte: u64) -> u64 {
     pte
 }
 
+#[cold]
+#[inline(never)]
+fn panic_pte_parity(pte: u64) -> ! {
+    panic!("PTE parity error: {pte:#x}");
+}
+
+#[cold]
+#[inline(never)]
+fn panic_unexpected_pte(pte: u64) -> ! {
+    panic!("unexpected pte value {pte:x}");
+}
+
+#[cold]
+#[inline(never)]
+fn panic_nonzero_invalid_pte(pte: u64) -> ! {
+    panic!("invalid pte should be zero {pte:#x}\n");
+}
+
+#[cold]
+#[inline(never)]
+fn panic_invalid_query_table_pte(
+    index_shift: u32,
+    page_size_shift: u32,
+    descriptor_type: u64,
+) -> ! {
+    panic!(
+        "index_shift {index_shift}, page_size_shift {page_size_shift}, \
+         descriptor_type {descriptor_type:#x}"
+    );
+}
+
 #[inline(always)]
 fn check_parity(pte: u64) {
-    assert!(compute_parity(pte), "PTE parity error: {pte:#x}");
+    if !compute_parity(pte) {
+        panic_pte_parity(pte);
+    }
 }
 
 #[inline(always)]
@@ -530,7 +567,7 @@ fn s1_pte_attr_to_mmu_flags(pte: u64) -> ArchMmuFlags {
         MMU_PTE_ATTR_DEVICE => mmu_flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE,
         MMU_PTE_ATTR_NORMAL_UNCACHED => mmu_flags |= ARCH_MMU_FLAG_WRITE_COMBINING,
         MMU_PTE_ATTR_NORMAL_MEMORY => mmu_flags |= ARCH_MMU_FLAG_CACHED,
-        _ => panic!("unexpected pte value {pte:x}"),
+        _ => panic_unexpected_pte(pte),
     }
 
     mmu_flags |= ARCH_MMU_FLAG_PERM_READ;
@@ -605,14 +642,14 @@ fn s2_pte_attr_to_mmu_flags(pte: u64) -> ArchMmuFlags {
         MMU_S2_PTE_ATTR_DEVICE => mmu_flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE,
         MMU_S2_PTE_ATTR_NORMAL_UNCACHED => mmu_flags |= ARCH_MMU_FLAG_WRITE_COMBINING,
         MMU_S2_PTE_ATTR_NORMAL_MEMORY => mmu_flags |= ARCH_MMU_FLAG_CACHED,
-        _ => panic!("unexpected pte value {pte:x}"),
+        _ => panic_unexpected_pte(pte),
     }
 
     mmu_flags |= ARCH_MMU_FLAG_PERM_READ;
     match pte & MMU_PTE_ATTR_AP_MASK {
         MMU_S2_PTE_ATTR_S2AP_RO => {}
         MMU_S2_PTE_ATTR_S2AP_RW => mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE,
-        _ => panic!("unexpected pte value {pte:x}"),
+        _ => panic_unexpected_pte(pte),
     }
 
     if (pte & MMU_S2_PTE_ATTR_XN) == 0 {
@@ -635,8 +672,9 @@ fn update_pte(pte: &Pte, newval: u64, order: Ordering) {
 /// Returns a slice over `page_table` whose lifetime is tied to an active RCU read-side guard.
 ///
 /// # Safety
-/// `page_table` must be non-null and point to a valid page table allocation of
-/// `1 << (page_size_shift - 3)` PTEs kept live by `_reader`.
+/// `3 <= page_size_shift < usize::BITS - 1` must hold, and `page_table` must be non-null and
+/// point to a valid page table allocation of `1 << (page_size_shift - 3)` PTEs kept live by
+/// `_reader`.
 #[inline(always)]
 unsafe fn rcu_page_table_slice<'r>(
     _reader: &'r AutoSimpleGenerationalReader<'_>,
@@ -644,8 +682,10 @@ unsafe fn rcu_page_table_slice<'r>(
     page_size_shift: u32,
 ) -> &'r [Pte] {
     assert!(!page_table.is_null());
+    debug_assert!((3..(usize::BITS - 1)).contains(&page_size_shift));
     let count = 1usize << (page_size_shift - 3);
-    // SAFETY: `page_table` is non-null and caller guarantees `count` valid PTEs live for `'r`.
+    // SAFETY: `page_table` is non-null, `count * size_of::<Pte>() <= isize::MAX`, and caller
+    // guarantees `count` aligned, valid PTEs live for `'r`.
     unsafe { core::slice::from_raw_parts(page_table, count) }
 }
 
@@ -1210,23 +1250,28 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     }
 
     /// # Safety
-    /// `page_table` must point to a valid page table allocation owned or referenced under
+    /// `3 <= page_size_shift < usize::BITS - 1` must hold, and `page_table` must point to a valid
+    /// page table allocation of `1 << (page_size_shift - 3)` PTEs owned or referenced under
     /// `self.aspace.lock`.
     #[inline(always)]
-    unsafe fn page_table_slice(&self, page_table: *const Pte) -> &[Pte] {
+    unsafe fn page_table_slice(&self, page_table: *const Pte, page_size_shift: u32) -> &[Pte] {
         assert!(!page_table.is_null());
-        let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
+        debug_assert!((3..(usize::BITS - 1)).contains(&page_size_shift));
         let count = 1usize << (page_size_shift - 3);
-        // SAFETY: `page_table` is non-null and kept live for the borrow lifetime of `&self` by
+        // SAFETY: `page_table` is non-null, `count * size_of::<Pte>() <= isize::MAX`, and caller
+        // guarantees `count` aligned, valid PTEs live for the borrow lifetime of `&self` under
         // `self.aspace.lock`.
         unsafe { core::slice::from_raw_parts(page_table, count) }
     }
 
     /// # Safety
-    /// `page_table` must point to a valid page table allocation owned under `self.aspace.lock`.
+    /// `self.aspace` must be initialized and `page_table` must point to a valid page table
+    /// allocation owned under `self.aspace.lock`.
     unsafe fn first_used_page_table_entry(&self, page_table: *const Pte) -> Option<usize> {
-        // SAFETY: Caller guarantees `page_table` is valid under `self.aspace.lock`.
-        let slice = unsafe { self.page_table_slice(page_table) };
+        let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` is valid under
+        // `self.aspace.lock`.
+        let slice = unsafe { self.page_table_slice(page_table, page_size_shift) };
         for (i, entry) in slice.iter().enumerate() {
             let pte = load_pte(entry, Ordering::Relaxed);
             if pte != MMU_PTE_DESCRIPTOR_INVALID {
@@ -1328,8 +1373,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// and `pt_index` is the index into that table.
     ///
     /// # Safety
-    /// `page_table` must point to a valid page table under `self.aspace.lock`, and `pt_index` must
-    /// index a block descriptor entry within `page_table`.
+    /// `self.aspace` must be initialized, `page_table` must point to a valid page table under
+    /// `self.aspace.lock`, and `pt_index` must index a block descriptor entry within `page_table`.
     unsafe fn split_large_page(
         &self,
         vaddr: usize,
@@ -1341,8 +1386,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
         debug_assert!(index_shift > page_size_shift);
 
-        // SAFETY: Caller guarantees `page_table` is valid and `pt_index` is in bounds.
-        let table = unsafe { self.page_table_slice(page_table) };
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` is a valid page
+        // table allocation under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
         let pte = load_pte(&table[pt_index], Ordering::Relaxed);
         debug_assert_eq!(pte & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_BLOCK);
 
@@ -1484,7 +1530,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// caller.
     ///
     /// # Safety
-    /// `page_table` must point to a valid page table allocation protected by `self.aspace.lock`.
+    /// `self.aspace` must be initialized and `page_table` must point to a valid page table
+    /// allocation protected by `self.aspace.lock`.
     unsafe fn unmap_page_table(
         &self,
         cursor: &mut VirtualAddressCursor,
@@ -1503,8 +1550,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let mut index = (cursor.vaddr_rel() >> index_shift) & index_mask;
         let mut unmapped: u32 = 0;
 
-        // SAFETY: Caller guarantees `page_table` points to a valid page table of `num_entries`.
-        let table = unsafe { self.page_table_slice(page_table) };
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` points to a valid
+        // page table of `num_entries` under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
 
         while index != num_entries && cursor.size() != 0 {
             let mut pte = load_pte(&table[index], Ordering::Relaxed);
@@ -1528,7 +1576,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 {
                     return (Err(Status::NOT_SUPPORTED), unmapped);
                 }
-                // SAFETY: `page_table` and `index` name a valid block descriptor under `lock`.
+                // SAFETY: Caller guarantees `self.aspace` is initialized, and `page_table` and
+                // `index` name a valid block descriptor under `self.aspace.lock`.
                 if let Err(s) = unsafe {
                     self.split_large_page(
                         cursor.vaddr(),
@@ -1567,7 +1616,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 // Recurse a level but remember where we are unmapping from in case we need to do a
                 // second pass to remove a PT.
                 let unmap_vaddr = cursor.vaddr();
-                // SAFETY: `next_page_table` is a valid lower-level page table protected by `lock`.
+                // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table` is
+                // a valid lower-level page table protected by `self.aspace.lock`.
                 let (status, lower_unmapped) = unsafe {
                     self.unmap_page_table(
                         cursor,
@@ -1652,12 +1702,141 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         (Ok(()), unmapped)
     }
 
+    /// Allocates, zeroes, and installs a new intermediate page table at `entry`.
+    ///
+    /// Returns `(Ok(()), page_table_paddr)` in registers on success, where `page_table_paddr` is
+    /// the physical address of a freshly zeroed `MMU` page table in the physmap, or
+    /// `(Err(status), 0)` on allocation failure after advancing `cursor` by one page so cleanup
+    /// inspects partially populated subtrees.
+    ///
+    /// # Safety
+    /// `self.aspace` must be initialized after `arm64_cache_features.zva_size` early-boot setup,
+    /// and `entry` must be an `INVALID` non-terminal (`L0..L2`) page-table slot protected by
+    /// `self.aspace.lock`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_and_install_page_table(
+        &self,
+        entry: &Pte,
+        cursor: &mut MappingCursor<'_>,
+    ) -> (Result<(), Status>, u64) {
+        let page = match self.alloc_page_table() {
+            Ok(page) => page,
+            Err(status) => {
+                tracef!("failed to allocate page table\n");
+                // The mapping wasn't fully updated, yet work here may need to be undone if
+                // lower-level page tables were allocated. Consuming a single page makes cleanup
+                // treat this range as modified and check the page table for cleanup.
+                cursor.consume(page::SIZE);
+                return (Err(status), 0);
+            }
+        };
+        // SAFETY: `page` was just allocated for this page table.
+        let page_table_paddr = unsafe { page.paddr() }.0 as u64;
+        let pt_vaddr = paddr_to_pte_ptr(page_table_paddr);
+
+        ltracef!("allocated page table, vaddr {pt_vaddr:p}, paddr {:#x}\n", page_table_paddr);
+        // Odd parity means that the 0 pte entry has correct parity, so assert
+        // that here, as it allows us to just zero the page.
+        zr::static_assert!(add_parity(0) == 0);
+        // SAFETY: `pt_vaddr` is page-aligned in the physmap of size `page::SIZE`, and caller
+        // guarantees `arm64_cache_features.zva_size` was initialized during early boot.
+        unsafe { arch_zero_page(pt_vaddr.cast()) };
+
+        // ensure that the zeroing is observable from hardware page table
+        // walkers, as we need to do this prior to writing the pte we cannot
+        // defer it using the consistency manager.
+        dsb_ishst();
+
+        // When new pages are mapped they have their AF set, assuming they are
+        // mapped due to being accessed, avoiding an accessed fault. Since new
+        // terminal mappings start with AF set, we also start non-terminal
+        // mappings with AF set.
+        let pte = page_table_paddr | MMU_PTE_L012_DESCRIPTOR_TABLE | MMU_PTE_ATTR_RES_SOFTWARE_AF;
+        // To ensure any rcu readers see the zeroed page table use a
+        // store-release here, paired with the load-acquire in the reader path.
+        // This is technically redundant since the dsb above also synchronized
+        // with readers, so the explicit release here is added for clarity.
+        update_pte(entry, pte, Ordering::Release);
+
+        (Ok(()), page_table_paddr)
+    }
+
+    /// Handles `ExistingEntryAction` policy and break-before-make TLB invalidation when mapping
+    /// encounters an already-valid leaf PTE.
+    #[cold]
+    #[inline(never)]
+    fn update_existing_leaf_pte(
+        entry: &Pte,
+        pte: u64,
+        new_pte: u64,
+        ro: bool,
+        existing_action: ExistingEntryAction,
+        block_size: usize,
+        cursor: &mut MappingCursor<'_>,
+        mut cm: Pin<&mut ConsistencyManager<'_, '_>>,
+    ) -> Result<(), Status> {
+        match existing_action {
+            ExistingEntryAction::Error => return Err(Status::ALREADY_EXISTS),
+            ExistingEntryAction::Skip => {}
+            ExistingEntryAction::Upgrade => {
+                let vaddr = cursor.vaddr();
+                if (pte & MMU_PTE_OUTPUT_ADDR_MASK) == (new_pte & MMU_PTE_OUTPUT_ADDR_MASK) {
+                    // Upgrading permissions in place with the same output address acts like a
+                    // protect: skip when nothing changes or when permissions would only be
+                    // reduced.
+                    if !ro && new_pte != pte {
+                        ltrace! {
+                            let entry_addr = core::ptr::from_ref(entry).addr();
+                            let page_table =
+                                core::ptr::from_ref(entry).with_addr(entry_addr & !(page::SIZE - 1));
+                            let index =
+                                (entry_addr & (page::SIZE - 1)) / core::mem::size_of::<Pte>();
+                            tracef!(
+                                "pte {page_table:p}[{index}] = {pte:#x} (paddr {:#x})\n",
+                                cursor.paddr()
+                            );
+                        }
+                        update_pte(entry, new_pte, Ordering::Relaxed);
+                        cm.as_mut().flush_entry(vaddr, true);
+                    }
+                } else {
+                    if !ro {
+                        // Output address is changing and the new mapping is not read-only: perform
+                        // break-before-make regardless of ALLOW_BBM so concurrent writes cannot be
+                        // lost across differing output addresses.
+                        update_pte(entry, MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                        cm.as_mut().flush_entry(vaddr, true);
+                        // Force the flush to complete before installing `new_pte`.
+                        cm.as_mut().flush();
+                    }
+                    ltrace! {
+                        let entry_addr = core::ptr::from_ref(entry).addr();
+                        let page_table =
+                            core::ptr::from_ref(entry).with_addr(entry_addr & !(page::SIZE - 1));
+                        let index = (entry_addr & (page::SIZE - 1)) / core::mem::size_of::<Pte>();
+                        tracef!(
+                            "pte {page_table:p}[{index}] = {pte:#x} (paddr {:#x})\n",
+                            cursor.paddr()
+                        );
+                    }
+                    update_pte(entry, new_pte, Ordering::Relaxed);
+                    cm.as_mut().map_entry(vaddr, true);
+                }
+            }
+        }
+        cursor.consume(block_size);
+        Ok(())
+    }
+
     /// Returns both a status, as well as how many new mappings were installed in `page_table`. If
     /// the new mapping count is non-zero, regardless of the error value, the num_mappings field in
     /// the page must be updated by the caller.
     ///
     /// # Safety
-    /// `page_table` must point to a valid page table allocation protected by `self.aspace.lock`.
+    /// `self.aspace` must be initialized after `arm64_cache_features.zva_size` early-boot setup,
+    /// and `page_table` must point to a valid page table allocation protected by
+    /// `self.aspace.lock`.
     unsafe fn map_page_table(
         &self,
         attrs: u64,
@@ -1670,16 +1849,17 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     ) -> (Result<(), Status>, u32) {
         let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
         let block_size = 1usize << index_shift;
-        let num_entries = 1usize << (page_size_shift - 3);
-        let index_mask = num_entries - 1;
+
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` points to a valid
+        // page table under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
+        let index_mask = table.len() - 1;
         let mut index = (cursor.vaddr_rel() >> index_shift) & index_mask;
         let mut mapped: u32 = 0;
 
-        // SAFETY: Caller guarantees `page_table` points to a valid page table of `num_entries`.
-        let table = unsafe { self.page_table_slice(page_table) };
-
-        while index != num_entries && cursor.size() != 0 {
-            let mut pte = load_pte(&table[index], Ordering::Relaxed);
+        while index < table.len() && cursor.size() != 0 {
+            let entry = &table[index];
+            let mut pte = load_pte(entry, Ordering::Relaxed);
 
             // if we're at an unaligned address, not trying to map a block, and not at the terminal
             // level, recurse one more level of the page table tree
@@ -1690,81 +1870,50 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 || cursor.page_remaining() < block_size
                 || index_shift > MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT
             {
+                debug_assert!(index_shift > page_size_shift);
                 // Lookup the next level page table, allocating if required.
                 let (page_table_paddr, next_page_table): (u64, *mut Pte) =
                     match pte & MMU_PTE_DESCRIPTOR_MASK {
                         MMU_PTE_DESCRIPTOR_INVALID => {
-                            let page = match self.alloc_page_table() {
-                                Ok(page) => page,
-                                Err(status) => {
-                                    tracef!("failed to allocate page table\n");
-                                    // The mapping wasn't fully updated, yet work here may need to
-                                    // be undone if lower-level page tables were allocated.
-                                    // Consuming a single page makes cleanup treat this range as
-                                    // modified and check the page table for cleanup.
-                                    cursor.consume(page::SIZE);
-                                    return (Err(status), mapped);
-                                }
-                            };
-                            // SAFETY: `page` was just allocated for this page table.
-                            let page_table_paddr = unsafe { page.paddr() }.0 as u64;
-
-                            let pt_vaddr = paddr_to_pte_ptr(page_table_paddr);
-
-                            ltracef!(
-                                "allocated page table, vaddr {pt_vaddr:p}, paddr {:#x}\n",
-                                page_table_paddr
-                            );
-                            // Odd parity means that the 0 pte entry has correct parity, so assert
-                            // that here, as it allows us to just zero the page.
-                            zr::static_assert!(add_parity(0) == 0);
-                            // SAFETY: `pt_vaddr` is page-aligned in the physmap of size
-                            // `page::SIZE`.
-                            unsafe { arch_zero_page(pt_vaddr.cast()) };
-
-                            // ensure that the zeroing is observable from hardware page table
-                            // walkers, as we need to do this prior to writing the pte we cannot
-                            // defer it using the consistency manager.
-                            dsb_ishst();
-
-                            // When new pages are mapped they have their AF set, assuming they are
-                            // mapped due to being accessed, avoiding an accessed fault. Since new
-                            // terminal mappings start with AF set, we also start non-terminal
-                            // mappings with AF set.
-                            pte = page_table_paddr
-                                | MMU_PTE_L012_DESCRIPTOR_TABLE
-                                | MMU_PTE_ATTR_RES_SOFTWARE_AF;
-                            // To ensure any rcu readers see the zeroed page table use a
-                            // store-release here, paired with the load-acquire in the reader path.
-                            // This is technically redundant since the dsb above also synchronized
-                            // with readers, so the explicit release here is added for clarity.
-                            update_pte(&table[index], pte, Ordering::Release);
+                            // SAFETY: Caller guarantees `self.aspace` is initialized after early boot,
+                            // and `entry` is an `INVALID` non-terminal (`index_shift > page_size_shift`)
+                            // slot under `self.aspace.lock`.
+                            let (res, page_table_paddr) =
+                                unsafe { self.alloc_and_install_page_table(entry, cursor) };
+                            if let Err(status) = res {
+                                return (Err(status), mapped);
+                            }
                             mapped += 1;
-
                             // Tell the consistency manager that we've mapped an inner node.
                             cm.as_mut().map_entry(cursor.vaddr(), false);
-
-                            ltracef!("pte {page_table:p}[{index}] = {pte:#x}\n");
-                            (page_table_paddr, pt_vaddr)
+                            ltracef!(
+                                "pte {page_table:p}[{index}] = {:#x}\n",
+                                page_table_paddr
+                                    | MMU_PTE_L012_DESCRIPTOR_TABLE
+                                    | MMU_PTE_ATTR_RES_SOFTWARE_AF
+                            );
+                            (page_table_paddr, paddr_to_pte_ptr(page_table_paddr))
                         }
                         MMU_PTE_L012_DESCRIPTOR_TABLE => {
                             // Similar to creating a page table, if we map a page lower down in
                             // this hierarchy it will start off as accessed, so set the accessed
                             // flag on the way down.
                             pte |= MMU_PTE_ATTR_RES_SOFTWARE_AF;
-                            update_pte(&table[index], pte, Ordering::Relaxed);
+                            update_pte(entry, pte, Ordering::Relaxed);
                             let page_table_paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
                             ltracef!("found page table {page_table_paddr:#x}\n");
                             (page_table_paddr, paddr_to_pte_ptr(page_table_paddr))
                         }
                         MMU_PTE_L012_DESCRIPTOR_BLOCK => {
+                            core::hint::cold_path();
                             return (Err(Status::ALREADY_EXISTS), mapped);
                         }
-                        _ => panic!("unexpected pte value {pte:x}"),
+                        _ => panic_unexpected_pte(pte),
                     };
                 debug_assert!(!next_page_table.is_null());
 
-                // SAFETY: `next_page_table` points to a valid child page table under `lock`.
+                // SAFETY: Caller guarantees `self.aspace` is initialized after early boot, and
+                // `next_page_table` points to a valid child page table under `self.aspace.lock`.
                 let (ret, lower_mapped) = unsafe {
                     self.map_page_table(
                         attrs,
@@ -1787,6 +1936,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     }
                 }
                 if let Err(err) = ret {
+                    core::hint::cold_path();
                     return (Err(err), mapped);
                 }
             } else {
@@ -1797,53 +1947,33 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     new_pte |= MMU_PTE_L3_DESCRIPTOR_PAGE;
                 }
 
-                let valid = is_pte_valid(pte);
-                if valid && existing_action == ExistingEntryAction::Error {
-                    return (Err(Status::ALREADY_EXISTS), mapped);
-                } else if valid && existing_action == ExistingEntryAction::Skip {
-                    // Empty case to simplify the other branches.
-                } else if valid
-                    && existing_action == ExistingEntryAction::Upgrade
-                    && (pte & MMU_PTE_OUTPUT_ADDR_MASK) == cursor.paddr()
-                {
-                    // Doing an upgrade of an existing entry where the output address is not
-                    // changing. This is just a protect, which we can skip if either nothing is
-                    // actually changing, or if we would potentially be reducing permissions.
-                    if !ro && new_pte != pte {
-                        update_pte(&table[index], new_pte, Ordering::Relaxed);
-                        cm.as_mut().flush_entry(cursor.vaddr(), true);
+                if is_pte_valid(pte) {
+                    if let Err(err) = Self::update_existing_leaf_pte(
+                        entry,
+                        pte,
+                        new_pte,
+                        ro,
+                        existing_action,
+                        block_size,
+                        cursor,
+                        cm.as_mut(),
+                    ) {
+                        return (Err(err), mapped);
                     }
                 } else {
-                    if !valid {
-                        // As we are going to transition an entry from INVALID->VALID we must count
-                        // this additional mapping. All other cases change VALID->VALID.
-                        mapped += 1;
-                    }
-                    // Either no current entry, or we need to upgrade the existing one, potentially
-                    // performing a break-before-make.
-                    if valid && !ro {
-                        // If the output address were not changing we would have hit the protect
-                        // case above, so if the new entry is not read only then we must perform
-                        // break-before-make before installing it. Failing to do this could result
-                        // in writes being temporarily lost due to the different output addresses
-                        // and so we must ignore the ALLOW_BBM flag.
-                        update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
-                        cm.as_mut().flush_entry(cursor.vaddr(), true);
-                        // Must force the flush to happen now before installing the new entry. This
-                        // will also ensure the page table entries we wrote will be visible before
-                        // we install it.
-                        cm.as_mut().flush();
-                    }
+                    // As we are going to transition an entry from INVALID->VALID we must count
+                    // this additional mapping. All other cases change VALID->VALID.
+                    mapped += 1;
                     ltracef!(
                         "pte {page_table:p}[{index}] = {pte:#x} (paddr {:#x})\n",
                         cursor.paddr()
                     );
-                    update_pte(&table[index], new_pte, Ordering::Relaxed);
+                    update_pte(entry, new_pte, Ordering::Relaxed);
 
                     // Tell the consistency manager we've mapped a new page.
                     cm.as_mut().map_entry(cursor.vaddr(), true);
+                    cursor.consume(block_size);
                 }
-                cursor.consume(block_size);
             }
 
             index += 1;
@@ -1853,7 +1983,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     }
 
     /// # Safety
-    /// `page_table` must point to a valid page table allocation protected by `self.aspace.lock`.
+    /// `self.aspace` must be initialized and `page_table` must point to a valid page table
+    /// allocation protected by `self.aspace.lock`.
     unsafe fn protect_page_table(
         &self,
         vaddr_in: usize,
@@ -1882,8 +2013,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // vaddr_rel and size must be page aligned
         debug_assert_eq!((vaddr_rel | size) & ((1usize << page_size_shift) - 1), 0);
 
-        // SAFETY: Caller guarantees `page_table` points to a valid page table under `lock`.
-        let table = unsafe { self.page_table_slice(page_table) };
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` points to a valid
+        // page table under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
 
         while size != 0 {
             let vaddr_rem = vaddr_rel & block_mask;
@@ -1903,7 +2035,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 {
                     return Err(Status::NOT_SUPPORTED);
                 }
-                // SAFETY: `page_table` and `index` name a valid block descriptor under `lock`.
+                // SAFETY: Caller guarantees `self.aspace` is initialized, and `page_table` and
+                // `index` name a valid block descriptor under `self.aspace.lock`.
                 unsafe {
                     self.split_large_page(vaddr, index_shift, index, page_table, cm.as_mut())?;
                 }
@@ -1917,7 +2050,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 let next_page_table = paddr_to_pte_ptr(page_table_paddr);
 
                 // Recurse a level.
-                // SAFETY: `next_page_table` points to a valid child page table under `lock`.
+                // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table`
+                // points to a valid child page table under `self.aspace.lock`.
                 unsafe {
                     self.protect_page_table(
                         vaddr,
@@ -1949,7 +2083,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     }
 
     /// # Safety
-    /// `page_table` must point to a valid page table allocation protected by `self.aspace.lock`.
+    /// `self.aspace` must be initialized and `page_table` must point to a valid page table
+    /// allocation protected by `self.aspace.lock`.
     unsafe fn harvest_accessed_page_table(
         &self,
         entry_limit: &mut usize,
@@ -1992,8 +2127,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 
         let table_page = pmm::paddr_to_vm_page(physmap_to_paddr(VAddr(page_table.addr())))
             .expect("page table physmap address must have VmPage");
-        // SAFETY: Caller guarantees `page_table` points to a valid page table under `lock`.
-        let table = unsafe { self.page_table_slice(page_table) };
+        // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` points to a valid
+        // page table under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
 
         while size > 0 && *entry_limit > 0 {
             let _trace = crate::ktrace_rs::begin_scope_cond!(
@@ -2036,7 +2172,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 let should_recurse = (pte & MMU_PTE_ATTR_RES_SOFTWARE_AF) != 0;
                 let mut lower_page: Option<VmPagePtr> = None;
                 if should_recurse {
-                    // SAFETY: `next_page_table` is a valid child page table under `lock`.
+                    // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table`
+                    // is a valid child page table under `self.aspace.lock`.
                     chunk_size = unsafe {
                         self.harvest_accessed_page_table(
                             entry_limit,
@@ -2090,7 +2227,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     // range we have already processed, which by definition must have been valid.
                     debug_assert!(ok);
 
-                    // SAFETY: `next_page_table` points to a valid child page table under `lock`.
+                    // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table`
+                    // points to a valid child page table under `self.aspace.lock`.
                     let (result, lower_unmapped) = unsafe {
                         self.unmap_page_table(
                             &mut unmap_cursor,
@@ -2199,7 +2337,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let top_index_shift = self.aspace.top_index_shift.load(Ordering::Relaxed);
         let tt_virt = self.aspace.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
-        // SAFETY: `tt_virt` is non-null and protected by `self.aspace.lock`.
+        // SAFETY: `tt_virt` is non-null so `self.aspace` is initialized and protected by
+        // `self.aspace.lock`.
         unsafe {
             self.protect_page_table(
                 vaddr,
@@ -2233,8 +2372,10 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         loop {
             let index = vaddr_rem >> index_shift;
             vaddr_rem -= index << index_shift;
-            // SAFETY: `page_table` points to a valid page table under `self.aspace.lock`.
-            let table = unsafe { self.page_table_slice(page_table) };
+            // SAFETY: `tt_virt` is non-null so `self.aspace` was initialized (`page_size_shift` is
+            // the granule shift), and `page_table` points to a valid page table under
+            // `self.aspace.lock`.
+            let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
             let pte = load_pte(&table[index], Ordering::Relaxed);
             let descriptor_type = pte & MMU_PTE_DESCRIPTOR_MASK;
             let pte_addr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
@@ -2245,7 +2386,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             );
 
             if (pte & MMU_PTE_VALID) == 0 {
-                assert_eq!(pte, 0, "invalid pte should be zero {pte:#x}\n");
+                if pte != 0 {
+                    panic_nonzero_invalid_pte(pte);
+                }
                 return Err(Status::NOT_FOUND);
             }
 
@@ -2261,11 +2404,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 return Ok((paddr, mmu_flags));
             }
 
-            assert!(
-                index_shift > page_size_shift && descriptor_type == MMU_PTE_L012_DESCRIPTOR_TABLE,
-                "index_shift {index_shift}, page_size_shift {page_size_shift}, \
-                 descriptor_type {descriptor_type:#x}"
-            );
+            if index_shift <= page_size_shift || descriptor_type != MMU_PTE_L012_DESCRIPTOR_TABLE {
+                panic_invalid_query_table_pte(index_shift, page_size_shift, descriptor_type);
+            }
 
             page_table = paddr_to_pte_ptr(pte_addr);
             index_shift -= page_size_shift - 3;
@@ -2281,7 +2422,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let top_index_shift = self.aspace.top_index_shift.load(Ordering::Relaxed);
         // Check to see if the top level page table is empty. If not the user didn't
         // properly unmap everything before destroying the aspace.
-        // SAFETY: `tt_virt` is non-null and protected by `self.aspace.lock`.
+        // SAFETY: `tt_virt` is non-null so `self.aspace` is initialized and protected by
+        // `self.aspace.lock`.
         let index = unsafe { self.first_used_page_table_entry(tt_virt) };
         // Restricted aspaces share their top level page with their unified aspace, which maintains
         // shared mappings after base + size. Ignore those mappings when checking emptiness.
@@ -2297,9 +2439,14 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 Ok((pt, va, p)) => (zx_status::sys::ZX_OK, pt, va, p),
                 Err((st, pt, va, p)) => (st.into_raw(), pt, va, p),
             };
-            // SAFETY: `tt_virt` is non-null and `index` is within the page table bounds.
-            let top_entry =
-                load_pte(&unsafe { self.page_table_slice(tt_virt) }[index], Ordering::Relaxed);
+            let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
+            // SAFETY: `tt_virt` is non-null so `self.aspace` was initialized (`page_size_shift` is
+            // the granule shift), and `tt_virt` is a valid top-level page table allocation under
+            // `self.aspace.lock`.
+            let top_entry = load_pte(
+                &unsafe { self.page_table_slice(tt_virt, page_size_shift) }[index],
+                Ordering::Relaxed,
+            );
             panic!(
                 "top level page table still in use! aspace {:p} pt_pages {} tt_virt {:p} \
                  index {} entry {:x}. Leaf query status {} pt_addr {} vaddr {} entry {:x}\n",
@@ -2342,9 +2489,10 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let mut index_shift = self.aspace.top_index_shift.load(Ordering::Relaxed);
         let mut vaddr: usize = 0;
         loop {
-            // SAFETY: `page_table` points to a valid page table in physmap protected by
-            // `self.aspace.lock`.
-            let table = unsafe { self.page_table_slice(page_table) };
+            // SAFETY: `tt_virt` is non-null so `self.aspace` was initialized (`page_size_shift` is
+            // the granule shift), and `page_table` points to a valid page table in the physmap
+            // protected by `self.aspace.lock`.
+            let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
             let mut found: Option<(usize, u64)> = None;
             // Walk the page table until we find an entry.
             for (index, entry) in table.iter().enumerate().take(count) {
@@ -2502,8 +2650,8 @@ impl ArmArchVmAspace {
     }
 
     /// # Safety
-    /// Caller must hold `reader` keeping `page_table` and any reachable child page tables live for
-    /// the duration of the walk.
+    /// `self` must be initialized, and caller must hold `reader` keeping `page_table` and any
+    /// reachable child page tables live for the duration of the walk.
     unsafe fn mark_accessed_page_table(
         &self,
         reader: &AutoSimpleGenerationalReader<'_>,
@@ -2522,7 +2670,8 @@ impl ArmArchVmAspace {
         // vaddr_rel and size must be page aligned
         debug_assert_eq!((vaddr_rel | size) & ((1usize << page_size_shift) - 1), 0);
 
-        // SAFETY: Caller holds `reader` ensuring `page_table` stays valid across the walk.
+        // SAFETY: Caller guarantees `self` is initialized (`page_size_shift` is the granule shift)
+        // and holds `reader` ensuring `page_table` stays valid across the walk.
         let table = unsafe { rcu_page_table_slice(reader, page_table, page_size_shift) };
 
         while size != 0 {
@@ -2559,8 +2708,8 @@ impl ArmArchVmAspace {
                 let next_page_table: *const Pte = core::ptr::with_exposed_provenance(
                     paddr_to_physmap(PAddr(page_table_paddr as usize)).0,
                 );
-                // SAFETY: Load-acquire synchronized with table installation; `reader` keeps it
-                // live.
+                // SAFETY: Caller guarantees `self` is initialized, load-acquire synchronized with
+                // table installation, and `reader` keeps it live.
                 unsafe {
                     self.mark_accessed_page_table(
                         reader,
@@ -2626,9 +2775,9 @@ impl ArmArchVmAspace {
     /// Maps `count` contiguous physical pages starting at `paddr` to `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace`, and mapping
-    /// `[paddr, paddr + count * page::SIZE)` at `vaddr` with `mmu_flags` must preserve memory
-    /// safety and valid physical page ownership without aliasing active kernel mappings.
+    /// `self` must be an initialized `ArmArchVmAspace` (after early-boot `zva_size` setup), and
+    /// mapping `[paddr, paddr + count * page::SIZE)` at `vaddr` with `mmu_flags` must preserve
+    /// memory safety and valid physical page ownership without aliasing active kernel mappings.
     pub(super) unsafe fn map_contiguous(
         &self,
         vaddr: usize,
@@ -2706,7 +2855,8 @@ impl ArmArchVmAspace {
             let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
             let tt_virt = self.tt_virt.load(Ordering::Relaxed);
             assert!(!tt_virt.is_null());
-            // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+            // SAFETY: Caller guarantees `self` is initialized after early boot, and `tt_virt` is
+            // non-null and protected by `self.lock`.
             let (status, lower_mapped) = unsafe {
                 locked.map_page_table(
                     attrs,
@@ -2729,7 +2879,8 @@ impl ArmArchVmAspace {
             if let Err(err) = status {
                 let mut unmap_cursor = cursor.processed_range();
                 if unmap_cursor.size() > 0 {
-                    // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+                    // SAFETY: Caller guarantees `self` is initialized, and `tt_virt` is non-null
+                    // and protected by `self.lock`.
                     let (unmap_status, unmapped) = unsafe {
                         locked.unmap_page_table(
                             &mut unmap_cursor,
@@ -2764,9 +2915,10 @@ impl ArmArchVmAspace {
     /// Maps physical pages in `phys` starting at `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace`, and mapping `phys` at `vaddr` with
-    /// `mmu_flags` and `existing_action` must preserve memory safety and valid physical page
-    /// ownership without invalidating or aliasing active kernel mappings.
+    /// `self` must be an initialized `ArmArchVmAspace` (after early-boot `zva_size` setup), and
+    /// mapping `phys` at `vaddr` with `mmu_flags` and `existing_action` must preserve memory
+    /// safety and valid physical page ownership without invalidating or aliasing active kernel
+    /// mappings.
     pub(super) unsafe fn map(
         &self,
         vaddr: usize,
@@ -2845,7 +2997,8 @@ impl ArmArchVmAspace {
             let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
             let tt_virt = self.tt_virt.load(Ordering::Relaxed);
             assert!(!tt_virt.is_null());
-            // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+            // SAFETY: Caller guarantees `self` is initialized after early boot, and `tt_virt` is
+            // non-null and protected by `self.lock`.
             let (status, lower_mapped) = unsafe {
                 locked.map_page_table(
                     attrs,
@@ -2868,7 +3021,8 @@ impl ArmArchVmAspace {
             if let Err(err) = status {
                 let mut unmap_cursor = cursor.processed_range();
                 if unmap_cursor.size() > 0 {
-                    // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+                    // SAFETY: Caller guarantees `self` is initialized, and `tt_virt` is non-null
+                    // and protected by `self.lock`.
                     let (unmap_status, unmapped) = unsafe {
                         locked.unmap_page_table(
                             &mut unmap_cursor,
@@ -2942,7 +3096,8 @@ impl ArmArchVmAspace {
         let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
         let tt_virt = self.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
-        // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+        // SAFETY: Caller guarantees `self` is initialized, and `tt_virt` is non-null and protected
+        // by `self.lock`.
         let (ret, lower_unmapped) = unsafe {
             locked.unmap_page_table(
                 &mut cursor,
@@ -3120,7 +3275,8 @@ impl ArmArchVmAspace {
             let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
             let tt_virt = self.tt_virt.load(Ordering::Relaxed);
             assert!(!tt_virt.is_null());
-            // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
+            // SAFETY: Caller guarantees `self` is initialized, and `tt_virt` is non-null and
+            // protected by `self.lock`.
             let harvested_size = unsafe {
                 locked.harvest_accessed_page_table(
                     &mut entry_limit,
@@ -3191,7 +3347,8 @@ impl ArmArchVmAspace {
         let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
         let tt_virt = self.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
-        // SAFETY: `reader` keeps all reachable page tables alive while walking from `tt_virt`.
+        // SAFETY: Caller guarantees `self` is initialized, and `reader` keeps all reachable page
+        // tables alive while walking from `tt_virt`.
         unsafe {
             self.mark_accessed_page_table(
                 &reader,
@@ -3356,10 +3513,12 @@ impl ArmArchVmAspace {
         // Prepopulate the portion of the top level page table spanned by this aspace by allocating
         // the necessary second level entries.
         let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
+        let page_size_shift = self.page_size_shift.load(Ordering::Relaxed);
         let tt_virt = self.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
-        // SAFETY: `tt_virt` was initialized in `self.init()` and is protected by `self.lock`.
-        let top_table = unsafe { locked.page_table_slice(tt_virt) };
+        // SAFETY: `self.init()` initialized `page_size_shift` and `tt_virt`, and `tt_virt` is
+        // protected by `self.lock`.
+        let top_table = unsafe { locked.page_table_slice(tt_virt, page_size_shift) };
 
         let start = self.base >> top_index_shift;
         let end = (self.base + (self.size - 1)) >> top_index_shift;
@@ -3476,8 +3635,12 @@ impl ArmArchVmAspace {
             debug_assert!(!restricted.is_unified());
             {
                 let r_locked = LockedAspace::new(restricted, &a);
-                // SAFETY: `r_tt_virt` is non-null and protected by `restricted.lock`.
-                let r_table = unsafe { r_locked.page_table_slice(r_tt_virt) };
+                let r_page_size_shift = restricted.page_size_shift.load(Ordering::Relaxed);
+                debug_assert_eq!(r_page_size_shift, page_size_shift);
+                // SAFETY: `restricted` was initialized via `init_restricted()` (`r_page_size_shift`
+                // is the granule shift), and `r_tt_virt` is non-null and protected by
+                // `restricted.lock`.
+                let r_table = unsafe { r_locked.page_table_slice(r_tt_virt, r_page_size_shift) };
                 for entry in &r_table[restricted_start..=restricted_end] {
                     debug_assert_eq!(
                         load_pte(entry, Ordering::Relaxed) & MMU_PTE_DESCRIPTOR_MASK,
@@ -3499,11 +3662,15 @@ impl ArmArchVmAspace {
             debug_assert!(!restricted.is_unified());
             {
                 let s_locked = LockedAspace::new(shared, &a);
-                // SAFETY: `s_tt_virt` is non-null and protected by `shared.lock`.
-                let s_table = unsafe { s_locked.page_table_slice(s_tt_virt) };
+                let s_page_size_shift = shared.page_size_shift.load(Ordering::Relaxed);
+                debug_assert_eq!(s_page_size_shift, page_size_shift);
+                // SAFETY: `shared` was initialized via `init_shared()` (`s_page_size_shift` is the
+                // granule shift), and `s_tt_virt` is non-null and protected by `shared.lock`.
+                let s_table = unsafe { s_locked.page_table_slice(s_tt_virt, s_page_size_shift) };
                 let pt_len = 1usize << (page_size_shift - 3);
-                // SAFETY: `u_tt_virt` is non-null and `shared_start..=shared_end` is disjoint from
-                // the restricted half and owned exclusively by `self` during `init_unified`.
+                // SAFETY: `u_tt_virt` is non-null, `page_size_shift` was initialized to
+                // `MMU_USER_PAGE_SIZE_SHIFT`, and `shared_start..=shared_end` is disjoint from the
+                // restricted half and owned exclusively by `self` during `init_unified`.
                 let u_table = unsafe { core::slice::from_raw_parts(u_tt_virt, pt_len) };
                 for i in shared_start..=shared_end {
                     let shared_pte = load_pte(&s_table[i], Ordering::Relaxed);
@@ -3557,8 +3724,10 @@ impl ArmArchVmAspace {
         // referenced by other page tables because we expect those page tables to have been
         // destroyed before this one.
         if self.is_shared() {
-            // SAFETY: `tt_virt` is non-null and protected by `self.lock`.
-            let top_table = unsafe { locked.page_table_slice(tt_virt) };
+            let page_size_shift = self.page_size_shift.load(Ordering::Relaxed);
+            // SAFETY: `tt_virt` is non-null so `self` was initialized (`page_size_shift` is the
+            // granule shift), and `tt_virt` is protected by `self.lock`.
+            let top_table = unsafe { locked.page_table_slice(tt_virt, page_size_shift) };
             let start = self.base >> top_index_shift;
             let end = (self.base + (self.size - 1)) >> top_index_shift;
             for entry in &top_table[start..=end] {
