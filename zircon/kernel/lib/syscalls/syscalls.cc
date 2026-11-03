@@ -27,6 +27,9 @@
 
 #define LOCAL_TRACE 0
 
+extern "C" zx_status_t rust_sys_invalid_syscall(uint64_t num, uint64_t pc,
+                                                uintptr_t vdso_code_address);
+
 // Main syscall dispatch routine. For every syscall in the system stamp out a separate
 // wrapper_<name of syscall> routine using the do_syscall inline function instantiated
 // from an a header generated from an external tool.
@@ -56,13 +59,6 @@ SyscallNameRefEntry kSyscallNameRefs[] = {
 #ifdef __clang__
 #pragma GCC diagnostic pop
 #endif
-
-__NO_INLINE int sys_invalid_syscall(uint64_t num, uint64_t pc, uintptr_t vdso_code_address) {
-  LTRACEF("invalid syscall %lu from PC %#lx vDSO code %#lx\n", num, pc, vdso_code_address);
-  Thread::Current::SignalPolicyException(ZX_EXCP_POLICY_CODE_BAD_SYSCALL,
-                                         static_cast<uint32_t>(num));
-  return ZX_ERR_BAD_SYSCALL;
-}
 
 inline fxt::StringRef<fxt::RefType::kId> syscall_name_ref(uint64_t syscall_num) {
   if (syscall_num < ktl::size(kSyscallNameRefs)) {
@@ -123,7 +119,7 @@ inline syscall_result do_syscall(uint64_t syscall_num, uint64_t pc, bool (*valid
   // otherwise call through to the invalid syscall handler
   uint64_t ret;
   if (unlikely(!valid_pc(pc - vdso_code_address))) {
-    ret = sys_invalid_syscall(syscall_num, pc, vdso_code_address);
+    ret = rust_sys_invalid_syscall(syscall_num, pc, vdso_code_address);
   } else {
     // Per syscall inlined routine to marshall args appropriately
     ret = make_call();
