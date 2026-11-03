@@ -41,6 +41,7 @@ idk_cc_shared_library_zx(
     visibility = [
         "//src/lib/trace/rust:__pkg__",
         "//src/storage/lib/vfs/rust:__pkg__",
+        "//zircon/system/ulib/perftest:__pkg__",
         "//zircon/system/ulib/trace:__pkg__",
         "//zircon/system/ulib/trace-provider:__pkg__",
     ],
