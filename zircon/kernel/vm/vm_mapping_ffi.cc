@@ -7,6 +7,7 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
+#include <ktl/memory.h>
 #include <ktl/tuple.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
@@ -46,10 +47,6 @@ FFI_ALWAYS_INLINE void cpp_vm_mapping_destruct(VmMapping* mapping) { mapping->~V
 FFI_ALWAYS_INLINE void* cpp_vm_mapping_state(VmMapping* mapping) {
   return &mapping->opaque_storage_;
 }
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base,
-                                                         size_t size) {
-  return mapping->DebugUnmap(base, size);
-}
 FFI_ALWAYS_INLINE VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges(
     VmMapping* mapping) TA_NO_THREAD_SAFETY_ANALYSIS {
   return &mapping->rest_protection_ranges_;
@@ -58,12 +55,27 @@ FFI_ALWAYS_INLINE const VmMappingProtectionRanges* cpp_vm_mapping_rest_protectio
     const VmMapping* mapping) TA_NO_THREAD_SAFETY_ANALYSIS {
   return &mapping->rest_protection_ranges_;
 }
+static_assert(sizeof(ffi::Uninitialized<VmMappingProtectionRanges>) ==
+              sizeof(VmMappingProtectionRanges));
+static_assert(alignof(ffi::Uninitialized<VmMappingProtectionRanges>) ==
+              alignof(VmMappingProtectionRanges));
+FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_construct(
+    ffi::Uninitialized<VmMappingProtectionRanges>* ranges) {
+  ranges->Initialize();
+}
+FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_destroy(VmMappingProtectionRanges* ranges) {
+  ktl::destroy_at(ranges);
+}
 FFI_ALWAYS_INLINE bool cpp_vm_mapping_protection_ranges_is_empty(
     const VmMappingProtectionRanges* ranges) {
   return ranges->is_empty();
 }
 FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_clear(VmMappingProtectionRanges* ranges) {
   ranges->clear();
+}
+FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_move_assign(
+    VmMappingProtectionRanges* ranges, VmMappingProtectionRanges* other) {
+  *ranges = ktl::move(*other);
 }
 FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_begin(
     const VmMappingProtectionRanges* ranges,

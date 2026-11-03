@@ -743,6 +743,9 @@ zx_status_t cpp_vm_address_region_subregions_insert_region(VmAddressRegion* vmar
 size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar);
 void cpp_vm_address_region_subregions_remove_region(VmAddressRegion* vmar,
                                                     VmAddressRegionOrMapping* region);
+void cpp_vm_address_region_subregions_replace_region(VmAddressRegion* vmar,
+                                                     VmAddressRegionOrMapping* prev,
+                                                     VmAddressRegionOrMapping* region);
 bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegion* vmar);
 VmAddressRegionOrMapping* cpp_vm_address_region_subregions_front(VmAddressRegion* vmar);
 void cpp_vm_address_region_subregions_for_each(const VmAddressRegion* vmar,
@@ -870,6 +873,9 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
                                                                        VmAddressRegionOrMapping*);
   friend void ::cpp_vm_address_region_subregions_remove_region(VmAddressRegion*,
                                                                VmAddressRegionOrMapping*);
+  friend void ::cpp_vm_address_region_subregions_replace_region(VmAddressRegion*,
+                                                                VmAddressRegionOrMapping*,
+                                                                VmAddressRegionOrMapping*);
   friend size_t(::cpp_vm_address_region_subregions_size_slow)(const VmAddressRegion*);
   friend bool ::cpp_vm_address_region_subregions_is_empty(const VmAddressRegion*);
   friend VmAddressRegionOrMapping* ::cpp_vm_address_region_subregions_front(VmAddressRegion*);
@@ -1010,11 +1016,7 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   AttributionCounts GetAttributedMemory() const;
 
   // Unlocked convenience wrapper of UnmapLocked for testing.
-  zx_status_t DebugUnmap(vaddr_t base, size_t size) TA_EXCL(lock()) {
-    Guard<CriticalMutex> region_guard{region_lock()};
-    Guard<CriticalMutex> guard{lock()};
-    return UnmapLocked(base, size);
-  }
+  zx_status_t DebugUnmap(vaddr_t base, size_t size) TA_EXCL(lock());
 
   // Unlocked convenience wrapper of ProtectLocked for testing.
   zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
@@ -1227,14 +1229,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   zx_status_t ProtectLocked(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_REQ(lock());
 
-  // Copies protection ranges for the given sub-range into |out_first_flags| and |out_ranges|.
-  // The sub-range [base, base + size) must be within [base(), base() + size()).
-  // Assumes size != 0, this mapping is alive, and out_ranges is empty.
-  zx_status_t CopyProtectionRangesLocked(vaddr_t base, size_t size,
-                                         arch_mmu_flags_t* out_first_flags,
-                                         btree::BTree<vaddr_t, arch_mmu_flags_t>* out_ranges) const
-      TA_REQ(lock()) TA_NO_THREAD_SAFETY_ANALYSIS;
-
   // Merges a copy of the protection ranges of |right| into this mapping.
   // Assumes |right| is immediately to the right of this mapping.
   zx_status_t MergeProtectionRangesLocked(const VmMapping& right) TA_REQ(lock())
@@ -1242,11 +1236,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
 
   // Removes any protection range transitions within the range [base, end).
   void ClearProtectionRangeTransitionsLocked(vaddr_t base, vaddr_t end) TA_REQ(lock())
-      TA_REQ(object_locked()->lock());
-
-  // Removes all protection range transitions at or below |split_addr|, returning the flags
-  // that are active at |split_addr|.
-  arch_mmu_flags_t RemoveAfterSplitLocked(vaddr_t split_addr) TA_REQ(lock())
       TA_REQ(object_locked()->lock());
 
   AttributionCounts GetAttributedMemoryLocked(Guard<CriticalMutex>& guard) const TA_REQ(lock());
@@ -1267,18 +1256,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   // priority assuming the object has not been |Activate|'d yet.
   template <bool SplitOnUnmap = false>
   void SetMemoryPriorityDefaultLockedObject() TA_REQ(lock()) TA_REQ(object_locked()->lock());
-
-  // Marks the address region as high priority. Only call this method if the mapped
-  // VmObject is already high priority (for example if you have already called
-  // SetMemoryPriorityLocked on a child).
-  //
-  // You may call this method with the object lock, in contrast to SetMemoryPriorityLocked.
-  //
-  // When called with SetMemoryPriorityLockedObject</*SplitOnUnmap=*/true>, we set the memory
-  // priority assuming the object has not been |Activate|'d yet.
-  template <bool SplitOnUnmap = false>
-  void SetMemoryPriorityHighAlreadyPositiveLockedObject() TA_REQ(lock())
-      TA_REQ(object_locked()->lock());
 
   // Fully locked version of Activate that can additionally control whether the region is installed
   // into the parent subregion list and vmo mapping list or not. This control exists to facilitate
@@ -1370,8 +1347,6 @@ void rust_vm_mapping_set_mem_priority_locked_split(VmMapping* mapping,
                                                    VmAddressRegion::MemoryPriority priority);
 void rust_vm_mapping_set_mem_priority_default_locked_object(VmMapping* mapping);
 void rust_vm_mapping_set_mem_priority_default_locked_object_split(VmMapping* mapping);
-void rust_vm_mapping_set_mem_priority_high_already_positive_locked_object(VmMapping* mapping);
-void rust_vm_mapping_set_mem_priority_high_already_positive_locked_object_split(VmMapping* mapping);
 void rust_vm_mapping_activate_no_insert_locked(VmMapping* mapping);
 zx_status_t rust_vm_mapping_destroy_locked_object(VmMapping* mapping, VmMapping::DestroyUnmap unmap,
                                                   VmMapping::DestroyRemoveFromParent remove_region);
@@ -1393,15 +1368,12 @@ void rust_vm_mapping_aspace_remove_write_locked_object(const VmMapping* mapping,
                                                        uint64_t len);
 void rust_vm_mapping_aspace_debug_unpin_locked_object(const VmMapping* mapping, uint64_t offset,
                                                       uint64_t len);
-zx_status_t rust_vm_mapping_copy_protection_ranges_locked(const VmMapping* mapping, vaddr_t base,
-                                                          size_t size,
-                                                          arch_mmu_flags_t* out_first_flags,
-                                                          VmMappingProtectionRanges* out_ranges);
+zx_status_t rust_vm_mapping_unmap_locked(VmMapping* mapping, vaddr_t base, size_t size);
+zx_status_t rust_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t size);
 zx_status_t rust_vm_mapping_merge_protection_ranges_locked(VmMapping* mapping,
                                                            const VmMapping* right);
 void rust_vm_mapping_clear_protection_range_transitions_locked(VmMapping* mapping, vaddr_t base,
                                                                vaddr_t end);
-arch_mmu_flags_t rust_vm_mapping_remove_after_split_locked(VmMapping* mapping, vaddr_t split_addr);
 }
 
 inline void VmMapping::AssertCanary() const { rust_vm_mapping_assert_canary(this); }
@@ -1464,20 +1436,17 @@ inline void VmMapping::AspaceRemoveWriteLockedObject(uint64_t offset, uint64_t l
 inline void VmMapping::AspaceDebugUnpinLockedObject(uint64_t offset, uint64_t len) const {
   rust_vm_mapping_aspace_debug_unpin_locked_object(this, offset, len);
 }
-inline zx_status_t VmMapping::CopyProtectionRangesLocked(
-    vaddr_t base, size_t size, arch_mmu_flags_t* out_first_flags,
-    btree::BTree<vaddr_t, arch_mmu_flags_t>* out_ranges) const {
-  return rust_vm_mapping_copy_protection_ranges_locked(this, base, size, out_first_flags,
-                                                       out_ranges);
+inline zx_status_t VmMapping::UnmapLocked(vaddr_t base, size_t size) {
+  return rust_vm_mapping_unmap_locked(this, base, size);
+}
+inline zx_status_t VmMapping::DebugUnmap(vaddr_t base, size_t size) {
+  return rust_vm_mapping_debug_unmap(this, base, size);
 }
 inline zx_status_t VmMapping::MergeProtectionRangesLocked(const VmMapping& right) {
   return rust_vm_mapping_merge_protection_ranges_locked(this, &right);
 }
 inline void VmMapping::ClearProtectionRangeTransitionsLocked(vaddr_t base, vaddr_t end) {
   rust_vm_mapping_clear_protection_range_transitions_locked(this, base, end);
-}
-inline arch_mmu_flags_t VmMapping::RemoveAfterSplitLocked(vaddr_t split_addr) {
-  return rust_vm_mapping_remove_after_split_locked(this, split_addr);
 }
 
 // Interface for walking a VmAspace-rooted VmAddressRegion/VmMapping tree.

@@ -101,11 +101,15 @@ void cpp_vm_mapping_construct_with_ranges(ffi::Uninitialized<VmMapping>* slot,
                                           VmMappingProtectionRanges* ranges, bool mergeable);
 void cpp_vm_mapping_destruct(VmMapping* mapping);
 void* cpp_vm_mapping_state(VmMapping* mapping);
-zx_status_t cpp_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t size);
 zx_status_t cpp_vm_mapping_force_writable(VmMapping* mapping, VmMapping** out_mapping);
 void cpp_vm_mapping_mark_mergeable(VmMapping* mapping);
+void cpp_vm_mapping_protection_ranges_construct(
+    ffi::Uninitialized<VmMappingProtectionRanges>* ranges);
+void cpp_vm_mapping_protection_ranges_destroy(VmMappingProtectionRanges* ranges);
 bool cpp_vm_mapping_protection_ranges_is_empty(const VmMappingProtectionRanges* ranges);
 void cpp_vm_mapping_protection_ranges_clear(VmMappingProtectionRanges* ranges);
+void cpp_vm_mapping_protection_ranges_move_assign(VmMappingProtectionRanges* ranges,
+                                                  VmMappingProtectionRanges* other);
 void cpp_vm_mapping_protection_ranges_begin(
     const VmMappingProtectionRanges* ranges,
     ffi::Uninitialized<VmMappingProtectionRangesCursor>* out_cursor);

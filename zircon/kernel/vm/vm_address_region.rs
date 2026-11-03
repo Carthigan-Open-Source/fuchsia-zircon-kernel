@@ -1290,6 +1290,35 @@ pub(super) mod region_list {
         }
     }
 
+    /// Replaces the target region with a new region at the same address. Unlike insertion this
+    /// cannot fail.
+    ///
+    /// # Safety
+    ///
+    /// `prev` is a child of `vmar` and is kept alive by another owning reference for the duration
+    /// of the call, and `region` has the same base as `prev` and does not overlap with any other
+    /// child of `vmar`.
+    #[inline]
+    pub(in crate::vm) unsafe fn replace_region(
+        vmar: &VmAddressRegion,
+        _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        prev: &VmAddressRegionOrMapping,
+        region: &VmAddressRegionOrMapping,
+    ) {
+        // SAFETY: `vmar` and `region` are live, `prev` is a child of `vmar` that is kept alive by
+        // another owning reference for the duration of the call, `region` has the same base as
+        // `prev` and does not overlap with any other child of `vmar`, and the region and aspace
+        // locks are held.
+        unsafe {
+            bindings::cpp_vm_address_region_subregions_replace_region(
+                vmar.as_ffi_ptr(),
+                prev.raw.get(),
+                region.raw.get(),
+            )
+        }
+    }
+
     /// Returns whether the region list is empty.
     #[inline]
     pub(in crate::vm) fn is_empty(

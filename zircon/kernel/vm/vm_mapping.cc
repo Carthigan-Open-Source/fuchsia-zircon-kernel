@@ -7,7 +7,6 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <lib/counters.h>
-#include <lib/page/size.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
@@ -81,173 +80,6 @@ VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
 
   Guard<CriticalMutex> guard{lock()};
   return GetAttributedMemoryLocked(guard);
-}
-
-zx_status_t VmMapping::UnmapLocked(vaddr_t base, size_t size) {
-  AssertCanary();
-  DEBUG_ASSERT(size != 0 && IsPageRounded(size) && IsPageRounded(base));
-  DEBUG_ASSERT(base >= this->base() && base - this->base() < this->size());
-  DEBUG_ASSERT(this->size() - (base - this->base()) >= size);
-  DEBUG_ASSERT(parent_locked());
-
-  // Take a ref to ourselves in case we drop the last one when removing from our parent.
-  fbl::RefPtr<VmMapping> self(this);
-
-  if (state_locked() != LifeCycleState::ALIVE) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  AssertHeld(parent_locked()->lock_ref());
-  AssertHeld(parent_locked()->region_lock_ref());
-
-  // Should never be unmapping everything, otherwise should destroy.
-  DEBUG_ASSERT(base != this->base() || size != this->size());
-
-  LTRACEF("%p\n", this);
-
-  // First create any new mapping. One or two might be required depending on whether unmapping from
-  // an end or the middle.
-  fbl::RefPtr<VmMapping> left, right;
-  if (this->base() != base) {
-    fbl::RefPtr<VmObject> vmo = object_locked();
-    // Insert empty protection ranges for now as we will transform the existing protection_ranges_
-    // tree into the target.
-    btree::BTree<vaddr_t, arch_mmu_flags_t> left_prot_ranges;
-    left = fbl::ImportFromRawPtr(rust_vm_mapping_create_with_ranges(
-        parent_locked(), private_clone(), this->base(), base - this->base(), flags(),
-        fbl::ExportToRawPtr(&vmo), object_offset(), 0, &left_prot_ranges, Mergeable::YES));
-    if (!left) {
-      return ZX_ERR_NO_MEMORY;
-      AssertHeld(parent_locked()->region_lock_ref());
-    }
-  }
-  if (base + size != this->base() + this->size()) {
-    // If we also have a left mapping then we need to build a copy of the subset of the protection
-    // ranges for this right mapping. We do this first here as this might need to allocate and can
-    // fail.
-    arch_mmu_flags_t right_first_mmu_flags = 0;
-    btree::BTree<vaddr_t, arch_mmu_flags_t> right_prot_ranges;
-    const vaddr_t offset = base + size - this->base();
-    if (left) {
-      zx_status_t status = CopyProtectionRangesLocked(base + size, this->size() - offset,
-                                                      &right_first_mmu_flags, &right_prot_ranges);
-      if (status != ZX_OK) {
-        return status;
-      }
-    }
-    fbl::RefPtr<VmObject> vmo = object_locked();
-    right = fbl::ImportFromRawPtr(rust_vm_mapping_create_with_ranges(
-        parent_locked(), private_clone(), this->base() + offset, this->size() - offset, flags(),
-        fbl::ExportToRawPtr(&vmo), object_offset() + offset, right_first_mmu_flags,
-        &right_prot_ranges, Mergeable::YES));
-    if (!right) {
-      return ZX_ERR_NO_MEMORY;
-    }
-  }
-
-  // Grab the lock for the vmo. This is acquired here so that it is held continuously over both the
-  // architectural unmap and removing the current mapping from the VMO.
-  DEBUG_ASSERT(object_locked());
-  Guard<CriticalMutex> guard{object_locked()->lock()};
-
-  // With the object allocations done the last action that could fail is insertion into the
-  // subregions_ list and object mapping list. Notionally we want to remove the old mapping, then
-  // install our new mapping(s), but if our installation fails then we cannot necessarily rollback
-  // and install the old mapping. To work around this we instead first install any right mapping,
-  // which could fail and then if there is a left mapping replace the current mapping, which cannot
-  // fail. This approach has the result of temporarily causing the subregions_ list to have an
-  // overlapping entry and for the parent to have unactivated mappings, however we hold both the
-  // main and subregion lock over the entire operation, and so this is never visible. Similarly we
-  // hold the object lock over the entire manipulation of mappings, and so the mappings being added
-  // before being in the alive state is never visible.
-  if (right) {
-    zx_status_t status = parent_locked()->subregions_.InsertRegion(
-        fbl::RefPtr<VmAddressRegionOrMapping>(right.get()));
-    if (status != ZX_OK) {
-      return status;
-    }
-    status = object_locked()->AddMappingLocked(right.get());
-    if (status != ZX_OK) {
-      parent_locked()->subregions_.RemoveRegion(right.get());
-      return status;
-    }
-  }
-  if (left) {
-    zx_status_t status = object_locked()->AddMappingLocked(left.get());
-    if (status != ZX_OK) {
-      if (right) {
-        object_locked()->RemoveMappingLocked(right.get());
-        parent_locked()->subregions_.RemoveRegion(right.get());
-      }
-      return status;
-    }
-    // Replace can never fail as it does not need to allocate.
-    parent_locked()->subregions_.ReplaceRegion(this,
-                                               fbl::RefPtr<VmAddressRegionOrMapping>(left.get()));
-  } else {
-    parent_locked()->subregions_.RemoveRegion(this);
-  }
-
-  zx_status_t status =
-      aspace()->arch_aspace().Unmap(base, size / kPageSize, aspace()->EnlargeArchUnmap());
-  ASSERT(status == ZX_OK);
-
-  const MemoryPriority old_priority = memory_priority_locked();
-  auto set_priority =
-      [old_priority](VmMapping& self) TA_REQ(self.lock()) TA_REQ(self.object_locked()->lock()) {
-        if (old_priority == VmAddressRegion::MemoryPriority::HIGH) {
-          self.SetMemoryPriorityHighAlreadyPositiveLockedObject</*SplitOnUnmap=*/true>();
-        } else {
-          DEBUG_ASSERT(old_priority == VmAddressRegion::MemoryPriority::DEFAULT);
-          self.SetMemoryPriorityDefaultLockedObject</*SplitOnUnmap=*/true>();
-        }
-      };
-
-  // Split the protection_ranges_ from this mapping into the new mapping(s). This has be done after
-  // the mapping construction as this step is destructive and hard to rollback.
-  //
-  // Need to set memory priorities before we call DestroyLockedObject. If we have
-  // MemoryPriority::HIGH, then we need to pass that on to left and right before the object and
-  // the aspace suffer any dynamic reclamation.
-  if (right) {
-    AssertHeld(right->lock_ref());
-    AssertHeld(right->object_lock_ref());
-    // If there was a left mapping we already populated a new protection_ranges above when we
-    // created the right mapping, for the other case we need to erase the unneeded parts of our
-    // protection_ranges_ and move it over.
-    if (!left) {
-      right->set_first_region_arch_mmu_flags_locked(RemoveAfterSplitLocked(base + size));
-      right->rest_protection_ranges_ = ktl::move(rest_protection_ranges_);
-    }
-    set_priority(*right);
-  }
-  if (left) {
-    AssertHeld(left->lock_ref());
-    AssertHeld(left->object_lock_ref());
-    // Erase the top part of protection_ranges_ and then move it to the left mapping.
-    ClearProtectionRangeTransitionsLocked(base, this->base() + this->size());
-    left->set_first_region_arch_mmu_flags_locked(first_region_arch_mmu_flags_locked());
-    left->rest_protection_ranges_ = ktl::move(rest_protection_ranges_);
-    set_priority(*left);
-  }
-
-  // Now finish destroying this mapping. We already updated the subregion_ list in the parent.
-  status = DestroyLockedObject(DestroyUnmap::No, DestroyRemoveFromParent::No);
-  ASSERT(status == ZX_OK);
-
-  // Install the new mappings.
-  auto finish_mapping = [](fbl::RefPtr<VmMapping>& mapping) {
-    if (mapping) {
-      AssertHeld(mapping->lock_ref());
-      AssertHeld(mapping->object_lock_ref());
-      AssertHeld(mapping->region_lock_ref());
-      // We already updated the parent region list and object mapping list.
-      mapping->ActivateNoInsertLocked();
-    }
-  };
-  finish_mapping(left);
-  finish_mapping(right);
-  return ZX_OK;
 }
 
 zx_status_t VmMapping::DecommitRange(size_t offset, size_t len) {
@@ -469,17 +301,6 @@ void VmMapping::SetMemoryPriorityDefaultLockedObject() {
 }
 template void VmMapping::SetMemoryPriorityDefaultLockedObject<false>();
 template void VmMapping::SetMemoryPriorityDefaultLockedObject<true>();
-
-template <bool SplitOnUnmap>
-void VmMapping::SetMemoryPriorityHighAlreadyPositiveLockedObject() {
-  if constexpr (SplitOnUnmap) {
-    rust_vm_mapping_set_mem_priority_high_already_positive_locked_object_split(this);
-  } else {
-    rust_vm_mapping_set_mem_priority_high_already_positive_locked_object(this);
-  }
-}
-template void VmMapping::SetMemoryPriorityHighAlreadyPositiveLockedObject<false>();
-template void VmMapping::SetMemoryPriorityHighAlreadyPositiveLockedObject<true>();
 
 zx::result<fbl::RefPtr<VmMapping>> VmMapping::ForceWritable() {
   AssertCanary();

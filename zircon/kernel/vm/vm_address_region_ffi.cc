@@ -114,6 +114,11 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_remove_region(
     VmAddressRegion* vmar, VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
   vmar->subregions_.RemoveRegion(region);
 }
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_replace_region(
+    VmAddressRegion* vmar, VmAddressRegionOrMapping* prev,
+    VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
+  vmar->subregions_.ReplaceRegion(prev, fbl::RefPtr(region));
+}
 FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return vmar->subregions_.size_slow();
