@@ -8,10 +8,10 @@ use crate::object::HandleValue;
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use syscalls_macro::syscall;
 use zx_status::Status;
-use zx_types::{zx_smc_parameters_t, zx_smc_result_t};
-
-const ARM_SMC_SERVICE_CALL_NUM_MASK: u32 = 0x3F;
-const ARM_SMC_SERVICE_CALL_NUM_SHIFT: u32 = 24;
+use zx_types::{
+    ARM_SMC_SERVICE_CALL_NUM_MASK, ARM_SMC_SERVICE_CALL_NUM_SHIFT, zx_smc_parameters_t,
+    zx_smc_result_t,
+};
 
 /// Extracts the service call number from an ARM SMC function ID.
 pub const fn arm_smc_get_service_call_num_from_func_id(func_id: u32) -> u32 {

@@ -50,7 +50,6 @@
 #include <ktl/span.h>
 #include <ktl/variant.h>
 #include <lk/init.h>
-#include <object/resource_dispatcher.h>
 #include <platform/crashlog.h>
 #include <platform/debug.h>
 #include <vm/handoff-end.h>
@@ -70,7 +69,6 @@
 #include <lib/zx/result.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
-#include <zircon/syscalls/smc.h>
 #include <zircon/types.h>
 
 #define LOCAL_TRACE 0
@@ -599,33 +597,6 @@ void platform_specific_halt(platform_halt_action suggested_action, zircon_crash_
     __wfi();
   }
 }
-
-// Initialize Resource system after the heap is initialized.
-static void arm_resource_dispatcher_init_hook(unsigned int rl) {
-  // 64 bit address space for MMIO on ARM64
-  zx_status_t status = ResourceDispatcher::InitializeAllocator(ZX_RSRC_KIND_MMIO, 0, UINT64_MAX);
-  if (status != ZX_OK) {
-    printf("Resources: Failed to initialize MMIO allocator: %d\n", status);
-  }
-  // Set up IRQs based on values from the GIC
-  status = ResourceDispatcher::InitializeAllocator(ZX_RSRC_KIND_IRQ, interrupt_get_base_vector(),
-                                                   interrupt_get_max_vector());
-  if (status != ZX_OK) {
-    printf("Resources: Failed to initialize IRQ allocator: %d\n", status);
-  }
-  // Set up SMC valid service call range
-  status = ResourceDispatcher::InitializeAllocator(ZX_RSRC_KIND_SMC, 0,
-                                                   ARM_SMC_SERVICE_CALL_NUM_MAX + 1);
-  if (status != ZX_OK) {
-    printf("Resources: Failed to initialize SMC allocator: %d\n", status);
-  }
-  // Set up range of valid system resources.
-  status = ResourceDispatcher::InitializeAllocator(ZX_RSRC_KIND_SYSTEM, 0, ZX_RSRC_SYSTEM_COUNT);
-  if (status != ZX_OK) {
-    printf("Resources: Failed to initialize system allocator: %d\n", status);
-  }
-}
-LK_INIT_HOOK(arm_resource_init, arm_resource_dispatcher_init_hook, LK_INIT_LEVEL_INTC)
 
 void topology_init() {
   // Check MPIDR_EL1.MT to determine how to interpret AFF0 (i.e. cpu_id). For

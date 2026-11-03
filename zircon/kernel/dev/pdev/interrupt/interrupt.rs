@@ -539,22 +539,12 @@ pub unsafe extern "C" fn set_interrupt_affinity(
 }
 
 /// Gets the base interrupt vector.
-///
-/// # Safety
-///
-/// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn interrupt_get_base_vector() -> InterruptVector {
+pub fn interrupt_get_base_vector() -> InterruptVector {
     get_driver().base_vector()
 }
 
 /// Gets the maximum interrupt vector.
-///
-/// # Safety
-///
-/// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn interrupt_get_max_vector() -> InterruptVector {
+pub fn interrupt_get_max_vector() -> InterruptVector {
     get_driver().max_vector()
 }
 

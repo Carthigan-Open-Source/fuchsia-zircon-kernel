@@ -17,8 +17,3 @@ ResourceDispatcher::ResourceDispatcher(zx_rsrc_kind_t kind, uint64_t base, size_
 
 IMPLEMENT_DISPATCHER_RUST_STATE(ResourceDispatcher, rust_resource_dispatcher_state_get_lock,
                                 rust_resource_dispatcher_state_destroy)
-
-zx_status_t ResourceDispatcher::InitializeAllocator(zx_rsrc_kind_t kind, uint64_t base,
-                                                    size_t size) {
-  return rust_resource_dispatcher_initialize_allocator(kind, base, size);
-}

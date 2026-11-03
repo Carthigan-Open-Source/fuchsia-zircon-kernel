@@ -645,7 +645,7 @@ pub extern "C" fn rust_platform_specific_halt(
     }
 }
 
-// Initialize Resource system after the heap is initialized.
+/// Initialize Resource system after the heap is initialized.
 fn riscv64_resource_dispatcher_init_hook(_level: init::LkInitLevel) {
     // 64 bit address space for MMIO on RISCV64
     if let Err(status) = ResourceDispatcher::initialize_allocator(ZX_RSRC_KIND_MMIO, 0, usize::MAX)
@@ -653,10 +653,7 @@ fn riscv64_resource_dispatcher_init_hook(_level: init::LkInitLevel) {
         kprint!("Resources: Failed to initialize MMIO allocator: {}\n", status.into_raw());
     }
     // Set up IRQs based on values from the PLIC
-    // SAFETY: the PLIC registered the interrupt ops during the driver handoff,
-    // before the init hooks of this level run.
-    let (base_vector, max_vector) =
-        unsafe { (*interrupt_get_base_vector(), *interrupt_get_max_vector()) };
+    let (base_vector, max_vector) = (*interrupt_get_base_vector(), *interrupt_get_max_vector());
     // Normally there would be at least one interrupt vector.
     debug_assert!(max_vector > 0);
     if let Err(status) = ResourceDispatcher::initialize_allocator(
