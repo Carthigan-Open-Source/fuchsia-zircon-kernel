@@ -2182,8 +2182,8 @@ class VmCowPages::DeferredOps {
 // propagated.
 //
 // Callers should prefer |VmMapping::SetMemoryPriorityLocked|,
-// |VmMapping::SetMemoryPriorityDefaultLockedObject|, or
-// |VmMapping::SetMemoryPriorityHighAlreadyPositiveLockedObject|, if applicable.
+// |VmMapping::set_memory_priority_default_locked_object|, or
+// |VmMapping::set_memory_priority_high_already_positive_locked_object|, if applicable.
 //
 // To change the high priority count of a VmCowPages, you should first construct the PriorityChanger
 // object. Then,

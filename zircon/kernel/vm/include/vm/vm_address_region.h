@@ -868,7 +868,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   explicit VmAddressRegion(VmAspace& kernel_aspace);
 
   friend class VmAddressRegionOrMapping;
-  friend class VmMapping;
   template <VmAddressRegionEnumeratorType, typename>
   friend class VmAddressRegionEnumerator;
 
@@ -994,7 +993,6 @@ inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_
 
 extern "C" {
 void cpp_vm_mapping_destruct(VmMapping* mapping);
-zx_status_t cpp_vm_mapping_force_writable(VmMapping* mapping, VmMapping** out_mapping);
 }
 
 // A representation of the mapping of a VMO into the address space
@@ -1006,13 +1004,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   // These can be read under either lock (both locks being held for writing).
   arch_mmu_flags_t arch_mmu_flags_locked(vaddr_t offset) const TA_REQ(lock());
   uint64_t object_offset() const;
-
-  Lock<CriticalMutex>* object_lock() const TA_RET_CAP(object_locked()->lock()) TA_REQ(lock()) {
-    return object_locked()->lock();
-  }
-  Lock<CriticalMutex>& object_lock_ref() const TA_RET_CAP(object_locked()->lock()) TA_REQ(lock()) {
-    return object_locked()->lock_ref();
-  }
 
   // Intended to be used from VmEnumerator callbacks where the aspace()->lock() will be held.
   fbl::RefPtr<VmObject> vmo_locked() const TA_REQ(lock()) { return object_locked(); }
@@ -1086,20 +1077,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
     kNone = 0u,
     OnlyHasZeroPages = (1u << 0),
     Harvest = (1u << 1),
-  };
-
-  // Internal fully locked version of Destroy. Has controls to both skip the arch aspace unmapping
-  // as well as removal from the parent subregions list. These controls facilitate the fine grained
-  // control needed when splitting, merging and replacing mappings.
-  // If unmap is |No| then this method is defined to never fail. |remove_region| does not impact
-  // success or failure of the operation.
-  enum class DestroyUnmap : bool {
-    No,
-    Yes,
-  };
-  enum class DestroyRemoveFromParent : bool {
-    No,
-    Yes,
   };
 
   // Unmap any pages that map the passed in vmo range from the arch aspace.
@@ -1209,12 +1186,9 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmMapping);
 
-  void AssertCanary() const;
   OpaqueStorage<kVmMappingStateSize, kVmMappingStateAlign> opaque_storage_;
 
   const fbl::RefPtr<VmObject>& object_locked() const TA_REQ(lock());
-  bool private_clone() const;
-  Mergeable mergeable_locked() const TA_REQ(lock());
 
   // allow VmAddressRegion to manipulate VmMapping internals for construction
   // and bookkeeping
@@ -1229,9 +1203,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
             uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
             arch_mmu_flags_t first_mmu_flags, btree::BTree<vaddr_t, arch_mmu_flags_t>&& ranges,
             Mergeable mergeable);
-
-  zx_status_t DestroyLockedObject(DestroyUnmap unmap, DestroyRemoveFromParent remove_region)
-      TA_REQ(region_lock()) TA_REQ(lock()) TA_REQ(object_locked()->lock());
 
   // Unmap a subset of the region of memory in the containing address space,
   // returning it to the parent region to allocate.  If all of the memory is unmapped,
@@ -1248,39 +1219,8 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
 
   // If MemoryPriority::HIGH, then disable dynamic reclamation within this region. If
   // MemoryPriority::DEFAULT, move towards allowing reclamation.
-  //
-  // When called with SplitOnUnmap=true, we set the memory
-  // priority assuming the object has not been |Activate|'d yet.
-  template <bool SplitOnUnmap = false>
   void SetMemoryPriorityLocked(VmAddressRegion::MemoryPriority priority) TA_REQ(lock())
       TA_EXCL(object_locked()->lock());
-
-  // Move towards allowing dynamic reclamation in the region. You may call this method with the
-  // object lock, in contrast to SetMemoryPriorityLocked.
-  //
-  // When called with SetMemoryPriorityLockedObject</*SplitOnUnmap=*/true>, we set the memory
-  // priority assuming the object has not been |Activate|'d yet.
-  template <bool SplitOnUnmap>
-  void SetMemoryPriorityDefaultLockedObject() TA_REQ(lock()) TA_REQ(object_locked()->lock());
-
-  // Fully locked version of Activate that can additionally control whether the region is installed
-  // into the parent subregion list and vmo mapping list or not. This control exists to facilitate
-  // the fine grained control needed for splitting, merging and replacing of mappings as when set to
-  // |No| this method is defined as never failing.
-  enum class ActivateInsertRegions : bool {
-    No,
-    Yes,
-  };
-
-  // Wrapper for activate_locked that does not insert into the parent region, and therefore cannot
-  // fail.
-  void ActivateNoInsertLocked() TA_REQ(region_lock()) TA_REQ(lock())
-      TA_REQ(object_locked()->lock());
-
-  const btree::BTree<vaddr_t, arch_mmu_flags_t>& rest_protection_ranges_locked() const
-      TA_REQ(lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rest_protection_ranges_;
-  }
 
   arch_mmu_flags_t first_region_arch_mmu_flags_locked() const TA_REQ(lock());
 
@@ -1309,11 +1249,8 @@ void rust_vm_mapping_state_init(void* storage, VmObject* vmo, uint64_t vmo_offse
                                 arch_mmu_flags_t first_mmu_flags, bool private_clone,
                                 VmMapping::Mergeable mergeable);
 void rust_vm_mapping_destruct(VmMapping* mapping);
-void rust_vm_mapping_assert_canary(const VmMapping* mapping);
 const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
-bool rust_vm_mapping_private_clone(const VmMapping* mapping);
-VmMapping::Mergeable rust_vm_mapping_mergeable_locked(const VmMapping* mapping);
 arch_mmu_flags_t rust_vm_mapping_first_region_arch_mmu_flags(const VmMapping* mapping);
 arch_mmu_flags_t rust_vm_mapping_arch_mmu_flags_locked(const VmMapping* mapping, vaddr_t offset);
 VmObject* rust_vm_mapping_vmo(const VmMapping* mapping);
@@ -1321,22 +1258,10 @@ VmMapping* rust_vm_mapping_create(VmAddressRegion* parent, bool private_clone, v
                                   size_t size, uint32_t vmar_flags, VmObject* vmo,
                                   uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
                                   VmMapping::Mergeable mergeable);
-VmMapping* rust_vm_mapping_create_with_ranges(VmAddressRegion* parent, bool private_clone,
-                                              vaddr_t base, size_t size, uint32_t vmar_flags,
-                                              VmObject* vmo, uint64_t vmo_offset,
-                                              arch_mmu_flags_t first_mmu_flags,
-                                              VmMappingProtectionRanges* ranges,
-                                              VmMapping::Mergeable mergeable);
 void rust_vm_mapping_recycle(VmMapping* mapping);
 zx_status_t rust_vm_mapping_decommit_range(VmMapping* mapping, size_t offset, size_t len);
 void rust_vm_mapping_set_mem_priority_locked(VmMapping* mapping,
                                              VmAddressRegion::MemoryPriority priority);
-void rust_vm_mapping_set_mem_priority_locked_split(VmMapping* mapping,
-                                                   VmAddressRegion::MemoryPriority priority);
-void rust_vm_mapping_set_mem_priority_default_locked_object_split(VmMapping* mapping);
-void rust_vm_mapping_activate_no_insert_locked(VmMapping* mapping);
-zx_status_t rust_vm_mapping_destroy_locked_object(VmMapping* mapping, VmMapping::DestroyUnmap unmap,
-                                                  VmMapping::DestroyRemoveFromParent remove_region);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
                                       bool ignore_existing);
 zx_status_t rust_vm_mapping_page_fault(VmMapping* mapping, vaddr_t va, uint pf_flags,
@@ -1360,17 +1285,13 @@ zx_status_t rust_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t
 void rust_vm_mapping_mark_mergeable(VmMapping* mapping);
 void rust_vm_mapping_get_attributed_memory(const VmMapping* mapping,
                                            VmObject::AttributionCounts* out_counts);
+zx_status_t rust_vm_mapping_force_writable(VmMapping* mapping, VmMapping** out_mapping);
 }
 
-inline void VmMapping::AssertCanary() const { rust_vm_mapping_assert_canary(this); }
 inline const fbl::RefPtr<VmObject>& VmMapping::object_locked() const {
   return *rust_vm_mapping_object(this);
 }
 inline uint64_t VmMapping::object_offset() const { return rust_vm_mapping_object_offset(this); }
-inline bool VmMapping::private_clone() const { return rust_vm_mapping_private_clone(this); }
-inline VmMapping::Mergeable VmMapping::mergeable_locked() const {
-  return rust_vm_mapping_mergeable_locked(this);
-}
 inline arch_mmu_flags_t VmMapping::first_region_arch_mmu_flags_locked() const {
   return rust_vm_mapping_first_region_arch_mmu_flags(this);
 }

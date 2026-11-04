@@ -1870,7 +1870,7 @@ mod aspace_rs {
         let status = vmar.set_memory_priority(vmar::MemoryPriority::High);
         expect_ok!(status);
 
-        let force_result = mapping_result.mapping.force_writable();
+        let force_result = VmMapping::force_writable(mapping_result.mapping);
         expect_ok!(force_result.map(|_| ()));
     }
 

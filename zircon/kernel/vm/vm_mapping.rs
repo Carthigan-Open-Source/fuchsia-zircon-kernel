@@ -13,6 +13,7 @@ use super::arch_vm_aspace::{
 use super::attribution::AttributionCounts;
 use super::fault::{self, flag as pf_flag};
 use super::page_source::MultiPageRequest;
+use super::stream_size_manager::StreamSizeManager;
 use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
 use super::vm_address_region::{
     LifeCycleState, MemoryPriority, VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, flag,
@@ -20,7 +21,7 @@ use super::vm_address_region::{
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
-use super::vm_object::{VmObject, VmObjectLockClass};
+use super::vm_object::{Resizability, SnapshotType, VmObject, VmObjectLockClass};
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use crate::counters::define_kcounter;
@@ -30,7 +31,7 @@ use crate::ktrace_rs::ArgValue;
 use ::page as kernel_page;
 use bitflags::bitflags;
 use core::cell::{Cell, UnsafeCell};
-use core::cmp::min;
+use core::cmp::{max, min};
 use core::hint;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -95,12 +96,26 @@ zr::static_assert!(
 zr::static_assert!(UnmapOptions::HARVEST.bits() == bindings::VmMapping_UnmapOptions::Harvest as u8);
 
 /// Whether `VmMapping::destroy_locked_object` unmaps the mapping from the arch aspace.
-pub type DestroyUnmap = bindings::VmMapping_DestroyUnmap;
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DestroyUnmap {
+    No,
+    Yes,
+}
+
 /// Whether `VmMapping::destroy_locked_object` removes the mapping from its parent's subregions.
-pub type DestroyRemoveFromParent = bindings::VmMapping_DestroyRemoveFromParent;
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DestroyRemoveFromParent {
+    No,
+    Yes,
+}
+
 /// Whether `VmMapping::activate_locked` inserts the mapping into its parent's subregions and the
 /// VMO's mapping list.
-pub type ActivateInsertRegions = bindings::VmMapping_ActivateInsertRegions;
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ActivateInsertRegions {
+    No,
+    Yes,
+}
 
 /// A representation of the mapping of a VMO into the address space
 #[derive(Recyclable)]
@@ -119,7 +134,7 @@ unsafe_pinned_drop_ffi!(VmMapping, bindings::cpp_vm_mapping_destruct);
 /// it is the last node.
 #[pin_data(PinnedDrop)]
 #[repr(transparent)]
-pub struct ProtectionRanges {
+struct ProtectionRanges {
     #[pin]
     raw: Opaque<bindings::VmMappingProtectionRanges>,
 }
@@ -2712,6 +2727,7 @@ impl VmMapping {
     ///
     /// When called with `SPLIT_ON_UNMAP = true`, we set the memory
     /// priority assuming the object has not been `activate`'d yet.
+    #[inline(never)]
     fn set_memory_priority_locked<const SPLIT_ON_UNMAP: bool>(
         &self,
         token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -3639,19 +3655,182 @@ impl VmMapping {
         unsafe { CurrentlyFaulting::scoped(self, token, vmo_offset, currently_faulting_len, fault) }
     }
 
-    /// Informs the mapping that a write is going to be performed to the backing VMO.
-    ///
-    /// If necessary, creates a private clone of the VMO and returns a new mapping.
-    pub fn force_writable(&self) -> Result<RefPtr<VmMapping>, Status> {
-        let mut out: *mut bindings::VmMapping = core::ptr::null_mut();
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmMapping` and `out` is writable.
-        let status =
-            unsafe { bindings::cpp_vm_mapping_force_writable(self.as_ffi_ptr(), &mut out) };
-        Status::ok(status)?;
-        // SAFETY: `out` is null or an owned reference to a live `VmMapping`.
-        Ok(unsafe {
-            RefPtr::try_from_raw(out.cast()).expect("Should never be null with OK status")
-        })
+    /// TODO(https://fxbug.dev/42106188): Informs the mapping that a write is going to be performed
+    /// to the backing VMO, even if the VMO is not writable. This gives the mapping an opportunity
+    /// to create a private clone of the VMO if necessary and use that to back a new mapping
+    /// instead, providing a way to 'safely' perform the write. On success a `RefPtr` is returned
+    /// either to the current mapping, or to a new mapping if one was created. If a new mapping was
+    /// created then this mapping is no longer valid.
+    pub fn force_writable(this: RefPtr<Self>) -> Result<RefPtr<VmMapping>, Status> {
+        this.state().canary.assert();
+        // The caller's `RefPtr` keeps us alive in case we drop the last one when removing from our
+        // parent.
+        let res = {
+            ksync::lock!(let mut region_guard = this.region_lock().lock());
+            ksync::lock!(let mut guard = this.lock().lock());
+            let region_token = region_guard.as_mut().token_mut();
+            let aspace_token = guard.as_mut().token_mut();
+            (|| {
+                if this.state_locked(aspace_token) != LifeCycleState::Alive {
+                    hint::cold_path();
+                    return Err(Status::BAD_STATE);
+                }
+                debug_assert!(this.object_locked(aspace_token).is_some());
+                debug_assert!(!this.parent_locked(aspace_token).is_null());
+
+                // Never allow writes to the vdso.
+                if ptr::eq(
+                    this.aspace().vdso_code_mapping_locked(aspace_token),
+                    RefPtr::as_ptr(&this),
+                ) {
+                    hint::cold_path();
+                    return Err(Status::ACCESS_DENIED);
+                }
+                // If we have already re-directed to a private clone then there is no need to do so
+                // again.
+                if this.state().private_clone {
+                    return Ok(None);
+                }
+                // If the mapping is already possible to write to (even if disabled by current
+                // protections), then writing is already safe.
+                if this.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                    return Ok(None);
+                }
+                // A physical VMO cannot be cloned and so we cannot make this safe, just allow the
+                // write.
+                let object = this.object_locked(aspace_token).as_deref().unwrap();
+                if !object.is_paged() {
+                    return Ok(None);
+                }
+
+                // Create a clone of our VMO that covers the size of our mapping.
+                let writable;
+                {
+                    let clone = object.create_clone(
+                        Resizability::NonResizable,
+                        SnapshotType::OnWrite,
+                        this.object_offset(),
+                        this.size() as u64,
+                        true,
+                    )?;
+                    if this.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
+                        let paged = object.as_paged();
+                        debug_assert!(paged.is_some());
+                        let paged = paged.unwrap();
+                        let original_stream_size;
+                        {
+                            ksync::lock!(let object_guard = object.lock_ref().lock());
+                            let stream_size = paged.user_stream_size_locked(object_guard.token());
+                            debug_assert!(stream_size.is_some());
+                            original_stream_size = stream_size.unwrap();
+                        }
+                        let stream_size_over_offset =
+                            max(original_stream_size, this.object_offset()) - this.object_offset();
+                        let stream_size_limited_by_map_size =
+                            min(stream_size_over_offset, this.size() as u64);
+                        let result = StreamSizeManager::create(stream_size_limited_by_map_size)?;
+                        clone.set_user_stream_size(Some(result));
+                    }
+                    // TODO(https://fxbug.dev/503042881) Support a more efficient deep copy.
+                    stack_pin_init!(let protection_ranges = ProtectionRanges::new());
+                    let mut new_ranges = ProtectionRangesMut::new(protection_ranges.as_mut());
+                    let mut cursor = this.rest_protection_ranges_locked(aspace_token).begin();
+                    while let Some((key, value)) = cursor.get() {
+                        // SAFETY: `key` is not present in `new_ranges`.
+                        let result = unsafe { new_ranges.insert(key, value) };
+                        if !result.is_valid() {
+                            hint::cold_path();
+                            return Err(Status::NO_MEMORY);
+                        }
+                        cursor.next();
+                    }
+
+                    // SAFETY: The parent points to a live `VmAddressRegion`.
+                    let parent = unsafe { &*this.parent_locked(aspace_token) };
+                    // We created the clone starting at our object offset in the old object, so that
+                    // makes the equivalent start offset be 0 in the clone.
+                    writable = Self::create_with_ranges(
+                        parent,
+                        true,
+                        this.base().0,
+                        this.size(),
+                        this.flags(),
+                        clone,
+                        0,
+                        this.first_region_arch_mmu_flags_locked(aspace_token),
+                        protection_ranges,
+                        this.mergeable_locked(aspace_token),
+                    )
+                    .ok_or(Status::NO_MEMORY)?;
+                    // First transfer any memory priority from the current mapping to the new
+                    // mapping.
+                    debug_assert!(writable.lock_is_held());
+                    debug_assert!(writable.region_lock_is_held());
+                    // Use `SPLIT_ON_UNMAP = true` because `writable` hasn't been activated yet.
+                    let priority = this.memory_priority_locked(aspace_token);
+                    writable.set_memory_priority_locked::<true>(aspace_token, priority);
+
+                    let writable_object = writable
+                        .object_locked(aspace_token)
+                        .as_ref()
+                        .map(RefPtr::as_ptr)
+                        .expect("object must be set");
+                    // SAFETY: `writable_object` points to a live `VmObject`.
+                    let writable_object = unsafe { &*writable_object };
+                    ksync::lock!(let mut object_guard = writable_object.lock_ref().lock());
+                    let object_token = object_guard.as_mut().token_mut();
+                    if let Err(status) = writable_object.add_mapping_locked(object_token, &writable)
+                    {
+                        hint::cold_path();
+                        writable.set_memory_priority_default_locked_object::<true>(
+                            aspace_token,
+                            object_token,
+                        );
+                        return Err(status);
+                    }
+
+                    debug_assert!(parent.lock_is_held());
+                    debug_assert!(parent.region_lock_is_held());
+                    // SAFETY: `this` is a child of `parent` and is kept alive by another owning
+                    // reference, and `writable` has the same base as `this` and does not overlap
+                    // with any other child of `parent`.
+                    unsafe {
+                        region_list::replace_region(
+                            parent,
+                            region_token,
+                            aspace_token,
+                            &this,
+                            &writable,
+                        )
+                    };
+                    writable.activate_no_insert_locked(region_token, aspace_token, object_token);
+                }
+                // Now acquire the original object lock and destroy ourself.
+                {
+                    // Keep a `RefPtr` to the object so we know our lock remains valid.
+                    let object =
+                        this.object_locked(aspace_token).clone().expect("object must be set");
+                    ksync::lock!(let mut object_guard = object.lock_ref().lock());
+                    let status = Self::destroy_locked_object(
+                        &this,
+                        region_token,
+                        aspace_token,
+                        object_guard.as_mut().token_mut(),
+                        DestroyUnmap::Yes,
+                        DestroyRemoveFromParent::No,
+                    );
+                    assert!(status.is_ok());
+                }
+                Ok(Some(writable))
+            })()
+        };
+        match res {
+            Ok(writable) => Ok(writable.unwrap_or(this)),
+            Err(status) => {
+                hint::cold_path();
+                Err(status)
+            }
+        }
     }
 }
 
@@ -4061,11 +4240,6 @@ pub unsafe extern "C" fn rust_vm_mapping_destruct(this: &VmMapping) {
     };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_assert_canary(this: &VmMapping) {
-    this.state().canary.assert();
-}
-
 zr::static_assert!(
     core::mem::size_of::<Option<RefPtr<VmObject>>>() == core::mem::size_of::<*const VmObject>()
 );
@@ -4078,21 +4252,6 @@ pub extern "C" fn rust_vm_mapping_object(this: &VmMapping) -> *const Option<RefP
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
     this.object_offset()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_private_clone(this: &VmMapping) -> bool {
-    this.state().private_clone
-}
-
-/// # Safety
-///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_mergeable_locked(this: &VmMapping) -> Mergeable {
-    // SAFETY: The aspace lock is held by the caller.
-    let token = unsafe { LockToken::new() };
-    this.mergeable_locked(&token)
 }
 
 /// # Safety
@@ -4148,75 +4307,6 @@ pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_locked(
     // SAFETY: The aspace lock is held by the caller.
     let mut token = unsafe { LockToken::new() };
     this.set_memory_priority_locked::<false>(&mut token, priority);
-}
-
-/// # Safety
-///
-/// The aspace lock is held and the object lock is not held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_locked_split(
-    this: &VmMapping,
-    priority: MemoryPriority,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    this.set_memory_priority_locked::<true>(&mut token, priority);
-}
-
-/// # Safety
-///
-/// The aspace lock and the object lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_default_locked_object_split(
-    this: &VmMapping,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let object_token = unsafe { LockToken::new() };
-    this.set_memory_priority_default_locked_object::<true>(&mut aspace_token, &object_token);
-}
-
-/// # Safety
-///
-/// The region lock, the aspace lock and the object lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_activate_no_insert_locked(this: &VmMapping) {
-    // SAFETY: The region lock is held by the caller.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let mut object_token = unsafe { LockToken::new() };
-    this.activate_no_insert_locked(&mut region_token, &mut aspace_token, &mut object_token);
-}
-
-/// # Safety
-///
-/// `this` points to a live `VmMapping`. The region lock, the aspace lock and the object lock are
-/// held, and the children of the parent are not being iterated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_destroy_locked_object(
-    this: *const VmMapping,
-    unmap: DestroyUnmap,
-    remove_region: DestroyRemoveFromParent,
-) -> zx_status_t {
-    // SAFETY: `this` points to a live `VmMapping`.
-    let this = RefPtr::from_ref(unsafe { &*this });
-    // SAFETY: The region lock is held by the caller.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: The object lock is held by the caller.
-    let mut object_token = unsafe { LockToken::new() };
-    Status::result_into_raw(VmMapping::destroy_locked_object(
-        &this,
-        &mut region_token,
-        &mut aspace_token,
-        &mut object_token,
-        unmap,
-        remove_region,
-    ))
 }
 
 #[unsafe(no_mangle)]
@@ -4428,6 +4518,22 @@ pub extern "C" fn rust_vm_mapping_get_attributed_memory(
     out_counts.write(this.get_attributed_memory());
 }
 
+/// # Safety
+///
+/// `this` points to a live `VmMapping`. The region lock, the aspace lock, and the object lock are
+/// not held, and the children of the parent are not being iterated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_mapping_force_writable(
+    this: *const VmMapping,
+    out_mapping: &mut *mut bindings::VmMapping,
+) -> Result<(), Status> {
+    // Take a ref to ourselves in case we drop the last one when removing from our parent.
+    // SAFETY: `this` points to a live `VmMapping`.
+    let this = RefPtr::from_ref(unsafe { &*this });
+    *out_mapping = RefPtr::into_raw(VmMapping::force_writable(this)?).cast_mut().cast();
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_mark_mergeable(mapping: RefPtr<VmMapping>) {
     VmMapping::mark_mergeable(mapping);
@@ -4457,33 +4563,6 @@ pub extern "C" fn rust_vm_mapping_create(
         mergeable,
     );
     RefPtr::pin_init(init).ok()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_create_with_ranges(
-    parent: &VmAddressRegion,
-    private_clone: bool,
-    base: usize,
-    size: usize,
-    vmar_flags: u32,
-    vmo: RefPtr<VmObject>,
-    vmo_offset: u64,
-    first_mmu_flags: ArchMmuFlags,
-    ranges: Pin<&mut ProtectionRanges>,
-    mergeable: Mergeable,
-) -> Option<RefPtr<VmMapping>> {
-    VmMapping::create_with_ranges(
-        parent,
-        private_clone,
-        base,
-        size,
-        vmar_flags,
-        vmo,
-        vmo_offset,
-        first_mmu_flags,
-        ranges,
-        mergeable,
-    )
 }
 
 /// # Safety

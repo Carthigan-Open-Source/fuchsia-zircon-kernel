@@ -140,14 +140,4 @@ FFI_ALWAYS_INLINE void cpp_vm_mapping_protection_ranges_cursor_prev(
     VmMappingProtectionRangesCursor* cursor) {
   --*cursor;
 }
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_mapping_force_writable(VmMapping* mapping,
-                                                            VmMapping** out_mapping) {
-  auto result = mapping->ForceWritable();
-  if (result.is_error()) {
-    return result.error_value();
-  }
-  auto res = *result;
-  *out_mapping = fbl::ExportToRawPtr(&res);
-  return ZX_OK;
-}
 }  // extern "C"
