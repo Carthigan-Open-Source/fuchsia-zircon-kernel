@@ -20,6 +20,7 @@ use crate::vm::memory_stats::{
     MapsInfoVersion, VmoInfoVersion, get_compression_stats, get_memory_stats, get_stall_stats,
     kernel_stats_info_to_version, maps_info_to_version, vmo_info_to_version,
 };
+use core::sync::atomic::Ordering;
 use debug::ltracef;
 use fbl::Array;
 use syscalls_macro::syscall;
@@ -115,37 +116,41 @@ fn get_cpu_stats(cpu_num: u32) -> zx_info_cpu_stats_t {
 
 fn get_guest_cpu_stats(cpu_num: u32) -> zx_info_guest_stats_t {
     let cpu = PerCpu::get(cpu_num);
+    // `Ordering::Relaxed` is sufficient because guest telemetry counters are independent
+    // monotonically increasing counters updated via `GUEST_STATS_INC` (`__ATOMIC_RELAXED`) and do
+    // not synchronize access to any other memory.
     #[cfg_attr(target_arch = "riscv64", allow(unused_mut))]
     let mut stats = zx_info_guest_stats_t {
         cpu_number: cpu_num,
         flags: if is_cpu_online(cpu_num) { ZX_INFO_CPU_STATS_FLAG_ONLINE } else { 0 },
-        vm_entries: cpu.gstats.vm_entries,
-        vm_exits: cpu.gstats.vm_exits,
+        vm_entries: cpu.gstats.vm_entries.load(Ordering::Relaxed),
+        vm_exits: cpu.gstats.vm_exits.load(Ordering::Relaxed),
         ..Default::default()
     };
     #[cfg(target_arch = "aarch64")]
     {
-        stats.wfi_wfe_instructions = cpu.gstats.wfi_wfe_instructions;
-        stats.system_instructions = cpu.gstats.system_instructions;
-        stats.instruction_aborts = cpu.gstats.instruction_aborts;
-        stats.data_aborts = cpu.gstats.data_aborts;
-        stats.smc_instructions = cpu.gstats.smc_instructions;
-        stats.interrupts = cpu.gstats.interrupts;
+        stats.wfi_wfe_instructions = cpu.gstats.arch.wfi_wfe_instructions.load(Ordering::Relaxed);
+        stats.system_instructions = cpu.gstats.arch.system_instructions.load(Ordering::Relaxed);
+        stats.instruction_aborts = cpu.gstats.arch.instruction_aborts.load(Ordering::Relaxed);
+        stats.data_aborts = cpu.gstats.arch.data_aborts.load(Ordering::Relaxed);
+        stats.smc_instructions = cpu.gstats.arch.smc_instructions.load(Ordering::Relaxed);
+        stats.interrupts = cpu.gstats.arch.interrupts.load(Ordering::Relaxed);
     }
     #[cfg(target_arch = "x86_64")]
     {
-        stats.vmcall_instructions = cpu.gstats.vmcall_instructions;
-        stats.pause_instructions = cpu.gstats.pause_instructions;
-        stats.xsetbv_instructions = cpu.gstats.xsetbv_instructions;
-        stats.ept_violations = cpu.gstats.ept_violations;
-        stats.wrmsr_instructions = cpu.gstats.wrmsr_instructions;
-        stats.rdmsr_instructions = cpu.gstats.rdmsr_instructions;
-        stats.io_instructions = cpu.gstats.io_instructions;
-        stats.control_register_accesses = cpu.gstats.control_register_accesses;
-        stats.hlt_instructions = cpu.gstats.hlt_instructions;
-        stats.cpuid_instructions = cpu.gstats.cpuid_instructions;
-        stats.interrupt_windows = cpu.gstats.interrupt_windows;
-        stats.interrupts = cpu.gstats.interrupts;
+        stats.vmcall_instructions = cpu.gstats.arch.vmcall_instructions.load(Ordering::Relaxed);
+        stats.pause_instructions = cpu.gstats.arch.pause_instructions.load(Ordering::Relaxed);
+        stats.xsetbv_instructions = cpu.gstats.arch.xsetbv_instructions.load(Ordering::Relaxed);
+        stats.ept_violations = cpu.gstats.arch.ept_violations.load(Ordering::Relaxed);
+        stats.wrmsr_instructions = cpu.gstats.arch.wrmsr_instructions.load(Ordering::Relaxed);
+        stats.rdmsr_instructions = cpu.gstats.arch.rdmsr_instructions.load(Ordering::Relaxed);
+        stats.io_instructions = cpu.gstats.arch.io_instructions.load(Ordering::Relaxed);
+        stats.control_register_accesses =
+            cpu.gstats.arch.control_register_accesses.load(Ordering::Relaxed);
+        stats.hlt_instructions = cpu.gstats.arch.hlt_instructions.load(Ordering::Relaxed);
+        stats.cpuid_instructions = cpu.gstats.arch.cpuid_instructions.load(Ordering::Relaxed);
+        stats.interrupt_windows = cpu.gstats.arch.interrupt_windows.load(Ordering::Relaxed);
+        stats.interrupts = cpu.gstats.arch.interrupts.load(Ordering::Relaxed);
     }
     stats
 }

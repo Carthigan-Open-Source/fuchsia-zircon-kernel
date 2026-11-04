@@ -34,9 +34,9 @@ pub use crate::kernel::scheduler::Scheduler;
 pub struct ThreadLockState(pub bindings::lockdep_ThreadLockState);
 
 /// Type alias for `guest_stats`.
-pub type GuestStats = bindings::guest_stats;
+pub use crate::kernel::stats::GuestStats;
 #[allow(non_camel_case_types)]
-pub type guest_stats = bindings::guest_stats;
+pub type guest_stats = GuestStats;
 
 /// Type alias for `cpu_stats`.
 pub use crate::kernel::stats::CpuStats;
