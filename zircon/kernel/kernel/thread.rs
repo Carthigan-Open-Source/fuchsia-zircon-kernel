@@ -115,6 +115,7 @@ unsafe extern "C" {
     fn cpp_thread_current_sleep_interruptible(deadline: InstantMono) -> zx_status_t;
     fn cpp_thread_current_soft_fault(va: usize, flags: u32) -> zx_status_t;
     fn cpp_thread_get_arch(thread: *mut Thread) -> *mut c_void;
+    fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
     fn cpp_thread_is_running(thread: *const Thread) -> bool;
     fn cpp_thread_process_pending_signals(frame: *mut c_void);
     fn cpp_thread_in_restricted(thread: *mut Thread) -> bool;
@@ -2106,7 +2107,7 @@ impl Thread {
     ///
     /// `this` must point to a valid, live [`Thread`], and nothing may mutate its `KernelStack`
     /// while the returned reference is live.
-    #[inline]
+    #[inline(always)]
     unsafe fn stack<'a>(this: *const Self) -> &'a KernelStack {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `stack` field place without forming a reference to the whole `Thread`.
@@ -3553,6 +3554,17 @@ pub unsafe fn current_runtime() -> DurationMono {
     unsafe { cpp_thread_runtime(cpp_thread_current_get()) }
 }
 
+/// Initializes early CPU state for a secondary CPU.
+///
+/// # Safety
+///
+/// `thread` must be a valid, live bootstrap `Thread` for the calling AP.
+pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
+    debug_assert!(!thread.is_null());
+    // SAFETY: The caller ensures that `thread` points to the calling AP's live bootstrap Thread.
+    unsafe { cpp_thread_secondary_cpu_init_early(thread) }
+}
+
 /// Preempts the current thread from an interrupt.
 ///
 /// This function places the current thread at the head of the run queue and then yields the CPU to
@@ -3631,6 +3643,25 @@ pub unsafe fn get_shadow_call_base(thread: *mut Thread) -> usize {
         unsafe { Thread::stack(thread) }.shadow_call_base()
     }
     #[cfg(not(sanitize = "shadow-call-stack"))]
+    {
+        let _ = thread;
+        0
+    }
+}
+
+/// Returns the unsafe stack top for `thread`, or 0 if safe-stack is disabled.
+///
+/// # Safety
+///
+/// As for [`get_stack_top`].
+#[inline(always)]
+pub unsafe fn get_unsafe_stack_top(thread: *mut Thread) -> usize {
+    #[cfg(sanitize = "safestack")]
+    {
+        // SAFETY: As for `get_stack_top`.
+        unsafe { Thread::stack(thread) }.unsafe_top()
+    }
+    #[cfg(not(sanitize = "safestack"))]
     {
         let _ = thread;
         0

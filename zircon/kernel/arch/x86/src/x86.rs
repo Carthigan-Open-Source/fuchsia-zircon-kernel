@@ -129,7 +129,7 @@ pub unsafe fn outpd(port: u16, value: u32) {
 ///
 /// The caller must ensure that `msr_id` is a valid MSR supported by the current CPU. Reading an
 /// unsupported MSR will cause a General Protection Fault (#GP).
-#[inline]
+#[inline(always)]
 pub unsafe fn read_msr(msr_id: u32) -> u64 {
     let low: u32;
     let high: u32;
@@ -153,7 +153,7 @@ pub unsafe fn read_msr(msr_id: u32) -> u64 {
 ///
 /// The caller must ensure that `msr_id` is a valid MSR supported by the current CPU. Reading an
 /// unsupported MSR will cause a General Protection Fault (#GP).
-#[inline]
+#[inline(always)]
 pub unsafe fn read_msr32(msr_id: u32) -> u32 {
     let low: u32;
     // SAFETY: rdmsr reads the MSR specified in ecx into edx:eax. Caller guarantees `msr_id` is
@@ -177,7 +177,7 @@ pub unsafe fn read_msr32(msr_id: u32) -> u32 {
 /// The caller must ensure that `msr_id` is a valid MSR supported by the current CPU and that `val`
 /// contains valid configuration bits for that MSR. Writing invalid values or writing to an
 /// unsupported MSR will cause a General Protection Fault (#GP) or undefined behavior.
-#[inline]
+#[inline(always)]
 pub unsafe fn write_msr(msr_id: u32, val: u64) {
     let low = val as u32;
     let high = (val >> 32) as u32;
@@ -197,21 +197,22 @@ pub unsafe fn write_msr(msr_id: u32, val: u64) {
 mod ffi {
     use super::*;
 
-    // Implemented in assembly.
+    // Implemented in assembly (`ops.S`).
     unsafe extern "C" {
-        /// Reads MSR `msr_id` into `val`.
+        /// Reads MSR `msr_id` into `val` with `#GP` fault recovery (`read_msr_safe`).
         ///
         /// # Safety
         ///
         /// `val` must point to a live (not freed) object properly aligned for `u64` and valid for
-        /// writes for the duration of the call.
+        /// writes for the duration of the call, and reading `msr_id` must not trigger unwanted
+        /// hardware side effects.
         pub(super) fn read_msr_safe(msr_id: u32, val: *mut u64) -> zx_status_t;
-        /// Writes value `val` into MSR `msr_id`. Returns `ZX_OK` if the write was successful or a
-        /// non-OK status if the write failed because we received a `#GP` fault.
+        /// Writes `val` into MSR `msr_id` with `#GP` fault recovery (`write_msr_safe`).
         ///
         /// # Safety
         ///
-        /// Writing to `msr_id` must be safe for the current architectural state.
+        /// Writing to `msr_id` must not violate system invariants or trigger unwanted hardware side
+        /// effects.
         pub(super) fn write_msr_safe(msr_id: u32, val: u64) -> zx_status_t;
 
         /// Arms the CPU's `MWAIT` address monitor at `addr`.
@@ -331,7 +332,7 @@ pub unsafe fn write_msr_safe(msr_id: u32, val: u64) -> Result<(), Status> {
 }
 
 /// Halts the calling CPU until the next interrupt.
-#[inline]
+#[inline(always)]
 pub fn x86_hlt() {
     // SAFETY: Executing `hlt` in ring 0 halts the processor until the next interrupt.
     unsafe {
@@ -650,5 +651,19 @@ pub unsafe fn x86_add_gs_offset32<const OFFSET: usize, const DELTA: i32>() {
             delta = const DELTA,
             options(nostack),
         );
+    }
+}
+
+/// Disables maskable interrupts on the current CPU (`cli`).
+///
+/// # Safety
+///
+/// The caller must ensure that the current privilege level is CPL 0.
+#[inline(always)]
+pub unsafe fn x86_cli() {
+    // SAFETY: `cli` clears `RFLAGS.IF` at CPL 0. Omitting `nomem` makes the `asm!` block itself a
+    // compiler memory barrier without an out-of-line `compiler_fence` call.
+    unsafe {
+        core::arch::asm!("cli", options(nostack, preserves_flags));
     }
 }

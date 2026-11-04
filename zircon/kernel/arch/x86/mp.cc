@@ -206,11 +206,11 @@ zx_status_t x86_allocate_ap_structures(uint32_t* apic_ids, uint8_t cpu_count) {
   return ZX_OK;
 }
 
-static struct x86_percpu* x86_percpu_for(cpu_num_t cpu_num) {
+extern "C" __NO_SAFESTACK struct x86_percpu* x86_percpu_for(cpu_num_t cpu_num) {
   return (cpu_num == 0) ? &bp_percpu : &ap_percpus[cpu_num - 1];
 }
 
-void x86_init_percpu(cpu_num_t cpu_num) {
+extern "C" void x86_init_percpu(cpu_num_t cpu_num) {
   struct x86_percpu* const percpu = x86_percpu_for(cpu_num);
   DEBUG_ASSERT(percpu->cpu_num == cpu_num);
   DEBUG_ASSERT(percpu->direct == percpu);
@@ -335,7 +335,7 @@ FFI_ALWAYS_INLINE uint32_t cpp_x86_curr_percpu_get_apic_id() { return x86_get_pe
 
 }  // extern "C"
 
-int x86_apic_id_to_cpu_num(uint32_t apic_id) {
+__NO_SAFESTACK int x86_apic_id_to_cpu_num(uint32_t apic_id) {
   if (bp_percpu.apic_id == apic_id) {
     return (int)bp_percpu.cpu_num;
   }

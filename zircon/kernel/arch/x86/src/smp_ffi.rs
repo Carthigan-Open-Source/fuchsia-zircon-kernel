@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::c_int;
 use zx_types::{ZX_OK, zx_status_t};
 
 use super::smp::x86_bringup_aps;
@@ -21,14 +20,6 @@ unsafe extern "C" {
     /// The caller must ensure that `apic_ids` points to a live allocation of `cpu_count` valid
     /// APIC IDs and that this function is called once during single-threaded boot.
     pub(super) fn x86_allocate_ap_structures(apic_ids: *mut u32, cpu_count: u8) -> zx_status_t;
-
-    /// Translates an APIC ID to a logical CPU number, or `-1` if unknown
-    /// (`x86_apic_id_to_cpu_num`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the bootstrap processor and AP structures have been initialized.
-    pub(super) fn x86_apic_id_to_cpu_num(apic_id: u32) -> c_int;
 
     /// Initializes the idle threads for `secondary_cpu_count` secondary CPUs
     /// (`lk_init_secondary_cpus`).

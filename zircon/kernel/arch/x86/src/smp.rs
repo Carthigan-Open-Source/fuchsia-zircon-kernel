@@ -17,9 +17,9 @@ use zx_status::Status;
 use super::apic::ApicInterruptDeliveryMode;
 use super::bootstrap16::{X86ApBootstrapData, x86_bootstrap16_acquire, x86_bootstrap16_release};
 use super::lapic::apic_send_ipi;
+use super::mp_ffi::x86_apic_id_to_cpu_num;
 use super::smp_ffi::{
     X86_SECONDARY_CPU_LONG_MODE_ENTRY, lk_init_secondary_cpus, x86_allocate_ap_structures,
-    x86_apic_id_to_cpu_num,
 };
 use crate::kernel::mp::{self, cpu_num_t};
 use crate::kernel::scheduler;

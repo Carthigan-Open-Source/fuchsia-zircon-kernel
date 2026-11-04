@@ -15,8 +15,6 @@ unsafe extern "C" {
 
     #[link_name = "_temp_gdt_end"]
     pub(super) static TEMP_GDT_END: u8;
-
-    pub(super) fn x86_reset_tss_io_bitmap();
 }
 
 /// FFI entry point for [`initialize_percpu_tss`].

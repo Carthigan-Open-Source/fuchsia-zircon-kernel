@@ -127,26 +127,28 @@ static_assert(__offsetof(x86_percpu, interrupt_stacks.nmi) == PERCPU_INTERRUPT_S
 
 static_assert(sizeof(ktl::declval<x86_percpu>().interrupt_stacks.nmi) == INTERRUPT_STACK_SIZE);
 
-extern x86_percpu bp_percpu;
+extern "C" x86_percpu bp_percpu;
 
 x86_percpu& x86_get_percpu(cpu_num_t);
 
 x86_percpu* x86_get_percpu_for_test(cpu_num_t);
+
+extern "C" {
+__NO_SAFESTACK struct x86_percpu* x86_percpu_for(cpu_num_t cpu_num);
 
 // This needs to be run very early in the boot process from
 // ArchPostHandoffBootstrap() and as each CPU is brought up.
 void x86_init_percpu(cpu_num_t cpu_num);
 
 // used to set the bootstrap processor's apic_id once the APIC is initialized
-extern "C" void x86_set_local_apic_id(uint32_t apic_id);
+void x86_set_local_apic_id(uint32_t apic_id);
 
-extern "C" {
 uint32_t cpp_x86_percpu_get_apic_id(cpu_num_t cpu_num);
 uint32_t cpp_x86_curr_percpu_get_apic_id();
 X86IdleStates* cpp_x86_mp_bp_idle_states();
 X86IdleStates* cpp_x86_mp_ap_idle_states(size_t idx);
 
-int x86_apic_id_to_cpu_num(uint32_t apic_id);
+__NO_SAFESTACK int x86_apic_id_to_cpu_num(uint32_t apic_id);
 
 // Allocate all of the necessary structures for all of the APs to run.
 zx_status_t x86_allocate_ap_structures(uint32_t* apic_ids, uint8_t cpu_count);

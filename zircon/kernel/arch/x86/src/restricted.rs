@@ -14,7 +14,7 @@ use zx_types::{zx_restricted_state_t, zx_thread_state_general_regs_t};
 use super::registers::{
     X86_FLAGS_IF, X86_FLAGS_USER, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_KERNEL_GS_BASE,
 };
-use super::restricted_ffi::{arch_enter_uspace, arch_get_general_regs, arch_set_general_regs};
+use super::restricted_ffi::{arch_get_general_regs, arch_set_general_regs};
 use super::x86::{read_msr, write_msr};
 use super::{Iframe, SyscallRegs, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, feature, vm};
 use crate::kernel::thread::current_get;
@@ -45,7 +45,6 @@ zr::static_assert!(core::mem::align_of::<ArchSavedNormalState>() == 8);
 #[inline]
 unsafe fn get_fsgsbase() -> (u64, u64) {
     debug_assert!(crate::arch_rs::ints_disabled());
-
     // read the fs/gs base out of the MSRs
     if feature::x86_feature_fsgsbase() {
         let fsbase: u64;
@@ -232,9 +231,12 @@ pub fn enter_restricted(state: &zx_restricted_state_t) -> ! {
         user_ss: USER_DATA_SELECTOR,
     };
 
-    // SAFETY: Enters user space using the constructed iframe with interrupts disabled. Does not
-    // return.
-    unsafe { arch_enter_uspace(&iframe) };
+    // SAFETY: The caller guarantees interrupts are disabled. `%gs.base` and the current CPU's TSS
+    // `rsp0` are initialized for the current thread. `iframe` is a valid user-space `Iframe` with
+    // a canonical user `ip`, `cs == USER_CODE_64_SELECTOR`, `user_ss == USER_DATA_SELECTOR`,
+    // `flags & X86_FLAGS_IOPL_MASK == 0`, and `flags & X86_FLAGS_IF != 0` (validated by
+    // `validate_state_pre_restricted_entry`). Does not return.
+    unsafe { super::arch::enter_uspace(&iframe) };
 }
 
 /// Saves restricted mode register state upon a syscall from restricted mode.
@@ -365,6 +367,7 @@ pub fn enter_full(
     context: usize,
     code: u64,
 ) -> ! {
+    debug_assert!(crate::arch_rs::ints_disabled());
     // SAFETY: Restores canonical normal-mode user `fs_base` and `gs_base` with interrupts
     // disabled.
     unsafe {
@@ -396,7 +399,9 @@ pub fn enter_full(
         user_ss: USER_DATA_SELECTOR,
     };
 
-    // SAFETY: Enters user space using constructed iframe with interrupts disabled. Does not
-    // return.
-    unsafe { arch_enter_uspace(&iframe) };
+    // SAFETY: The caller guarantees interrupts are disabled. `%gs.base` and the current CPU's TSS
+    // `rsp0` are initialized for the current thread. `iframe` is a valid user-space `Iframe` with
+    // a canonical user `ip`, `cs == USER_CODE_64_SELECTOR`, `user_ss == USER_DATA_SELECTOR`,
+    // `flags & X86_FLAGS_IOPL_MASK == 0`, and `flags & X86_FLAGS_IF != 0`. Does not return.
+    unsafe { super::arch::enter_uspace(&iframe) };
 }

@@ -65,6 +65,7 @@ static_assert(sizeof(x86_cpuid_bit) == 8);
 #define X86_CPUID_BIT(leaf, word, bit) \
   (struct x86_cpuid_bit) { (enum x86_cpuid_leaf_num)(leaf), (word), (bit) }
 
+extern "C" {
 /* Invoked on each CPU prior to lk_main being called. */
 void x86_feature_early_init_percpu();
 
@@ -75,7 +76,6 @@ void x86_cpu_feature_init();
 /* Invoked on each CPU late in init sequence. */
 void x86_cpu_feature_late_init_percpu();
 
-extern "C" {
 extern struct cpuid_leaf _cpuid[MAX_SUPPORTED_CPUID + 1];
 extern struct cpuid_leaf _cpuid_hyp[MAX_SUPPORTED_CPUID_HYP - X86_CPUID_HYP_BASE + 1];
 extern struct cpuid_leaf _cpuid_ext[MAX_SUPPORTED_CPUID_EXT - X86_CPUID_EXT_BASE + 1];
@@ -130,7 +130,7 @@ static inline bool x86_feature_test(struct x86_cpuid_bit bit) {
   }
 }
 
-void x86_feature_debug();
+extern "C" void x86_feature_debug();
 
 /* add feature bits to test here */
 /* format: X86_CPUID_BIT(cpuid leaf, register (eax-edx:0-3), bit) */

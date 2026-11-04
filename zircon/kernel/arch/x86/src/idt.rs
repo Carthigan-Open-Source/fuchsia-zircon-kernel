@@ -108,10 +108,9 @@ impl SharedIdt {
     }
 }
 
-/// Early boot shared IDT structure.
-// SAFETY: `_idt_startup` is the unique global definition for `extern struct idt _idt_startup` in
-// `arch/x86/idt.h`, and `SharedIdt` (`#[repr(C, align(4096))]` wrapping `UnsafeCell<Idt>`) is
-// layout-compatible with `struct idt`.
+/// Early boot shared IDT structure (`_idt_startup`), referenced from `asm.S`.
+// SAFETY: `_idt_startup` is the unique global definition referenced from `asm.S`, and `SharedIdt`
+// (`#[repr(C, align(4096))]` wrapping `UnsafeCell<Idt>`) is layout-compatible with `struct idt`.
 #[unsafe(no_mangle)]
 pub static _idt_startup: SharedIdt = SharedIdt::new();
 

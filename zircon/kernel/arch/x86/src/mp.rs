@@ -17,9 +17,7 @@ use zx_types::ZX_OK;
 #[cfg(console_enabled)]
 use super::idle_states::X86IdleStates;
 #[cfg(console_enabled)]
-use super::mp_ffi::{
-    USE_MONITOR, X86_NUM_CPUS, cpp_x86_mp_ap_idle_states, cpp_x86_mp_bp_idle_states,
-};
+use super::mp_ffi::console::{USE_MONITOR, X86_NUM_CPUS};
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 #[cfg(console_enabled)]
@@ -57,21 +55,29 @@ fn mp_num_cpus() -> u8 {
 }
 
 /// Returns a reference to the bootstrap processor's `X86IdleStates` table.
+///
+/// # Safety
+///
+/// The caller must ensure that `x86_allocate_ap_structures` has been called.
 #[cfg(console_enabled)]
-fn bp_idle_states() -> &'static X86IdleStates {
+unsafe fn bp_idle_states() -> &'static X86IdleStates {
     // SAFETY: `bp_percpu.idle_states` is initialized to `&fake_idle_states` statically and
     // optionally replaced during early SMP boot with a permanent allocation that lives for
     // `'static`.
-    unsafe { cpp_x86_mp_bp_idle_states().as_ref().unwrap() }
+    unsafe { super::mp_ffi::console::x86_mp_bp_idle_states().as_ref().unwrap() }
 }
 
 /// Returns a reference to AP `idx`'s `X86IdleStates` table (`ap_percpus[idx].idle_states`).
+///
+/// # Safety
+///
+/// The caller must ensure that `idx < x86_num_cpus - 1` and `x86_allocate_ap_structures` has run.
 #[cfg(console_enabled)]
-fn ap_idle_states(idx: usize) -> &'static X86IdleStates {
+unsafe fn ap_idle_states(idx: usize) -> &'static X86IdleStates {
     assert!(idx < (mp_num_cpus() as usize).saturating_sub(1));
     // SAFETY: `idx` is bounds-checked above. When non-null (i.e. when `use_monitor` is true),
     // `ap_percpus[idx].idle_states` was initialized during early SMP boot and lives for `'static`.
-    unsafe { cpp_x86_mp_ap_idle_states(idx).as_ref().unwrap() }
+    unsafe { super::mp_ffi::console::x86_mp_ap_idle_states(idx).as_ref().unwrap() }
 }
 
 #[cfg(console_enabled)]
@@ -123,23 +129,32 @@ unsafe extern "C" fn cmd_idlestates(argc: c_int, argv: *const CmdArgs, _flags: u
             return Status::NOT_SUPPORTED.into_raw();
         }
         if argv[1].as_str() == "resetstats" {
-            reset_idle_counters(bp_idle_states());
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
-                reset_idle_counters(ap_idle_states((i - 1) as usize));
+            // SAFETY: Console command runs after boot, so AP structures are allocated.
+            unsafe {
+                reset_idle_counters(bp_idle_states());
+                for i in 1..(mp_num_cpus() as cpu_num_t) {
+                    reset_idle_counters(ap_idle_states((i - 1) as usize));
+                }
             }
         } else if argv[1].as_str() == "printstats" {
-            report_idlestates(0, bp_idle_states());
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
-                report_idlestates(i, ap_idle_states((i - 1) as usize));
+            // SAFETY: Console command runs after boot, so AP structures are allocated.
+            unsafe {
+                report_idlestates(0, bp_idle_states());
+                for i in 1..(mp_num_cpus() as cpu_num_t) {
+                    report_idlestates(i, ap_idle_states((i - 1) as usize));
+                }
             }
         } else if argv[1].as_str() == "setmask" {
             if argv.len() < 3 {
                 kprintln!("Usage: {:s} setmask $mask", argv[0].as_str());
                 return Status::INVALID_ARGS.into_raw();
             }
-            bp_idle_states().set_state_mask(argv[2].arg_uint as u32);
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
-                ap_idle_states((i - 1) as usize).set_state_mask(argv[2].arg_uint as u32);
+            // SAFETY: Console command runs after boot, so AP structures are allocated.
+            unsafe {
+                bp_idle_states().set_state_mask(argv[2].arg_uint as u32);
+                for i in 1..(mp_num_cpus() as cpu_num_t) {
+                    ap_idle_states((i - 1) as usize).set_state_mask(argv[2].arg_uint as u32);
+                }
             }
         } else {
             break 'usage;

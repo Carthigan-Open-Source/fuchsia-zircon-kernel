@@ -91,6 +91,7 @@ FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_destroy(
 
 FFI_ALWAYS_INLINE Thread* cpp_thread_create_empty();
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
+void cpp_thread_secondary_cpu_init_early(Thread* thread);
 
 __END_CDECLS
 

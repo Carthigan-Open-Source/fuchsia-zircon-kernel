@@ -137,7 +137,7 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
   cpu_mask_t pcid_dirty_cpus() const { return pcid_dirty_cpus_.load(); }
   cpu_mask_t MarkPcidDirtyCpus(cpu_mask_t mask) { return pcid_dirty_cpus_.fetch_or(mask); }
 
-  IoBitmap& io_bitmap() { return io_bitmap_; }
+  const IoBitmap& io_bitmap() const { return io_bitmap_; }
 
   static void ContextSwitch(X86ArchVmAspace* from, X86ArchVmAspace* to);
 
@@ -218,5 +218,9 @@ class X86VmICacheConsistencyManager final : public ArchVmICacheConsistencyManage
 
 using ArchVmAspace = X86ArchVmAspace;
 using ArchVmICacheConsistencyManager = X86VmICacheConsistencyManager;
+
+extern "C" {
+const IoBitmap* cpp_x86_arch_aspace_io_bitmap(const X86ArchVmAspace* aspace);
+}
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_

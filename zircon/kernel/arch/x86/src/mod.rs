@@ -7,9 +7,7 @@
 mod amd;
 mod amd_ffi;
 pub mod apic;
-#[cfg(console_enabled)]
-pub mod arch;
-#[cfg(any(console_enabled, ktest))]
+mod arch;
 mod arch_ffi;
 pub mod bootstrap16;
 mod bootstrap16_ffi;
@@ -21,6 +19,8 @@ mod descriptor;
 mod descriptor_ffi;
 pub mod fake_msr_access;
 pub mod feature;
+mod handoff;
+mod handoff_ffi;
 pub mod hwp;
 mod hwp_ffi;
 mod idle_states;
@@ -31,6 +31,8 @@ mod intel;
 mod intel_ffi;
 pub mod interrupts;
 pub mod ioapic;
+mod ioport;
+mod ioport_ffi;
 pub mod lapic;
 mod mmu_mem_types;
 mod mmu_mem_types_ffi;
@@ -54,6 +56,11 @@ mod timer_freq;
 pub mod vm;
 pub mod x86;
 
+pub use arch_ffi::{
+    arch_early_init, arch_enter_uspace, arch_init, arch_late_init_percpu, arch_prepare_uspace,
+    arch_prevm_init,
+};
+pub use ioport::IoBitmap;
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
     redirect_restricted_exception_to_normal, save_restricted_exception_state,
@@ -61,62 +68,10 @@ pub use restricted::{
     validate_state_pre_restricted_entry,
 };
 
+#[cfg(ktest)]
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 use arch_x86_aspace_bindings as aspace_bindings;
-
-unsafe extern "C" {
-    fn cpp_io_bitmap_get_current() -> *mut IoBitmap;
-    fn cpp_io_bitmap_set_io_bitmap(
-        bitmap: *mut IoBitmap,
-        port: u32,
-        len: u32,
-        enable: bool,
-    ) -> zx_status_t;
-}
-
-/// Opaque Rust facade for the C++ `IoBitmap` class (`arch/x86/ioport.h`).
-#[repr(C)]
-pub struct IoBitmap {
-    _facade: zr::OpaqueFacade,
-}
-
-impl IoBitmap {
-    /// Invokes `f` with a pinned reference to the [`IoBitmap`] associated with the current
-    /// thread's active address space, or returns `None` if the thread has no associated
-    /// [`IoBitmap`] (such as idle threads).
-    #[inline]
-    pub fn with_current<R>(f: impl FnOnce(core::pin::Pin<&IoBitmap>) -> R) -> Option<R> {
-        // SAFETY: `cpp_io_bitmap_get_current` returns the current thread's `IoBitmap*` (pinned
-        // inside its active `VmAspace`) or null if the thread has no active user address space.
-        let ptr = core::ptr::NonNull::new(unsafe { cpp_io_bitmap_get_current() })?;
-        // SAFETY: `ptr` points to the current thread's active `VmAspace`'s `IoBitmap`, which
-        // remains pinned, alive, and attached for the duration of `f` (detaching or switching
-        // the current thread's active `VmAspace` is `unsafe`).
-        Some(f(unsafe { core::pin::Pin::new_unchecked(ptr.as_ref()) }))
-    }
-
-    /// Sets or clears I/O port permissions `[port, port + len)` in this `IoBitmap`.
-    #[inline]
-    pub fn set_io_bitmap(
-        self: core::pin::Pin<&Self>,
-        port: u32,
-        len: u32,
-        enable: bool,
-    ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `IoBitmap` facade reference; `SetIoBitmap` synchronizes via
-        // its internal spinlock.
-        Status::ok(unsafe {
-            cpp_io_bitmap_set_io_bitmap(
-                core::ptr::from_ref(self.get_ref()).cast_mut(),
-                port,
-                len,
-                enable,
-            )
-        })
-    }
-}
 
 pub const MAX_CACHE_LINE: usize = 64;
 #[repr(align(64))]
@@ -356,7 +311,7 @@ mod x64_platform_tests {
 
     unsafe extern "C" fn rdtscp_aux(context: *mut core::ffi::c_void) {
         // SAFETY: `context` points to a valid `u32` on the caller's stack.
-        let aux = unsafe { &mut *(context as *mut u32) };
+        let aux = unsafe { &mut *context.cast::<u32>() };
         let aux_msr: u32;
         // SAFETY: `rdtscp` reads the timestamp counter and IA32_TSC_AUX into eax, edx, ecx.
         unsafe {
@@ -451,6 +406,7 @@ mod x64_platform_tests {
     /// test k cpu rdmsr commands
     #[test]
     fn test_x64_msrs_k_commands() {
+        expect_eq!(ZX_OK, console_run_script_locked("cpu features"));
         expect_eq!(ZX_OK, console_run_script_locked("cpu rdmsr 0 0x10"));
         expect_eq!(Status::BAD_STATE.into_raw(), console_run_script_locked("cpu rdmsr 9999 0x10"));
         expect_eq!(

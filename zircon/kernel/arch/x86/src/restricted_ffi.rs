@@ -6,18 +6,9 @@
 
 use zx_types::{zx_status_t, zx_thread_state_general_regs_t};
 
-use super::Iframe;
 use crate::kernel::thread::Thread;
 
 unsafe extern "C" {
-    /// Enters user space using the provided interrupt frame (`arch_enter_uspace`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that interrupts are disabled and `iframe` points to a valid
-    /// user-space `Iframe` with a canonical user instruction pointer.
-    pub(super) fn arch_enter_uspace(iframe: *const Iframe) -> !;
-
     /// Reads the saved user-mode general registers for `thread` into `out`.
     ///
     /// # Safety

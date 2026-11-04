@@ -25,8 +25,8 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 const TSS_DESC_BUSY_BIT: u64 = 1u64 << 41;
 const SEG_TYPE_TSS: u8 = 0x9;
 
-const IO_BITMAP_BITS: usize = 65536;
-const IO_BITMAP_BYTES: usize = IO_BITMAP_BITS / 8;
+pub const IO_BITMAP_BITS: usize = 65536;
+pub const IO_BITMAP_BYTES: usize = IO_BITMAP_BITS / 8;
 const TSS_BITMAP_OFFSET: usize = offset_of!(Tss64, tss_bitmap);
 
 const INTERRUPT_STACK_SIZE: usize = 4096;
@@ -193,10 +193,48 @@ pub(super) unsafe fn initialize_percpu_tss() {
 
     // SAFETY: `%gs.base` and `default_tss` are initialized for the current CPU and interrupts are
     // disabled.
-    unsafe { super::descriptor_ffi::x86_reset_tss_io_bitmap() };
+    unsafe { super::ioport::reset_tss_io_bitmap() };
 
     // SAFETY: `sel` was just populated above with a valid, non-busy 64-bit TSS descriptor.
     unsafe { x86_ltr(sel) };
+}
+
+/// Returns the kernel stack pointer (`rsp0`) from the current CPU's TSS.
+///
+/// # Safety
+///
+/// The caller must ensure that `%gs.base` is initialized for the current CPU.
+#[inline(always)]
+pub unsafe fn get_tss_sp() -> usize {
+    // SAFETY: Caller guarantees `%gs.base` points to the current CPU's `x86_percpu`.
+    // `PERCPU_KERNEL_SP_OFFSET` (`0x74`) is the offset of `default_tss.rsp0` in `x86_percpu`.
+    unsafe { x86_read_gs_offset64::<PERCPU_KERNEL_SP_OFFSET>() as usize }
+}
+
+/// Calls `f` with a mutable reference to the `IO_BITMAP_BYTES` I/O permission bitmap in the
+/// current CPU's TSS.
+///
+/// # Safety
+///
+/// The caller must ensure that `%gs.base` is initialized for the current CPU, that interrupts
+/// are disabled so no concurrent context switch or IPI modifies the current CPU's `tss_bitmap`,
+/// and that `f` does not re-enable interrupts or reentrantly access `default_tss.tss_bitmap`.
+#[inline]
+pub unsafe fn with_curr_tss_bitmap_mut<R>(f: impl FnOnce(&mut [u8; IO_BITMAP_BYTES]) -> R) -> R {
+    debug_assert!(crate::arch_rs::ints_disabled());
+    // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled on the
+    // current CPU, and `f` does not reentrantly access `default_tss.tss_bitmap`. `tss_bitmap` is
+    // a `u8` array with alignment 1 at `TSS_BITMAP_OFFSET`.
+    let tss_bitmap = unsafe {
+        let percpu = core::ptr::with_exposed_provenance_mut::<u8>(x86_read_gs_offset64::<
+            PERCPU_DIRECT_OFFSET,
+        >() as usize);
+        let bitmap_ptr = percpu
+            .add(PERCPU_DEFAULT_TSS_OFFSET + TSS_BITMAP_OFFSET)
+            .cast::<[u8; IO_BITMAP_BYTES]>();
+        &mut *bitmap_ptr
+    };
+    f(tss_bitmap)
 }
 
 /// Sets the kernel stack pointer (`rsp0`) in the current CPU's TSS (`x86_set_tss_sp`).

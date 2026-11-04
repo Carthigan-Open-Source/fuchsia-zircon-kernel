@@ -1056,6 +1056,12 @@ void X86ArchVmAspace::ContextSwitch(X86ArchVmAspace* old_aspace, X86ArchVmAspace
     x86_set_tss_io_bitmap(aspace->io_bitmap());
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+extern "C" FFI_ALWAYS_INLINE const IoBitmap* cpp_x86_arch_aspace_io_bitmap(
+    const X86ArchVmAspace* aspace) {
+  return &aspace->io_bitmap();
+}
+
 zx_status_t X86ArchVmAspace::Query(vaddr_t vaddr, paddr_t* paddr, arch_mmu_flags_t* mmu_flags) {
   DEBUG_ASSERT(pt_);
   if (!pt_) {
