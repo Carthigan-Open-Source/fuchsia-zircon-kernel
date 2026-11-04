@@ -302,7 +302,7 @@ pub extern "C" fn pv_clock_shutdown() {
 /// Checks if the para-virtualized clock is stable.
 #[unsafe(no_mangle)]
 pub extern "C" fn pv_clock_is_stable() -> bool {
-    let system_time_ptr = SYSTEM_TIME.as_ptr();
+    let system_time_ptr = SYSTEM_TIME.get().as_ptr();
 
     // SAFETY: system_time_ptr points to the valid hypervisor-mapped page.
     let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*system_time_ptr).flags)) };
@@ -336,7 +336,7 @@ pub fn calculate_tsc_freq(tsc_mul: u32, tsc_shift: i8) -> u64 {
 pub extern "C" fn pv_clock_get_tsc_freq() -> u64 {
     kprintln!("pv_clock: Fetching TSC frequency");
 
-    let system_time_ptr = SYSTEM_TIME.as_ptr();
+    let system_time_ptr = SYSTEM_TIME.get().as_ptr();
 
     // SAFETY: system_time_ptr is non-null and valid.
     let version_ptr = unsafe { ptr::addr_of!((*system_time_ptr).version) };
