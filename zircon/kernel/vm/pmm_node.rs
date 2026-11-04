@@ -50,7 +50,16 @@ const ASAN_PMM_FREE_MAGIC: u8 = 0xfb;
 define_kcounter!(PMM_ALLOC_FAILED, "vm.pmm.alloc.failed", Sum);
 define_kcounter!(PMM_ALLOC_DELAYED, "vm.pmm.alloc.delayed", Sum);
 
-pub type AllocFailureType = bindings::PmmNode_AllocFailure_Type;
+/// The source of a user-visible allocation failure reported to [`PmmNode::report_alloc_failure`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum AllocFailureType {
+    None = 0,
+    Pmm,
+    Heap,
+    Handle,
+    Other,
+}
 
 /// This enum is used to specify whether a page, when freed, should have its reuse
 /// (i.e. reallocation) delayed.  This feature exists to both improve the PMM checker's ability
@@ -110,26 +119,29 @@ impl AllocFailure {
     }
 }
 
-// Compile-time layout assertions against C++ AllocFailure
+// Compile-time layout assertions against the C++ storage reserved for `AllocFailure`. C++ zero
+// initializes this storage, so the all-zeros pattern must be `AllocFailure::default()`.
 zr::static_assert!(
-    core::mem::size_of::<AllocFailure>() == core::mem::size_of::<bindings::PmmNode_AllocFailure>()
+    core::mem::size_of::<AllocFailure>()
+        == core::mem::size_of::<bindings::PmmNode_AllocFailureStorage>()
 );
 zr::static_assert!(
     core::mem::align_of::<AllocFailure>()
-        == core::mem::align_of::<bindings::PmmNode_AllocFailure>()
+        == core::mem::align_of::<bindings::PmmNode_AllocFailureStorage>()
 );
 zr::static_assert!(
     core::mem::offset_of!(AllocFailure, r#type)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailure, type_)
+        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, type_)
 );
 zr::static_assert!(
     core::mem::offset_of!(AllocFailure, size)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailure, size)
+        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, size)
 );
 zr::static_assert!(
     core::mem::offset_of!(AllocFailure, free_count)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailure, free_count)
+        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, free_count)
 );
+zr::static_assert!(AllocFailureType::None as u8 == 0);
 
 /// Controls the behavior of requests that have the PMM_ALLOC_FLAG_CAN_WAIT.
 #[repr(u32)]
@@ -344,18 +356,18 @@ pub struct PmmNode {
     free_loaned_list: VmPageDoublyLinkedList,
 
     /// The pages comprising the memory temporarily used during phys hand-off,
-    /// populated on Init(). It is the responsibility of EndHandoff() to free this
-    /// list.
+    /// populated on init_from_ranges(). It is the responsibility of end_handoff() to
+    /// free this list.
     #[pin]
     phys_handoff_temporary_list: UnsafeCell<VmPageDoublyLinkedList>,
 
     /// The pages comprising the page-aligned regions of memory that we expect to
     /// turn into VMOs to hand-off to userspace - as determined by
-    /// PhysHandoff::IsPhysVmoType() - populated and marked as wired on Init().
+    /// PhysHandoff::IsPhysVmoType() - populated and marked as wired on init_from_ranges().
     ///
     /// It is expected that this memory will be unwired and turned into VMOs by the
     /// end of the phys hand-off phase, and it is the responsibility of
-    /// PmmNode::EndHandoff() to ensure afterward that this list is empty.
+    /// PmmNode::end_handoff() to ensure afterward that this list is empty.
     #[guarded_by(lock)]
     #[pin]
     phys_handoff_vmo_list: VmPageDoublyLinkedList,
@@ -615,6 +627,21 @@ impl PmmNode {
         })
     }
 
+    /// Initializes the PMM node's arenas from the memory ranges handed off by physboot. This in
+    /// particular initializes its arenas and wires any previously allocated special subranges or
+    /// holes.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once during single-threaded early boot before the PMM is used, and
+    /// `ranges` must be normalized and accurately describe the system's physical memory map.
+    pub unsafe fn init_from_memory_ranges(&self, ranges: &[memalloc::Range]) -> Result<(), Status> {
+        // SAFETY: The caller guarantees that `ranges` is normalized.
+        let ranges = unsafe { NormalizedRangesWitness::new_unchecked(ranges.iter().copied()) };
+        // SAFETY: The caller guarantees single-threaded early boot and a valid memory map.
+        unsafe { self.init_from_ranges(ranges) }
+    }
+
     /// Initializes the PMM node's arenas from the normalized memory ranges handed off by physboot.
     ///
     /// # Safety
@@ -814,11 +841,6 @@ impl PmmNode {
         list.splice(reserved);
     }
 
-    /// Domain-specific conversion: returns raw pointer for `PmmNode`.
-    pub fn as_raw(&self) -> *mut bindings::PmmNode {
-        (self as *const Self).cast_mut().cast()
-    }
-
     /// Return the slice of arenas from the built-in array that are known to be active. Used in
     /// loops that iterate across all arenas.
     fn active_arenas<'a>(&'a self, token: &'a LockToken<'_, PmmNodeLockClass>) -> &'a [PmmArena] {
@@ -891,7 +913,14 @@ impl PmmNode {
     }
 
     /// Ends phys handoff by freeing temporary allocations.
-    pub fn end_handoff(&self) {
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once after hand-off from physboot completes, and not concurrently
+    /// with [`Self::init_from_memory_ranges`].
+    pub unsafe fn end_handoff(&self) {
+        // SAFETY: The caller guarantees exclusive access to `phys_handoff_temporary_list` and
+        // ownership of the temporary hand-off pages in it.
         unsafe {
             self.free_list(
                 Pin::new_unchecked(&mut *self.phys_handoff_temporary_list.get()),
@@ -1065,7 +1094,7 @@ impl PmmNode {
     }
 
     /// Allocates physical pages in the specific address range.
-    pub fn alloc_range(
+    fn alloc_range(
         &self,
         mut address: PAddr,
         count: usize,
@@ -1124,7 +1153,7 @@ impl PmmNode {
                         break;
                     }
 
-                    // We never allocate loaned pages for caller of AllocRange()
+                    // We never allocate loaned pages for caller of alloc_range()
                     if page.is_loaned() {
                         break;
                     }
@@ -2214,7 +2243,7 @@ impl PmmNode {
     /// Fills |buffer| with PmmArenaInfo objects starting at |offset| arena, ordered by base
     /// address. For example, passing an |offset| of 1 would skip the 1st arena.
     ///
-    /// Returns OUT_OF_RANGE if |offset| would yield an invalid.
+    /// Returns OUT_OF_RANGE if |offset| would yield an invalid range or |buffer| is too large.
     pub fn get_arena_info<'a>(
         &self,
         offset: usize,
@@ -2225,12 +2254,9 @@ impl PmmNode {
         let active = self.active_arenas(token);
         let active_len = active.len();
 
-        if buffer.is_empty() || (offset >= active_len) {
+        if buffer.is_empty() || offset >= active_len || buffer.len() > active_len - offset {
             return Err(Status::OUT_OF_RANGE);
         }
-
-        let count = (active_len - offset).min(buffer.len());
-        let buffer = &mut buffer[0..count];
 
         // Skip the first |offset| elements and copy the next elements.
         for off in 0..buffer.len() {
@@ -2793,37 +2819,6 @@ mod witness {
 use witness::*;
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_init(
-    node: *mut PmmNode,
-    ranges: *const memalloc::Range,
-    count: usize,
-) -> zx_status_t {
-    // SAFETY: `node` is a valid pointer to the global PmmNode during single-threaded early boot.
-    let node = unsafe { &*node };
-    let slice = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: Caller provides a valid span of `count` ranges; Rust `memalloc::Range` is
-        // layout-compatible with the C++ version.
-        unsafe { core::slice::from_raw_parts(ranges, count) }
-    };
-    // SAFETY: The ranges handed off from physboot to `PmmNode::Init` are normalized, and this is
-    // called once during single-threaded early boot.
-    let ranges = unsafe { NormalizedRangesWitness::new_unchecked(slice.iter().copied()) };
-    match unsafe { node.init_from_ranges(ranges) } {
-        Ok(()) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_end_handoff(node: *mut PmmNode) {
-    // SAFETY: node is a valid PmmNode pointer.
-    let node = unsafe { &*node };
-    node.end_handoff();
-}
-
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_alloc_page(
     node: *mut PmmNode,
     alloc_flags: u32,
@@ -2834,59 +2829,6 @@ unsafe extern "C" fn rust_pmm_node_alloc_page(
     match node.alloc_page(alloc_flags) {
         Ok(page) => {
             unsafe { *out_page = page.as_ffi() };
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_alloc_pages(
-    node: *mut PmmNode,
-    count: usize,
-    alloc_flags: u32,
-    list: *mut VmPageDoublyLinkedList,
-) -> zx_status_t {
-    // SAFETY: node and list are valid and pinned.
-    let node = unsafe { &*node };
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    match node.alloc_pages(count, alloc_flags, list) {
-        Ok(()) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_alloc_range(
-    node: *mut PmmNode,
-    address: u64,
-    count: usize,
-    list: *mut VmPageDoublyLinkedList,
-) -> zx_status_t {
-    // SAFETY: node and list are valid and pinned.
-    let node = unsafe { &*node };
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    match node.alloc_range(PAddr(address as usize), count, list) {
-        Ok(()) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_alloc_contiguous(
-    node: *mut PmmNode,
-    count: usize,
-    alloc_flags: u32,
-    alignment_log2: u8,
-    pa: *mut u64,
-    list: *mut VmPageDoublyLinkedList,
-) -> zx_status_t {
-    // SAFETY: node, pa, and list are valid and pinned.
-    let node = unsafe { &*node };
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    match node.alloc_contiguous(count, alloc_flags, alignment_log2, list) {
-        Ok(out_pa) => {
-            unsafe { *pa = out_pa.0 as u64 };
             zx_types::ZX_OK
         }
         Err(status) => status.into_raw(),
@@ -3008,17 +2950,6 @@ unsafe extern "C" fn rust_pmm_node_begin_free_loaned_array(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_unwire_page(
-    node: *mut PmmNode,
-    page: *mut page_bindings::vm_page_t,
-) {
-    // SAFETY: node and page are valid.
-    let node = unsafe { &*node };
-    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    node.unwire_page(page);
-}
-
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_wait_for_single_page_allocation(
     node: *mut PmmNode,
     deadline: zx_instant_mono_t,
@@ -3039,121 +2970,6 @@ unsafe extern "C" fn rust_pmm_node_wait_for_single_page_allocation(
         }
         Err(status) => status.into_raw(),
     }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_free_pages(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_free_pages()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_loaned_free_pages(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_loaned_free_pages()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_loan_cancelled_pages(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_loan_cancelled_pages()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_loaned_not_free_pages(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_loaned_not_free_pages()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_loaned_pages(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_loaned_pages()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_count_total_bytes(node: *const PmmNode) -> u64 {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.count_total_bytes()
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_dump_free(node: *const PmmNode) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.dump_free();
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_dump(node: *const PmmNode, is_panic: bool) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.dump(is_panic);
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_get_arena_info(
-    node: *const PmmNode,
-    count: usize,
-    i: u64,
-    buffer: *mut PmmArenaInfo,
-    buffer_size: usize,
-) -> zx_status_t {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    let num_arenas = node.num_arenas();
-    if count == 0 || (count + i as usize > num_arenas) || (i as usize >= num_arenas) {
-        return zx_types::ZX_ERR_OUT_OF_RANGE;
-    }
-    if buffer_size < count * core::mem::size_of::<PmmArenaInfo>() {
-        return zx_types::ZX_ERR_BUFFER_TOO_SMALL;
-    }
-    // SAFETY: Validated count is not 0 and buffer is at least large enough.
-    let slice =
-        unsafe { core::slice::from_raw_parts_mut(buffer as *mut MaybeUninit<PmmArenaInfo>, count) };
-    // SAFETY: buffer is checked against buffer_size in get_arena_info_raw.
-    match node.get_arena_info(i as usize, slice) {
-        Ok(result) => {
-            if result.len() < count {
-                zx_types::ZX_ERR_BUFFER_TOO_SMALL
-            } else {
-                zx_types::ZX_OK
-            }
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_check_all_free_pages(node: *mut PmmNode) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.check_all_free_pages();
-}
-
-#[unsafe(no_mangle)]
-#[cfg(sanitize = "address")]
-unsafe extern "C" fn rust_pmm_node_poison_all_free_pages(node: *mut PmmNode) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.poison_all_free_pages();
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_report_alloc_failure(
-    node: *mut PmmNode,
-    failure: *const AllocFailure,
-) {
-    // SAFETY: node and failure are valid.
-    let node = unsafe { &*node };
-    let failure = unsafe { *failure };
-    node.report_alloc_failure(failure);
 }
 
 /// Unit tests for PmmNode.

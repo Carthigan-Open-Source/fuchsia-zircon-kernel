@@ -134,7 +134,7 @@ impl PmmArena {
             selected_arena_base,
             selected_arena_base + selected_arena_size
         );
-        // Intentionally similar to the logging in PmmNode::InitReservedRange().
+        // Intentionally similar to the logging in PmmNode::init_reserved_range().
         dprintf!(
             INFO,
             "PMM: reserved [{:#x}, {:#x}): bookkeeping\n",

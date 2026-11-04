@@ -30,7 +30,6 @@ source_set("vm") {
     "pmm.cc",
     "pmm_arena.cc",
     "pmm_checker.cc",
-    "pmm_ffi.cc",
     "pmm_node.cc",
     "scanner.cc",
     "stream_size_manager.cc",
@@ -218,61 +217,6 @@ kernel_bindgen_crate("physmap-bindings") {
   ]
 }
 
-kernel_bindgen_crate("pmm-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "pmm_bindings.rs"
-  cpp = true
-
-  notice_year = 2026
-  function_allowlist = [
-    "cpp_pmm_alloc_page",
-    "cpp_pmm_alloc_pages",
-    "cpp_pmm_alloc_contiguous",
-    "cpp_pmm_free_page",
-    "cpp_pmm_free_list",
-    "cpp_pmm_init",
-    "cpp_pmm_num_arenas",
-    "cpp_pmm_get_arena_info",
-    "cpp_paddr_to_vm_page",
-  ]
-  type_allowlist = []
-  type_blocklist = [
-    "PmmOptDelayReuse",
-    "PmmNode",
-    "VmPageDoublyLinkedList",
-    "memalloc::Range",
-    "pmm_arena_info",
-    "pmm_arena_info_t",
-    "uint",
-    "vm_page_t",
-    "zx_paddr_t",
-    "zx_status_t",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [
-    ":page-bindings",
-    ":pmm-arena-bindings",
-    ":pmm-node-bindings",
-    "//sdk/rust/zx-types",
-    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
-  ]
-  var_allowlist = [ "PMM_ALLOC_FLAG_.*" ]
-  edition = "2024"
-  raw_lines = [
-    "#![no_std]",
-    "use memalloc::Range as memalloc_Range;",
-    "use page_bindings::vm_page_t;",
-    "pub use pmm_arena_bindings::{pmm_arena_info, pmm_arena_info_t};",
-    "pub use zx_types::{zx_paddr_t, zx_status_t};",
-    "pub use pmm_node_bindings::PmmOptDelayReuse;",
-    "pub type PmmNode = pmm_node_bindings::PmmNode;",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
-  ]
-  expect_lints = []
-}
-
 kernel_bindgen_crate("pmm-checker-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/pmm_checker.h" ]
@@ -339,7 +283,6 @@ kernel_bindgen_crate("pmm-node-bindings") {
     "AutounsignalEvent",
     "Event",
     "VmCompression",
-    "VmCowPages",
     "VmPageDoublyLinkedList",
   ]
   opaque_types = [
@@ -356,7 +299,6 @@ kernel_bindgen_crate("pmm-node-bindings") {
   rustified_enum = [
     "PmmOptDelayReuse",
     "PmmNode_ShouldWaitState",
-    "PmmNode_AllocFailure_Type",
   ]
   deps = [
     ":compression-bindings",
@@ -380,7 +322,6 @@ kernel_bindgen_crate("pmm-node-bindings") {
     "pub use pmm_arena_bindings::PmmArena;",
     "pub use pmm_checker_bindings::PmmChecker;",
     "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t, zx_paddr_t, zx_status_t};",
-    "pub type VmCowPages = *const core::ffi::c_void;",
     "pub type VmPageDoublyLinkedList = usize;",
   ]
   expect_lints = [
@@ -1617,7 +1558,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     ":compressor-bindings",
     ":page-bindings",
     ":page-source-bindings",
-    ":pmm-bindings",
+    ":pmm-node-bindings",
     ":vm-object-bindings",
     ":vm-page-list-bindings",
     "//sdk/rust/zx-types",
@@ -1629,7 +1570,8 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "pub use compressor_bindings::VmCompressor;",
     "use page_bindings::vm_page_t;",
     "use page_source_bindings::MultiPageRequest;",
-    "pub use pmm_bindings::{PmmOptDelayReuse, VmPageDoublyLinkedList};",
+    "pub use pmm_node_bindings::PmmOptDelayReuse;",
+    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
     "pub use vm_object_bindings::{SupplyOptions, VmObject_RangeChangeOp};",
     "use vm_page_list_bindings::VmPageSpliceList;",
     "use zx_types::zx_paddr_t as paddr_t;",
@@ -1699,7 +1641,6 @@ kernel_rust_mod("vm-rs") {
     ":page-source-bindings",
     ":physmap-bindings",
     ":pmm-arena-bindings",
-    ":pmm-bindings",
     ":pmm-checker-bindings",
     ":pmm-node-bindings",
     ":vm-address-region-bindings",

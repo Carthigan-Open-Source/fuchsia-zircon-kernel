@@ -7,25 +7,23 @@
 use super::evictor::Evictor;
 use super::pmm_arena::PmmArenaInfo;
 use super::pmm_checker::PmmChecker;
-use super::pmm_node::PmmNode;
-pub use super::pmm_node::{AllocFailure, AllocFailureType};
+pub use super::pmm_node::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT, AllocFailure, AllocFailureType};
+use super::pmm_node::{PmmNode, PmmOptDelayReuse};
 #[cfg(target_arch = "x86_64")]
 use crate::arch_rs::feature::x86_has_hypervisor;
 use crate::counters::define_kcounter;
 use crate::kernel::types::PAddr;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_queues::PageQueues;
+use crate::vm::vm::vm_ktrace_duration;
 use boot_options::{BootOptions, CheckerEnable};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use debug::dprintf;
 use kprint::kprint;
-use pmm_bindings as bindings;
+use page_bindings::vm_page_t;
 use zx_status::Status;
-
-// Flags for PMM allocation routines.
-pub const ALLOC_FLAG_ANY: u32 = bindings::PMM_ALLOC_FLAG_ANY;
-pub const ALLOC_FLAG_CAN_WAIT: u32 = bindings::PMM_ALLOC_FLAG_CAN_WAIT;
+use zx_types::zx_status_t;
 
 // Number of bytes available in the PMM after kernel init, but before userspace init.
 define_kcounter!(BOOT_MEMORY_BYTES, "boot.memory.post_init_free_bytes", Sum);
@@ -65,25 +63,24 @@ init::lk_init_hook!(pmm_fill, pmm_fill_free_pages, init::LK_INIT_LEVEL_VM);
 
 /// Allocates a single physical page from the PMM.
 pub fn alloc_page(flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
-    let mut page = core::ptr::null_mut();
-    let mut paddr: bindings::zx_paddr_t = 0;
-    // SAFETY: FFI call passing valid stack addresses to store the page pointer and physical
-    // address.
-    let status = unsafe { bindings::cpp_pmm_alloc_page(flags, &mut page, &mut paddr) };
-    Status::ok(status)?;
-    // SAFETY: `page` is a valid page pointer returned by the PMM on success.
-    let page_ptr = unsafe { VmPagePtr::from_ffi(page) }.ok_or(Status::NO_MEMORY)?;
-    Ok((page_ptr, PAddr(paddr)))
+    vm_ktrace_duration!(3, "pmm_alloc_page", "count" => 1u64, "alloc_flags" => flags);
+    let page = node().alloc_page(flags)?;
+    // SAFETY: The page was just allocated and is exclusively owned by this function.
+    let paddr = unsafe { page.paddr() };
+    Ok((page, paddr))
 }
 
 /// Frees a single physical page back to the PMM.
 ///
 /// # Safety
 ///
-/// Caller must ensure `page` is a valid allocated PMM page that has not already been freed.
+/// Caller must transfer exclusive ownership of `page`, which must be a valid
+/// allocated, non-loaned (`!page.is_loaned()`) PMM page that has not already
+/// been freed and is not in any page queue.
 pub unsafe fn free_page(page: VmPagePtr) {
-    // SAFETY: Caller guarantees `page` is a valid allocated PMM page.
-    unsafe { bindings::cpp_pmm_free_page(page.as_ffi()) };
+    vm_ktrace_duration!(3, "pmm_free_page");
+    // SAFETY: Caller guarantees exclusive ownership of a valid allocated, non-loaned PMM page.
+    unsafe { node().free_page(page, PmmOptDelayReuse::Default) };
 }
 
 /// Frees every page on `list` back to the PMM, emptying the list.  The PMM lock
@@ -91,28 +88,21 @@ pub unsafe fn free_page(page: VmPagePtr) {
 ///
 /// # Safety
 ///
-/// Caller must ensure every page on the list is a valid allocated PMM page that
-/// has not already been freed.
+/// Caller must transfer exclusive ownership of every page on `list`, each of
+/// which must be a valid allocated, non-loaned (`!page.is_loaned()`) PMM page
+/// that has not already been freed.
 pub unsafe fn free_list(list: Pin<&mut VmPageDoublyLinkedList>) {
     if list.is_empty() {
         return;
     }
-    // SAFETY: `DoublyLinkedList` is `repr(C)` and mirrors `VmPageDoublyLinkedList`
-    // -- a bare head pointer with the same sentinel encoding -- so C++ can drain it
-    // in place.  The caller guarantees the pages.
-    unsafe {
-        bindings::cpp_pmm_free_list(
-            (list.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
-        )
-    };
+    vm_ktrace_duration!(3, "pmm_free");
+    // SAFETY: The caller guarantees exclusive ownership of valid allocated, non-loaned pages.
+    unsafe { node().free_list(list, PmmOptDelayReuse::Default) };
 }
 
 /// Converts a physical address to a `VmPagePtr`.
 pub fn paddr_to_vm_page(paddr: PAddr) -> Option<VmPagePtr> {
-    // SAFETY: `cpp_paddr_to_vm_page` accepts any physical address and returns null if not found.
-    let raw = unsafe { bindings::cpp_paddr_to_vm_page(paddr.0) };
-    // SAFETY: cpp_paddr_to_vm_page returns a valid VmPagePtr, or null.
-    unsafe { VmPagePtr::from_ffi(raw) }
+    node().paddr_to_page(paddr)
 }
 
 /// Allocate count pages of physical memory, adding to the tail of the passed list.
@@ -127,15 +117,8 @@ pub fn alloc_pages(
     flags: u32,
     list: Pin<&mut VmPageDoublyLinkedList>,
 ) -> Result<(), Status> {
-    // SAFETY: FFI call passing pointer to `list`.
-    let status = unsafe {
-        bindings::cpp_pmm_alloc_pages(
-            count,
-            flags,
-            (list.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
-        )
-    };
-    Status::ok(status)
+    vm_ktrace_duration!(3, "pmm_alloc_pages", "count" => count as u64, "alloc_flags" => flags);
+    node().alloc_pages(count, flags, list)
 }
 
 /// Allocate a run of contiguous pages, aligned on log2 byte boundary (0-31).
@@ -145,51 +128,42 @@ pub fn alloc_contiguous(
     count: usize,
     flags: u32,
     align_log2: u8,
-    list: Pin<&mut VmPageDoublyLinkedList>,
+    mut list: Pin<&mut VmPageDoublyLinkedList>,
 ) -> Result<PAddr, Status> {
-    let mut pa: bindings::zx_paddr_t = 0;
-    // SAFETY: FFI call passing stack pointer for `pa` and pointer to `list`.
-    let status = unsafe {
-        bindings::cpp_pmm_alloc_contiguous(
-            count,
-            flags,
-            align_log2,
-            &mut pa,
-            (list.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
-        )
-    };
-    Status::ok(status)?;
-    Ok(PAddr(pa))
+    vm_ktrace_duration!(
+        3,
+        "pmm_alloc_contiguous",
+        "count" => count as u64,
+        "alloc_flags" => flags
+    );
+    // If we're called with a single page, just fall through to the regular allocation routine.
+    if count == 1 && (align_log2 as usize) <= page::SHIFT {
+        core::hint::cold_path();
+        let page = node().alloc_page(flags)?;
+        // SAFETY: The page was just allocated and is exclusively owned by this function.
+        let paddr = unsafe { page.paddr() };
+        // SAFETY: The page was just allocated, is exclusively owned by this function and is not in
+        // any other list.
+        unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+        return Ok(paddr);
+    }
+    node().alloc_contiguous(count, flags, align_log2, list)
 }
 
 /// Returns the number of physical memory arenas.
 pub fn num_arenas() -> usize {
-    // SAFETY: No preconditions.
-    unsafe { bindings::cpp_pmm_num_arenas() }
+    node().num_arenas()
 }
 
-// Fills |buffer| with PmmArenaInfo objects starting at |offset| arena, ordered by base address.
-// For example, passing an |offset| of 1 would skip the 1st arena.
-//
-// Returns OUT_OF_RANGE if |offset| would yield an invalid range or |buffer| is too large.
-//
-// Returns BUFFER_TOO_SMALL if the |buffer| is too small.
+/// Fills `buffer` with `PmmArenaInfo` objects starting at `offset` arena, ordered by base address.
+/// For example, passing an `offset` of 1 would skip the 1st arena.
+///
+/// Returns `OUT_OF_RANGE` if `offset` would yield an invalid range or `buffer` is too large.
 pub fn get_arena_info(
     offset: usize,
     buffer: &mut [MaybeUninit<PmmArenaInfo>],
 ) -> Result<&mut [PmmArenaInfo], Status> {
-    // SAFETY: FFI call passing point to |buffer|.
-    let status = unsafe {
-        bindings::cpp_pmm_get_arena_info(
-            buffer.len(),
-            offset as u64,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() * core::mem::size_of::<PmmArenaInfo>(),
-        )
-    };
-    Status::ok(status)?;
-    // SAFETY: cpp_pmm_get_arena_info fully initializes this buffer on success.
-    unsafe { Ok(buffer.assume_init_mut()) }
+    node().get_arena_info(offset, buffer)
 }
 
 /// Returns the static `PageQueues` instance associated with the PMM.
@@ -248,21 +222,31 @@ pub fn print_physical_page_borrowing_stats() {
     );
 }
 
-/// Initializes the PMM with the provided, unnormalized and normalized memory
-/// ranges. This in particular initializes its arenas and wires any previously
-/// allocated special subranges or holes.
+/// Initializes the PMM with the provided normalized memory ranges. This in
+/// particular initializes its arenas and wires any previously allocated special
+/// subranges or holes.
 ///
 /// # Safety
 ///
 /// Must only be called once during single-threaded early boot before the PMM is
-/// used, and `ranges` must accurately describe the system's physical memory
-/// map.
+/// used, and `ranges` must be normalized and accurately describe the system's
+/// physical memory map.
 pub unsafe fn init(ranges: &[memalloc::Range]) -> Result<(), Status> {
-    // SAFETY: Caller guarantees early-boot single-threaded preconditions and a valid physical
-    // memory map, and `ranges.as_ptr()` and `ranges.len()` describe a valid slice for the
-    // duration of the call.
-    let status = unsafe { bindings::cpp_pmm_init(ranges.as_ptr(), ranges.len()) };
-    Status::ok(status)
+    // SAFETY: Caller guarantees early-boot single-threaded preconditions and a normalized, valid
+    // physical memory map.
+    unsafe { node().init_from_memory_ranges(ranges) }
+}
+
+/// Ends the PMM's role within the context of phys handoff: it frees all physical
+/// memory temporarily used for the hand-off from physboot.
+///
+/// # Safety
+///
+/// Must be called at most once after hand-off from physboot completes, and not
+/// concurrently with [`init`].
+pub unsafe fn end_handoff() {
+    // SAFETY: The caller guarantees the hand-off preconditions of `PmmNode::end_handoff`.
+    unsafe { node().end_handoff() };
 }
 
 /// Should be called after the kernel command line has been parsed.
@@ -356,6 +340,136 @@ pub fn pmm_checker_check_all_free_pages() {
 #[inline]
 pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompression> {
     node().get_page_compression()
+}
+
+// C++ entry points, declared in <vm/pmm.h>.
+
+/// C++ entry point for [`init`]; see `pmm_init()`.
+///
+/// # Safety
+///
+/// `ranges` must point to `count` valid ranges, and the requirements of [`init`] must be met.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_init(ranges: *const memalloc::Range, count: usize) -> zx_status_t {
+    // SAFETY: The caller guarantees that `ranges` points to `count` valid ranges; the Rust
+    // `memalloc::Range` is layout-compatible with the C++ version.
+    let ranges = unsafe { zr::slice_from_raw_parts(ranges, count) };
+    // SAFETY: The caller guarantees the requirements of `init`.
+    match unsafe { init(ranges) } {
+        Ok(()) => zx_types::ZX_OK,
+        Err(status) => status.into_raw(),
+    }
+}
+
+/// C++ entry point for [`end_handoff`].
+///
+/// # Safety
+///
+/// Must be called at most once after hand-off from physboot completes, and not
+/// concurrently with [`init`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pmm_end_handoff() {
+    // SAFETY: The caller guarantees the hand-off preconditions of `end_handoff`.
+    unsafe { end_handoff() };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pmm_num_arenas() -> usize {
+    num_arenas()
+}
+
+/// # Safety
+///
+/// `buffer` must be non-null, properly aligned for `PmmArenaInfo`, and valid for exclusive
+/// writes of `buffer_size` bytes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pmm_get_arena_info(
+    count: usize,
+    i: u64,
+    buffer: *mut PmmArenaInfo,
+    buffer_size: usize,
+) -> zx_status_t {
+    let num_arenas = num_arenas();
+    let i = i as usize;
+    if count == 0 || i >= num_arenas || count > num_arenas - i {
+        return zx_types::ZX_ERR_OUT_OF_RANGE;
+    }
+    if buffer_size < count * core::mem::size_of::<PmmArenaInfo>() {
+        return zx_types::ZX_ERR_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `count` is non-zero and the caller guarantees that `buffer` is non-null, aligned,
+    // and exclusively writable for `buffer_size` bytes, which was checked above to hold `count`
+    // elements.
+    let buffer = unsafe {
+        core::slice::from_raw_parts_mut(buffer.cast::<MaybeUninit<PmmArenaInfo>>(), count)
+    };
+    match get_arena_info(i, buffer) {
+        Ok(_) => zx_types::ZX_OK,
+        Err(status) => status.into_raw(),
+    }
+}
+
+/// # Safety
+///
+/// `list` must be non-null, properly aligned, and point to a valid, initialized, pinned page list
+/// to which the caller has exclusive access.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pmm_alloc_pages(
+    count: usize,
+    alloc_flags: u32,
+    list: *mut VmPageDoublyLinkedList,
+) -> zx_status_t {
+    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned; the
+    // C++ list is never moved.
+    let list = unsafe { Pin::new_unchecked(&mut *list) };
+    match alloc_pages(count, alloc_flags, list) {
+        Ok(()) => zx_types::ZX_OK,
+        Err(status) => status.into_raw(),
+    }
+}
+
+/// # Safety
+///
+/// `pa` must be non-null, properly aligned, valid for writes, and disjoint from `*list`. `list`
+/// must be non-null, properly aligned, and point to a valid, initialized, pinned page list to
+/// which the caller has exclusive access.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pmm_alloc_contiguous(
+    count: usize,
+    alloc_flags: u32,
+    align_log2: u8,
+    pa: *mut u64,
+    list: *mut VmPageDoublyLinkedList,
+) -> zx_status_t {
+    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned; the
+    // C++ list is never moved.
+    let list = unsafe { Pin::new_unchecked(&mut *list) };
+    match alloc_contiguous(count, alloc_flags, align_log2, list) {
+        Ok(paddr) => {
+            // SAFETY: The caller guarantees that `pa` is non-null, aligned, valid for writes, and
+            // disjoint from `*list`.
+            unsafe { *pa = paddr.0 as u64 };
+            zx_types::ZX_OK
+        }
+        Err(status) => status.into_raw(),
+    }
+}
+
+/// # Safety
+///
+/// `page` must be a valid page in the `WIRED` state, and the caller must transfer exclusive
+/// ownership of `page`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pmm_unwire_page(page: *mut vm_page_t) {
+    // SAFETY: The caller guarantees that `page` is a valid page.
+    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
+    node().unwire_page(page);
+}
+
+#[cfg(sanitize = "address")]
+#[unsafe(no_mangle)]
+extern "C" fn pmm_asan_poison_all_free_pages() {
+    node().poison_all_free_pages();
 }
 
 /// Kernel console `pmm` command implementation.

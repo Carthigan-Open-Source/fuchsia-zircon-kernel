@@ -78,19 +78,11 @@ zr::static_assert!(
 );
 zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 
-/// `memalloc::Range` as handed off by physboot.  Only ever passed through to the
-/// PMM, never read here.
-#[repr(C)]
-struct MemallocRange {
-    _opaque: [u8; 0],
-}
-
 unsafe extern "C" {
     fn cpp_phys_handoff_cpu_topology(count: &mut usize) -> *const zbi::TopologyNode;
-    fn cpp_phys_handoff_memory(count: &mut usize) -> *const MemallocRange;
+    fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
-    fn cpp_pmm_init(ranges: *const MemallocRange, count: usize) -> Result<(), Status>;
     fn cpp_print_current_thread_backtrace();
     fn lk_init_secondary_cpus(secondary_cpu_count: u32);
 }
@@ -562,7 +554,10 @@ pub extern "C" fn rust_platform_early_init() {
     let ranges = unsafe { cpp_phys_handoff_memory(&mut range_count) };
     // SAFETY: `ranges` and `range_count` describe the memory ranges physboot
     // handed off, which stay valid until the handoff ends, after this call.
-    assert!(unsafe { cpp_pmm_init(ranges, range_count) }.is_ok());
+    let ranges = unsafe { zr::slice_from_raw_parts(ranges, range_count) };
+    // SAFETY: This runs once during single-threaded early boot with the normalized physical memory
+    // map from physboot.
+    assert!(unsafe { pmm::init(ranges) }.is_ok());
 }
 
 /// Platform initialization before the VM is up.  Nothing to do here.

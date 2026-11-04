@@ -6,7 +6,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 
-#include <lib/memalloc/range.h>
 #include <lib/page/size.h>
 
 #include <fbl/canary.h>
@@ -17,14 +16,8 @@
 #include <ktl/span.h>
 #include <vm/evictor.h>
 #include <vm/page_queues.h>
-#include <vm/physical_page_borrowing_config.h>
 #include <vm/pmm_arena.h>
 #include <vm/pmm_checker.h>
-
-// Forward declaration; defined in <lib/memalloc/range.h>
-namespace memalloc {
-struct Range;
-}
 
 // flags for allocation routines below
 #define PMM_ALLOC_FLAG_ANY (0 << 0)  // no restrictions on which arena to allocate from
@@ -52,7 +45,11 @@ enum class PmmOptDelayReuse : bool { Default, Yes };
 class FreeLoanedPagesHolder;
 class VmCompression;
 
-// per numa node collection of pmm arenas and worker threads
+// Per numa node collection of pmm arenas and worker threads.
+//
+// The implementation of this class lives in Rust (see pmm_node.rs), which overlays this object and
+// asserts that its layout matches. The C++ definition exists to own the storage of the global
+// instance and to provide the subset of the interface that C++ code needs.
 class PmmNode {
  public:
   // This constructor may be called early in the boot sequence so make sure it does not do any "real
@@ -61,11 +58,6 @@ class PmmNode {
   ~PmmNode() = default;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(PmmNode);
-
-  zx_status_t Init(ktl::span<const memalloc::Range> ranges);
-
-  // See pmm_end_handoff().
-  void EndHandoff();
 
   vm_page_t* PaddrToPage(paddr_t addr) TA_NO_THREAD_SAFETY_ANALYSIS;
 
@@ -94,10 +86,6 @@ class PmmNode {
 
   // main allocator routines
   zx::result<vm_page_t*> AllocPage(uint alloc_flags);
-  zx_status_t AllocPages(size_t count, uint alloc_flags, VmPageDoublyLinkedList* list);
-  zx_status_t AllocRange(paddr_t address, size_t count, VmPageDoublyLinkedList* list);
-  zx_status_t AllocContiguous(size_t count, uint alloc_flags, uint8_t alignment_log2, paddr_t* pa,
-                              VmPageDoublyLinkedList* list);
   void FreePage(vm_page* page, PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default);
   void FreeList(VmPageDoublyLinkedList* list,
                 PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default);
@@ -137,8 +125,6 @@ class PmmNode {
       fit::inline_function<void(vm_page_t**, size_t, VmPageDoublyLinkedList*)> release_list,
       FreeLoanedPagesHolder& flph);
 
-  void UnwirePage(vm_page* page);
-
   // Waits the system to exit low memory state and then attempts to allocate.
   //
   // To prevent herding problem, and because allocation compete for the `PmmNode::lock_` anyway,
@@ -159,37 +145,6 @@ class PmmNode {
   // the wait continues.
   zx::result<vm_page_t*> WaitForSinglePageAllocation(Deadline deadline, bool suspendable);
 
-  uint64_t CountFreePages() const;
-  uint64_t CountLoanedFreePages() const;
-  uint64_t CountLoanCancelledPages() const;
-  // Not actually used and cancelled is still not free, since the page can't be allocated in that
-  // state.
-  uint64_t CountLoanedNotFreePages() const;
-  uint64_t CountLoanedPages() const;
-  uint64_t CountTotalBytes() const;
-
-  // printf free and overall state of the internal arenas
-  // NOTE: both functions skip mutexes and can be called inside timer or crash context
-  // though the data they return may be questionable
-  void DumpFree() const TA_NO_THREAD_SAFETY_ANALYSIS;
-  void Dump(bool is_panic) const TA_NO_THREAD_SAFETY_ANALYSIS;
-
-  // Returns the number of active arenas.
-  size_t NumArenas() const {
-    Guard<Mutex> guard{&lock_};
-    return active_arenas().size();
-  }
-
-  // Copies |count| pmm_arena_info_t objects into |buffer| starting with the |i|-th arena ordered by
-  // base address.  For example, passing an |i| of 1 would skip the 1st arena.
-  //
-  // The objects will be sorted in ascending order by arena base address.
-  //
-  // Returns ZX_ERR_OUT_OF_RANGE if |count| is 0 or |i| and |count| specificy an invalid range.
-  //
-  // Returns ZX_ERR_BUFFER_TOO_SMALL if the buffer is too small.
-  zx_status_t GetArenaInfo(size_t count, uint64_t i, pmm_arena_info_t* buffer, size_t buffer_size);
-
   PageQueues* GetPageQueues() { return &page_queues_; }
 
   // Retrieve any page compression instance. If this returns non-null then it's return value will
@@ -199,50 +154,8 @@ class PmmNode {
     return page_compression_.get();
   }
 
-  // Synchronously walk the PMM's free list (and free loaned list) and validate each page.  This is
-  // an incredibly expensive operation and should only be used for debugging purposes.
-  void CheckAllFreePages();
-
-#if __has_feature(address_sanitizer)
-  // Synchronously walk the PMM's free list (and free loaned list) and poison each page.
-  void PoisonAllFreePages();
-#endif
-
-  // Return a pointer to this object's free fill checker.
-  //
-  // For test and diagnostic purposes.
-  PmmChecker* Checker() { return &checker_; }
-
-  // Tell this PmmNode that we've failed a user-visible allocation.  Calling this method will
-  // (optionally) trigger an asynchronous OOM response. To improve diagnostics some information
-  // about the source of the failure can be provided.
-  struct AllocFailure {
-    enum class Type : uint8_t {
-      None,
-      Pmm,
-      Heap,
-      Handle,
-      Other,
-    };
-    Type type = Type::None;
-    size_t size = 0;
-    uint64_t free_count = 0;
-  };
-  void ReportAllocFailure(AllocFailure failure) TA_EXCL(lock_);
-
  private:
-  zx_status_t InitArena(const PmmArenaSelection& selected);
-
-  // An initialization subroutine to update PMM bookkeeping to reflect that a
-  // given range is to be regarded as reserved (e.g., wired). This is used for
-  // both special pre-PMM allocations (e.g., the kernel memory image) as well as
-  // holes in RAM contained within arenas (indicated by type
-  // memalloc::Type::kReserved).
-  //
-  // `range` is expected to be page-aligned and to not intersect with past
-  // ranges provided to this method.
-  void InitReservedRange(const memalloc::Range& range);
-
+  // Fields marked [[maybe_unused]] are only accessed from Rust; C++ merely reserves their storage.
   fbl::Canary<fbl::magic("PNOD")> canary_;
 
   mutable DECLARE_MUTEX(PmmNode) lock_;
@@ -263,17 +176,17 @@ class PmmNode {
   [[maybe_unused]] VmPageDoublyLinkedList free_loaned_list_ TA_GUARDED(loaned_list_lock_);
 
   // The pages comprising the memory temporarily used during phys hand-off,
-  // populated on Init(). It is the responsibility of EndHandoff() to free this
-  // list.
+  // populated on pmm_init(). It is the responsibility of pmm_end_handoff() to
+  // free this list.
   [[maybe_unused]] VmPageDoublyLinkedList phys_handoff_temporary_list_;
 
   // The pages comprising the page-aligned regions of memory that we expect to
   // turn into VMOs to hand-off to userspace - as determined by
-  // PhysHandoff::IsPhysVmoType() - populated and marked as wired on Init().
+  // PhysHandoff::IsPhysVmoType() - populated and marked as wired on pmm_init().
   //
   // It is expected that this memory will be unwired and turned into VMOs by the
   // end of the phys hand-off phase, and it is the responsibility of
-  // PmmNode::EndHandoff() to ensure afterward that this list is empty.
+  // pmm_end_handoff() to ensure afterward that this list is empty.
   [[maybe_unused]] VmPageDoublyLinkedList phys_handoff_vmo_list_ TA_GUARDED(lock_);
 
   // The pages intended to be permanently reserved.
@@ -305,8 +218,14 @@ class PmmNode {
   // OOM response.  See |MemoryWatchdog::WorkerThread|.
   [[maybe_unused]] ktl::atomic<bool> alloc_failed_no_mem_{false};
 
-  // A record of the first time an allocation failure is reported to aid in diagnostics.
-  [[maybe_unused]] AllocFailure first_alloc_failure_ TA_GUARDED(lock_);
+  // A record of the first time an allocation failure is reported to aid in diagnostics. This is
+  // storage for the Rust `AllocFailure` type (see pmm_node.rs), whose initial value is all zeros.
+  struct AllocFailureStorage {
+    uint8_t type;
+    size_t size;
+    uint64_t free_count;
+  };
+  [[maybe_unused]] AllocFailureStorage first_alloc_failure_ TA_GUARDED(lock_) = {};
 
   // If mem_signal_ is not null, then once the available free memory falls outside of the defined
   // lower and upper bound the signal is raised. This is a one-shot signal and is cleared after
