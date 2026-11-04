@@ -531,9 +531,7 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
   function_allowlist = [
     "cpp_arch_vm_aspace_accessed_since_last_check",
     "cpp_arch_vm_aspace_arch_table_phys",
-    "cpp_arch_vm_aspace_construct",
     "cpp_arch_vm_aspace_destroy",
-    "cpp_arch_vm_aspace_destruct",
     "cpp_arch_vm_aspace_disable_updates",
     "cpp_arch_vm_aspace_handoff_page_tables_from_physboot",
     "cpp_arch_vm_aspace_harvest_accessed",
@@ -554,7 +552,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",
-    "kArchVmAspace.*",
   ]
   type_allowlist = [
     "ArchVmAspace",
@@ -562,9 +559,7 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "ArchVmAspaceInterface_ExistingEntryAction",
     "ArchVmAspaceInterface_NonTerminalAction",
     "ArchVmAspaceInterface_TerminalAction",
-    "ArchVmAspaceInterface_page_alloc_fn_t",
     "arch_mmu_flags_t",
-    "uint",
   ]
   opaque_types = [ "ArchVmAspace" ]
   function_blocklist = [ "ArchVmAspace_.*" ]
@@ -573,7 +568,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "VmPageDoublyLinkedList",
     "paddr_t",
     "vaddr_t",
-    "vm_page",
     "zx_paddr_t",
     "zx_status_t",
     "zx_vaddr_t",
@@ -584,14 +578,10 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "--newtype-enum=ArchVmAspaceInterface_NonTerminalAction",
     "--newtype-enum=ArchVmAspaceInterface_TerminalAction",
   ]
-  deps = [
-    ":page-bindings",
-    "//sdk/rust/zx-types",
-  ]
+  deps = [ "//sdk/rust/zx-types" ]
   edition = "2024"
   raw_lines = [
     "#![no_std]",
-    "pub use page_bindings::vm_page_t as vm_page;",
     "pub use zx_types::{zx_paddr_t as paddr_t, zx_status_t, zx_vaddr_t as vaddr_t};",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
   ]

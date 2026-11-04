@@ -125,7 +125,7 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
 
   bool AccessedSinceLastCheck(bool clear) override;
 
-  paddr_t arch_table_phys() const override { return pt_ ? pt_->phys() : 0; }
+  paddr_t arch_table_phys() const override { return pt_->phys(); }
   paddr_t pt_phys() const { return pt_->phys(); }
   size_t pt_pages() const { return pt_->pages(); }
   uint16_t pcid() const { return pcid_; }
@@ -175,7 +175,7 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
 
   // This will be either a normal page table or an EPT, depending on whether
   // flags_ includes ARCH_ASPACE_FLAG_GUEST.
-  X86PageTableBase* pt_ = nullptr;
+  X86PageTableBase* pt_;
 
   // PCID assigned to the aspace. Defaults to unused if PCIDs are not being used.
   uint16_t pcid_ = MMU_X86_UNUSED_PCID;

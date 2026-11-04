@@ -11,18 +11,10 @@
 #include <zircon/types.h>
 
 #include <arch/aspace.h>
-#include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
-
-constexpr size_t kArchVmAspaceSize = sizeof(ArchVmAspace);
-constexpr size_t kArchVmAspaceAlign = alignof(ArchVmAspace);
 
 __BEGIN_CDECLS
 
-void cpp_arch_vm_aspace_construct(ffi::Uninitialized<ArchVmAspace>* aspace, vaddr_t base,
-                                  size_t size, arch_mmu_flags_t mmu_flags,
-                                  ArchVmAspaceInterface::page_alloc_fn_t test_paf);
-void cpp_arch_vm_aspace_destruct(ArchVmAspace* aspace);
 zx_status_t cpp_arch_vm_aspace_init(ArchVmAspace* aspace);
 zx_status_t cpp_arch_vm_aspace_init_shared(ArchVmAspace* aspace);
 zx_status_t cpp_arch_vm_aspace_init_restricted(ArchVmAspace* aspace);

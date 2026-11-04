@@ -9,13 +9,10 @@
 #include <arch/aspace.h>
 #include <arch/vm.h>
 #include <kernel/ffi.h>
-#include <ktl/memory.h>
 #include <vm/arch_vm_aspace.h>
 #include <vm/arch_vm_aspace_ffi.h>
 #include <vm/fault.h>
 #include <vm/handoff-end.h>
-
-#include <ktl/enforce.h>
 
 extern "C" {
 paddr_t cpp_kernel_physical_address_of(uintptr_t va);
@@ -24,14 +21,6 @@ zx_status_t cpp_vmm_page_fault_handler(uint64_t tval, uint32_t flags);
 // TODO(https://fxbug.dev/537458631): Remove the annotations below once
 // cross-language inlining works.
 
-FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_construct(
-    ffi::Uninitialized<ArchVmAspace>* aspace, vaddr_t base, size_t size, arch_mmu_flags_t mmu_flags,
-    ArchVmAspaceInterface::page_alloc_fn_t test_paf) {
-  aspace->Initialize(base, size, mmu_flags, test_paf);
-}
-FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_destruct(ArchVmAspace* aspace) {
-  ktl::destroy_at(aspace);
-}
 FFI_ALWAYS_INLINE zx_status_t cpp_arch_vm_aspace_init(ArchVmAspace* aspace) {
   return aspace->Init();
 }
