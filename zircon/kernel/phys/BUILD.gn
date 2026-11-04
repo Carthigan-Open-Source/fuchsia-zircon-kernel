@@ -15,8 +15,6 @@ import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_package.gni")
 import("//zircon/kernel/params.gni")
 import("kernel_elf_binary.gni")
-import("kernel_elf_interp.gni")
-import("zbi_executable.gni")
 
 declare_args() {
   # Cause //zircon/kernel/phys:boot_tests to generate the phys boot tests
@@ -610,7 +608,6 @@ if (toolchain_environment == "kernel.phys" ||
       ":handoff-entropy",
       ":log",
       ":new",
-      ":physboot.h",
       ":symbolize",
       ":zbitl-allocation",
       "$arch_phys:arch-handoff-prep",
@@ -736,73 +733,8 @@ group("boot_tests") {
   }
 }
 
-zbi_executable("physboot") {
-  sources = [ "physboot.cc" ]
-  include_dirs = [ "//zircon/kernel/arch/$zircon_cpu/include" ]
-  deps = [
-    ":address-space",
-    ":address-space-map",
-    ":allocation",
-    ":boot-zbi",
-    ":elf-image",
-    ":handoff-prep",
-    ":log",
-    ":main",
-    ":physboot.h",
-    ":stdio",
-    ":symbolize",
-    ":uart",
-    ":uart-console",
-    "$arch_phys:arch-physboot",
-    "handoff",
-    "kernel-package",
-    "//sdk/lib/fit",
-    "//src/lib/elfldltl",
-    "//src/lib/zbitl",
-    "//zircon/kernel/arch/$zircon_cpu/code-patches",
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/code-patching",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/libc",
-    "//zircon/system/ulib/zircon-internal",
-  ]
-
-  # Defines the maximum support kernel image size.
-  configs += [ "//zircon/kernel/switch:kernel_image_max_size" ]
-}
-
 if (is_kernel) {
-  source_set("physboot.h") {
-    visibility = [
-      ":*",
-      "$arch_phys:arch-physboot",
-    ]
-    public = [ "physboot.h" ]
-  }
-
-  # A physboot-compatible ELF kernel depends on this.
-  source_set("physboot.kernel") {
-    public_deps = [ "handoff" ]
-    public_configs = [ ":physboot.kernel.config" ]
-    deps = [ ":physboot.interp" ]
-  }
-
-  compiler_config("physboot.kernel.config") {
-    visibility = [ ":*" ]
-    linker_flags = [
-      # The <phys/handoff/zircon-abi-spec.h> data structure is used in lieu of
-      # the entry point. physboot will actually jump to *kZirconAbiSpec.entry.
-      "--entry=kZirconAbiSpec",
-    ]
-  }
-
   source_set("arch-phys-info") {
     public_deps = [ "//zircon/kernel/arch/$zircon_cpu/phys:arch-phys-info" ]
   }
-}
-
-kernel_elf_interp("physboot.interp") {
-  visibility = [ ":*" ]
-  deps = [ ":physboot($phys_toolchain)" ]
 }

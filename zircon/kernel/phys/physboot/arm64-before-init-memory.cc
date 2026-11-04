@@ -6,7 +6,7 @@
 
 #include <lib/arch/arm64/system.h>
 
-#include "physboot.h"
+#include "before-init-memory.h"
 
 void ArchPhysbootBeforeInitMemory() {
   // Ensure we configure EL2 (staying in EL2 with VHE if supported, or dropping

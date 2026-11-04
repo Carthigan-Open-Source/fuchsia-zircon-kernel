@@ -132,10 +132,11 @@ class HandoffPrep {
   // `boot` to transfer control to the kernel entry point with the handoff()
   // pointer as its argument. The `boot` function should do nothing but hand
   // off to the kernel; in particular, state has already been captured from
-  // `uart` so no additional printing should be done at this stage.
+  // `uart` so no additional printing should be done at this stage.  `times`
+  // is sampled for kZbiDone and then copied into the hand-off.
   [[noreturn]] void DoHandoff(UartDriver& uart, ktl::span<ktl::byte> zbi,
                               const KernelStorage::Bootfs& kernel_package,
-                              const ArchPatchInfo& patch_info);
+                              const ArchPatchInfo& patch_info, PhysBootTimes& times);
 
   // Add an additonal, generic VMO to be simply published to userland.  The
   // kernel proper won't ever look at it.

@@ -442,7 +442,7 @@ config("kernel_image_max_size") {
 
   visibility = [
     ":*",
-    "//zircon/kernel/phys:*",
+    "//zircon/kernel/phys/physboot:*",
   ]
   defines = [ "KERNEL_IMAGE_MAX_SIZE=$kernel_image_max_size" ]
 }

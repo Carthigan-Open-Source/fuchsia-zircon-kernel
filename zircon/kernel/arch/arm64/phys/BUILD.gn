@@ -87,15 +87,6 @@ if (toolchain_environment == "kernel.phys" ||
     include_dirs = [ "//zircon/kernel/phys" ]
   }
 
-  source_set("arch-physboot") {
-    sources = [ "arch-physboot.cc" ]
-    include_dirs = [ "//zircon/kernel/phys" ]
-    deps = [
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/phys:physboot.h",
-    ]
-  }
-
   source_set("arch-boot-zbi") {
     sources = [ "arch-boot-zbi.cc" ]
     deps = [

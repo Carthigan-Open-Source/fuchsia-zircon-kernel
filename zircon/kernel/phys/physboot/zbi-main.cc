@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "physboot.h"
-
 #include <inttypes.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/code-patching/code-patches.h>
@@ -34,14 +32,15 @@
 #include <phys/symbolize.h>
 #include <phys/uart-console.h>
 
+#include "before-init-memory.h"
 #include "handoff-prep.h"
 #include "log.h"
 
 #include <ktl/enforce.h>
 
-PhysBootTimes gBootTimes;
-
 namespace {
+
+PhysBootTimes gBootTimes;
 
 enum ModuleId : unsigned int {
   kKernel = 1,
@@ -139,7 +138,7 @@ void RelocateElfKernel(ElfImage& kernel) {
     Allocation::GetPool().PrintMemoryRanges(gSymbolize->name());
   }
 
-  prep.DoHandoff(uart, kernel_storage.zbi().storage(), package, patch_info);
+  prep.DoHandoff(uart, kernel_storage.zbi().storage(), package, patch_info, gBootTimes);
 }
 
 }  // namespace

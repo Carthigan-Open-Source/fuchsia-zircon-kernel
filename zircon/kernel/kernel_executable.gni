@@ -196,7 +196,7 @@ template("kernel_executable") {
 
   kernel_elf_binary(main_target) {
     forward_variables_from(_crate_vars, "*")
-    deps += [ "//zircon/kernel/phys:physboot.kernel" ]
+    deps += [ "//zircon/kernel/phys/physboot:physboot.kernel" ]
 
     install_name = "vmzircon"
 

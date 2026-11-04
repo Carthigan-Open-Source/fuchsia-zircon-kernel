@@ -34,7 +34,6 @@
 #include <phys/uart.h>
 
 #include "log.h"
-#include "physboot.h"
 
 #include <ktl/enforce.h>
 
@@ -523,7 +522,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
 
 [[noreturn]] void HandoffPrep::DoHandoff(UartDriver& uart, ktl::span<ktl::byte> zbi,
                                          const KernelStorage::Bootfs& kernel_package,
-                                         const ArchPatchInfo& patch_info) {
+                                         const ArchPatchInfo& patch_info, PhysBootTimes& times) {
   // Hand off the boot options first, which don't really change.  But keep a
   // mutable reference to update boot_options.serial later to include live
   // driver state and not just configuration like other BootOptions members do.
@@ -535,7 +534,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
   UsePackageFiles(kernel_package);
 
   SummarizeMiscZbiItems(zbi);
-  gBootTimes.SampleNow(PhysBootTimes::kZbiDone);
+  times.SampleNow(PhysBootTimes::kZbiDone);
 
   SetInstrumentation();
 
@@ -583,9 +582,9 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
   // Hand-off the serial driver. There may be no more logging beyond this point.
   handoff()->uart = ktl::move(uart).TakeUart();
 
-  // Now that all time samples have been collected, copy gBootTimes into the
+  // Now that all time samples have been collected, copy the times into the
   // hand-off.
-  handoff()->times = gBootTimes;
+  handoff()->times = times;
 
   // Now for the remaining arch-specific settings and the actual hand-off...
   ArchDoHandoff(abi, patch_info);

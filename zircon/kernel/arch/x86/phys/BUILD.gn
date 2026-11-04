@@ -150,12 +150,6 @@ if (current_cpu == "x64") {
     include_dirs = [ "//zircon/kernel/phys" ]
   }
 
-  source_set("arch-physboot") {
-    sources = [ "arch-physboot.cc" ]
-    include_dirs = [ "//zircon/kernel/phys" ]
-    deps = [ "//zircon/kernel/phys:physboot.h" ]
-  }
-
   source_set("arch-boot-zbi") {
     sources = [ "arch-boot-zbi.cc" ]
     deps = [
