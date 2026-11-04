@@ -49,11 +49,7 @@ class PagerProxy : public PageProvider,
   friend void ::cpp_pager_proxy_on_dispatcher_close(PagerProxy* proxy);
 
   // PortAllocator methods.
-  PortPacket* Alloc() final {
-    DEBUG_ASSERT(false);
-    return nullptr;
-  }
-  void Free(PortPacket* port_packet) final;
+  void Free(PortPacket* port_packet);
 
   // PageProvider methods.
   PageSourceProperties properties() const final;

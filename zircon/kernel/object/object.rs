@@ -171,7 +171,7 @@ pub use pager_dispatcher::PagerDispatcher;
 pub use pinned_memory_token_dispatcher::{
     PinnedMemoryTokenDispatcher, QueryAddressResult, dev_vaddr_t,
 };
-pub use port_dispatcher::{PortDispatcher, PortPacket, RawPortPacket};
+pub use port_dispatcher::{PortAllocator, PortDispatcher, PortPacket, RawPortPacket};
 pub use process_dispatcher::{CurrentProcessDispatcher, ProcessDispatcher};
 pub use profile_dispatcher::ProfileDispatcher;
 pub use resource::{

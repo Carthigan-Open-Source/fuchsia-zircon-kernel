@@ -88,7 +88,6 @@ source_set("object") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/object-constants",
-    "//zircon/kernel/lib/object_cache",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/stall:headers",
     "//zircon/system/ulib/pretty",
@@ -107,9 +106,6 @@ library_headers("headers") {
 
     # <object/dispatcher.h> has #include <ktl/unique_ptr.h>.
     "//zircon/kernel/lib/ktl:headers",
-
-    # <object/port_dispatcher.h> has <lib/object_cache.h>.
-    "//zircon/kernel/lib/object_cache:headers",
 
     # <object/log_dispatcher.h> and <object/counter_dispatcher.h> have #include
     # <lib/object-constants.h>.

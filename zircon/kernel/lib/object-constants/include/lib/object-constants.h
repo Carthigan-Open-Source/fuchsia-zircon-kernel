@@ -119,6 +119,7 @@ constexpr size_t kDlogReaderStorageAlign = 8;
 constexpr size_t kPagerDispatcherStateSize = 120 + (2 * kLockClassIdSize);
 constexpr size_t kPagerDispatcherStateAlign = 8;
 constexpr size_t kPagerDispatcherStateOffset = 48;
+
 constexpr uint32_t kPagerProxyTrapDirty = (1u << 0u);
 
 // Size, alignment, and offset for PinnedMemoryTokenDispatcherState.
@@ -172,6 +173,10 @@ constexpr size_t kWaitSignalObserverAlign = 8;
 constexpr size_t kRootJobSignalObserverSize = 48;
 constexpr size_t kRootJobSignalObserverAlign = 8;
 
+// Size and alignment for PortSignalObserver.
+constexpr size_t kPortSignalObserverSize = 40;
+constexpr size_t kPortSignalObserverAlign = 8;
+
 // Size, alignment, and offset for WaitSignalObserverState.
 constexpr size_t kWaitSignalObserverStorageSize = 32;
 constexpr size_t kWaitSignalObserverStorageAlign = 8;
@@ -202,11 +207,6 @@ constexpr size_t kPortDispatcherStateSize = 176 + (2 * kLockClassIdSize);
 constexpr size_t kPortDispatcherStateAlign = 8;
 constexpr size_t kPortDispatcherStateOffset = 48;
 
-// Size, alignment, and list node offset for PortObserver.
-constexpr size_t kPortObserverSize = 160;
-constexpr size_t kPortObserverAlign = 8;
-constexpr size_t kPortObserverListNodeOffset = 136;
-
 // Size, alignment, and field offsets for PortPacket. Both C++ and Rust read and write every
 // field directly, so each offset is asserted on both sides.
 constexpr size_t kPortPacketSize = 88;
@@ -217,9 +217,14 @@ constexpr size_t kPortPacketHandleOffset = 64;
 constexpr size_t kPortPacketObserverOffset = 72;
 constexpr size_t kPortPacketAllocatorOffset = 80;
 
-// Sentinel stored in PortPacket::packet.type by PortPacket::Cancel(). Shared by the C++
-// PortPacket helpers (is_canceled()) and the Rust PortDispatcher.
-constexpr uint32_t kPortPacketTypeCanceled = 0xffffffff;
+// Size and alignment for PortPacketArena.
+#if (defined(SCHEDULER_LOCK_SPIN_TRACING_ENABLED) && SCHEDULER_LOCK_SPIN_TRACING_ENABLED) || \
+    (defined(LOCK_NAME_TRACING_ENABLED) && LOCK_NAME_TRACING_ENABLED)
+constexpr size_t kPortPacketArenaSize = 280;
+#else
+constexpr size_t kPortPacketArenaSize = 272;
+#endif
+constexpr size_t kPortPacketArenaAlign = 8;
 
 // Size and alignment for FutexContext (Rust state).
 constexpr size_t kFutexContextStorageSize = 56;
