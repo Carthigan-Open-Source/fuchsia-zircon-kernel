@@ -168,6 +168,7 @@ if (toolchain_environment == "kernel.phys" ||
       ":boot-options",
       ":elf-image",
       ":log",
+      "$arch_phys",
       "//src/lib/elfldltl",
       "//src/lib/symbolizer-markup",
       "//zircon/kernel/lib/arch",
@@ -177,12 +178,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/pretty",
     ]
-
-    # This is needed for ArchPanicReset, used by panic.cc; but in EFI, that's
-    # provided instead by efi:main, which has a circular dependency to here.
-    if (toolchain_environment != "kernel.efi") {
-      deps += [ "$arch_phys" ]
-    }
 
     public_deps = [
       # "symbolize.h" has #include <phys/main.h>.

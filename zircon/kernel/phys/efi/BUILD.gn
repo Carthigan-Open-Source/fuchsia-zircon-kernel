@@ -118,36 +118,18 @@ config("includes") {
 
 source_set("main") {
   public = [ "include/phys/efi/main.h" ]
-  public_deps = [
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/efi",
-  ]
+  public_deps = [ "//zircon/kernel/lib/efi" ]
   public_configs = [ ":includes" ]
 
-  # efi-main.cc uses :protocol but protocol.cc depends on main.h.
-  deps = [ ":protocol" ]
-  allow_circular_includes_from = [ ":protocol" ]
-
   if (is_efi_toolchain) {
-    sources = [
-      "allocation.cc",
-      "efi-main.cc",
-      "stdout.cc",
-    ]
-    deps += [
+    sources = [ "allocation.cc" ]
+    deps = [
       ":page-size",
       "..:allocation",
-      "..:boot-options",
-      "..:main",
-      "//src/lib/utf_conversion",
-      "//zircon/kernel/arch/$zircon_cpu/phys/efi",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/uart",
     ]
-    include_dirs = [ "//" ]  # utf_conversion isn't a proper library.
   }
 }
 
@@ -161,9 +143,10 @@ source_set("protocol") {
 
   sources = [ "protocol.cc" ]
 
-  # This is in public_deps of :main, but also needed here because of the
-  # circularity that prevents having :main in deps here.
-  deps = [ "//zircon/kernel/lib/arch" ]
+  deps = [
+    ":main",
+    "//zircon/kernel/lib/arch",
+  ]
 
   if (is_kernel) {
     public_deps += [

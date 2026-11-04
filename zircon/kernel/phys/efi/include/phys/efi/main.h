@@ -7,8 +7,6 @@
 #ifndef ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_MAIN_H_
 #define ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_MAIN_H_
 
-#include <lib/arch/ticks.h>
-
 #include <efi/protocol/loaded-image.h>
 #include <efi/system-table.h>
 #include <efi/types.h>
@@ -20,16 +18,7 @@ extern "C" efi_status EfiMain(efi_handle image, efi_system_table* systab);
 // serial I/O protocol if there is one.
 void SetEfiStdout(efi_system_table* systab);
 
-// Gives whether the current application was launched from the UEFI shell.
-bool EfiLaunchedFromShell();
-
-[[noreturn]] void EfiReboot(bool shutdown = false);
-
-// The canonical entry point of the main program.
-int main(int argc, char* argv[]);
-
-// These are set by EfiMain before calling main.
-extern arch::EarlyTicks gEfiEntryTicks;
+// These are set by EfiMain.
 extern efi_handle gEfiImageHandle;
 extern efi_loaded_image_protocol* gEfiLoadedImage;
 extern efi_system_table* gEfiSystemTable;
