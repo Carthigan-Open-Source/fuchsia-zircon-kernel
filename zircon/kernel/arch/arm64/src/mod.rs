@@ -14,7 +14,7 @@ mod feature;
 mod fpu;
 mod mmu;
 mod mmu_ffi;
-mod mp;
+pub mod mp;
 mod periphmap;
 mod registers;
 pub mod restricted;

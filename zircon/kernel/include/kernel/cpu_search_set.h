@@ -72,7 +72,6 @@ class CpuSearchSet {
   }
 
  private:
-  friend struct percpu;
   friend struct CpuSearchSetTestAccess;
   friend void cpp_cpu_search_set_auto_cluster(size_t cpu_count);
   friend void cpp_cpu_search_set_initialize(CpuSearchSet* set, cpu_num_t this_cpu,

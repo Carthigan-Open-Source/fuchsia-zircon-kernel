@@ -19,7 +19,6 @@ impl CpuDistanceMap {
     ///
     /// `CpuDistanceMap::Initialize` must have succeeded before calling this function so that
     /// `g_cpu_distance_map` holds an initialized instance.
-    #[allow(dead_code)]
     #[inline]
     pub unsafe fn get() -> &'static Self {
         // SAFETY: Caller guarantees `CpuDistanceMap::Initialize` has succeeded, so

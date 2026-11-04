@@ -484,7 +484,6 @@ impl IdlePowerThread {
     /// # Safety
     ///
     /// Must only be called once during per-CPU construction before concurrent access to `self`.
-    #[allow(dead_code)]
     #[inline]
     pub unsafe fn set_this_cpu(&self, cpu_num: cpu_num_t) {
         // SAFETY: Caller guarantees exclusive access during single-threaded per-CPU construction.

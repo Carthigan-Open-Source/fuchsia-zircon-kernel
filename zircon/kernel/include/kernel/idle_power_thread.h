@@ -171,8 +171,6 @@ class IdlePowerThread final {
   const Thread& thread() const { return thread_; }
 
  private:
-  // Allow percpu to initialize this_cpu_.
-  friend struct percpu;
   friend struct IdlePowerThreadLayout;
   friend void cpp_resume_timer_wake_vector_init();
   friend const wake_vector::WakeEvent* cpp_resume_timer_wake_vector_get_wake_event();

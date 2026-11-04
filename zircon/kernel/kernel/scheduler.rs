@@ -5038,7 +5038,6 @@ impl Scheduler {
     }
 
     /// Constructs a default `Scheduler` instance in place.
-    #[allow(dead_code)]
     #[inline]
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
         zr::pin_init_ffi!(cpp_scheduler_init)
@@ -5049,7 +5048,6 @@ impl Scheduler {
     /// # Safety
     ///
     /// Must only be called once during per-CPU construction before concurrent access to `self`.
-    #[allow(dead_code)]
     #[inline]
     pub unsafe fn set_this_cpu(&self, this_cpu: CpuNum) {
         // SAFETY: Caller guarantees exclusive access during per-CPU construction.
@@ -5064,7 +5062,6 @@ impl Scheduler {
     ///
     /// Must only be called during single-threaded early boot initialization before concurrent
     /// access to `self`.
-    #[allow(dead_code)]
     #[inline]
     pub unsafe fn set_cluster(&self, cluster: usize) {
         // SAFETY: Caller guarantees exclusive single-threaded boot access to `self.state`.
@@ -13051,17 +13048,6 @@ pub unsafe extern "C" fn rust_scheduler_update_active_power_level(
 ) -> zx_types::zx_status_t {
     // SAFETY: Forwarded from the caller.
     unsafe { (*sched).update_active_power_level(power_level) }
-}
-
-/// # Safety
-/// `sched` must be valid during early boot topology init.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_initialize_processing_rate(
-    sched: *mut Scheduler,
-    scale: SchedProcessingRate,
-) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { (*sched).initialize_processing_rate(scale) };
 }
 
 /// # Safety

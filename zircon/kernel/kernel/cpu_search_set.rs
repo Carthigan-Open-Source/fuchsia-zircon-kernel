@@ -21,7 +21,6 @@ use crate::kernel::types::{SMP_MAX_CPUS, cpu_num_t};
 #[repr(transparent)]
 pub struct CpuSearchSet(zr::Opaque<bindings::CpuSearchSet>);
 
-#[allow(dead_code)]
 impl CpuSearchSet {
     /// Constructs a default `CpuSearchSet` in place.
     #[inline]

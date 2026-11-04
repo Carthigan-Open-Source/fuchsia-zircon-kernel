@@ -76,7 +76,7 @@ unsafe extern "C" {
         mask: crate::kernel::mp::cpu_mask_t,
         ipi: crate::kernel::mp::MpIpi,
     );
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(target_arch = "x86_64")]
     fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
 }
 
@@ -222,13 +222,19 @@ pub fn get_curr_percpu() -> &'static PerCpu {
 ///   `cpu_num`.
 #[inline]
 pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
+        // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.
+        unsafe { arch_arm64::mp::arch_setup_percpu(cpu_num, percpu) };
+    }
     #[cfg(target_arch = "riscv64")]
     {
         // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
         // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.
         unsafe { arch_riscv64::mp::arch_setup_percpu(cpu_num, percpu) };
     }
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
         // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.

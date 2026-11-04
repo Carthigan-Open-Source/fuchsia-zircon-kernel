@@ -136,7 +136,7 @@ template("kernel_switchset") {
         # <lib/lockup_detector.h> is included by some "low-level" headers.
         "//zircon/kernel/lib/lockup_detector:headers.config",
 
-        # <kernel/percpu.h> has #include <lib/lazy_init/lazy_init.h>.
+        # <kernel/idle_power_thread.h> has #include <lib/lazy_init/lazy_init.h>.
         "//src/lib/lazy_init:headers.config",
 
         # <kernel/spinlock.h> has #include <lockdep/lock_policy.h>.

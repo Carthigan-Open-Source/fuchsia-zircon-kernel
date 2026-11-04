@@ -564,13 +564,12 @@ pub unsafe extern "C" fn arch_quirks_needs_arm_erratum_858921_mitigation() -> bo
 ///
 /// `percpu` must point at the high-level per-CPU structure of `cpu_num` and stay valid for the
 /// kernel's lifetime, because `arch_get_curr_percpu()` dereferences it. The call must be made on
-/// CPU `cpu_num`, or before that CPU starts.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_setup_percpu(
-    cpu_num: cpu_num_t,
-    percpu: *mut arm64_mp_bindings::percpu,
-) {
-    // SAFETY: Taking the element's address reads nothing and forms no reference.
+/// CPU `cpu_num` (with interrupts disabled), or before that CPU starts.
+pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
+    assert!((cpu_num as usize) < SMP_MAX_CPUS);
+    let percpu = percpu.cast::<arm64_mp_bindings::percpu>();
+    // SAFETY: `assert!` above guarantees `cpu_num < SMP_MAX_CPUS`. Taking the element's address
+    // reads nothing and forms no reference.
     let arch_percpu = unsafe { &raw mut ARM64_PERCPU_ARRAY[cpu_num as usize] };
     // SAFETY: `arch_percpu` points into the static array. Only this function writes
     // `high_level_percpu`, and the caller makes the call on CPU `cpu_num` (or before it starts),

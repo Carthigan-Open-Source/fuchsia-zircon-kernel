@@ -18,11 +18,10 @@ use crate::ksync_kernel::{NoIrqSavePolicy, RawCriticalMutex, RawSpinlock};
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::convert::Infallible;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, UniquePtr};
-use pin_init::{InPlaceWrite as _, PinInit, pin_data, pin_init};
+use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 
 /// The interval at which the sampling thread aggregates the per-CPU accumulators, i.e. the
@@ -296,22 +295,6 @@ pub unsafe extern "C" fn rust_stall_apply_context_switch(
 ) {
     // SAFETY: The caller guarantees all safety preconditions of `apply_context_switch`.
     unsafe { apply_context_switch(current_thread, next_thread) };
-}
-
-/// Initializes the `StallAccumulator` held by a `struct percpu`.
-///
-/// # Safety
-///
-/// `accumulator` must point to writable storage that is correctly sized and aligned for a
-/// `StallAccumulator`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_stall_accumulator_init(
-    accumulator: *mut MaybeUninit<StallAccumulator>,
-) {
-    // SAFETY: accumulator is a correctly sized and aligned ptr.
-    unsafe {
-        let Ok(_) = accumulator.as_mut_unchecked().write_pin_init(StallAccumulator::init());
-    }
 }
 
 /// Alters the accumulator's contributor counts by the given amount.

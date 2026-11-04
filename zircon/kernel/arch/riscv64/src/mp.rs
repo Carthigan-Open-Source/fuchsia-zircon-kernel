@@ -224,12 +224,7 @@ pub extern "C" fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_
 ///   instance dedicated to `cpu_num`.
 /// - Interrupts must be disabled on `cpu_num` so no concurrent access to
 ///   `RISCV64_PERCPU_ARRAY[cpu_num].high_level_percpu` occurs.
-#[allow(improper_ctypes_definitions)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_setup_percpu(
-    cpu_num: cpu_num_t,
-    percpu: *mut crate::kernel::percpu::PerCpu,
-) {
+pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
     let cpu_idx = cpu_num as usize;
     assert!(cpu_idx < SMP_MAX_CPUS);
     // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, the caller upholds `percpu`

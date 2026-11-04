@@ -28,7 +28,6 @@ source_set("kernel") {
     "mutex.cc",
     "owned_wait_queue.cc",
     "owned_wait_queue_ffi.cc",
-    "percpu.cc",
     "restricted_ffi.cc",
     "rppm_ffi.cc",
     "scheduler.cc",
@@ -186,7 +185,6 @@ kernel_bindgen_crate("percpu-bindings") {
     "PlatformCpuResumeState_.*",
     "ChainLockTransaction_.*",
   ]
-  var_blocklist = [ "percpu_.*" ]
   opaque_types = [
     "TimerQueue",
     "CpuSearchSet",
@@ -202,7 +200,10 @@ kernel_bindgen_crate("percpu-bindings") {
     "vm_page_counts",
     "ChainLockTransaction",
   ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+  additional_bindgen_flags = [
+    "--no-recursive-allowlist",
+    "--with-derive-default",
+  ]
   deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [ "non_camel_case_types" ]
   raw_lines = [
@@ -596,7 +597,7 @@ kernel_rust_mod("kernel-rs") {
     "//src/lib/kprint",
     "//src/lib/kstring",
     "//src/lib/ksync",
-    "//src/lib/lazy_init",
+    "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/lockdep/rust:lockdep",
     "//src/lib/zr",
     "//third_party/rust_crates:bitflags",

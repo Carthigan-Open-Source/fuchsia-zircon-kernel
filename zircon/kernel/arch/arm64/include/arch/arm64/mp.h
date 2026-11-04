@@ -214,9 +214,6 @@ extern "C" uint64_t arch_cpu_num_to_mpidr(cpu_num_t cpu_num);
 // Translate mpidr to cpu number.
 extern "C" cpu_num_t arm64_mpidr_to_cpu_num(uint64_t mpidr);
 
-// Setup the high-level percpu struct pointer for |cpu_num|.
-extern "C" void arch_setup_percpu(cpu_num_t cpu_num, struct percpu* percpu);
-
 inline void arch_set_restricted_flag(bool restricted) {
   WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
 }

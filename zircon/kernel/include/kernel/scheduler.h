@@ -46,7 +46,6 @@
 #include <ktl/utility.h>
 
 // Forward declarations.
-struct percpu;
 struct cpu_stats;
 
 struct RunQueueIterator {
@@ -184,7 +183,6 @@ bool rust_scheduler_enable_new_wakeup_accounting();
 void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessingRate active_rate,
                                                 SchedProcessingRate max_rate, bool has_domain);
 zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
-void rust_scheduler_initialize_processing_rate(Scheduler* sched, SchedProcessingRate scale);
 bool rust_scheduler_request_power_level_for_testing(Scheduler* sched, uint8_t power_level);
 void rust_scheduler_update_processing_limits(const zx_cpu_perf_limit_t* limits, size_t count);
 
@@ -716,9 +714,6 @@ class Scheduler {
   friend struct Thread;
   friend void* ::cpp_thread_get_queue_node(Thread* t);
 
-  // Allow percpu to init our cpu number and performance scale.
-  friend struct percpu;
-
   // EffectiveProfile and BaseProfile are both inner classes of SchedulerState which
   // are also frequently used by the methods in Scheduler.  Make a couple of handy
   // private aliases to keep us from needing to say
@@ -727,13 +722,6 @@ class Scheduler {
   using BaseProfile = SchedulerState::BaseProfile;
 
   using Disposition = SchedulerQueueState::Disposition;
-
-  // Sets the initial values of the CPU performance scales for this Scheduler
-  // instance.
-  void InitializeProcessingRate(SchedProcessingRate scale) TA_NO_THREAD_SAFETY_ANALYSIS {
-    DEBUG_ASSERT(!power_state_.domain());
-    rust_scheduler_initialize_processing_rate(this, scale);
-  }
 
   static void AssertLayout() TA_NO_THREAD_SAFETY_ANALYSIS {
     static_assert(kMinimumFairCapacity.raw_value() == 1'000'000);
@@ -1019,9 +1007,6 @@ class Scheduler {
   };
 
  private:
-  void set_this_cpu(cpu_num_t cpu) TA_NO_THREAD_SAFETY_ANALYSIS { rust_state_.this_cpu = cpu; }
-  void set_cluster(size_t cluster) TA_NO_THREAD_SAFETY_ANALYSIS { rust_state_.cluster = cluster; }
-
   TA_GUARDED(queue_lock_) RustSchedulerState rust_state_;
 
   static_assert(sizeof(RunQueue) == 32);
