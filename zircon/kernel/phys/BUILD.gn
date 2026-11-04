@@ -279,69 +279,60 @@ if (toolchain_environment == "kernel.phys" ||
       ":*",
       "$arch_phys:address-space",
     ]
-    public_configs = [ "//zircon/kernel/lib/page:configuration" ]
+    public_configs = [
+      "//zircon/kernel/lib/page:configuration",
+      ":includes",
+    ]
 
-    if (is_efi_toolchain) {
-      public_deps = [ "efi:address-space.header" ]
-    } else {
-      public = [
-        "$arch_phys/include/phys/arch/address-space.h",
-        "include/phys/address-space.h",
-      ]
+    public = [
+      "$arch_phys/include/phys/arch/address-space.h",
+      "include/phys/address-space.h",
+    ]
 
-      public_configs += [ ":includes" ]
+    public_deps = [
+      ":arch-phys-info",
+      ":main",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
 
-      public_deps = [
-        ":arch-phys-info",
-        ":main",
-        "//zircon/kernel/lib/ktl",
-        "//zircon/kernel/lib/libc",
+      # <phys/address-space.h> has #include <lib/fit/function.h>
+      "//sdk/lib/fit",
 
-        # <phys/address-space.h> has #include <lib/fit/function.h>
-        "//sdk/lib/fit",
+      # <phys/address-space.h> has #include <lib/memalloc/range.h>
+      "//zircon/kernel/phys/lib/memalloc",
 
-        # <phys/address-space.h> has #include <lib/memalloc/range.h>
-        "//zircon/kernel/phys/lib/memalloc",
+      # <phys/address-space.h> has #include <lib/arch/paging.h>
+      # <phys/arch/address-space.h> has #include
+      # <lib/arch/${zircon_cpu}/paging-traits.h>
+      "//zircon/kernel/lib/arch:headers",
 
-        # <phys/address-space.h> has #include <lib/arch/paging.h>
-        # <phys/arch/address-space.h> has #include
-        # <lib/arch/${zircon_cpu}/paging-traits.h>
-        "//zircon/kernel/lib/arch:headers",
-
-        # <phys/address-space.h> has #include <hwreg/array.h>
-        "//zircon/system/ulib/hwreg:headers",
-      ]
-    }
+      # <phys/address-space.h> has #include <hwreg/array.h>
+      "//zircon/system/ulib/hwreg:headers",
+    ]
   }
 
-  if (is_efi_toolchain) {
-    source_set("address-space") {
-      public_deps = [ ":address-space.header" ]
-    }
-  } else {
-    static_library("address-space") {
-      complete_static_lib = true
+  static_library("address-space") {
+    complete_static_lib = true
 
-      public_deps = [ ":address-space.header" ]
+    public_deps = [ ":address-space.header" ]
 
-      sources = [ "address-space.cc" ]
-      deps = [
-        ":address-space-map",
-        ":allocation",
-        ":stdio",
-        ":uart-console",
-        "$arch_phys:address-space",
-        "//zircon/kernel/phys/lib/memalloc",
-        "//zircon/system/ulib/uart",
-      ]
-    }
+    sources = [ "address-space.cc" ]
+    deps = [
+      ":address-space-map",
+      ":allocation",
+      ":stdio",
+      ":uart-console",
+      "$arch_phys:address-space",
+      "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/system/ulib/uart",
+    ]
+  }
 
-    static_library("address-space-map") {
-      public_deps = [ ":address-space.header" ]
+  static_library("address-space-map") {
+    public_deps = [ ":address-space.header" ]
 
-      sources = [ "address-space-map.cc" ]
-      deps = [ ":allocation" ]
-    }
+    sources = [ "address-space-map.cc" ]
+    deps = [ ":allocation" ]
   }
 
   library_headers("stdio.headers") {
@@ -449,17 +440,14 @@ if (toolchain_environment == "kernel.phys" ||
     public_configs = [ ":includes" ]
   }
 
-  if (!is_efi_toolchain) {
-    # This is only linked into a main phys executable and not into secondary
-    # modules, which only get the pool set up here handed off.  It's not used
-    # at all for UEFI, where efi:allocation handles everything.
-    source_set("allocation-init") {
-      sources = [
-        "$arch_phys/include/phys/arch/arch-allocation.h",
-        "allocation-init.cc",
-      ]
-      public_deps = [ ":allocation" ]
-    }
+  # This is only linked into a main phys executable and not into secondary
+  # modules, which only get the pool set up here handed off.
+  source_set("allocation-init") {
+    sources = [
+      "$arch_phys/include/phys/arch/arch-allocation.h",
+      "allocation-init.cc",
+    ]
+    public_deps = [ ":allocation" ]
   }
 
   source_set("new") {
@@ -623,6 +611,7 @@ if (toolchain_environment == "kernel.phys" ||
 
     public = [ "include/phys/elf-image.h" ]
     sources = [
+      "elf-image-mapinto.cc",
       "elf-image-vmos.cc",
       "elf-image.cc",
     ]
@@ -646,12 +635,6 @@ if (toolchain_environment == "kernel.phys" ||
       # Indirect dep via circular :symbolize dep.
       "//src/lib/symbolizer-markup",
     ]
-
-    # UEFI is already virtually addressed by nature, so we do not need
-    # AddressSpace-related logic in that environment.
-    if (!is_efi_toolchain) {
-      sources += [ "elf-image-mapinto.cc" ]
-    }
   }
 
   source_set("log") {
@@ -676,7 +659,7 @@ if (toolchain_environment == "kernel.phys" ||
   source_set("ubsan-runtime") {
     visibility = [
       ":phys_config_deps",
-      "efi:efi_config_deps",
+      "//src/firmware/gigaboot/cpp:efi_config_deps",
     ]
     if (is_ubsan) {
       sources = [ "ubsan-runtime.cc" ]

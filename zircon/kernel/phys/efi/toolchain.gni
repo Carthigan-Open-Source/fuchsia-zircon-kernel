@@ -1,7 +1,0 @@
-# Copyright 2022 The Fuchsia Authors
-#
-# Use of this source code is governed by a MIT-style
-# license that can be found in the LICENSE file or at
-# https://opensource.org/licenses/MIT
-
-efi_toolchain = "//zircon/kernel/phys/efi:kernel.efi_$current_cpu"
