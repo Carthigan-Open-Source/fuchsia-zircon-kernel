@@ -16,6 +16,8 @@ pub mod dpc;
 pub mod event;
 pub mod event_limiter;
 pub mod idle_power_thread;
+#[cfg(ktest)]
+mod intensive_thread_test;
 pub mod interrupt;
 pub mod koid;
 pub mod lazy_owned_wait_queue;

@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn cpp_spinlock_release_no_irqrestore(lock: *mut c_void);
     fn cpp_spinlock_is_held(lock: *const c_void) -> bool;
     fn cpp_spinlock_assert_held(lock: *const c_void);
+    fn cpp_spinlock_holder_cpu(lock: *const c_void) -> u32;
 
     fn cpp_monitored_spinlock_init(lock: *mut c_void, class_id: *const c_void);
     fn cpp_monitored_spinlock_destroy(lock: *mut c_void);
@@ -240,6 +241,13 @@ impl RawSpinlockStorage {
         unsafe {
             cpp_spinlock_assert_held(self.storage.get().cast_const().cast::<c_void>());
         }
+    }
+
+    /// Returns which CPU currently holds the spinlock, or `INVALID_CPU` (`u32::MAX`) if not held.
+    #[inline]
+    pub fn holder_cpu(&self) -> u32 {
+        // SAFETY: `self.storage.get()` points to a valid `SpinLock`.
+        unsafe { cpp_spinlock_holder_cpu(self.storage.get().cast_const().cast::<c_void>()) }
     }
 }
 

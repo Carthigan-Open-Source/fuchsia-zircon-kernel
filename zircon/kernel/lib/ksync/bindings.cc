@@ -172,6 +172,11 @@ FFI_ALWAYS_INLINE bool cpp_spinlock_is_held(const SpinLock* lock) { return lock-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_spinlock_assert_held(const SpinLock* lock) { lock->AssertHeld(); }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE cpu_num_t cpp_spinlock_holder_cpu(const SpinLock* lock) {
+  return lock->HolderCpu();
+}
+
 FFI_ALWAYS_INLINE void cpp_monitored_spinlock_init(MonitoredSpinLock* lock, const void* class_id) {
   new (lock) MonitoredSpinLock();
   lock->SetLockClassId(reinterpret_cast<lockdep::LockClassId>(class_id));

@@ -36,6 +36,7 @@ bool cpp_spinlock_try_acquire(SpinLock* lock);
 void cpp_spinlock_release_no_irqrestore(SpinLock* lock);
 bool cpp_spinlock_is_held(const SpinLock* lock);
 void cpp_spinlock_assert_held(const SpinLock* lock);
+cpu_num_t cpp_spinlock_holder_cpu(const SpinLock* lock);
 void cpp_monitored_spinlock_init(MonitoredSpinLock* lock, const void* class_id);
 void cpp_monitored_spinlock_destroy(MonitoredSpinLock* lock);
 interrupt_saved_state_t cpp_monitored_spinlock_acquire_irqsave(MonitoredSpinLock* lock,
