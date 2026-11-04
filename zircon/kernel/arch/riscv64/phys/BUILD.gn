@@ -6,6 +6,7 @@
 
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/variant.gni")
+import("//zircon/system/ulib/hwreg/hwreg_asm_header.gni")
 
 if (toolchain_environment == "kernel.phys" ||
     toolchain_environment == "kernel.efi") {
@@ -25,6 +26,29 @@ if (toolchain_environment == "kernel.phys" ||
     ]
   }
 
+  static_library("phys") {
+    complete_static_lib = true
+
+    public = [ "riscv64.h" ]
+    sources = [
+      "exception.S",
+      "exception.cc",
+      "reset.cc",
+      "setup.cc",
+      "start.S",
+    ]
+    public_deps = [ "//zircon/kernel/phys:main" ]
+    deps = [
+      ":arch-phys-info",
+      ":arch-phys-info-asm",
+      "//src/lib/zbitl",
+      "//zircon/kernel/lib/arch",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys:stdio",
+    ]
+  }
+
   config("qemu.config") {
     # Like ZBI executables, direct QEMU phys executables can be loaded
     # anywhere, so they are linked at 0.
@@ -40,11 +64,12 @@ if (toolchain_environment == "kernel.phys" ||
   source_set("arch-handoff-prep") {
     sources = [ "arch-handoff-prep.cc" ]
     deps = [
+      ":arch-phys-info",
+      ":phys",
       "//zircon/kernel/lib/code-patching",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/phys:handoff-prep.h",
       "//zircon/kernel/phys/handoff",
-      "//zircon/kernel/phys/runtime:headers",
     ]
     include_dirs = [ "//zircon/kernel/phys" ]
   }
@@ -52,15 +77,33 @@ if (toolchain_environment == "kernel.phys" ||
   source_set("arch-boot-zbi") {
     sources = [ "arch-boot-zbi.cc" ]
     deps = [
+      ":arch-phys-info",
+      ":phys",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys:boot-zbi.deps",
-      "//zircon/kernel/phys/runtime:headers",
     ]
   }
 }
 
 config("includes") {
   include_dirs = [ "include" ]
+}
+
+source_set("arch-phys-info") {
+  visibility = [
+    "./*",
+    "//zircon/kernel/phys/*",
+  ]
+  public = [ "include/phys/arch/arch-phys-info.h" ]
+  public_configs = [ ":includes" ]
+  public_deps = [ "//zircon/kernel/lib/arch" ]
+}
+
+hwreg_asm_header("arch-phys-info-asm") {
+  visibility = [ ":*" ]
+  output_name = "arch-phys-info-asm.h"
+  sources = [ "gen-arch-phys-info-asm.cc" ]
+  deps = [ ":arch-phys-info" ]
 }
 
 group("tests") {

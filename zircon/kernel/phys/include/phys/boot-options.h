@@ -11,7 +11,8 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/runtime/early-boot.h>
+
+#include "early-boot.h"
 
 struct BootOptions;
 

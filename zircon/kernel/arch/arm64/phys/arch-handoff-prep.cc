@@ -15,9 +15,9 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/variant.h>
+#include <phys/arch/arch-phys-info.h>
 #include <phys/handoff/handoff.h>
 #include <phys/main.h>
-#include <phys/runtime/arm64/info.h>
 #include <phys/stdio.h>
 
 #include "handoff-prep.h"

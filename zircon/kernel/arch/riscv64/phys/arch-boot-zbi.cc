@@ -4,8 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <phys/arch/arch-phys-info.h>
 #include <phys/boot-zbi.h>
-#include <phys/runtime/info.h>
+
+#include "riscv64.h"
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
   // Clear the stack and frame pointers and the link register so no misleading

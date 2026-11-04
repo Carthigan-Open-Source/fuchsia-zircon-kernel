@@ -159,6 +159,7 @@ if (toolchain_environment == "kernel.phys" ||
 
     sources = [
       "panic.cc",
+      "stack.cc",
       "symbolize.cc",
     ]
 
@@ -167,7 +168,6 @@ if (toolchain_environment == "kernel.phys" ||
       ":boot-options",
       ":elf-image",
       ":log",
-      "runtime",
       "//src/lib/elfldltl",
       "//src/lib/symbolizer-markup",
       "//zircon/kernel/lib/arch",
@@ -177,6 +177,12 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/pretty",
     ]
+
+    # This is needed for ArchPanicReset, used by panic.cc; but in EFI, that's
+    # provided instead by efi:main, which has a circular dependency to here.
+    if (toolchain_environment != "kernel.efi") {
+      deps += [ "$arch_phys" ]
+    }
 
     public_deps = [
       # "symbolize.h" has #include <phys/main.h>.
@@ -200,7 +206,7 @@ if (toolchain_environment == "kernel.phys" ||
   group("phys_executable.deps") {
     deps = [
       ":symbolize",
-      "//zircon/kernel/phys/runtime",
+      "$arch_phys",
     ]
   }
 
@@ -224,16 +230,53 @@ if (toolchain_environment == "kernel.phys" ||
     ]
   }
 
-  # TODO(https://fxbug.dev/578667733): Remove once users have been updated to
-  # depend on //zircon/kernel/phys/runtime.
-  group("exception") {
-    public_deps = [ "runtime" ]
+  static_library("exception") {
+    complete_static_lib = true
+    if (toolchain_environment == "kernel.phys") {
+      sources = [ "exception.cc" ]
+      deps = [
+        ":main",
+        "//zircon/kernel/lib/libc",
+      ]
+    }
   }
 
-  # TODO(https://fxbug.dev/578667733): Remove once users have been updated to
-  # depend on //zircon/kernel/phys/runtime.
-  group("main") {
-    public_deps = [ "runtime:headers" ]
+  # Transitive dependencies for the <phys/main.h> header.
+  static_library("main") {
+    complete_static_lib = true
+
+    public = [
+      "include/phys/exception.h",
+      "include/phys/main.h",
+      "include/phys/stack.h",
+    ]
+
+    public_deps = [
+      ":early-boot",
+
+      # "main.h" has #include <lib/arch/ticks.h>.
+      "//zircon/kernel/lib/arch",
+
+      # "main.h" has #include <lib/mempool/range.h>.
+      "//zircon/kernel/phys/lib/memalloc:range.headers",
+    ]
+
+    public_configs = [ ":includes" ]
+
+    if (toolchain_environment != "kernel.efi") {
+      sources = [ "self-relocation.cc" ]
+      deps = [ "//src/lib/elfldltl" ]
+    }
+  }
+
+  source_set("early-boot") {
+    public = [ "include/phys/early-boot.h" ]
+    public_deps = [
+      # "early-boot.h" has #include <lib/zbitl/view.h>
+      "//src/lib/zbitl:headers",
+    ]
+    public_configs = [ ":includes" ]
+    sources = [ "$arch_phys/include/phys/arch/early-boot.h" ]
   }
 
   source_set("address-space.header") {
@@ -254,8 +297,8 @@ if (toolchain_environment == "kernel.phys" ||
       public_configs += [ ":includes" ]
 
       public_deps = [
+        ":arch-phys-info",
         ":main",
-        "runtime:headers",
         "//zircon/kernel/lib/ktl",
         "//zircon/kernel/lib/libc",
 
@@ -605,9 +648,7 @@ if (toolchain_environment == "kernel.phys" ||
       "handoff",
       "//src/lib/llvm-profdata",
 
-      # These are what <phys/symbolize.h> needs; elf-image.cc includes it, but
-      # :symbolize depends on this target, so they cannot be inherited from it.
-      "runtime:headers",
+      # Indirect dep via circular :symbolize dep.
       "//src/lib/symbolizer-markup",
     ]
 
@@ -693,10 +734,7 @@ group("boot_tests") {
 }
 
 if (is_kernel) {
-  # TODO(https://fxbug.dev/578667733): Remove once users outside of fuchsia.git
-  # have been updated to depend on //zircon/kernel/phys/runtime.
-  group("arch-phys-info") {
-    visibility = [ "//vendor/google/*" ]
-    public_deps = [ "runtime:headers" ]
+  source_set("arch-phys-info") {
+    public_deps = [ "//zircon/kernel/arch/$zircon_cpu/phys:arch-phys-info" ]
   }
 }

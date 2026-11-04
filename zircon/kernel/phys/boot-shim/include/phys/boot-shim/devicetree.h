@@ -29,10 +29,10 @@
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
 #include <phys/address-space.h>
+#include <phys/arch/arch-phys-info.h>
 #include <phys/boot-zbi.h>
 #include <phys/main.h>
 #include <phys/new.h>
-#include <phys/runtime/info.h>
 #include <phys/symbolize.h>
 #include <phys/uart-console.h>
 
