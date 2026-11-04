@@ -26,6 +26,7 @@ use crate::kconcurrent::{
     single_chain_lock_guard,
 };
 use crate::ktrace_rs;
+use crate::platform_rs::timer::InstantMono;
 use crate::power_management::ControlInterface;
 use crate::vm::vm_aspace::VmAspace;
 use core::mem::MaybeUninit;
@@ -2351,7 +2352,6 @@ unsafe extern "C" {
         power_level: u8,
         out_active_rate: *mut SchedProcessingRate,
     ) -> zx_types::zx_status_t;
-    fn cpp_timer_queue_preempt_armed(cpu: CpuNum) -> bool;
     fn cpp_thread_call_context_switch_fn_locked(thread: *mut Thread);
     fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
@@ -8995,7 +8995,7 @@ unsafe fn preempt_reset(
     }
     // SAFETY: `current_cpu` is the current CPU with interrupts disabled, so this is the current
     // CPU's timer queue.
-    unsafe { PerCpu::get(current_cpu).timer_queue.preempt_reset(deadline) };
+    unsafe { PerCpu::get(current_cpu).timer_queue.preempt_reset(InstantMono(deadline)) };
 }
 
 impl Scheduler {
@@ -9537,8 +9537,11 @@ impl Scheduler {
         // Assert that there is no path beside running the idle thread can leave the
         // preemption timer unarmed. However, the preemption timer may or may not be
         // armed when running the idle thread.
-        // SAFETY: `current_cpu` is the current CPU with interrupts disabled.
-        debug_assert!(next_is_idle || unsafe { cpp_timer_queue_preempt_armed(current_cpu) });
+        // SAFETY: `current_cpu` is the current CPU with interrupts disabled, so this is the
+        // current CPU's timer queue.
+        debug_assert!(
+            next_is_idle || unsafe { PerCpu::get(current_cpu).timer_queue.preempt_armed() }
+        );
 
         // Almost done, we need to handle the actual context switch (if any).
         if result.need_context_switch {
@@ -9675,7 +9678,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_block(current_thread: *mut Thread
 
 /// Called when the preemption timer for a CPU has fired.
 ///
-/// This function is logically private and should only be called by `timer.cc`.
+/// This function is logically private and should only be called by `timer.rs`.
 ///
 /// # Safety
 /// Must be called from the preemption timer interrupt handler on the current

@@ -379,14 +379,7 @@ pub fn timer_is_monotonic_paused() -> bool {
     unsafe { cpp_timer_is_monotonic_paused() }
 }
 
-unsafe extern "C" {
-    /// Runs the expired timers of the current CPU.
-    ///
-    /// # Safety
-    ///
-    /// Must be called from the timer interrupt, with interrupts disabled.
-    pub fn timer_tick();
-}
+pub use crate::kernel::timer::timer_tick;
 
 /// Returns the current monotonic time in ticks.
 #[inline]

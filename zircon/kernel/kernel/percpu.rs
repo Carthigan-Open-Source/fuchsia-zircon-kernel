@@ -7,6 +7,7 @@
 pub use crate::kconcurrent::ChainLockTransaction;
 use crate::kernel::idle_power_thread::IdlePowerThread;
 use crate::kernel::timer::Timer;
+pub use crate::kernel::timer::TimerQueue;
 use crate::kernel::types::cpu_num_t;
 use crate::stall::StallAccumulator;
 use crate::vm::page_state::VmPageCounts;
@@ -14,13 +15,6 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use percpu_bindings as bindings;
-
-/// An opaque type representing the C++ `TimerQueue` class.
-///
-/// Wrapped in [`UnsafeCell`] because [`PerCpu::get`] returns a shared `&PerCpu` reference while
-/// the C++ `TimerQueue` methods (reached through [`TimerQueue::preempt_reset`]) mutate it.
-#[repr(transparent)]
-pub struct TimerQueue(pub UnsafeCell<bindings::TimerQueue>);
 
 /// An opaque type representing the C++ `CpuSearchSet` class.
 #[repr(transparent)]
@@ -192,6 +186,9 @@ zr::static_assert!(offset_of!(PerCpu, resume_state) == offset_of!(bindings::perc
 // Compile-time layout assertions for member types.
 zr::static_assert!(size_of::<TimerQueue>() == size_of::<bindings::TimerQueue>());
 zr::static_assert!(align_of::<TimerQueue>() == align_of::<bindings::TimerQueue>());
+
+zr::static_assert!(size_of::<Timer>() == size_of::<bindings::Timer>());
+zr::static_assert!(align_of::<Timer>() == align_of::<bindings::Timer>());
 
 zr::static_assert!(size_of::<CpuSearchSet>() == size_of::<bindings::CpuSearchSet>());
 zr::static_assert!(align_of::<CpuSearchSet>() == align_of::<bindings::CpuSearchSet>());

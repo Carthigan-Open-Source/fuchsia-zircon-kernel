@@ -1300,7 +1300,8 @@ impl WaitQueueBase {
         // thread from the queue.
         let try_lock_or_cancel = |lock: &crate::kconcurrent::ChainLock| -> bool {
             // SAFETY: The caller guarantees `timer` points to a valid `Timer` in an active timer
-            // callback, and `Timer` uses interior mutability (`OpaqueBytes`).
+            // callback, and all mutable `Timer` state uses interior mutability (atomics and
+            // `TimerLock`-guarded cells).
             let timer_ref = unsafe { &*timer };
             // SAFETY: Called from `timer_ref`'s timer callback within an active, unfinalized
             // `ChainLockTransaction` that does not yet hold `lock`.

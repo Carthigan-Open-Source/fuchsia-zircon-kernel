@@ -994,7 +994,7 @@ impl PreemptionState {
         unsafe {
             crate::kernel::percpu::PerCpu::get(crate::arch_rs::curr_cpu_num())
                 .timer_queue
-                .preempt_reset(deadline)
+                .preempt_reset(InstantMono(deadline))
         };
         THREAD_TIMESLICE_EXTENDED.add(1);
     }
