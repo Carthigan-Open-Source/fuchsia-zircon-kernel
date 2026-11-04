@@ -23,7 +23,7 @@ unsafe extern "C" {
     ///
     /// `level` must be `0`.
     #[link_name = "llvm.frameaddress"]
-    pub(super) fn frame_address(level: i32) -> *mut c_void;
+    pub fn frame_address(level: i32) -> *mut c_void;
 }
 
 /// Inline functions in libc++ headers call this via `std::__libcpp_verbose_abort`.

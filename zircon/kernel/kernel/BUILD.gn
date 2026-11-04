@@ -567,6 +567,7 @@ kernel_rust_mod("kernel-rs") {
     "spin_tracing.rs",
     "spinlock.rs",
     "stats.rs",
+    "task_runtime_timers.rs",
     "thread.rs",
     "timer.rs",
     "types.rs",
@@ -608,6 +609,7 @@ kernel_rust_mod("kernel-rs") {
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/suspend_wakeup_timer:suspend_wakeup_timer-rs",
     "//zircon/kernel/lib/wake-vector:wake-vector-rs",
+    "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]

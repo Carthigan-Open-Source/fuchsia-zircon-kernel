@@ -771,6 +771,8 @@ static_assert!(align_of::<ThreadUnblockList>() == align_of::<bindings::Thread_Un
 // asserted in `thread.rs`), which is what lets `as_list` reinterpret the storage.
 static_assert!(size_of::<UnblockList>() == size_of::<bindings::Thread_UnblockList>());
 static_assert!(align_of::<UnblockList>() == align_of::<bindings::Thread_UnblockList>());
+static_assert!(size_of::<UnblockList>() == size_of::<*mut Thread>());
+static_assert!(align_of::<UnblockList>() == align_of::<*mut Thread>());
 
 impl ThreadUnblockList {
     /// Returns an in-place pinned initializer for a new, empty `ThreadUnblockList`.
@@ -807,6 +809,20 @@ impl ThreadUnblockList {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.as_list_ref().is_empty()
+    }
+
+    /// Returns the [`Thread`] at the front of the list, if any, without materializing a `&Thread`
+    /// reference.
+    #[inline]
+    pub fn front_ptr(&self) -> Option<ThreadPtr> {
+        if self.is_empty() {
+            None
+        } else {
+            // SAFETY: `UnblockList` is `repr(C)` with a single `head: *mut Thread` field (asserted
+            // above), and every member of a non-empty unblock list is a live `Thread`.
+            let head = unsafe { *self.raw.get().cast::<*mut Thread>() };
+            unsafe { ThreadPtr::from_raw(head) }
+        }
     }
 
     /// Adds `thread` to the back of the list.
