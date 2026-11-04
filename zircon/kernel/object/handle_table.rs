@@ -919,27 +919,6 @@ pub unsafe extern "C" fn rust_handle_table_destroy(table: *mut HandleTable) {
     }
 }
 
-/// Returns the current number of handles in `table`.
-///
-/// # Safety
-/// `table` must be a valid reference to an initialized `HandleTable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_count(table: &HandleTable) -> u32 {
-    table.handle_count()
-}
-
-/// Adds a raw `Handle` pointer to `table`, transferring ownership to the table.
-///
-/// # Safety
-/// `handle` must point to a valid, unowned `Handle` allocated in the arena.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_add_handle(table: &HandleTable, handle: *mut Handle) {
-    // SAFETY: `handle` is checked for non-null and is a valid allocated Handle.
-    if let Some(owner) = unsafe { HandleOwner::from_raw(handle) } {
-        table.add_handle(owner);
-    }
-}
-
 /// Cleans and invalidates all handles in `table`.
 ///
 /// # Safety

@@ -259,4 +259,43 @@ FFI_ALWAYS_INLINE bool cpp_process_dispatcher_critical_to_root_job(
   return process->CriticalToRootJob();
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_process_dispatcher_get_attributed_memory(
+    const ProcessDispatcher* process, VmObject::AttributionCounts* out_counts) {
+  *out_counts = process->GetAttributedMemory();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE ShareableProcessState* cpp_shareable_process_state_create() {
+  fbl::AllocChecker ac;
+  fbl::RefPtr<ShareableProcessState> state = fbl::MakeRefCountedChecked<ShareableProcessState>(&ac);
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&state);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_shareable_process_state_destroy(ShareableProcessState* state) {
+  [[maybe_unused]] fbl::RefPtr<ShareableProcessState> ptr = fbl::ImportFromRawPtr(state);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_shareable_process_state_increment_share_count(
+    ShareableProcessState* state) {
+  return state->IncrementShareCount();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_shareable_process_state_decrement_share_count(
+    ShareableProcessState* state) {
+  state->DecrementShareCount();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const HandleTable* cpp_shareable_process_state_handle_table(
+    ShareableProcessState* state) {
+  return &state->handle_table();
+}
+
 }  // extern "C"

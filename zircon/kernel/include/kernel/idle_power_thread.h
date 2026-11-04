@@ -32,14 +32,11 @@ IdlePowerThreadTransitionResult rust_idle_power_thread_transition_active_to_offl
     IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
 IdlePowerThreadTransitionResult rust_idle_power_thread_transition_offline_to_active(
     IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
-zx_instant_boot_t rust_idle_power_thread_transition_all_active_to_suspend(
-    zx_instant_boot_t resume_at);
 // TODO(https://fxbug.dev/576429446): Remove once C++ idle_power_thread_tests.cc is removed.
 zx_instant_boot_t rust_idle_power_thread_suspend_all_active_system_mode_for_test(
     zx_instant_boot_t resume_at);
 int rust_idle_power_thread_run(void* arg);
 void rust_idle_power_thread_flush_and_halt(IdlePowerThread& ipt) __NO_RETURN;
-uint64_t rust_idle_power_thread_pending_wake_events();
 void rust_resume_timer_wake_vector_get_diagnostics(
     wake_vector::WakeVector::Diagnostics& diagnostics_out);
 
@@ -161,18 +158,6 @@ class IdlePowerThread final {
     return {.status = res.status, .starting_state = static_cast<State>(res.starting_state)};
   }
 
-  // Attempts to transition all active CPUs from Active to Suspend until the specified resume time.
-  // CPUs that are Offline before suspend will remain Offline after resume until explicitly
-  // transitioned to Active.
-  //
-  // Returns the boot-time at which the suspend operation is formally considered to have started.
-  // This value can be used in conjunction with timestamps recorded in wake events to decide whether
-  // a wake vector became signaled before suspend had formally started, or not.
-  static zx_instant_boot_t TransitionAllActiveToSuspend(
-      zx_instant_boot_t resume_at = ZX_TIME_INFINITE) TA_EXCL(chainlock_transaction_token) {
-    return rust_idle_power_thread_transition_all_active_to_suspend(resume_at);
-  }
-
   // Implements the run loop executed by the CPU's idle/power thread.
   static constexpr thread_start_routine Run = rust_idle_power_thread_run;
 
@@ -182,9 +167,6 @@ class IdlePowerThread final {
   // Accessors to the underlying Thread instance.
   Thread& thread() { return thread_; }
   const Thread& thread() const { return thread_; }
-
-  // Accessor to the global system suspend state.
-  static uint64_t pending_wake_events() { return rust_idle_power_thread_pending_wake_events(); }
 
  private:
   // Allow percpu to initialize this_cpu_.

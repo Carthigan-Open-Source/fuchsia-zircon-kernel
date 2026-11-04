@@ -18,8 +18,6 @@
 extern "C" {
 void rust_handle_table_init(void* storage);
 void rust_handle_table_destroy(void* storage);
-uint32_t rust_handle_table_count(const void* storage);
-void rust_handle_table_add_handle(void* storage, Handle* handle);
 zx_status_t rust_handle_table_clean(void* storage);
 using HandleTableForEachCallback = zx_status_t (*)(zx_handle_t handle, zx_rights_t rights,
                                                    const Dispatcher* disp, void* ctx);
@@ -39,12 +37,6 @@ class HandleTable {
 
   HandleTable& operator=(const HandleTable&) = delete;
   HandleTable& operator=(HandleTable&&) = delete;
-
-  // Returns the number of outstanding handles in this handle table.
-  uint32_t HandleCount() const { return rust_handle_table_count(&storage_); }
-
-  // Adds |handle| to this handle table.
-  void AddHandle(HandleOwner handle) { rust_handle_table_add_handle(&storage_, handle.release()); }
 
   // Calls the provided
   // |zx_status_t func(zx_handle_t, zx_rights_t, const Dispatcher*)|

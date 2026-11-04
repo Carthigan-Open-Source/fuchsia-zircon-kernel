@@ -217,3 +217,10 @@ extern "C" bool cpp_job_dispatcher_enumerate_children_recursive(
   CallbackJobEnumerator je(ctx, on_job, on_process);
   return job->EnumerateChildrenRecursive(&je);
 }
+
+extern "C" bool cpp_job_dispatcher_enumerate_direct_children(
+    JobDispatcher* job, void* ctx, cpp_job_enumerator_on_job_fn on_job,
+    cpp_job_enumerator_on_process_fn on_process) {
+  CallbackJobEnumerator je(ctx, on_job, on_process);
+  return job->EnumerateChildren(&je);
+}

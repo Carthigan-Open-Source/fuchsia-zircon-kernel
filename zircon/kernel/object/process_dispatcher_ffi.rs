@@ -368,4 +368,34 @@ unsafe extern "C" {
     pub(crate) fn cpp_process_dispatcher_critical_to_root_job(
         process: *const ProcessDispatcher,
     ) -> bool;
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_process_dispatcher_get_attributed_memory(
+        process: *const ProcessDispatcher,
+        out_counts: *mut crate::vm::attribution::AttributionCounts,
+    );
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_shareable_process_state_create()
+    -> *mut super::process_dispatcher::ShareableProcessState;
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_shareable_process_state_destroy(
+        state: *mut super::process_dispatcher::ShareableProcessState,
+    );
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_shareable_process_state_increment_share_count(
+        state: *mut super::process_dispatcher::ShareableProcessState,
+    ) -> bool;
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_shareable_process_state_decrement_share_count(
+        state: *mut super::process_dispatcher::ShareableProcessState,
+    );
+
+    #[cfg(ktest)]
+    pub(super) fn cpp_shareable_process_state_handle_table(
+        state: *mut super::process_dispatcher::ShareableProcessState,
+    ) -> *const super::handle_table::HandleTable;
 }

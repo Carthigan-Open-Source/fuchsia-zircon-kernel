@@ -121,29 +121,6 @@ library_headers("headers") {
   ]
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [
-    "test/handle_tests.cc",
-    "test/interrupt_event_dispatcher_tests.cc",
-    "test/job_dispatcher_tests.cc",
-    "test/process_dispatcher_tests.cc",
-    "test/shareable_process_state_tests.cc",
-    "test/state_tracker_tests.cc",
-  ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
-group("kernel-tests") {
-  testonly = true
-  deps = [ ":tests" ]
-}
-
 kernel_rust_mod("object-rs") {
   sources = [
     "bti.rs",

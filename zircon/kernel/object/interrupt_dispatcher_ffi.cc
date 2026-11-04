@@ -34,12 +34,6 @@ void InterruptDispatcher::GetDiagnostics(WakeVector::Diagnostics& diagnostics_ou
   rust_interrupt_dispatcher_get_diagnostics(this, &diagnostics_out);
 }
 
-zx_status_t InterruptDispatcher::WaitForInterrupt(zx_time_t* out_timestamp) {
-  return rust_interrupt_dispatcher_wait_for_interrupt(this, out_timestamp);
-}
-
-zx_status_t InterruptDispatcher::Ack() { return rust_interrupt_dispatcher_ack(this); }
-
 extern "C" {
 
 zx_status_t cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t options, void* ctx,

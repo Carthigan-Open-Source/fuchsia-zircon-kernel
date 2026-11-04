@@ -711,6 +711,130 @@ impl ProcessDispatcher {
         // SAFETY: `self` is a valid `ProcessDispatcher` reference.
         unsafe { cpp_process_dispatcher_critical_to_root_job(self.as_ffi()) }
     }
+
+    /// Returns the memory attribution counts for this process.
+    #[cfg(ktest)]
+    pub fn get_attributed_memory(&self) -> crate::vm::attribution::AttributionCounts {
+        let mut counts = crate::vm::attribution::AttributionCounts::zero();
+        // SAFETY: `self` is a valid `ProcessDispatcher` reference and `counts` is valid for
+        // writing.
+        unsafe {
+            super::process_dispatcher_ffi::cpp_process_dispatcher_get_attributed_memory(
+                self.as_ffi(),
+                &mut counts,
+            );
+        }
+        counts
+    }
 }
 
 zr::static_assert!(core::mem::size_of::<ProcessDispatcher>() == 0);
+
+/// ProcessDispatcher unit tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "process_dispatcher_tests")]
+mod process_dispatcher_tests {
+    use super::{ProcessDispatcher, ProcessState};
+    use crate::object::{JobDispatcher, get_root_job_dispatcher};
+    use crate::vm::arch_vm_aspace::{
+        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
+    };
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use page::SIZE as PAGE_SIZE;
+    use unittest::{assert_true, expect_eq, unwrap_ok};
+
+    /// GetAttributedMemoryUnstartedProcess
+    #[test]
+    fn test_get_attributed_memory_unstarted_process() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (job, _job_rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+        let (process, _process_rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(job.dispatcher().clone(), b"unstarted-proc", 0));
+
+        expect_eq!(process.dispatcher().state() as u32, ProcessState::Initial as u32);
+        expect_eq!(process.dispatcher().get_attributed_memory().uncompressed_bytes, 0usize);
+
+        let vmo_paged = unwrap_ok!(VmObjectPaged::create(0, 0, PAGE_SIZE as u64));
+        let vmo = VmObjectPaged::into_vm_object(vmo_paged);
+        unwrap_ok!(vmo.commit_range(0, PAGE_SIZE as u64));
+
+        const ARCH_FLAGS: ArchMmuFlags =
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
+        let root_vmar = process.dispatcher().normal_aspace().root_vmar().expect("root_vmar");
+        let mapping =
+            root_vmar.create_vm_mapping(0, PAGE_SIZE, 0, 0, vmo, 0, ARCH_FLAGS, b"test-mapping");
+        assert_true!(mapping.is_ok());
+
+        // While the process is still in ProcessState::Initial, its mapped VMO pages should be
+        // attributed.
+        expect_eq!(process.dispatcher().state() as u32, ProcessState::Initial as u32);
+        let counts = process.dispatcher().get_attributed_memory();
+        expect_eq!(counts.uncompressed_bytes, PAGE_SIZE);
+        expect_eq!(counts.private_uncompressed_bytes, PAGE_SIZE);
+
+        // Once the process transitions to ProcessState::Dead, attributed memory should be zero.
+        process.dispatcher().kill(0);
+        expect_eq!(process.dispatcher().state() as u32, ProcessState::Dead as u32);
+        expect_eq!(process.dispatcher().get_attributed_memory().uncompressed_bytes, 0usize);
+
+        job.dispatcher().kill(0);
+    }
+}
+
+/// ShareableProcessState unit tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "shareable_process_state")]
+mod shareable_process_state_tests {
+    use crate::object::process_dispatcher_ffi::{
+        cpp_shareable_process_state_create, cpp_shareable_process_state_decrement_share_count,
+        cpp_shareable_process_state_destroy, cpp_shareable_process_state_handle_table,
+        cpp_shareable_process_state_increment_share_count,
+    };
+    use crate::object::{EventPairDispatcher, HandleOwner};
+    use unittest::{assert_true, expect_eq, unwrap_ok};
+
+    /// IncrementDecrement
+    #[test]
+    fn test_increment_decrement() {
+        // State's share count is initialized to 1.
+        // SAFETY: `cpp_shareable_process_state_create` allocates and returns a new
+        // `ShareableProcessState` with refcount 1.
+        let state = unsafe { cpp_shareable_process_state_create() };
+        assert_true!(!state.is_null());
+        let _cleanup = zr::defer(|| {
+            // SAFETY: `state` was allocated by `cpp_shareable_process_state_create`.
+            unsafe { cpp_shareable_process_state_destroy(state) };
+        });
+
+        // Increment the share count to 2.
+        // SAFETY: `state` is a valid `ShareableProcessState`.
+        expect_eq!(unsafe { cpp_shareable_process_state_increment_share_count(state) }, true);
+
+        let (ep0, _ep1, rights) = unwrap_ok!(EventPairDispatcher::create());
+
+        // SAFETY: `state` is a valid `ShareableProcessState`.
+        let handle_table = unsafe { &*cpp_shareable_process_state_handle_table(state) };
+        expect_eq!(handle_table.handle_count(), 0u32);
+
+        let handle_owner = HandleOwner::make(ep0, rights).expect("HandleOwner::make");
+        handle_table.add_handle(handle_owner);
+
+        // The first decrement should not clear the handle table.
+        expect_eq!(handle_table.handle_count(), 1u32);
+        // SAFETY: `state` is a valid `ShareableProcessState` with share count 2.
+        unsafe { cpp_shareable_process_state_decrement_share_count(state) };
+        expect_eq!(handle_table.handle_count(), 1u32);
+
+        // The second decrement should clear the handle table.
+        // SAFETY: `state` is a valid `ShareableProcessState` with share count 1.
+        unsafe { cpp_shareable_process_state_decrement_share_count(state) };
+        expect_eq!(handle_table.handle_count(), 0u32);
+
+        // Incrementing the share count after the shared state has been destroyed fails.
+        // SAFETY: `state` is a valid `ShareableProcessState`.
+        expect_eq!(unsafe { cpp_shareable_process_state_increment_share_count(state) }, false);
+    }
+}

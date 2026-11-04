@@ -344,6 +344,9 @@ typedef bool (*cpp_job_enumerator_on_process_fn)(void* ctx, ProcessDispatcher* p
 bool cpp_job_dispatcher_enumerate_children_recursive(JobDispatcher* job, void* ctx,
                                                      cpp_job_enumerator_on_job_fn on_job,
                                                      cpp_job_enumerator_on_process_fn on_process);
+bool cpp_job_dispatcher_enumerate_direct_children(JobDispatcher* job, void* ctx,
+                                                  cpp_job_enumerator_on_job_fn on_job,
+                                                  cpp_job_enumerator_on_process_fn on_process);
 }
 
 // Returns the job that is the ancestor of all other tasks.

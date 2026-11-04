@@ -21,9 +21,6 @@ DECLARE_PEERED_DISPATCHER_RUST_PROTOS(EventPairDispatcher, rust_event_pair_dispa
 extern "C" {
 zx_status_t cpp_event_pair_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<EventPairDispatcher>>* handle_out);
-zx_status_t rust_event_pair_dispatcher_create(KernelHandle<EventPairDispatcher>* handle0_out,
-                                              KernelHandle<EventPairDispatcher>* handle1_out,
-                                              zx_rights_t* rights_out);
 }  // extern "C"
 
 class EventPairDispatcher final : public Dispatcher {

@@ -99,4 +99,21 @@ unsafe extern "C" {
         key: u64,
         port: *const PortDispatcher,
     ) -> zx_types::zx_status_t;
+    pub(super) fn cpp_dispatcher_poll_signals(
+        dispatcher: *const Dispatcher,
+    ) -> zx_types::zx_signals_t;
+    #[cfg(ktest)]
+    pub(super) fn cpp_callback_signal_observer_init(
+        storage: *mut core::ffi::c_void,
+        ctx: *const core::ffi::c_void,
+        on_match: unsafe extern "C" fn(*const core::ffi::c_void, zx_types::zx_signals_t),
+        on_cancel: unsafe extern "C" fn(*const core::ffi::c_void, zx_types::zx_signals_t),
+        matches_key: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const core::ffi::c_void,
+            u64,
+        ) -> bool,
+    ) -> *mut core::ffi::c_void;
+    #[cfg(ktest)]
+    pub(super) fn cpp_callback_signal_observer_destroy(observer: *mut core::ffi::c_void);
 }

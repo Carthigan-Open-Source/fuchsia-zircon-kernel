@@ -29,16 +29,6 @@ struct HandleLayoutCheck {
   static_assert(alignof(KernelHandle<Dispatcher>) == 8);
 };
 
-HandleOwner Handle::Make(fbl::RefPtr<Dispatcher> dispatcher, zx_rights_t rights) {
-  Handle* h = rust_handle_make(dispatcher.get(), rights);
-  if (!h) {
-    return nullptr;
-  }
-  Dispatcher* raw = fbl::ExportToRawPtr(&dispatcher);
-  (void)raw;
-  return HandleOwner(h);
-}
-
 HandleOwner Handle::Make(KernelHandle<Dispatcher> kernel_handle, zx_rights_t rights) {
   Handle* h = rust_handle_make(kernel_handle.dispatcher().get(), rights);
   if (!h) {

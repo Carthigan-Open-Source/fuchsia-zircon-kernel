@@ -51,7 +51,6 @@ class Handle final {
   static uint32_t Count(const Dispatcher&);
 
   // Handle should never be created by anything other than Make.
-  static HandleOwner Make(fbl::RefPtr<Dispatcher> dispatcher, zx_rights_t rights);
   static HandleOwner Make(KernelHandle<Dispatcher> kernel_handle, zx_rights_t rights);
 
  private:

@@ -92,6 +92,13 @@ Exceptionate* cpp_process_dispatcher_debug_exceptionate(ProcessDispatcher* proce
 ThreadDispatcher* cpp_process_dispatcher_lookup_thread_by_id(ProcessDispatcher* process,
                                                              zx_koid_t koid);
 bool cpp_process_dispatcher_critical_to_root_job(const ProcessDispatcher* process);
+void cpp_process_dispatcher_get_attributed_memory(const ProcessDispatcher* process,
+                                                  VmObject::AttributionCounts* out_counts);
+ShareableProcessState* cpp_shareable_process_state_create();
+void cpp_shareable_process_state_destroy(ShareableProcessState* state);
+bool cpp_shareable_process_state_increment_share_count(ShareableProcessState* state);
+void cpp_shareable_process_state_decrement_share_count(ShareableProcessState* state);
+const HandleTable* cpp_shareable_process_state_handle_table(ShareableProcessState* state);
 
 }  // extern "C"
 

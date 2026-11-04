@@ -205,4 +205,19 @@ unsafe extern "C" {
         on_job: unsafe extern "C" fn(*mut c_void, *mut JobDispatcher) -> bool,
         on_process: unsafe extern "C" fn(*mut c_void, *mut ProcessDispatcher) -> bool,
     ) -> bool;
+
+    /// Walks the direct children of `job`, invoking `on_job` and `on_process` (with `ctx`) on each
+    /// direct child. Returns false if any callback returns false; returns true otherwise.
+    ///
+    /// # Safety
+    ///
+    /// `job` must point to a valid `JobDispatcher`, and `ctx` must remain valid for the duration
+    /// of the call for use by `on_job` and `on_process`.
+    #[cfg(ktest)]
+    pub(super) fn cpp_job_dispatcher_enumerate_direct_children(
+        job: *mut JobDispatcher,
+        ctx: *mut c_void,
+        on_job: unsafe extern "C" fn(*mut c_void, *mut JobDispatcher) -> bool,
+        on_process: unsafe extern "C" fn(*mut c_void, *mut ProcessDispatcher) -> bool,
+    ) -> bool;
 }

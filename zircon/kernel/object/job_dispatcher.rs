@@ -283,52 +283,439 @@ impl JobDispatcher {
     ///
     /// Must not be called with this job's lock held.
     pub fn enumerate_children_recursive<E: JobEnumerator>(&self, je: &mut E) -> bool {
-        /// # Safety
-        ///
-        /// `ctx` must point to a live `E` that remains valid for the duration of the C++ FFI
-        /// callback, and `job` must point to a live `JobDispatcher`.
-        unsafe extern "C" fn on_job_shim<E: JobEnumerator>(
-            ctx: *mut c_void,
-            job: *mut JobDispatcher,
-        ) -> bool {
-            // SAFETY: `ctx` is guaranteed by `cpp_job_dispatcher_enumerate_children_recursive` to
-            // be the non-null `ctx_ptr` passed from `enumerate_children_recursive`, which points
-            // to a live `E`.
-            let je = unsafe { &mut *ctx.cast::<E>() };
-            // SAFETY: The C++ enumeration holds the parent job locks, keeping `job` alive for the
-            // duration of the visit.
-            let job = unsafe { &*job };
-            je.on_job(job)
-        }
-
-        /// # Safety
-        ///
-        /// `ctx` must point to a live `E` that remains valid for the duration of the C++ FFI
-        /// callback, and `proc` must point to a live `ProcessDispatcher`.
-        unsafe extern "C" fn on_process_shim<E: JobEnumerator>(
-            ctx: *mut c_void,
-            proc: *mut ProcessDispatcher,
-        ) -> bool {
-            // SAFETY: `ctx` is guaranteed by `cpp_job_dispatcher_enumerate_children_recursive` to
-            // be the non-null `ctx_ptr` passed from `enumerate_children_recursive`, which points
-            // to a live `E`.
-            let je = unsafe { &mut *ctx.cast::<E>() };
-            // SAFETY: The C++ enumeration holds the parent job locks, keeping `proc` alive for the
-            // duration of the visit.
-            let proc = unsafe { &*proc };
-            je.on_process(proc)
-        }
-
         let ctx_ptr: *mut c_void = core::ptr::from_mut(je).cast();
-        // SAFETY: `self` is a valid `JobDispatcher` reference, and `ctx_ptr`, `on_job_shim::<E>`
-        // and `on_process_shim::<E>` remain valid for the duration of the call.
+        // SAFETY: `self` is a valid `JobDispatcher` reference, `ctx_ptr` points to a valid `E`
+        // that can be exclusively borrowed for each callback invocation, and the C++ recursive
+        // enumeration holds the parent job locks keeping each visited `JobDispatcher` and
+        // `ProcessDispatcher` alive for the duration of the callback.
         unsafe {
             cpp_job_dispatcher_enumerate_children_recursive(
                 core::ptr::from_ref(self).cast_mut(),
                 ctx_ptr,
-                on_job_shim::<E>,
-                on_process_shim::<E>,
+                Self::on_job_shim::<E>,
+                Self::on_process_shim::<E>,
             )
         }
+    }
+
+    /// Enumerates the direct (non-recursive) children and invokes `je` methods on each node.
+    ///
+    /// The `je` methods are invoked without the lock of this `JobDispatcher` held, however a
+    /// consistent atomic snapshot of children will be given. Returns false if any methods of `je`
+    /// return false; returns true otherwise.
+    #[cfg(ktest)]
+    pub fn enumerate_direct_children<E: JobEnumerator>(&self, je: &mut E) -> bool {
+        use super::job_dispatcher_ffi::cpp_job_dispatcher_enumerate_direct_children;
+
+        let ctx_ptr: *mut c_void = core::ptr::from_mut(je).cast();
+        // SAFETY: `self` is a valid `JobDispatcher` reference, `ctx_ptr` points to a valid `E`
+        // that can be exclusively borrowed for each callback invocation, and the C++ direct
+        // enumeration holds a `LiveRefsArray` snapshot keeping each visited `JobDispatcher` and
+        // `ProcessDispatcher` alive for the duration of the callback.
+        unsafe {
+            cpp_job_dispatcher_enumerate_direct_children(
+                core::ptr::from_ref(self).cast_mut(),
+                ctx_ptr,
+                Self::on_job_shim::<E>,
+                Self::on_process_shim::<E>,
+            )
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `ctx` must point to a valid `E` that can be exclusively borrowed for the duration of the
+    /// callback, and `job` must point to a live `JobDispatcher` for the duration of the callback.
+    unsafe extern "C" fn on_job_shim<E: JobEnumerator>(
+        ctx: *mut c_void,
+        job: *mut JobDispatcher,
+    ) -> bool {
+        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+        let (je, job) = unsafe { (&mut *ctx.cast::<E>(), &*job) };
+        je.on_job(job)
+    }
+
+    /// # Safety
+    ///
+    /// `ctx` must point to a valid `E` that can be exclusively borrowed for the duration of the
+    /// callback, and `proc` must point to a live `ProcessDispatcher` for the duration of the
+    /// callback.
+    unsafe extern "C" fn on_process_shim<E: JobEnumerator>(
+        ctx: *mut c_void,
+        proc: *mut ProcessDispatcher,
+    ) -> bool {
+        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+        let (je, proc) = unsafe { (&mut *ctx.cast::<E>(), &*proc) };
+        je.on_process(proc)
+    }
+}
+
+/// JobDispatcher unit tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "job_dispatcher_tests")]
+mod job_dispatcher_tests {
+    use super::{JobDispatcher, JobEnumerator, ZX_JOB_NO_CHILDREN};
+    use crate::object::{ProcessDispatcher, get_root_job_dispatcher};
+    use unittest::{
+        assert_false, assert_gt, assert_true, expect_eq, expect_ok, expect_true, unwrap_ok,
+    };
+    use zx_types::{ZX_JOB_NO_JOBS, ZX_JOB_NO_PROCESSES, ZX_KOID_INVALID, zx_koid_t};
+
+    const INDEX_LIMIT: usize = 20;
+
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        koid: zx_koid_t,
+        parent_koid: zx_koid_t,
+    }
+
+    struct TestJobEnumerator {
+        badness: bool,
+        called_after_stop: bool,
+        index: usize,
+        entries: [Entry; INDEX_LIMIT],
+    }
+
+    impl TestJobEnumerator {
+        fn new() -> Self {
+            Self {
+                badness: false,
+                called_after_stop: false,
+                index: 0,
+                entries: [Entry::default(); INDEX_LIMIT],
+            }
+        }
+
+        fn add_entry(&mut self, koid: zx_koid_t, parent_koid: zx_koid_t) -> bool {
+            if self.index >= INDEX_LIMIT {
+                // When index >= INDEX_LIMIT a value of false is returned (below) which means that
+                // no further on_job or on_process calls should be made. If this is called after
+                // that state, then the enumerate_children_recursive code didn't honor the contract
+                // about halting on a `return false`.
+                self.called_after_stop = true;
+                return false;
+            }
+            self.entries[self.index] = Entry { koid, parent_koid };
+            self.index += 1;
+            self.index < INDEX_LIMIT
+        }
+    }
+
+    impl JobEnumerator for TestJobEnumerator {
+        fn on_job(&mut self, job: &JobDispatcher) -> bool {
+            let Some(parent) = job.parent() else {
+                self.badness = true;
+                return false;
+            };
+            self.add_entry(job.get_koid(), parent.get_koid())
+        }
+
+        fn on_process(&mut self, proc: &ProcessDispatcher) -> bool {
+            let Some(job) = proc.job() else {
+                self.badness = true;
+                return false;
+            };
+            self.add_entry(proc.get_koid(), job.get_koid())
+        }
+    }
+
+    /// JobDispatcherJobEnumerator
+    #[test]
+    fn test_job_enumerator() {
+        let mut job_enumerator = TestJobEnumerator::new();
+        let root_job = get_root_job_dispatcher();
+        // Enumerating the children will not add the root job itself. Add it explicitly.
+        job_enumerator.add_entry(root_job.get_koid(), ZX_KOID_INVALID);
+        root_job.enumerate_children_recursive(&mut job_enumerator);
+
+        assert_false!(job_enumerator.badness, "A pointer was unexpectedly null.");
+        assert_false!(job_enumerator.called_after_stop, "Return false didn't halt Enumeration.");
+
+        // There should be at least one job.
+        assert_gt!(job_enumerator.index, 0usize, "At least one job");
+
+        // Check that all nodes have a path to the root node.
+        for i in 1..job_enumerator.index {
+            let mut found_root = false;
+            let mut current = job_enumerator.entries[i].parent_koid;
+            // All the parents are expected to be in the list prior to the child.
+            for k in (1..=i).rev() {
+                if current == job_enumerator.entries[k - 1].koid {
+                    if k == 1 && current == job_enumerator.entries[0].koid {
+                        // The last step should always be at index 0 (the root).
+                        found_root = true;
+                    }
+                    current = job_enumerator.entries[k - 1].parent_koid;
+                }
+            }
+            assert_true!(found_root, "Find root");
+        }
+    }
+
+    /// JobNoChildrenSignal
+    #[test]
+    fn test_job_no_children_signal() {
+        // Create a new job.
+        let (root, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+
+        // Ensure all three NO_{JOBS,PROCESSES,CHILDREN} signals are active.
+        expect_eq!(
+            root.dispatcher().poll_signals(),
+            ZX_JOB_NO_PROCESSES | ZX_JOB_NO_JOBS | ZX_JOB_NO_CHILDREN
+        );
+
+        // Create a child job.
+        let (child_job, _rights) = unwrap_ok!(JobDispatcher::create(0, root.dispatcher().clone()));
+
+        // Ensure the NO_CHILDREN and NO_JOBS signals have cleared.
+        expect_eq!(root.dispatcher().poll_signals(), ZX_JOB_NO_PROCESSES);
+
+        // Create a child process.
+        let (child_process, _process_rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root.dispatcher().clone(), b"test-process", 0));
+
+        // Ensure the NO_PROCESSES signal has cleared.
+        expect_eq!(root.dispatcher().poll_signals(), 0u32);
+
+        // Kill the child job. Ensure NO_JOBS is active again.
+        child_job.dispatcher().kill(0);
+        expect_eq!(root.dispatcher().poll_signals(), ZX_JOB_NO_JOBS);
+
+        // Kill the child process. Ensure all three signals are active again.
+        child_process.dispatcher().kill(0);
+        expect_eq!(
+            root.dispatcher().poll_signals(),
+            ZX_JOB_NO_PROCESSES | ZX_JOB_NO_JOBS | ZX_JOB_NO_CHILDREN
+        );
+
+        root.dispatcher().kill(0);
+    }
+
+    /// GetPolicyDuringEnumeration
+    #[test]
+    fn test_get_policy_during_enumeration() {
+        let (parent_job, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+        let (child_job, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, parent_job.dispatcher().clone()));
+
+        let policy = [zx_types::zx_policy_basic_v2_t {
+            condition: zx_types::ZX_POL_NEW_EVENT,
+            action: zx_types::ZX_POL_ACTION_DENY,
+            flags: zx_types::ZX_POL_OVERRIDE_DENY,
+        }];
+        expect_ok!(
+            child_job.dispatcher().set_basic_policy_v2(zx_types::ZX_JOB_POL_RELATIVE, &policy)
+        );
+
+        struct PolicyJobEnumerator {
+            target_koid: zx_koid_t,
+            visited: bool,
+            action: u32,
+        }
+
+        impl JobEnumerator for PolicyJobEnumerator {
+            fn on_job(&mut self, job: &JobDispatcher) -> bool {
+                if job.get_koid() == self.target_koid {
+                    self.visited = true;
+                    self.action = job.get_policy().query_basic_policy(zx_types::ZX_POL_NEW_EVENT);
+                }
+                true
+            }
+        }
+
+        let mut enumerator = PolicyJobEnumerator {
+            target_koid: child_job.dispatcher().get_koid(),
+            visited: false,
+            action: zx_types::ZX_POL_ACTION_ALLOW,
+        };
+
+        expect_true!(parent_job.dispatcher().enumerate_children_recursive(&mut enumerator));
+        expect_true!(enumerator.visited);
+        expect_eq!(enumerator.action, zx_types::ZX_POL_ACTION_DENY);
+
+        parent_job.dispatcher().kill(0);
+    }
+}
+
+/// Tests for job OOM kill behavior.
+#[cfg(ktest)]
+#[unittest::suite(name = "job")]
+mod job_tests {
+    use super::{JobDispatcher, JobEnumerator};
+    use crate::object::get_root_job_dispatcher;
+    use fbl::StringBuffer;
+    use unittest::{assert_eq, expect_false, expect_ok, expect_true, unwrap_ok};
+    use zx_types::ZX_MAX_NAME_LEN;
+
+    fn tree_to_string(root: &JobDispatcher, indent: usize, buf: &mut StringBuffer<512>) {
+        for _ in 0..indent {
+            buf.append_char(b' ');
+        }
+
+        let mut name = [0u8; ZX_MAX_NAME_LEN];
+        root.get_name(&mut name).expect("get_name failed");
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(ZX_MAX_NAME_LEN);
+        buf.append(&name[..name_len]);
+
+        if root.get_info().kill_on_oom != 0 {
+            buf.append(b" KILL");
+        }
+
+        buf.append_char(b'\n');
+
+        struct Walker<'a> {
+            indent: usize,
+            buf: &'a mut StringBuffer<512>,
+        }
+        impl JobEnumerator for Walker<'_> {
+            fn on_job(&mut self, job: &JobDispatcher) -> bool {
+                tree_to_string(job, self.indent + 2, self.buf);
+                true
+            }
+        }
+        let mut walker = Walker { indent, buf };
+        root.enumerate_direct_children(&mut walker);
+    }
+
+    fn count_nodes_per_level(root: &JobDispatcher, per_level_count: &mut [i32]) {
+        per_level_count.fill(0);
+
+        fn step(node: &JobDispatcher, level: usize, per_level_count: &mut [i32]) {
+            per_level_count[level] += 1;
+            struct Walker<'a> {
+                level: usize,
+                per_level_count: &'a mut [i32],
+            }
+            impl JobEnumerator for Walker<'_> {
+                fn on_job(&mut self, job: &JobDispatcher) -> bool {
+                    step(job, self.level + 1, self.per_level_count);
+                    true
+                }
+            }
+            let mut walker = Walker { level, per_level_count };
+            node.enumerate_direct_children(&mut walker);
+        }
+
+        step(root, 0, per_level_count);
+    }
+
+    /// test trivial oom kill
+    #[test]
+    fn oom_job_kill_trivial() {
+        let (root, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+        expect_ok!(root.dispatcher().set_name(b"root"));
+        root.dispatcher().set_kill_on_oom(true);
+
+        let mut buf = StringBuffer::<512>::new();
+        tree_to_string(root.dispatcher(), 0, &mut buf);
+        expect_true!(&buf[..] == b"root KILL\n", "incorrect start state");
+
+        expect_true!(root.dispatcher().kill_job_with_kill_on_oom(), "killed");
+    }
+
+    /// test ordering of oom kill
+    #[test]
+    fn oom_job_kill_ordering() {
+        // Given this tree (KILL indicating jobs that have ZX_PROP_JOB_KILL_ON_OOM):
+        //
+        //   root
+        //     child1
+        //       gchild1
+        //       gchild2 KILL
+        //       gchild3
+        //     child2 KILL
+        //       gchild4 KILL
+        //       gchild5 KILL
+        //
+        let (root, _rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()));
+        expect_ok!(root.dispatcher().set_name(b"root"));
+
+        let (child1, _rights) = unwrap_ok!(JobDispatcher::create(0, root.dispatcher().clone()));
+        expect_ok!(child1.dispatcher().set_name(b"child1"));
+
+        let (child2, _rights) = unwrap_ok!(JobDispatcher::create(0, root.dispatcher().clone()));
+        expect_ok!(child2.dispatcher().set_name(b"child2"));
+        child2.dispatcher().set_kill_on_oom(true);
+
+        let (gchild1, _rights) = unwrap_ok!(JobDispatcher::create(0, child1.dispatcher().clone()));
+        expect_ok!(gchild1.dispatcher().set_name(b"gchild1"));
+
+        let (gchild2, _rights) = unwrap_ok!(JobDispatcher::create(0, child1.dispatcher().clone()));
+        gchild2.dispatcher().set_kill_on_oom(true);
+        expect_ok!(gchild2.dispatcher().set_name(b"gchild2"));
+
+        let (gchild3, _rights) = unwrap_ok!(JobDispatcher::create(0, child1.dispatcher().clone()));
+        expect_ok!(gchild3.dispatcher().set_name(b"gchild3"));
+
+        let (gchild4, _rights) = unwrap_ok!(JobDispatcher::create(0, child2.dispatcher().clone()));
+        gchild4.dispatcher().set_kill_on_oom(true);
+        expect_ok!(gchild4.dispatcher().set_name(b"gchild4"));
+
+        let (gchild5, _rights) = unwrap_ok!(JobDispatcher::create(0, child2.dispatcher().clone()));
+        gchild5.dispatcher().set_kill_on_oom(true);
+        expect_ok!(gchild5.dispatcher().set_name(b"gchild5"));
+
+        let mut buf = StringBuffer::<512>::new();
+        let mut per_level_count = [0i32; 3];
+
+        buf.clear();
+        tree_to_string(root.dispatcher(), 0, &mut buf);
+        const EXPECTED_START: &[u8] = b"root\n  child1\n    gchild1\n    gchild2 KILL\n    \
+            gchild3\n  child2 KILL\n    gchild4 KILL\n    gchild5 KILL\n";
+        expect_true!(&buf[..] == EXPECTED_START, "incorrect start state");
+
+        // The next 3 kills should kill 1 of (gchild2, gchild4, gchild5) each.
+        // The order is an implementation detail.
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 2);
+        assert_eq!(per_level_count[2], 5);
+
+        expect_true!(root.dispatcher().kill_job_with_kill_on_oom(), "killed");
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 2);
+        assert_eq!(per_level_count[2], 4);
+
+        expect_true!(root.dispatcher().kill_job_with_kill_on_oom(), "killed");
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 2);
+        assert_eq!(per_level_count[2], 3);
+
+        expect_true!(root.dispatcher().kill_job_with_kill_on_oom(), "killed");
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 2);
+        assert_eq!(per_level_count[2], 2);
+
+        // No more killable oom jobs at level three, so child2 should be killed next at level 1.
+        expect_true!(root.dispatcher().kill_job_with_kill_on_oom(), "killed");
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 1);
+        assert_eq!(per_level_count[2], 2);
+
+        // No more oom killable jobs in this hierarchy, so no jobs should be killed.
+        expect_false!(root.dispatcher().kill_job_with_kill_on_oom(), "no kill");
+        count_nodes_per_level(root.dispatcher(), &mut per_level_count);
+        assert_eq!(per_level_count[0], 1);
+        assert_eq!(per_level_count[1], 1);
+        assert_eq!(per_level_count[2], 2);
+
+        // Check end state.
+        buf.clear();
+        tree_to_string(root.dispatcher(), 0, &mut buf);
+        expect_true!(
+            &buf[..] == b"root\n  child1\n    gchild1\n    gchild3\n",
+            "subsequent kills should have no effect"
+        );
+
+        // Clean up.
+        root.dispatcher().kill(0);
     }
 }

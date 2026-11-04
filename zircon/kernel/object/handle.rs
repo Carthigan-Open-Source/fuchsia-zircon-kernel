@@ -979,7 +979,7 @@ pub unsafe extern "C" fn rust_handle_destroy(handle: *mut Handle) {
 
 /// Tests for Handle and KernelHandle.
 #[cfg(ktest)]
-#[unittest::suite(name = "handle_rust")]
+#[unittest::suite(name = "handle")]
 mod tests {
     use super::{Handle, KernelHandle};
     use crate::object::{Dispatcher, EventPairDispatcher};
@@ -1012,6 +1012,7 @@ mod tests {
         {
             let handle: KernelHandle<Dispatcher> = ep0.cast();
             expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep1.dispatcher().get_related_koid());
             expect_ok!(ep1.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
             drop(handle);
         }
@@ -1032,6 +1033,7 @@ mod tests {
             let mut handle = ep0;
             handle.reset_to(Some(ep1.release()));
             expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
             // ep0 peer should now be closed.
             expect_err!(
                 ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
@@ -1058,6 +1060,7 @@ mod tests {
             let mut handle: KernelHandle<Dispatcher> = ep0.cast();
             handle.reset_to(Some(ep1.cast().release()));
             expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
             // ep0 peer should now be closed.
             expect_err!(
                 ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),

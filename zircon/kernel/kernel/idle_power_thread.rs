@@ -526,7 +526,7 @@ impl IdlePowerThread {
 
     /// Returns the number of currently pending system wake events.
     #[inline]
-    fn pending_wake_events() -> u64 {
+    pub(crate) fn pending_wake_events() -> u64 {
         // Note: wake-event counter updates in `trigger_system_wake_event` and
         // `acknowledge_system_wake_event` use `Ordering::Relaxed`, so `Acquire` here only pairs
         // with `Release` updates to the suspend bit in `suspend_all_active`, not wake-event
@@ -1662,21 +1662,6 @@ pub unsafe extern "C" fn rust_idle_power_thread_transition_offline_to_active(
     ipt.transition_offline_to_active(timeout_at).into()
 }
 
-/// FFI trampoline for [`IdlePowerThread::transition_all_active_to_suspend`].
-///
-/// # Safety
-///
-/// Must be called from normal thread context after `LK_INIT_LEVEL_PLATFORM` with no spinlocks,
-/// `TransitionLock`, or active `ChainLockTransaction` held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_transition_all_active_to_suspend(
-    resume_at: zx_instant_boot_t,
-) -> zx_instant_boot_t {
-    // SAFETY: Caller upholds the post-`LK_INIT_LEVEL_PLATFORM`, normal-thread, and lock-free
-    // preconditions.
-    unsafe { IdlePowerThread::transition_all_active_to_suspend(resume_at) }
-}
-
 /// Test-only FFI trampoline invoking [`IdlePowerThread::suspend_all_active`] in
 /// [`SuspendMode::System`].
 ///
@@ -1716,16 +1701,6 @@ pub unsafe extern "C" fn rust_idle_power_thread_run(arg: *mut c_void) -> c_int {
 pub unsafe extern "C" fn rust_idle_power_thread_flush_and_halt(ipt: &IdlePowerThread) -> ! {
     // SAFETY: Caller guarantees execution on `ipt`'s unplugging CPU with interrupts disabled.
     unsafe { ipt.flush_and_halt() }
-}
-
-/// FFI trampoline for [`IdlePowerThread::pending_wake_events`].
-///
-/// # Safety
-///
-/// Safe to call from any C++ kernel context after static initialization.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_pending_wake_events() -> u64 {
-    IdlePowerThread::pending_wake_events()
 }
 
 /// FFI trampoline populating diagnostics for `IdlePowerThread::ResumeTimerWakeVector`.
