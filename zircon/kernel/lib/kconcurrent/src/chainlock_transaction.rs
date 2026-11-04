@@ -15,7 +15,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use concurrent::{
-    AtomicToken, SelectAccounting, SelectTracing, StateOption, StateSaver, Token, TransactionHooks,
+    AtomicToken, ContentionState, SelectAccounting, SelectTracing, StateOption, StateSaver, Token,
+    TransactionHooks,
 };
 
 use crate::arch_rs::{
@@ -81,6 +82,47 @@ pub extern "C" fn rust_chainlock_update_contention_counters(contention_ticks: Du
     update_contention_counters(contention_ticks);
 }
 
+/// Contention state of a kernel [`ChainLock`]: the mask of CPUs that backed off on the lock and
+/// must be notified when it is released.
+///
+/// Layout-compatible with C++ `ChainLockTransaction::ContentionState` (`ktl::atomic<cpu_mask_t>`),
+/// which C++ code uses for the same word of the same locks.
+// Safety invariant: every set bit is `cpu_num_to_mask(cpu)` for a CPU number
+// `cpu < PerCpu::processor_count()`, written only by `KernelContentionState::add_contender`
+// (`cpu_num_to_mask(curr_cpu_num())`) and C++ `ChainLockTransaction::RecordBackoffOrRetry`
+// (`cpu_num_to_mask(arch_curr_cpu_num())`). The field is private, which is what enforces this:
+// code outside this module can only create an empty state (`INIT` or `Default`) and cannot set
+// bits itself.
+#[repr(transparent)]
+#[derive(Debug, Default)]
+pub struct KernelContentionState(AtomicU32);
+
+zr::static_assert!(size_of::<KernelContentionState>() == size_of::<AtomicU32>());
+zr::static_assert!(align_of::<KernelContentionState>() == align_of::<AtomicU32>());
+
+impl ContentionState for KernelContentionState {
+    const INIT: Self = Self(AtomicU32::new(0));
+}
+
+impl KernelContentionState {
+    /// Adds the calling CPU to the contenders to notify on release.
+    #[inline]
+    fn add_contender(&self) {
+        // `AcqRel` orders the prior `chain_lock_conflict_id` `Acquire` load before setting the
+        // contender bit and orders setting the bit before re-checking `lock_state` in
+        // `record_backoff_or_retry`, pairing with `take_contenders`.
+        self.0.fetch_or(cpu_num_to_mask(curr_cpu_num()), Ordering::AcqRel);
+    }
+
+    /// Clears the contention state, returning the mask of contenders it held.
+    #[inline]
+    fn take_contenders(&self) -> u32 {
+        // `AcqRel` synchronizes with `add_contender` (`Acquire`) and orders clearing the mask
+        // before the subsequent lock release in `release_and_notify` (`Release`).
+        self.0.swap(0, Ordering::AcqRel)
+    }
+}
+
 /// Kernel environment hooks for [`ChainLockTransaction`].
 ///
 /// Adapts the environment-independent `concurrent` chain lock library to the Zircon kernel
@@ -130,7 +172,7 @@ fn panic_unregister_wrong_transaction() -> ! {
 }
 
 unsafe impl TransactionHooks for KernelTransactionHooks {
-    type ContentionState = AtomicU32;
+    type ContentionState = KernelContentionState;
     type CallsiteInfo = CallsiteInfo;
     type Accounting = SelectAccounting<CLT_DEBUG_CHECKS_ENABLED>;
     type Tracing = SelectTracing<CLT_TRACING_ENABLED, CallsiteInfo>;
@@ -275,13 +317,11 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
         contention_state: &Self::ContentionState,
     ) -> bool {
         let percpu = PerCpu::get_current();
-        let current_cpu = curr_cpu_num();
-        let current_cpu_mask = cpu_num_to_mask(current_cpu);
 
         // Observe the conflict id for the current cpu and add this cpu to the contention state of
         // the chain lock instigating the backoff operation.
         let conflict_id = percpu.chain_lock_conflict_id.load(Ordering::Acquire);
-        contention_state.fetch_or(current_cpu_mask, Ordering::AcqRel);
+        contention_state.add_contender();
 
         // If the lock state has the same token after observing the conflict id, this transaction
         // needs to wait until the conflict is (potentially) resolved by the owner incrementing the
@@ -303,7 +343,7 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
     ) {
         // Sample the contention state before releasing the chainlock. The caller will ensure that
         // contention state will not be modified until after do_release is called.
-        let wake_mask = contention_state.swap(0, Ordering::AcqRel);
+        let wake_mask = contention_state.take_contenders();
 
         // Perform the actual chainlock release operation, allowing contenders to attempt to
         // acquire the lock. The contention state MUST NOT be accessed after the release to avoid
@@ -312,7 +352,13 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 
         // Use the sampled contention state to poke any backed-off contenders.
         if wake_mask != 0 {
-            notify_contenders(wake_mask);
+            // SAFETY: `wake_mask` comes from `KernelContentionState::take_contenders`, and by the
+            // safety invariant on `KernelContentionState` its only set bits are
+            // `cpu_num_to_mask(curr_cpu_num())` from `KernelContentionState::add_contender` and
+            // `cpu_num_to_mask(arch_curr_cpu_num())` from C++
+            // `ChainLockTransaction::RecordBackoffOrRetry` in `chainlock_transaction.h`, so every
+            // set bit is `< PerCpu::processor_count()`.
+            unsafe { notify_contenders(wake_mask) };
         }
     }
 }
@@ -320,12 +366,20 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 /// Pokes any backed-off contenders recorded in `wake_mask` after a contended [`ChainLock`] is
 /// released. Kept cold and out-of-line so uncontended `ChainLock::release` sites do not inline the
 /// per-CPU notification loop.
+///
+/// # Safety
+///
+/// Every set bit `b` in `wake_mask` must name a valid CPU (`(b as usize) <
+/// PerCpu::processor_count()`).
 #[cold]
 #[inline(never)]
-fn notify_contenders(mut wake_mask: u32) {
+unsafe fn notify_contenders(mut wake_mask: u32) {
     while wake_mask != 0 {
         let cpu = wake_mask.trailing_zeros();
-        PerCpu::get(cpu).chain_lock_conflict_id.fetch_add(1, Ordering::Release);
+        // SAFETY: The caller guarantees `(cpu as usize) < PerCpu::processor_count()` for every set
+        // bit in `wake_mask`.
+        // `Release` pairs with the `Acquire` load in `wait_for_conflict_resolution`.
+        unsafe { PerCpu::get(cpu) }.chain_lock_conflict_id.fetch_add(1, Ordering::Release);
         wake_mask &= wake_mask - 1;
     }
 }

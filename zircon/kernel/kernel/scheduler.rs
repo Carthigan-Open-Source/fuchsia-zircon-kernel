@@ -6115,12 +6115,13 @@ impl Scheduler {
     ///
     /// # Safety
     /// `self` must be a valid `Scheduler` whose `this_cpu_` field has been
-    /// initialized by `sched_early_init`.
+    /// initialized by `sched_early_init` (`< PerCpu::processor_count()`).
     #[inline]
     unsafe fn has_pending_power_work(&self) -> bool {
-        // SAFETY: The caller guarantees `self.this_cpu_` has been initialized.
+        // SAFETY: The caller guarantees `self.this_cpu_` has been initialized by
+        // `sched_early_init`, which sets it to a CPU number `< PerCpu::processor_count()`.
         let pending_work =
-            PerCpu::get(unsafe { self.this_cpu() }).idle_power_thread.pending_power_work();
+            unsafe { PerCpu::get(self.this_cpu()) }.idle_power_thread.pending_power_work();
         if pending_work.is_pending() {
             core::hint::cold_path();
             // If the idle power thread is in the (offline, offline) state, CPU hot
@@ -6137,9 +6138,9 @@ impl Scheduler {
     /// Evaluates the schedule and returns the thread that should execute.
     ///
     /// # Safety
-    /// `self` must have an initialized `this_cpu_`, `current_thread` must point to
-    /// a valid `Thread`, and the caller must hold both `queue_lock_` and
-    /// `current_thread`'s lock exclusively.
+    /// `self` must have an initialized `this_cpu_` (`< PerCpu::processor_count()`),
+    /// `current_thread` must point to a valid `Thread`, and the caller must hold
+    /// both `queue_lock_` and `current_thread`'s lock exclusively.
     unsafe fn evaluate_next_thread(
         &self,
         now: SchedTime,
@@ -6148,11 +6149,11 @@ impl Scheduler {
     ) -> EvaluateResult {
         let _trace = local_ktrace_begin_scope!(DETAILED, "find_thread");
 
-        // SAFETY: `self.this_cpu_` is initialized, `current_thread` is valid, and
-        // both `queue_lock_` and `current_thread`'s lock are held exclusively by the
-        // caller. We use `state_ptr` rather than holding `&SchedulerState` across
-        // `update_activation` and `queue_thread`, both of which mutate
-        // `current_thread`'s `SchedulerState`.
+        // SAFETY: `self.this_cpu_` is initialized by `sched_early_init` (so
+        // `(self.this_cpu() as usize) < PerCpu::processor_count()`), `current_thread` is valid,
+        // and both `queue_lock_` and `current_thread`'s lock are held exclusively by the caller.
+        // We use `state_ptr` rather than holding `&SchedulerState` across `update_activation` and
+        // `queue_thread`, both of which mutate `current_thread`'s `SchedulerState`.
         unsafe {
             // First things first. If we have pending power work, we choose the idle-power thread.
             if self.has_pending_power_work() {
@@ -6929,9 +6930,10 @@ impl Scheduler {
             if !stolen.thread.is_null() {
                 next_thread_result = EvaluateResult::selected(stolen);
             } else {
-                // SAFETY: `self.this_cpu_` is initialized for any active `Scheduler`.
+                // SAFETY: `self.this_cpu_` is initialized by `sched_early_init` for any active
+                // `Scheduler`, so `(self.this_cpu() as usize) < PerCpu::processor_count()`.
                 next_thread_result = EvaluateResult::selected(DequeueResult {
-                    thread: PerCpu::get(unsafe { self.this_cpu() }).idle_power_thread.thread_ptr(),
+                    thread: unsafe { PerCpu::get(self.this_cpu()) }.idle_power_thread.thread_ptr(),
                     mono_start_time_ns: SchedTime::from_raw(0),
                     mono_finish_time_ns: SchedTime::from_raw(0),
                 });
@@ -8978,18 +8980,11 @@ const MIGRATE_STAGE_RESTORE: i32 = 1;
 
 /// Reset this CPU's preemption timer to fire at `deadline`.
 ///
-/// `current_cpu` is the current CPU.
-///
 /// `now` is the time that was latched when the CPU entered the scheduler.
 ///
 /// # Safety
-/// Must be called with interrupts disabled on `current_cpu`, and `current_cpu`
-/// must be a valid initialized CPU number.
-unsafe fn preempt_reset(
-    current_cpu: CpuNum,
-    now: zx_types::zx_instant_mono_t,
-    deadline: zx_types::zx_instant_mono_t,
-) {
+/// Must be called with interrupts disabled.
+unsafe fn preempt_reset(now: zx_types::zx_instant_mono_t, deadline: zx_types::zx_instant_mono_t) {
     let _trace = local_ktrace_begin_scope!(
         DETAILED,
         "preempt_reset",
@@ -9027,9 +9022,9 @@ unsafe fn preempt_reset(
     if deadline < now {
         COUNTER_PREEMPT_PAST.add(1);
     }
-    // SAFETY: `current_cpu` is the current CPU with interrupts disabled, so this is the current
-    // CPU's timer queue.
-    unsafe { PerCpu::get(current_cpu).timer_queue.preempt_reset(InstantMono(deadline)) };
+    // SAFETY: Interrupts are disabled by the caller, and `PerCpu::get_current()` returns the
+    // calling CPU's `PerCpu`, so this is the current CPU's timer queue.
+    unsafe { PerCpu::get_current().timer_queue.preempt_reset(InstantMono(deadline)) };
 }
 
 impl Scheduler {
@@ -9565,17 +9560,15 @@ impl Scheduler {
         };
         // SAFETY: Interrupts are disabled on `current_cpu`.
         unsafe {
-            preempt_reset(current_cpu, now.raw_value(), preemption_time_ns.raw_value());
+            preempt_reset(now.raw_value(), preemption_time_ns.raw_value());
         }
 
         // Assert that there is no path beside running the idle thread can leave the
         // preemption timer unarmed. However, the preemption timer may or may not be
         // armed when running the idle thread.
-        // SAFETY: `current_cpu` is the current CPU with interrupts disabled, so this is the
-        // current CPU's timer queue.
-        debug_assert!(
-            next_is_idle || unsafe { PerCpu::get(current_cpu).timer_queue.preempt_armed() }
-        );
+        // SAFETY: Interrupts are disabled on `current_cpu`, and `PerCpu::get_current()` returns
+        // the calling CPU's `PerCpu`, so this is the current CPU's timer queue.
+        debug_assert!(next_is_idle || unsafe { PerCpu::get_current().timer_queue.preempt_armed() });
 
         // Almost done, we need to handle the actual context switch (if any).
         if result.need_context_switch {
@@ -11086,13 +11079,11 @@ impl Scheduler {
         unsafe { &*cpp_scheduler_get_queue_lock(self) }
     }
 
-    /// Run the passed callable while holding the specified scheduler's lock.
+    /// Run the passed callable while holding this scheduler's lock.
     /// Currently used only by the threadload debug function in `kernel/debug.rs`.
-    pub fn run_in_locked_scheduler<R, F: FnOnce(&Self) -> R>(which_cpu: CpuNum, callable: F) -> R {
-        // The call to PerCpu::get will eventually assert if our cpu ID is out of range.
-        let scheduler = &super::percpu::PerCpu::get(which_cpu).scheduler;
-        ksync::lock!(let _queue_guard = scheduler.queue_lock().lock_with(ksync::source_tag!()));
-        callable(scheduler)
+    pub fn run_in_locked_scheduler<R, F: FnOnce(&Self) -> R>(&self, callable: F) -> R {
+        ksync::lock!(let _queue_guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        callable(self)
     }
 
     /// Finds an appropriate CPU for `thread`, locks that scheduler, confirms that it

@@ -483,7 +483,7 @@ impl Timer {
 
         ltracef!("scheduled time {}\n", self.scheduled_time(token).get().0);
 
-        let timer_queue = &PerCpu::get(cpu).timer_queue;
+        let timer_queue = &PerCpu::get_current().timer_queue;
         // SAFETY: `self` is not in any list (checked above), and the caller guarantees that it
         // stays pinned and alive until it is canceled or has fired.
         unsafe { timer_queue.insert(token, self, earliest_deadline, latest_deadline) };
@@ -555,7 +555,7 @@ impl Timer {
         if self.node.in_container() {
             callback_not_running = true;
 
-            let timer_queue = &PerCpu::get(cpu).timer_queue;
+            let timer_queue = &PerCpu::get_current().timer_queue;
 
             // Save the old head of the *current* CPU's queue so later we can see if we
             // modified the head of that queue and need to update the local hardware
@@ -1477,20 +1477,20 @@ impl TimerQueue {
         let mut buffer = StringFile::new(buf);
         ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
         let token = guard.as_mut().token_mut();
-        for i in 0..PerCpu::processor_count() as cpu_num_t {
+        for (i, percpu) in PerCpu::iter() {
             if is_cpu_online(i) {
                 let _ = writeln!(buffer, "cpu {}:", i);
                 Self::print_timer_list(
                     token,
                     current_mono_time().into(),
-                    &PerCpu::get(i).timer_queue.monotonic_timer_list,
+                    &percpu.timer_queue.monotonic_timer_list,
                     &mut buffer,
                 );
                 let _ = writeln!(buffer, "boot timers:");
                 Self::print_timer_list(
                     token,
                     current_boot_time().into(),
-                    &PerCpu::get(i).timer_queue.boot_timer_list,
+                    &percpu.timer_queue.boot_timer_list,
                     &mut buffer,
                 );
             }
@@ -1525,8 +1525,9 @@ pub unsafe extern "C" fn timer_tick() {
 
     let cpu = curr_cpu_num();
     // SAFETY: The caller guarantees that this runs in the timer interrupt with interrupts
-    // disabled, so it runs on `cpu`, which owns its `TimerQueue`, and does not hold `TimerLock`.
-    unsafe { PerCpu::get(cpu).timer_queue.tick(cpu) };
+    // disabled, so `PerCpu::get_current()` and `cpu` both refer to the calling CPU, which owns
+    // its `TimerQueue`, and `TimerLock` is not held.
+    unsafe { PerCpu::get_current().timer_queue.tick(cpu) };
 }
 
 /// C++ FFI entry point for `Timer::~Timer()`.

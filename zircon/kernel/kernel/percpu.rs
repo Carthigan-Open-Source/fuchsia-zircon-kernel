@@ -347,18 +347,27 @@ impl PerCpu {
     }
 
     /// Returns a reference to the percpu instance for given CPU number.
+    ///
+    /// Prefer [`Self::get_current`] when accessing the calling CPU's instance.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that `(cpu_num as usize) < Self::processor_count()`.
     #[inline]
-    pub fn get(cpu_num: cpu_num_t) -> &'static Self {
-        assert!((cpu_num as usize) < Self::processor_count());
-        // SAFETY: `assert!` above guarantees `cpu_num < Self::processor_count()` even when
-        // `LK_DEBUGLEVEL == 0`, and `PROCESSOR_INDEX` points to at least `PROCESSOR_COUNT` valid,
-        // initialized `'static` `PerCpu` pointers. `Ordering::Relaxed` suffices because cross-CPU
-        // visibility is established before secondary CPUs enter `initialize_secondary_finish` and
-        // CPU 0 executes single-threaded in program order.
+    pub unsafe fn get(cpu_num: cpu_num_t) -> &'static Self {
+        debug_assert!((cpu_num as usize) < Self::processor_count());
+        // SAFETY: The caller guarantees `(cpu_num as usize) < Self::processor_count()`, and
+        // `PROCESSOR_INDEX` points to at least `PROCESSOR_COUNT` valid, initialized `'static`
+        // `PerCpu` pointers. `Ordering::Relaxed` suffices because cross-CPU visibility is
+        // established before secondary CPUs enter `initialize_secondary_finish` and CPU 0 executes
+        // single-threaded in program order.
         unsafe { &**PROCESSOR_INDEX.load(Ordering::Relaxed).add(cpu_num as usize) }
     }
 
     /// Returns a reference to the percpu instance for the calling CPU.
+    ///
+    /// This is the preferred accessor when the current CPU is meant, as it reads the architecture
+    /// per-CPU pointer directly without indexing `PROCESSOR_INDEX`.
     #[inline(always)]
     pub fn get_current() -> &'static Self {
         crate::arch_rs::get_curr_percpu()
@@ -580,11 +589,18 @@ impl PerCpu {
         Self::for_each(func);
     }
 
+    /// Returns an iterator over all `(cpu_num, &PerCpu)` pairs in `0..Self::processor_count()`.
+    #[inline]
+    pub fn iter() -> impl Iterator<Item = (cpu_num_t, &'static Self)> {
+        (0..(Self::processor_count() as cpu_num_t)).map(|cpu_num| {
+            // SAFETY: `cpu_num` is in `0..Self::processor_count()` by the range bound.
+            (cpu_num, unsafe { Self::get(cpu_num) })
+        })
+    }
+
     /// Calls `func` once per CPU with each CPU's percpu struct.
     pub fn for_each<F: FnMut(cpu_num_t, &Self)>(mut func: F) {
-        for cpu_num in 0..(Self::processor_count() as cpu_num_t) {
-            func(cpu_num, Self::get(cpu_num));
-        }
+        Self::iter().for_each(|(cpu_num, percpu)| func(cpu_num, percpu));
     }
 }
 

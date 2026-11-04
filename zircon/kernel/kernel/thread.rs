@@ -183,6 +183,11 @@ unsafe extern "C" {
 /// If a user thread signals that a stall is ongoing, it will contribute to the current CPU's
 /// accumulator as `Stalling`. If preempted, the contribution will persist on the last CPU's
 /// accumulator. Normal operation is resumed when the thread signals that the stall is over.
+///
+/// Safety invariant: a thread only enters `Stalling` while it is the running thread on its CPU
+/// (C++ `ScopedMemoryStall` on `Thread::Current`), so a `Stalling` thread's `last_cpu` is a
+/// valid CPU number (`< PerCpu::processor_count()`); `last_cpu` is only written at context
+/// switch and idle init and never reset.
 // LINT.IfChange(ThreadStallState)
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +226,9 @@ pub unsafe fn memory_stall_state(thread: *const Thread) -> ThreadStallState {
 /// call, with exclusive access to its `memory_stall_state_`. The state is guarded by
 /// `preempt_disabled_token`, so the caller must have preemption (or interrupts, as during a
 /// scheduler context switch) disabled on the current CPU.
+///
+/// If `value == ThreadStallState::Stalling`, `thread`'s `SchedulerState::last_cpu()` must be
+/// `< PerCpu::processor_count()`, to uphold the safety invariant on [`ThreadStallState`].
 #[inline]
 pub unsafe fn set_memory_stall_state(thread: *mut Thread, value: ThreadStallState) {
     // SAFETY: The caller guarantees `thread` is a valid, live `Thread` and that preemption or
@@ -989,10 +997,9 @@ impl PreemptionState {
         // Interrupts must be disabled when calling PreemptReset.
         let _interrupt_disable = crate::arch_rs::InterruptDisableGuard::new();
         // SAFETY: Interrupts are disabled for the call, as `TimerQueue::PreemptReset` requires,
-        // and with interrupts disabled `curr_cpu_num()` names the current CPU, so this is the
-        // current CPU's timer queue.
+        // and `PerCpu::get_current()` returns the current CPU's `PerCpu`.
         unsafe {
-            crate::kernel::percpu::PerCpu::get(crate::arch_rs::curr_cpu_num())
+            crate::kernel::percpu::PerCpu::get_current()
                 .timer_queue
                 .preempt_reset(InstantMono(deadline))
         };

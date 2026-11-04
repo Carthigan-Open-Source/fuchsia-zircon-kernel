@@ -114,8 +114,7 @@ fn get_cpu_stats(cpu_num: u32) -> zx_info_cpu_stats_t {
     }
 }
 
-fn get_guest_cpu_stats(cpu_num: u32) -> zx_info_guest_stats_t {
-    let cpu = PerCpu::get(cpu_num);
+fn get_guest_cpu_stats(cpu_num: u32, cpu: &PerCpu) -> zx_info_guest_stats_t {
     // `Ordering::Relaxed` is sufficient because guest telemetry counters are independent
     // monotonically increasing counters updated via `GUEST_STATS_INC` (`__ATOMIC_RELAXED`) and do
     // not synchronize access to any other memory.
@@ -520,15 +519,15 @@ pub fn sys_object_get_info(
         ZX_INFO_GUEST_STATS => {
             validate_ranged_resource(handle, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_INFO_BASE, 1)?;
 
-            let num_cpus = max_num_cpus() as usize;
+            let num_cpus = PerCpu::processor_count();
             let num_space_for = buffer_size / core::mem::size_of::<zx_info_guest_stats_t>();
             let num_to_copy = num_cpus.min(num_space_for);
             let guest_buf = buffer.reinterpret::<zx_info_guest_stats_t>();
 
-            for i in 0..num_to_copy {
-                let stats = get_guest_cpu_stats(i as u32);
+            for (i, percpu) in PerCpu::iter().take(num_to_copy) {
+                let stats = get_guest_cpu_stats(i, percpu);
                 guest_buf
-                    .element_offset(i)
+                    .element_offset(i as usize)
                     .copy_to_user(&stats)
                     .map_err(|_| Status::INVALID_ARGS)?;
             }

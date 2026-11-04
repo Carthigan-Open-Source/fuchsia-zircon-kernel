@@ -582,6 +582,11 @@ enum class ThreadStallState {
   IgnoredKernelOnly,
   Inactive,
   Progressing,
+  // Safety invariant: a thread only enters `Stalling` while it is the running
+  // thread on its CPU (`ScopedMemoryStall` on `Thread::Current`), so a
+  // `Stalling` thread's `last_cpu` is a valid CPU number (`<
+  // PerCpu::processor_count()`); `last_cpu` is only written at context switch
+  // and idle init and never reset.
   Stalling,
 };
 

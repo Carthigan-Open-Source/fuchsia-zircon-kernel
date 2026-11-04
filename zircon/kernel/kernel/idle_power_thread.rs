@@ -608,9 +608,10 @@ impl IdlePowerThread {
                 // `timer_unpause_monotonic` calls occur.
                 unsafe { timer_unpause_monotonic() };
                 VDso::set_monotonic_ticks_offset(timer_get_mono_ticks_offset());
-                // SAFETY: Caller guarantees interrupts are disabled, `current_cpu` is the calling
-                // CPU, and `TimerLock` is not held on the calling CPU.
-                unsafe { PerCpu::get(current_cpu).timer_queue.update_platform_timer() };
+                // SAFETY: Caller guarantees interrupts are disabled and `TimerLock` is not held
+                // on the calling CPU, and `PerCpu::get_current()` returns the calling CPU's
+                // `PerCpu`.
+                unsafe { PerCpu::get_current().timer_queue.update_platform_timer() };
                 return;
             }
 
@@ -620,9 +621,9 @@ impl IdlePowerThread {
         if current_state.current == State::Active {
             // If we are resuming the system, the secondary CPUs have to reset their platform
             // timers to account for any monotonic timers that are present.
-            // SAFETY: Caller guarantees interrupts are disabled, `current_cpu` is the calling CPU,
-            // and `TimerLock` is not held on the calling CPU.
-            unsafe { PerCpu::get(current_cpu).timer_queue.update_platform_timer() };
+            // SAFETY: Caller guarantees interrupts are disabled and `TimerLock` is not held on
+            // the calling CPU, and `PerCpu::get_current()` returns the calling CPU's `PerCpu`.
+            unsafe { PerCpu::get_current().timer_queue.update_platform_timer() };
         }
     }
 
@@ -1220,7 +1221,9 @@ impl IdlePowerThread {
         let mut cpus_to_resume: cpu_mask_t = 0;
         while cpus_to_suspend != 0 {
             let cpu_id = highest_cpu_set(cpus_to_suspend);
-            let idle_power_thread = &PerCpu::get(cpu_id).idle_power_thread;
+            // SAFETY: `cpus_to_suspend` is a subset of `peek_active_mask()`, whose set bits only
+            // ever name CPUs `< PerCpu::processor_count()`, and `cpus_to_suspend != 0`.
+            let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
             // For a system suspend, it is critical that each CPU has finished powering off (i.e.
             // completed PSCI CPU_OFF) before the boot CPU calls `platform_suspend_system`, so
             // require confirmation from the platform. If it cannot be confirmed, abort.
@@ -1300,7 +1303,9 @@ impl IdlePowerThread {
                 if mode == SuspendMode::System { "system from boot CPU" } else { "boot CPU" },
             );
 
-            let boot_idle_power_thread = &PerCpu::get(BOOT_CPU_ID).idle_power_thread;
+            // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
+            // non-zero count during early boot before `suspend_system` can be called.
+            let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
             let active_to_suspend_result = boot_idle_power_thread.transition_from_to(
                 State::Active,
                 State::Suspend,
@@ -1375,7 +1380,10 @@ impl IdlePowerThread {
             // and pinned threads cannot be migrated (its `DpcRunner` was not shut down), so they
             // remain with it until it is brought back online.
             let migrate_timers_off = |cpu_id: cpu_num_t| {
-                let cpu = PerCpu::get(cpu_id);
+                // SAFETY: Every caller below passes a `cpu_id` extracted from `cpus_to_resume` or
+                // `cpus_started`, both of which are subsets of `peek_active_mask()`, so
+                // `(cpu_id as usize) < PerCpu::processor_count()`.
+                let cpu = unsafe { PerCpu::get(cpu_id) };
                 // `Acquire` synchronizes with `flush_and_halt`'s `Release` store of `Offline`.
                 if cpu.idle_power_thread.state.load(Ordering::Acquire).current != State::Offline {
                     // The CPU may still be processing tasks, so its timers cannot be migrated.
@@ -1434,7 +1442,10 @@ impl IdlePowerThread {
                 let cpu_id = highest_cpu_set(cpus_started);
                 cpus_started &= !cpu_num_to_mask(cpu_id);
 
-                let idle_power_thread = &PerCpu::get(cpu_id).idle_power_thread;
+                // SAFETY: `cpus_started` is a subset of `cpus_to_resume` (and thus of
+                // `peek_active_mask()`), whose set bits are `< PerCpu::processor_count()`, and
+                // `cpus_started` was non-zero above.
+                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
                 // `Acquire` synchronizes with `cpu_id` completing its transition to `ACTIVE`.
                 while idle_power_thread.state.load(Ordering::Acquire) != StateMachine::ACTIVE {
                     let now = current_mono_time().0;
@@ -1465,7 +1476,9 @@ impl IdlePowerThread {
         } else {
             while cpus_to_resume != 0 {
                 let cpu_id = highest_cpu_set(cpus_to_resume);
-                let suspend_to_active_result = PerCpu::get(cpu_id)
+                // SAFETY: `cpus_to_resume` is a subset of `peek_active_mask()`, whose set bits are
+                // `< PerCpu::processor_count()`, and `cpus_to_resume != 0`.
+                let suspend_to_active_result = unsafe { PerCpu::get(cpu_id) }
                     .idle_power_thread
                     .transition_from_to(State::Suspend, State::Active, resume_timeout_at.when().0);
                 if let Err(err) = suspend_to_active_result.status {
@@ -1508,7 +1521,9 @@ impl IdlePowerThread {
         // `preempt_set_pending` preconditions hold.
         unsafe { (*current_preemption_state()).preempt_set_pending(cpu_num_to_mask(BOOT_CPU_ID)) };
 
-        let boot_idle_power_thread = &PerCpu::get(BOOT_CPU_ID).idle_power_thread;
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
+        // non-zero count during early boot before `wake_boot_cpu` can be called.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
 
         // Attempt to transition the boot CPU from `Suspend` to `Wakeup`. This method may be
         // running on the boot CPU and interrupting the context of the idle/power thread.
