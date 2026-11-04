@@ -10,11 +10,13 @@ use super::arch_vm_aspace::{
     ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
     ArchVmAspace, ExistingEntryAction,
 };
+use super::attribution::AttributionCounts;
 use super::fault::{self, flag as pf_flag};
 use super::page_source::MultiPageRequest;
 use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
 use super::vm_address_region::{
-    LifeCycleState, MemoryPriority, VmAddressRegion, VmAddressRegionOrMapping, flag, region_list,
+    LifeCycleState, MemoryPriority, VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, flag,
+    region_list,
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
@@ -47,6 +49,7 @@ use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::zx_status_t;
 
+define_kcounter!(VM_MAPPING_ATTRIBUTION_QUERIES, "vm.attributed_memory.mapping.queries", Sum);
 define_kcounter!(VM_MAPPINGS_STATE_DEAD, "vm.aspace.mapping.state.dead", Sum);
 define_kcounter!(VM_MAPPINGS_PROTECT_NO_WRITE, "vm.aspace.mapping.protect_without_write", Sum);
 define_kcounter!(VM_MAPPINGS_MERGED, "vm.aspace.mapping.merged_neighbors", Sum);
@@ -922,6 +925,39 @@ impl VmMapping {
     pub fn vmo(&self) -> Option<RefPtr<VmObject>> {
         ksync::lock!(let guard = self.lock().lock());
         self.vmo_locked(guard.token())
+    }
+
+    /// Returns the memory attributed to this mapping. `guard` is temporarily dropped while the VMO
+    /// is queried.
+    ///
+    /// `guard` must be the guard of this mapping's aspace lock.
+    pub(super) fn get_attributed_memory_locked(
+        &self,
+        guard: Pin<&mut VmAspaceGuard<'_>>,
+    ) -> AttributionCounts {
+        self.state().canary.assert();
+
+        if !self.is_alive_locked(guard.token()) {
+            return AttributionCounts::default();
+        }
+
+        VM_MAPPING_ATTRIBUTION_QUERIES.add(1);
+
+        let vmo = self.object_locked(guard.token()).clone().expect("object must be set");
+        let object_offset = self.object_offset();
+        let size = self.size() as u64;
+        guard.call_unlocked(move || {
+            let counts = vmo.get_attributed_memory_in_range(object_offset, size);
+            drop(vmo);
+            counts
+        })
+    }
+
+    pub fn get_attributed_memory(&self) -> AttributionCounts {
+        self.state().canary.assert();
+
+        ksync::lock!(let mut guard = self.lock().lock());
+        self.get_attributed_memory_locked(guard.as_mut())
     }
 
     /// Convenience wrapper for `vmo().decommit_range()` with the necessary
@@ -4382,6 +4418,14 @@ pub unsafe extern "C" fn rust_vm_mapping_debug_unmap(
     // SAFETY: `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is
     // a strict subrange of `[this.base(), this.base() + this.size())` that may be unmapped.
     Status::result_into_raw(unsafe { this.debug_unmap(base, size) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_mapping_get_attributed_memory(
+    this: &VmMapping,
+    out_counts: &mut MaybeUninit<AttributionCounts>,
+) {
+    out_counts.write(this.get_attributed_memory());
 }
 
 #[unsafe(no_mangle)]

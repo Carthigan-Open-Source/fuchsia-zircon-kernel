@@ -984,6 +984,8 @@ VmAddressRegion* rust_vm_address_region_kernel_heap_init(VmAddressRegion* parent
 VmAddressRegionOrMapping* rust_vm_address_region_find_region(const VmAddressRegion* vmar,
                                                              vaddr_t addr);
 VmMapping* rust_vm_address_region_find_mapping_locked(const VmAddressRegion* vmar, vaddr_t va);
+void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
+                                                  VmObject::AttributionCounts* out_counts);
 }
 
 inline const char* VmAddressRegion::name() const { return rust_vm_address_region_name(this); }
@@ -1244,8 +1246,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   zx_status_t ProtectLocked(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_REQ(lock());
 
-  AttributionCounts GetAttributedMemoryLocked(Guard<CriticalMutex>& guard) const TA_REQ(lock());
-
   // If MemoryPriority::HIGH, then disable dynamic reclamation within this region. If
   // MemoryPriority::DEFAULT, move towards allowing reclamation.
   //
@@ -1358,6 +1358,8 @@ void rust_vm_mapping_aspace_debug_unpin_locked_object(const VmMapping* mapping, 
 zx_status_t rust_vm_mapping_unmap_locked(VmMapping* mapping, vaddr_t base, size_t size);
 zx_status_t rust_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t size);
 void rust_vm_mapping_mark_mergeable(VmMapping* mapping);
+void rust_vm_mapping_get_attributed_memory(const VmMapping* mapping,
+                                           VmObject::AttributionCounts* out_counts);
 }
 
 inline void VmMapping::AssertCanary() const { rust_vm_mapping_assert_canary(this); }

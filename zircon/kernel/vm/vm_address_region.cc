@@ -416,32 +416,9 @@ fbl::RefPtr<VmAddressRegionOrMapping> VmAddressRegion::FindRegion(vaddr_t addr) 
 }
 
 VmObject::AttributionCounts VmAddressRegion::GetAttributedMemory() const {
-  AssertCanary();
-
-  Guard<CriticalMutex> guard{aspace()->lock()};
-  if (!IsAliveLocked()) {
-    return AttributionCounts{};
-  }
-
-  AttributionCounts page_counts;
-
-  // Enumerate all of the subregions below us & count allocated pages.
-  VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::MappingsOnly, const VmAddressRegion>
-      enumerator(*this, 0, UINT64_MAX);
-  AssertHeld(enumerator.lock_ref());
-  while (auto next = enumerator.next()) {
-    if (const VmMapping* map = next->region_or_mapping->as_vm_mapping_ptr(); map) {
-      AssertHeld(map->lock_ref());
-      enumerator.pause();
-      page_counts += map->GetAttributedMemoryLocked(guard);
-      enumerator.resume();
-      if (!IsAliveLocked()) {
-        break;
-      }
-    }
-  }
-
-  return page_counts;
+  AttributionCounts counts;
+  rust_vm_address_region_get_attributed_memory(this, &counts);
+  return counts;
 }
 
 VmMapping* VmAddressRegion::FindMappingLocked(vaddr_t va) {

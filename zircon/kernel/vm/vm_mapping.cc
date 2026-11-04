@@ -6,7 +6,6 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <lib/counters.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
@@ -23,12 +22,6 @@
 #include <ktl/enforce.h>
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
-
-namespace {
-
-KCOUNTER(vm_mapping_attribution_queries, "vm.attributed_memory.mapping.queries")
-
-}  // namespace
 
 VmMapping::VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
                      uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
@@ -56,29 +49,10 @@ fbl::RefPtr<VmObject> VmMapping::vmo() const {
   return fbl::ImportFromRawPtr(rust_vm_mapping_vmo(this));
 }
 
-VmMapping::AttributionCounts VmMapping::GetAttributedMemoryLocked(
-    Guard<CriticalMutex>& guard) const {
-  AssertCanary();
-
-  if (!IsAliveLocked()) {
-    return AttributionCounts{};
-  }
-
-  vm_mapping_attribution_queries.Add(1);
-
-  fbl::RefPtr<VmObject> vmo = object_locked();
-  const uint64_t object_offset = this->object_offset();
-  VmMapping::AttributionCounts page_counts;
-  guard.CallUnlocked(
-      [&]() { page_counts = vmo->GetAttributedMemoryInRange(object_offset, size()); });
-  return page_counts;
-}
-
 VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
-  AssertCanary();
-
-  Guard<CriticalMutex> guard{lock()};
-  return GetAttributedMemoryLocked(guard);
+  AttributionCounts counts;
+  rust_vm_mapping_get_attributed_memory(this, &counts);
+  return counts;
 }
 
 zx_status_t VmMapping::DecommitRange(size_t offset, size_t len) {

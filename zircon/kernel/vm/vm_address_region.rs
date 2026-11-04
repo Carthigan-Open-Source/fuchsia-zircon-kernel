@@ -7,6 +7,7 @@
 use super::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
 };
+use super::attribution::AttributionCounts;
 use super::name::name_to_c_buf;
 use super::vm_address_region_enumerator::{
     VmAddressRegionEnumerator, VmAddressRegionEnumeratorType,
@@ -933,6 +934,42 @@ impl VmAddressRegion {
         region_list::find_region(self, token, addr).map(RefPtr::from_ref)
     }
 
+    /// Recursively compute the amount of attributed memory within this region.
+    pub fn get_attributed_memory(&self) -> AttributionCounts {
+        self.state().canary.assert();
+
+        ksync::lock!(let mut guard = self.lock().lock());
+        if !self.is_alive_locked(guard.token()) {
+            return AttributionCounts::default();
+        }
+
+        let mut page_counts = AttributionCounts::default();
+
+        // Enumerate all of the subregions below us & count allocated pages.
+        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+            VmAddressRegionEnumeratorType::MappingsOnly,
+            self,
+            0,
+            usize::MAX,
+            guard.token(),
+        ));
+        debug_assert!(self.lock_is_held());
+        while let Some((next, _)) = enumerator.as_mut().next(guard.token()) {
+            if let Some(map) = next.as_vm_mapping() {
+                debug_assert!(map.lock_is_held());
+                enumerator.as_mut().pause(guard.token());
+                page_counts += map.get_attributed_memory_locked(guard.as_mut());
+                drop(map);
+                enumerator.as_mut().resume(guard.token());
+                if !self.is_alive_locked(guard.token()) {
+                    break;
+                }
+            }
+        }
+
+        page_counts
+    }
+
     /// Recursively traverses the regions for a given virtual address and returns a reference to a
     /// mapping if one is found. The returned reference is only valid as long as the aspace lock
     /// remains held.
@@ -1712,6 +1749,14 @@ pub extern "C" fn rust_vm_address_region_find_region(
         Some(region) => RefPtr::into_raw(region).cast_mut().cast(),
         None => core::ptr::null_mut(),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_get_attributed_memory(
+    this: &VmAddressRegion,
+    out_counts: &mut MaybeUninit<AttributionCounts>,
+) {
+    out_counts.write(this.get_attributed_memory());
 }
 
 /// # Safety
