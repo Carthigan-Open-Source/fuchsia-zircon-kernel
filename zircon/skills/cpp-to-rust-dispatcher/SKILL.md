@@ -175,38 +175,31 @@ zr::static_assert_size_and_align!(
 
 ### 3. In-Place Pin-Init Construction & Sub-Object Pinning
 Construct the state struct safely in-place using `PinInit`. For embedded fields
-that require pinning or native C++ initialization (such as `DlogReaderStorage`),
-annotate the field with `#[pin]` inside `#[guarded]` structs and initialize it
-in-place using `field <- ...`:
+that require pinning (such as `DlogReader`), annotate the field with `#[pin]`
+inside `#[guarded]` structs and initialize it in-place using
+`ksync::kcell_init`:
 
 ```rust
 impl LogDispatcherState {
     pub fn init(
-        dispatcher: *const LogDispatcher,
+        _dispatcher: *const LogDispatcher,
         flags: u32,
     ) -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        DISPATCHER_LOG_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
             flags,
             lock <- KMutex::init(),
-            reader <- ksync::kcell_init(
-                // SAFETY: `dispatcher` points to the valid `LogDispatcher` enclosing this state.
-                unsafe {
-                    DlogReaderStorage::init(
-                        *flags,
-                        rust_log_dispatcher_notify,
-                        dispatcher.cast_mut().cast(),
-                    )
-                }
-            ),
+            reader <- ksync::kcell_init(DlogReader::new()),
         })
     }
 }
 ```
 
-Sub-objects should expose a single `unsafe fn init(...) -> impl
-pin_init::PinInit<Self, ...>` rather than two-phase `new()` and `initialize()`
-functions.
+When a pinned sub-object captures a pointer to its containing dispatcher via a
+notification callback (such as `DlogReader`), initialize its storage in
+`State::init` and complete the 2-phase registration in `Dispatcher::create` once
+the containing `KernelHandle` has been allocated.
 
 ### 4. Offset Pointer Accessor in Facade Struct (Auto-generated)
 The stateful facade macro `impl_dispatcher_facade_with_state!` automatically
@@ -319,8 +312,7 @@ impl PinnedDrop for LogDispatcherState {
         DISPATCHER_LOG_DESTROY_COUNT.add(1);
         let this = self.project();
         if (*this.flags & ZX_LOG_FLAG_READABLE) != 0 {
-            let reader_pin = this.reader.get_pinned_mut();
-            reader_pin.disconnect();
+            this.reader.get_pinned_mut().into_ref().disconnect();
         }
     }
 }
