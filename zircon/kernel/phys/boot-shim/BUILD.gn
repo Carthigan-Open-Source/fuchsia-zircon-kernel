@@ -67,7 +67,7 @@ if (have_devicetree) {
     include_dirs = [ "//" ]
     deps = [
       ":devicetree",
-      "//zircon/kernel/lib/devicetree",
+      "//sdk/lib/devicetree",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation-init",

@@ -44,7 +44,7 @@ library_headers("headers") {
     # <lib/boot-shim/devicetree-boot-shim> has #include
     # <lib/devictree/matcher.h> <lib/boot-shim/devicetree-boot-shim> has
     # #include <lib/devicetree/devicetree.h>
-    "//zircon/kernel/lib/devicetree",
+    "//sdk/lib/devicetree",
 
     # <lib/boot-shim/devicetree-boot-shim> has #include <fbl/macros.h>
     # <lib/boot-shim/devicetree.h> has #include <fbl/intrusive_hash_table.h>
@@ -131,8 +131,8 @@ if (!is_kernel) {
 
     public_deps = [
       ":headers",
+      "//sdk/lib/devicetree/testing",
       "//sdk/lib/zbi-format",
-      "//zircon/kernel/lib/devicetree/testing",
     ]
   }
 
@@ -198,9 +198,9 @@ if (!is_kernel) {
     deps = [
       ":boot-shim",
       ":boot-shim-test",
+      "//sdk/lib/devicetree/testing",
       "//sdk/lib/zbi-format:internal",
       "//zircon/kernel/lib/acpi_lite",
-      "//zircon/kernel/lib/devicetree/testing",
       "//zircon/kernel/phys/lib/linux-boot-config",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/system/ulib/zxtest",

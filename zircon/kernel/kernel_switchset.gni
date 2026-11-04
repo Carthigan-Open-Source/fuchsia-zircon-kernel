@@ -161,7 +161,7 @@ template("kernel_switchset") {
         # <vm/pmm_checker.h> has #include <lib/boot-options/boot-options.h>.
         "//zircon/kernel/lib/acpi_lite:headers.config",
         "//zircon/kernel/lib/boot-options:headers.config",
-        "//zircon/kernel/lib/devicetree:headers.config",
+        "//sdk/lib/devicetree:headers.config",
         "//zircon/system/ulib/uart:headers.config",
         "//zircon/system/ulib/hwreg:headers.config",
 
