@@ -474,19 +474,19 @@ impl PhysicalPageProvider {
 
                         // Check if we should attempt to replace the page to avoid eviction.
                         if PhysicalPageBorrowingConfig::get().is_replace_on_unloan_enabled() {
-                            stack_pin_init!(let page_request = AnonymousPageRequest::new());
+                            let mut page_request = AnonymousPageRequest::new();
                             let replace_result = cow_container.replace_page(
                                 page_ptr,
                                 backlink_offset,
                                 false,
-                                Some(page_request.as_mut()),
+                                Some(&mut page_request),
                             );
                             // If replacement failed for any reason, fall back to eviction. If
                             // replacement succeeded then the page got directly returned to the
                             // pmm.
                             needs_evict = replace_result.is_err();
                             if replace_result == Err(Status::SHOULD_WAIT) {
-                                page_request.as_mut().cancel();
+                                page_request.cancel();
                             }
                             // If replacement succeeded, i.e. we are not going to fall back to
                             // eviction, then the page should be back in the PMM.

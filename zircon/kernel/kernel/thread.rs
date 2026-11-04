@@ -153,6 +153,8 @@ unsafe extern "C" {
     fn cpp_thread_dump_all(match_owner: *const c_char, full: bool);
     fn cpp_thread_dump_all_during_panic(match_owner: *const c_char, full: bool);
     fn cpp_thread_current_reschedule();
+    fn cpp_scoped_memory_stall_init(storage: *mut core::mem::MaybeUninit<CppScopedMemoryStall>);
+    fn cpp_scoped_memory_stall_destroy(stall: *mut CppScopedMemoryStall);
     fn cpp_scoped_thread_exception_context_init(
         storage: *mut core::mem::MaybeUninit<CppScopedThreadExceptionContext>,
         context: *const crate::arch_rs::ArchExceptionContext,
@@ -3411,6 +3413,49 @@ impl Drop for ScopedMemoryAllocationDisabled {
     fn drop(&mut self) {
         // SAFETY: Re-enables memory allocations on the current thread when the guard drops.
         unsafe { cpp_thread_current_memory_allocation_state_enable() };
+    }
+}
+
+/// Opaque inline backing storage matching C++ `ScopedMemoryStall`.
+#[repr(C)]
+struct CppScopedMemoryStall(OpaqueBytes<1>);
+
+/// RAII class to mark sections of code as memory stalls.
+///
+/// Nesting is not allowed. It is a programming error to instantiate this class
+/// if there exists another instance on the call stack.
+#[repr(C)]
+pub struct ScopedMemoryStall {
+    storage: core::mem::MaybeUninit<CppScopedMemoryStall>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+zr::static_assert!(core::mem::size_of::<ScopedMemoryStall>() == 1);
+zr::static_assert!(core::mem::align_of::<ScopedMemoryStall>() == 1);
+
+impl ScopedMemoryStall {
+    /// Marks the current thread as experiencing a memory stall until the guard is dropped.
+    #[inline]
+    pub fn new() -> Self {
+        let mut stall =
+            Self { storage: core::mem::MaybeUninit::uninit(), _not_send_sync: PhantomData };
+        // SAFETY: `stall.storage` has the verified size and alignment of C++
+        // `ScopedMemoryStall`, which is not self-referential.
+        unsafe {
+            cpp_scoped_memory_stall_init(&raw mut stall.storage);
+        }
+        stall
+    }
+}
+
+impl Drop for ScopedMemoryStall {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.storage` was initialized by `cpp_scoped_memory_stall_init` in `new()`
+        // and has not yet been destroyed.
+        unsafe {
+            cpp_scoped_memory_stall_destroy(self.storage.as_mut_ptr());
+        }
     }
 }
 

@@ -1407,7 +1407,7 @@ impl VmCowPages {
         before_page: VmPagePtr,
         offset: u64,
         with_loaned: bool,
-        page_request: Option<Pin<&mut AnonymousPageRequest>>,
+        page_request: Option<&mut AnonymousPageRequest>,
     ) -> Result<VmPagePtr, Status> {
         let mut out_page = ptr::null_mut();
         let page_request_ptr = match page_request {

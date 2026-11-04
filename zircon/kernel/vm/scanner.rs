@@ -734,18 +734,3 @@ pub extern "C" fn rust_scanner_push_disable_count() {
 pub extern "C" fn rust_scanner_pop_disable_count() {
     pop_disable_count();
 }
-
-/// FFI entry point for [`debug_dump_state_before_panic`].
-///
-/// # Safety
-///
-/// Must only be called immediately prior to a kernel panic when not racing with fundamental state
-/// changes or destruction of the threads being inspected, and while not holding any of their
-/// thread locks or an active chain lock transaction.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scanner_debug_dump_state_before_panic() {
-    // SAFETY: Caller upholds the safety contract of `debug_dump_state_before_panic`.
-    unsafe {
-        debug_dump_state_before_panic();
-    }
-}

@@ -138,12 +138,7 @@ pub use vm_ktrace_duration as oom_ktrace_duration;
 #[macro_export]
 macro_rules! oom_ktrace_duration {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        let _duration = $crate::ktrace_rs::begin_scope_cond!(
-            $crate::vm::vm::vm_ktrace_level_enabled!($level),
-            "kernel:oom",
-            $label
-            $(, $key => $val)*
-        );
+        let _duration = $crate::ktrace_rs::begin_scope!("kernel:oom", $label $(, $key => $val)*);
     };
 }
 #[cfg(not(vm_tracing_level_at_least_1))]

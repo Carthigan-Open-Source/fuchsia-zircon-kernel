@@ -74,14 +74,11 @@ impl MultiPageRequest {
     #[inline]
     pub fn get_anonymous(
         self: Pin<&mut Self>,
-    ) -> Pin<&mut super::anonymous_page_request::AnonymousPageRequest> {
-        // SAFETY: `self.as_raw()` points to a valid `MultiPageRequest`. The C++ method returns a
-        // pointer to its inline `AnonymousPageRequest`. Since `self` is pinned, the inline struct
-        // is also pinned.
-        unsafe {
-            let ptr = bindings::cpp_multi_page_request_get_anonymous(self.as_raw()).cast();
-            Pin::new_unchecked(&mut *ptr)
-        }
+    ) -> &mut super::anonymous_page_request::AnonymousPageRequest {
+        // SAFETY: `self.as_raw()` points to a valid `MultiPageRequest`. The C++ method returns
+        // a pointer to its inline `AnonymousPageRequest`, which is valid and uniquely borrowed
+        // for the lifetime of `self`.
+        unsafe { &mut *bindings::cpp_multi_page_request_get_anonymous(self.as_raw()).cast() }
     }
 
     /// Retrieve and commit to initializing the page request for read. After calling this it is

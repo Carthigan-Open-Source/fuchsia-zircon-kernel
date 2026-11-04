@@ -16,7 +16,6 @@ source_set("vm") {
 
   sources = [
     "anonymous_page_request.cc",
-    "anonymous_page_request_ffi.cc",
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
     "compressor.cc",
@@ -883,38 +882,24 @@ kernel_bindgen_crate("attribution-bindings") {
 
 kernel_bindgen_crate("anonymous-page-request-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/anonymous_page_request_ffi.h" ]
+  headers = [ "include/vm/anonymous_page_request.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "anonymous_page_request_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
-  function_allowlist = [
-    "cpp_anonymous_page_request_construct",
-    "cpp_anonymous_page_request_destroy",
-    "cpp_anonymous_page_request_cancel",
-    "cpp_anonymous_page_request_make_active",
-    "cpp_anonymous_page_request_allocate",
-    "cpp_anonymous_page_request_has_page",
-    "cpp_anonymous_page_request_take_page",
-  ]
   type_allowlist = [ "AnonymousPageRequest" ]
-  type_blocklist = [
-    "vm_page_t",
-    "zx_status_t",
-  ]
-  opaque_types = [ "AnonymousPageRequest" ]
+  type_blocklist = [ "vm_page_t" ]
   function_blocklist = [ "AnonymousPageRequest_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [
-    ":page-bindings",
-    "//sdk/rust/zx-types",
-  ]
+  deps = [ ":page-bindings" ]
+
+  # anonymous_page_request.rs asserts that its AnonymousPageRequest matches the
+  # layout of this binding, so check the binding against the C++ layout.
+  layout_tests = true
+
   raw_lines = [
     "#![no_std]",
     "use page_bindings::vm_page_t;",
-    "use zx_types::zx_status_t;",
   ]
 }
 

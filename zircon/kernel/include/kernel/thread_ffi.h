@@ -83,6 +83,9 @@ FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated(
     void* storage, ffi::Uninitialized<zx_info_task_runtime_t>* out_stats);
 
+FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_init(ffi::Uninitialized<ScopedMemoryStall>* storage);
+FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_destroy(ScopedMemoryStall* stall);
+
 FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
     ffi::Uninitialized<ScopedThreadExceptionContext>* storage,
     const arch_exception_context_t* context);
