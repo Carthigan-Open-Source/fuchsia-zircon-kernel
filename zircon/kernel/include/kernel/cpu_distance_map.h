@@ -215,6 +215,8 @@ using CpuDistanceCallback = uint32_t (*)(cpu_num_t from_id, cpu_num_t to_id, voi
 void cpp_cpu_distance_map_init(size_t cpu_count, CpuDistanceCallback cb, void* ctx);
 void cpp_cpu_distance_map_set_distance_threshold(uint32_t threshold);
 void cpp_cpu_distance_map_dump();
+const CpuDistanceMap* cpp_cpu_distance_map_get();
+size_t cpp_cpu_distance_map_cpu_count(const CpuDistanceMap* map);
 
 }  // extern "C"
 

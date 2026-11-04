@@ -7,6 +7,8 @@
 pub mod align;
 pub mod auto_preempt_disabler;
 pub mod bits;
+pub mod cpu_distance_map;
+pub mod cpu_search_set;
 pub mod deadline;
 #[cfg(console_enabled)]
 pub mod debug;

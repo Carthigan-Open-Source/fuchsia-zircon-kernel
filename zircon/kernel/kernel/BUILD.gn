@@ -16,7 +16,9 @@ source_set("kernel") {
   sources = [
     "brwlock.cc",
     "cpu_distance_map.cc",
+    "cpu_distance_map_ffi.cc",
     "cpu_search_set.cc",
+    "cpu_search_set_ffi.cc",
     "idle_power_thread_ffi.cc",
     "init.cc",
     "interrupt_ffi.cc",
@@ -541,6 +543,8 @@ kernel_rust_mod("kernel-rs") {
     "align.rs",
     "auto_preempt_disabler.rs",
     "bits.rs",
+    "cpu_distance_map.rs",
+    "cpu_search_set.rs",
     "deadline.rs",
     "debug.rs",
     "dpc.rs",

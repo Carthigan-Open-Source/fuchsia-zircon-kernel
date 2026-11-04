@@ -16,10 +16,7 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use percpu_bindings as bindings;
 
-/// An opaque type representing the C++ `CpuSearchSet` class.
-#[repr(transparent)]
-pub struct CpuSearchSet(pub bindings::CpuSearchSet);
-
+pub use crate::kernel::cpu_search_set::CpuSearchSet;
 pub use crate::kernel::scheduler::Scheduler;
 
 #[cfg(with_lock_dep)]
