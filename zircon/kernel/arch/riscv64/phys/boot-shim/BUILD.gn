@@ -23,7 +23,6 @@ shim_executable("linux-riscv64-boot-shim") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys:address-space",
     "//zircon/kernel/phys:allocation",
-    "//zircon/kernel/phys:arch-phys-info",
     "//zircon/kernel/phys:boot-zbi",
     "//zircon/kernel/phys:exception",
     "//zircon/kernel/phys:main",
@@ -33,6 +32,7 @@ shim_executable("linux-riscv64-boot-shim") {
     "//zircon/kernel/phys:uart",
     "//zircon/kernel/phys/boot-shim:devicetree",
     "//zircon/kernel/phys/lib/boot-shim",
+    "//zircon/kernel/phys/runtime:headers",
   ]
 }
 
