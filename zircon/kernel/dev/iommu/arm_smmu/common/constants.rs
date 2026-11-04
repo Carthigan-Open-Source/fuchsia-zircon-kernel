@@ -147,7 +147,12 @@ pub enum InterruptPolarity {
     Low = 1,
 }
 
+#[cfg(is_kernel)]
+pub use crate::iommu::BtiPageLeakReason;
+
+// LINT.IfChange(BtiPageLeakReason)
 /// Reason why a BTI quarantined or leaked pinned memory pages.
+#[cfg(not(is_kernel))]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtiPageLeakReason {
@@ -163,3 +168,11 @@ pub enum BtiPageLeakReason {
     /// The final handle to a PMT was closed without it having been unpinned.
     PmtQuarantined = 2,
 }
+// LINT.ThenChange(
+//   //zircon/kernel/dev/iommu/bti.rs:BtiPageLeakReason,
+//   //zircon/kernel/dev/iommu/bti_ffi.cc:BtiPageLeakReason,
+//   //zircon/kernel/dev/iommu/include/dev/iommu/bti.h:BtiPageLeakReason,
+// )
+
+zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
+zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);

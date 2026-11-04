@@ -11,7 +11,7 @@
 namespace iommu {
 
 void Bti::PrintQuarantineWarning(BtiPageLeakReason reason, uint64_t total_leaked_pages,
-                                 size_t total_leaked_vmos) {}
+                                 size_t total_leaked_vmos) const {}
 
 zx::result<fbl::RefPtr<Iommu>> StubIommu::Create() {
   fbl::AllocChecker ac;

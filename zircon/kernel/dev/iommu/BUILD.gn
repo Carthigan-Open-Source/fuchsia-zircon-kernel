@@ -9,8 +9,14 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 kernel_rust_mod("iommu_rs") {
   sources = [
+    "bti.rs",
     "escaped_name.rs",
     "mod.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/zr",
+    "//zircon/kernel/lib/debug",
   ]
 }
 
@@ -18,7 +24,6 @@ static_library("iommu") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "bti.cc",
     "bti_ffi.cc",
     "pmt_ffi.cc",
   ]
@@ -27,7 +32,6 @@ static_library("iommu") {
     ":iommu_rs",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/object:headers",
     "//zircon/kernel/vm:headers",
   ]
 }

@@ -76,16 +76,6 @@ pub extern "C" fn rust_root_job_observer_set_critical_process_dying() {
     RootJobObserver::set_critical_process_dying();
 }
 
-/// Checks whether any critical process is dying.
-///
-/// TODO(adanis): Remove once remaining C++ callers (`bti.cc`) are ported to Rust.
-// SAFETY: `rust_root_job_observer_get_critical_process_dying` is a unique global symbol matching
-// the `extern "C"` declaration in `//zircon/kernel/object/include/object/root_job_observer.h`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_root_job_observer_get_critical_process_dying() -> bool {
-    RootJobObserver::get_critical_process_dying()
-}
-
 /// Records the dead process causing root job kill.
 ///
 /// TODO(adanis): Remove once remaining C++ callers (`job_dispatcher.cc`, `process_dispatcher.cc`)

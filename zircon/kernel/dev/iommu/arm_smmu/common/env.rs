@@ -51,9 +51,7 @@ pub type SmmuNoIrqSavePolicy = crate::ksync_kernel::NoIrqSavePolicy;
 #[cfg(not(is_kernel))]
 pub type SmmuNoIrqSavePolicy = <ksync::RawMutex as ksync::RawLock>::DefaultPolicy;
 
-/// Banner which must start every `DRIVER OOPS` report (the equivalent of the C++ `DRIVER_OOPS`
-/// macro's `"\nDRIVER OOPS\n"` prefix, which `tefmocheck` looks for in logs).
-pub const DRIVER_OOPS_BANNER: &str = "\nDRIVER OOPS\n";
+pub use debug::DRIVER_OOPS_BANNER;
 
 // Host test environment bindings (`cpp_arm_smmu_*`).
 #[cfg(not(is_kernel))]
@@ -985,10 +983,20 @@ impl SmmuEnv {
         total_leaked_pages: u64,
         total_leaked_vmos: usize,
     ) {
-        // Temporary porting note: wired to `crate::iommu::print_quarantine_warning` once the common
-        // `dev/iommu` module is ported in a follow-up commit (before the Rust SMMUv2 driver is
-        // wired into the kernel).
-        let _ = (bti_id, bti_name, reason, total_leaked_pages, total_leaked_vmos);
+        #[cfg(is_kernel)]
+        {
+            crate::iommu::print_quarantine_warning(
+                bti_id,
+                bti_name,
+                reason,
+                total_leaked_pages,
+                total_leaked_vmos,
+            );
+        }
+        #[cfg(not(is_kernel))]
+        {
+            let _ = (bti_id, bti_name, reason, total_leaked_pages, total_leaked_vmos);
+        }
     }
 }
 

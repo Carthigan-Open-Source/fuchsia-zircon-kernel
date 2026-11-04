@@ -6,6 +6,8 @@
 
 //! Zircon IOMMU, Bus Transaction Initiator (`Bti`), and Pinned Memory Token (`Pmt`) subsystem.
 
+mod bti;
 mod escaped_name;
 
+pub use bti::{BtiPageLeakReason, print_quarantine_warning};
 pub use escaped_name::EscapedName;
