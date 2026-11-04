@@ -385,16 +385,13 @@ and may contain errors!\n",
             );
         }
 
-        let payload_written = if !rlog.payload.is_null() && rlog.payload_len != 0 {
+        if !rlog.payload.is_null() && rlog.payload_len != 0 {
             // SAFETY: `rlog.payload` is a non-null pointer into `self.crashlog_buffer` validated
             // by `ram_crashlog_recover` for `rlog.payload_len` bytes, and `recover` is called
             // before `enable_crashlog_uptime_updates(true)` or `finalize` modifies the buffer.
             let payload = unsafe { slice_from_raw_parts(rlog.payload, rlog.payload_len as usize) };
-            tgt.write(payload);
-            rlog.payload_len as usize
-        } else {
-            0
-        };
+            write(payload);
+        }
 
         // Render any persistent dlog we happened to recover
         let dlog = persistent_dlog_get_recovered_log().unwrap_or(&[]);
@@ -410,7 +407,7 @@ and may contain errors!\n",
         }
 
         // Report the total length.
-        written.wrapping_add(payload_written).wrapping_add(rlog.payload_len as usize)
+        written
     }
 
     fn enable_crashlog_uptime_updates(&self, enabled: bool) {
@@ -432,5 +429,80 @@ impl PinnedDrop for MappedCrashlog {
     fn drop(self: Pin<&mut Self>) {
         // In case `self` is ever destroyed, ensure the timer has been canceled first.
         self.enable_crashlog_uptime_updates(false);
+    }
+}
+
+/// MappedCrashlog tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "mapped_crashlog")]
+mod tests {
+    use core::mem::size_of;
+    use kalloc::Box;
+    use libc::stdio::StringFile;
+    use pin_init::stack_pin_init;
+    use unittest::{assert_gt, assert_ok, expect_eq, expect_true, unwrap_some};
+
+    const CRASHLOG_BUFFER_SIZE: usize = 256;
+    const TEST_PAYLOAD: &[u8] = b"test panic payload\n";
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// Verify recovered crashlog length matches written bytes without trailing NULs.
+    #[test]
+    fn recover_length_and_payload_test() {
+        let mut storage = unwrap_some!(
+            Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()
+        );
+        // SAFETY: `storage` is a valid, exclusively owned buffer of `CRASHLOG_BUFFER_SIZE` bytes,
+        // and `TEST_PAYLOAD` is valid for reads of `TEST_PAYLOAD.len()` bytes.
+        let status = unsafe {
+            ram_crashlog_stow(
+                storage.as_mut_ptr().cast::<c_void>(),
+                CRASHLOG_BUFFER_SIZE,
+                TEST_PAYLOAD.as_ptr().cast::<c_void>(),
+                TEST_PAYLOAD.len() as u32,
+                ZirconCrashReason::Panic,
+                0,
+                0,
+            )
+        };
+        assert_ok!(Status::ok(status));
+
+        let raw_words = Box::into_raw(storage);
+        // SAFETY: `raw_words` comes from `Box::into_raw` with `CRASHLOG_BUFFER_SIZE` initialized,
+        // 8-byte-aligned bytes and is intentionally leaked to satisfy the `'static` lifetime of
+        // `MappedCrashlog::new`.
+        let crashlog_range =
+            unsafe { &mut *slice_from_raw_parts_mut(raw_words.cast::<u8>(), CRASHLOG_BUFFER_SIZE) };
+        stack_pin_init!(let crashlog = MappedCrashlog::new(crashlog_range));
+
+        // First pass: measure the recovered crashlog length with `tgt = None`, as
+        // `crashlog_to_vmo` does when sizing `/boot/log/last-panic.txt`.
+        // SAFETY: `recover` is called before `enable_crashlog_uptime_updates(true)` or `finalize`.
+        let measured_len = unsafe { crashlog.recover(None) };
+        assert_gt!(measured_len, TEST_PAYLOAD.len());
+
+        // Allocate an output buffer large enough to hold the entire crashlog even if the bug
+        // inflated `measured_len` by `TEST_PAYLOAD.len()`, plus one byte reserved by `StringFile`
+        // for a trailing NUL terminator.
+        let mut output_buffer = unwrap_some!(
+            Box::<[u8]>::try_new_zeroed_slice(measured_len + TEST_PAYLOAD.len() + 1).ok()
+        );
+        let mut string_file = StringFile::new(&mut output_buffer);
+        let written_len = string_file.with_file(|scoped_file| {
+            // SAFETY: `scoped_file.as_mut_ptr()` points to a valid `FILE` for the duration of the
+            // closure, and `recover` preconditions hold as above.
+            unsafe { crashlog.recover(Some(&*scoped_file.as_mut_ptr())) }
+        });
+
+        expect_eq!(measured_len, written_len);
+        expect_eq!(written_len, string_file.as_bytes().len());
+        expect_true!(contains_subslice(
+            string_file.as_bytes(),
+            b"ZIRCON REBOOT REASON (KERNEL PANIC)\n\n"
+        ));
+        expect_true!(contains_subslice(string_file.as_bytes(), TEST_PAYLOAD));
     }
 }
