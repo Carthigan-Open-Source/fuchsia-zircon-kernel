@@ -10,11 +10,6 @@
 
 // PmmChecker is implemented in Rust (pmm_checker.rs); these methods forward to it.
 
-// static
-bool PmmChecker::IsValidFillSize(size_t fill_size) {
-  return rust_pmm_checker_is_valid_fill_size(fill_size);
-}
-
 bool PmmChecker::IsArmed() const { return rust_pmm_checker_is_armed(this); }
 
 void PmmChecker::PrintStatus(FILE* f) const { rust_pmm_checker_print_status(this, f); }

@@ -58,11 +58,8 @@ void rust_pmm_node_dump_free(const PmmNode* node);
 void rust_pmm_node_dump(const PmmNode* node, bool is_panic);
 zx_status_t rust_pmm_node_get_arena_info(const PmmNode* node, size_t count, uint64_t i,
                                          pmm_arena_info_t* buffer, size_t buffer_size);
-void rust_pmm_node_fill_free_pages_and_arm(PmmNode* node);
 void rust_pmm_node_check_all_free_pages(PmmNode* node);
 void rust_pmm_node_poison_all_free_pages(PmmNode* node);
-bool rust_pmm_node_enable_free_page_filling(PmmNode* node, size_t fill_size, uint8_t action);
-void rust_pmm_node_seed_random_should_wait(PmmNode* node);
 void rust_pmm_node_report_alloc_failure(PmmNode* node, const PmmNode::AllocFailure* failure);
 
 __END_CDECLS

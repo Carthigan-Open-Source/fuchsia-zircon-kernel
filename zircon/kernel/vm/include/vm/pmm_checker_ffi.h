@@ -16,7 +16,6 @@
 
 __BEGIN_CDECLS
 
-bool rust_pmm_checker_is_valid_fill_size(size_t fill_size);
 bool rust_pmm_checker_is_armed(const PmmChecker* checker);
 void rust_pmm_checker_print_status(const PmmChecker* checker, FILE* f);
 

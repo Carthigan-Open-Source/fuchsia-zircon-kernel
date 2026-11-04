@@ -230,7 +230,6 @@ kernel_bindgen_crate("pmm-bindings") {
     "cpp_pmm_alloc_page",
     "cpp_pmm_alloc_pages",
     "cpp_pmm_alloc_contiguous",
-    "cpp_pmm_checker_init_from_cmdline",
     "cpp_pmm_free_page",
     "cpp_pmm_free_list",
     "cpp_pmm_init",

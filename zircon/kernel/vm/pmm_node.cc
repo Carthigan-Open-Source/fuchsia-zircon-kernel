@@ -34,17 +34,11 @@ zx_status_t PmmNode::GetArenaInfo(size_t count, uint64_t i, pmm_arena_info_t* bu
   return rust_pmm_node_get_arena_info(this, count, i, buffer, buffer_size);
 }
 
-void PmmNode::FillFreePagesAndArm() { rust_pmm_node_fill_free_pages_and_arm(this); }
-
 void PmmNode::CheckAllFreePages() { rust_pmm_node_check_all_free_pages(this); }
 
 #if __has_feature(address_sanitizer)
 void PmmNode::PoisonAllFreePages() { rust_pmm_node_poison_all_free_pages(this); }
 #endif  // __has_feature(address_sanitizer)
-
-bool PmmNode::EnableFreePageFilling(size_t fill_size, CheckFailAction action) {
-  return rust_pmm_node_enable_free_page_filling(this, fill_size, static_cast<uint8_t>(action));
-}
 
 zx::result<vm_page_t*> PmmNode::AllocLoanedPage(
     fit::inline_function<void(vm_page_t*), 32> allocated) {
@@ -152,8 +146,6 @@ void PmmNode::Dump(bool is_panic) const { rust_pmm_node_dump(this, is_panic); }
 void PmmNode::ReportAllocFailure(AllocFailure failure) {
   rust_pmm_node_report_alloc_failure(this, &failure);
 }
-
-void PmmNode::SeedRandomShouldWait() { rust_pmm_node_seed_random_should_wait(this); }
 
 zx::result<vm_page_t*> PmmNode::WaitForSinglePageAllocation(Deadline deadline, bool suspendable) {
   vm_page_t* out_page = nullptr;

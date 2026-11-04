@@ -127,7 +127,9 @@ paddr_t vaddr_to_paddr(const void* va);
 vm_page_t* paddr_to_vm_page(paddr_t addr);
 
 // Should be called after the kernel command line has been parsed.
-void pmm_checker_init_from_cmdline();
+//
+// Must only be called during early boot, before the kernel console can access the PMM checker.
+extern "C" void rust_pmm_checker_init_from_cmdline();
 
 // Synchronously walk the PMM's free list and validate each page.  This is an incredibly expensive
 // operation and should only be used for debugging purposes.

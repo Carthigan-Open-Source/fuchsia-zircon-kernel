@@ -378,11 +378,6 @@ impl PmmChecker {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn rust_pmm_checker_is_valid_fill_size(fill_size: usize) -> bool {
-    PmmChecker::is_valid_fill_size(fill_size)
-}
-
 // The `checker` parameters of the functions below are references, so C++ callers must pass a
 // non-null pointer to a valid `PmmChecker` that is not mutated by another CPU for the duration of
 // the call (other than `armed`, see below). Functions that access `armed` carry the requirements of

@@ -1371,14 +1371,17 @@ impl PmmNode {
     /// freed pages (including freed loaned pages) going forward.  See |PmmChecker| for definition
     /// of fill size.
     ///
-    /// Note, pages freed piror to calling this method will remain unfilled.  To fill them, call
-    /// |FillFreePagesAndArm|.
+    /// Note, pages freed prior to calling this method will remain unfilled.  To fill them, call
+    /// [`Self::fill_free_pages_and_arm`].
     ///
     /// Returns true if the checker was enabled with the requested fill_size, or |false| otherwise.
     ///
     /// # Safety
     ///
-    /// `fill_size` must satisfy [`PmmChecker::is_valid_fill_size`].
+    /// - `fill_size` must satisfy [`PmmChecker::is_valid_fill_size`].
+    /// - Must only be called during boot, before the kernel console can run, or from the kernel
+    ///   console's `pmm checker` command, as that command reads the checker without holding the
+    ///   PMM locks.
     pub unsafe fn enable_free_page_filling(
         &self,
         fill_size: usize,
@@ -1395,8 +1398,9 @@ impl PmmNode {
         // checker. free_fill_enabled is false, so checker has not been published to the lockless
         // readers in the free paths, and its other accesses are made under these locks. The
         // exception is the kernel console's `pmm checker` command, which reads the checker without
-        // these locks; console commands are serialized by the console's command lock, and this is
-        // only called during boot (before the console runs) or by `pmm checker enable`.
+        // these locks; console commands are serialized by the console's command lock, and the
+        // caller guarantees this is only called during boot (before the console runs) or by
+        // `pmm checker enable`.
         let checker = unsafe { &mut *self.checker.get() };
         // SAFETY: The caller guarantees `fill_size` is valid.
         unsafe { checker.set_fill_size(fill_size) };
@@ -1411,7 +1415,7 @@ impl PmmNode {
     /// Fill all free pages (both non-loaned and loaned) with a pattern and arm the checker.  See
     /// |PmmChecker|.
     ///
-    /// This is a no-op if the checker is not enabled.  See |EnableFreePageFilling|
+    /// This is a no-op if the checker is not enabled.  See [`Self::enable_free_page_filling`]
     pub fn fill_free_pages_and_arm(&self) {
         // Require both locks so we can process both of the free lists and modify
         // all_free_pages_filled.
@@ -2427,15 +2431,15 @@ impl PmmNode {
         }
     }
 
-    /// This method is racy as it allows us to read free_fill_enabled_ without holding the lock. If
+    /// This method is racy as it allows us to read free_fill_enabled without holding the lock. If
     /// we receive a value of 'true', then as there is no mechanism to re-set it to false, we
     /// know it is still true. If we receive the value of 'false', then it could still become
     /// 'true' later. The intent of this method is to allow for filling the free pattern outside
     /// of the lock in most cases, and in the unlikely event of a race during the checker being
     /// armed, the pattern can resort to being filled inside the lock.
     fn is_free_fill_enabled_racy(&self) -> bool {
-        // Read with acquire semantics to ensure that any modifications to checker_ are visible
-        // before changes to free_fill_enabled_. See EnableFreePageFilling for where the
+        // Read with acquire semantics to ensure that any modifications to checker are visible
+        // before changes to free_fill_enabled. See `enable_free_page_filling` for where the
         // release is performed.
         // SAFETY: `free_fill_enabled` is an `AtomicBool` specifically intended to be read racily
         // outside the lock with Acquire ordering.
@@ -3127,13 +3131,6 @@ unsafe extern "C" fn rust_pmm_node_get_arena_info(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_fill_free_pages_and_arm(node: *mut PmmNode) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.fill_free_pages_and_arm();
-}
-
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_check_all_free_pages(node: *mut PmmNode) {
     // SAFETY: node is valid.
     let node = unsafe { &*node };
@@ -3146,33 +3143,6 @@ unsafe extern "C" fn rust_pmm_node_poison_all_free_pages(node: *mut PmmNode) {
     // SAFETY: node is valid.
     let node = unsafe { &*node };
     node.poison_all_free_pages();
-}
-
-/// # Safety
-///
-/// `node` must be valid and `fill_size` must satisfy [`PmmChecker::is_valid_fill_size`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_enable_free_page_filling(
-    node: *mut PmmNode,
-    fill_size: usize,
-    action: u8,
-) -> bool {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    let action = match action {
-        1 => CheckFailAction::Panic,
-        _ => CheckFailAction::Oops,
-    };
-    // SAFETY: The caller guarantees `fill_size` is valid; the C++ callers either check it with
-    // `PmmChecker::IsValidFillSize` (pmm.cc) or pass `kPageSize` (pmm_unittest.cc).
-    unsafe { node.enable_free_page_filling(fill_size, action) }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_seed_random_should_wait(node: *mut PmmNode) {
-    // SAFETY: node is valid.
-    let node = unsafe { &*node };
-    node.seed_random_should_wait();
 }
 
 #[unsafe(no_mangle)]
@@ -3261,7 +3231,8 @@ mod pmm_node_rust {
             // SAFETY: Pages were allocated and transitioned to FREE state above.
             unsafe { this.node.add_free_pages(list.as_mut()) };
 
-            // SAFETY: `page::SIZE` is a valid fill size.
+            // SAFETY: `page::SIZE` is a valid fill size, and this test-local node is not reachable
+            // from the kernel console's `pmm checker` command.
             assert!(unsafe {
                 this.node.enable_free_page_filling(
                     page::SIZE,

@@ -508,7 +508,7 @@ void platform_early_init(void) {
   }
 
   // Initialize the PmmChecker now that the cmdline has been parsed.
-  pmm_checker_init_from_cmdline();
+  rust_pmm_checker_init_from_cmdline();
 
   ASSERT(pmm_init(gPhysHandoff->memory.get()) == ZX_OK);
 

@@ -7,10 +7,6 @@
 
 #include "vm/pmm.h"
 
-#include <assert.h>
-#include <inttypes.h>
-#include <lib/boot-options/boot-options.h>
-#include <lib/counters.h>
 #include <lib/ktrace.h>
 #include <lib/memalloc/range.h>
 #include <lib/page/size.h>
@@ -29,45 +25,20 @@
 #include <kernel/mp.h>
 #include <kernel/mutex.h>
 #include <ktl/algorithm.h>
-#include <lk/init.h>
 #include <vm/compression.h>
 #include <vm/physmap.h>
 #include <vm/pmm_arena.h>
-#include <vm/pmm_checker.h>
 #include <vm/pmm_node.h>
 #include <vm/vm.h>
 
 #include "vm_priv.h"
 
-#if defined(__x86_64__)
-#include <arch/x86/feature.h>
-#endif
-
 #include <ktl/enforce.h>
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
-// Number of bytes available in the PMM after kernel init, but before userspace init.
-KCOUNTER(boot_memory_bytes, "boot.memory.post_init_free_bytes")
-
 // The (currently) one and only pmm node
 PmmNode Pmm::node_;
-
-// Check that if random should wait is requested that this is a debug build with assertions as it is
-// currently assumed that enabling this in a non-debug build would be a mistake that should be
-// caught.
-static void pmm_init_alloc_random_should_wait(uint level) {
-  if (BootOptions::Get()->pmm_alloc_random_should_wait) {
-    ASSERT(DEBUG_ASSERT_IMPLEMENTED);
-    printf("pmm: alloc-random-should-wait enabled\n");
-    Pmm::Node().SeedRandomShouldWait();
-  }
-}
-LK_INIT_HOOK(pmm_init_alloc_random_should_wait, &pmm_init_alloc_random_should_wait,
-             LK_INIT_LEVEL_LAST)
-
-static void pmm_fill_free_pages(uint level) { Pmm::Node().FillFreePagesAndArm(); }
-LK_INIT_HOOK(pmm_fill, &pmm_fill_free_pages, LK_INIT_LEVEL_VM)
 
 zx_status_t pmm_init(ktl::span<const memalloc::Range> ranges) { return Pmm::Node().Init(ranges); }
 
@@ -157,53 +128,3 @@ void pmm_checker_check_all_free_pages() { Pmm::Node().CheckAllFreePages(); }
 #if __has_feature(address_sanitizer)
 void pmm_asan_poison_all_free_pages() { Pmm::Node().PoisonAllFreePages(); }
 #endif
-
-void pmm_checker_init_from_cmdline() {
-  bool enabled = false;
-  switch (BootOptions::Get()->pmm_checker_enabled) {
-    case CheckerEnable::kTrue:
-      enabled = true;
-      break;
-    case CheckerEnable::kFalse:
-      enabled = false;
-      break;
-    case CheckerEnable::kAuto:
-#if defined(__x86_64__)
-      if (x86_has_hypervisor()) {
-        printf("PMM: Checker enabled set to auto and hypervisor detected, disabling\n");
-        enabled = false;
-      } else {
-        printf("PMM: Checker enabled set to auto and hypervisor not detected, enabling\n");
-        enabled = true;
-      }
-#else
-      printf(
-          "PMM: Checker enabled set to auto on platform without hypervisor detection, disabling\n");
-      enabled = false;
-#endif
-      break;
-  }
-  if (enabled) {
-    size_t fill_size = BootOptions::Get()->pmm_checker_fill_size.to_std().value_or(kPageSize);
-    if (!PmmChecker::IsValidFillSize(fill_size)) {
-      printf("PMM: value from %s is invalid (%lu), using kPageSize instead\n",
-             kPmmCheckerFillSizeName.data(), fill_size);
-      fill_size = kPageSize;
-    }
-
-    Pmm::Node().EnableFreePageFilling(fill_size, BootOptions::Get()->pmm_checker_action);
-  }
-}
-
-LK_INIT_HOOK(
-    pmm_boot_memory,
-    [](unsigned int /*level*/) {
-      // Track the amount of free memory available in the PMM after kernel init, but before
-      // userspace starts.
-      //
-      // We record this in a kcounter to be tracked by build infrastructure over time.
-      dprintf(INFO, "Free memory after kernel init: %" PRIu64 " bytes.\n",
-              Pmm::Node().CountFreePages() * kPageSize);
-      boot_memory_bytes.Set(Pmm::Node().CountFreePages() * kPageSize);
-    },
-    LK_INIT_LEVEL_USER - 1)

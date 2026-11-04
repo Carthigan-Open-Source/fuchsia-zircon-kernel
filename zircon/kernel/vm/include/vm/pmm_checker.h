@@ -43,10 +43,6 @@ class PmmChecker {
   // kDefaultAction as an integer, which bindgen can turn into a Rust constant.
   static constexpr uint8_t kDefaultActionRaw = static_cast<uint8_t>(kDefaultAction);
 
-  // Returns true if |fill_size| is a valid value.  Valid values are mutliples of 8 between 8 and
-  // kPageSize, inclusive.
-  static bool IsValidFillSize(size_t fill_size);
-
   // Returns true if armed.
   bool IsArmed() const;
 

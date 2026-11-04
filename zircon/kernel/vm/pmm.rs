@@ -6,13 +6,19 @@
 
 use super::evictor::Evictor;
 use super::pmm_arena::PmmArenaInfo;
+use super::pmm_checker::PmmChecker;
 use super::pmm_node::PmmNode;
 pub use super::pmm_node::{AllocFailure, AllocFailureType};
+#[cfg(target_arch = "x86_64")]
+use crate::arch_rs::feature::x86_has_hypervisor;
+use crate::counters::define_kcounter;
 use crate::kernel::types::PAddr;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_queues::PageQueues;
+use boot_options::{BootOptions, CheckerEnable};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+use debug::dprintf;
 use kprint::kprint;
 use pmm_bindings as bindings;
 use zx_status::Status;
@@ -20,6 +26,9 @@ use zx_status::Status;
 // Flags for PMM allocation routines.
 pub const ALLOC_FLAG_ANY: u32 = bindings::PMM_ALLOC_FLAG_ANY;
 pub const ALLOC_FLAG_CAN_WAIT: u32 = bindings::PMM_ALLOC_FLAG_CAN_WAIT;
+
+// Number of bytes available in the PMM after kernel init, but before userspace init.
+define_kcounter!(BOOT_MEMORY_BYTES, "boot.memory.post_init_free_bytes", Sum);
 
 // One of the members of the PmmNode has a zero sized type, which is not FFI compliant, however we
 // are separately validating the equivalence of the final layout of the C++ and Rust objects so
@@ -30,6 +39,29 @@ unsafe extern "C" {
     #[link_name = "_ZN3Pmm5node_E"]
     static PMM_NODE: PmmNode;
 }
+
+/// Check that if random should wait is requested that this is a debug build with assertions as it
+/// is currently assumed that enabling this in a non-debug build would be a mistake that should be
+/// caught.
+fn pmm_init_alloc_random_should_wait(_level: init::LkInitLevel) {
+    if BootOptions::get().pmm_alloc_random_should_wait {
+        if !cfg!(debug_assertions) {
+            panic!("pmm: alloc-random-should-wait requires a build with debug assertions");
+        }
+        kprint!("pmm: alloc-random-should-wait enabled\n");
+        node().seed_random_should_wait();
+    }
+}
+init::lk_init_hook!(
+    pmm_init_alloc_random_should_wait,
+    pmm_init_alloc_random_should_wait,
+    init::LK_INIT_LEVEL_LAST
+);
+
+fn pmm_fill_free_pages(_level: init::LkInitLevel) {
+    node().fill_free_pages_and_arm();
+}
+init::lk_init_hook!(pmm_fill, pmm_fill_free_pages, init::LK_INIT_LEVEL_VM);
 
 /// Allocates a single physical page from the PMM.
 pub fn alloc_page(flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
@@ -237,12 +269,82 @@ pub unsafe fn init(ranges: &[memalloc::Range]) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// Must only be called during early boot before concurrent access to the PMM
-/// checker occurs.
+/// Must only be called during early boot, before the kernel console can access the PMM checker.
 pub unsafe fn pmm_checker_init_from_cmdline() {
-    // SAFETY: Caller guarantees early-boot single-threaded access to PMM checker state.
-    unsafe { bindings::cpp_pmm_checker_init_from_cmdline() };
+    let enabled = match BootOptions::get().pmm_checker_enabled {
+        CheckerEnable::True => true,
+        CheckerEnable::False => false,
+        CheckerEnable::Auto => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if x86_has_hypervisor() {
+                    kprint!(
+                        "PMM: Checker enabled set to auto and hypervisor detected, disabling\n"
+                    );
+                    false
+                } else {
+                    kprint!(
+                        "PMM: Checker enabled set to auto and hypervisor not detected, enabling\n"
+                    );
+                    true
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                kprint!(
+                    "PMM: Checker enabled set to auto on platform without hypervisor detection, \
+                     disabling\n"
+                );
+                false
+            }
+        }
+    };
+    if enabled {
+        let mut fill_size = Option::<u64>::from(BootOptions::get().pmm_checker_fill_size)
+            .map_or(page::SIZE, |size| size as usize);
+        if !PmmChecker::is_valid_fill_size(fill_size) {
+            kprint!(
+                "PMM: value from {:s} is invalid ({}), using kPageSize instead\n",
+                boot_options::PMM_CHECKER_FILL_SIZE_NAME,
+                fill_size
+            );
+            fill_size = page::SIZE;
+        }
+
+        // SAFETY: `fill_size` satisfies `PmmChecker::is_valid_fill_size`, as checked above, and the
+        // caller guarantees this runs during early boot, before the kernel console can access the
+        // PMM checker.
+        unsafe {
+            node().enable_free_page_filling(fill_size, BootOptions::get().pmm_checker_action)
+        };
+    }
 }
+
+/// C++ entry point for [`pmm_checker_init_from_cmdline`].
+///
+/// # Safety
+///
+/// Must only be called during early boot, before the kernel console can access the PMM checker.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_checker_init_from_cmdline() {
+    // SAFETY: The caller guarantees the early-boot requirements of `pmm_checker_init_from_cmdline`.
+    unsafe { pmm_checker_init_from_cmdline() };
+}
+
+fn pmm_boot_memory(_level: init::LkInitLevel) {
+    // Track the amount of free memory available in the PMM after kernel init, but before
+    // userspace starts.
+    //
+    // We record this in a kcounter to be tracked by build infrastructure over time.
+    let free_bytes = node().count_free_pages() * page::SIZE as u64;
+    dprintf!(INFO, "Free memory after kernel init: {} bytes.\n", free_bytes);
+    BOOT_MEMORY_BYTES.set(free_bytes);
+}
+init::lk_init_hook!(
+    pmm_boot_memory,
+    pmm_boot_memory,
+    init::LkInitLevel(init::LK_INIT_LEVEL_USER.0 - 1)
+);
 
 /// Synchronously walk the PMM's free list and validate each page.  This is an incredibly expensive
 /// operation and should only be used for debugging purposes.

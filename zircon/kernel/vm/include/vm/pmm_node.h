@@ -199,12 +199,6 @@ class PmmNode {
     return page_compression_.get();
   }
 
-  // Fill all free pages (both non-loaned and loaned) with a pattern and arm the checker.  See
-  // |PmmChecker|.
-  //
-  // This is a no-op if the checker is not enabled.  See |EnableFreePageFilling|
-  void FillFreePagesAndArm();
-
   // Synchronously walk the PMM's free list (and free loaned list) and validate each page.  This is
   // an incredibly expensive operation and should only be used for debugging purposes.
   void CheckAllFreePages();
@@ -214,24 +208,10 @@ class PmmNode {
   void PoisonAllFreePages();
 #endif
 
-  // Enable the free fill checker with the specified fill size and action, and begin filling freed
-  // pages (including freed loaned pages) going forward.  See |PmmChecker| for definition of fill
-  // size.
-  //
-  // Note, pages freed piror to calling this method will remain unfilled.  To fill them, call
-  // |FillFreePagesAndArm|.
-  //
-  // Returns true if the checker was enabled with the requested fill_size, or |false| otherwise.
-  bool EnableFreePageFilling(size_t fill_size, CheckFailAction action);
-
   // Return a pointer to this object's free fill checker.
   //
   // For test and diagnostic purposes.
   PmmChecker* Checker() { return &checker_; }
-
-  // If randomly waiting on allocations is enabled, this re-seeds from the global prng, otherwise it
-  // does nothing.
-  void SeedRandomShouldWait();
 
   // Tell this PmmNode that we've failed a user-visible allocation.  Calling this method will
   // (optionally) trigger an asynchronous OOM response. To improve diagnostics some information
