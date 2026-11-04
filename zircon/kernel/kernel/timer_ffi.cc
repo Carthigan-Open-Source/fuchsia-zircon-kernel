@@ -61,4 +61,18 @@ FFI_ALWAYS_INLINE void cpp_timer_queue_print_timer_queues(char* buf, size_t len)
   TimerQueue::PrintTimerQueues(buf, len);
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_timer_queue_update_platform_timer(TimerQueue* queue) {
+  DEBUG_ASSERT(queue != nullptr);
+  queue->UpdatePlatformTimer();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_timer_queue_transition_off_cpu(TimerQueue* queue, TimerQueue* source) {
+  DEBUG_ASSERT(queue != nullptr);
+  DEBUG_ASSERT(source != nullptr);
+  DEBUG_ASSERT(queue != source);
+  queue->TransitionOffCpu(*source);
+}
+
 }  // extern "C"

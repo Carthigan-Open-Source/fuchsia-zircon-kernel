@@ -117,8 +117,6 @@ bool cpp_thread_has_migrate_fn(const Thread* thread);
 bool cpp_thread_migrate_pending(const Thread* thread);
 SchedulerState* cpp_thread_get_scheduler_state(Thread* t);
 void cpp_stall_accumulator_apply_context_switch(Thread* current_thread, Thread* next_thread);
-Thread* cpp_scheduler_get_idle_thread(const Scheduler* sched);
-bool cpp_scheduler_has_pending_power_work(const Scheduler* sched);
 
 bool cpp_scheduler_power_level_control_is_enabled(const Scheduler* sched);
 bool cpp_scheduler_power_state_scheduler_control_enabled(const Scheduler* sched);
@@ -643,21 +641,6 @@ class Scheduler {
   static cpu_mask_t PeekIdleMask() { return rust_scheduler_peek_idle_mask(); }
   static bool PeekIsIdle(cpu_num_t cpu) { return (PeekIdleMask() & cpu_num_to_mask(cpu)) != 0; }
 
-  // Accumulates processor idle time.
-  void AddProcessorIdleTime(SchedDuration idle_time) TA_NO_THREAD_SAFETY_ANALYSIS {
-    rust_state_.processor_idle_time_ns.fetch_add(idle_time.raw_value(), ktl::memory_order_relaxed);
-  }
-
-  // Clears any accumulated processor idle time.
-  void ResetProcessorIdleTime() TA_NO_THREAD_SAFETY_ANALYSIS {
-    rust_state_.processor_idle_time_ns.store(0, ktl::memory_order_relaxed);
-  }
-
-  // Returns the accumulated processor idle time for assertions/diagnostics.
-  SchedDuration processor_idle_time() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return SchedDuration{rust_state_.processor_idle_time_ns.load(ktl::memory_order_relaxed)};
-  }
-
   using PowerDomain = power_management::PowerDomain;
   using PowerDomainSet = power_management::PowerDomainSet;
 
@@ -867,7 +850,6 @@ class Scheduler {
   friend uint32_t cpp_scheduler_power_level_control_domain_id(const Scheduler* sched);
   friend SchedUtilization cpp_scheduler_power_level_control_total_normalized_utilization(
       const Scheduler* sched);
-  friend Thread* cpp_scheduler_get_idle_thread(const Scheduler* sched);
   friend bool cpp_scheduler_power_level_control_is_enabled(const Scheduler* sched);
   friend bool cpp_scheduler_power_state_scheduler_control_enabled(const Scheduler* sched);
   friend bool cpp_scheduler_power_state_is_serving(const Scheduler* sched);

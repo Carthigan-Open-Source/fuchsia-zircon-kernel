@@ -328,12 +328,18 @@ pub fn sys_system_suspend_enter(
 
     // Finally, attempt to drop into suspend.  Then, if the user asked for a wake
     // event report, generate one for them.
-    let suspend_start_time = if options & ZX_SYSTEM_SUSPEND_OPTION_DEEP != 0 {
-        crate::kernel::idle_power_thread::IdlePowerThread::suspend_system(resume_deadline)
-    } else {
-        crate::kernel::idle_power_thread::IdlePowerThread::transition_all_active_to_suspend(
-            resume_deadline,
-        )
+    // SAFETY: Syscalls execute in normal userspace-backed thread context after
+    // `LK_INIT_LEVEL_PLATFORM` has completed, with no spinlocks, `TransitionLock`, or active
+    // `ChainLockTransaction` held, and no concurrent CPU hotplug/unplug operations occur during
+    // system suspend.
+    let suspend_start_time = unsafe {
+        if options & ZX_SYSTEM_SUSPEND_OPTION_DEEP != 0 {
+            crate::kernel::idle_power_thread::IdlePowerThread::suspend_system(resume_deadline)
+        } else {
+            crate::kernel::idle_power_thread::IdlePowerThread::transition_all_active_to_suspend(
+                resume_deadline,
+            )
+        }
     };
 
     if wants_report {

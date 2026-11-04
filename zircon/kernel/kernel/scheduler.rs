@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::idle_power_thread::State as IdlePowerThreadState;
 use super::owned_wait_queue::{OwnedWaitQueue, ThreadUnblockList};
 use super::percpu::PerCpu;
 use super::relaxed_atomic::RelaxedAtomicI64;
@@ -2315,9 +2316,6 @@ unsafe extern "C" {
         next_thread: *const Thread,
     );
 
-    fn cpp_scheduler_get_idle_thread(sched: *const Scheduler) -> *mut Thread;
-    fn cpp_scheduler_has_pending_power_work(sched: *const Scheduler) -> bool;
-
     fn cpp_scheduler_power_level_control_is_enabled(sched: *const Scheduler) -> bool;
     fn cpp_scheduler_power_state_scheduler_control_enabled(sched: *const Scheduler) -> bool;
     fn cpp_scheduler_power_state_is_serving(sched: *const Scheduler) -> bool;
@@ -3728,6 +3726,38 @@ impl Scheduler {
             let scaled = SchedDuration::from(segment_runtime * segment_processing_rate);
             busy_time_atomic.fetch_add(scaled.raw_value(), core::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Accumulates processor idle time.
+    #[inline]
+    pub fn add_processor_idle_time(&self, idle_time: SchedDuration) {
+        // `Relaxed` suffices for accumulating diagnostic per-CPU idle duration counters.
+        // SAFETY: `self.state` points to the live `RustSchedulerState` owned by this `Scheduler`,
+        // and `processor_idle_time_ns` is an atomic field.
+        unsafe {
+            (*self.state.get()).processor_idle_time_ns.fetch_add(idle_time.raw_value());
+        }
+    }
+
+    /// Clears any accumulated processor idle time.
+    #[inline]
+    pub fn reset_processor_idle_time(&self) {
+        // `Relaxed` suffices because callers reset this diagnostic counter while taking the CPU
+        // offline.
+        // SAFETY: `self.state` points to the live `RustSchedulerState` owned by this `Scheduler`,
+        // and `processor_idle_time_ns` is an atomic field.
+        unsafe {
+            (*self.state.get()).processor_idle_time_ns.store(0);
+        }
+    }
+
+    /// Returns the accumulated processor idle time for assertions/diagnostics.
+    #[inline]
+    pub fn processor_idle_time(&self) -> SchedDuration {
+        // `Relaxed` suffices because this diagnostic counter does not order other memory accesses.
+        // SAFETY: `self.state` points to the live `RustSchedulerState` owned by this `Scheduler`,
+        // and `processor_idle_time_ns` is an atomic field.
+        unsafe { SchedDuration::from_raw((*self.state.get()).processor_idle_time_ns.load()) }
     }
 
     /// Computes the estimated energy consumed since the last reschedule and
@@ -6046,11 +6076,36 @@ impl Scheduler {
         }
     }
 
+    /// Returns `true` if this CPU's idle/power thread has pending power work that
+    /// requires scheduling the idle/power thread instead of eligible work.
+    ///
+    /// # Safety
+    /// `self` must be a valid `Scheduler` whose `this_cpu_` field has been
+    /// initialized by `sched_early_init`.
+    #[inline]
+    unsafe fn has_pending_power_work(&self) -> bool {
+        // SAFETY: The caller guarantees `self.this_cpu_` has been initialized.
+        let pending_work =
+            PerCpu::get(unsafe { self.this_cpu() }).idle_power_thread.pending_power_work();
+        if pending_work.is_pending() {
+            core::hint::cold_path();
+            // If the idle power thread is in the (offline, offline) state, CPU hot
+            // plugging attempted to block before restoring the idle power thread.
+            debug_assert!(
+                pending_work.current() != IdlePowerThreadState::Offline
+                    || pending_work.target() != IdlePowerThreadState::Offline
+            );
+            return true;
+        }
+        false
+    }
+
     /// Evaluates the schedule and returns the thread that should execute.
     ///
     /// # Safety
-    /// `current_thread` must point to a valid `Thread`, and the caller must hold
-    /// both `queue_lock_` and `current_thread`'s lock exclusively.
+    /// `self` must have an initialized `this_cpu_`, `current_thread` must point to
+    /// a valid `Thread`, and the caller must hold both `queue_lock_` and
+    /// `current_thread`'s lock exclusively.
     unsafe fn evaluate_next_thread(
         &self,
         now: SchedTime,
@@ -6059,15 +6114,15 @@ impl Scheduler {
     ) -> EvaluateResult {
         let _trace = local_ktrace_begin_scope!(DETAILED, "find_thread");
 
-        // SAFETY: `current_thread` is valid and both `queue_lock_` and
-        // `current_thread`'s lock are held exclusively by the caller. We use
-        // `state_ptr` rather than holding `&SchedulerState` across
+        // SAFETY: `self.this_cpu_` is initialized, `current_thread` is valid, and
+        // both `queue_lock_` and `current_thread`'s lock are held exclusively by the
+        // caller. We use `state_ptr` rather than holding `&SchedulerState` across
         // `update_activation` and `queue_thread`, both of which mutate
         // `current_thread`'s `SchedulerState`.
         unsafe {
             // First things first. If we have pending power work, we choose the idle-power thread.
-            if cpp_scheduler_has_pending_power_work(self) {
-                let idle_power_thread = cpp_scheduler_get_idle_thread(self);
+            if self.has_pending_power_work() {
+                let idle_power_thread = PerCpu::get(self.this_cpu()).idle_power_thread.thread_ptr();
                 return EvaluateResult::selected(DequeueResult::from_thread(idle_power_thread));
             }
 
@@ -6840,9 +6895,9 @@ impl Scheduler {
             if !stolen.thread.is_null() {
                 next_thread_result = EvaluateResult::selected(stolen);
             } else {
-                // SAFETY: `self` is a valid initialized `Scheduler`.
+                // SAFETY: `self.this_cpu_` is initialized for any active `Scheduler`.
                 next_thread_result = EvaluateResult::selected(DequeueResult {
-                    thread: unsafe { cpp_scheduler_get_idle_thread(self) },
+                    thread: PerCpu::get(unsafe { self.this_cpu() }).idle_power_thread.thread_ptr(),
                     mono_start_time_ns: SchedTime::from_raw(0),
                     mono_finish_time_ns: SchedTime::from_raw(0),
                 });
@@ -9039,7 +9094,7 @@ impl Scheduler {
                 // If there are no tasks to run in the future or there is idle/power work to
                 // perform, disable the preemption timer. Otherwise, set the preemption
                 // time to the earliest eligible time.
-                let target = if cpp_scheduler_has_pending_power_work(self) {
+                let target = if self.has_pending_power_work() {
                     SchedTime::from_raw(zx_types::ZX_TIME_INFINITE)
                 } else {
                     self.get_next_eligible_time()

@@ -29,6 +29,10 @@ unsafe extern "C" {
     ) -> zx_types::zx_status_t;
     fn cpp_timer_queue_preempt_reset(queue: *mut TimerQueue, deadline: zx_instant_mono_t);
     fn cpp_timer_queue_print_timer_queues(buf: *mut c_char, len: usize);
+    /// Updates `queue`'s hardware platform timer to match its earliest scheduled deadline.
+    fn cpp_timer_queue_update_platform_timer(queue: *mut TimerQueue);
+    /// Migrates timers from `source` (an offline CPU's queue) onto `queue`.
+    fn cpp_timer_queue_transition_off_cpu(queue: *mut TimerQueue, source: *mut TimerQueue);
 }
 
 pub const ZX_CLOCK_MONOTONIC: u32 = 0;
@@ -168,6 +172,45 @@ impl TimerQueue {
         // `'static` `PerCpu`, and the caller upholds `PreemptReset`'s interrupt and current-CPU
         // requirements.
         unsafe { cpp_timer_queue_preempt_reset(self.0.get().cast(), deadline) }
+    }
+
+    /// Updates this queue's platform oneshot timer (`TimerQueue::UpdatePlatformTimer`) to the
+    /// minimum of:
+    /// 1. The scheduled time of the head of the monotonic timer queue (accounting for timer slack).
+    /// 2. The scheduled time of the head of the boot timer queue (accounting for timer slack).
+    /// 3. The preemption timer deadline.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts must be disabled, `self` must be the current CPU's timer queue
+    /// (`PerCpu::get(curr_cpu_num()).timer_queue`), and the global `TimerLock` spinlock
+    /// (`Timer::TimerLock::Get()`) must not be held on the calling CPU.
+    #[inline]
+    pub unsafe fn update_platform_timer(&self) {
+        // SAFETY: `self.0.get()` is a valid pointer to the live C++ `TimerQueue` embedded in a
+        // `'static` `PerCpu`, and the caller upholds `UpdatePlatformTimer`'s interrupt,
+        // current-CPU, and `TimerLock` exclusion requirements.
+        unsafe { cpp_timer_queue_update_platform_timer(self.0.get().cast()) }
+    }
+
+    /// Migrates timers from `source` to `self` (`TimerQueue::TransitionOffCpu`).
+    ///
+    /// Note that `source`'s preemption timer is *not* migrated because preemption timers are
+    /// strictly per-CPU.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the current CPU's timer queue, the calling thread must remain pinned /
+    /// unable to migrate off the current CPU for the duration of the call, `source` must belong to
+    /// a different CPU that is offline (no longer processing tasks), and the global `TimerLock`
+    /// spinlock (`Timer::TimerLock::Get()`) must not be held on the calling CPU.
+    #[inline]
+    pub unsafe fn transition_off_cpu(&self, source: &TimerQueue) {
+        // SAFETY: `self.0.get()` and `source.0.get()` point to distinct live C++ `TimerQueue`
+        // instances embedded in `'static` `PerCpu` structs, and the caller upholds
+        // `TransitionOffCpu`'s pinned current-CPU, distinct offline-source, and `TimerLock`
+        // exclusion requirements.
+        unsafe { cpp_timer_queue_transition_off_cpu(self.0.get().cast(), source.0.get().cast()) }
     }
 }
 

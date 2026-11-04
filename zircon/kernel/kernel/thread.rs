@@ -3176,10 +3176,18 @@ pub fn current_set_rseq(
 
 /// The current thread's [`PreemptionState`] (`Thread::Current::preemption_state()`), as a pointer
 /// to the field alone so that no `&Thread` is formed.
-fn current_preemption_state() -> *const PreemptionState {
+///
+/// The returned pointer remains valid for dereferencing as long as the calling thread continues
+/// executing (for example, while preemption is disabled on the calling CPU).
+///
+/// # Safety
+///
+/// The calling CPU's current `Thread` pointer must have been initialized (i.e., after
+/// `ConstructFirstThread` on the calling CPU).
+pub unsafe fn current_preemption_state() -> *const PreemptionState {
     let current = current_get();
-    // SAFETY: `current` is the valid, live current thread; projecting the field through the raw
-    // pointer forms no reference.
+    // SAFETY: Caller guarantees `current` is the valid, live current thread; projecting the field
+    // through the raw pointer forms no reference.
     unsafe { &raw const (*current).preemption_state }
 }
 

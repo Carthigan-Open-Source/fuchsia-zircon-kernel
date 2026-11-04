@@ -77,6 +77,19 @@ fn arm64_feature_test(feature: u32) -> bool {
     unsafe { (feature::arm64_isa_features & feature) != 0 }
 }
 
+/// Returns whether FEAT_PAN (Privileged Access Never) is enabled on this system.
+///
+/// # Safety
+///
+/// Must only be called after the boot CPU's `arm64_feature_init` has completed in
+/// `arch_early_init`.
+#[inline]
+pub(crate) unsafe fn arm64_mmu_features_pan() -> bool {
+    // SAFETY: Caller guarantees `arm64_feature_init` on the boot CPU has completed, and
+    // `arm64_mmu_features` is read-only thereafter.
+    unsafe { feature::arm64_mmu_features.pan }
+}
+
 /// Architectural interrupt frame for aarch64 user space entry/exit.
 ///
 /// Layout must exactly match C++ `iframe_t` (`zircon/kernel/arch/arm64/include/arch/regs.h`).
@@ -143,7 +156,7 @@ pub use arch::{
     arch_early_init, arch_enter_idle_state, arch_enter_uspace, arch_init, arch_late_init_percpu,
     arch_prepare_uspace, arch_prevm_init,
 };
-pub use mp::arch_curr_cpu_num;
+pub use mp::{arch_curr_cpu_num, arch_flush_state_and_halt, arch_mp_cpu_hotplug};
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
     redirect_restricted_exception_to_normal, save_restricted_exception_state,

@@ -40,6 +40,7 @@ pub use exception::{
 };
 
 pub mod ops;
+pub use ops::{enter_idle_state, flush_state_and_halt};
 
 #[cfg(target_arch = "aarch64")]
 assert_arch_signatures!(arm64);

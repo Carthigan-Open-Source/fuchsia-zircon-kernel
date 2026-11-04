@@ -287,4 +287,18 @@ extern "C" zx_status_t platform_start_cpu(cpu_num_t cpu_id, uint64_t mpid, uint6
 // Get the state of a CPU.
 zx::result<power_cpu_state> platform_get_cpu_state(cpu_num_t cpu_id);
 
+#ifdef __aarch64__
+extern "C" {
+struct PlatformCpuStateResult {
+  zx_status_t status;
+  uint32_t state;
+};
+bool cpp_platform_supports_suspend_cpu();
+zx_status_t cpp_platform_suspend_cpu(bool allow_domain);
+bool cpp_platform_supports_suspend_system();
+zx_status_t cpp_platform_suspend_system();
+PlatformCpuStateResult cpp_platform_get_cpu_state(cpu_num_t cpu_id);
+}  // extern "C"
+#endif  // __aarch64__
+
 #endif  // ZIRCON_KERNEL_INCLUDE_PLATFORM_H_

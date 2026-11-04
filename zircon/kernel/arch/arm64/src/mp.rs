@@ -449,13 +449,16 @@ pub extern "C" fn arch_mp_init_percpu() {
 ///
 /// # Safety
 ///
-/// `flush_done` must point at a live `MpUnplugEvent` that stays alive until the CPU that waits on
-/// it observes the signal. The generic mp layer owns it.
+/// Must be called on the unplugging CPU's idle/power thread with interrupts disabled
+/// (`ints_disabled()`), an initialized current `Thread`, no spinlocks or active
+/// `ChainLockTransaction` held, and a valid pointer `flush_done` to a live `MpUnplugEvent` that
+/// stays alive until the CPU waiting on it observes the signal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
     crate::kernel::thread::preempt_disable();
-    // SAFETY: The caller guarantees that `flush_done` points at a live `MpUnplugEvent`.
+    // SAFETY: The caller guarantees that `flush_done` points at a live `MpUnplugEvent`, the
+    // current `Thread` is initialized, and no spinlocks or active `ChainLockTransaction` are held.
     unsafe { crate::kernel::mp::unplug_event_signal(flush_done) };
     // SAFETY: `cpp_platform_halt_cpu` takes no arguments and has no caller preconditions.
     unsafe { cpp_platform_halt_cpu() };

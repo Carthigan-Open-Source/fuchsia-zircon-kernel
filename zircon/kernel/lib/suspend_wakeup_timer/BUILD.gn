@@ -17,12 +17,22 @@ library_headers("headers") {
   ]
 }
 
+source_set("ffi") {
+  visibility = [ ":*" ]
+  public_deps = [ ":headers" ]
+  sources = [ "suspend_wakeup_timer_ffi.cc" ]
+  if (current_cpu == "arm64") {
+    deps = [ "//zircon/kernel/dev/timer/armv7_mmio_timer" ]
+  }
+}
+
 kernel_rust_mod("suspend_wakeup_timer-rs") {
   sources = [
     "suspend_wakeup_timer.rs",
     "suspend_wakeup_timer_ffi.rs",
   ]
   deps = [
+    ":ffi",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/ksync",
@@ -35,13 +45,10 @@ kernel_rust_mod("suspend_wakeup_timer-rs") {
 
 static_library("suspend_wakeup_timer") {
   public_deps = [ ":headers" ]
-
-  sources = [ "suspend_wakeup_timer_ffi.cc" ]
-  deps = [ ":suspend_wakeup_timer-rs" ]
-
-  if (current_cpu == "arm64") {
-    deps += [ "//zircon/kernel/dev/timer/armv7_mmio_timer" ]
-  }
+  deps = [
+    ":ffi",
+    ":suspend_wakeup_timer-rs",
+  ]
 }
 
 group("tests") {

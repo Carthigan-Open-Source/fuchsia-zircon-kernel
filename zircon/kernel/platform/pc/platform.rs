@@ -498,7 +498,7 @@ pub extern "C" fn rust_platform_init() {
 }
 
 /// Queries the power state of `cpu_id`.
-fn platform_get_cpu_state(_cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
+pub fn platform_get_cpu_state(_cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     Err(Status::NOT_SUPPORTED)
 }
 

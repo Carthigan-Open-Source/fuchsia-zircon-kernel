@@ -49,7 +49,7 @@ void mp_sync_exec(mp_ipi_target, cpu_mask_t mask, mp_sync_task_t task, void* con
 
 zx_status_t mp_hotplug_cpu_mask(cpu_mask_t mask);
 
-void mp_unplug_current_cpu();
+void mp_unplug_current_cpu() __NO_RETURN;
 
 // Unplug the cpu specified by |mask|, waiting, up to |deadline| for its "shutdown" thread to
 // complete.
@@ -103,6 +103,8 @@ void mp_signal_curr_cpu_ready();
 // timeout.
 zx_status_t mp_wait_for_all_cpus_ready(Deadline deadline);
 
+class MpUnplugEvent;
+
 extern "C" {
 void cpp_mp_set_cpu_online(cpu_num_t cpu, bool online);
 void cpp_mp_set_curr_cpu_online(bool online);
@@ -116,7 +118,11 @@ void cpp_mp_interrupt(mp_ipi_target target, cpu_mask_t mask);
 void cpp_mp_sync_exec(mp_ipi_target target, cpu_mask_t mask, mp_sync_task_t task, void* context);
 zx_status_t cpp_mp_hotplug_cpu_mask(cpu_mask_t mask);
 zx_status_t cpp_mp_hotplug_cpu(cpu_num_t cpu);
-void cpp_mp_unplug_current_cpu();
+void cpp_mp_unplug_current_cpu() __NO_RETURN;
+void cpp_mp_unplug_event_signal(MpUnplugEvent* event);
+zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event);
+zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event, zx_instant_mono_t deadline,
+                                              Interruptible interruptible);
 zx_status_t cpp_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline);
 zx_status_t cpp_mp_unplug_cpu(cpu_num_t cpu);
 }  // extern "C"

@@ -40,17 +40,25 @@ void cpp_mp_mbx_generic_irq();
 void cpp_mp_mbx_reschedule_irq();
 void cpp_mp_mbx_interrupt_irq();
 
-void cpp_mp_sync_exec(mp_ipi_target target, cpu_mask_t mask, mp_sync_task_t task, void* context);
-
-zx_status_t cpp_mp_hotplug_cpu_mask(cpu_mask_t mask);
-zx_status_t cpp_mp_hotplug_cpu(cpu_num_t cpu);
-void cpp_mp_unplug_current_cpu();
-void cpp_mp_unplug_event_signal(MpUnplugEvent* event);
-zx_status_t cpp_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline);
-zx_status_t cpp_mp_unplug_cpu(cpu_num_t cpu);
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_mp_unplug_event_signal(MpUnplugEvent* event) {
+  DEBUG_ASSERT(event != nullptr);
+  event->Signal();
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_mp_unplug_event_signal(MpUnplugEvent* event) { event->Signal(); }
+FFI_ALWAYS_INLINE zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event) {
+  DEBUG_ASSERT(event != nullptr);
+  return event->Unsignal();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event,
+                                                                zx_instant_mono_t deadline,
+                                                                Interruptible interruptible) {
+  DEBUG_ASSERT(event != nullptr);
+  return event->WaitDeadline(deadline, interruptible);
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_mp_set_cpu_online(cpu_num_t cpu, bool online) {

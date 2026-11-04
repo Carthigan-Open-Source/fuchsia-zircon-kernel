@@ -7,10 +7,11 @@
 //! MP (multiprocessor) subsystem interface.
 
 use super::deadline::Deadline;
+use super::wait_queue::Interruptible;
 
 pub use super::types::{cpu_mask_t, cpu_num_t};
 use zx_status::Status;
-use zx_types::zx_instant_mono_t;
+use zx_types::{zx_instant_mono_t, zx_status_t};
 
 /// Maximum number of CPUs the kernel is built to support; the Rust view of the
 /// C++ `SMP_MAX_CPUS` build parameter.
@@ -31,10 +32,114 @@ pub struct MpUnplugEvent {
 ///
 /// # Safety
 ///
-/// `event` must be the pointer handed to `arch_flush_state_and_halt()`.
+/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`),
+/// the calling CPU must have an initialized current `Thread`, and no active
+/// `ChainLockTransaction` may be held (`MpUnplugEvent::Signal` asserts
+/// `!ChainLockTransaction::Active()` and acquires `WaitQueue`'s lock).
 pub unsafe fn unplug_event_signal(event: *mut MpUnplugEvent) {
-    // SAFETY: forwarded to `MpUnplugEvent::Signal()` with a caller-verified pointer.
+    // SAFETY: Forwarded to `MpUnplugEvent::Signal()` with caller-verified pointer, thread, and
+    // lock-state preconditions.
     unsafe { cpp_mp_unplug_event_signal(event) };
+}
+
+/// Clears any pending signal on `event`.
+///
+/// # Safety
+///
+/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`),
+/// the calling CPU must have an initialized current `Thread`, and no active
+/// `ChainLockTransaction` may be held.
+#[inline]
+unsafe fn unplug_event_unsignal(event: *mut MpUnplugEvent) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `event` is valid and initialized, the current `Thread` is
+    // initialized, and no `ChainLockTransaction` is active.
+    Status::ok(unsafe { cpp_mp_unplug_event_unsignal(event) })
+}
+
+/// Blocks until `event` is signaled or `deadline` expires.
+///
+/// # Safety
+///
+/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`)
+/// that remains live for the duration of the wait, the calling CPU must have an initialized
+/// current `Thread` and execute in a context where blocking is permitted, and no spinlocks or
+/// active `ChainLockTransaction` may be held.
+#[inline]
+unsafe fn unplug_event_wait_deadline(
+    event: *mut MpUnplugEvent,
+    deadline: zx_instant_mono_t,
+    interruptible: Interruptible,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `event` remains valid for the wait duration, the current `Thread`
+    // is initialized, blocking is permitted, and no spinlocks or `ChainLockTransaction` are held.
+    Status::ok(unsafe { cpp_mp_unplug_event_wait_deadline(event, deadline, interruptible) })
+}
+
+/// Opaque representation of C++ `AutounsignalMpUnplugEvent`.
+///
+/// Uses [`zr::Opaque`] so interior C++ mutation is sound, uninitialized padding bytes are modeled
+/// via `MaybeUninit`, and the type is `!Unpin`.
+#[repr(transparent)]
+pub struct AutounsignalMpUnplugEvent(
+    zr::Opaque<mp_unplug_event_bindings::AutounsignalMpUnplugEvent>,
+);
+
+// SAFETY: `AutounsignalMpUnplugEvent` is synchronized internally by `WaitQueue` and its spinlock.
+unsafe impl Sync for AutounsignalMpUnplugEvent {}
+
+impl AutounsignalMpUnplugEvent {
+    /// Returns a mutable raw pointer to the underlying C++ `MpUnplugEvent` base subobject.
+    #[inline]
+    pub fn as_raw_mut(&self) -> *mut MpUnplugEvent {
+        self.0.get().cast::<MpUnplugEvent>()
+    }
+
+    /// Signals the event, waking any thread waiting in [`Self::wait_deadline`].
+    ///
+    /// # Safety
+    ///
+    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address, the
+    /// calling CPU must have an initialized current `Thread`, and no active
+    /// `ChainLockTransaction` may be held.
+    #[inline]
+    pub unsafe fn signal(&self) {
+        // SAFETY: Caller guarantees `self` wraps a valid initialized event, the current `Thread`
+        // is initialized, and no `ChainLockTransaction` is active.
+        unsafe { unplug_event_signal(self.as_raw_mut()) };
+    }
+
+    /// Clears any pending signal on the event.
+    ///
+    /// # Safety
+    ///
+    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address, the
+    /// calling CPU must have an initialized current `Thread`, and no active
+    /// `ChainLockTransaction` may be held.
+    #[inline]
+    pub unsafe fn unsignal(&self) -> Result<(), Status> {
+        // SAFETY: Caller guarantees `self` wraps a valid initialized event, the current `Thread`
+        // is initialized, and no `ChainLockTransaction` is active.
+        unsafe { unplug_event_unsignal(self.as_raw_mut()) }
+    }
+
+    /// Blocks until the event is signaled or `deadline` expires.
+    ///
+    /// # Safety
+    ///
+    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address that
+    /// remains live for the duration of the wait, the calling CPU must execute in a normal thread
+    /// context where blocking is permitted, and no spinlocks or active `ChainLockTransaction` may
+    /// be held.
+    #[inline]
+    pub unsafe fn wait_deadline(
+        &self,
+        deadline: zx_instant_mono_t,
+        interruptible: Interruptible,
+    ) -> Result<(), Status> {
+        // SAFETY: Caller upholds all event validity, thread-context, and lock-state
+        // preconditions for blocking on `WaitQueue::BlockEtc`.
+        unsafe { unplug_event_wait_deadline(self.as_raw_mut(), deadline, interruptible) }
+    }
 }
 
 unsafe extern "C" {
@@ -44,13 +149,21 @@ unsafe extern "C" {
     fn cpp_mp_is_cpu_online(cpu: cpu_num_t) -> bool;
 
     fn cpp_mp_signal_curr_cpu_ready();
-    fn cpp_mp_wait_for_all_cpus_ready(deadline: *const Deadline) -> zx_types::zx_status_t;
+    fn cpp_mp_wait_for_all_cpus_ready(deadline: *const Deadline) -> zx_status_t;
 
     fn cpp_mp_reschedule(mask: cpu_mask_t, flags: u32);
     fn cpp_mp_reschedule_self();
     fn cpp_mp_interrupt(target: MpIpiTarget, mask: cpu_mask_t);
 
     fn cpp_mp_unplug_event_signal(event: *mut MpUnplugEvent);
+    /// Clears any pending signal on `event`.
+    fn cpp_mp_unplug_event_unsignal(event: *mut MpUnplugEvent) -> zx_status_t;
+    /// Blocks until `event` is signaled or `deadline` expires.
+    fn cpp_mp_unplug_event_wait_deadline(
+        event: *mut MpUnplugEvent,
+        deadline: zx_instant_mono_t,
+        interruptible: Interruptible,
+    ) -> zx_status_t;
 
     fn cpp_mp_mbx_generic_irq();
     fn cpp_mp_mbx_reschedule_irq();
@@ -63,14 +176,18 @@ unsafe extern "C" {
         context: *mut core::ffi::c_void,
     );
 
-    fn cpp_mp_hotplug_cpu_mask(mask: cpu_mask_t) -> zx_types::zx_status_t;
-    fn cpp_mp_hotplug_cpu(cpu: cpu_num_t) -> zx_types::zx_status_t;
-    fn cpp_mp_unplug_current_cpu();
-    fn cpp_mp_unplug_cpu_mask(
-        mask: cpu_mask_t,
-        deadline: zx_instant_mono_t,
-    ) -> zx_types::zx_status_t;
-    fn cpp_mp_unplug_cpu(cpu: cpu_num_t) -> zx_types::zx_status_t;
+    fn cpp_mp_hotplug_cpu_mask(mask: cpu_mask_t) -> zx_status_t;
+    fn cpp_mp_hotplug_cpu(cpu: cpu_num_t) -> zx_status_t;
+    fn cpp_mp_unplug_current_cpu() -> !;
+    fn cpp_mp_unplug_cpu_mask(mask: cpu_mask_t, deadline: zx_instant_mono_t) -> zx_status_t;
+    fn cpp_mp_unplug_cpu(cpu: cpu_num_t) -> zx_status_t;
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    /// Powers on and starts secondary CPU `cpu_id`.
+    #[link_name = "platform_mp_cpu_hotplug"]
+    fn cpp_platform_mp_cpu_hotplug(cpu_id: cpu_num_t) -> zx_status_t;
 }
 
 /// Target CPUs for inter-processor interrupts (IPIs).
@@ -272,10 +389,51 @@ pub fn hotplug_cpu(cpu: cpu_num_t) -> Result<(), Status> {
     Status::ok(status)
 }
 
-/// Unplugs the calling CPU, halting it and taking it offline.
-pub fn unplug_current_cpu() {
-    // SAFETY: FFI call terminates the current CPU.
-    unsafe { cpp_mp_unplug_current_cpu() };
+/// Powers on and starts secondary CPU `cpu_id`.
+///
+/// # Safety
+///
+/// Must be called from a normal thread context with interrupts enabled where memory allocation and
+/// sleeping are permitted, serialized against any other hotplug or unplug operation for `cpu_id`,
+/// and `cpu_id` must be a valid non-boot CPU ID that has been confirmed fully powered off/stopped
+/// (`x86_bringup_aps` allocates bootstrap memory and sleeps; `arm64` `arch_mp_cpu_hotplug`
+/// re-initializes secondary stacks and `arm64_percpu`).
+#[inline]
+pub unsafe fn platform_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller upholds the thread-context, serialized hotplug/unplug, and stopped
+        // secondary CPU preconditions.
+        Status::ok(unsafe { cpp_platform_mp_cpu_hotplug(cpu_id) })
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller upholds the thread-context, serialized hotplug/unplug, and stopped
+        // secondary CPU preconditions.
+        unsafe { crate::arch_rs::arm64::arch_mp_cpu_hotplug(cpu_id) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller upholds the thread-context, serialized hotplug/unplug, and stopped
+        // secondary CPU preconditions.
+        unsafe { crate::arch_rs::riscv64::arch_mp_cpu_hotplug(cpu_id) }
+    }
+}
+
+/// Unplugs the calling CPU, flushing its state and halting it permanently.
+///
+/// # Safety
+///
+/// Must be called on a non-boot CPU's (`curr_cpu_num() != BOOT_CPU_ID`) idle/power thread after
+/// its `IdlePowerThread` state has transitioned to `Offline`, with interrupts disabled
+/// (`ints_disabled()`), while the CPU is still marked active in the scheduler
+/// (`Scheduler::PeekIsActive(curr_cpu_num())` is `true`, before `MigrateUnpinnedThreads` sets
+/// `SetIsActive(false)` and `arch_set_blocking_disallowed(true)`), not inside an `mp_sync_exec`
+/// IPI callback, and with no spinlocks, `OwnedWaitQueue`s, or active `ChainLockTransaction` held.
+pub unsafe fn unplug_current_cpu() -> ! {
+    // SAFETY: Caller upholds the non-boot idle-thread, offline state, interrupt-disabled, and
+    // lock-free preconditions of `mp_unplug_current_cpu`.
+    unsafe { cpp_mp_unplug_current_cpu() }
 }
 
 /// Unplugs CPUs specified by `mask`, waiting up to `deadline` for them to go offline.

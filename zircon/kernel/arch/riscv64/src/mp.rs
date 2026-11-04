@@ -376,15 +376,19 @@ pub extern "C" fn arch_mp_init_percpu() {
 /// Flush CPU state and halt execution on CPU unplug.
 ///
 /// # Safety
-/// `flush_done` must point at a live `MpUnplugEvent` that stays alive until the
-/// unplugging CPU observes the signal. The generic mp layer owns it.
+///
+/// Must be called on the unplugging CPU's idle/power thread with interrupts disabled
+/// (`arch_ints_disabled()`), an initialized current `Thread`, no spinlocks or active
+/// `ChainLockTransaction` held, and a valid pointer `flush_done` to a live `MpUnplugEvent` that
+/// stays alive until the unplugging CPU's waiter observes the signal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
     debug_assert!(super::arch::arch_ints_disabled());
     crate::kernel::thread::preempt_disable();
-    // SAFETY: the caller guarantees `flush_done` points at a live `MpUnplugEvent`;
-    // signalling it is the last thing this CPU does before halting, and
-    // `cpp_platform_halt_cpu` takes no arguments and does not return.
+    // SAFETY: The caller guarantees `flush_done` points at a live `MpUnplugEvent`, the current
+    // `Thread` is initialized, and no spinlocks or active `ChainLockTransaction` are held;
+    // signalling it is the last thing this CPU does before halting, and `cpp_platform_halt_cpu`
+    // takes no arguments and does not return.
     unsafe {
         crate::kernel::mp::unplug_event_signal(flush_done);
         cpp_platform_halt_cpu();
@@ -413,8 +417,14 @@ pub extern "C" fn arch_mp_cpu_unplug(cpu_id: u32) -> Result<(), Status> {
 }
 
 /// Hotplug a secondary CPU.
+///
+/// # Safety
+///
+/// The caller must invoke this from normal thread context after VM initialization with interrupts
+/// enabled, serialize it with every other hotplug and unplug of `cpu_id`, and ensure `cpu_id` is
+/// fully stopped (not still booting and not partway through halting).
 #[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
+pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }

@@ -153,19 +153,6 @@ FFI_ALWAYS_INLINE void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, 
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_scheduler_has_pending_power_work(const Scheduler* sched) {
-  if (IdlePowerThread::PendingPowerWorkPredicate pending_work =
-          percpu::Get(sched->this_cpu()).idle_power_thread.pending_power_work()) {
-    // If the idle power thread is in the (offline, offline) state, CPU hot
-    // plugging attempted to block before restoring the idle power thread.
-    DEBUG_ASSERT(pending_work.current() != IdlePowerThread::State::Offline ||
-                 pending_work.target() != IdlePowerThread::State::Offline);
-    return true;
-  }
-  return false;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_update_runtime_stats(Thread* thread, int32_t state) {
   thread->UpdateRuntimeStats(static_cast<thread_state>(state));
 }
@@ -174,12 +161,6 @@ FFI_ALWAYS_INLINE void cpp_thread_update_runtime_stats(Thread* thread, int32_t s
 FFI_ALWAYS_INLINE int32_t cpp_thread_get_disposition(const Thread* thread)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return static_cast<int32_t>(thread->disposition());
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_scheduler_get_idle_thread(const Scheduler* sched)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &percpu::Get(sched->this_cpu()).idle_power_thread.thread();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

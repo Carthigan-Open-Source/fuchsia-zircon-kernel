@@ -324,6 +324,59 @@ unsafe extern "C" {
     ) -> bool;
     fn cpp_platform_set_oneshot_timer(deadline: i64) -> zx_types::zx_status_t;
     fn cpp_platform_stop_timer();
+    /// Pauses the monotonic clock during system suspend entry.
+    fn cpp_timer_pause_monotonic();
+    /// Resumes the monotonic clock during system suspend exit.
+    fn cpp_timer_unpause_monotonic();
+    /// Returns `true` if the monotonic clock is currently paused.
+    fn cpp_timer_is_monotonic_paused() -> bool;
+}
+
+/// Pauses the monotonic clock during system suspend entry.
+///
+/// Safe to call concurrently with `timer_current_mono_ticks_synchronized`, which will retry its
+/// read of the current ticks if `mono_ticks_modifier` is `ZX_TIME_INFINITE_PAST` (set before the
+/// update) or if it notices that the value changed during its read.
+///
+/// # Safety
+///
+/// The monotonic clock must not currently be paused (`!timer_is_monotonic_paused()`), and there
+/// must be no concurrent calls to [`timer_pause_monotonic`] or [`timer_unpause_monotonic`] across
+/// CPUs.
+#[inline]
+pub unsafe fn timer_pause_monotonic() {
+    // SAFETY: Caller guarantees the monotonic clock is not currently paused and no concurrent
+    // `timer_pause_monotonic` or `timer_unpause_monotonic` calls occur.
+    unsafe { cpp_timer_pause_monotonic() }
+}
+
+/// Resumes the monotonic clock during system suspend exit.
+///
+/// Safe to call concurrently with `timer_current_mono_ticks_synchronized`, which retries its read
+/// if it notices that `mono_ticks_modifier` changed during its read.
+///
+/// # Safety
+///
+/// The monotonic clock must currently be paused (`timer_is_monotonic_paused()`), raw ticks must
+/// not have regressed since the clock was paused, and there must be no concurrent calls to
+/// [`timer_pause_monotonic`] or [`timer_unpause_monotonic`] across CPUs.
+#[inline]
+pub unsafe fn timer_unpause_monotonic() {
+    // SAFETY: Caller guarantees the monotonic clock is currently paused, raw ticks have not
+    // regressed since pause, and no concurrent `timer_pause_monotonic` or
+    // `timer_unpause_monotonic` calls occur.
+    unsafe { cpp_timer_unpause_monotonic() }
+}
+
+/// Returns `true` if the monotonic clock is currently paused.
+///
+/// Performs a `Relaxed` atomic read of `mono_ticks_modifier` intended to be used in diagnostic
+/// assertions; does not synchronize-with anything (establishes no happens-before ordering).
+#[inline]
+pub fn timer_is_monotonic_paused() -> bool {
+    // SAFETY: Performs a relaxed atomic load of `mono_ticks_modifier` with no safety
+    // preconditions.
+    unsafe { cpp_timer_is_monotonic_paused() }
 }
 
 unsafe extern "C" {

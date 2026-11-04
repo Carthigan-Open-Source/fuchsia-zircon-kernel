@@ -49,6 +49,17 @@ impl Default for Diagnostics {
     }
 }
 
+impl Diagnostics {
+    /// Copies `s` into `self.extra` as a NUL-terminated UTF-8 byte string, truncating to fit on a
+    /// UTF-8 character boundary and zeroing any trailing bytes.
+    #[inline]
+    pub fn set_extra(&mut self, s: &str) {
+        let copy_len = s.floor_char_boundary(self.extra.len().saturating_sub(1));
+        self.extra[..copy_len].copy_from_slice(&s.as_bytes()[..copy_len]);
+        self.extra[copy_len..].fill(0);
+    }
+}
+
 zr::static_assert!(size_of::<Diagnostics>() == 48);
 zr::static_assert!(align_of::<Diagnostics>() == 8);
 zr::static_assert!(offset_of!(Diagnostics, enabled) == 0);
@@ -144,7 +155,7 @@ mod lists {
     pub struct ListNodes {
         global_node: DoublyLinkedListNode<WakeEvent>,
         pending_node: DoublyLinkedListNode<WakeEvent>,
-        _pin: PhantomPinned,
+        _pin: core::marker::PhantomData<PhantomPinned>,
     }
 
     impl ListNodes {
@@ -159,7 +170,7 @@ mod lists {
             Self {
                 global_node: DoublyLinkedListNode::new(),
                 pending_node: DoublyLinkedListNode::new(),
-                _pin: PhantomPinned,
+                _pin: core::marker::PhantomData,
             }
         }
 
@@ -653,9 +664,9 @@ impl WakeEvent {
     /// Calls to `trigger` and `acknowledge` must be synchronized by the caller to guarantee that
     /// updates are performed by a single actor at a time.
     pub fn trigger(&self, trigger_time: zx_instant_boot_t) -> WakeResult {
-        let _preempt_disabler = AutoPreemptDisabler::new();
+        let preempt_disabler = AutoPreemptDisabler::new();
         ksync::lock!(let mut pending_guard = PendingListLock::get().lock());
-        self.trigger_locked(pending_guard.as_mut(), trigger_time)
+        self.trigger_locked(&preempt_disabler, pending_guard.as_mut(), trigger_time)
     }
 
     /// Acknowledges a pending wake event, allowing the system to enter suspend when all other
@@ -682,15 +693,16 @@ impl WakeEvent {
     /// atomically `trigger`/`acknowledge` the object. For all other wake source objects in the
     /// system, explicit calls to `trigger` and `acknowledge` are what should be used.
     pub fn strobe(&self, trigger_time: zx_instant_boot_t) -> WakeResult {
-        let _preempt_disabler = AutoPreemptDisabler::new();
+        let preempt_disabler = AutoPreemptDisabler::new();
         ksync::lock!(let mut pending_guard = PendingListLock::get().lock());
-        let result = self.trigger_locked(pending_guard.as_mut(), trigger_time);
+        let result = self.trigger_locked(&preempt_disabler, pending_guard.as_mut(), trigger_time);
         self.acknowledge_locked(pending_guard.as_mut(), trigger_time, AckBehavior::ClearSignaled);
         result
     }
 
     fn trigger_locked(
         &self,
+        _preempt_disabler: &AutoPreemptDisabler,
         mut pending_guard: PendingGuard<'_>,
         trigger_time: zx_instant_boot_t,
     ) -> WakeResult {
@@ -774,7 +786,10 @@ impl WakeEvent {
                 set_blocking_disallowed(was_blocking_disallowed);
             });
 
-            return IdlePowerThread::trigger_system_wake_event();
+            // SAFETY: Interrupts are disabled by `pending_guard` (`ints_disabled()`), preemption is
+            // disabled and the current `Thread` is initialized as witnessed by
+            // `_preempt_disabler`, and `blocking_disallowed()` is set on the calling CPU.
+            return unsafe { IdlePowerThread::trigger_system_wake_event() };
         }
 
         WakeResult::BadState

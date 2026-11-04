@@ -25,7 +25,7 @@ struct IdlePowerThreadTestAccess {
   // Calls SuspendAllActive in System mode, even if the platform does not support
   // platform_suspend_system (unlike SuspendSystem, which would use Cpu mode).
   static zx_instant_boot_t SuspendAllActiveSystemMode(zx_instant_boot_t resume_at) {
-    return IdlePowerThread::SuspendAllActive(resume_at, IdlePowerThread::SuspendMode::System);
+    return rust_idle_power_thread_suspend_all_active_system_mode_for_test(resume_at);
   }
 };
 

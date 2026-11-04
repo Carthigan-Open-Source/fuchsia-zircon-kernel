@@ -189,7 +189,15 @@ fn threadload_callback() {
         "cpu    load sched (cs ylds pmpts)   sysc ints (hw  tmr tmr_cb) ipi (rs  gen)     watts"
     );
     for i in 0..(PerCpu::processor_count() as cpu_num_t) {
-        let idle_power_thread = PerCpu::get(i).idle_power_thread.thread();
+        // Don't display time for inactive cpus, and avoid forming a reference to an unbooted CPU's
+        // `idle_power_thread.thread_` when `kernel.smp.maxcpus` leaves it unconstructed.
+        if !scheduler::peek_is_active(i) {
+            continue;
+        }
+        // SAFETY: `ConstructFirstThread` / `CreateIdleThread` placement-news `thread_` at most once
+        // during boot before CPU `i` can ever be observed active (`Thread::ReviveIdlePowerThread`
+        // during CPU hotplug only mutates interior-mutable fields under `thread->get_lock()`).
+        let idle_power_thread = unsafe { PerCpu::get(i).idle_power_thread.thread() };
         let mut stats = CpuStats::new();
 
         let maybe_idle_time: Option<zx_duration_mono_t> = {

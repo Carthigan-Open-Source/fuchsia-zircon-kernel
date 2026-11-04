@@ -50,6 +50,26 @@ pub enum PowerCpuState {
     ResumePending = 9,
 }
 
+impl TryFrom<u32> for PowerCpuState {
+    type Error = u32;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            x if x == Self::On as u32 => Ok(Self::On),
+            x if x == Self::Off as u32 => Ok(Self::Off),
+            x if x == Self::OnPending as u32 => Ok(Self::OnPending),
+            x if x == Self::Started as u32 => Ok(Self::Started),
+            x if x == Self::Stopped as u32 => Ok(Self::Stopped),
+            x if x == Self::StartPending as u32 => Ok(Self::StartPending),
+            x if x == Self::StopPending as u32 => Ok(Self::StopPending),
+            x if x == Self::Suspended as u32 => Ok(Self::Suspended),
+            x if x == Self::SuspendPending as u32 => Ok(Self::SuspendPending),
+            x if x == Self::ResumePending as u32 => Ok(Self::ResumePending),
+            _ => Err(raw),
+        }
+    }
+}
+
 /// Platform device power operations table.
 #[derive(Copy, Clone, Debug)]
 #[repr(C)]

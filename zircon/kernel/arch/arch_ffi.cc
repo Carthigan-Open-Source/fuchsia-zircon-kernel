@@ -148,5 +148,6 @@ cpp_arch_exception_context_user_synth_data(const arch_exception_context_t* conte
   return context->user_synth_data;
 }
 #endif
+FFI_ALWAYS_INLINE void cpp_arch_enter_idle_state() { ArchIdlePowerThread::EnterIdleState(); }
 
 }  // extern "C"

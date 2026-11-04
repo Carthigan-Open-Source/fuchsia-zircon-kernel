@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::kernel::mp::MpUnplugEvent;
 use crate::kernel::types::VAddr;
 
 /// VM feature bit indicating that execute-only memory (XOM) mappings are supported.
@@ -26,6 +27,10 @@ unsafe extern "C" {
     fn arch_get_hw_breakpoint_count() -> u8;
     fn arch_get_hw_watchpoint_count() -> u8;
     fn arch_address_tagging_features() -> u32;
+    /// Enters the architecture-specific processor idle state.
+    fn cpp_arch_enter_idle_state();
+    /// Flushes architectural CPU state and halts the calling CPU, signaling `flush_done`.
+    fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> !;
 }
 
 /// Arch optimized version of a page zero routine against a page aligned buffer.
@@ -158,4 +163,75 @@ pub fn arch_vm_features() -> u32 {
 pub fn num_spinlocks_held() -> u32 {
     // SAFETY: `cpp_arch_num_spinlocks_held` is a pure query of per-CPU spinlock state.
     unsafe { cpp_arch_num_spinlocks_held() }
+}
+
+/// Enters the architecture-specific processor idle state (`ArchIdlePowerThread::EnterIdleState`).
+///
+/// When called from `IdlePowerThread::run`, the rules are:
+/// 1. Preemption *must* be disabled.
+/// 2. Interrupts *must* be disabled.
+/// 3. Preemption will *not* be re-enabled at any point during [`enter_idle_state`].
+/// 4. Interrupts *may* be re-enabled as needed by the architecture-specific implementation, but
+///    this is not guaranteed to happen. If they are re-enabled, they will be disabled again before
+///    the function returns.
+/// 5. If an implementation needs to re-enable interrupts during its sequence, it will *always* do
+///    so just before falling into the instruction which waits for the interrupt intended to kick
+///    the system out of idle. IOW - if the final entry into the idle-but-waiting-for-irq state
+///    requires that interrupts be re-enabled, the operation can be considered to be "atomic" from
+///    the caller's perspective. The wakeup interrupt will not be missed because of a race.
+///
+/// For callers, the primary takeaway from these rules is that users *must* disable IRQs, but *must
+/// not* rely on interrupts being disabled for the entire time to preserve any of their invariants.
+///
+/// # Safety
+///
+/// Must be called on the calling CPU's idle/power thread with both interrupts and preemption
+/// disabled on the calling CPU.
+#[inline(always)]
+pub unsafe fn enter_idle_state() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled
+        // invariants.
+        unsafe { cpp_arch_enter_idle_state() }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        super::arm64::arch_enter_idle_state()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        super::riscv64::arch_enter_idle_state()
+    }
+}
+
+/// Flushes architectural state on the calling CPU and halts it, signaling `flush_done`.
+///
+/// # Safety
+///
+/// Must be called on the unplugging CPU's idle/power thread with interrupts disabled, an
+/// initialized current `Thread`, no spinlocks or active `ChainLockTransaction` held, and a valid
+/// pointer `flush_done` to an initialized [`MpUnplugEvent`]. Once `flush_done` is signaled inside
+/// this diverging call, the waiting CPU may immediately wake and tear down or reuse the storage
+/// backing `flush_done`, so `flush_done` must not be accessed after signaling.
+#[inline(always)]
+pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
+        // `flush_done` event invariants.
+        unsafe { arch_flush_state_and_halt(flush_done) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
+        // `flush_done` event invariants.
+        unsafe { super::arm64::arch_flush_state_and_halt(flush_done) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
+        // `flush_done` event invariants.
+        unsafe { super::riscv64::arch_flush_state_and_halt(flush_done) }
+    }
 }
