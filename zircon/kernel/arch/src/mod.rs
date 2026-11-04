@@ -49,8 +49,10 @@ assert_arch_signatures!(arm64);
 assert_arch_signatures!(riscv64);
 
 use crate::kernel::percpu::PerCpu;
+use crate::kernel::types::cpu_num_t;
 use zx_status::Status;
 
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     fn cpp_arch_blocking_disallowed() -> bool;
     fn cpp_arch_ints_disabled() -> bool;
@@ -74,6 +76,8 @@ unsafe extern "C" {
         mask: crate::kernel::mp::cpu_mask_t,
         ipi: crate::kernel::mp::MpIpi,
     );
+    #[cfg(not(target_arch = "riscv64"))]
+    fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -206,6 +210,30 @@ pub fn get_curr_percpu() -> &'static PerCpu {
     // `PerCpu` pointer for the calling CPU (initialized during boot before Rust callers run), and
     // all mutable fields of `PerCpu` use interior mutability (`UnsafeCell` / atomics).
     unsafe { cpp_arch_get_curr_percpu() }
+}
+
+/// Setup the high-level percpu struct pointer for `cpu_num`.
+///
+/// # Safety
+///
+/// - `cpu_num` must identify the calling CPU and be less than `SMP_MAX_CPUS` with interrupts
+///   disabled.
+/// - `percpu` must point to a valid, initialized `'static` [`PerCpu`] instance dedicated to
+///   `cpu_num`.
+#[inline]
+pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
+        // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.
+        unsafe { arch_riscv64::mp::arch_setup_percpu(cpu_num, percpu) };
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
+        // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.
+        unsafe { arch_setup_percpu(cpu_num, percpu) };
+    }
 }
 
 /// Copies `len` bytes from user memory at `src` into kernel memory at `dst`.

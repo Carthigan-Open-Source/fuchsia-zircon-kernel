@@ -8,7 +8,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -17,6 +17,7 @@ use idle_power_thread_bindings as bindings;
 use kprint::kprintln;
 use ksync::LockToken;
 use lazy_init::{AtomicCheck, LazyInit};
+use pin_init::PinInit;
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
@@ -56,7 +57,10 @@ use crate::suspend_wakeup_timer::{Callback as SuspendWakeupTimerCallback, Suspen
 use crate::userabi::vdso::VDso;
 use crate::wake_vector::{Diagnostics, WakeEvent, WakeResult};
 
+#[allow(improper_ctypes)]
 unsafe extern "C" {
+    /// Placement-constructs an `IdlePowerThread` in uninitialized storage.
+    fn cpp_idle_power_thread_init(out: *mut MaybeUninit<IdlePowerThread>);
     /// Initializes the global `IdlePowerThread::resume_timer_wake_vector_` singleton.
     fn cpp_resume_timer_wake_vector_init();
     /// Returns a pointer to the `WakeEvent` embedded in `resume_timer_wake_vector_`.
@@ -469,6 +473,24 @@ static_assert!(
 );
 
 impl IdlePowerThread {
+    /// Constructs a default `IdlePowerThread` in place.
+    #[inline]
+    pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
+        zr::pin_init_ffi!(cpp_idle_power_thread_init)
+    }
+
+    /// Initializes `this_cpu` for this [`IdlePowerThread`] instance during per-CPU construction.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once during per-CPU construction before concurrent access to `self`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn set_this_cpu(&self, cpu_num: cpu_num_t) {
+        // SAFETY: Caller guarantees exclusive access during single-threaded per-CPU construction.
+        unsafe { *self.this_cpu.get() = cpu_num };
+    }
+
     /// Returns the CPU number that owns this `IdlePowerThread`.
     #[inline]
     fn cpu_num(&self) -> cpu_num_t {

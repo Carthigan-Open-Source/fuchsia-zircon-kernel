@@ -41,6 +41,8 @@ void rust_resume_timer_wake_vector_get_diagnostics(
     wake_vector::WakeVector::Diagnostics& diagnostics_out);
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_idle_power_thread_init(ffi::Uninitialized<IdlePowerThread>* out);
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_resume_timer_wake_vector_init();
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const wake_vector::WakeEvent* cpp_resume_timer_wake_vector_get_wake_event();

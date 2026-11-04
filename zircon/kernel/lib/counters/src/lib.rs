@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::cell::UnsafeCell;
 use core::cmp::{max, min};
 use core::mem::{offset_of, size_of_val};
 use core::ptr;
@@ -33,7 +34,7 @@ unsafe extern "C" {
     static kcountdesc_end: Descriptor;
     static k_counter_desc_vmo_begin: u8;
     static k_counter_desc_vmo_end: Descriptor;
-    static kcounters_arena: i64;
+    static kcounters_arena: UnsafeCell<i64>;
     static kcounters_arena_end: i64;
     static kcounters_arena_page_end: i64;
 }
@@ -83,6 +84,13 @@ pub struct CounterArena;
 impl CounterArena {
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Returns a pointer to `idx`'s per-CPU counter slice in `kcounters_arena`.
+    pub fn cpu_data(&self, idx: usize) -> *mut i64 {
+        assert!(idx < SMP_MAX_CPUS);
+        UnsafeCell::raw_get(ptr::addr_of!(kcounters_arena))
+            .wrapping_add(idx * CounterDesc::new().size())
     }
 
     pub fn vmo_data(&self) -> &'static [u8] {

@@ -1069,9 +1069,9 @@ class Scheduler {
 };
 
 extern "C" {
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_scheduler_dump(Scheduler* scheduler, bool queue_state_only);
-FFI_ALWAYS_INLINE const void* cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
+void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
+void cpp_scheduler_dump(Scheduler* scheduler, bool queue_state_only);
+const void* cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
 void cpp_current_mono_time_and_boot_ticks(Scheduler::SchedMonoTimeAndBootTicks* out);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_status_t cpp_scheduler_update_power_level(

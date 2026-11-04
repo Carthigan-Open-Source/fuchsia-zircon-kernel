@@ -20,9 +20,7 @@ pub use crate::kernel::cpu_search_set::CpuSearchSet;
 pub use crate::kernel::scheduler::Scheduler;
 
 #[cfg(with_lock_dep)]
-/// An opaque type representing the C++ `lockdep::ThreadLockState` class.
-#[repr(transparent)]
-pub struct ThreadLockState(pub bindings::lockdep_ThreadLockState);
+pub use crate::lockdep_rs::ThreadLockState;
 
 /// Type alias for `guest_stats`.
 pub use crate::kernel::stats::GuestStats;

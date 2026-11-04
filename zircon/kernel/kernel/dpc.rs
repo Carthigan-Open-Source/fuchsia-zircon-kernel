@@ -377,7 +377,7 @@ zr::static_assert!(offset_of!(DpcRunner, queue_general) == 8);
 zr::static_assert!(offset_of!(DpcRunner, queue_low_latency) == 104);
 
 impl DpcRunner {
-    fn new() -> impl PinInit<Self, core::convert::Infallible> {
+    pub fn new() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             lock: KMutex::new(PhantomMutex),
             cpu: INVALID_CPU.into(),

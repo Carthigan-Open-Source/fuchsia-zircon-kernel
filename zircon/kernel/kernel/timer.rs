@@ -767,7 +767,9 @@ static_assert!(size_of::<TimerQueue>() == 32);
 static_assert!(align_of::<TimerQueue>() == 8);
 
 impl TimerQueue {
-    fn init() -> impl PinInit<Self, core::convert::Infallible> {
+    /// Constructs a new empty `TimerQueue` in place.
+    #[inline]
+    pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             monotonic_timer_list <- kcell_init(TimerList::new()),
             boot_timer_list <- kcell_init(TimerList::new()),

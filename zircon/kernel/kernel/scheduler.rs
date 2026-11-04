@@ -2332,6 +2332,7 @@ unsafe extern "C" {
         sched: *const Scheduler,
     ) -> SchedProcessingRate;
     fn cpp_scheduler_power_state_has_preceding_target_power_level(sched: *const Scheduler) -> bool;
+    fn cpp_scheduler_init(out: *mut MaybeUninit<Scheduler>);
     fn cpp_scheduler_power_state_find_active_power_level_for_rate(
         sched: *const Scheduler,
         processing_rate: SchedProcessingRate,
@@ -5033,6 +5034,42 @@ impl Scheduler {
             (*state).exported_clamped_total_utilization.store(clamped_total.raw_value());
 
             self.processing_rate_should_change()
+        }
+    }
+
+    /// Constructs a default `Scheduler` instance in place.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        zr::pin_init_ffi!(cpp_scheduler_init)
+    }
+
+    /// Sets the logical CPU number associated with this `Scheduler` instance during construction.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called once during per-CPU construction before concurrent access to `self`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn set_this_cpu(&self, this_cpu: CpuNum) {
+        // SAFETY: Caller guarantees exclusive access during per-CPU construction.
+        unsafe {
+            (*self.state.get()).this_cpu = this_cpu;
+        }
+    }
+
+    /// Sets the cluster index associated with this `Scheduler` instance during secondary CPU init.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called during single-threaded early boot initialization before concurrent
+    /// access to `self`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn set_cluster(&self, cluster: usize) {
+        // SAFETY: Caller guarantees exclusive single-threaded boot access to `self.state`.
+        unsafe {
+            (*self.state.get()).cluster = cluster;
         }
     }
 

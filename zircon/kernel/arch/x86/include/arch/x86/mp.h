@@ -198,7 +198,7 @@ extern "C" void x86_secondary_entry(ktl::atomic<unsigned int>* aps_still_booting
 extern "C" void x86_force_halt_all_but_local_and_bsp();
 
 // Setup the high-level percpu struct pointer for |cpu_num|.
-void arch_setup_percpu(cpu_num_t cpu_num, percpu* percpu);
+extern "C" void arch_setup_percpu(cpu_num_t cpu_num, percpu* percpu);
 
 inline void arch_set_restricted_flag(bool restricted) {
   WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);

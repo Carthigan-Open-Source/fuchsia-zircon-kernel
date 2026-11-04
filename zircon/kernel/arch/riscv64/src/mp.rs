@@ -216,17 +216,28 @@ pub extern "C" fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_
 }
 
 /// Associate the high-level percpu structure with a CPU.
+///
 /// # Safety
-/// Caller guarantees valid percpu pointer.
+///
+/// - `cpu_num` must identify the calling CPU and be less than [`SMP_MAX_CPUS`].
+/// - `percpu` must point to a valid, initialized `'static` [`crate::kernel::percpu::PerCpu`]
+///   instance dedicated to `cpu_num`.
+/// - Interrupts must be disabled on `cpu_num` so no concurrent access to
+///   `RISCV64_PERCPU_ARRAY[cpu_num].high_level_percpu` occurs.
+#[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut core::ffi::c_void) {
+pub unsafe extern "C" fn arch_setup_percpu(
+    cpu_num: cpu_num_t,
+    percpu: *mut crate::kernel::percpu::PerCpu,
+) {
     let cpu_idx = cpu_num as usize;
-    if cpu_idx < SMP_MAX_CPUS {
-        // SAFETY: Only written during early CPU init sequentially, array bounds guaranteed by SMP_MAX_CPUS check.
-        // The pointer validity for `percpu` is deferred to the caller per the function's Safety docs.
-        unsafe {
-            RISCV64_PERCPU_ARRAY[cpu_idx].high_level_percpu = percpu as *mut _;
-        }
+    assert!(cpu_idx < SMP_MAX_CPUS);
+    // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, the caller upholds `percpu`
+    // validity and exclusive access with interrupts disabled on `cpu_num`, and `PerCpu` is
+    // `#[repr(C)]` layout-verified identical to C++ `struct percpu`.
+    unsafe {
+        RISCV64_PERCPU_ARRAY[cpu_idx].high_level_percpu =
+            percpu.cast::<riscv64_mp_bindings::percpu>();
     }
 }
 
