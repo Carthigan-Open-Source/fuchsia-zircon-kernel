@@ -8,6 +8,7 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_H_
 
+#include <lib/lazy_init/lazy_init.h>
 #include <lib/memalloc/range.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
@@ -20,13 +21,24 @@
 // global PmmNode.
 class Pmm {
  public:
-  // Retrieve the global PmmNode.
-  static PmmNode& Node() { return node_; }
+  // Retrieve the global PmmNode. Must not be called before InitHook() has run.
+  static PmmNode& Node() { return node_.Get(); }
+
+  // Constructs the global PmmNode. This should only be called from the LK init hook in pmm.cc,
+  // which runs just before platform_early_init(), the earliest point at which the PmmNode is used.
+  static void InitHook(uint level);
 
  private:
-  // Note: This is referenced directly from Rust and changing the name of this or the class will
-  // result in a link error.
-  static PmmNode node_;
+  // The global PmmNode is explicitly constructed by InitHook() rather than by a global constructor.
+  //
+  // Note: This is referenced directly from Rust as a `PmmNode` and changing the name of this or the
+  // class will result in a link error. This relies on the LazyInit having no state of its own, such
+  // that the PmmNode is at the start of it.
+  using NodeStorage =
+      lazy_init::LazyInit<PmmNode, lazy_init::CheckType::None, lazy_init::Destructor::Disabled>;
+  static_assert(sizeof(NodeStorage) == sizeof(PmmNode));
+  static_assert(alignof(NodeStorage) == alignof(PmmNode));
+  static NodeStorage node_;
 };
 
 // The following functions are implemented in Rust (see pmm.rs).

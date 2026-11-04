@@ -9,6 +9,7 @@
 
 #include <lib/ktrace.h>
 
+#include <lk/init.h>
 #include <vm/compression.h>
 #include <vm/pmm_node.h>
 #include <vm/vm.h>
@@ -16,7 +17,17 @@
 #include <ktl/enforce.h>
 
 // The (currently) one and only pmm node
-PmmNode Pmm::node_;
+Pmm::NodeStorage Pmm::node_;
+
+void Pmm::InitHook(uint level) {
+  PmmNode& node = node_.Initialize();
+  // Rust accesses node_ directly as a PmmNode, so double check it is at the start of the storage.
+  DEBUG_ASSERT(reinterpret_cast<uintptr_t>(&node) == reinterpret_cast<uintptr_t>(&node_));
+}
+
+// The earliest use of the PmmNode is by platform_early_init(), which initializes the PMM checker
+// and then the PMM itself, so construct the PmmNode just before that.
+LK_INIT_HOOK(pmm_node, Pmm::InitHook, LK_INIT_LEVEL_PLATFORM_EARLY - 1)
 
 zx_status_t pmm_alloc_page(uint alloc_flags, vm_page_t** page) {
   VM_KTRACE_DURATION(3, "pmm_alloc_page", ("count", 1), ("alloc_flags", alloc_flags));

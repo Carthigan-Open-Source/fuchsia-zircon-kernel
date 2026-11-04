@@ -33,7 +33,8 @@ define_kcounter!(BOOT_MEMORY_BYTES, "boot.memory.post_init_free_bytes", Sum);
 // this is okay.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    // C++ name mangled form of `PmmNode Pmm::node_`
+    // C++ name mangled form of `Pmm::node_`, a `LazyInit<PmmNode>` that has no state beyond the
+    // `PmmNode` itself, and so can be accessed directly as one.
     #[link_name = "_ZN3Pmm5node_E"]
     static PMM_NODE: PmmNode;
 }
@@ -181,8 +182,9 @@ pub fn evictor() -> &'static Evictor {
 /// Returns a reference to the global `PmmNode` instance.
 #[inline]
 pub fn node() -> &'static PmmNode {
-    // SAFETY: `PMM_NODE` is the static `Pmm::node_` singleton initialized at boot and valid for
-    // the lifetime of the kernel.
+    // SAFETY: `PMM_NODE` is the static `Pmm::node_` singleton, which is constructed by an init
+    // hook before its first use in `platform_early_init` and is valid for the lifetime of the
+    // kernel.
     unsafe { &PMM_NODE }
 }
 
