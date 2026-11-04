@@ -188,7 +188,7 @@
   "include/zircon/syscalls/debug.h": "f0929efe0fafdad03359f958d24f9602",
   "include/zircon/syscalls/exception.h": "7ea1cc5acbd768ed5f6aa04e26fb0cbf",
   "include/zircon/syscalls/gen/cdecls-next.inc": "81d2af05fc936c76d3a505f118ad885d",
-  "include/zircon/syscalls/gen/cdecls.inc": "6b65bcf2a11365267fa6c1ea53c2fe21",
+  "include/zircon/syscalls/gen/cdecls.inc": "9f927c6aa5c5aa45640753afb4be8658",
   "include/zircon/syscalls/gen/testonly-cdecls.inc": "e61e89c078db5a55951d977e61147135",
   "include/zircon/syscalls/hypervisor.h": "adf1df65f07e47c726ac26c40589a6b2",
   "include/zircon/syscalls/iob.h": "7c5ebf9caa6164398533ea56939339d0",
