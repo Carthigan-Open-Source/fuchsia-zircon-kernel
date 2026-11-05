@@ -9,7 +9,6 @@ import("//build/fidl/toolchain.gni")
 import("//build/zircon/c_utils.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("//zircon/kernel/params.gni")
 
 _vdso_code_rs = get_label_info(":anything($default_toolchain)",
                                "target_gen_dir") + "/vdso-code.rs"
@@ -17,7 +16,7 @@ _rebased_vdso_code_rs = rebase_path(_vdso_code_rs, root_build_dir)
 
 static_library("userabi") {
   public_deps = [ ":headers" ]
-  if (is_kernel && !kernel_no_userabi) {
+  if (is_kernel) {
     sources = [ "userabi_ffi.cc" ]
     deps = [
       ":userabi-rs",

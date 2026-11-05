@@ -783,7 +783,7 @@ impl VDso {
         // initialized `VDso` fields are visible when `instance` is non-null.
         let instance = INSTANCE.load(Ordering::Acquire);
         if instance.is_null() {
-            // No vDSO has been created yet (or ever, with userabi disabled).
+            // No vDSO has been created yet.
             core::hint::cold_path();
             return false;
         }

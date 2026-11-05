@@ -9,7 +9,6 @@ import("//build/rust/config.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/c_utils.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("//zircon/kernel/params.gni")
 import("//zircon/kernel/phys/kernel_elf_binary.gni")
 
 _kernel_executable_deps = [
@@ -17,10 +16,9 @@ _kernel_executable_deps = [
   "//zircon/kernel/lib/ksync:ksync-rs",
   "//zircon/kernel/lib/syscalls:syscalls-rs",
 
-  # main.rs always compiles lib/userabi (even with kernel_no_userabi, where
-  # the C++ VM code still calls the rust_vdso_* entry points), and its
-  # public_configs (VDSO_CODE_PATH, VDSO_MAX_PAGE_SIZE) must reach the kernel
-  # crate, which needs a public_deps path from here.
+  # main.rs always compiles lib/userabi, and its public_configs
+  # (VDSO_CODE_PATH, VDSO_MAX_PAGE_SIZE) must reach the kernel crate, which
+  # needs a public_deps path from here.
   "//zircon/kernel/lib/userabi:userabi-rs",
   "//zircon/kernel/top",
 ]

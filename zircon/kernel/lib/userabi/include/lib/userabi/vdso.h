@@ -28,8 +28,7 @@ __END_CDECLS
 
 class VDso {
  public:
-  // This returns false if no vDSO has been created (as is always the case with userabi
-  // disabled).
+  // This returns false if no vDSO has been created.
   static bool vmo_is_vdso(const VmObject& vmo) { return rust_vdso_vmo_is_vdso(&vmo); }
 
   // This returns false if |vmo| is null.
