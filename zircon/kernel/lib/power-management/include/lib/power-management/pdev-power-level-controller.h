@@ -106,6 +106,11 @@ class PDevPowerLevelController final : public PowerLevelController {
   const RustPDevPowerLevelController* const inner_;
 };
 
+#ifdef _KERNEL
+extern "C" zx_status_t cpp_pdev_power_level_controller_get(
+    uint32_t domain_id, power_management::PowerLevelController** out_controller);
+#endif
+
 #ifdef UNITTESTS_ENABLED
 extern "C" {
 void cpp_save_and_clear_power_domains_for_test();

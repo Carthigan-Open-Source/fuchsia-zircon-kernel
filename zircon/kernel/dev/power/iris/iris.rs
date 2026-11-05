@@ -537,7 +537,10 @@ pub unsafe extern "C" fn iris_power_init(
         },
     ];
 
-    if let Err(status) = power_management_register_domains(&domain_configs) {
+    // SAFETY: Each `PowerDomainConfigFfi` in `domain_configs` points to a valid local slice of
+    // `ProcessorPowerLevelFfi` entries whose `diagnostic_name` pointers come from NUL-terminated
+    // string literals.
+    if let Err(status) = unsafe { power_management_register_domains(&domain_configs) } {
         dprintf!(CRITICAL, "POWER: Failed to register iris power domains: {}\n", status.into_raw());
         return;
     }

@@ -68,6 +68,14 @@ unsafe extern "C" {
     /// `domain` must alias a live, initialized C++ `power_management::PowerDomain`.
     pub fn cpp_power_domain_scheduler_control_enabled(domain: &PowerDomain) -> bool;
 
+    /// Sets whether scheduler control is enabled for `domain`
+    /// (`PowerDomain::SetSchedulerControlEnabled`).
+    ///
+    /// # Safety
+    ///
+    /// `domain` must alias a live, initialized C++ `power_management::PowerDomain`.
+    pub fn cpp_power_domain_set_scheduler_control_enabled(domain: &PowerDomain, enabled: bool);
+
     /// Returns a reference to `domain->total_normalized_utilization_`.
     ///
     /// # Safety
@@ -105,6 +113,31 @@ unsafe extern "C" {
         domain_id: u32,
         out_level: &mut u64,
     ) -> zx_status_t;
+
+    /// Allocates and constructs a `PowerDomain` (`fbl::MakeRefCountedChecked<PowerDomain>`),
+    /// adopting ownership of `controller` via `fbl::ImportFromRawPtr` and returning a raw pointer
+    /// exported via `fbl::ExportToRawPtr` (or null on allocation failure).
+    ///
+    /// # Safety
+    ///
+    /// `model` must reference a valid initialized `EnergyModel`, and `controller` must be a raw
+    /// pointer exported via `fbl::ExportToRawPtr`.
+    #[cfg(not(feature = "userspace"))]
+    #[expect(improper_ctypes)]
+    pub fn cpp_power_domain_create(
+        domain_id: u32,
+        cpu_mask: u64,
+        model: &mut EnergyModel,
+        controller: *mut CppPowerLevelController,
+    ) -> *const PowerDomain;
+
+    /// Forwards `domain_set` to `Scheduler::SetPowerDomainSet`.
+    ///
+    /// # Safety
+    ///
+    /// `domain_set` must reference a valid initialized `PowerDomainSet`.
+    #[cfg(not(feature = "userspace"))]
+    pub fn cpp_power_management_set_power_domain_set(domain_set: &mut PowerDomainSet);
 }
 
 /// FFI entry point for [`PowerLevel::to_processing_rate`].

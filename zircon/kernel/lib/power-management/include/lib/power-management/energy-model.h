@@ -41,32 +41,6 @@ constexpr cpu_mask_t cpu_num_to_mask(uint64_t num) { return cpu_mask_t{1} << num
 #include <fbl/ref_ptr.h>
 #include <fbl/vector.h>
 
-__BEGIN_CDECLS
-
-struct processor_power_level_ffi {
-  uint32_t options;
-  uint64_t processing_rate;
-  uint64_t power_coefficient_nw;
-  uint32_t control_interface;  // 0 = kArmWfi, 1 = kCpuDriver
-  uint64_t control_argument;
-  const char* diagnostic_name;
-};
-
-struct power_domain_config_ffi {
-  uint32_t domain_id;
-  uint64_t cpu_mask;
-  const processor_power_level_ffi* levels;
-  size_t level_count;
-};
-
-static_assert(sizeof(processor_power_level_ffi) == 48, "processor_power_level_ffi size mismatch");
-static_assert(alignof(processor_power_level_ffi) == 8, "processor_power_level_ffi align mismatch");
-
-static_assert(sizeof(power_domain_config_ffi) == 32, "power_domain_config_ffi size mismatch");
-static_assert(alignof(power_domain_config_ffi) == 8, "power_domain_config_ffi align mismatch");
-
-__END_CDECLS
-
 namespace power_management {
 
 // forward declarations.
@@ -183,6 +157,26 @@ power_management::Utilization rust_power_domain_set_lookup_total_normalized_util
     const power_management::PowerDomainSet* set, uint32_t cpu_num);
 size_t rust_power_domain_set_count(const power_management::PowerDomainSet* set);
 bool rust_power_domain_set_is_empty(const power_management::PowerDomainSet* set);
+
+void cpp_power_domain_recycle(power_management::PowerDomain* ptr);
+uint32_t cpp_power_domain_id(const power_management::PowerDomain* domain);
+uint64_t cpp_power_domain_cpus(const power_management::PowerDomain* domain);
+const power_management::EnergyModel* cpp_power_domain_model(
+    const power_management::PowerDomain* domain);
+const power_management::PowerLevelController* cpp_power_domain_controller(
+    const power_management::PowerDomain* domain);
+bool cpp_power_domain_scheduler_control_enabled(const power_management::PowerDomain* domain);
+void cpp_power_domain_set_scheduler_control_enabled(const power_management::PowerDomain* domain,
+                                                    bool enabled);
+const std::atomic<int64_t>* cpp_power_domain_total_normalized_utilization_ptr(
+    const power_management::PowerDomain* domain);
+
+#ifdef _KERNEL
+power_management::PowerDomain* cpp_power_domain_create(
+    uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model,
+    power_management::PowerLevelController* controller);
+void cpp_power_management_set_power_domain_set(power_management::PowerDomainSet* domain_set);
+#endif
 
 }  // extern "C"
 
@@ -531,13 +525,6 @@ class EnergyModel {
   }
 };
 
-}  // namespace power_management
-
-extern "C" const std::atomic<int64_t>* cpp_power_domain_total_normalized_utilization_ptr(
-    const power_management::PowerDomain* domain);
-
-namespace power_management {
-
 // PowerDomain establishes the relationship between a set of CPUs, the energy
 // model that describes their characteristics, and the power level controller
 // responsible for changing the active power levels for the set of CPUs.
@@ -587,7 +574,7 @@ class PowerDomain : public fbl::RefCounted<PowerDomain> {
 
   // Sets whether the kernel scheduler should send power level update requests through the control
   // interface. When set to false, the scheduler must not send requests to avoid confusing tests.
-  void SetSchedulerControlEnabled(bool enabled) {
+  void SetSchedulerControlEnabled(bool enabled) const {
     scheduler_control_enabled_.store(enabled, std::memory_order_relaxed);
   }
 
@@ -606,7 +593,7 @@ class PowerDomain : public fbl::RefCounted<PowerDomain> {
 
   const fbl::RefPtr<PowerLevelController> controller_ = nullptr;
 
-  std::atomic<bool> scheduler_control_enabled_ = false;
+  mutable std::atomic<bool> scheduler_control_enabled_ = false;
 };
 
 // Maintains an array of ref pointers to the power domains in the system. This is used for both the
@@ -643,12 +630,6 @@ class PowerDomainSet {
       std::initializer_list<fbl::RefPtr<PowerDomain>> domains) {
     return Create(std::span<const fbl::RefPtr<PowerDomain>>{domains.begin(), domains.size()});
   }
-
-  // Creates a PowerDomainSet from a span of FFI domain configurations.
-  // Validates domain configs, determines system-wide peak rate normalization,
-  // creates an EnergyModel for each domain, binds to the corresponding
-  // PDevPowerLevelController, and constructs the PowerDomain instances.
-  static zx::result<PowerDomainSet> Create(std::span<const power_domain_config_ffi> domain_configs);
 
   // Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
   static PowerDomainSet CreateForTest(const fbl::RefPtr<PowerDomain>& domain) {
@@ -731,34 +712,5 @@ class PowerDomainSet {
 };
 
 }  // namespace power_management
-
-__BEGIN_CDECLS
-
-zx_status_t cpp_power_management_register_domains(const power_domain_config_ffi* domains,
-                                                  size_t domain_count);
-
-zx_status_t cpp_power_management_set_rate_limits(uint64_t cpu_mask, uint64_t min_rate,
-                                                 uint64_t max_rate);
-
-bool cpp_power_management_boot_boost_enabled();
-
-void cpp_power_domain_recycle(power_management::PowerDomain* ptr);
-uint32_t cpp_power_domain_id(const power_management::PowerDomain* domain);
-uint64_t cpp_power_domain_cpus(const power_management::PowerDomain* domain);
-const power_management::EnergyModel* cpp_power_domain_model(
-    const power_management::PowerDomain* domain);
-const power_management::PowerLevelController* cpp_power_domain_controller(
-    const power_management::PowerDomain* domain);
-bool cpp_power_domain_scheduler_control_enabled(const power_management::PowerDomain* domain);
-
-bool cpp_power_level_controller_is_serving(
-    const power_management::PowerLevelController* controller);
-power_management::ControlInterface cpp_power_level_controller_control_interface(
-    const power_management::PowerLevelController* controller);
-zx_status_t cpp_power_level_controller_get_current_power_level(
-    const power_management::PowerLevelController* controller, uint32_t domain_id,
-    uint64_t* out_level);
-
-__END_CDECLS
 
 #endif  // ZIRCON_KERNEL_LIB_POWER_MANAGEMENT_INCLUDE_LIB_POWER_MANAGEMENT_ENERGY_MODEL_H_
