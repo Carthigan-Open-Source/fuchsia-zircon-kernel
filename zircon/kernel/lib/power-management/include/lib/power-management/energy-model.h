@@ -21,14 +21,17 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
 
 #ifdef _KERNEL
 #include <kernel/cpu.h>
+#include <kernel/ffi.h>
 #else
 using cpu_mask_t = uint64_t;
 constexpr cpu_mask_t cpu_num_to_mask(uint64_t num) { return cpu_mask_t{1} << num; }
@@ -69,6 +72,7 @@ namespace power_management {
 // forward declarations.
 class EnergyModel;
 class PowerLevel;
+class PowerLevelTransition;
 
 struct ProcessorPowerLevel {
   uint64_t options;
@@ -95,7 +99,14 @@ struct ProcessorPowerLevelTransition {
   uint8_t to;
 };
 
-constexpr uint64_t kPowerLevelOptionsDomainIndependent = 1u << 0;
+static_assert(sizeof(ProcessorPowerLevelTransition) == 24);
+static_assert(alignof(ProcessorPowerLevelTransition) == 8);
+static_assert(offsetof(ProcessorPowerLevelTransition, latency) == 0);
+static_assert(offsetof(ProcessorPowerLevelTransition, energy_nj) == 8);
+static_assert(offsetof(ProcessorPowerLevelTransition, from) == 16);
+static_assert(offsetof(ProcessorPowerLevelTransition, to) == 17);
+
+constexpr uint64_t kPowerLevelOptionsDomainIndependent = 1ull << 0u;
 
 }  // namespace power_management
 
@@ -113,6 +124,39 @@ uint64_t rust_power_level_from_processing_rate(power_management::ProcessingRate 
 void rust_power_level_init(power_management::PowerLevel* out_level, uint8_t level_index,
                            const power_management::ProcessorPowerLevel& level,
                            uint64_t max_processing_rate);
+
+void rust_energy_model_init(power_management::EnergyModel* model);
+void rust_energy_model_move(power_management::EnergyModel* dst, power_management::EnergyModel* src);
+void rust_energy_model_move_assign(power_management::EnergyModel* dst,
+                                   power_management::EnergyModel* src);
+void rust_energy_model_destroy(power_management::EnergyModel* model);
+zx_status_t rust_energy_model_create(
+    const power_management::ProcessorPowerLevel* levels, size_t level_count,
+    const power_management::ProcessorPowerLevelTransition* transitions, size_t transition_count,
+    uint64_t max_processing_rate, power_management::EnergyModel& out_model);
+uint64_t rust_energy_model_max_processing_rate_scale(const power_management::EnergyModel* model);
+power_management::ProcessingRate rust_energy_model_to_processing_rate(
+    const power_management::EnergyModel* model, uint64_t processing_rate);
+uint64_t rust_energy_model_from_processing_rate(const power_management::EnergyModel* model,
+                                                power_management::ProcessingRate processing_rate);
+const power_management::PowerLevel* rust_energy_model_levels(
+    const power_management::EnergyModel* model, size_t* out_len);
+size_t rust_energy_model_idle_power_levels(const power_management::EnergyModel* model);
+bool rust_energy_model_max_idle_power_level(const power_management::EnergyModel* model,
+                                            uint8_t* out);
+bool rust_energy_model_max_idle_power_coefficient_nw(const power_management::EnergyModel* model,
+                                                     uint64_t* out);
+bool rust_energy_model_max_idle_power_level_interface(const power_management::EnergyModel* model,
+                                                      power_management::ControlInterface* out);
+power_management::ProcessingRate rust_energy_model_max_processing_rate(
+    const power_management::EnergyModel* model);
+const power_management::PowerLevelTransition* rust_energy_model_transitions(
+    const power_management::EnergyModel* model, size_t* out_len);
+bool rust_energy_model_find_power_level(const power_management::EnergyModel* model,
+                                        uint64_t interface_id, uint64_t control_argument,
+                                        uint8_t* out_level);
+const power_management::PowerLevel* rust_energy_model_find_active_power_level_for_rate(
+    const power_management::EnergyModel* model, power_management::ProcessingRate processing_rate);
 
 }  // extern "C"
 
@@ -277,6 +321,13 @@ class PowerLevelTransition {
 
   // Amount of energy consumed to perform the transition.
   uint64_t energy_cost_nj_ = std::numeric_limits<uint64_t>::max();
+
+  static void CheckLayout() {
+    static_assert(sizeof(PowerLevelTransition) == 16);
+    static_assert(alignof(PowerLevelTransition) == 8);
+    static_assert(offsetof(PowerLevelTransition, latency_) == 0);
+    static_assert(offsetof(PowerLevelTransition, energy_cost_nj_) == 8);
+  }
 };
 
 // Represents a view of the `zx_processor_power_level_transition_t` array as
@@ -319,21 +370,42 @@ struct TransitionMatrix {
 // count to detect stale values derived from the previous energy model.
 class EnergyModel {
  public:
+  static constexpr size_t kStorageSize = 88;
+
   static zx::result<EnergyModel> Create(std::span<const ProcessorPowerLevel> levels,
                                         std::span<const ProcessorPowerLevelTransition> transitions,
-                                        uint64_t max_processing_rate = 0);
+                                        uint64_t max_processing_rate = 0) {
+    EnergyModel model;
+    const zx_status_t status =
+        rust_energy_model_create(levels.data(), levels.size(), transitions.data(),
+                                 transitions.size(), max_processing_rate, model);
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(std::move(model));
+  }
 
-  EnergyModel() = default;
+  EnergyModel() { rust_energy_model_init(this); }
   EnergyModel(const EnergyModel&) = delete;
-  EnergyModel(EnergyModel&&) = default;
+  EnergyModel& operator=(const EnergyModel&) = delete;
+  EnergyModel(EnergyModel&& other) noexcept { rust_energy_model_move(this, &other); }
+  EnergyModel& operator=(EnergyModel&& other) noexcept {
+    if (this != &other) {
+      rust_energy_model_move_assign(this, &other);
+    }
+    return *this;
+  }
+  ~EnergyModel() { rust_energy_model_destroy(this); }
 
   // Scale used to normalize raw integer rates into fixed-point ProcessingRate.
-  constexpr uint64_t max_processing_rate_scale() const { return max_processing_rate_scale_; }
+  uint64_t max_processing_rate_scale() const {
+    return rust_energy_model_max_processing_rate_scale(this);
+  }
   ProcessingRate ToProcessingRate(uint64_t processing_rate) const {
-    return PowerLevel::ToProcessingRate(processing_rate, max_processing_rate_scale_);
+    return rust_energy_model_to_processing_rate(this, processing_rate);
   }
   uint64_t FromProcessingRate(ProcessingRate processing_rate) const {
-    return PowerLevel::FromProcessingRate(processing_rate, max_processing_rate_scale_);
+    return rust_energy_model_from_processing_rate(this, processing_rate);
   }
 
   // All power levels described in the model, sorted by processing power and energy consumption.
@@ -341,20 +413,26 @@ class EnergyModel {
   // (1) The processing rate of power level i is less or equal than the processing rate of power
   // level j, where i <= j.
   //
-  // (2) The energy cost of power level i is less or equal than the processing rate of power level
-  // j, where i <= j.
-  constexpr std::span<const PowerLevel> levels() const { return power_levels_; }
+  // (2) The processing rate of power level i is equal to the processing rate of power level j and
+  // the energy cost of power level i is less than or equal to the energy cost of power level j,
+  // where i <= j.
+  std::span<const PowerLevel> levels() const {
+    size_t len = 0;
+    const PowerLevel* data = rust_energy_model_levels(this, &len);
+    return {data, len};
+  }
 
   // Following the same rules as `levels()` but returns only the set of power levels whose type is
   // `PowerLevel::Type::kIdle`. This set may be empty.
-  constexpr std::span<const PowerLevel> idle_levels() const {
-    return levels().subspan(0, idle_power_levels_);
+  std::span<const PowerLevel> idle_levels() const {
+    return levels().subspan(0, rust_energy_model_idle_power_levels(this));
   }
 
   // Returns the idle power level with the maximum power consumption.
-  constexpr std::optional<uint8_t> max_idle_power_level() const {
-    if (idle_power_levels_ > 0) {
-      return idle_power_levels_ - 1;
+  std::optional<uint8_t> max_idle_power_level() const {
+    uint8_t level = 0;
+    if (rust_energy_model_max_idle_power_level(this, &level)) {
+      return level;
     }
     return std::nullopt;
   }
@@ -362,62 +440,69 @@ class EnergyModel {
   // Returns the power coefficient of the idle power level with the maximum power consumption. This
   // idle power level typically corresponds to clock gating, such that the power consumption is
   // almost entirely leakage power loss.
-  constexpr std::optional<uint64_t> max_idle_power_coefficient_nw() const {
-    if (idle_power_levels_ > 0) {
-      return power_levels_[idle_power_levels_ - 1].power_coefficient_nw();
+  std::optional<uint64_t> max_idle_power_coefficient_nw() const {
+    uint64_t coeff = 0;
+    if (rust_energy_model_max_idle_power_coefficient_nw(this, &coeff)) {
+      return coeff;
     }
     return std::nullopt;
   }
 
   // Returns the control interface of the idle power level with the maximum power consumption.
-  constexpr std::optional<ControlInterface> max_idle_power_level_interface() const {
-    if (idle_power_levels_ > 0) {
-      return power_levels_[idle_power_levels_ - 1].control();
+  std::optional<ControlInterface> max_idle_power_level_interface() const {
+    ControlInterface iface{};
+    if (rust_energy_model_max_idle_power_level_interface(this, &iface)) {
+      return iface;
     }
     return std::nullopt;
   }
 
   // Returns the processing rate of the fastest power level.
-  constexpr ProcessingRate max_processing_rate() const {
-    return levels().size() > 0 ? levels().back().processing_rate() : ProcessingRate{0};
-  }
+  ProcessingRate max_processing_rate() const { return rust_energy_model_max_processing_rate(this); }
 
   // Following the same rules as `levels()` but returns only the set of power levels whose type is
   // `PowerLevel::Type::kActive`. This set may be empty.
-  constexpr std::span<const PowerLevel> active_levels() const {
-    return levels().subspan(idle_power_levels_);
+  std::span<const PowerLevel> active_levels() const {
+    return levels().subspan(rust_energy_model_idle_power_levels(this));
   }
 
   // Returns a transition matrix, where the entry <i,j> represents the transition costs for
   // transitioning from i to j.
   TransitionMatrix transitions() const {
-    return TransitionMatrix(transitions_, power_levels_.size());
+    size_t len = 0;
+    const PowerLevelTransition* data = rust_energy_model_transitions(this, &len);
+    return TransitionMatrix({data, len}, levels().size());
   }
 
   std::optional<uint8_t> FindPowerLevel(ControlInterface interface_id,
-                                        uint64_t control_argument) const;
+                                        uint64_t control_argument) const {
+    uint8_t level = 0;
+    if (rust_energy_model_find_power_level(this, static_cast<uint64_t>(interface_id),
+                                           control_argument, &level)) {
+      return level;
+    }
+    return std::nullopt;
+  }
 
   // Returns the lowest active power level that is compatible with (i.e. has a
   // processing rate greater or equal to) the given processing rate. However, to
   // simplify power calculations, the maximum active power level is returned if
   // the given rate exceeds the maximum processing rate for the power domain.
-  const PowerLevel* FindActivePowerLevelForRate(ProcessingRate processing_rate) const;
+  const PowerLevel* FindActivePowerLevelForRate(ProcessingRate processing_rate) const {
+    return rust_energy_model_find_active_power_level_for_rate(this, processing_rate);
+  }
 
  private:
-  EnergyModel(fbl::Vector<PowerLevel> levels, fbl::Vector<PowerLevelTransition> transitions,
-              fbl::Vector<size_t> control_lookup, size_t idle_levels,
-              uint64_t max_processing_rate_scale)
-      : power_levels_(std::move(levels)),
-        transitions_(std::move(transitions)),
-        control_lookup_(std::move(control_lookup)),
-        idle_power_levels_(idle_levels),
-        max_processing_rate_scale_(max_processing_rate_scale) {}
+#ifdef _KERNEL
+  [[maybe_unused]] OpaqueStorage<kStorageSize, 8> storage_{};
+#else
+  [[maybe_unused]] alignas(8) uint8_t storage_[kStorageSize]{};
+#endif
 
-  fbl::Vector<PowerLevel> power_levels_;
-  fbl::Vector<PowerLevelTransition> transitions_;
-  fbl::Vector<size_t> control_lookup_;
-  size_t idle_power_levels_ = 0;
-  uint64_t max_processing_rate_scale_ = 1;
+  static void CheckLayout() {
+    static_assert(sizeof(EnergyModel) == 88);
+    static_assert(alignof(EnergyModel) == 8);
+  }
 };
 
 class PowerDomain;
@@ -695,14 +780,6 @@ power_management::ControlInterface cpp_power_level_controller_control_interface(
 zx_status_t cpp_power_level_controller_get_current_power_level(
     const power_management::PowerLevelController* controller, uint32_t domain_id,
     uint64_t* out_level);
-
-const power_management::PowerLevel* cpp_energy_model_levels_data(
-    const power_management::EnergyModel* model);
-size_t cpp_energy_model_levels_size(const power_management::EnergyModel* model);
-size_t cpp_energy_model_idle_levels_size(const power_management::EnergyModel* model);
-bool cpp_energy_model_find_power_level(const power_management::EnergyModel* model,
-                                       power_management::ControlInterface interface_id,
-                                       uint64_t control_argument, uint8_t* out_level);
 
 __END_CDECLS
 
