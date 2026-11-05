@@ -19,6 +19,7 @@ test_suite(
         "//zircon/system/ulib/refcount/test:tests",
         "//zircon/system/ulib/test-exceptions/test:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",
+        "//zircon/system/ulib/zx/test:tests",
     ],
 )
 
