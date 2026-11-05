@@ -30,7 +30,8 @@ const KVM_BOOT_TIME: u32 = 0x4b56_4d00;
 const KVM_FEATURE_CLOCK_SOURCE_OLD: u32 = 1 << 0;
 const KVM_FEATURE_CLOCK_SOURCE: u32 = 1 << 3;
 
-const KVM_SYSTEM_TIME_STABLE: u8 = 1 << 0;
+/// `pv_clock_system_time::flags` bit indicating that the clock is stable.
+pub const KVM_SYSTEM_TIME_STABLE: u8 = 1 << 0;
 
 const SYSTEM_TIME_ENABLE: u64 = 1;
 

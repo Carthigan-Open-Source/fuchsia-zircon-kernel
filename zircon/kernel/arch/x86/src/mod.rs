@@ -23,6 +23,8 @@ mod handoff;
 mod handoff_ffi;
 pub mod hwp;
 mod hwp_ffi;
+#[path = "../hypervisor/mod.rs"]
+pub mod hypervisor;
 mod idle_states;
 mod idle_states_ffi;
 mod idt;

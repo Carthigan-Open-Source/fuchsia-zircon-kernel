@@ -4,23 +4,40 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//zircon/kernel/kernel_rust_mod.gni")
+
 source_set("hypervisor") {
   sources = [
     "guest.cc",
     "invalidate.cc",
-    "pv.cc",
     "vcpu.cc",
     "vmexit.cc",
     "vmx.S",
     "vmx_cpu_state.cc",
   ]
   deps = [
+    ":hypervisor-rs",
     "//zircon/kernel/arch/x86:headers",
     "//zircon/kernel/hypervisor:headers",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/platform/pc",
   ]
+}
+
+kernel_rust_mod("hypervisor-rs") {
+  sources = [
+    "mod.rs",
+    "pv.rs",
+    "pv_ffi.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/zr",
+    "//zircon/kernel/hypervisor:hypervisor-rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
 source_set("tests") {

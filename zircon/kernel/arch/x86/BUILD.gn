@@ -251,7 +251,6 @@ library_headers("headers") {
     # <arch/x86/hypervisor.h> has #include <lib/id_allocator.h>.
     "//zircon/kernel/lib/id_allocator:headers",
 
-    # <arch/x86/pv.h> has #include <lib/page/size.h>
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
 
@@ -450,6 +449,7 @@ kernel_rust_mod("arch-x86-rs") {
     ":x86-crashlog-bindings",
     ":x86-feature-bindings",
     ":x86-idle-states-bindings",
+    "hypervisor:hypervisor-rs",
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",

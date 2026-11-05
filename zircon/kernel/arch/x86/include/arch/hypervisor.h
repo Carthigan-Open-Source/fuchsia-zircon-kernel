@@ -97,6 +97,9 @@ struct LocalApicState {
 //
 // System time is time since boot time, and boot time is some fixed point in the
 // past.
+//
+// `system_time` points into the mapping owned by `guest_ptr`; both must only be
+// modified through the pv_clock_* functions in arch/x86/hypervisor/pv_priv.h.
 struct pv_clock_system_time;
 struct PvClockState {
   bool is_stable = false;
@@ -104,6 +107,13 @@ struct PvClockState {
   pv_clock_system_time* system_time = nullptr;
   hypervisor::GuestPtr guest_ptr;
 };
+// The layout is shared with `PvClockState` in arch/x86/hypervisor/pv.rs.
+static_assert(offsetof(PvClockState, is_stable) == 0);
+static_assert(offsetof(PvClockState, version) == 4);
+static_assert(offsetof(PvClockState, system_time) == 8);
+static_assert(offsetof(PvClockState, guest_ptr) == 16);
+static_assert(sizeof(PvClockState) == 56);
+static_assert(alignof(PvClockState) == 8);
 
 // Represents a virtual CPU within a guest.
 class Vcpu {
