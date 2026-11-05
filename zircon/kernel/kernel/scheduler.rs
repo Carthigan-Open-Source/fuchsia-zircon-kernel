@@ -10019,7 +10019,12 @@ const INTRA_CLUSTER_THRESHOLD: SchedDuration = sched_us(25);
 // this tunable value approximates the cost of cross-cluster migration due to
 // cache misses, assuming a task has high cache affinity in its current
 // cluster. This tunable may be increased to limit cross-cluster spill over.
-const INTER_CLUSTER_THRESHOLD: SchedDuration = sched_ms(2);
+//
+// 250us is a few times the cost of refilling a core's private caches on
+// current heterogeneous SoCs. The previous 2ms let a thread that had just
+// been woken in a small cluster wait for most of a frame before an idle
+// larger core would take it.
+const INTER_CLUSTER_THRESHOLD: SchedDuration = sched_us(250);
 
 // Utility type that tracks values related to the thread being placed when
 // finding a target CPU for a waking or migrating thread.
