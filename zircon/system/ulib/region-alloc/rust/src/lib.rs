@@ -55,8 +55,8 @@
 //! ## Thread Safety
 //! `RegionAllocator` and `RegionPool`s use `KMutex` objects to provide thread safety in
 //! multi-threaded environments. They are generic over the raw lock type `M` used for those
-//! mutexes, which the kernel supplies as its `RawMutex` (`ksync` itself cannot name the kernel's
-//! `RawMutex`). As such, `RegionAllocator`s are not
+//! mutexes, which the kernel supplies as its `TrackedMutex` (`ksync` itself cannot name the
+//! kernel's `TrackedMutex`). As such, `RegionAllocator`s are not
 //! currently suitable for use in code which may run at IRQ context, or which
 //! must never block.
 //!

@@ -11,7 +11,7 @@ use super::handle::KernelHandle;
 use crate::arch_rs::{CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults};
 use crate::kernel::thread::soft_fault;
 use crate::kernel::types::VAddr;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInIovec, UserInPtr, UserInVector};
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
@@ -64,7 +64,7 @@ pub struct IoBufferSharedRegionDispatcherState {
     base: VAddr,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl IoBufferSharedRegionDispatcherState {

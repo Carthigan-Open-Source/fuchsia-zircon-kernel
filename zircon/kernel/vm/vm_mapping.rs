@@ -26,7 +26,7 @@ use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use crate::counters::define_kcounter;
 use crate::kernel::types::{PAddr, VAddr};
-use crate::ksync_kernel::RawCriticalMutexOrderedPolicy;
+use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::ktrace_rs::ArgValue;
 use ::page as kernel_page;
 use bitflags::bitflags;
@@ -2966,7 +2966,7 @@ impl VmMapping {
                     #[rustfmt::skip]
                     ksync::lock!(let mut object_guard = object
                         .lock_ref()
-                        .lock_policy_with::<RawCriticalMutexOrderedPolicy>(
+                        .lock_policy_with::<CriticalMutexOrderedPolicy>(
                             paged.lock_order() as usize,
                         ));
                     // SAFETY: `object_guard` is never released.
@@ -3260,7 +3260,7 @@ impl VmMapping {
         stack_pin_init!(let deferred = paged.make_deferred_ops());
         ksync::lock!(let mut guard = paged
             .lock_ref()
-            .lock_policy_with::<RawCriticalMutexOrderedPolicy>(paged.lock_order() as usize));
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(paged.lock_order() as usize));
         // SAFETY: `guard` is never released.
         let object_token = unsafe { guard.as_mut().token_mut_unchecked() };
         if self.object_reset() {

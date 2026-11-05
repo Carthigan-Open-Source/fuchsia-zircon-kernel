@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::{RawCriticalMutex, RawSpinlock};
+use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
 use affine::Round;
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
@@ -248,7 +248,7 @@ pub struct InterruptDispatcherState {
     port_dispatcher: Option<RefPtr<PortDispatcher>>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     // Controls the access to Interrupt properties
     #[mutex]

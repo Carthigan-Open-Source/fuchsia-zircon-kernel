@@ -8,7 +8,7 @@ use super::channel_dispatcher::ChannelDispatcher;
 use super::exception_dispatcher::ExceptionDispatcher;
 use super::handle::{HandleOwner, KernelHandle};
 use super::message_packet::MessagePacket;
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,7 @@ pub struct Exceptionate {
     type_: u32,
     has_channel: AtomicBool,
     #[mutex]
-    lock: KMutex<RawMutex>,
+    lock: KMutex<TrackedMutex>,
     #[guarded_by(lock)]
     channel_handle: KernelHandle<ChannelDispatcher>,
     #[guarded_by(lock)]

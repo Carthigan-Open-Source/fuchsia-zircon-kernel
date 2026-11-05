@@ -33,10 +33,10 @@ pub type SmmuRawSpinLock = crate::ksync_kernel::RawSpinlock;
 #[cfg(not(is_kernel))]
 pub type SmmuRawSpinLock = ksync::RawMutex;
 
-/// Raw mutex type alias: uses the kernel's `RawMutex` in the kernel and `ksync::RawMutex` in host
-/// tests. Generic code (such as `region_alloc`) is parameterized over this type.
+/// Raw mutex type alias: uses the kernel's `TrackedMutex` in the kernel and `ksync::RawMutex` in
+/// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
 #[cfg(is_kernel)]
-pub type SmmuRawMutex = crate::ksync_kernel::RawMutex;
+pub type SmmuRawMutex = crate::ksync_kernel::TrackedMutex;
 
 /// Raw mutex type alias for host tests (`ksync::RawMutex`).
 #[cfg(not(is_kernel))]

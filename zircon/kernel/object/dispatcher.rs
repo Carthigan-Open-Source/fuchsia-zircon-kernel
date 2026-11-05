@@ -19,7 +19,8 @@ use super::dispatcher_ffi::{
 };
 use super::handle::HandleRef;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
+use core::convert::Infallible;
 use core::marker::PhantomData;
 use fbl::{Recyclable, RefPtr, pin_make_ref_counted, ref_counted};
 use kalloc::AllocError;
@@ -258,10 +259,12 @@ macro_rules! impl_dispatcher_facade_with_state {
             $obj_type,
             $offset_const,
             $lock_class,
-            *mut ksync::KMutex<$lock_class, $crate::ksync_kernel::RawCriticalMutex>,
+            *mut ksync::KMutex<$lock_class, $crate::ksync_kernel::TrackedCriticalMutex>,
             |ptr: *const $state| {
-                let lock_ref: &ksync::KMutex<$lock_class, $crate::ksync_kernel::RawCriticalMutex> =
-                    ($get_lock)(ptr);
+                let lock_ref: &ksync::KMutex<
+                    $lock_class,
+                    $crate::ksync_kernel::TrackedCriticalMutex,
+                > = ($get_lock)(ptr);
                 zr::ToMutPtr::to_mut_ptr(lock_ref)
             }
         );
@@ -730,7 +733,7 @@ impl DispatcherOps for Dispatcher {
 #[repr(C)]
 pub struct PeerHolder<Endpoint> {
     #[mutex]
-    pub mu: KMutex<RawCriticalMutex>,
+    pub mu: KMutex<TrackedCriticalMutex>,
     _phantom: PhantomData<Endpoint>,
 }
 
@@ -761,9 +764,7 @@ pub struct PeeredState<T: fbl::IsOpaqueRefCounted> {
 
 impl<T: fbl::IsOpaqueRefCounted> PeeredState<T> {
     /// Initializes a `PeeredState` with the given `PeerHolder`.
-    pub fn init(
-        holder: RefPtr<PeerHolder<T>>,
-    ) -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+    pub fn init(holder: RefPtr<PeerHolder<T>>) -> impl pin_init::PinInit<Self, Infallible> {
         pin_init::pin_init!(Self {
             peer_koid: RelaxedAtomicU64::new(0),
             holder,
@@ -789,8 +790,7 @@ impl<T: fbl::IsOpaqueRefCounted> PeeredState<T> {
     #[inline]
     pub fn lock(
         &self,
-    ) -> impl pin_init::PinInit<PeeredStateMuGuard<'_, T, RawCriticalMutex>, core::convert::Infallible>
-    {
+    ) -> impl pin_init::PinInit<PeeredStateMuGuard<'_, T, TrackedCriticalMutex>, Infallible> {
         // SAFETY: `self.holder` is the immutable `PeerHolder` whose `mu` synchronizes `self`.
         unsafe { self.lock_mu(&self.holder.mu) }
     }

@@ -7,7 +7,7 @@
 use crate::counters::define_kcounter;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
 use crate::kernel::thread;
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::platform_rs::timer::{
     DurationMono, InstantMonoTicks, ticks_per_second, timer_current_mono_ticks,
 };
@@ -249,7 +249,7 @@ pub struct CompressorGuard<'a> {
     /// Guard that keeps the instance owned by us, must never be released for the lifetime of this
     /// object and the reference to `instance`.
     #[pin]
-    instance_guard: KMutexGuard<'a, VmCompressionInstanceLockClass, RawMutex>,
+    instance_guard: KMutexGuard<'a, VmCompressionInstanceLockClass, TrackedMutex>,
     instance: &'a VmCompressor,
 }
 
@@ -303,7 +303,7 @@ pub struct VmCompression {
     compression_threshold: usize,
 
     #[mutex]
-    instance_lock: KMutex<RawMutex>,
+    instance_lock: KMutex<TrackedMutex>,
     /// The compressor instance has a more complicated locking structure than can be expressed with
     /// annotations here. The `instance_lock` is used to control vending this out in
     /// [`acquire_compressor`][Self::acquire_compressor] to ensure it is only owned by one thread
@@ -316,7 +316,7 @@ pub struct VmCompression {
     /// Lock for compression state. In practice this should never be contended, since presently
     /// only a single [`VmCompressor`] is supported.
     #[mutex]
-    compression_lock: KMutex<RawMutex>,
+    compression_lock: KMutex<TrackedMutex>,
     /// The `buffer_page` is used as the destination for compressing any input page. To avoid going
     /// to and from the PMM every compression attempt we attempt to reuse a single buffer page as
     /// much as possible.

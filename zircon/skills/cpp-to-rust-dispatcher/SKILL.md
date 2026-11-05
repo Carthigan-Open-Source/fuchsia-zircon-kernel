@@ -143,7 +143,7 @@ internal fields guarded by mutex/rwlock (`KMutex` / `BrwLockPi`) inside this
 struct:
 
 ```rust
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use fbl::Canary;
 use ksync::{guarded, KMutex};
 
@@ -156,7 +156,7 @@ pub struct CounterDispatcherState {
     value: i64,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 ```
 
@@ -258,7 +258,7 @@ pointers via `ToMutPtr`:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_counter_dispatcher_state_get_lock(
     ptr: *const CounterDispatcherState,
-) -> *mut KMutex<CounterDispatcherStateLockClass, RawCriticalMutex> {
+) -> *mut KMutex<CounterDispatcherStateLockClass, TrackedCriticalMutex> {
     // SAFETY: The caller guarantees `ptr` points to a valid, initialized
     // `CounterDispatcherState`.
     let lock = unsafe { &(*ptr).lock };

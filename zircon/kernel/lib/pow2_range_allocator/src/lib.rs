@@ -503,7 +503,7 @@ impl Inner {
 /// theory) be used for other things).
 ///
 /// `M` is the raw lock type of the allocator's mutex. There is no default since the kernel's
-/// `RawMutex` is not visible to this crate; the kernel supplies its `RawMutex`.
+/// `TrackedMutex` is not visible to this crate; the kernel supplies its `TrackedMutex`.
 #[ksync::guarded]
 pub struct Pow2RangeAllocator<M: ksync::RawLock> {
     #[guarded_by(lock)]
@@ -516,9 +516,9 @@ pub struct Pow2RangeAllocator<M: ksync::RawLock> {
 
 // Like the C++ implementation, a `Pow2RangeAllocator` is meant to live in shared storage and to
 // serialize all of its access on its own mutex.
-// `Pow2RangeAllocator<M>` is `Sync` for any `Sync` raw lock `M` (such as the kernel's `RawMutex`).
-// This is checked when type-checking the (never called) generic function below, whose leading
-// underscore exempts it from the `dead_code` lint.
+// `Pow2RangeAllocator<M>` is `Sync` for any `Sync` raw lock `M` (such as the kernel's
+// `TrackedMutex`). This is checked when type-checking the (never called) generic function below,
+// whose leading underscore exempts it from the `dead_code` lint.
 fn _assert_sync_for<M: ksync::RawLock + Sync>() {
     fn assert_sync<T: Sync + ?Sized>() {}
     assert_sync::<Pow2RangeAllocator<M>>();

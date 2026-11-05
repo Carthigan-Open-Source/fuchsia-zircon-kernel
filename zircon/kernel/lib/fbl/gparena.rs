@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::pmm;
 use crate::vm::vm_address_region::{VmAddressRegion, flag};
@@ -41,7 +41,7 @@ static GPARENA_LOCK_REGISTRATION: ksync::LockClassRegistration =
 
 impl LockClass for GPArenaLockClass {
     const ID: *mut c_void = GPARENA_LOCK_REGISTRATION.get();
-    const FLAGS: ksync::LockFlags = RawCriticalMutex::LOCK_FLAGS;
+    const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
 /// Reads a 32-bit value from `ptr` using a single architecture-level load instruction without
@@ -52,6 +52,7 @@ impl LockClass for GPArenaLockClass {
 /// `ptr` must be non-null, 4-byte aligned, and point to 4 bytes of permanently mapped, readable
 /// kernel memory with valid or exposed provenance.
 #[inline]
+#[rustfmt::skip]
 unsafe fn speculative_load_u32(ptr: *const AtomicU32) -> u32 {
     let out: u32;
     cfg_select! {
@@ -366,7 +367,7 @@ pub struct GPArena<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> {
     /// `Ordering::Relaxed`.
     count: AtomicUsize,
     #[pin]
-    mapping_lock: KMutex<GPArenaLockClass, RawCriticalMutex>,
+    mapping_lock: KMutex<GPArenaLockClass, TrackedCriticalMutex>,
     #[pin]
     _pin: PhantomData<core::marker::PhantomPinned>,
 }

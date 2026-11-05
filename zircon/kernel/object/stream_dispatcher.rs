@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::{RawCriticalMutex, RawMutex};
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
 use bitrs::layout;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
@@ -79,13 +79,13 @@ pub struct StreamDispatcherState {
     options: StreamOptions,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     #[guarded_by(seek_lock)]
     seek: u64,
 
     #[mutex(flags = lockdep::LOCK_FLAGS_ACTIVE_LIST_DISABLED)]
-    seek_lock: KMutex<RawMutex>,
+    seek_lock: KMutex<TrackedMutex>,
 
     vmo: RefPtr<VmObjectPaged>,
 

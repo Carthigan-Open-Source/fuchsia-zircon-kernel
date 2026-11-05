@@ -135,6 +135,9 @@ class TA_CAP("mutex") Mutex
   // makes callers such as lockdep::Guard<CriticalMutex>::Release too large to be
   // inlined themselves.
   //
+  // Rust callers use a copy of this fast path, Mutex::release in
+  // //zircon/kernel/kernel/mutex.rs, which must be kept identical to this one.
+  //
   // Must stay in sync with the acquire paths in Mutex::acquire_common and
   // Mutex::acquire_contended_mutex in //zircon/kernel/kernel/mutex.rs.  In
   // particular, uncontended releases are not traced (see the static assertion on

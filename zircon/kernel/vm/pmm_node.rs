@@ -11,7 +11,7 @@ use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::kernel::scheduler::peek_active_mask;
 use crate::kernel::thread::{AutoPreemptDisabler, THREAD_SIGNAL_SUSPEND};
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::vm::arch_vm_aspace::ArchVmAspace;
 use crate::vm::compression::VmCompression;
 use crate::vm::evictor::Evictor;
@@ -328,7 +328,7 @@ pub struct PmmNode {
     canary: fbl::Canary<{ fbl::magic(b"PNOD") }>,
 
     #[mutex]
-    lock: KMutex<RawMutex>,
+    lock: KMutex<TrackedMutex>,
 
     #[guarded_by(lock)]
     arena_cumulative_size: u64,
@@ -349,7 +349,7 @@ pub struct PmmNode {
     #[pin]
     free_list: VmPageDoublyLinkedList,
     #[mutex]
-    loaned_list_lock: KMutex<RawMutex>,
+    loaned_list_lock: KMutex<TrackedMutex>,
     /// Free pages where loaned && !loan_cancelled.
     #[guarded_by(loaned_list_lock)]
     #[pin]
@@ -414,7 +414,7 @@ pub struct PmmNode {
     evictor: UnsafeCell<Evictor>,
 
     #[mutex]
-    compression_lock: KMutex<RawMutex>,
+    compression_lock: KMutex<TrackedMutex>,
     /// The page_compression is a lazily initialized RefPtr to keep the PmmNode constructor
     /// simple, at the cost needing to hold a lock to read the RefPtr. To avoid unnecessarily
     /// contending on the main pmm lock, use a separate one.

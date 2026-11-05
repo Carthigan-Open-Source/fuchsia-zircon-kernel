@@ -9,7 +9,7 @@ use super::event_dispatcher_ffi::{
 };
 use super::{DispatcherOps, KernelHandle};
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::DurationMono;
 use crate::stall::{EventReceiver, StallAggregator, StallObserver};
 use core::ptr::NonNull;
@@ -41,7 +41,7 @@ pub struct EventDispatcherState {
     canary: Canary<{ fbl::magic(b"EVTD") }>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl EventDispatcherState {

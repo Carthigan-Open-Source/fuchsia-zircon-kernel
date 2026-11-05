@@ -10,7 +10,7 @@ use super::vm_object_dispatcher_ffi::{
     cpp_vm_object_dispatcher_as_child_observer, cpp_vm_object_dispatcher_create,
 };
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
 use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
@@ -89,7 +89,7 @@ pub struct VmObjectDispatcherState {
     #[guarded_by(lock)]
     stream_size_mgr: Option<RefPtr<StreamSizeManager>>,
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 zr::static_assert_size_and_align!(

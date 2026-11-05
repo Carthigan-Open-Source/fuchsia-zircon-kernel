@@ -13,7 +13,7 @@ use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
 use crate::kernel::thread::ThreadPtr;
 use crate::kernel::types::{PAddr, VAddr};
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ffi::{CStr, c_void};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -77,7 +77,7 @@ pub struct VmAspaceLockClass;
 
 impl LockClass for VmAspaceLockClass {
     const ID: *mut c_void = core::ptr::null_mut();
-    const FLAGS: ksync::LockFlags = RawCriticalMutex::LOCK_FLAGS;
+    const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
 /// Conceptually the `region_lock` represents the authority to manipulate the portions of the
@@ -92,12 +92,12 @@ pub struct VmAspaceRegionLockClass;
 
 impl LockClass for VmAspaceRegionLockClass {
     const ID: *mut c_void = core::ptr::null_mut();
-    const FLAGS: ksync::LockFlags = RawCriticalMutex::LOCK_FLAGS;
+    const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
-pub type VmAspaceMutex = KMutex<VmAspaceLockClass, RawCriticalMutex>;
+pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
 
-pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, RawCriticalMutex>;
+pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, TrackedCriticalMutex>;
 
 #[repr(C)]
 pub struct VmAspace {

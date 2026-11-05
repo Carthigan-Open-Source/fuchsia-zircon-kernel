@@ -7,24 +7,32 @@
 // https://opensource.org/licenses/MIT
 
 //! Kernel mutex support, mirroring the C++ `Mutex` and `CriticalMutex` declared in
-//! `<kernel/mutex.h>`.
+//! `<kernel/mutex.h>`, plus the `ksync` raw locks built on them ([`TrackedMutex`] and
+//! [`TrackedCriticalMutex`]) and their lock policies, which are re-exported from
+//! `crate::ksync_kernel`.
 //!
 //! The C++ `Mutex` methods `~Mutex` and `AcquireCommon`, and the contended slow path of
 //! `ReleaseInternal`, forward to the `rust_mutex_*` functions at the bottom of this file. The
-//! uncontended release fast path is implemented in C++ (`Mutex::ReleaseInternal` in
-//! `zircon/kernel/kernel/mutex.cc`) so that ThinLTO can inline it into C++ callers.
+//! uncontended release fast path exists twice: in C++ (`Mutex::ReleaseInternal` in
+//! `zircon/kernel/kernel/mutex.cc`), so that ThinLTO can inline it into C++ callers, and in Rust
+//! ([`Mutex::release`]), so that it is inlined into Rust callers. The two must stay in sync.
 
 use affine::Round;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{align_of, offset_of, size_of};
+use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use ksync::{
+    ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawLock,
+    impl_lockdep_tracked_lock_policy,
+};
 use mutex_bindings as bindings;
-use pin_init::pin_data;
+use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
 use zr::static_assert;
-use zx_types::{ZX_KOID_INVALID, zx_status_t};
+use zx_types::{ZX_KOID_INVALID, zx_duration_mono_t, zx_status_t};
 
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{blocking_disallowed, curr_cpu_num};
@@ -39,12 +47,12 @@ use crate::kernel::lock_trace::{lock_trace_duration, lock_trace_flow_begin, lock
 use crate::kernel::owned_wait_queue::{OwnedWaitQueue, ThreadUnblockList, WakeOption};
 use crate::kernel::owned_wait_queue_pool::{OwnedWaitQueuePool, OwnedWaitQueuePoolLock};
 use crate::kernel::spin_tracing::{
-    EncodedLockId, FinishType, IdStringRef, MutexNameStorage, SCHEDULER_LOCK_SPIN_TRACING_ENABLED,
-    SpinTracingTimestamp, Tracer,
+    EncodedLockId, FinishType, IdStringRef, MUTEX_NAME_TRACING_ENABLED, MutexNameStorage,
+    SCHEDULER_LOCK_SPIN_TRACING_ENABLED, SpinTracingTimestamp, Tracer,
 };
 use crate::kernel::task_runtime_timers::ContentionTimer;
 use crate::kernel::thread::{self, PreemptDisabledToken, Thread, ThreadPtr};
-use crate::kernel::types::{cpu_num_t, cpu_num_to_mask};
+use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::NoIrqSavePolicy;
 use crate::ktrace_rs::{
@@ -86,7 +94,7 @@ enum KernelMutexTracingLevel {
     /// Trace events are generated for all mutex interactions.
     #[allow(
         dead_code,
-        reason = "unsupported while the uncontended release fast path is in C++; see below"
+        reason = "unsupported while the uncontended release fast paths are untraced; see below"
     )]
     All,
 }
@@ -94,10 +102,10 @@ enum KernelMutexTracingLevel {
 /// By default, kernel mutex tracing is disabled.
 const KERNEL_MUTEX_TRACING_LEVEL: KernelMutexTracingLevel = KernelMutexTracingLevel::None;
 
-// The uncontended release fast path is implemented in C++ (`Mutex::ReleaseInternal` in
-// `zircon/kernel/kernel/mutex.cc`), so that ThinLTO can inline it into C++ callers, and does not
-// emit trace events.
-// Tracing all mutex interactions requires adding uncontended release tracing there.
+// Neither uncontended release fast path emits trace events: the C++ `Mutex::ReleaseInternal` in
+// `zircon/kernel/kernel/mutex.cc` (kept in C++ so that ThinLTO can inline it into C++ callers),
+// nor its Rust copy, `Mutex::release`.
+// Tracing all mutex interactions requires adding uncontended release tracing to both.
 static_assert!(!matches!(KERNEL_MUTEX_TRACING_LEVEL, KernelMutexTracingLevel::All));
 
 /// The duration, in ticks, given to the synthetic complete events emitted by [`KTracer`].
@@ -258,10 +266,11 @@ impl TimesliceExtension for WithTimesliceExtension {
 /// [`Mutex::destroy`] and the end of [`Mutex::release_contended_mutex`], where the destructor
 /// waits for the releasing thread to drop the inner [`OwnedWaitQueue`] lock.
 ///
-/// Instances are currently constructed, acquired, released and destroyed only through the C++
-/// `Mutex` API, including by Rust `ksync::KMutex` via the `cpp_mutex_*` shims. The C++ kernel unit
-/// tests in `mutex_tests.cc` cover this implementation through the `rust_mutex_*` FFI forwarders.
-#[pin_data]
+/// Instances are constructed, acquired, released and destroyed both through the C++ `Mutex` API
+/// and, by Rust `ksync::KMutex`, through the Rust API below. The C++ kernel unit tests in
+/// `mutex_tests.cc` cover this implementation through the `rust_mutex_*` FFI forwarders, and the
+/// `ksync` kernel tests and `mutex_spin_time_tests.rs` cover the Rust API.
+#[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct Mutex {
     /// Storage for the lock name and encoded lock ID used by lock tracing. Corresponds to the
@@ -318,16 +327,129 @@ impl Mutex {
     /// timeslice extension.
     pub const DEFAULT_TIMESLICE_EXTENSION: DurationMono = Self::SPIN_MAX_DURATION;
 
-    // TODO(https://fxbug.dev/576429460): Add a Rust acquire/release API, and point ksync's raw
-    // kernel mutexes at it directly instead of round-tripping through the C++ `cpp_mutex_*` shims.
-    // Until then all acquires and releases go through the C++ `Mutex` API and the `rust_mutex_*`
-    // FFI entry points. A safe `release(&self)` would be unsound: the `&self` argument stays live
-    // after the release is published, when another thread may already be destroying the mutex.
+    /// Creates an unlocked `Mutex`, matching a constant-initialized C++ `Mutex`.
+    ///
+    /// When mutex name tracing is enabled, the lock ID is left as a placeholder (see
+    /// `MutexNameStorage::const_init`) rather than being assigned a unique ID as by the C++
+    /// default constructor.
+    pub const fn new() -> Self {
+        Self {
+            name_storage: UnsafeCell::new(
+                MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::const_init(IdStringRef::INVALID_ID),
+            ),
+            magic: UnsafeCell::new(fbl::Canary::new()),
+            maybe_acquired_on_cpu: AtomicU32::new(INVALID_CPU),
+            val: AtomicPtr::new(ptr::null_mut()),
+            wait: LazyOwnedWaitQueue::new(),
+            _pin: PhantomData,
+        }
+    }
+
+    /// Acquire the mutex, spinning for at most `spin_max_duration` before blocking.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be in blockable thread context (so the current thread is live while it
+    /// runs), hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and not
+    /// already hold this mutex.
+    #[inline]
+    pub unsafe fn acquire(&self, spin_max_duration: DurationMono) {
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.acquire_common(spin_max_duration, NoTimesliceExtension) };
+    }
+
+    /// Release the mutex. Must be held by the current thread.
+    ///
+    /// This is the Rust equivalent of the C++ `Mutex::ReleaseInternal()`, and must stay in sync
+    /// with it. As there, uncontended releases are not traced (see the static assertion on
+    /// [`KERNEL_MUTEX_TRACING_LEVEL`]).
+    ///
+    /// Takes a `NonNull` rather than `&self` because, once the release is published, another
+    /// thread may acquire, release and destroy the mutex before this returns. This function holds
+    /// no reference to the mutex across the point where the release is published. Callers that
+    /// still hold a `&Mutex` across this call rely on `Mutex` having no `Freeze` bytes (see the
+    /// type-level documentation); wrappers containing `Freeze` fields must not do so.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a live `Mutex` held by the current thread. The caller must be in
+    /// blockable thread context and have no `ChainLockTransaction` active. The storage of `this`
+    /// must not be freed or reused until the mutex's destruction ([`Mutex::destroy`]) has
+    /// returned, which waits for a contended release to stop accessing it.
+    #[inline]
+    pub unsafe fn release(this: NonNull<Self>) {
+        {
+            // SAFETY: The caller guarantees `this` is live, and the release has not yet been
+            // published. The reference does not outlive this scope.
+            let mutex = unsafe { this.as_ref() };
+            mutex.magic().assert();
+            debug_assert!(!blocking_disallowed());
+
+            // Clear the guess as to which CPU the owner of the mutex is running on.
+            //
+            // Ordering: `Relaxed`, as `maybe_acquired_on_cpu` is only a best-effort hint for
+            // spinners; see the comment near the start of `acquire_contended_mutex`.
+            mutex.maybe_acquired_on_cpu.store(INVALID_CPU, Ordering::Relaxed);
+        }
+
+        let current_thread_ptr = thread::current_get();
+
+        // Try the fast path.  Assume that we are locked, but uncontested.
+        //
+        // Success memory order is release: makes sure the lock state is ordered so the next thread
+        // sees the content. Failure memory order is acquire: makes sure we re-observe the state of
+        // the mutex before we try to wake up threads and unwind the state.
+        //
+        // SAFETY: The caller guarantees `this` is live until the release is published. No
+        // reference to the whole `Mutex` is formed, and the reference to `val` is a temporary,
+        // ending at this compare exchange, which publishes the release.
+        let result = unsafe { &(*this.as_ptr()).val }.compare_exchange(
+            Self::state_for_thread(current_thread_ptr),
+            ptr::null_mut(),
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+        if let Err(old_mutex_state) = result {
+            // The mutex is contended.
+            core::hint::cold_path();
+            // SAFETY: The current thread is live while it runs, and holds the mutex `this`,
+            // whose state was observed to be the contested `old_mutex_state`. The remaining
+            // requirements are forwarded from the caller.
+            unsafe {
+                Self::release_contended_mutex(this, &*current_thread_ptr, old_mutex_state.addr())
+            };
+        }
+        // Otherwise we're done.  Since this mutex was uncontested, we know that we were not
+        // receiving any priority pressure from the wait queue, and there is nothing further to do.
+    }
 
     /// Does the current thread hold the mutex?
     #[inline(always)]
-    fn is_held(&self) -> bool {
+    pub fn is_held(&self) -> bool {
         core::ptr::eq(self.holder(), thread::current_get())
+    }
+
+    /// Is the mutex contested i.e. is at least one thread blocked waiting on it?
+    ///
+    /// The contested flag does not track threads which are spin-waiting on the
+    /// Mutex and have yet to enter a blocking phase.
+    #[inline]
+    pub fn is_contested(&self) -> bool {
+        (self.val().addr() & STATE_FLAG_CONTESTED) != 0
+    }
+
+    /// Returns the raw bytes of this mutex, for comparison against a C++ `Mutex` in tests.
+    ///
+    /// # Safety
+    ///
+    /// The mutex must not be acquired, released, initialized or destroyed while the returned
+    /// slice is live, as every byte of a `Mutex` is interior-mutable.
+    #[cfg(any(test, ktest))]
+    pub unsafe fn raw_storage_slice(&self) -> &[u8] {
+        // SAFETY: `self` is valid for reads of `size_of::<Self>()` bytes, all of which are
+        // initialized since `Mutex` has no padding (see the static assertion below). The caller
+        // guarantees that the bytes are not mutated while the slice is live.
+        unsafe { core::slice::from_raw_parts(ptr::from_ref(self).cast::<u8>(), size_of::<Self>()) }
     }
 
     /// Returns this mutex's address, used as its identity in trace events.
@@ -400,8 +522,8 @@ impl Mutex {
     }
 
     /// Returns the address of the mutex state recording `thread` as the owner, for comparing
-    /// against observed integer states (such as the one C++ passes to
-    /// [`rust_mutex_release_contended`]).
+    /// against observed integer states (such as the one passed to
+    /// [`Mutex::release_contended_mutex`]).
     #[inline(always)]
     fn held_state_for_thread(thread: *const Thread) -> usize {
         thread.addr()
@@ -551,16 +673,20 @@ impl Mutex {
             }
             // The fast path is expected to succeed.
             core::hint::cold_path();
-            if T::ENABLED && set_extension {
-                // SAFETY: As above, the current thread is live, and `clear_timeslice_extension`
-                // is called on the current thread.
-                unsafe { (*current_thread_ptr).preemption_state().clear_timeslice_extension() };
-            }
-        }
 
-        // SAFETY: Forwarded from the caller; `current_thread_ptr` is the current thread.
-        unsafe {
-            self.acquire_contended_mutex(spin_max_duration, current_thread_ptr, timeslice_extension)
+            // Any timeslice extension set above is rolled back by `acquire_contended_mutex`, which
+            // keeps the rollback out of this inlined fast path.
+            //
+            // SAFETY: Forwarded from the caller; `current_thread_ptr` is the current thread, and
+            // `set_extension` is true only if a timeslice extension was set above.
+            unsafe {
+                self.acquire_contended_mutex(
+                    spin_max_duration,
+                    current_thread_ptr,
+                    timeslice_extension,
+                    set_extension,
+                )
+            }
         }
     }
 
@@ -573,6 +699,9 @@ impl Mutex {
     /// extension after acquiring the mutex and return true if the extension was
     /// set.  Otherwise, return false.
     ///
+    /// If `rollback_extension` is true, the timeslice extension optimistically set by
+    /// [`Mutex::acquire_common`] is cleared first.
+    ///
     /// This function is deliberately moved out of line from [`Mutex::acquire_common`] to keep the
     /// stack set up, tear down in the [`Mutex::acquire_common`] fastpath small.
     ///
@@ -580,14 +709,24 @@ impl Mutex {
     ///
     /// `current_thread_ptr` must be the current thread. The caller must be in blockable thread
     /// context, hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and
-    /// not already hold this mutex.
+    /// not already hold this mutex. If `rollback_extension` is true, the current thread must have
+    /// a timeslice extension which it set itself and has not yet cleared.
     #[inline(never)]
     unsafe fn acquire_contended_mutex<T: TimesliceExtension>(
         &self,
         spin_max_duration: DurationMono,
         current_thread_ptr: *const Thread,
         timeslice_extension: T,
+        rollback_extension: bool,
     ) -> bool {
+        if T::ENABLED && rollback_extension {
+            // Roll back the timeslice extension optimistically set by `acquire_common`.
+            //
+            // SAFETY: The caller guarantees `current_thread_ptr` is the current thread, which is
+            // live while it runs, and `clear_timeslice_extension` is called on the current thread.
+            unsafe { (*current_thread_ptr).preemption_state().clear_timeslice_extension() };
+        }
+
         lock_trace_duration!("Mutex::AcquireContended", "name" => self.class_name_ref());
 
         // It looks like the mutex is most likely contested (at least, it was when we
@@ -1012,9 +1151,9 @@ impl Mutex {
     /// Release a lock contended by another thread.
     ///
     /// This is the slowpath taken by the C++ `Mutex::ReleaseInternal()`, via
-    /// [`rust_mutex_release_contended`], when releasing a lock that is being waited for by another
-    /// thread. The uncontended fast path is implemented in C++ so that ThinLTO can inline it into
-    /// C++ callers.
+    /// [`rust_mutex_release_contended`], and by [`Mutex::release`], when releasing a lock that is
+    /// being waited for by another thread. Each of those implements the uncontended fast path
+    /// itself, so that it can be inlined into callers in its own language.
     ///
     /// This function is deliberately kept out of line to keep the stack set up, tear down in the
     /// inlined release fastpath small.
@@ -1301,8 +1440,9 @@ impl Mutex {
         observed_state: usize,
         current_state: *mut Thread,
     ) -> ! {
-        // `observed_state` was passed as an integer by C++, so carries no provenance. Only name
-        // the other holder recorded in the reloaded state if it still matches.
+        // `observed_state` is passed as an integer (by C++, or by `Mutex::release`), so carries no
+        // provenance. Only name the other holder recorded in the reloaded state if it still
+        // matches.
         let other_holder = if current_state.addr() == observed_state {
             Self::holder_from_val(current_state)
         } else {
@@ -1373,6 +1513,37 @@ static_assert!(
 );
 static_assert!(offset_of!(Mutex, val) == bindings::MutexLayout_kValOffset);
 static_assert!(offset_of!(Mutex, wait) == bindings::MutexLayout_kWaitOffset);
+// `Mutex` has no padding bytes, so all of its bytes are initialized (see
+// `Mutex::raw_storage_slice`).
+static_assert!(
+    size_of::<Mutex>()
+        == size_of::<UnsafeCell<MutexNameStorage>>()
+            + size_of::<UnsafeCell<fbl::Canary<MAGIC>>>()
+            + size_of::<AtomicU32>()
+            + size_of::<AtomicPtr<Thread>>()
+            + size_of::<LazyOwnedWaitQueue>()
+);
+
+impl Default for Mutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Mutex {
+    fn drop(self: Pin<&mut Self>) {
+        // SAFETY: Rust is destroying this `Mutex`, which it owns. Every thread that holds, is
+        // blocked on, or is attempting to acquire the mutex does so through a borrow of it, so
+        // none may remain once it is being dropped. Another thread may only still be finishing a
+        // release of it through a raw pointer, which `destroy` waits for; as `Mutex` is `!Unpin`,
+        // `Pin<&mut Self>` makes no uniqueness assertion that conflicts with that thread's
+        // accesses. As for the C++ `~Mutex`, a `Mutex` must be destroyed in thread context, which
+        // `destroy` debug-asserts, and `destroy` panics (when `LK_DEBUGLEVEL > 0`) if the mutex
+        // is still locked. The members are dropped after this returns.
+        unsafe { self.destroy() };
+    }
+}
 
 /// `CriticalMutex` is a mutex variant that uses a thread timeslice extension to
 /// disable preemption for a limited time during the critical section.
@@ -1418,6 +1589,277 @@ static_assert!(size_of::<CriticalMutex>() == size_of::<bindings::CriticalMutex>(
 static_assert!(align_of::<CriticalMutex>() == align_of::<bindings::CriticalMutex>());
 // The C++ private `Mutex` base class is CriticalMutex's only base and is at offset zero.
 static_assert!(offset_of!(CriticalMutex, mutex) == 0);
+
+impl CriticalMutex {
+    /// Views `mutex` as a `CriticalMutex`.
+    ///
+    /// A `CriticalMutex` is a `Mutex` that is acquired with a timeslice extension, so the same
+    /// `Mutex` may be acquired as either, provided each acquisition is released the same way it
+    /// was acquired.
+    #[inline(always)]
+    fn from_mutex(mutex: &Mutex) -> &Self {
+        // SAFETY: `CriticalMutex` is a `repr(transparent)` wrapper around a `Mutex`.
+        unsafe { &*ptr::from_ref(mutex).cast::<Self>() }
+    }
+
+    /// Acquire the mutex, spinning for at most `spin_max_duration` before blocking.
+    ///
+    /// Returns whether or not a time slice extension was set, and must be subsequently cleared on
+    /// release. More simply, the return value must be passed into [`CriticalMutex::release`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`Mutex::acquire`].
+    #[must_use]
+    #[inline]
+    pub unsafe fn acquire(&self, spin_max_duration: DurationMono) -> bool {
+        // TODO(maniscalco): What's the right duration here?  Is it a function of
+        // spin_max_duration?
+        let timeslice_extension = WithTimesliceExtension { value: spin_max_duration };
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.mutex.acquire_common(spin_max_duration, timeslice_extension) }
+    }
+
+    /// Release the mutex. Must be held by the current thread. `should_clear` is the return value
+    /// of the matching [`CriticalMutex::acquire`] call.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Mutex::release`].
+    #[inline]
+    pub unsafe fn release(this: NonNull<Self>, should_clear: bool) {
+        // SAFETY: `CriticalMutex` is a `repr(transparent)` wrapper around a `Mutex`, so `this`
+        // points to the underlying `Mutex`. The remaining requirements are forwarded from the
+        // caller.
+        unsafe { Mutex::release(this.cast::<Mutex>()) };
+
+        if should_clear {
+            thread::preempt_clear_timeslice_extension();
+        }
+    }
+}
+
+// SAFETY: `Mutex::acquire` and `Mutex::release` enforce mutual exclusion on `Mutex`.
+unsafe impl LockPolicy<Mutex> for Mutex {
+    type AcquireArgs = ();
+    type GuardState = ();
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
+    /// caller must be in a thread context where blocking on a kernel mutex is permitted.
+    #[inline]
+    unsafe fn acquire(lock: &Mutex, _state: &mut Self::GuardState, _args: ()) {
+        // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
+        unsafe { lock.acquire(Mutex::SPIN_MAX_DURATION) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, `state` must have been previously populated by `acquire`, the
+    /// calling thread must not currently hold `lock`, and blocking on a kernel mutex must be
+    /// permitted.
+    #[inline]
+    unsafe fn reacquire(lock: &Mutex, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
+        unsafe { <Self as LockPolicy<Mutex>>::acquire(lock, state, ()) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized and currently held by the calling thread with `state` produced
+    /// by the corresponding `acquire` or `reacquire` call.
+    #[inline]
+    unsafe fn release(lock: &Mutex, _state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees `lock` is live and held by the current thread, and the
+        // kernel only releases mutexes in blockable thread context with no `ChainLockTransaction`
+        // active (as `Mutex::release` debug-asserts). `lock` borrows the mutex for the whole call,
+        // so its storage cannot be freed or reused before the release has been published, and
+        // `destroy` waits for a contended release to stop accessing it. Holding `lock` across
+        // the point where the release is published is sound as `Mutex` has no `Freeze` bytes.
+        unsafe { Mutex::release(NonNull::from(lock)) };
+    }
+}
+
+// SAFETY: `Mutex::acquire` and `Mutex::release` enforce exclusive mutual exclusion on `Mutex`.
+unsafe impl ExclusiveLockPolicy<Mutex> for Mutex {}
+
+/// Lock policy for acquiring and releasing a `Mutex`, spinning for at most the given monotonic
+/// duration (in nanoseconds) before falling back to blocking.
+///
+/// This is the equivalent of the C++ `Guard<Mutex> guard{&lock, spin_max_duration}`. For
+/// comparison, the default `Mutex` policy spins for at most [`Mutex::SPIN_MAX_DURATION`].
+///
+/// This policy can be used with [`TrackedMutex`] and an untracked [`Mutex`], but not with
+/// [`TrackedCriticalMutex`], as it would acquire the lock as a plain `Mutex` and bypass the
+/// [`CriticalMutex`] timeslice extension.
+pub struct MutexSpinMaxDurationPolicy;
+
+// SAFETY: `Mutex::acquire` and `Mutex::release` enforce mutual exclusion on `Mutex`.
+unsafe impl LockPolicy<Mutex> for MutexSpinMaxDurationPolicy {
+    type AcquireArgs = zx_duration_mono_t;
+    type GuardState = zx_duration_mono_t;
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
+    /// caller must be in a thread context where blocking on a kernel mutex is permitted.
+    #[inline]
+    unsafe fn acquire(
+        lock: &Mutex,
+        state: &mut Self::GuardState,
+        spin_max_duration: Self::AcquireArgs,
+    ) {
+        // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
+        unsafe { lock.acquire(DurationMono::from_nanos(spin_max_duration)) };
+        *state = spin_max_duration;
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, `state` must have been previously populated by `acquire`, the
+    /// calling thread must not currently hold `lock`, and blocking on a kernel mutex must be
+    /// permitted.
+    #[inline]
+    unsafe fn reacquire(lock: &Mutex, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::reacquire` contract, and `*state` holds the
+        // spin duration recorded by `acquire`.
+        unsafe { Self::acquire(lock, state, *state) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized and currently held by the calling thread with `state` produced
+    /// by the corresponding `acquire` or `reacquire` call.
+    #[inline]
+    unsafe fn release(lock: &Mutex, _state: &mut Self::GuardState) {
+        // SAFETY: A lock acquired by this policy is released the same way as by the default
+        // `Mutex` policy, whose `release` justifies this call.
+        unsafe { Mutex::release(NonNull::from(lock)) };
+    }
+}
+
+// SAFETY: `Mutex::acquire` and `Mutex::release` enforce exclusive mutual exclusion on `Mutex`.
+unsafe impl ExclusiveLockPolicy<Mutex> for MutexSpinMaxDurationPolicy {}
+
+// Restricted to `TrackedMutex`, so that `TrackedCriticalMutex` cannot be acquired as a plain
+// `Mutex`.
+impl_lockdep_tracked_lock_policy!(MutexSpinMaxDurationPolicy, Mutex, Mutex);
+
+// SAFETY: `Mutex` is a physical kernel mutex with a unique storage address.
+unsafe impl RawLock for Mutex {
+    type DefaultPolicy = Self;
+
+    /// # Safety
+    ///
+    /// `_class_id` must be a valid lockdep lock class identifier or null; the returned `PinInit`
+    /// must be used to initialize pinned storage before the mutex is acquired.
+    #[inline]
+    unsafe fn init(_class_id: *const c_void) -> impl PinInit<Self, core::convert::Infallible> {
+        // SAFETY: The closure initializes the provided slot in place before returning Ok(()).
+        unsafe {
+            pin_init_from_closure(move |slot: *mut Self| {
+                slot.write(Self::new());
+                Ok(())
+            })
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut c_void {
+        core::ptr::from_ref(self).cast_mut().cast::<c_void>()
+    }
+}
+
+impl ConstRawLock for Mutex {
+    const INIT: Self = Self::new();
+}
+
+/// Lock policy for acquiring and releasing a `Mutex` as a [`CriticalMutex`].
+pub struct CriticalMutexPolicy;
+
+// SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce mutual exclusion on the
+// `Mutex`.
+unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
+    type AcquireArgs = ();
+    type GuardState = bool;
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
+    /// caller must be in a thread context where blocking on a kernel critical mutex is permitted.
+    #[inline]
+    unsafe fn acquire(lock: &Mutex, should_clear: &mut Self::GuardState, _args: ()) {
+        // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
+        *should_clear =
+            unsafe { CriticalMutex::from_mutex(lock).acquire(Mutex::SPIN_MAX_DURATION) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, `state` must have been previously populated by `acquire`, the
+    /// calling thread must not currently hold `lock`, and blocking on a kernel critical mutex must
+    /// be permitted.
+    #[inline]
+    unsafe fn reacquire(lock: &Mutex, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
+        unsafe { Self::acquire(lock, state, ()) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized and currently held by the calling thread with `should_clear`
+    /// produced by the corresponding `acquire` or `reacquire` call.
+    #[inline]
+    unsafe fn release(lock: &Mutex, should_clear: &mut Self::GuardState) {
+        // SAFETY: As for the default `Mutex` policy's `release`. `CriticalMutex` is a
+        // `repr(transparent)` wrapper around a `Mutex`, which was acquired as a `CriticalMutex` by
+        // the matching `acquire` or `reacquire`, which returned `should_clear`.
+        unsafe {
+            CriticalMutex::release(NonNull::from(lock).cast::<CriticalMutex>(), *should_clear)
+        };
+    }
+}
+
+// SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce exclusive mutual exclusion
+// on the `Mutex`.
+unsafe impl ExclusiveLockPolicy<Mutex> for CriticalMutexPolicy {}
+
+/// Lockdep-tracked kernel mutex matching the Zircon C++ `Lock<Mutex>` layout.
+pub type TrackedMutex = LockdepTracked<Mutex>;
+
+/// Lockdep-tracked kernel critical mutex matching the Zircon C++ `Lock<CriticalMutex>` layout.
+pub type TrackedCriticalMutex = LockdepTracked<Mutex, CriticalMutexPolicy>;
+
+// Must match `kExpectedMutexSize` in `zircon/kernel/lib/ksync/bindings.cc`.
+const _: () = {
+    #[cfg(with_lock_dep)]
+    const EXPECTED_SIZE: usize = if MUTEX_NAME_TRACING_ENABLED { 40 } else { 32 };
+    #[cfg(not(with_lock_dep))]
+    const EXPECTED_SIZE: usize = if MUTEX_NAME_TRACING_ENABLED { 32 } else { 24 };
+
+    assert!(size_of::<TrackedMutex>() == EXPECTED_SIZE);
+    assert!(align_of::<TrackedMutex>() == 8);
+
+    assert!(size_of::<TrackedCriticalMutex>() == EXPECTED_SIZE);
+    assert!(align_of::<TrackedCriticalMutex>() == 8);
+};
+
+/// Lock acquisition policy for [`TrackedCriticalMutex`] with an explicit external lockdep order.
+///
+/// The mutex's lock class must be registered with
+/// [`LOCK_FLAGS_NESTABLE`](ksync::LOCK_FLAGS_NESTABLE), which is checked at compile time. The
+/// order is preserved across `call_unlocked` so that the re-acquisition is validated at the same
+/// position in the nesting.
+///
+/// Unlike the C++ `lockdep::Guard`, which only allows unordered acquisition of a nestable lock
+/// through a type-erased `Lock<CriticalMutex>*`, a `KMutex` with a nestable lock class may also be
+/// acquired without an order through its default policy, which records order `0`. See
+/// [`LOCK_FLAGS_NESTABLE`](ksync::LOCK_FLAGS_NESTABLE) for the validation consequences of mixing
+/// unordered and ordered acquisitions of one class: do not hold an unordered guard across a
+/// nonzero ordered acquisition of the same lock class unless that instance genuinely occupies
+/// order `0` in the class's ordering.
+pub type CriticalMutexOrderedPolicy = ksync::OrderedLockPolicy<CriticalMutexPolicy>;
 
 /// C++ FFI entry point for the body of `Mutex::~Mutex()`; C++ destroys the members itself.
 ///

@@ -20,7 +20,7 @@ use crate::kernel::mp::{
     MpIpi, SMP_MAX_CPUS, mbx_generic_irq, mbx_interrupt_irq, mbx_reschedule_irq,
 };
 use crate::kernel::types::{BOOT_CPU_ID, PAddr, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::pdev_interrupt::{
     InterruptControllerOps, InterruptHandler, InterruptPolarity, InterruptTriggerMode,
     InterruptVector, MsiBlock, pdev_invoke_int_if_present, register_interrupt_controller,
@@ -141,7 +141,7 @@ static LPI_HANDLERS: KCell<[InterruptHandler; MAX_LPIS as usize], GicLpiHandlerL
 
 /// The LPI range allocator. Constructed in `rust_arm_gicv3_init_early`; `gic_init_its` sizes it
 /// with `init`.
-static LPI_ALLOC: LazyInit<Pow2RangeAllocator<RawMutex>> = LazyInit::uninit();
+static LPI_ALLOC: LazyInit<Pow2RangeAllocator<TrackedMutex>> = LazyInit::uninit();
 
 /// Returns a bank covering the distributor registers, accessed 32 bits at a time.
 fn gicd_bank() -> MmioBank<u32, RwSafe> {

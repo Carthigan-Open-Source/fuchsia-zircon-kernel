@@ -99,7 +99,7 @@ bool cpp_ksync_test_lock_validation_enabled() {
 }
 
 // Returns the result of the current thread's most recent validated non-IRQ-safe acquisition, which
-// is where `RawCriticalMutex` acquisitions are validated. Must be called from a valid kernel
+// is where `TrackedCriticalMutex` acquisitions are validated. Must be called from a valid kernel
 // Thread context when WITH_LOCK_DEP is enabled.
 uint8_t cpp_ksync_test_lockdep_last_result() {
 #if WITH_LOCK_DEP

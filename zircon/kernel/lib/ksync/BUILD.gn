@@ -15,8 +15,9 @@ source_set("ksync") {
   deps = [ "//zircon/kernel/lib/lockdep" ]
 }
 
-# The kernel's raw lock implementations (`RawMutex`, `RawCriticalMutex`,
-# `RawSpinlock`, `RawMonitoredSpinlock` and `RawBrwLockPi`) for
+# The kernel's raw lock implementations (`RawSpinlock`, `RawMonitoredSpinlock`
+# and `RawBrwLockPi`, plus re-exports of `TrackedMutex` and
+# `TrackedCriticalMutex` from //zircon/kernel/kernel/mutex.rs) for
 # `//src/lib/ksync`. This is compiled directly into the kernel crate (mounted at
 # `crate::ksync_kernel`) rather than into the `ksync` crate, so that only kernel
 # code can name them directly. Generic code must instead be parameterized
@@ -25,12 +26,10 @@ kernel_rust_mod("ksync-rs") {
   sources = [
     "mod.rs",
     "raw_kernel_brwlock.rs",
-    "raw_kernel_mutex.rs",
     "raw_spin_lock.rs",
   ]
   deps = [
     ":ksync",
-    "//sdk/rust/zx-types",
     "//src/lib/ksync",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",

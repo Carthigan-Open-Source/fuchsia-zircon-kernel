@@ -6,7 +6,7 @@
 
 use crate::arch_rs::InterruptDisableGuard;
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::{
     current_boot_time, current_mono_time, timer_current_boot_ticks, timer_current_mono_ticks,
     timer_get_ticks_to_time_ratio,
@@ -642,7 +642,7 @@ pub struct ClockDispatcherState {
     canary: Canary<{ fbl::magic(b"CLOK") }>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     local_storage: zr::Opaque<MaybeUninit<ClockTransformation>>,
     vmo: Option<RefPtr<VmObject>>,

@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::mem::MaybeUninit;
 use debug::ltrace_entry;
 use fbl::{Canary, RefPtr};
@@ -65,7 +65,7 @@ pub struct PinnedMemoryTokenDispatcherState {
 
     /// Mutex guarding state operations.
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl PinnedMemoryTokenDispatcherState {

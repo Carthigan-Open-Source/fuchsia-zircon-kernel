@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserOutPtr;
 use debug::dprintf;
 use fbl::Canary;
@@ -36,7 +36,7 @@ pub struct SamplerDispatcherState {
     canary: Canary<{ fbl::magic(b"SAMP") }>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl SamplerDispatcherState {

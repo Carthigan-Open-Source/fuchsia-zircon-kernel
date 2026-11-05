@@ -22,7 +22,7 @@ use zx_status::Status;
 /// `generic_const_exprs` feature.
 ///
 /// `M` is the raw lock type of the allocator's mutex. There is no default since the kernel's
-/// `RawMutex` is not visible to this crate; the kernel supplies its `RawMutex`.
+/// `TrackedMutex` is not visible to this crate; the kernel supplies its `TrackedMutex`.
 #[guarded]
 pub struct IdAllocator<
     T: Copy + Ord + TryFrom<usize> + TryInto<usize> + 'static,

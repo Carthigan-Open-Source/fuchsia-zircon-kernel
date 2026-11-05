@@ -12,7 +12,7 @@ use super::handle::KernelHandle;
 use super::mbuf::MBufChain;
 use super::socket_dispatcher_ffi::cpp_socket_dispatcher_create;
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -261,7 +261,7 @@ impl SocketDispatcher {
     #[inline]
     unsafe fn peer<'a>(
         &'a self,
-        guard: &PeeredStateMuGuard<'_, Self, RawCriticalMutex>,
+        guard: &PeeredStateMuGuard<'_, Self, TrackedCriticalMutex>,
     ) -> Option<&'a Self> {
         // SAFETY: `guard` holds the shared `PeerHolder` lock, and the caller guarantees that the
         // returned reference is not used after `guard` is dropped/unlocked or `peer_mut()` is
@@ -348,7 +348,7 @@ impl SocketDispatcher {
     fn write_self_locked(
         &self,
         peer: &Self,
-        mut guard: Pin<&mut PeeredStateMuGuard<'_, SocketDispatcher, RawCriticalMutex>>,
+        mut guard: Pin<&mut PeeredStateMuGuard<'_, SocketDispatcher, TrackedCriticalMutex>>,
         src: UserInPtr<core::ffi::c_char>,
         len: usize,
     ) -> Result<usize, Status> {

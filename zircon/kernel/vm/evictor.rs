@@ -7,7 +7,7 @@
 use crate::counters::define_kcounter;
 use crate::kernel::event::AutounsignalEvent;
 use crate::kernel::thread::{Thread, ThreadPtr};
-use crate::ksync_kernel::{RawMonitoredSpinlock, RawMutex};
+use crate::ksync_kernel::{RawMonitoredSpinlock, TrackedMutex};
 use crate::platform_rs::timer::InstantMono;
 use crate::vm::compression::VmCompression;
 use crate::vm::page::VmPagePtr;
@@ -266,7 +266,7 @@ pub struct Evictor {
     /// from overshooting the free memory targets required by various simultaneous eviction
     /// requests.
     #[mutex]
-    eviction_lock: KMutex<RawMutex>,
+    eviction_lock: KMutex<TrackedMutex>,
 
     /// Tracks the total amount of evictions performed by `evict_until_targets_met`. This allows
     /// parallel evictions to combine their eviction progress instead of acting serially.

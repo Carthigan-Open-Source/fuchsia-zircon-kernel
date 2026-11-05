@@ -6,7 +6,7 @@
 
 use crate::counters::define_kcounter;
 use crate::debuglog_rs::{DlogReaderStorage, dlog_record_t, dlog_write};
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -59,7 +59,7 @@ pub struct LogDispatcherState {
     flags: u32,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl LogDispatcherState {

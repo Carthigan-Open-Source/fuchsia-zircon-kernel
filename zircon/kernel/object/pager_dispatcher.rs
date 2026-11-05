@@ -6,7 +6,7 @@
 
 use crate::counters::define_kcounter;
 use crate::kernel::thread;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserOutPtr;
 use crate::vm::page_source::PageSource;
 use crate::vm::vm_object::VmObject;
@@ -128,7 +128,7 @@ pub struct PagerDispatcherState {
     canary: Canary<{ fbl::magic(b"PGRD") }>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     #[pin]
     #[guarded_by(lock)]

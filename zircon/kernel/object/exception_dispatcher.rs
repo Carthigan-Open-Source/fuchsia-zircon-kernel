@@ -12,7 +12,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::event::AutounsignalEvent;
 use crate::kernel::thread::THREAD_SIGNAL_SUSPEND;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ptr::NonNull;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
@@ -74,7 +74,7 @@ pub struct ExceptionDispatcherState {
     response_event: AutounsignalEvent,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 // SAFETY: `report` and `arch_context` are protected by `lock` and cleared before the pointed-to

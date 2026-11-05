@@ -15,6 +15,7 @@ mod intensive_thread_tests {
     use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
     use crate::kernel::event::{AutounsignalEvent, Event};
     use crate::kernel::mp::is_cpu_online;
+    use crate::kernel::mutex::Mutex;
     use crate::kernel::scheduler::{
         BaseProfile, SchedDeadlineParams, SchedDiscipline, SchedulerState, peek_active_mask,
         sched_ms,
@@ -27,7 +28,7 @@ mod intensive_thread_tests {
     use crate::kernel::types::{
         INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
     };
-    use crate::ksync_kernel::{RawMutexStorage, RawSpinlockStorage};
+    use crate::ksync_kernel::RawSpinlockStorage;
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use crate::top::debug::spin;
     use core::cell::UnsafeCell;
@@ -76,13 +77,13 @@ mod intensive_thread_tests {
         static SHARED: AtomicUsize = AtomicUsize::new(0);
 
         // SAFETY: `arg` points to `m` on `mutex_test`'s stack, which outlives all worker threads.
-        let m = unsafe { &*arg.cast::<RawMutexStorage>() };
+        let m = unsafe { &*arg.cast::<Mutex>() };
         let mut rng = new_rng();
 
         for _i in 0..ITERATIONS {
             // SAFETY: `m` is initialized, we are in a blockable thread context and do not already
             // hold `m`, and we release `m` below on the same thread.
-            unsafe { <RawMutexStorage as LockPolicy<RawMutexStorage>>::acquire(m, &mut (), ()) };
+            unsafe { <Mutex as LockPolicy<Mutex>>::acquire(m, &mut (), ()) };
 
             if SHARED.load(Ordering::Relaxed) != 0 {
                 panic!("someone else has messed with the shared data");
@@ -96,7 +97,7 @@ mod intensive_thread_tests {
             SHARED.store(0, Ordering::Relaxed);
 
             // SAFETY: The current thread acquired `m` above.
-            unsafe { <RawMutexStorage as LockPolicy<RawMutexStorage>>::release(m, &mut ()) };
+            unsafe { <Mutex as LockPolicy<Mutex>>::release(m, &mut ()) };
             if rng.random_ratio(1, 5) {
                 r#yield();
             }
@@ -108,7 +109,7 @@ mod intensive_thread_tests {
     /// Stress-tests mutex acquisition and release across 5 concurrent threads.
     #[test]
     fn mutex_test() {
-        let m = RawMutexStorage::const_init();
+        let m = Mutex::new();
         let m_ptr: *mut c_void = ptr::from_ref(&m).cast_mut().cast();
 
         let mut threads = [None; 5];
@@ -150,11 +151,11 @@ mod intensive_thread_tests {
             struct Args {
                 #[pin]
                 test_blocker: Event,
-                test_mutex: [RawMutexStorage; INHERIT_TEST_MUTEX_COUNT],
+                test_mutex: [Mutex; INHERIT_TEST_MUTEX_COUNT],
             }
             stack_pin_init!(let args = pin_init!(Args {
                 test_blocker <- Event::init_unsignaled(),
-                test_mutex: [const { RawMutexStorage::const_init() }; INHERIT_TEST_MUTEX_COUNT],
+                test_mutex: [const { Mutex::new() }; INHERIT_TEST_MUTEX_COUNT],
             }));
 
             // worker thread to stress the priority inheritance mechanism
@@ -177,13 +178,7 @@ mod intensive_thread_tests {
                     for mutex in args.test_mutex.iter().take(r) {
                         // SAFETY: We acquire `test_mutex[0..r]` in ascending order in a blockable
                         // thread context and release them in reverse order below.
-                        unsafe {
-                            <RawMutexStorage as LockPolicy<RawMutexStorage>>::acquire(
-                                mutex,
-                                &mut (),
-                                (),
-                            )
-                        };
+                        unsafe { <Mutex as LockPolicy<Mutex>>::acquire(mutex, &mut (), ()) };
                     }
 
                     // wait on an event for a period of time, to try to have other grabber threads
@@ -198,12 +193,7 @@ mod intensive_thread_tests {
                     // release in reverse order
                     for mutex in args.test_mutex.iter().take(r).rev() {
                         // SAFETY: The current thread acquired `mutex` in the loop above.
-                        unsafe {
-                            <RawMutexStorage as LockPolicy<RawMutexStorage>>::release(
-                                mutex,
-                                &mut (),
-                            )
-                        };
+                        unsafe { <Mutex as LockPolicy<Mutex>>::release(mutex, &mut ()) };
                     }
                 }
 

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::vm::compression::{StrategyCompressResult, VmCompressionStrategy};
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::vm::vm_get_zero_page_paddr;
@@ -26,7 +26,7 @@ use pin_init::{PinInit, pin_data, pin_init};
 #[pin_data]
 pub struct VmLz4Compressor {
     #[mutex]
-    compress_lock: KMutex<RawMutex>,
+    compress_lock: KMutex<TrackedMutex>,
 
     /// The acceleration factor that is directly passed into the lz4 compress methods. Is set by
     /// the constructor and has no default value. Making this mutable would require a different
@@ -67,7 +67,7 @@ zr::static_assert!(page::SIZE >= 4096 && page::SIZE <= LZ4_MAX_INPUT_SIZE as usi
 // manual the compiler no longer checks the fields, so any new field must be audited against them.
 //
 // SAFETY: Each field may be moved to another thread:
-// - `compress_lock`: `KMutex<RawMutex>` is `Send` because `RawMutex` is.
+// - `compress_lock`: `KMutex<TrackedMutex>` is `Send` because `TrackedMutex` is.
 // - `acceleration`: `c_int` is `Send`.
 // - `compressed_zero`: The box uniquely owns its heap allocation, `[u8]` is `Send`, and the kernel
 //   heap allows the allocation to be freed from any thread.
@@ -75,7 +75,7 @@ zr::static_assert!(page::SIZE >= 4096 && page::SIZE <= LZ4_MAX_INPUT_SIZE as usi
 //   pointers into thread-local state.
 unsafe impl Send for VmLz4Compressor {}
 // SAFETY: Each field may be shared between threads:
-// - `compress_lock`: `KMutex<RawMutex>` is `Sync` because `RawMutex` is.
+// - `compress_lock`: `KMutex<TrackedMutex>` is `Sync` because `TrackedMutex` is.
 // - `acceleration`: `c_int` is `Sync`, and it is immutable after construction.
 // - `compressed_zero`: `&Self` only exposes `&[u8]`, and `[u8]` is `Sync`. It is only written
 //   through `Pin<&mut Self>` in `init`, which `create` calls before the object is returned or

@@ -10,7 +10,7 @@ use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE, curr_cpu_num};
 use crate::counters::define_kcounter;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{AutoPreemptDisabler, current_memory_allocation_state_is_enabled};
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::page_state::VmPageState;
 use crate::vm::page_state::bindings::vm_page_state;
@@ -116,14 +116,14 @@ pub type AvailablePages = usize;
 struct CpuCache {
     _align: CpuAlignMarker,
     #[mutex]
-    cache_lock: KMutex<RawMutex>,
+    cache_lock: KMutex<TrackedMutex>,
     #[guarded_by(cache_lock)]
     available_pages: usize,
     #[pin]
     #[guarded_by(cache_lock)]
     free_list: PageList,
     #[mutex]
-    fill_lock: KMutex<RawMutex>,
+    fill_lock: KMutex<TrackedMutex>,
     #[guarded_by(cache_lock)]
     random_should_wait_state: Option<usize>,
 }

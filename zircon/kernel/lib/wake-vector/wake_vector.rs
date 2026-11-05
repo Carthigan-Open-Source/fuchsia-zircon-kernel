@@ -139,7 +139,7 @@ fn limit_size_t_u32(size: usize) -> u32 {
 ///   via `call_unlocked`.
 mod lists {
     use super::WakeEvent;
-    use crate::ksync_kernel::{RawMutex, RawSpinlock};
+    use crate::ksync_kernel::{RawSpinlock, TrackedMutex};
     use core::marker::PhantomPinned;
     use core::pin::Pin;
     use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, TrackingSize};
@@ -233,7 +233,7 @@ mod lists {
     crate::ksync_kernel::declare_singleton_mutex!(pub GlobalListLock);
     crate::ksync_kernel::declare_singleton_spinlock!(pub PendingListLock);
 
-    pub type GlobalGuard<'a> = Pin<&'a mut KMutexGuard<'static, GlobalListLock, RawMutex>>;
+    pub type GlobalGuard<'a> = Pin<&'a mut KMutexGuard<'static, GlobalListLock, TrackedMutex>>;
     pub type PendingGuard<'a> = Pin<&'a mut KMutexGuard<'static, PendingListLock, RawSpinlock>>;
 
     static GLOBAL_LIST: KOnceCell<GlobalListHolder, GlobalListLock> = KOnceCell::new();

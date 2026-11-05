@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::{RawCriticalMutex, RawMutex, declare_singleton_critical_mutex};
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex, declare_singleton_critical_mutex};
 #[cfg(console_enabled)]
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
@@ -38,9 +38,9 @@ use zx_types::{
 use super::KernelHandle;
 use super::resource_dispatcher_ffi::cpp_resource_dispatcher_create;
 
-type Region = region_alloc::Region<RawMutex>;
-type RegionAllocator = region_alloc::RegionAllocator<RawMutex>;
-type RegionPool = region_alloc::RegionPool<RawMutex>;
+type Region = region_alloc::Region<TrackedMutex>;
+type RegionAllocator = region_alloc::RegionAllocator<TrackedMutex>;
+type RegionPool = region_alloc::RegionPool<TrackedMutex>;
 
 /// Maximum size for the global region pool (64 KiB).
 const MAX_REGION_POOL_SIZE: usize = 64 << 10;
@@ -180,7 +180,7 @@ pub struct ResourceDispatcherState {
     node: DoublyLinkedListNode<ResourceDispatcher>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     kind: zx_rsrc_kind_t,
     flags: u32,

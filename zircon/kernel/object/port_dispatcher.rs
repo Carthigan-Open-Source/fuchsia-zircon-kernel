@@ -130,7 +130,7 @@ use super::handle::{HandleRef, KernelHandle};
 use super::port_dispatcher_ffi::*;
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher::{AutoBlocked, Blocked};
-use crate::ksync_kernel::{RawCriticalMutex, RawSpinlock};
+use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -963,7 +963,7 @@ pub struct PortDispatcherState {
     sema: Semaphore,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     #[guarded_by(lock)]
     zero_handles: bool,

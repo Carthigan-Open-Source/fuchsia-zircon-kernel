@@ -9,7 +9,7 @@ use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::kernel::relaxed_atomic::{RelaxedAtomicBool, RelaxedAtomicU32, RelaxedAtomicU64};
 use crate::kernel::thread::{self, Thread, ThreadPtr};
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
@@ -582,13 +582,13 @@ pub struct PageQueues {
     /// latency sensitive operations, such as adding / removing pages, that only need to modify the
     /// list, can happen without false contention with other page queues operations.
     #[mutex]
-    list_lock: KMutex<RawCriticalMutex>,
+    list_lock: KMutex<TrackedCriticalMutex>,
 
     /// General lock used to protect all logic and members that are not part of critical latency
     /// sensitive operations.
     /// Where both locks need to be acquired, `lock` must be acquired prior to the `list_lock`.
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     /// Externally supplied event that we should signal anytime aging occurs.
     // Safety invariant: If `Some(ptr)`, `ptr` points to a valid, initialized `Event` that
@@ -899,7 +899,7 @@ impl PageQueues {
     /// Preferably *Array variations should be used, but this provides a higher performance
     /// mechanism when needed.
     #[inline]
-    pub fn get_lock(&self) -> &KMutex<PageQueuesListLockClass, RawCriticalMutex> {
+    pub fn get_lock(&self) -> &KMutex<PageQueuesListLockClass, TrackedCriticalMutex> {
         &self.list_lock
     }
 

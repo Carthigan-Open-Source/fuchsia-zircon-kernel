@@ -8,25 +8,15 @@
 #define ZIRCON_KERNEL_LIB_KSYNC_BINDINGS_H_
 
 #include <stdint.h>
-#include <zircon/time.h>
 
 #include <arch/interrupt.h>
 #include <kernel/brwlock.h>
-#include <kernel/mutex.h>
 #include <kernel/spinlock.h>
 #include <lockdep/lockdep.h>
 
 extern "C" {
 
 interrupt_saved_state_t cpp_ksync_interrupt_save();
-void cpp_mutex_destroy(Mutex* lock);
-void cpp_mutex_acquire(Mutex* lock);
-void cpp_mutex_acquire_with_spin_max_duration(Mutex* lock, zx_duration_mono_t spin_max_duration);
-void cpp_mutex_release(Mutex* lock);
-bool cpp_mutex_is_contested(Mutex* lock);
-bool cpp_mutex_is_held(const Mutex* lock);
-bool cpp_critical_mutex_acquire(CriticalMutex* lock);
-void cpp_critical_mutex_release(CriticalMutex* lock, bool should_clear);
 void cpp_spinlock_init(SpinLock* lock, const void* class_id);
 void cpp_spinlock_destroy(SpinLock* lock);
 interrupt_saved_state_t cpp_spinlock_acquire_irqsave(SpinLock* lock);

@@ -27,7 +27,7 @@ use crate::kernel::thread::{
     signal_policy_exception,
 };
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::ktrace_rs::{
     KTrace, category_enabled, duration_begin_timestamp, duration_end_timestamp,
     flow_begin_timestamp, flow_end_timestamp, flow_step_timestamp,
@@ -226,7 +226,7 @@ pub struct ChannelDispatcherState {
     // When acquiring both the peer holder lock and `channel_lock` be sure to acquire the peer
     // holder lock first.
     #[mutex]
-    channel_lock: KMutex<RawCriticalMutex>,
+    channel_lock: KMutex<TrackedCriticalMutex>,
 
     #[guarded_by(channel_lock)]
     #[pin]
@@ -983,7 +983,7 @@ impl ChannelDispatcher {
     #[inline]
     fn peer<'a>(
         &'a self,
-        guard: &PeeredStateMuGuard<'_, Self, RawCriticalMutex>,
+        guard: &PeeredStateMuGuard<'_, Self, TrackedCriticalMutex>,
     ) -> Option<&'a Self> {
         // SAFETY: `guard` holds the shared `PeerHolder` lock, so the peer `RefPtr` in `guard`
         // cannot be cleared or dropped while `guard` is alive.

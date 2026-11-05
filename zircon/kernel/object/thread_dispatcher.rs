@@ -29,7 +29,7 @@ use crate::kernel::scheduler_state::{
     DEFAULT_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
 };
 use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
-use crate::ksync_kernel::{RawCriticalMutex, RawSpinlock};
+use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
 use core::ffi::c_void;
 use debug::{ltrace_entry_obj, ltrace_exit_obj, ltracef};
 use fbl::{Canary, RefPtr};
@@ -133,7 +133,7 @@ pub struct ThreadDispatcherState {
     pub(crate) core_thread_lock: KMutex<RawSpinlock>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 zr::static_assert_size_and_align!(

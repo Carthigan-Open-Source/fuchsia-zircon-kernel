@@ -16,7 +16,7 @@ use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{VmPageList, VmPageSpliceList};
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::page_source::MultiPageRequest;
@@ -434,10 +434,10 @@ pub struct VmCowPagesLockClass;
 
 impl LockClass for VmCowPagesLockClass {
     const ID: *mut c_void = core::ptr::null_mut();
-    const FLAGS: ksync::LockFlags = RawCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_NESTABLE;
+    const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_NESTABLE;
 }
 
-pub type VmCowPagesLock = KMutex<VmCowPagesLockClass, RawCriticalMutex>;
+pub type VmCowPagesLock = KMutex<VmCowPagesLockClass, TrackedCriticalMutex>;
 
 /// Helper object for finishing VmCowPages operations that must occur after the lock is dropped.
 /// This is necessary due to some operations being externally locked. Consider this sequence:
@@ -834,7 +834,7 @@ impl<'a> PriorityChanger<'a> {
     pub fn lock(&self) -> &'a VmCowPagesLock {
         // SAFETY: `cpp_priority_changer_lock` returns `&target_->lock_`, a subobject of the
         // target `VmCowPages`. The C++ `Lock<CriticalMutex>` is layout-compatible with
-        // `KMutex<VmCowPagesLockClass, RawCriticalMutex>`.
+        // `KMutex<VmCowPagesLockClass, TrackedCriticalMutex>`.
         unsafe { &*bindings::cpp_priority_changer_lock(self.opaque.get()).cast::<VmCowPagesLock>() }
     }
 
@@ -1697,7 +1697,7 @@ impl VmCowPages {
     #[inline]
     pub fn lock(
         &self,
-    ) -> impl PinInit<KMutexGuard<'_, VmCowPagesLockClass, RawCriticalMutex>, Infallible> {
+    ) -> impl PinInit<KMutexGuard<'_, VmCowPagesLockClass, TrackedCriticalMutex>, Infallible> {
         // SAFETY: `self.as_raw()` points to a live VmCowPages.
         let lock = unsafe { bindings::cpp_vm_cow_pages_get_lock(self.as_raw()) };
         let lock: *mut VmCowPagesLock = lock.cast();

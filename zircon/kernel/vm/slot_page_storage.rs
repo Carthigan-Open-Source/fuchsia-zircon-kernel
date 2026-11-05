@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::vm::compression::{MemoryUsage, VmCompressedStorage};
 use crate::vm::compressor::CompressedRef;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
@@ -266,7 +266,7 @@ pub struct VmSlotPageStorage {
     canary: Canary<{ fbl::magic(b"SPS_") }>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     /// Maintain a list of pages for every possible max contiguous free slots in those pages. The 0
     /// entry, i.e. pages that have no free slots, represent completely full pages and are tracked

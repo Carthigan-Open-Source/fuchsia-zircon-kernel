@@ -52,8 +52,8 @@
 //! # Thread Safety
 //!
 //! The allocator uses a generic lock parameter `L` (implementing `RawLock`) to synchronize access.
-//! There is no default: the kernel's `RawMutex` is not visible to this crate, so callers must
-//! supply the lock type (e.g. the kernel's `RawMutex`).
+//! There is no default: the kernel's `TrackedMutex` is not visible to this crate, so callers must
+//! supply the lock type (e.g. the kernel's `TrackedMutex`).
 
 use crate::recyclable::Recyclable;
 use crate::ref_counted::HasRefCount;
@@ -119,7 +119,7 @@ struct FreeListEntry {
 /// # Generics
 ///
 /// * `T`: The type of object allocated by this allocator.
-/// * `L`: The synchronization primitive (e.g. the kernel's `RawMutex`).
+/// * `L`: The synchronization primitive (e.g. the kernel's `TrackedMutex`).
 /// * `SLAB_SIZE`: The size of each memory slab in bytes (defaults to 16KB).
 /// * `TRACK_OBJECT_COUNT`: Enable allocation tracking (e.g. `obj_count`, `max_obj_count`).
 ///

@@ -21,7 +21,7 @@ use zx_types::{ZX_RSRC_KIND_MMIO, zx_rsrc_kind_t};
 #[cfg(target_arch = "x86_64")]
 use zx_types::ZX_RSRC_KIND_IOPORT;
 
-type RegionAllocator = region_alloc::RegionAllocator<crate::ksync_kernel::RawMutex>;
+type RegionAllocator = region_alloc::RegionAllocator<crate::ksync_kernel::TrackedMutex>;
 
 const LOCAL_TRACE: u32 = 0;
 

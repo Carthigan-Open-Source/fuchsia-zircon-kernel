@@ -11,7 +11,7 @@ mod mutex_spin_time_tests {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::ksync_kernel::RawMutexSpinMaxDurationPolicy;
+    use crate::ksync_kernel::MutexSpinMaxDurationPolicy;
     use affine::{Ratio, Round};
     use kprint::kprintln;
     use pin_init::{pin_init, stack_pin_init};
@@ -89,7 +89,7 @@ mod mutex_spin_time_tests {
         #[ksync::guarded]
         struct Args {
             #[mutex]
-            the_mutex: ksync::KMutex<crate::ksync_kernel::RawMutex>,
+            the_mutex: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
             spin_max_duration: DurationMono,
             interlock: AtomicBool,
         }
@@ -116,7 +116,7 @@ mod mutex_spin_time_tests {
             }
 
             ksync::lock!(
-                let _guard = args.lock_the_mutex_policy_with::<RawMutexSpinMaxDurationPolicy>(
+                let _guard = args.lock_the_mutex_policy_with::<MutexSpinMaxDurationPolicy>(
                     args.spin_max_duration.into_nanos()
                 )
             );

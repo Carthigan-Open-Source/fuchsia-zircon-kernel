@@ -11,10 +11,10 @@ use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::ksync_kernel::RawMutexStorage;
+use crate::kernel::mutex::Mutex;
 use debug::{ltracef, tracef};
 use fbl::RefPtr;
-use ksync::{LockPolicy, RawLock};
+use ksync::LockPolicy;
 use zx_status::Status;
 
 use super::bootstrap16_ffi::{
@@ -124,7 +124,7 @@ zr::static_assert!(offset_of!(X86ApBootstrapData, per_cpu) == BCD_PER_CPU_BASE_O
 /// Initialized once during single-threaded early boot in [`x86_bootstrap16_init`] before secondary
 /// CPU bringup calls [`x86_bootstrap16_acquire`], so `Ordering::Relaxed` is sufficient.
 static BOOTSTRAP_PHYS_ADDR: AtomicUsize = AtomicUsize::new(usize::MAX);
-static BOOTSTRAP_LOCK: RawMutexStorage = RawMutexStorage::INIT;
+static BOOTSTRAP_LOCK: Mutex = Mutex::new();
 
 struct BootstrapAspaceCell(UnsafeCell<Option<RefPtr<VmAspace>>>);
 
@@ -185,10 +185,10 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     let bootstrap_virt_addr_cell = Cell::new(core::ptr::null_mut::<c_void>());
 
     // Ensure only one caller is using the bootstrap region.
-    // SAFETY: `BOOTSTRAP_LOCK` is a statically initialized `RawMutexStorage` (`Mutex`) whose
+    // SAFETY: `BOOTSTRAP_LOCK` is a statically initialized `Mutex` whose
     // ownership spans from `x86_bootstrap16_acquire` to `x86_bootstrap16_release`.
     unsafe {
-        <RawMutexStorage as RawLock>::DefaultPolicy::acquire(&BOOTSTRAP_LOCK, &mut (), ());
+        <Mutex as LockPolicy<Mutex>>::acquire(&BOOTSTRAP_LOCK, &mut (), ());
     }
 
     // Clean up the kernel address space on the way out. The bootstrap address space does not need
@@ -202,7 +202,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
         }
         // SAFETY: `BOOTSTRAP_LOCK` was acquired on the current thread above.
         unsafe {
-            <RawMutexStorage as RawLock>::DefaultPolicy::release(&BOOTSTRAP_LOCK, &mut ());
+            <Mutex as LockPolicy<Mutex>>::release(&BOOTSTRAP_LOCK, &mut ());
         }
     });
 
@@ -410,6 +410,6 @@ pub(super) unsafe fn x86_bootstrap16_release(bootstrap_aperture: *mut c_void) {
 
     // SAFETY: `BOOTSTRAP_LOCK` was acquired in `x86_bootstrap16_acquire` on the current thread.
     unsafe {
-        <RawMutexStorage as RawLock>::DefaultPolicy::release(&BOOTSTRAP_LOCK, &mut ());
+        <Mutex as LockPolicy<Mutex>>::release(&BOOTSTRAP_LOCK, &mut ());
     }
 }

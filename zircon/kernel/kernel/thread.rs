@@ -5807,7 +5807,7 @@ mod preempt_disable_tests {
     #[ksync::guarded]
     struct CriticalMutexHolder {
         #[mutex]
-        mutex: ksync::KMutex<crate::ksync_kernel::RawCriticalMutex>,
+        mutex: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
     }
 
     /// An AutoPreemptDisabler inside a CriticalMutex does not clear the mutex's extension.
@@ -5825,7 +5825,7 @@ mod preempt_disable_tests {
         }));
 
         {
-            // `KMutex<RawCriticalMutex>`'s guard is the `Acquire`/`Release(should_clear)` pair.
+            // `KMutex<TrackedCriticalMutex>`'s guard is the `Acquire`/`Release(should_clear)` pair.
             ksync::lock!(let _guard = holder.lock_mutex());
 
             expect_false!(preemption_state.preempt_is_enabled());
@@ -5838,6 +5838,29 @@ mod preempt_disable_tests {
                 expect_false!(preemption_state.evaluate_timeslice_extension());
                 expect_false!(preemption_state.preempt_is_enabled());
             }
+        }
+    }
+
+    /// Releasing a `CriticalMutex` clears the timeslice extension set by acquiring it.
+    #[test]
+    fn test_critical_mutex_release_clears_timeslice_extension() {
+        // SAFETY: The current thread stays alive for the duration of this test, and
+        // `PreemptionState` is all relaxed atomics; no `&Thread` is formed.
+        let preemption_state = unsafe { &*current_preemption_state() };
+
+        stack_pin_init!(let holder = pin_init!(CriticalMutexHolder {
+            mutex <- ksync::KMutex::init(),
+        }));
+
+        expect_true!(preemption_state.preempt_is_enabled());
+        // Acquire twice, to check that the first release left no extension behind that would
+        // prevent the second acquisition from setting its own.
+        for _ in 0..2 {
+            {
+                ksync::lock!(let _guard = holder.lock_mutex());
+                expect_false!(preemption_state.preempt_is_enabled());
+            }
+            expect_true!(preemption_state.preempt_is_enabled());
         }
     }
 

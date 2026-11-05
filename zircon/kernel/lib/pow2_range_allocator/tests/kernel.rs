@@ -15,7 +15,7 @@ mod tests {
     use zx_status::Status;
 
     type Pow2RangeAllocator =
-        pow2_range_allocator::Pow2RangeAllocator<crate::ksync_kernel::RawMutex>;
+        pow2_range_allocator::Pow2RangeAllocator<crate::ksync_kernel::TrackedMutex>;
 
     /// Tests that `init` accepts only power of two maximum allocation sizes.
     #[test]

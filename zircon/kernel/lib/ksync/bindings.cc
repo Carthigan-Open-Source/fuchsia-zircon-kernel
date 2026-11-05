@@ -13,6 +13,7 @@
 
 #include <kernel/ffi.h>
 #include <kernel/lock_validation_guard.h>
+#include <kernel/mutex.h>
 
 #ifdef WITH_LOCK_DEP
 constexpr bool kWithLockDep = true;
@@ -99,37 +100,6 @@ extern "C" {
 
 FFI_ALWAYS_INLINE interrupt_saved_state_t cpp_ksync_interrupt_save() {
   return arch_interrupt_save();
-}
-
-FFI_ALWAYS_INLINE void cpp_mutex_destroy(Mutex* lock) { lock->~Mutex(); }
-
-FFI_ALWAYS_INLINE void cpp_mutex_acquire(Mutex* lock) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Acquire();
-}
-
-FFI_ALWAYS_INLINE void cpp_mutex_acquire_with_spin_max_duration(
-    Mutex* lock, zx_duration_mono_t spin_max_duration) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Acquire(spin_max_duration);
-}
-
-FFI_ALWAYS_INLINE void cpp_mutex_release(Mutex* lock) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Release();
-}
-
-FFI_ALWAYS_INLINE bool cpp_mutex_is_contested(Mutex* lock) { return lock->IsContested(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_mutex_is_held(const Mutex* lock) { return lock->IsHeld(); }
-
-FFI_ALWAYS_INLINE bool cpp_critical_mutex_acquire(CriticalMutex* lock)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto should_clear = lock->Acquire();
-  return should_clear == CriticalMutex::ShouldClear::Yes;
-}
-
-FFI_ALWAYS_INLINE void cpp_critical_mutex_release(CriticalMutex* lock,
-                                                  bool should_clear) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Release(should_clear ? CriticalMutex::ShouldClear::Yes : CriticalMutex::ShouldClear::No);
 }
 
 FFI_ALWAYS_INLINE void cpp_spinlock_init(SpinLock* lock, const void* class_id) {

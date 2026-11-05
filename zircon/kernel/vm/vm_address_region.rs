@@ -19,7 +19,7 @@ use super::vm_aspace::{
 use super::vm_mapping::VmMapping;
 use super::vm_object::{EvictionHint, VmObject, VmObjectLockClass};
 use crate::kernel::types::VAddr;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInOutPtr;
 use ::page as kernel_page;
 use core::cell::UnsafeCell;
@@ -1781,7 +1781,7 @@ impl VmAddressRegion {
 }
 
 /// Guard passed to [`VmEnumerator`] callbacks representing the held root `VmAspace` lock.
-pub type VmAspaceGuard<'a> = KMutexGuard<'a, VmAspaceLockClass, RawCriticalMutex>;
+pub type VmAspaceGuard<'a> = KMutexGuard<'a, VmAspaceLockClass, TrackedCriticalMutex>;
 
 /// Interface for walking a `VmAspace`-rooted `VmAddressRegion`/`VmMapping` tree.
 /// Implement this trait and pass an instance to `VmAddressRegion::enumerate_children()`.

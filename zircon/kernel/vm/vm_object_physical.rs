@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::mem::ManuallyDrop;
 use core::ops::Deref;
 use core::ptr::NonNull;
@@ -35,7 +35,7 @@ use ::page as kernel_page;
 #[repr(C)]
 pub struct VmObjectPhysicalState {
     #[mutex(flags = ksync::LOCK_FLAGS_NESTABLE)]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     // size and base are immutable after initialization.
     size: u64,
@@ -345,7 +345,7 @@ pub unsafe extern "C" fn rust_vm_object_physical_state_destroy(ptr: *mut VmObjec
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_object_physical_state_get_lock(
     ptr: *const VmObjectPhysicalState,
-) -> *mut KMutex<VmObjectPhysicalStateLockClass, RawCriticalMutex> {
+) -> *mut KMutex<VmObjectPhysicalStateLockClass, TrackedCriticalMutex> {
     // SAFETY: The caller guarantees `ptr` points to an initialized `VmObjectPhysicalState`.
     unsafe {
         let lock_ref = &(*ptr).lock;

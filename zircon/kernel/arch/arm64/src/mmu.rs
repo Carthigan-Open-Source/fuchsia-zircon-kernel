@@ -18,7 +18,7 @@ use super::vm::is_kernel_address;
 use crate::counters;
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::{PAddr, VAddr};
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::mmu_rcu::{AutoSimpleGenerationalReader, SimpleGenerational};
 use crate::page_cache::{PageCache, PageList};
 use crate::platform_rs::timer::{current_mono_time, zx_msec, zx_sec};
@@ -1224,7 +1224,7 @@ pub(super) struct ArmArchVmAspace {
     rcu: SimpleGenerational,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 
     #[guarded_by(lock)]
     state: AspaceLockedState,

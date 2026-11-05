@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ffi::c_void;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
@@ -185,7 +185,7 @@ pub struct ProfileDispatcherState {
     memory_priority: Option<MemoryPriority>,
 
     #[mutex]
-    lock: KMutex<RawCriticalMutex>,
+    lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl ProfileDispatcherState {

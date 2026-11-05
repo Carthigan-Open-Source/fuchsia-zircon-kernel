@@ -265,7 +265,7 @@ impl Mapping {
 #[guarded]
 pub struct NetworkDevice {
     #[mutex]
-    mu: KMutex<RawMutex>,
+    mu: KMutex<TrackedMutex>,
 
     #[guarded_by(mu)]
     pub tx_packets: u64,

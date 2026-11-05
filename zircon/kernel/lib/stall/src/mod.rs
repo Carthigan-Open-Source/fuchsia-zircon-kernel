@@ -14,7 +14,7 @@ use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{self, Thread, ThreadStallState};
 use crate::kernel::types::{INVALID_CPU, cpu_num_t};
-use crate::ksync_kernel::{NoIrqSavePolicy, RawCriticalMutex, RawSpinlock};
+use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock, TrackedCriticalMutex};
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -453,12 +453,12 @@ struct Observers {
 #[pin_data]
 pub struct StallAggregator {
     #[mutex]
-    stats_lock: ksync::KMutex<RawCriticalMutex>,
+    stats_lock: ksync::KMutex<TrackedCriticalMutex>,
     #[guarded_by(stats_lock)]
     stats: AggregatorStats,
 
     #[mutex]
-    observers_lock: ksync::KMutex<RawCriticalMutex>,
+    observers_lock: ksync::KMutex<TrackedCriticalMutex>,
     #[guarded_by(observers_lock)]
     #[pin]
     observers: Observers,

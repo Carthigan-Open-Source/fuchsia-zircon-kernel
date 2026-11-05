@@ -25,7 +25,7 @@ use crate::vm::vm_cow_pages::{DeferredOps, SupplyOptions, VmCowPages, VmCowRange
 use crate::vm::vm_page_list::VmPageSpliceList;
 use crate::vm::{physmap, pmm};
 
-use crate::ksync_kernel::RawMutex;
+use crate::ksync_kernel::TrackedMutex;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable};
 use ksync::{KMutex, guarded, kcell_init};
 use page_bindings::{vm_page_state, vm_page_t};
@@ -64,7 +64,7 @@ define_kcounter!(PHYSICAL_RECLAIM_FAILED_REQUESTS, "physical.reclaim.failed_requ
 #[repr(C)]
 pub struct PhysicalPageProvider {
     #[mutex]
-    mtx: KMutex<RawMutex>,
+    mtx: KMutex<TrackedMutex>,
 
     /// Loaned pages should only have their loaned state manipulated by their 'owner', and should
     /// only have their loaned state inspected when it is known to be stable. Due to the
@@ -74,7 +74,7 @@ pub struct PhysicalPageProvider {
     /// we use this lock to ensure that, whenever we cannot be certain that there is no other actor
     /// that could be manipulating or inspecting the loaned state, we force a serialization.
     #[mutex]
-    loaned_state_lock: KMutex<RawMutex>,
+    loaned_state_lock: KMutex<TrackedMutex>,
 
     /// Only written once, under `mtx`, just after construction.  Reads after that don't need to be
     /// under `mtx`.

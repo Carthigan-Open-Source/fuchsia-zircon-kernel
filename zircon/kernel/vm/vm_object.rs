@@ -14,7 +14,7 @@ use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use super::vm_page_list::VmPageSpliceList;
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::RawCriticalMutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use bitflags::bitflags;
 use core::convert::Infallible;
@@ -66,7 +66,7 @@ zr::static_assert!(
 
 pub use crate::vm::vm_cow_pages::VmCowPagesLockClass as VmObjectLockClass;
 
-pub type VmObjectMutex = KMutex<VmObjectLockClass, RawCriticalMutex>;
+pub type VmObjectMutex = KMutex<VmObjectLockClass, TrackedCriticalMutex>;
 
 /// The base vm object that holds a range of bytes of data
 ///
@@ -177,7 +177,7 @@ impl VmObject {
     #[inline]
     pub fn lock(
         &self,
-    ) -> impl PinInit<KMutexGuard<'_, VmObjectLockClass, RawCriticalMutex>, Infallible> {
+    ) -> impl PinInit<KMutexGuard<'_, VmObjectLockClass, TrackedCriticalMutex>, Infallible> {
         self.lock_ref().lock()
     }
 
