@@ -138,6 +138,22 @@ unsafe extern "C" {
     /// `domain_set` must reference a valid initialized `PowerDomainSet`.
     #[cfg(not(feature = "userspace"))]
     pub fn cpp_power_management_set_power_domain_set(domain_set: &mut PowerDomainSet);
+
+    /// Creates a fake `PowerDomain` for kernel unit testing, returning a raw pointer exported
+    /// via `fbl::ExportToRawPtr` with an acquired reference count that must be adopted by the
+    /// caller (e.g., via `RefPtr::try_from_raw`) to avoid leaking the test domain, or null on
+    /// allocation failure.
+    ///
+    /// # Safety
+    ///
+    /// `model` must reference a valid initialized `EnergyModel`.
+    #[cfg(ktest)]
+    #[expect(improper_ctypes)]
+    pub fn cpp_power_domain_create_for_test(
+        domain_id: u32,
+        cpu_mask: u64,
+        model: &mut EnergyModel,
+    ) -> *const PowerDomain;
 }
 
 /// FFI entry point for [`PowerLevel::to_processing_rate`].

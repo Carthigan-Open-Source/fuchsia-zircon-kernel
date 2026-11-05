@@ -176,6 +176,14 @@ power_management::PowerDomain* cpp_power_domain_create(
     uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model,
     power_management::PowerLevelController* controller);
 void cpp_power_management_set_power_domain_set(power_management::PowerDomainSet* domain_set);
+#ifdef UNITTESTS_ENABLED
+// Creates a test `PowerDomain` with a no-op `PowerLevelController` and returns a raw pointer
+// exported via `fbl::ExportToRawPtr` with an acquired reference count that must be adopted by the
+// caller (e.g., via `RefPtr::try_from_raw` in Rust) to avoid leaking the test domain, or `nullptr`
+// on allocation failure.
+power_management::PowerDomain* cpp_power_domain_create_for_test(
+    uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model);
+#endif
 #endif
 
 }  // extern "C"

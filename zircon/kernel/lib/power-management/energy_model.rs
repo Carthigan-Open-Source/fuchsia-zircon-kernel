@@ -21,6 +21,8 @@ use zx_types::{
     ZX_TIME_INFINITE, zx_duration_mono_t,
 };
 
+#[cfg(ktest)]
+use super::energy_model_ffi::cpp_power_domain_create_for_test;
 use super::energy_model_ffi::{
     cpp_power_domain_controller, cpp_power_domain_cpus, cpp_power_domain_id,
     cpp_power_domain_model, cpp_power_domain_recycle, cpp_power_domain_scheduler_control_enabled,
@@ -931,6 +933,21 @@ impl PowerDomain {
         unsafe { RefPtr::try_from_raw(domain_ptr) }.ok_or(Status::NO_MEMORY)
     }
 
+    /// Creates a new `PowerDomain` with a test `PowerLevelController`.
+    #[cfg(ktest)]
+    #[inline]
+    pub fn create_for_test(
+        domain_id: u32,
+        cpu_mask: u64,
+        model: &mut EnergyModel,
+    ) -> Result<RefPtr<Self>, Status> {
+        // SAFETY: `model` is a valid initialized `EnergyModel`.
+        let ptr = unsafe { cpp_power_domain_create_for_test(domain_id, cpu_mask, model) };
+        // SAFETY: `cpp_power_domain_create_for_test` returns either null or a pointer exported via
+        // `fbl::ExportToRawPtr` with an acquired reference count.
+        unsafe { RefPtr::try_from_raw(ptr) }.ok_or(Status::NO_MEMORY)
+    }
+
     /// ID representing the relationship between a set of CPUs and a power model.
     #[inline]
     pub fn id(&self) -> u32 {
@@ -1445,17 +1462,51 @@ pub fn boot_boost_enabled() -> bool {
 #[cfg(ktest)]
 #[unittest::suite(name = "energy_model_rust")]
 mod tests {
-    use fbl::Vector;
+    use fbl::{RefPtr, Vector};
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_err, expect_false, expect_le, expect_true,
     };
 
     use super::{
-        ControlInterface, EnergyModel, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PerCpu, PowerLevel,
-        PowerLevelTransition, PowerLevelType, ProcessingRate, ProcessorPowerLevel,
-        ProcessorPowerLevelTransition, SMP_MAX_CPUS, Status, set_rate_limits,
+        ControlInterface, EnergyModel, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PerCpu, PowerDomain,
+        PowerDomainSet, PowerLevel, PowerLevelTransition, PowerLevelType, ProcessingRate,
+        ProcessorPowerLevel, ProcessorPowerLevelTransition, SMP_MAX_CPUS, Status, set_rate_limits,
     };
     use crate::power_management::energy_model_ffi::rust_energy_model_find_power_level;
+
+    /// Creates a test `PowerDomain` with a default 10-level energy model and the given CPU mask.
+    fn make_domain(id: u32, cpus: &[u32]) -> RefPtr<PowerDomain> {
+        const MAX_IDLE_LEVEL: usize = 2;
+        let test_power_levels: [ProcessorPowerLevel; 10] =
+            core::array::from_fn(|i| ProcessorPowerLevel {
+                options: if i <= MAX_IDLE_LEVEL {
+                    POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT
+                } else {
+                    0
+                },
+                processing_rate: if i <= MAX_IDLE_LEVEL { 0 } else { (i as u64) * 10 },
+                power_coefficient_nw: (i as u64) + 1,
+                control_interface: if i < MAX_IDLE_LEVEL {
+                    ControlInterface::ArmPsci
+                } else if i == MAX_IDLE_LEVEL {
+                    ControlInterface::ArmWfi
+                } else {
+                    ControlInterface::CpuDriver
+                },
+                control_argument: i as u64,
+                diagnostic_name: c"fake".as_ptr(),
+            });
+
+        // SAFETY: All `diagnostic_name` pointers in `test_power_levels` are C string literals.
+        let mut model = unsafe { EnergyModel::create(&test_power_levels, &[], 0) }
+            .expect("failed to create test EnergyModel");
+
+        let mut mask = 0u64;
+        for &cpu in cpus {
+            mask |= 1u64 << cpu;
+        }
+        PowerDomain::create_for_test(id, mask, &mut model).expect("Failed to create PowerDomain")
+    }
 
     macro_rules! check_level {
         ($actual:expr, $expected:expr) => {{
@@ -1983,5 +2034,195 @@ mod tests {
             expect_err!(set_rate_limits(1u64 << processor_count, 0, 1000), Status::INVALID_ARGS);
             expect_err!(set_rate_limits(u64::MAX, 0, 1000), Status::INVALID_ARGS);
         }
+    }
+
+    /// Verifies heterogeneous multi-domain scaling across little and big domains.
+    #[test]
+    fn heterogeneous_multi_domain_scaling() {
+        // Domain 0: Little cores, max raw processing rate = 150.
+        let little_levels = [
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 0,
+                power_coefficient_nw: 10,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: c"wfi".as_ptr(),
+            },
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 50,
+                power_coefficient_nw: 100,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: c"opp0".as_ptr(),
+            },
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 150,
+                power_coefficient_nw: 300,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: c"opp1".as_ptr(),
+            },
+        ];
+
+        // Domain 1: Big cores, max raw processing rate = 1000.
+        let big_levels = [
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 0,
+                power_coefficient_nw: 50,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: c"wfi".as_ptr(),
+            },
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 500,
+                power_coefficient_nw: 1000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: c"opp0".as_ptr(),
+            },
+            ProcessorPowerLevel {
+                options: 0,
+                processing_rate: 1000,
+                power_coefficient_nw: 2500,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: c"opp1".as_ptr(),
+            },
+        ];
+
+        const SYSTEM_MAX_PROCESSING_RATE: u64 = 1000;
+
+        // Create Domain 0 EnergyModel normalized to system peak rate (1000).
+        // SAFETY: All `diagnostic_name` pointers in `little_levels` are C string literals.
+        let little_model =
+            unsafe { EnergyModel::create(&little_levels, &[], SYSTEM_MAX_PROCESSING_RATE) };
+        assert_true!(little_model.is_ok());
+        let little_model = little_model.unwrap();
+        expect_eq!(little_model.max_processing_rate_scale(), SYSTEM_MAX_PROCESSING_RATE);
+
+        // Domain 0 levels should be normalized against 1000 rather than local max (150).
+        let levels = little_model.levels();
+        assert_eq!(levels.len(), 3);
+        expect_eq!(levels[0].processing_rate().raw_value(), 0);
+        expect_eq!(
+            levels[1].processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(50, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
+        expect_eq!(
+            levels[2].processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(150, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
+
+        // to_processing_rate / from_processing_rate on little model must use denominator 1000.
+        expect_eq!(
+            little_model.to_processing_rate(150).raw_value(),
+            PowerLevel::to_processing_rate(150, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
+        expect_eq!(little_model.from_processing_rate(levels[2].processing_rate()), 150);
+
+        // Create Domain 1 EnergyModel normalized to system peak rate (1000).
+        // SAFETY: All `diagnostic_name` pointers in `big_levels` are C string literals.
+        let big_model =
+            unsafe { EnergyModel::create(&big_levels, &[], SYSTEM_MAX_PROCESSING_RATE) };
+        assert_true!(big_model.is_ok());
+        let big_model = big_model.unwrap();
+        expect_eq!(big_model.max_processing_rate_scale(), SYSTEM_MAX_PROCESSING_RATE);
+
+        let big_model_levels = big_model.levels();
+        assert_eq!(big_model_levels.len(), 3);
+        expect_eq!(big_model_levels[0].processing_rate().raw_value(), 0);
+        expect_eq!(
+            big_model_levels[1].processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(500, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
+        expect_eq!(
+            big_model_levels[2].processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(1000, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
+        expect_eq!(
+            big_model_levels[2].processing_rate().raw_value(),
+            ProcessingRate::from(ffl::Fixed::<i64, 31>::from_integer(1)).raw_value()
+        );
+    }
+
+    /// Verifies `PowerDomainSet::find_by_domain_id`.
+    #[test]
+    fn find_domain() {
+        let domain_0 = make_domain(0, &[1, 2, 3]);
+        let domain_1 = make_domain(1, &[4, 5, 6]);
+        let domain_2 = make_domain(2, &[7, 8, 9]);
+
+        let domains = [
+            Some(RefPtr::clone(&domain_0)),
+            Some(RefPtr::clone(&domain_1)),
+            Some(RefPtr::clone(&domain_2)),
+        ];
+        let domain_set_result = PowerDomainSet::create(&domains);
+        assert_true!(domain_set_result.is_ok());
+        let domain_set = domain_set_result.unwrap();
+
+        for domain in [&domain_0, &domain_1, &domain_2] {
+            let found_domain = domain_set.find_by_domain_id(domain.id());
+            expect_true!(
+                found_domain.is_some_and(|found_domain| RefPtr::ptr_eq(found_domain, domain))
+            );
+        }
+        expect_true!(domain_set.find_by_domain_id(112345567).is_none());
+    }
+
+    /// Verifies `PowerDomainSet::create` validation rules.
+    #[test]
+    fn create_validation() {
+        let domain_0 = make_domain(0, &[0, 1, 2]);
+        let domain_1 = make_domain(1, &[4, 5, 6]);
+        let domain_2 = make_domain(2, &[8, 9, 10]);
+
+        let valid_domains = [
+            Some(RefPtr::clone(&domain_0)),
+            Some(RefPtr::clone(&domain_1)),
+            Some(RefPtr::clone(&domain_2)),
+        ];
+        let domain_set_result = PowerDomainSet::create(&valid_domains);
+        assert_true!(domain_set_result.is_ok());
+        let domain_set = domain_set_result.unwrap();
+        expect_eq!(domain_set.count(), 3);
+
+        let mut visited = 0usize;
+        let mut all_in_range = true;
+        domain_set.visit(|visited_domain| {
+            visited += 1;
+            all_in_range &= [&domain_0, &domain_1, &domain_2]
+                .iter()
+                .any(|domain| RefPtr::ptr_eq(domain, visited_domain));
+        });
+        expect_eq!(visited, 3);
+        expect_true!(all_in_range);
+
+        // Duplicate domain ID.
+        let duplicate_id_domains = [Some(make_domain(0, &[0, 1])), Some(make_domain(0, &[2, 3]))];
+        expect_err!(PowerDomainSet::create(&duplicate_id_domains), Status::INVALID_ARGS);
+
+        // Overlapping CPU mask.
+        let overlapping_domains = [Some(make_domain(0, &[0, 1])), Some(make_domain(1, &[1, 2]))];
+        expect_err!(PowerDomainSet::create(&overlapping_domains), Status::INVALID_ARGS);
+
+        // Null domain reference.
+        let null_domains: [Option<RefPtr<PowerDomain>>; 1] = [None];
+        expect_err!(PowerDomainSet::create(&null_domains), Status::INVALID_ARGS);
+
+        // Exceeding MAX_POWER_DOMAINS (limit 4).
+        let too_many_domains = [
+            Some(make_domain(0, &[0])),
+            Some(make_domain(1, &[1])),
+            Some(make_domain(2, &[2])),
+            Some(make_domain(3, &[3])),
+            Some(make_domain(4, &[4])),
+        ];
+        expect_err!(PowerDomainSet::create(&too_many_domains), Status::OUT_OF_RANGE);
     }
 }

@@ -40,6 +40,24 @@ static_assert(std::atomic<int64_t>::is_always_lock_free);
 
 static_assert(!std::is_polymorphic_v<power_management::PowerDomain>);
 
+#if defined(_KERNEL) && defined(UNITTESTS_ENABLED)
+namespace {
+
+class TestPowerLevelController final : public power_management::PowerLevelController {
+ public:
+  TestPowerLevelController()
+      : PowerLevelController(power_management::ControlInterface::kCpuDriver) {}
+
+  zx::result<uint32_t> Post(const power_management::PowerLevelUpdateRequest& request) final {
+    return zx::ok(0);
+  }
+
+  uint64_t id() const final { return 0; }
+};
+
+}  // namespace
+#endif
+
 extern "C" {
 
 void cpp_power_domain_recycle(power_management::PowerDomain* ptr) {
@@ -134,6 +152,24 @@ FFI_ALWAYS_INLINE void cpp_power_management_set_power_domain_set(
     power_management::PowerDomainSet* domain_set) {
   Scheduler::SetPowerDomainSet(ktl::move(*domain_set));
 }
+
+#ifdef UNITTESTS_ENABLED
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE power_management::PowerDomain* cpp_power_domain_create_for_test(
+    uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model) {
+  fbl::AllocChecker ac;
+  fbl::RefPtr controller = fbl::MakeRefCountedChecked<TestPowerLevelController>(&ac);
+  if (!ac.check()) {
+    return nullptr;
+  }
+  fbl::RefPtr domain = fbl::MakeRefCountedChecked<power_management::PowerDomain>(
+      &ac, domain_id, static_cast<cpu_mask_t>(cpu_mask), ktl::move(*model), ktl::move(controller));
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&domain);
+}
+#endif
 #endif
 
 }  // extern "C"
