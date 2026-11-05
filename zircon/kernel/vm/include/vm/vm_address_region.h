@@ -203,7 +203,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   LifeCycleState state_locked_region() const TA_REQ(region_lock());
   void set_state_locked(LifeCycleState state) TA_REQ(lock()) TA_REQ(region_lock());
   MemoryPriority memory_priority_locked() const TA_REQ(lock());
-  void set_memory_priority_locked(MemoryPriority priority) TA_REQ(lock());
   VmAddressRegion* parent_locked() const TA_REQ(lock());
   void set_parent_locked(VmAddressRegion* parent) TA_REQ(lock());
 
@@ -271,8 +270,6 @@ void rust_vm_address_region_or_mapping_set_state_locked(
     VmAddressRegionOrMapping* region_or_mapping, VmAddressRegionOrMapping::LifeCycleState state);
 VmAddressRegionOrMapping::MemoryPriority rust_vm_address_region_or_mapping_memory_priority_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
-void rust_vm_address_region_or_mapping_set_memory_priority_locked(
-    VmAddressRegionOrMapping* region_or_mapping, VmAddressRegionOrMapping::MemoryPriority priority);
 VmAddressRegion* rust_vm_address_region_or_mapping_parent_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_set_parent_locked(
@@ -326,9 +323,6 @@ inline void VmAddressRegionOrMapping::set_state_locked(LifeCycleState state) {
 inline VmAddressRegionOrMapping::MemoryPriority VmAddressRegionOrMapping::memory_priority_locked()
     const {
   return rust_vm_address_region_or_mapping_memory_priority_locked(this);
-}
-inline void VmAddressRegionOrMapping::set_memory_priority_locked(MemoryPriority priority) {
-  rust_vm_address_region_or_mapping_set_memory_priority_locked(this, priority);
 }
 inline VmAddressRegion* VmAddressRegionOrMapping::parent_locked() const {
   return rust_vm_address_region_or_mapping_parent_locked(this);
@@ -764,7 +758,6 @@ void cpp_vm_address_region_subregions_for_each(const VmAddressRegion* vmar,
 VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges(VmMapping* mapping);
 const VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges_const(
     const VmMapping* mapping);
-void cpp_vm_address_region_commit_high_memory_priority(VmAddressRegion* vmar);
 }
 
 // A representation of a contiguous range of virtual address space
@@ -896,7 +889,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   friend VmAddressRegionOrMapping* ::cpp_vm_address_region_subregions_front(VmAddressRegion*);
   friend void ::cpp_vm_address_region_subregions_for_each(
       const VmAddressRegion*, void (*)(VmAddressRegionOrMapping*, void*), void*);
-  friend void ::cpp_vm_address_region_commit_high_memory_priority(VmAddressRegion*);
 
  private:
   friend class fbl::Recyclable<VmAddressRegion>;
@@ -906,8 +898,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
 
   void AssertCanary() const;
   OpaqueStorage<kVmAddressRegionStateSize, kVmAddressRegionStateAlign> opaque_storage_;
-
-  void CommitHighMemoryPriorityImpl() TA_EXCL(lock());
 
   // Helpers to share code between CreateSubVmar and CreateVmMapping
   zx_status_t CreateSubVmarInternal(size_t offset, size_t size, uint8_t align_pow2,
@@ -985,6 +975,10 @@ VmAddressRegionOrMapping* rust_vm_address_region_find_region(const VmAddressRegi
 VmMapping* rust_vm_address_region_find_mapping_locked(const VmAddressRegion* vmar, vaddr_t va);
 void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
                                                   VmObject::AttributionCounts* out_counts);
+zx_status_t rust_vm_address_region_set_memory_priority(
+    VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
+zx_status_t rust_vm_address_region_set_memory_priority_locked(
+    VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
 }
 
 inline const char* VmAddressRegion::name() const { return rust_vm_address_region_name(this); }

@@ -1058,96 +1058,9 @@ zx_status_t VmAddressRegion::ReserveSpace(const char* name, vaddr_t base, size_t
 }
 
 zx_status_t VmAddressRegion::SetMemoryPriority(MemoryPriority priority) {
-  AssertCanary();
-  bool have_children = false;
-  {
-    Guard<CriticalMutex> guard{lock()};
-    zx_status_t status = SetMemoryPriorityLocked(priority);
-    if (status != ZX_OK) {
-      return status;
-    }
-    have_children = !subregions_locked().IsEmpty();
-  }
-  // If a high memory priority was set, perform another pass through any mappings to commit it,
-  // unless we know we didn't have any children at the point we set the priority to avoid a needless
-  // lock acquisition and pass.
-  if (priority == MemoryPriority::HIGH && have_children) {
-    CommitHighMemoryPriorityImpl();
-  }
-  return ZX_OK;
+  return rust_vm_address_region_set_memory_priority(this, priority);
 }
 
 zx_status_t VmAddressRegion::SetMemoryPriorityLocked(MemoryPriority priority) {
-  if (state_locked() != LifeCycleState::ALIVE) {
-    DEBUG_ASSERT(memory_priority_locked() == MemoryPriority::DEFAULT);
-    return ZX_ERR_BAD_STATE;
-  }
-
-  auto set_region_priority = [priority](VmAddressRegion* region) {
-    AssertHeld(region->lock_ref());
-    if (priority == region->memory_priority_locked()) {
-      return;
-    }
-    region->set_memory_priority_locked(priority);
-    // As a region we only need to inform the VmAspace of the change.
-    region->aspace()->ChangeHighPriorityCountLocked(priority == MemoryPriority::HIGH ? 1 : -1);
-  };
-
-  // Do our own priority change.
-  set_region_priority(this);
-
-  // Enumerate all of the subregions below us.
-  VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::VmarsAndMappings, VmAddressRegion>
-      enumerator(*this, 0, UINT64_MAX);
-  AssertHeld(enumerator.lock_ref());
-  while (auto next = enumerator.next()) {
-    if (VmMapping* map = next->region_or_mapping->as_vm_mapping_ptr(); map) {
-      AssertHeld(map->lock_ref());
-      map->SetMemoryPriorityLocked(priority);
-    } else {
-      set_region_priority(next->region_or_mapping->as_vm_address_region_ptr());
-    }
-  }
-  return ZX_OK;
-}
-
-void VmAddressRegion::CommitHighMemoryPriorityImpl() {
-  AssertCanary();
-
-  Guard<CriticalMutex> guard{lock()};
-  // Capture the validation that we need to do whenever the lock is acquired.
-  auto validate = [this]() TA_REQ(lock()) -> bool {
-    if (state_locked() != LifeCycleState::ALIVE) {
-      return false;
-    }
-
-    if (memory_priority_locked() != MemoryPriority::HIGH) {
-      return false;
-    }
-
-    return true;
-  };
-  if (!validate()) {
-    return;
-  }
-
-  VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::VmarsAndMappings, VmAddressRegion>
-      enumerator(*this, 0, UINT64_MAX);
-  AssertHeld(enumerator.lock_ref());
-  while (auto map = enumerator.next()) {
-    // Presently we hold the lock, so we know that region_or_mapping is valid, but we want to use
-    // this outside of the lock later on, and so we must upgrade it to a RefPtr.
-    fbl::RefPtr<VmMapping> mapping = map->region_or_mapping->as_vm_mapping();
-    if (!mapping) {
-      continue;
-    }
-    enumerator.pause();
-    guard.CallUnlocked(
-        [mapping = ktl::move(mapping)]() mutable { mapping->CommitHighMemoryPriority(); });
-    // Since the lock was dropped we must re-validate before doing anything else.
-    if (!validate()) {
-      return;
-    }
-    enumerator.resume();
-  }
+  return rust_vm_address_region_set_memory_priority_locked(this, priority);
 }

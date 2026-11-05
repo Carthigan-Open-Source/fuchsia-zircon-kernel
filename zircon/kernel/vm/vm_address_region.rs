@@ -22,6 +22,7 @@ use crate::ksync_kernel::RawCriticalMutex;
 use crate::user_copy::UserInOutPtr;
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
+use core::hint;
 use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::pin::Pin;
@@ -96,15 +97,6 @@ zr::static_assert!(
 zr::static_assert!(
     MemoryPriority::High as u8 == bindings::VmAddressRegionOrMapping_MemoryPriority::HIGH as u8
 );
-
-impl From<MemoryPriority> for bindings::VmAddressRegionOrMapping_MemoryPriority {
-    fn from(priority: MemoryPriority) -> Self {
-        match priority {
-            MemoryPriority::Default => Self::DEFAULT,
-            MemoryPriority::High => Self::HIGH,
-        }
-    }
-}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,16 +807,54 @@ impl VmAddressRegion {
     /// to the derived type to know how to apply and update the memory priority.
     fn set_memory_priority_locked(
         &self,
-        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        token: &mut LockToken<'_, VmAspaceLockClass>,
         priority: MemoryPriority,
     ) -> Result<(), Status> {
-        // SAFETY: The aspace lock is held.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_set_memory_priority_locked(
-                self.as_ffi_ptr(),
-                priority.into(),
-            )
-        })
+        if self.state_locked(token) != LifeCycleState::Alive {
+            hint::cold_path();
+            debug_assert!(self.memory_priority_locked(token) == MemoryPriority::Default);
+            return Err(Status::BAD_STATE);
+        }
+
+        let set_region_priority =
+            |region: &VmAddressRegion, token: &mut LockToken<'_, VmAspaceLockClass>| {
+                debug_assert!(region.lock_is_held());
+                if priority == region.memory_priority_locked(token) {
+                    return;
+                }
+                region.set_memory_priority_field_locked(token, priority);
+                // As a region we only need to inform the `VmAspace` of the change.
+                region.aspace().change_high_priority_count_locked(
+                    token,
+                    if priority == MemoryPriority::High { 1 } else { -1 },
+                );
+            };
+
+        // Do our own priority change.
+        set_region_priority(self, token);
+
+        // Enumerate all of the subregions below us.
+        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+            VmAddressRegionEnumeratorType::VmarsAndMappings,
+            self,
+            0,
+            usize::MAX,
+            token,
+        ));
+        debug_assert!(self.lock_is_held());
+        while let Some((next, _)) = enumerator.as_mut().next(token) {
+            let next = ptr::from_ref(next);
+            // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in
+            // this loop, so `next` stays live for the duration of the iteration.
+            let next = unsafe { &*next };
+            if let Some(map) = next.as_vm_mapping_ptr() {
+                debug_assert!(map.lock_is_held());
+                map.set_memory_priority_locked::<false>(token, priority);
+            } else {
+                set_region_priority(next.as_vm_address_region_ptr().unwrap(), token);
+            }
+        }
+        Ok(())
     }
 
     fn destroy_locked(
@@ -1058,16 +1088,74 @@ impl VmAddressRegion {
     }
 
     fn commit_high_memory_priority(&self) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        unsafe { bindings::cpp_vm_address_region_commit_high_memory_priority(self.as_ffi_ptr()) }
+        self.state().canary.assert();
+
+        ksync::lock!(let mut guard = self.lock().lock());
+        // Capture the validation that we need to do whenever the lock is acquired.
+        let validate = |token: &LockToken<'_, VmAspaceLockClass>| -> bool {
+            if self.state_locked(token) != LifeCycleState::Alive {
+                hint::cold_path();
+                return false;
+            }
+
+            if self.memory_priority_locked(token) != MemoryPriority::High {
+                hint::cold_path();
+                return false;
+            }
+
+            true
+        };
+        if !validate(guard.token()) {
+            return;
+        }
+
+        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+            VmAddressRegionEnumeratorType::MappingsOnly,
+            self,
+            0,
+            usize::MAX,
+            guard.token(),
+        ));
+        debug_assert!(self.lock_is_held());
+        while let Some((region_or_mapping, _)) = enumerator.as_mut().next(guard.token()) {
+            // Presently we hold the lock, so we know that `region_or_mapping` is valid, but we want
+            // to use this outside of the lock later on, and so we must upgrade it to a `RefPtr`.
+            let Some(mapping) = region_or_mapping.as_vm_mapping() else {
+                continue;
+            };
+            enumerator.as_mut().pause(guard.token());
+            guard.as_mut().call_unlocked(move || {
+                mapping.commit_high_memory_priority();
+                drop(mapping);
+            });
+            // Since the lock was dropped we must re-validate before doing anything else.
+            if !validate(guard.token()) {
+                return;
+            }
+            enumerator.as_mut().resume(guard.token());
+        }
     }
 
     /// Applies the given memory priority to this region and all subregions.
     pub fn set_memory_priority(&self, priority: MemoryPriority) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_set_memory_priority(self.as_ffi_ptr(), priority.into())
-        })
+        self.state().canary.assert();
+        let have_children = {
+            ksync::lock!(let mut guard = self.lock().lock());
+            if let Err(status) =
+                self.set_memory_priority_locked(guard.as_mut().token_mut(), priority)
+            {
+                hint::cold_path();
+                return Err(status);
+            }
+            !region_list::is_empty(self, guard.token())
+        };
+        // If a high memory priority was set, perform another pass through any mappings to commit
+        // it, unless we know we didn't have any children at the point we set the priority to avoid
+        // a needless lock acquisition and pass.
+        if priority == MemoryPriority::High && have_children {
+            self.commit_high_memory_priority();
+        }
+        Ok(())
     }
 
     /// Unmaps a subset of the region of memory in the containing address space.
@@ -1650,19 +1738,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_memory_priority_locke
 ///
 /// The aspace lock is held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_set_memory_priority_locked(
-    this: &VmAddressRegionOrMapping,
-    priority: MemoryPriority,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    this.set_memory_priority_field_locked(&mut token, priority);
-}
-
-/// # Safety
-///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_or_mapping_parent_locked(
     this: &VmAddressRegionOrMapping,
 ) -> *mut VmAddressRegion {
@@ -1847,6 +1922,27 @@ pub extern "C" fn rust_vm_address_region_or_mapping_commit_high_memory_priority(
     this: &VmAddressRegionOrMapping,
 ) {
     this.commit_high_memory_priority();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_set_memory_priority(
+    this: &VmAddressRegion,
+    priority: MemoryPriority,
+) -> zx_status_t {
+    Status::result_into_raw(this.set_memory_priority(priority))
+}
+
+/// # Safety
+///
+/// The aspace lock is held and the object lock is not held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_set_memory_priority_locked(
+    this: &VmAddressRegion,
+    priority: MemoryPriority,
+) -> zx_status_t {
+    // SAFETY: The aspace lock is held.
+    let mut token = unsafe { LockToken::new() };
+    Status::result_into_raw(this.set_memory_priority_locked(&mut token, priority))
 }
 
 #[unsafe(no_mangle)]

@@ -56,10 +56,6 @@ VmAddressRegion* cpp_vm_address_region_or_mapping_as_vm_address_region(
     VmAddressRegionOrMapping* region_or_mapping);
 VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
     VmAddressRegionOrMapping* region_or_mapping);
-zx_status_t cpp_vm_address_region_set_memory_priority(VmAddressRegion* vmar,
-                                                      VmAddressRegion::MemoryPriority priority);
-zx_status_t cpp_vm_address_region_set_memory_priority_locked(
-    VmAddressRegion* vmar, VmAddressRegion::MemoryPriority priority);
 zx_status_t cpp_vm_address_region_unmap(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                         VmAddressRegionOpChildren op_children);
 zx_status_t cpp_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,

@@ -2728,7 +2728,7 @@ impl VmMapping {
     /// When called with `SPLIT_ON_UNMAP = true`, we set the memory
     /// priority assuming the object has not been `activate`'d yet.
     #[inline(never)]
-    fn set_memory_priority_locked<const SPLIT_ON_UNMAP: bool>(
+    pub(super) fn set_memory_priority_locked<const SPLIT_ON_UNMAP: bool>(
         &self,
         token: &mut LockToken<'_, VmAspaceLockClass>,
         priority: MemoryPriority,

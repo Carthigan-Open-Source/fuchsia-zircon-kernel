@@ -720,7 +720,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VMAR_CAN_RWX_FLAGS",
   ]
   function_allowlist = [
-    "cpp_vm_address_region_commit_high_memory_priority",
     "cpp_vm_address_region_construct_child",
     "cpp_vm_address_region_construct_kernel_root",
     "cpp_vm_address_region_construct_root",
@@ -740,8 +739,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_address_region_protect",
     "cpp_vm_address_region_range_op",
     "cpp_vm_address_region_reserve_space",
-    "cpp_vm_address_region_set_memory_priority",
-    "cpp_vm_address_region_set_memory_priority_locked",
     "cpp_vm_address_region_state",
     "cpp_vm_address_region_subregions_cursor_get",
     "cpp_vm_address_region_subregions_cursor_is_valid",
