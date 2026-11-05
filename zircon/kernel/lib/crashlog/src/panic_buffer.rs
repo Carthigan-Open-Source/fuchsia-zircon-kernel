@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::{IrqSavePolicy, RawSpinlock};
+use crate::ksync_kernel::{IrqSavePolicy, TrackedSpinlock};
 use ksync::{KCell, KMutex, LockClass, guarded};
 
 /// Backing size of [`PanicBuffer`]; see [`PanicBuffer::MAX_SIZE`].
@@ -17,7 +17,7 @@ const MAX_SIZE: usize = 2048;
 #[guarded]
 pub(super) struct PanicBuffer {
     #[mutex]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
     #[guarded_by(lock)]
     pos: usize,
     #[guarded_by(lock)]
@@ -40,7 +40,7 @@ impl PanicBuffer {
     /// usable at any point during boot.
     pub(super) const fn new() -> Self {
         Self {
-            lock: KMutex::new(RawSpinlock::const_init(<PanicBufferLockClass as LockClass>::ID)),
+            lock: KMutex::new(TrackedSpinlock::const_init(<PanicBufferLockClass as LockClass>::ID)),
             pos: KCell::new(0),
             buffer: KCell::new([0; MAX_SIZE]),
         }

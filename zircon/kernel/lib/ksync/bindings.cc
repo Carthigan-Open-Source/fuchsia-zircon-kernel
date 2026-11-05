@@ -14,6 +14,7 @@
 #include <kernel/ffi.h>
 #include <kernel/lock_validation_guard.h>
 #include <kernel/mutex.h>
+#include <kernel/spinlock.h>
 
 #ifdef WITH_LOCK_DEP
 constexpr bool kWithLockDep = true;
@@ -44,12 +45,12 @@ constexpr size_t kExpectedSpinlockSize = kWithLockDep ? (kSchedulerLockSpinTraci
                                                       : (kSchedulerLockSpinTracingEnabled ? 16 : 4);
 
 static_assert(sizeof(SystemSpinlockType) == kExpectedSpinlockSize,
-              "Rust KSpinlock size mismatch with C++ size");
+              "Rust TrackedSpinlock size mismatch with C++ size");
 
 constexpr size_t kExpectedSpinlockAlign =
     (kWithLockDep || kSchedulerLockSpinTracingEnabled) ? 8 : 4;
 static_assert(alignof(SystemSpinlockType) == kExpectedSpinlockAlign,
-              "Rust KSpinlock alignment mismatch with C++ alignment");
+              "Rust TrackedSpinlock alignment mismatch with C++ alignment");
 
 #if WITH_LOCK_DEP
 using SystemMonitoredSpinlockType = lockdep::LockDep<void, MonitoredSpinLock>;
@@ -58,26 +59,14 @@ using SystemMonitoredSpinlockType = MonitoredSpinLock;
 #endif
 
 static_assert(sizeof(SystemMonitoredSpinlockType) == kExpectedSpinlockSize,
-              "Rust KMonitoredSpinlock size mismatch with C++ size");
+              "Rust TrackedMonitoredSpinlock size mismatch with C++ size");
 static_assert(alignof(SystemMonitoredSpinlockType) == kExpectedSpinlockAlign,
-              "Rust KMonitoredSpinlock alignment mismatch with C++ alignment");
+              "Rust TrackedMonitoredSpinlock alignment mismatch with C++ alignment");
 
 static_assert(sizeof(lockdep::AcquiredLockEntry) == 40, "AcquiredLockEntry size mismatch");
 static_assert(alignof(lockdep::AcquiredLockEntry) == 8,
               "AcquiredLockEntry alignment must be exactly 8 bytes.");
 
-#if defined(__x86_64__)
-constexpr size_t kExpectedInterruptSavedStateSize = 8;
-constexpr size_t kExpectedInterruptSavedStateAlign = 8;
-#else
-constexpr size_t kExpectedInterruptSavedStateSize = 1;
-constexpr size_t kExpectedInterruptSavedStateAlign = 1;
-#endif
-
-static_assert(sizeof(interrupt_saved_state_t) == kExpectedInterruptSavedStateSize,
-              "Rust InterruptSavedState size mismatch with C++");
-static_assert(alignof(interrupt_saved_state_t) == kExpectedInterruptSavedStateAlign,
-              "Rust InterruptSavedState alignment mismatch with C++");
 #if WITH_LOCK_DEP
 using SystemBrwLockType = lockdep::LockDep<void, BrwLockPi, lockdep::LockFlagsMultiAcquire>;
 #else
@@ -97,86 +86,6 @@ static_assert(alignof(SystemBrwLockType) == kExpectedBrwLockAlign,
               "SystemBrwLockType alignment mismatch");
 
 extern "C" {
-
-FFI_ALWAYS_INLINE interrupt_saved_state_t cpp_ksync_interrupt_save() {
-  return arch_interrupt_save();
-}
-
-FFI_ALWAYS_INLINE void cpp_spinlock_init(SpinLock* lock, const void* class_id) {
-  new (lock) SpinLock();
-  lock->SetLockClassId(reinterpret_cast<lockdep::LockClassId>(class_id));
-}
-
-FFI_ALWAYS_INLINE void cpp_spinlock_destroy(SpinLock* lock) { lock->~SpinLock(); }
-
-FFI_ALWAYS_INLINE interrupt_saved_state_t cpp_spinlock_acquire_irqsave(SpinLock* lock)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  interrupt_saved_state_t state;
-  lock->AcquireIrqSave(state);
-  return state;
-}
-
-FFI_ALWAYS_INLINE void cpp_spinlock_release_irqrestore(
-    SpinLock* lock, interrupt_saved_state_t state) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->ReleaseIrqRestore(state);
-}
-
-FFI_ALWAYS_INLINE void cpp_spinlock_acquire_no_irqsave(SpinLock* lock)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Acquire();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_spinlock_try_acquire(SpinLock* lock) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return lock->TryAcquire();
-}
-
-FFI_ALWAYS_INLINE void cpp_spinlock_release_no_irqrestore(SpinLock* lock)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Release();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_spinlock_is_held(const SpinLock* lock) { return lock->IsHeld(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_spinlock_assert_held(const SpinLock* lock) { lock->AssertHeld(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE cpu_num_t cpp_spinlock_holder_cpu(const SpinLock* lock) {
-  return lock->HolderCpu();
-}
-
-FFI_ALWAYS_INLINE void cpp_monitored_spinlock_init(MonitoredSpinLock* lock, const void* class_id) {
-  new (lock) MonitoredSpinLock();
-  lock->SetLockClassId(reinterpret_cast<lockdep::LockClassId>(class_id));
-}
-
-FFI_ALWAYS_INLINE void cpp_monitored_spinlock_destroy(MonitoredSpinLock* lock) {
-  lock->~MonitoredSpinLock();
-}
-
-FFI_ALWAYS_INLINE interrupt_saved_state_t cpp_monitored_spinlock_acquire_irqsave(
-    MonitoredSpinLock* lock, const char* name) TA_NO_THREAD_SAFETY_ANALYSIS {
-  interrupt_saved_state_t state;
-  lock->AcquireIrqSave(state, name);
-  return state;
-}
-
-FFI_ALWAYS_INLINE void cpp_monitored_spinlock_release_irqrestore(
-    MonitoredSpinLock* lock, interrupt_saved_state_t state) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->ReleaseIrqRestore(state);
-}
-
-FFI_ALWAYS_INLINE void cpp_monitored_spinlock_acquire_no_irqsave(
-    MonitoredSpinLock* lock, const char* name) TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Acquire(name);
-}
-
-FFI_ALWAYS_INLINE void cpp_monitored_spinlock_release_no_irqrestore(MonitoredSpinLock* lock)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  lock->Release();
-}
 
 FFI_ALWAYS_INLINE void cpp_brwlock_pi_init(BrwLockPi* lock, const void* class_id) {
   new (lock) BrwLockPi();

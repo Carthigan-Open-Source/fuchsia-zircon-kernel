@@ -544,7 +544,7 @@ pub enum SchedulerQueueLockClass {}
 
 impl ksync::LockClass for SchedulerQueueLockClass {
     const ID: *mut core::ffi::c_void = core::ptr::null_mut();
-    const FLAGS: ksync::LockFlags = crate::ksync_kernel::RawMonitoredSpinlock::LOCK_FLAGS;
+    const FLAGS: ksync::LockFlags = crate::ksync_kernel::TrackedMonitoredSpinlock::LOCK_FLAGS;
 }
 
 #[allow(improper_ctypes)]

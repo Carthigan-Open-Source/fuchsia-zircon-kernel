@@ -263,7 +263,7 @@ pub struct Timer {
     supported: bool,
 
     #[mutex]
-    irq_lock: ksync::KMutex<crate::ksync_kernel::RawSpinlock>,
+    irq_lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
 
     #[guarded_by(irq_lock)]
     user_handler: IrqHandler,

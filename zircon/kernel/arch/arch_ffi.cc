@@ -42,6 +42,21 @@ FFI_ALWAYS_INLINE zx_status_t capture_faults_result(UserCopyCaptureFaultsResult 
 }  // namespace
 #endif
 
+// The Rust `arch_rs::InterruptSavedState`, passed across FFI by `cpp_arch_interrupt_save` and
+// `cpp_arch_interrupt_restore`, must match `interrupt_saved_state_t`.
+#ifdef __x86_64__
+constexpr size_t kExpectedInterruptSavedStateSize = 8;
+constexpr size_t kExpectedInterruptSavedStateAlign = 8;
+#else
+constexpr size_t kExpectedInterruptSavedStateSize = 1;
+constexpr size_t kExpectedInterruptSavedStateAlign = 1;
+#endif
+
+static_assert(sizeof(interrupt_saved_state_t) == kExpectedInterruptSavedStateSize,
+              "Rust InterruptSavedState size mismatch with C++");
+static_assert(alignof(interrupt_saved_state_t) == kExpectedInterruptSavedStateAlign,
+              "Rust InterruptSavedState alignment mismatch with C++");
+
 extern "C" {
 
 void cpp_arch_yield();

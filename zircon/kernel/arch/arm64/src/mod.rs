@@ -19,7 +19,7 @@ mod periphmap;
 mod registers;
 pub mod restricted;
 pub mod smccc;
-mod spinlock;
+pub(crate) mod spinlock;
 #[cfg(console_enabled)]
 mod sysreg;
 mod thread;

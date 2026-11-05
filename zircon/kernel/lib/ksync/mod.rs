@@ -9,36 +9,36 @@
 //! This module is compiled directly into the kernel crate (it is a `kernel_rust_mod`, mounted at
 //! `crate::ksync_kernel`), rather than being part of the generic `ksync` crate. As a result, the
 //! `ksync` crate and any other non-kernel crate cannot name the kernel's raw locks
-//! ([`TrackedMutex`], [`TrackedCriticalMutex`], [`RawSpinlock`], [`RawMonitoredSpinlock`] and
-//! [`RawBrwLockPi`]) directly.
+//! ([`TrackedMutex`], [`TrackedCriticalMutex`], [`TrackedSpinlock`], [`TrackedMonitoredSpinlock`]
+//! and [`RawBrwLockPi`]) directly.
 //! Such generic code must instead be parameterized over its [`ksync::RawLock`] (or
 //! [`ksync::RawSharedLock`]) type, with the final usage site in the kernel crate supplying the
 //! concrete raw lock.
 //!
 //! The kernel mutex raw locks are defined alongside the kernel
-//! [`Mutex`](crate::kernel::mutex::Mutex) in `zircon/kernel/kernel/mutex.rs`, and re-exported here.
+//! [`Mutex`](crate::kernel::mutex::Mutex) in `zircon/kernel/kernel/mutex.rs`, and the kernel
+//! spinlock raw locks alongside the kernel [`SpinLock`](crate::kernel::spinlock::SpinLock) in
+//! `zircon/kernel/kernel/spinlock.rs`. Both are re-exported here.
 
 mod raw_kernel_brwlock;
-mod raw_spin_lock;
 
 pub use crate::kernel::mutex::{
     CriticalMutexOrderedPolicy, CriticalMutexPolicy, MutexSpinMaxDurationPolicy,
     TrackedCriticalMutex, TrackedMutex,
 };
+pub use crate::kernel::spinlock::{
+    IrqSavePolicy, MonitoredSpinlockGuardState, NoIrqSavePolicy, TrackedMonitoredSpinlock,
+    TrackedSpinlock, TryAcquireResult,
+};
 pub use raw_kernel_brwlock::{
     RawBrwLockPi, RawBrwLockPiReadPolicy, RawBrwLockPiStorage, RawBrwLockPiWritePolicy,
 };
-pub use raw_spin_lock::{
-    InterruptSavedState, IrqSavePolicy, MonitoredSpinlockGuardState, NoIrqSavePolicy,
-    RawMonitoredSpinlock, RawMonitoredSpinlockStorage, RawSpinlock, RawSpinlockStorage,
-    TryAcquireResult,
-};
 
-/// A kernel spinlock (`KMutex` over a [`RawSpinlock`]).
-pub type KSpinlock<Class> = ksync::KMutex<Class, RawSpinlock>;
+/// A kernel spinlock (`KMutex` over a [`TrackedSpinlock`]).
+pub type KSpinlock<Class> = ksync::KMutex<Class, TrackedSpinlock>;
 
-/// A kernel monitored spinlock (`KMutex` over a [`RawMonitoredSpinlock`]).
-pub type KMonitoredSpinlock<Class> = ksync::KMutex<Class, RawMonitoredSpinlock>;
+/// A kernel monitored spinlock (`KMutex` over a [`TrackedMonitoredSpinlock`]).
+pub type KMonitoredSpinlock<Class> = ksync::KMutex<Class, TrackedMonitoredSpinlock>;
 
 /// Declares a singleton kernel mutex.
 ///
@@ -88,7 +88,7 @@ pub(crate) use declare_singleton_critical_mutex;
 macro_rules! declare_singleton_spinlock {
     ($(#[$meta:meta])* $vis:vis $name:ident $(, $($opts:tt)*)?) => {
         ::ksync::declare_singleton_lock!(
-            $(#[$meta])* $vis $name, $crate::ksync_kernel::RawSpinlock $(, $($opts)*)?
+            $(#[$meta])* $vis $name, $crate::ksync_kernel::TrackedSpinlock $(, $($opts)*)?
         );
     };
 }
@@ -109,7 +109,7 @@ pub(crate) use declare_singleton_spinlock;
 macro_rules! declare_singleton_monitored_spinlock {
     ($(#[$meta:meta])* $vis:vis $name:ident $(, $($opts:tt)*)?) => {
         ::ksync::declare_singleton_lock!(
-            $(#[$meta])* $vis $name, $crate::ksync_kernel::RawMonitoredSpinlock $(, $($opts)*)?
+            $(#[$meta])* $vis $name, $crate::ksync_kernel::TrackedMonitoredSpinlock $(, $($opts)*)?
         );
     };
 }

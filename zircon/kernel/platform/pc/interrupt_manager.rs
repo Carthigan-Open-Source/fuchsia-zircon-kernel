@@ -13,7 +13,7 @@ use crate::arch_rs::x86::interrupts::{
 use crate::dev_interrupt::{
     InterruptHandler, InterruptPolarity, InterruptTriggerMode, MAX_MSI_IRQS, MsiBlock,
 };
-use crate::ksync_kernel::RawSpinlock;
+use crate::ksync_kernel::TrackedSpinlock;
 use bitmap::{Bitmap, FixedStorage, RawBitmapGeneric};
 use core::sync::atomic::{AtomicBool, Ordering};
 use ksync::{KMutex, guarded, lock};
@@ -61,7 +61,7 @@ pub trait IoApic {
 #[guarded]
 pub struct InterruptTableEntry {
     #[mutex]
-    mu: KMutex<RawSpinlock>,
+    mu: KMutex<TrackedSpinlock>,
 
     #[guarded_by(mu)]
     handler: InterruptHandler,
@@ -152,7 +152,7 @@ impl InterruptTableEntry {
 pub struct InterruptManager<I: IoApic> {
     /// This lock guards against concurrent access to the IOAPIC and handler allocation bitmap.
     #[mutex]
-    mu: KMutex<RawSpinlock>,
+    mu: KMutex<TrackedSpinlock>,
     /// Handler table with one entry per CPU interrupt vector.
     #[pin]
     handler_table: [InterruptTableEntry; X86InterruptVector::COUNT],

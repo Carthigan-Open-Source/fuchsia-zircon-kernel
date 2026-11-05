@@ -51,7 +51,7 @@ pub mod restricted;
 mod restricted_ffi;
 pub mod smp;
 mod smp_ffi;
-mod spinlock;
+pub(crate) mod spinlock;
 mod spinlock_ffi;
 pub mod system_topology;
 mod timer_freq;

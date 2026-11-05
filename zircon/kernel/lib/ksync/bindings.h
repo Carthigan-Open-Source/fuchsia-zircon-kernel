@@ -9,32 +9,11 @@
 
 #include <stdint.h>
 
-#include <arch/interrupt.h>
 #include <kernel/brwlock.h>
-#include <kernel/spinlock.h>
 #include <lockdep/lockdep.h>
 
 extern "C" {
 
-interrupt_saved_state_t cpp_ksync_interrupt_save();
-void cpp_spinlock_init(SpinLock* lock, const void* class_id);
-void cpp_spinlock_destroy(SpinLock* lock);
-interrupt_saved_state_t cpp_spinlock_acquire_irqsave(SpinLock* lock);
-void cpp_spinlock_release_irqrestore(SpinLock* lock, interrupt_saved_state_t state);
-void cpp_spinlock_acquire_no_irqsave(SpinLock* lock);
-bool cpp_spinlock_try_acquire(SpinLock* lock);
-void cpp_spinlock_release_no_irqrestore(SpinLock* lock);
-bool cpp_spinlock_is_held(const SpinLock* lock);
-void cpp_spinlock_assert_held(const SpinLock* lock);
-cpu_num_t cpp_spinlock_holder_cpu(const SpinLock* lock);
-void cpp_monitored_spinlock_init(MonitoredSpinLock* lock, const void* class_id);
-void cpp_monitored_spinlock_destroy(MonitoredSpinLock* lock);
-interrupt_saved_state_t cpp_monitored_spinlock_acquire_irqsave(MonitoredSpinLock* lock,
-                                                               const char* name);
-void cpp_monitored_spinlock_release_irqrestore(MonitoredSpinLock* lock,
-                                               interrupt_saved_state_t state);
-void cpp_monitored_spinlock_acquire_no_irqsave(MonitoredSpinLock* lock, const char* name);
-void cpp_monitored_spinlock_release_no_irqrestore(MonitoredSpinLock* lock);
 void cpp_brwlock_pi_init(BrwLockPi* lock, const void* class_id);
 void cpp_brwlock_pi_destroy(BrwLockPi* lock);
 void cpp_brwlock_pi_acquire_read(BrwLockPi* lock);

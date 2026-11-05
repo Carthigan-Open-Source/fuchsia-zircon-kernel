@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use crate::platform_pc::acpi::global_acpi_lite_parser;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
@@ -71,7 +71,7 @@ struct HpetState {
     ticks_per_ms: u64,
     num_timers: u8,
     #[mutex]
-    mu: KMutex<RawSpinlock>,
+    mu: KMutex<TrackedSpinlock>,
 }
 
 // SAFETY: HpetState contains a raw pointer to registers, but it is only initialized

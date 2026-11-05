@@ -7,7 +7,7 @@
 use super::crashlog::Interface;
 use super::efi::try_activate_efi_services;
 use super::power::ZirconCrashReason;
-use crate::ksync_kernel::RawSpinlock;
+use crate::ksync_kernel::TrackedSpinlock;
 use core::cell::UnsafeCell;
 use core::cmp::{max, min};
 use core::ptr::{null, slice_from_raw_parts as ptr_slice_from_raw_parts, slice_from_raw_parts_mut};
@@ -24,7 +24,7 @@ use zr::slice_from_raw_parts;
 pub struct EfiCrashlog {
     // Stashed crashlog-related values.
     #[mutex]
-    last_crashlog_lock: KMutex<RawSpinlock>,
+    last_crashlog_lock: KMutex<TrackedSpinlock>,
     #[guarded_by(last_crashlog_lock)]
     last_crashlog: *const [u8],
     render_target: UnsafeCell<[u8; Self::MAX_EFI_CRASHLOG_LEN]>,
@@ -44,7 +44,7 @@ impl EfiCrashlog {
     /// Creates a new `EfiCrashlog`.
     pub const fn new() -> Self {
         Self {
-            last_crashlog_lock: KMutex::new(RawSpinlock::const_init(
+            last_crashlog_lock: KMutex::new(TrackedSpinlock::const_init(
                 <EfiCrashlogLastCrashlogLockClass as ksync::LockClass>::ID,
             )),
             last_crashlog: ksync::KCell::new(ptr_slice_from_raw_parts(null(), 0)),

@@ -21,6 +21,7 @@ mod intensive_thread_tests {
         sched_ms,
     };
     use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY};
+    use crate::kernel::spinlock::SpinLock;
     use crate::kernel::thread::{
         Interruptible, ThreadPtr, create_with_priority, current_get, reschedule,
         sleep_interruptible, sleep_relative, r#yield,
@@ -28,7 +29,6 @@ mod intensive_thread_tests {
     use crate::kernel::types::{
         INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
     };
-    use crate::ksync_kernel::RawSpinlockStorage;
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use crate::top::debug::spin;
     use core::cell::UnsafeCell;
@@ -730,8 +730,8 @@ mod intensive_thread_tests {
     }
 
     struct LockPair {
-        first: RawSpinlockStorage,
-        second: RawSpinlockStorage,
+        first: SpinLock,
+        second: SpinLock,
     }
 
     /// Acquires lock on "second" and holds it until it sees that "first" is released.
@@ -754,7 +754,7 @@ mod intensive_thread_tests {
     /// Tests single-core and cross-CPU spinlock acquisition, `is_held`, and `holder_cpu`.
     #[test]
     fn spinlock_test() {
-        let lock = RawSpinlockStorage::const_init();
+        let lock = SpinLock::new();
 
         // Verify basic functionality (single core).
 
@@ -779,10 +779,7 @@ mod intensive_thread_tests {
             return true;
         }
 
-        let pair = LockPair {
-            first: RawSpinlockStorage::const_init(),
-            second: RawSpinlockStorage::const_init(),
-        };
+        let pair = LockPair { first: SpinLock::new(), second: SpinLock::new() };
         let pair_ptr: *mut c_void = ptr::from_ref(&pair).cast_mut().cast();
         // SAFETY: `hold_and_release` is a valid thread entry point and `pair` outlives
         // `holder_thread` (joined below).

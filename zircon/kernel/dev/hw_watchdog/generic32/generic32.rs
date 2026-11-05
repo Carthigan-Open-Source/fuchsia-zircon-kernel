@@ -262,7 +262,7 @@ pub struct GenericWatchdog32 {
     inner: GenericWatchdog32Inner,
 
     #[mutex]
-    lock: ksync::KMutex<crate::ksync_kernel::RawSpinlock>,
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
 }
 
 unsafe impl Sync for GenericWatchdog32 {}

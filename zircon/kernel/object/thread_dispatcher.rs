@@ -29,7 +29,7 @@ use crate::kernel::scheduler_state::{
     DEFAULT_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
 };
 use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
-use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use core::ffi::c_void;
 use debug::{ltrace_entry_obj, ltrace_exit_obj, ltracef};
 use fbl::{Canary, RefPtr};
@@ -130,7 +130,7 @@ pub struct ThreadDispatcherState {
     /// resolves it through `rust_thread_dispatcher_get_core_thread_lock` and acquires it with
     /// `Guard<SpinLock, IrqSave>`. Declaring it `#[mutex]` registers its lockdep class.
     #[mutex]
-    pub(crate) core_thread_lock: KMutex<RawSpinlock>,
+    pub(crate) core_thread_lock: KMutex<TrackedSpinlock>,
 
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,

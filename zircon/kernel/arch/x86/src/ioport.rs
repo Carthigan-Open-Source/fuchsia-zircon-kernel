@@ -8,7 +8,7 @@ use core::convert::Infallible;
 use core::mem::{align_of, size_of};
 use core::pin::Pin;
 
-use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use bitmap::{FreeList, RleBitmap, RleBitmapElement};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_init};
@@ -164,7 +164,7 @@ pub unsafe fn set_tss_io_bitmap(io_bitmap: &IoBitmap) {
 #[repr(C)]
 pub struct IoBitmap {
     #[mutex]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
     #[guarded_by(lock)]
     bitmap: Option<Pin<kalloc::Box<RleBitmap>>>,
     #[pin]
@@ -173,11 +173,11 @@ pub struct IoBitmap {
 
 zr::static_assert!(core::mem::offset_of!(IoBitmap, lock) == 0);
 zr::static_assert!(
-    core::mem::offset_of!(IoBitmap, bitmap) == size_of::<RawSpinlock>().next_multiple_of(8)
+    core::mem::offset_of!(IoBitmap, bitmap) == size_of::<TrackedSpinlock>().next_multiple_of(8)
 );
 
 zr::static_assert!(
-    size_of::<IoBitmap>() == size_of::<RawSpinlock>().next_multiple_of(8) + size_of::<usize>()
+    size_of::<IoBitmap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + size_of::<usize>()
 );
 zr::static_assert!(align_of::<IoBitmap>() == 8);
 

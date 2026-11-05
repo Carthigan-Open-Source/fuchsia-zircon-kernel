@@ -5,7 +5,7 @@
 mod control_region_ffi;
 
 use crate::kernel::relaxed_atomic::RelaxedAtomicU32;
-use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use core::convert::Infallible;
 use ksync::{KMutex, LockToken, guarded};
 use pin_init::{PinInit, pin_init};
@@ -58,7 +58,7 @@ use pin_init::{PinInit, pin_init};
 #[repr(C)]
 pub struct ControlRegion {
     #[mutex]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
 
     /// Note, this field is an atomic so that it may be read via `peek_state` without holding the
     /// lock.
@@ -75,7 +75,7 @@ pub struct ControlRegion {
     count: u32,
 }
 
-zr::static_assert!(size_of::<ControlRegion>() == size_of::<RawSpinlock>() + 8);
+zr::static_assert!(size_of::<ControlRegion>() == size_of::<TrackedSpinlock>() + 8);
 zr::static_assert!(align_of::<ControlRegion>() == 8);
 
 #[repr(u32)]

@@ -130,7 +130,7 @@ use super::handle::{HandleRef, KernelHandle};
 use super::port_dispatcher_ffi::*;
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher::{AutoBlocked, Blocked};
-use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -984,7 +984,7 @@ pub struct PortDispatcherState {
 
     // Next two members handle the interrupt notifications.
     #[mutex]
-    spinlock: KMutex<RawSpinlock>,
+    spinlock: KMutex<TrackedSpinlock>,
 
     #[pin]
     #[guarded_by(spinlock)]

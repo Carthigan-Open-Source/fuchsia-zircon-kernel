@@ -50,7 +50,7 @@ pub struct PdevInterruptManager {
     table: [IntHandlerStruct; MAX_INTERRUPTS],
 
     #[mutex]
-    lock: ksync::KMutex<crate::ksync_kernel::RawSpinlock>,
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
 }
 
 // SAFETY: Internal table synchronization is managed via `lock` for dynamic

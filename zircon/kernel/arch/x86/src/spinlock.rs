@@ -64,7 +64,7 @@ fn arch_spin_lock_core_contended(lock: &AtomicU32, val: u32) {
 /// The caller must ensure that `%gs.base` points to the current CPU's `x86_percpu` structure and
 /// interrupts are disabled on the calling CPU.
 #[inline(always)]
-pub(super) unsafe fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
+pub(crate) unsafe fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
     // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
     let val = unsafe { current_cpu_spinlock_value() };
     arch_spin_lock_core(lock, val);
@@ -79,7 +79,7 @@ pub(super) unsafe fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
 /// The caller must ensure that `%gs.base` points to the current CPU's `x86_percpu` structure and
 /// interrupts are disabled on the calling CPU.
 #[inline(always)]
-pub(super) unsafe fn arch_spin_lock_trace_instrumented(
+pub(crate) unsafe fn arch_spin_lock_trace_instrumented(
     lock: &AtomicU32,
     encoded_lock_id: EncodedLockId,
 ) {
@@ -120,7 +120,7 @@ fn arch_spin_lock_trace_instrumented_contended(
 /// The caller must ensure that `%gs.base` points to the current CPU's `x86_percpu` structure and
 /// interrupts are disabled on the calling CPU.
 #[inline(always)]
-pub(super) unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
+pub(crate) unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
     // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
     let val = unsafe { current_cpu_spinlock_value() };
 
@@ -144,7 +144,7 @@ pub(super) unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
 /// held by the calling CPU, `%gs.base` points to the current CPU's `x86_percpu` structure, and
 /// interrupts are disabled on the calling CPU.
 #[inline(always)]
-pub(super) unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
+pub(crate) unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and the
     // current CPU holds the live `lock`.
     unsafe {

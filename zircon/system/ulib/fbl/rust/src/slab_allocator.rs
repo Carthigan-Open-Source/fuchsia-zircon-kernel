@@ -186,9 +186,9 @@ struct FreeListEntry {
 ///
 /// Note: Because `SlabAllocator` is generic over `L: RawLock`, it relies on `Default::default()`
 /// to supply acquisition arguments (`AcquireArgs`) to `lock_mu_with`. For lock types like
-/// `RawMonitoredSpinlock` whose arguments are `SourceTag`, this results in `<unknown>` attribution
-/// instead of file/line location. External callers initializing a static allocator can use
-/// `const_new_default` to initialize `L` with the allocator's lock class.
+/// `TrackedMonitoredSpinlock` whose arguments are `SourceTag`, this results in `<unknown>`
+/// attribution instead of file/line location. External callers initializing a static allocator
+/// can use `const_new_default` to initialize `L` with the allocator's lock class.
 #[guarded]
 #[pin_data(PinnedDrop)]
 pub struct SlabAllocator<

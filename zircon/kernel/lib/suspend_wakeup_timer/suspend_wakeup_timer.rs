@@ -10,7 +10,7 @@ use crate::arch_rs::curr_cpu_num;
 use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
 use crate::kernel::timer::{Timer, ZX_CLOCK_BOOT};
 use crate::kernel::types::BOOT_CPU_ID;
-use crate::ksync_kernel::RawSpinlock;
+use crate::ksync_kernel::TrackedSpinlock;
 use crate::platform_rs::timer::InstantBoot;
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -208,7 +208,7 @@ impl Backend {
 #[repr(align(8))]
 pub struct SuspendWakeupTimer {
     #[mutex]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
     #[guarded_by(lock)]
     started: bool,
     resume_at: RelaxedAtomicI64,

@@ -304,7 +304,7 @@ impl RecoveredPersistentLog {
 #[ksync::guarded]
 struct PersistentDebugLog {
     #[mutex]
-    persistent_log_lock: ksync::KMutex<crate::ksync_kernel::RawSpinlock>,
+    persistent_log_lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
 
     /// Info about where the persisted log is in RAM, if we have a persisted log.
     #[guarded_by(persistent_log_lock)]

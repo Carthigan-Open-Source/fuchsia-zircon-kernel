@@ -7,7 +7,7 @@
 use crate::counters::define_kcounter;
 use crate::kernel::event::AutounsignalEvent;
 use crate::kernel::thread::{Thread, ThreadPtr};
-use crate::ksync_kernel::{RawMonitoredSpinlock, TrackedMutex};
+use crate::ksync_kernel::{TrackedMonitoredSpinlock, TrackedMutex};
 use crate::platform_rs::timer::InstantMono;
 use crate::vm::compression::VmCompression;
 use crate::vm::page::VmPagePtr;
@@ -276,7 +276,7 @@ pub struct Evictor {
     /// Use MonitoredSpinLock to provide lockup detector diagnostics for the critical sections
     /// protected by this lock.
     #[mutex]
-    lock: KMutex<RawMonitoredSpinlock>,
+    lock: KMutex<TrackedMonitoredSpinlock>,
 
     /// The eviction thread used to process asynchronous requests.
     /// Created only if eviction is enabled, i.e., `eviction_enabled` is set to true.

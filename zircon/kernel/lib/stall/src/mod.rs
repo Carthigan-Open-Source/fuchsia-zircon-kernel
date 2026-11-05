@@ -14,7 +14,7 @@ use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{self, Thread, ThreadStallState};
 use crate::kernel::types::{INVALID_CPU, cpu_num_t};
-use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock, TrackedCriticalMutex};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedCriticalMutex, TrackedSpinlock};
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -58,7 +58,7 @@ pub struct AccumulatorStats {
 #[repr(C)]
 pub struct StallAccumulator {
     #[mutex]
-    lock: ksync::KMutex<RawSpinlock>,
+    lock: ksync::KMutex<TrackedSpinlock>,
 
     /// Number of progressing threads currently tracked by this structure.
     #[guarded_by(lock)]

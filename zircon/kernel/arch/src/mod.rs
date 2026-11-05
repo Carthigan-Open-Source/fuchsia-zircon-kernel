@@ -42,6 +42,8 @@ pub use exception::{
 pub mod ops;
 pub use ops::{enter_idle_state, flush_state_and_halt};
 
+pub mod spinlock;
+
 #[cfg(target_arch = "aarch64")]
 assert_arch_signatures!(arm64);
 
@@ -149,14 +151,21 @@ pub fn enable_ints() {
 /// The saved interrupt state, representing architecture-specific interrupt flags.
 #[cfg(target_arch = "x86_64")]
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterruptSavedState(usize);
 
 /// The saved interrupt state, representing architecture-specific interrupt flags.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterruptSavedState(bool);
+
+// Must match `kExpectedInterruptSavedStateSize` and `kExpectedInterruptSavedStateAlign` in
+// `zircon/kernel/arch/arch_ffi.cc`, which check `interrupt_saved_state_t`.
+#[cfg(target_arch = "x86_64")]
+zr::static_assert_size_and_align!(InterruptSavedState, 8, 8);
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+zr::static_assert_size_and_align!(InterruptSavedState, 1, 1);
 
 /// Save the current interrupt state (specifically, whether interrupts are enabled)
 /// and disable interrupts on the current CPU.

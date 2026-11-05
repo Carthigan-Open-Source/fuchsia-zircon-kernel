@@ -201,4 +201,4 @@ pub use vm_object_dispatcher::{
 pub use wait_signal_observer::WaitSignalObserver;
 
 /// The kernel's `fbl::Name`, protected by a spinlock like the C++ `fbl::Name<Size>`.
-pub type Name<const SIZE: usize> = fbl::Name<SIZE, crate::ksync_kernel::RawSpinlock>;
+pub type Name<const SIZE: usize> = fbl::Name<SIZE, crate::ksync_kernel::TrackedSpinlock>;

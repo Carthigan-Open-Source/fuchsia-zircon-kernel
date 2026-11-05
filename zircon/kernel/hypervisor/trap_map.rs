@@ -6,7 +6,7 @@
 
 //! Hypervisor guest trap map and blocking port packet allocator.
 
-use crate::ksync_kernel::{KSpinlock, RawSpinlock};
+use crate::ksync_kernel::{KSpinlock, TrackedSpinlock};
 use core::convert::Infallible;
 use core::ffi::{CStr, c_void};
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
@@ -405,7 +405,7 @@ static TRAP_MAP_LOCK_REGISTRATION: ksync::LockClassRegistration =
 
 impl LockClass for TrapMapLockClass {
     const ID: *mut c_void = TRAP_MAP_LOCK_REGISTRATION.get();
-    const FLAGS: ksync::LockFlags = RawSpinlock::LOCK_FLAGS;
+    const FLAGS: ksync::LockFlags = TrackedSpinlock::LOCK_FLAGS;
 }
 
 /// Contains all the traps within a guest.
@@ -422,13 +422,13 @@ pub struct TrapMap {
 }
 
 static_assert!(offset_of!(TrapMap, lock) == 0);
-static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<RawSpinlock>());
+static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<TrackedSpinlock>());
 #[cfg(target_arch = "x86_64")]
-static_assert!(offset_of!(TrapMap, io_traps) == size_of::<RawSpinlock>() + 24);
+static_assert!(offset_of!(TrapMap, io_traps) == size_of::<TrackedSpinlock>() + 24);
 #[cfg(target_arch = "x86_64")]
-static_assert!(size_of::<TrapMap>() == size_of::<RawSpinlock>() + 48);
+static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>() + 48);
 #[cfg(not(target_arch = "x86_64"))]
-static_assert!(size_of::<TrapMap>() == size_of::<RawSpinlock>() + 24);
+static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>() + 24);
 static_assert!(align_of::<TrapMap>() == 8);
 
 impl TrapMap {

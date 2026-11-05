@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::{RawSpinlock, TrackedCriticalMutex};
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use affine::Round;
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
@@ -141,7 +141,7 @@ impl WakeEventGuard {
     #[inline]
     fn trigger(&mut self, disp: &InterruptDispatcher, timestamp: zx_instant_boot_t) {
         // SAFETY: `self` is `#[guarded_by(spinlock)]` in `InterruptDispatcherState`, so holding
-        // `&mut self` proves the caller holds `spinlock` (`RawSpinlock` with `IrqSavePolicy`),
+        // `&mut self` proves the caller holds `spinlock` (`TrackedSpinlock` with `IrqSavePolicy`),
         // satisfying `TA_GUARDED(spinlock_)` for `wake_event_.Trigger(...)`.
         unsafe {
             cpp_interrupt_dispatcher_wake_event_trigger(disp, timestamp);
@@ -152,7 +152,7 @@ impl WakeEventGuard {
     fn acknowledge(&mut self, disp: &InterruptDispatcher, behavior: AckBehavior) {
         let remain_signaled = matches!(behavior, AckBehavior::RemainSignaled);
         // SAFETY: `self` is `#[guarded_by(spinlock)]` in `InterruptDispatcherState`, so holding
-        // `&mut self` proves the caller holds `spinlock` (`RawSpinlock` with `IrqSavePolicy`),
+        // `&mut self` proves the caller holds `spinlock` (`TrackedSpinlock` with `IrqSavePolicy`),
         // satisfying `TA_GUARDED(spinlock_)` for `wake_event_.Acknowledge(...)`.
         unsafe {
             cpp_interrupt_dispatcher_wake_event_acknowledge(disp, remain_signaled);
@@ -252,7 +252,7 @@ pub struct InterruptDispatcherState {
 
     // Controls the access to Interrupt properties
     #[mutex]
-    spinlock: KMutex<RawSpinlock>,
+    spinlock: KMutex<TrackedSpinlock>,
 }
 
 #[pinned_drop]

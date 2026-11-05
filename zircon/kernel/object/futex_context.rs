@@ -26,7 +26,7 @@ use crate::kernel::thread::{
     AnnotatedAutoEagerReschedDisabler, PreemptDisabledToken, Thread, ThreadPtr, soft_fault,
 };
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
-use crate::ksync_kernel::{NoIrqSavePolicy, RawSpinlock};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use crate::ktrace_rs::{ArgValue, begin_scope_cond};
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use core::mem::{MaybeUninit, size_of};
@@ -368,7 +368,7 @@ struct FutexState {
 
     #[pin]
     #[mutex(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
 }
 
 // SAFETY: `FutexState` node links and atomic fields are only mutated while holding the owning
@@ -686,7 +686,7 @@ pub struct FutexContext {
     // while holding the thread lock.
     #[pin]
     #[mutex(flags = lockdep::LOCK_FLAGS_TRACKING_DISABLED)]
-    pool_lock: KMutex<RawSpinlock>,
+    pool_lock: KMutex<TrackedSpinlock>,
 
     // Map containing FutexStates currently in use (eg; futexes with waiters).
     #[guarded_by(pool_lock)]

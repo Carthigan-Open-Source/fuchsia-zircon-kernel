@@ -7,7 +7,7 @@
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::thread;
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::ksync_kernel::{KSpinlock, RawSpinlock};
+use crate::ksync_kernel::{KSpinlock, TrackedSpinlock};
 use crate::platform_rs::timer::{DurationMono, DurationUnknown, InstantMono};
 use core::ffi::c_void;
 use ksync::{KMutex, guarded, kcell_init};
@@ -24,7 +24,7 @@ pub type CallbackFunc = fn();
 #[guarded]
 struct RecurringCallback {
     #[mutex]
-    lock: KMutex<RawSpinlock>,
+    lock: KMutex<TrackedSpinlock>,
     #[pin]
     #[guarded_by(lock)]
     timer: Timer,

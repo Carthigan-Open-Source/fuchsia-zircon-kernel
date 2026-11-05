@@ -16,7 +16,7 @@ use pin_init::{PinInit, pin_init};
 /// Corresponds to `fbl::Name<Size>` in C++.
 ///
 /// `L` is the raw lock type protecting the name. The C++ `fbl::Name` uses a `SpinLock`, so the
-/// kernel supplies its `RawSpinlock` (which is not visible to this crate).
+/// kernel supplies its `TrackedSpinlock` (which is not visible to this crate).
 #[guarded]
 #[repr(C)]
 pub struct Name<const SIZE: usize, L: RawLock> {

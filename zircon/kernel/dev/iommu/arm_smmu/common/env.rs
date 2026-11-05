@@ -24,10 +24,10 @@ use zx_status::sys::zx_status_t;
 use super::constants::{ArmSmmuMode, BtiPageLeakReason, InterruptPolarity, InterruptTriggerMode};
 use super::smmu_mode::get_smmu_mode_bytes;
 
-/// Raw spinlock type alias: uses the kernel's `RawSpinlock` in the kernel and `ksync::RawMutex` in
-/// host tests (since `RawSpinlock` is only available in the kernel).
+/// Raw spinlock type alias: uses the kernel's `TrackedSpinlock` in the kernel and
+/// `ksync::RawMutex` in host tests (since `TrackedSpinlock` is only available in the kernel).
 #[cfg(is_kernel)]
-pub type SmmuRawSpinLock = crate::ksync_kernel::RawSpinlock;
+pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 
 /// Raw spinlock type alias for host tests (`ksync::RawMutex`).
 #[cfg(not(is_kernel))]

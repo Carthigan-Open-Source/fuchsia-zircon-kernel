@@ -6,7 +6,7 @@
 
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::ksync_kernel::RawSpinlock;
+use crate::ksync_kernel::TrackedSpinlock;
 use crate::persistent_debuglog_rs::persistent_dlog_get_recovered_log;
 use crate::platform_rs::crashlog::Interface;
 use crate::platform_rs::power::ZirconCrashReason;
@@ -100,7 +100,7 @@ pub struct MappedCrashlog {
     log_recovery_result: Result<(), Status>,
 
     #[mutex]
-    uptime_updater_lock: KMutex<RawSpinlock>,
+    uptime_updater_lock: KMutex<TrackedSpinlock>,
     #[pin]
     #[guarded_by(uptime_updater_lock)]
     uptime_updater_timer: Timer,

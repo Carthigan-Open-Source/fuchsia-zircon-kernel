@@ -54,7 +54,7 @@ const ARRAY_SIZE: usize = 128;
 #[pin_data(PinnedDrop)]
 pub struct DebugCompressor {
     #[mutex]
-    lock: ksync::KMutex<crate::ksync_kernel::RawSpinlock>,
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
 
     // Reference to the thread that does compression so we can shut it down later.
     #[guarded_by(lock)]

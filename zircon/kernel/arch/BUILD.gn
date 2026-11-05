@@ -41,6 +41,7 @@ kernel_rust_mod("arch-rs") {
     "src/exception.rs",
     "src/mod.rs",
     "src/ops.rs",
+    "src/spinlock.rs",
   ]
   deps = [
     ":arch-types-bindings",
