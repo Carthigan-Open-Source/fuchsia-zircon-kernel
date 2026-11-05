@@ -33,6 +33,9 @@ pub mod arch_rs;
 #[path = "dev/hw_rng/hw_rng.rs"]
 pub mod hw_rng;
 
+#[path = "dev/init.rs"]
+pub mod dev_init;
+
 #[path = "dev/interrupt/interrupt.rs"]
 pub mod dev_interrupt;
 
