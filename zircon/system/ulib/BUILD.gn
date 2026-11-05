@@ -15,6 +15,7 @@ import("//build/fuzz.gni")
 # New libraries should be introduced under //src.
 
 bazel_test_suite("bazel_tests") {
+  host_tests = [ "//zircon/system/ulib:host_tests" ]
   target_tests = [ "//zircon/system/ulib:target_tests" ]
 }
 

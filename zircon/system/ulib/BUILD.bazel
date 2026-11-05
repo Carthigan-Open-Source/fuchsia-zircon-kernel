@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
 package(default_applicable_licenses = ["//:license"])
 
 # Bazel device tests for libraries under //zircon/system/ulib, exported to GN
@@ -12,6 +14,18 @@ test_suite(
     tests = [
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
+        "//zircon/system/ulib/perftest/test:tests",
+        "//zircon/system/ulib/pretty/test:tests",
+        "//zircon/system/ulib/refcount/test:tests",
+        "//zircon/system/ulib/test-exceptions/test:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",
+    ],
+)
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//zircon/system/ulib/perftest/test:host_tests",
     ],
 )
