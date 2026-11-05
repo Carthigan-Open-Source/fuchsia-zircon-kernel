@@ -85,13 +85,6 @@ library_headers("headers") {
       # #include <vm/vm_object.h>.
       "//zircon/kernel/vm:headers",
     ]
-    if (!kernel_no_userabi) {
-      public_configs = [ ":target_gen_dir.config" ]
-
-      # Dependents can use the generated header via $public_configs
-      # (above), and so need to depend on the generation action.
-      public_deps += [ ":gen-vdso-valid-sysret($default_toolchain)" ]
-    }
   } else {
     # Our own embedded "user" code needs some shared headers.
     public_configs = [ ":userabi.user.config" ]
@@ -227,15 +220,6 @@ if (current_toolchain == default_toolchain) {
       # Prevent deps from propagating up to code that uses this action.
       distribution_entries_barrier = []
     }
-  }
-
-  action("gen-vdso-valid-sysret") {
-    visibility = [ ":*" ]
-    script = "gen-vdso-valid-sysret.sh"
-    deps = [ ":gen-vdso-code.h" ]
-    sources = get_target_outputs(":gen-vdso-code.h")
-    outputs = [ "$target_gen_dir/vdso-valid-sysret.h" ]
-    args = rebase_path(sources + outputs, root_build_dir)
   }
 }
 

@@ -180,13 +180,25 @@ group("private") {
 
 _vdso_gen_dir =
     get_label_info(":zx_zither.kernel($fidl_toolchain)", "target_gen_dir")
+_kernel_wrappers_rs =
+    rebase_path(
+        "$_vdso_gen_dir/zx/zither/kernel/lib/syscalls/kernel_wrappers.rs",
+        root_build_dir)
+_syscall_numbers_rs =
+    rebase_path(
+        "$_vdso_gen_dir/zx/zither/kernel/lib/syscalls/syscall_numbers.rs",
+        root_build_dir)
 _syscall_sigs_rs =
     rebase_path("$_vdso_gen_dir/zx/zither/kernel/lib/syscalls/syscall_sigs.rs",
                 root_build_dir)
 
 config("syscall-signatures.path") {
   visibility = [ "*" ]
-  rustenv = [ "SYSCALL_SIGS_PATH=${_syscall_sigs_rs}" ]
+  rustenv = [
+    "SYSCALL_KERNEL_WRAPPERS_PATH=${_kernel_wrappers_rs}",
+    "SYSCALL_NUMBERS_PATH=${_syscall_numbers_rs}",
+    "SYSCALL_SIGS_PATH=${_syscall_sigs_rs}",
+  ]
 }
 
 group("syscall-signatures") {
@@ -197,7 +209,11 @@ group("syscall-signatures") {
   public_configs = [ ":syscall-signatures.path" ]
   public_deps = [ ":zx_zither.kernel.gen($default_toolchain)" ]
   metadata = {
-    rust_sources = [ _syscall_sigs_rs ]
+    rust_sources = [
+      _kernel_wrappers_rs,
+      _syscall_numbers_rs,
+      _syscall_sigs_rs,
+    ]
   }
 }
 

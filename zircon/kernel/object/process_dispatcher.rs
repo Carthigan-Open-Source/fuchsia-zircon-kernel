@@ -28,7 +28,8 @@ use super::process_dispatcher_ffi::{
     cpp_process_dispatcher_restricted_aspace, cpp_process_dispatcher_resume,
     cpp_process_dispatcher_set_critical_to_job, cpp_process_dispatcher_set_debug_addr,
     cpp_process_dispatcher_set_dyn_break_on_load, cpp_process_dispatcher_shareable_state,
-    cpp_process_dispatcher_state, cpp_process_dispatcher_suspend, cpp_process_remove_thread,
+    cpp_process_dispatcher_state, cpp_process_dispatcher_suspend,
+    cpp_process_dispatcher_vdso_code_address, cpp_process_remove_thread,
     cpp_shareable_process_state_aspace,
 };
 use super::thread_dispatcher::ThreadDispatcher;
@@ -596,6 +597,13 @@ impl ProcessDispatcher {
     /// Returns the base address of the vDSO mapping for this process.
     pub fn vdso_base_address(&self) -> usize {
         self.shareable_state().aspace().vdso_base_address()
+    }
+
+    /// Returns a cached copy of the vDSO code address or computes a new one.
+    #[inline]
+    pub fn vdso_code_address(&self) -> usize {
+        // SAFETY: `self` is a valid `ProcessDispatcher` reference.
+        unsafe { cpp_process_dispatcher_vdso_code_address(self.as_ffi_mut()) }
     }
 
     /// Returns the hardware trace context ID for this process.

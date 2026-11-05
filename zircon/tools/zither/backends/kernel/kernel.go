@@ -24,7 +24,6 @@ var templates embed.FS
 var includePaths = []string{
 	filepath.Join("lib", "syscalls", "category.inc"),
 	filepath.Join("lib", "syscalls", "kernel.inc"),
-	filepath.Join("lib", "syscalls", "kernel-wrappers.inc"),
 	filepath.Join("lib", "syscalls", "kernel_wrappers.rs"),
 	filepath.Join("lib", "syscalls", "syscall_numbers.rs"),
 	filepath.Join("lib", "syscalls", "syscall_sigs.rs"),
@@ -58,10 +57,6 @@ func NewGenerator(cppFormatter, rustFormatter fidlgen.Formatter) *Generator {
 		"LastParameterIndex": func(syscall zither.Syscall) int {
 			return len(syscall.Parameters) - 1
 		},
-		"ParameterType": func(param zither.SyscallParameter) string {
-			return cDeclParameterType(param, PointerViewUserspace, false)
-		},
-		"PassedAsPointer":         passedAsPointer,
 		"RustKernelParameterType": rustKernelParameterType,
 		"RustKernelReturnType":    rustKernelReturnType,
 		"RustName":                rust.LowerCaseWithUnderscores,

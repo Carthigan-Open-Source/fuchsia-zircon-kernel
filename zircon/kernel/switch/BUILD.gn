@@ -311,10 +311,6 @@ variant("kernel_config") {
     rustflags += [ "--cfg=feature=\"heap_enable_tests\"" ]
   }
 
-  if (kernel_no_userabi) {
-    defines += [ "KERNEL_NO_USERABI" ]
-  }
-
   rustenv += [
     "SMP_MAX_CPUS=${smp_max_cpus}",
 

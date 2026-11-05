@@ -18,7 +18,9 @@
 #
 # With --rust, the same constants are instead written as Rust
 # `pub const <NAME>_...: usize = ...;` items (and the build ID note as a
-# `[u8; N]` array), suitable for include!() in Rust code.
+# `[u8; N]` array), along with `valid_syscall_pc!(<syscall>, [<caller>, ...]);`
+# invocations inside `pub mod valid_syscall_pc`, suitable for include!() in
+# Rust code.
 #
 # With --categories FILE (only valid together with --rust), FILE is the
 # zither-generated syscall category.inc, and the output also gets one
@@ -88,6 +90,7 @@ fi
 
 grok_code_symbols() {
   local symbol type addr size rest
+  local syscalls='' syscall caller callers
   while read symbol type addr size rest; do
     case "$symbol" in
     CODE_*|DATA_*|SYSCALL_*|zx_*|_start)
@@ -102,6 +105,19 @@ grok_code_symbols() {
       fi
       if $RUST; then
         echo "pub const ${1}_${symbol}: usize = 0x${addr};" >> $OUTFILE
+        case "$symbol" in
+        CODE_SYSRET_zx_*_VIA_*)
+          syscall="${symbol#CODE_SYSRET_zx_}"
+          caller="${syscall#*_VIA_}"
+          syscall="${syscall%_VIA_*}"
+          if eval "test -z \"\$syscall_callers_${syscall}\""; then
+            syscalls+=" $syscall"
+            eval "local syscall_callers_${syscall}=\$caller"
+          else
+            eval "syscall_callers_${syscall}+=\" \$caller\""
+          fi
+          ;;
+        esac
       else
         echo "#define ${1}_${symbol} 0x${addr}" >> $OUTFILE
       fi
@@ -119,6 +135,19 @@ grok_code_symbols() {
       ;;
     esac
   done
+  if $RUST && [ -n "$syscalls" ]; then
+    echo "pub mod valid_syscall_pc {" >> $OUTFILE
+    echo "    use super::*;" >> $OUTFILE
+    for syscall in $syscalls; do
+      echo "    valid_syscall_pc!(${syscall}, [" >> $OUTFILE
+      eval "callers=\$syscall_callers_${syscall}"
+      for caller in $callers; do
+        echo "        ${caller}," >> $OUTFILE
+      done
+      echo "    ]);" >> $OUTFILE
+    done
+    echo "}" >> $OUTFILE
+  fi
   return $status
 }
 

@@ -298,4 +298,9 @@ FFI_ALWAYS_INLINE const HandleTable* cpp_shareable_process_state_handle_table(
   return &state->handle_table();
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE uintptr_t cpp_process_dispatcher_vdso_code_address(ProcessDispatcher* process) {
+  return process->vdso_code_address();
+}
+
 }  // extern "C"

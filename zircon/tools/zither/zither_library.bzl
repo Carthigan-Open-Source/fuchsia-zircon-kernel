@@ -418,7 +418,6 @@ def _zither_kernel_sources_impl(
     generated_files = [
         paths.join(output_dir, output_namespace, "category.inc"),
         paths.join(output_dir, output_namespace, "kernel.inc"),
-        paths.join(output_dir, output_namespace, "kernel-wrappers.inc"),
         paths.join(output_dir, output_namespace, "kernel_wrappers.rs"),
         paths.join(output_dir, output_namespace, "syscall_numbers.rs"),
         paths.join(output_dir, output_namespace, "syscall_sigs.rs"),

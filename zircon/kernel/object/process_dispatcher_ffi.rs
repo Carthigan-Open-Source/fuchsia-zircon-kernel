@@ -398,4 +398,13 @@ unsafe extern "C" {
     pub(super) fn cpp_shareable_process_state_handle_table(
         state: *mut super::process_dispatcher::ShareableProcessState,
     ) -> *const super::handle_table::HandleTable;
+
+    /// Returns a cached copy of the vDSO code address of `process` or computes a new one.
+    ///
+    /// # Safety
+    ///
+    /// `process` must point to a valid `ProcessDispatcher`.
+    pub(crate) fn cpp_process_dispatcher_vdso_code_address(
+        process: *mut ProcessDispatcher,
+    ) -> usize;
 }

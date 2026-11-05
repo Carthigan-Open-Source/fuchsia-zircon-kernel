@@ -19,7 +19,6 @@
 #include <kernel/ffi.h>
 #include <kernel/thread.h>
 #include <pretty/hexdump.h>
-#include <syscalls/syscalls.h>
 #include <vm/fault.h>
 #include <vm/vm.h>
 

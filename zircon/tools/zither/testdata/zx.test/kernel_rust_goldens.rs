@@ -837,8 +837,8 @@ mod tests {
         instrumentation::fault_user_addr(OUT0_ADDR as usize);
         // SAFETY: The stubbed `do_syscall` has no execution context requirements.
         let result = unsafe { wrapper_channel_create(0, OUT0_ADDR, OUT1_ADDR, PC) };
-        // As in `kernel-wrappers.inc`, a failed copy-out of an earlier handle is signaled but
-        // not reported through the return value if a later copy-out succeeds.
+        // A failed copy-out of an earlier handle is signaled but not reported through the return
+        // value if a later copy-out succeeds.
         assert_eq!(result.status, raw_return_ok());
         let events = instrumentation::take_events();
         assert_eq!(

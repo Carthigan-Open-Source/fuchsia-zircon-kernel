@@ -99,6 +99,7 @@ void cpp_shareable_process_state_destroy(ShareableProcessState* state);
 bool cpp_shareable_process_state_increment_share_count(ShareableProcessState* state);
 void cpp_shareable_process_state_decrement_share_count(ShareableProcessState* state);
 const HandleTable* cpp_shareable_process_state_handle_table(ShareableProcessState* state);
+uintptr_t cpp_process_dispatcher_vdso_code_address(ProcessDispatcher* process);
 
 }  // extern "C"
 

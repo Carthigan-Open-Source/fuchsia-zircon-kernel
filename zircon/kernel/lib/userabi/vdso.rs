@@ -249,6 +249,23 @@ macro_rules! syscall_category {
     };
 }
 
+/// For each syscall, defines a function named after the syscall:
+///     `pub fn <syscall-name>(offset: usize) -> bool`
+/// This tests whether `<start of vDSO code> + offset` is a valid PC
+/// for entering the kernel with `<syscall-name>`'s syscall number.
+macro_rules! valid_syscall_pc {
+    ($syscall:ident, [ $($caller:ident),* $(,)? ]) => {
+        paste::paste! {
+            #[inline]
+            pub fn $syscall(offset: usize) -> bool {
+                $(
+                    offset == [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $caller>] - VDSO_CODE_START
+                )||*
+            }
+        }
+    };
+}
+
 #[allow(dead_code, non_upper_case_globals)]
 mod vdso_code {
     // The generated file invokes `syscall_category!`, which expands to `block_syscall!`, whose
@@ -258,6 +275,7 @@ mod vdso_code {
     include!(rustenv_path::envpath!("VDSO_CODE_PATH"));
 }
 
+pub use vdso_code::valid_syscall_pc;
 use vdso_code::{
     block_next_syscalls, block_test_category1_syscalls, block_test_category2_syscalls,
 };

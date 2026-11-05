@@ -10,7 +10,7 @@ pub mod userabi_ffi;
 pub mod vdso;
 
 pub use userabi_ffi::HandoffEnd;
-pub use vdso::VDso;
+pub use vdso::{VDso, valid_syscall_pc};
 
 use crate::counters::{
     ARENA_VMO_NAME, CounterArena, CounterDesc, DESCRIPTOR_VMO_NAME, define_kcounter,

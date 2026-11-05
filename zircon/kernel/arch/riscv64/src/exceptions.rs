@@ -15,6 +15,7 @@ use super::user_copy::{RISCV_CAPTURE_USER_COPY_FAULTS_BIT, arch_copy_from_user};
 use super::vm::is_user_accessible;
 use crate::counters;
 use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
+use crate::syscalls_rs::SyscallResult;
 use core::fmt::Write;
 use debug::ltrace::KernelConsoleWriter;
 use debug::{dprintf, ltracef};
@@ -51,14 +52,6 @@ const RISCV64_EXCEPTION_LOAD_PAGE_FAULT: i64 = 13;
 const RISCV64_EXCEPTION_STORE_PAGE_FAULT: i64 = 15;
 
 pub const VMM_PF_FLAG_NOT_PRESENT: u32 = 1 << 4;
-
-/// Result returned from syscall dispatcher.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct SyscallResult {
-    pub status: u64,
-    pub is_signaled: u64,
-}
 
 /// Architectural exception context saved during exception handling.
 pub type ArchExceptionContext = riscv64_regs_bindings::arch_exception_context;
