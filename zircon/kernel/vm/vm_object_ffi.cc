@@ -113,7 +113,6 @@ FFI_ALWAYS_INLINE arch_mmu_flags_t cpp_vm_object_get_mapping_cache_policy(const 
 
 FFI_ALWAYS_INLINE arch_mmu_flags_t
 cpp_vm_object_get_mapping_cache_policy_locked(const VmObject* vmo) TA_NO_THREAD_SAFETY_ANALYSIS {
-  AssertHeld(vmo->lock_ref());
   return vmo->GetMappingCachePolicyLocked();
 }
 

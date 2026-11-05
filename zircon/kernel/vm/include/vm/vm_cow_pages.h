@@ -152,6 +152,9 @@ class ScopedPageFreedList;
 
 extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
 extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
+extern "C" __PURE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow);
+extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
+    const VmCowPages* cow);
 
 // Implements a copy-on-write hierarchy of pages in a VmPageList.
 // VmCowPages have a life cycle where they start in an Init state to allow them to have
@@ -247,6 +250,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // Returns the size in bytes of this cow pages range. This will always be a multiple of the page
   // size.
   uint64_t size_locked() const TA_REQ(lock());
+
+  // TODO(https://github.com/rust-lang/rust/issues/163911): The options()-derived predicates below
+  // (through node_has_parent_content_markers()) are deliberately C++ inlines over options() rather
+  // than forwarders to Rust: rustc currently omits `zeroext` on `extern "C"` bool returns on
+  // x86-64, so a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true.
 
   // Returns whether this cow pages node is ultimately backed by a user pager to fulfill initial
   // content, and not zero pages.  Contiguous VMOs have page_source_ set, but are not pager backed
@@ -523,22 +531,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
       TA_REQ(lock());
 
   // Query pager VMO |stats|, and reset them too if |reset| is set to true.
-  zx_status_t QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) TA_REQ(lock()) {
-    AssertCanary();
-    DEBUG_ASSERT(stats);
-    // The modified state should only be set for VMOs directly backed by a pager.
-    DEBUG_ASSERT(!pager_stats_modified_locked() || page_source_type() == PageSourceType::UserPager);
-
-    if (page_source_type() != PageSourceType::UserPager) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
-
-    stats->modified = pager_stats_modified_locked() ? ZX_PAGER_VMO_STATS_MODIFIED : 0;
-    if (reset) {
-      ResetPagerVmoStatsLocked();
-    }
-    return ZX_OK;
-  }
+  zx_status_t QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) TA_REQ(lock());
 
   void ResetPagerVmoStatsLocked() TA_REQ(lock());
 
@@ -824,7 +817,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
     uint64_t locked;
     uint64_t unlocked;
   };
-  DiscardablePageCounts DebugGetDiscardablePageCounts() const TA_EXCL(lock());
 
   // Returns the parent of this cow pages, may be null. Generally the parent should never be
   // directly accessed externally, but this exposed specifically for tests.
@@ -931,6 +923,9 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   friend class PriorityChanger;
   friend void ::cpp_vm_cow_pages_free(VmCowPages*);
   friend void* ::cpp_vm_cow_pages_state(VmCowPages* cow);
+  // Trailing return type: `PageSourceType ::cpp_...` would parse as a qualified name.
+  friend auto ::cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) -> PageSourceType;
+  friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -2322,6 +2317,35 @@ void rust_vm_cow_pages_transition_to_alive_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_reset_pager_vmo_stats_locked(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_can_decommit_zero_pages(const VmCowPages* cow);
+zx_status_t rust_vm_cow_pages_query_pager_vmo_stats_locked(const VmCowPages* cow, bool reset,
+                                                           zx_pager_vmo_stats_t* stats);
+void rust_vm_cow_pages_move_to_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
+void rust_vm_cow_pages_move_to_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
+void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
+void rust_vm_cow_pages_update_dirty_state_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset,
+                                                 VmCowPages::DirtyState dirty_state,
+                                                 bool is_pending_add);
+void rust_vm_cow_pages_finish_cache_policy_transition_locked(VmCowPages* cow);
+bool rust_vm_cow_pages_any_pages_pinned_locked(VmCowPages* cow, uint64_t offset, size_t len);
+bool rust_vm_cow_pages_debug_is_range_pinned_locked(VmCowPages* cow, VmCowRange range);
+// |lookup_fn| / |dirty_range_fn| point at the C++ VmObject::LookupFunction /
+// DirtyRangeEnumerateFunction, which Rust invokes through cpp_vm_cow_pages_call_lookup_fn /
+// cpp_vm_cow_pages_call_dirty_range_fn.
+zx_status_t rust_vm_cow_pages_lookup_locked(const VmCowPages* cow, VmCowRange range,
+                                            void* lookup_fn);
+zx_status_t rust_vm_cow_pages_enumerate_dirty_ranges_locked(VmCowPages* cow, VmCowRange range,
+                                                            void* dirty_range_fn);
+bool rust_vm_cow_pages_debug_validate_continuous_attribution_locked(const VmCowPages* cow);
+uint64_t rust_vm_cow_pages_debug_get_page_count_locked(const VmCowPages* cow);
+bool rust_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset);
+bool rust_vm_cow_pages_debug_is_marker(const VmCowPages* cow, uint64_t offset);
+uint32_t rust_vm_cow_pages_debug_get_marker_share_count(const VmCowPages* cow, uint64_t offset);
+bool rust_vm_cow_pages_debug_is_parent_content(const VmCowPages* cow, uint64_t offset);
+bool rust_vm_cow_pages_debug_is_empty(const VmCowPages* cow, uint64_t offset);
+vm_page_t* rust_vm_cow_pages_debug_get_page(const VmCowPages* cow, uint64_t offset);
+vm_page_t* rust_vm_cow_pages_debug_get_page_locked(const VmCowPages* cow, uint64_t offset);
+bool rust_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow);
+uint32_t rust_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow);
 }
 
 inline void VmCowPages::AssertCanary() const { rust_vm_cow_pages_assert_canary(this); }
@@ -2425,6 +2449,71 @@ inline void VmCowPages::ResetPagerVmoStatsLocked() {
 inline bool VmCowPages::is_hidden() const { return rust_vm_cow_pages_is_hidden(this); }
 inline bool VmCowPages::can_decommit_zero_pages() const {
   return rust_vm_cow_pages_can_decommit_zero_pages(this);
+}
+inline zx_status_t VmCowPages::QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) {
+  return rust_vm_cow_pages_query_pager_vmo_stats_locked(this, reset, stats);
+}
+inline void VmCowPages::MoveToPinnedLocked(vm_page_t* page, uint64_t offset) {
+  rust_vm_cow_pages_move_to_pinned_locked(this, page, offset);
+}
+inline void VmCowPages::MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) {
+  rust_vm_cow_pages_move_to_not_pinned_locked(this, page, offset);
+}
+inline void VmCowPages::SetNotPinnedLocked(vm_page_t* page, uint64_t offset) {
+  rust_vm_cow_pages_set_not_pinned_locked(this, page, offset);
+}
+inline void VmCowPages::UpdateDirtyStateLocked(vm_page_t* page, uint64_t offset,
+                                               DirtyState dirty_state, bool is_pending_add) {
+  rust_vm_cow_pages_update_dirty_state_locked(this, page, offset, dirty_state, is_pending_add);
+}
+inline void VmCowPages::FinishCachePolicyTransitionLocked() {
+  rust_vm_cow_pages_finish_cache_policy_transition_locked(this);
+}
+inline bool VmCowPages::AnyPagesPinnedLocked(uint64_t offset, size_t len) {
+  return rust_vm_cow_pages_any_pages_pinned_locked(this, offset, len);
+}
+inline bool VmCowPages::DebugIsRangePinnedLocked(VmCowRange range) {
+  return rust_vm_cow_pages_debug_is_range_pinned_locked(this, range);
+}
+inline zx_status_t VmCowPages::LookupLocked(VmCowRange range, VmObject::LookupFunction lookup_fn) {
+  return rust_vm_cow_pages_lookup_locked(this, range, &lookup_fn);
+}
+inline zx_status_t VmCowPages::EnumerateDirtyRangesLocked(
+    VmCowRange range, DirtyRangeEnumerateFunction&& dirty_range_fn) {
+  return rust_vm_cow_pages_enumerate_dirty_ranges_locked(this, range, &dirty_range_fn);
+}
+inline bool VmCowPages::DebugValidateContinuousAttribution() const {
+  return rust_vm_cow_pages_debug_validate_continuous_attribution_locked(this);
+}
+inline uint64_t VmCowPages::DebugGetPageCountLocked() const {
+  return rust_vm_cow_pages_debug_get_page_count_locked(this);
+}
+inline bool VmCowPages::DebugIsPage(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_is_page(this, offset);
+}
+inline bool VmCowPages::DebugIsMarker(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_is_marker(this, offset);
+}
+inline uint32_t VmCowPages::DebugGetMarkerShareCount(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_get_marker_share_count(this, offset);
+}
+inline bool VmCowPages::DebugIsParentContent(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_is_parent_content(this, offset);
+}
+inline bool VmCowPages::DebugIsEmpty(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_is_empty(this, offset);
+}
+inline vm_page_t* VmCowPages::DebugGetPage(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_get_page(this, offset);
+}
+inline vm_page_t* VmCowPages::DebugGetPageLocked(uint64_t offset) const {
+  return rust_vm_cow_pages_debug_get_page_locked(this, offset);
+}
+inline bool VmCowPages::DebugIsHighMemoryPriority() const {
+  return rust_vm_cow_pages_debug_is_high_memory_priority(this);
+}
+inline uint32_t VmCowPages::DebugGetPopulatedSlotsCount() const {
+  return rust_vm_cow_pages_debug_get_populated_slots_count(this);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_

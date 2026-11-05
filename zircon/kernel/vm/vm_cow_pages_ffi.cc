@@ -62,23 +62,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_evict_loaned_page(VmCowPages* cow
   return cow->EvictLoanedPage(page, offset);
 }
 
-FFI_ALWAYS_INLINE vm_page_t* cpp_vm_cow_pages_debug_get_page(const VmCowPages* cow,
-                                                             uint64_t offset) {
-  return cow->DebugGetPage(offset);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_debug_is_empty(const VmCowPages* cow, uint64_t offset) {
-  return cow->DebugIsEmpty(offset);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset) {
-  return cow->DebugIsPage(offset);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow) {
-  return cow->DebugIsHighMemoryPriority();
-}
-
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow) {
   return cow->lock_ref().lock().IsHeld();
 }
@@ -95,9 +78,9 @@ FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_reclaim_page(
   return false;
 }
 
-FFI_ALWAYS_INLINE DiscardableVmoTracker* cpp_vm_cow_pages_debug_get_discardable_tracker(
+FFI_ALWAYS_INLINE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
     const VmCowPages* cow) {
-  return cow->DebugGetDiscardableTracker();
+  return cow->discardable_tracker_.get();
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_debug_lookup_readable(
@@ -107,6 +90,19 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_debug_lookup_readable(
 }
 
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow) { return cow->lock(); }
+
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset,
+                                                              paddr_t pa) {
+  return (*static_cast<VmObject::LookupFunction*>(lookup_fn))(offset, pa);
+}
+
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn,
+                                                                   uint64_t range_offset,
+                                                                   uint64_t range_len,
+                                                                   bool range_is_zero) {
+  return (*static_cast<VmCowPages::DirtyRangeEnumerateFunction*>(dirty_range_fn))(
+      range_offset, range_len, range_is_zero);
+}
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_construct(
     ffi::Uninitialized<VmCowPages::DeferredOps>* ops, VmCowPages* cow) {
@@ -216,25 +212,12 @@ FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_locked(
   cow->RangeChangeUpdateLocked(range, op, deferred);
 }
 
-FFI_ALWAYS_INLINE uint32_t cpp_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow) {
-  return cow->DebugGetPopulatedSlotsCount();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_debug_is_parent_content(const VmCowPages* cow,
-                                                                uint64_t offset) {
-  return cow->DebugIsParentContent(offset);
-}
-
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_can_borrow(const VmCowPages* cow) {
   return cow->can_borrow();
 }
 
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_can_evict(const VmCowPages* cow) {
   return cow->can_evict();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_is_discardable(const VmCowPages* cow) {
-  return cow->is_discardable();
 }
 
 FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow) {
@@ -271,13 +254,17 @@ FFI_ALWAYS_INLINE void* cpp_priority_changer_lock(const PriorityChanger* pc)
   return pc->lock();
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_debug_get_discardable_page_counts(
-    const VmCowPages* cow, VmCowPages::DiscardablePageCounts* out_counts) {
-  *out_counts = cow->DebugGetDiscardablePageCounts();
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_debug_dump_reclaim_counters() {
   VmCowPages::DebugDumpReclaimCounters();
+}
+
+FFI_ALWAYS_INLINE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) {
+  return cow->page_source_type();
+}
+
+FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  return cow->get_paged_backlink_locked();
 }
 
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_state(VmCowPages* cow) { return &cow->opaque_storage_; }

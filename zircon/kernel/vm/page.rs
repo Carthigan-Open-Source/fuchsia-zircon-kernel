@@ -583,6 +583,30 @@ impl VmPage {
         unsafe { (&raw const (*self.object_ptr()).flags).read().dirty_state() }
     }
 
+    /// Sets the dirty state.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `object` is the currently active union variant, and that no
+    /// other writer of the packed `flags` byte (shared with `pin_count` and `always_need`) can
+    /// run concurrently: either the page has not yet been inserted into a `VmCowPages` and the
+    /// caller has exclusive ownership of it, or the owning `VmCowPages` lock is held, which
+    /// serialises every writer of `flags`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug mode if `state >= object::MAX_DIRTY_STATES`.
+    #[inline]
+    pub unsafe fn set_dirty_state(&self, state: u8) {
+        // SAFETY: Per the `# Safety` contract `object` is the active union variant and the caller
+        // excludes all concurrent writers of `flags`, so this read-modify-write of the byte cannot
+        // race; it goes through a raw projection (see `object_ptr`).
+        unsafe {
+            let flags_ptr = &raw mut (*self.object_ptr()).flags;
+            flags_ptr.write(flags_ptr.read().with_dirty_state(state));
+        }
+    }
+
     /// Returns whether the page is marked as always needed.
     ///
     /// # Safety
@@ -949,6 +973,25 @@ impl VmPagePtr {
     pub unsafe fn get_dirty_state(self) -> u8 {
         // SAFETY: Safety deferred to caller per function safety preconditions.
         unsafe { self.as_ref().get_dirty_state() }
+    }
+
+    /// Sets the dirty state of the page when attached to a VM object.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the page is attached to a VM object (`state_union` is in the
+    /// `object` variant) and that no other writer of the packed `flags` byte can run
+    /// concurrently: either the page has not yet been inserted into a `VmCowPages` and the caller
+    /// has exclusive ownership of it, or the owning `VmCowPages` lock is held.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug mode if `state >= object::MAX_DIRTY_STATES`.
+    #[inline]
+    pub unsafe fn set_dirty_state(self, state: u8) {
+        // SAFETY: The caller upholds `VmPage::set_dirty_state`'s preconditions (active `object`
+        // variant, no concurrent writer of `flags`).
+        unsafe { self.as_ref().set_dirty_state(state) }
     }
 
     /// Returns whether the page is marked as always needed.

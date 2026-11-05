@@ -9,12 +9,16 @@ use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
 use super::page_state::VmPageState;
+use super::physmap::paddr_to_physmap;
+use super::pmm::page_queues as pmm_page_queues;
 pub use super::vm_object::RangeChangeOp;
+use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{VmPageList, VmPageSpliceList};
+use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::RawCriticalMutex;
 use crate::vm::compressor::VmCompressor;
-use crate::vm::discardable_vmo_tracker::DiscardableVmoTracker;
+use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::page_source::MultiPageRequest;
 use crate::vm::pmm_node::PmmOptDelayReuse;
 use bitflags::bitflags;
@@ -26,6 +30,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
+use debug::dprintf;
 use fbl::{Canary, HasRefCount, HasRefCountUpgradeable, Recyclable, RefCounted, RefPtr};
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
@@ -34,7 +39,10 @@ use vm_constants_rs as constants;
 use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
-use zx_types::{zx_paddr_t, zx_status_t};
+use zx_types::{
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_paddr_t,
+    zx_pager_vmo_stats_t, zx_status_t,
+};
 
 /// A copy-on-write page hierarchy range.
 ///
@@ -356,18 +364,6 @@ pub struct DiscardablePageCounts {
     core::mem::offset_of!(DiscardablePageCounts, unlocked)
         == core::mem::offset_of!(bindings::VmCowPages_DiscardablePageCounts, unlocked)
 );
-impl From<bindings::VmCowPages_DiscardablePageCounts> for DiscardablePageCounts {
-    #[inline]
-    fn from(value: bindings::VmCowPages_DiscardablePageCounts) -> Self {
-        Self { locked: value.locked, unlocked: value.unlocked }
-    }
-}
-impl From<DiscardablePageCounts> for bindings::VmCowPages_DiscardablePageCounts {
-    #[inline]
-    fn from(value: DiscardablePageCounts) -> Self {
-        Self { locked: value.locked, unlocked: value.unlocked }
-    }
-}
 
 /// Argument that specifies the context in which we are supplying pages.
 pub type SupplyOptions = bindings::SupplyOptions;
@@ -1339,8 +1335,7 @@ impl VmCowPages {
     /// Returns true if the `VmCowPages` is discardable.
     #[inline]
     pub fn is_discardable(&self) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_is_discardable(self.as_raw()) }
+        self.discardable_tracker().is_some()
     }
 
     /// Returns whether the root of the cow pages hierarchy has non-null `page_source`.
@@ -1374,6 +1369,16 @@ impl VmCowPages {
     #[inline]
     pub fn tree_has_parent_content_markers(&self) -> bool {
         !self.root_has_page_source()
+    }
+
+    /// Indicates whether this node can have parent content markers placed in it. This is just
+    /// checking if it is both a leaf node, and the tree overall can have parent content markers.
+    ///
+    /// Note that even if this is false, if `tree_has_parent_content_markers` is true then reasoning
+    /// may need to be done about parent content markers.
+    #[inline]
+    pub fn node_has_parent_content_markers(&self) -> bool {
+        !self.is_hidden() && self.tree_has_parent_content_markers()
     }
 
     /// Replaces a page at offset with a loaned page.
@@ -1466,16 +1471,45 @@ impl VmCowPages {
 
     /// Returns the page at `offset`, if present in this node.
     pub fn debug_get_page(&self, offset: u64) -> Option<VmPagePtr> {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        let raw = unsafe { bindings::cpp_vm_cow_pages_debug_get_page(self.as_raw(), offset) };
-        // SAFETY: `raw` is either null or points to a valid `vm_page_t`.
-        unsafe { VmPagePtr::from_ffi(raw) }
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        self.debug_get_page_locked(guard.token(), offset)
+    }
+
+    /// Returns the page at `offset`, if present in this node, with the lock held.
+    pub fn debug_get_page_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+    ) -> Option<VmPagePtr> {
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        let p = self.page_list_locked(token).lookup(offset)?;
+        if p.is_page() { Some(p.page()) } else { None }
+    }
+
+    /// Returns the number of pages or references in this node's page list.
+    pub fn debug_get_page_count_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> u64 {
+        self.assert_canary();
+        let mut page_count: u64 = 0;
+        let status = self.page_list_locked(token).for_every_page(|p, _offset| {
+            if !p.is_page_or_ref() {
+                return Status::NEXT;
+            }
+            page_count += 1;
+            Status::NEXT
+        });
+        // We never stop early in closure above.
+        debug_assert!(status.is_ok());
+        page_count
     }
 
     /// Returns whether the slot at `offset` holds a parent content marker.
     pub fn debug_is_parent_content(&self, offset: u64) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_debug_is_parent_content(self.as_raw(), offset) }
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        ksync::lock!(let guard = self.lock());
+        self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_parent_content())
     }
 
     /// Returns whether the slot at `offset` holds a zero marker.
@@ -1498,32 +1532,29 @@ impl VmCowPages {
 
     /// Returns whether this node has no page at `offset`.
     pub fn debug_is_empty(&self, offset: u64) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_debug_is_empty(self.as_raw(), offset) }
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        ksync::lock!(let guard = self.lock());
+        self.page_list_locked(guard.token()).lookup(offset).is_none_or(|p| p.is_empty())
     }
 
     pub fn debug_is_page(&self, offset: u64) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_debug_is_page(self.as_raw(), offset) }
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        ksync::lock!(let guard = self.lock());
+        self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_page())
     }
 
     /// Returns whether this VmCowPages is marked high memory priority.
     pub fn debug_is_high_memory_priority(&self) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_debug_is_high_memory_priority(self.as_raw()) }
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        self.is_high_memory_priority_locked(guard.token())
     }
 
     /// Returns the debug discardable tracker, if present.
     pub fn debug_get_discardable_tracker(&self) -> Option<&DiscardableVmoTracker> {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        let raw =
-            unsafe { bindings::cpp_vm_cow_pages_debug_get_discardable_tracker(self.as_raw()) };
-        if raw.is_null() {
-            None
-        } else {
-            // SAFETY: `raw` points to a live `DiscardableVmoTracker` owned by `self`.
-            Some(unsafe { DiscardableVmoTracker::from_raw_ref(raw) })
-        }
+        self.discardable_tracker()
     }
 
     /// Evict a specific loaned page for the use case of reclaiming loaned pages by the physical
@@ -1825,8 +1856,8 @@ impl VmCowPages {
     /// This method panics if the kernel is built without support for the functional continuous
     /// attribution tracker (EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED).
     pub fn debug_get_populated_slots_count(&self) -> u32 {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_debug_get_populated_slots_count(self.as_raw()) }
+        ksync::lock!(let guard = self.lock());
+        self.continuous_attribution_tracker_locked(guard.token()).fetch_current()
     }
 
     /// Returns the number of locked and unlocked pages in this discardable VMO (zero counts if
@@ -1834,17 +1865,47 @@ impl VmCowPages {
     ///
     /// See `DiscardableVmoTracker::debug_discardable_page_counts()`.
     pub fn debug_get_discardable_page_counts(&self) -> DiscardablePageCounts {
-        let mut counts = MaybeUninit::<bindings::VmCowPages_DiscardablePageCounts>::uninit();
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer, and `counts` is valid
-        // for writing. `cpp_vm_cow_pages_debug_get_discardable_page_counts` unconditionally
-        // initializes `counts`.
-        unsafe {
-            bindings::cpp_vm_cow_pages_debug_get_discardable_page_counts(
-                self.as_raw(),
-                counts.as_mut_ptr(),
-            );
-            counts.assume_init().into()
+        self.assert_canary();
+        let mut counts = DiscardablePageCounts::default();
+
+        // Not a discardable VMO.
+        let Some(tracker) = self.discardable_tracker() else {
+            return counts;
+        };
+
+        ksync::lock!(let guard = self.lock());
+        let token = guard.token();
+
+        // SAFETY: `tracker` belongs to `self` and `self`'s lock is held via `token`.
+        let state = unsafe { tracker.discardable_state_locked(token) };
+        // This is a discardable VMO but hasn't opted into locking / unlocking yet.
+        if state == DiscardableState::Unset {
+            return counts;
         }
+
+        let mut pages: u64 = 0;
+        let _ = self.page_list_locked(token).for_every_page(|p, _| {
+            // TODO(https://fxbug.dev/42138396) Figure out attribution between pages and references.
+            if p.is_page_or_ref() {
+                pages += 1;
+            }
+            Status::NEXT
+        });
+
+        match state {
+            DiscardableState::Reclaimable => {
+                counts.unlocked = pages;
+            }
+            DiscardableState::Unreclaimable => {
+                counts.locked = pages;
+            }
+            DiscardableState::Discarded => {
+                debug_assert_eq!(pages, 0);
+            }
+            DiscardableState::Unset => {}
+        }
+
+        counts
     }
 
     /// Dumps all the reclamation counters to the debuglog.
@@ -1853,6 +1914,693 @@ impl VmCowPages {
         unsafe {
             bindings::cpp_vm_cow_pages_debug_dump_reclaim_counters();
         }
+    }
+
+    #[inline]
+    fn page_source_type(&self) -> PageSourceType {
+        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
+        unsafe { bindings::cpp_vm_cow_pages_page_source_type(self.as_raw()) }.into()
+    }
+
+    #[inline]
+    fn discardable_tracker(&self) -> Option<&DiscardableVmoTracker> {
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer, and `discardable_tracker_` is
+        // const for the lifetime of `VmCowPages`.
+        let raw = unsafe { bindings::cpp_vm_cow_pages_discardable_tracker(self.as_raw()) };
+        if raw.is_null() {
+            None
+        } else {
+            // SAFETY: `raw` points to a live `DiscardableVmoTracker` owned by `self`.
+            Some(unsafe { DiscardableVmoTracker::from_raw_ref(raw) })
+        }
+    }
+
+    #[inline]
+    fn get_paged_backlink_locked<'a>(
+        &'a self,
+        _token: &'a LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<&'a VmObjectPaged> {
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer and the lock is held.
+        let ptr = unsafe { bindings::cpp_vm_cow_pages_get_paged_backlink_locked(self.as_raw()) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is `paged_ref_`, a `VmObjectPaged*` that `vm_cow_pages_bindings` types
+            // as `c_void` only to avoid a bindgen dependency cycle, so the cast is to its real
+            // type. The backlink is live for as long as the lock is held, i.e. for `_token`.
+            Some(unsafe {
+                VmObjectPaged::from_raw_ref(ptr.cast::<vm_object_paged_bindings::VmObjectPaged>())
+            })
+        }
+    }
+
+    /// Query pager VMO stats, and reset them too if `reset` is set to true.
+    pub fn query_pager_vmo_stats_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        reset: bool,
+    ) -> Result<zx_pager_vmo_stats_t, Status> {
+        self.assert_canary();
+        // The modified state should only be set for VMOs directly backed by a pager.
+        debug_assert!(
+            !self.pager_stats_modified_locked(token)
+                || self.page_source_type() == PageSourceType::UserPager
+        );
+
+        if self.page_source_type() != PageSourceType::UserPager {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        let stats = zx_pager_vmo_stats_t {
+            modified: if self.pager_stats_modified_locked(token) {
+                ZX_PAGER_VMO_STATS_MODIFIED
+            } else {
+                0
+            },
+        };
+        if reset {
+            self.reset_pager_vmo_stats_locked(token);
+        }
+        Ok(stats)
+    }
+
+    /// Moves an existing page to the wired queue as a consequence of the page being pinned.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `VmPage` in the `OBJECT` state already in a page queue.
+    unsafe fn move_to_pinned_locked(
+        &self,
+        _token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        _offset: u64,
+    ) {
+        // SAFETY: Caller guarantees `page` is valid and already in a page queue.
+        unsafe {
+            pmm_page_queues().move_to_wired(page);
+        }
+    }
+
+    /// Updates the page queue of an existing non-pinned page, moving it to whichever queue is
+    /// appropriate.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and already in a page
+    /// queue.
+    unsafe fn move_to_not_pinned_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        _offset: u64,
+    ) {
+        let pq = pmm_page_queues();
+        if self.page_source_type() == PageSourceType::UserPager {
+            // SAFETY: `page` is in the `OBJECT` state (active `object` union variant) and owned by
+            // `self`, whose lock, proven held by `token`, serialises all writers of `flags`.
+            debug_assert!(unsafe { Self::is_page_dirty_tracked(page) });
+            // SAFETY: As above.
+            let clean = unsafe { Self::is_page_clean(page) };
+            // We can only move Clean pages to the pager backed queues as they track age
+            // information for eviction; only Clean pages can be evicted. Pages in AwaitingClean
+            // and Dirty are protected from eviction in the Dirty queue.
+            if clean {
+                if self.high_priority_count_locked(token) != 0 {
+                    core::hint::cold_path();
+                    // If this VMO is high priority then do not place in the pager backed queue
+                    // as that is reclaimable, place in the high priority queue instead.
+                    // SAFETY: `page` is owned by `self` and already in a page queue.
+                    unsafe {
+                        pq.move_to_high_priority(page);
+                    }
+                } else {
+                    // SAFETY: `page` is owned by `self` and already in a page queue.
+                    unsafe {
+                        pq.move_to_reclaim(page);
+                    }
+                }
+            } else {
+                // SAFETY: `page` is owned by `self` (so its loaned state cannot change under us)
+                // and already in a page queue.
+                unsafe {
+                    debug_assert!(!page.is_loaned());
+                    pq.move_to_pager_backed_dirty(page);
+                }
+            }
+        } else {
+            // Place pages from contiguous VMOs in the wired queue, as they are notionally pinned
+            // until the owner explicitly releases them.
+            if self.can_decommit_zero_pages() {
+                if self.high_priority_count_locked(token) != 0 && !pq.reclaim_is_only_pager_backed()
+                {
+                    core::hint::cold_path();
+                    // If anonymous pages are reclaimable, and this VMO is high priority, then
+                    // places our pages in the high priority queue instead of the anonymous one to
+                    // avoid reclamation.
+                    // SAFETY: `page` is owned by `self` and already in a page queue.
+                    unsafe {
+                        pq.move_to_high_priority(page);
+                    }
+                } else {
+                    let mut cannot_reclaim = false;
+                    // If this is a discardable VMO but not currently unlocked, it cannot be
+                    // reclaimed. The reclamation code is tolerant to this, but avoid wasted work.
+                    if let Some(tracker) = self.discardable_tracker() {
+                        core::hint::cold_path();
+                        // SAFETY: `tracker` belongs to `self` and `self`'s lock is held.
+                        cannot_reclaim =
+                            !unsafe { tracker.is_eligible_for_reclamation_locked(token) };
+                    }
+                    // If the VMO is mapped uncached, it cannot be reclaimed. The reclamation code
+                    // is tolerant to this and will skip the page anyway, but uncached memory is
+                    // typically used by drivers and tends to back large buffers, so avoid wasted
+                    // work.
+                    if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
+                        cannot_reclaim = (paged.get_mapping_cache_policy_locked(token) as u32
+                            & ZX_CACHE_POLICY_MASK)
+                            != ZX_CACHE_POLICY_CACHED;
+                    }
+                    // SAFETY: `page` is owned by `self` and already in a page queue.
+                    unsafe {
+                        pq.move_to_anonymous(page, /*skip_reclaim=*/ cannot_reclaim);
+                    }
+                }
+            } else {
+                // SAFETY: `page` is owned by `self` and already in a page queue.
+                unsafe {
+                    pq.move_to_wired(page);
+                }
+            }
+        }
+    }
+
+    /// Places a newly added, not yet pinned, page into the appropriate page queue.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and not currently in
+    /// any page queue.
+    unsafe fn set_not_pinned_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        offset: u64,
+    ) {
+        let pq = pmm_page_queues();
+        if self.page_source_type() == PageSourceType::UserPager {
+            // SAFETY: `page` is in the `OBJECT` state (active `object` union variant) and owned by
+            // `self`, whose lock, proven held by `token`, serialises all writers of `flags`.
+            debug_assert!(unsafe { Self::is_page_dirty_tracked(page) });
+            // SAFETY: As above.
+            let clean = unsafe { Self::is_page_clean(page) };
+            // We can only move Clean pages to the pager backed queues as they track age
+            // information for eviction; only Clean pages can be evicted. Pages in AwaitingClean
+            // and Dirty are protected from eviction in the Dirty queue.
+            if clean {
+                if self.high_priority_count_locked(token) != 0 {
+                    core::hint::cold_path();
+                    // If this VMO is high priority then do not place in the pager backed queue
+                    // as that is reclaimable, place in the high priority queue instead.
+                    // SAFETY: `page` is owned by `self` and not yet in any page queue.
+                    unsafe {
+                        pq.set_high_priority(page, self, offset);
+                    }
+                } else {
+                    // SAFETY: `page` is owned by `self` and not yet in any page queue.
+                    unsafe {
+                        pq.set_reclaim(page, self, offset);
+                    }
+                }
+            } else {
+                // SAFETY: `page` is owned by `self` (so its loaned state cannot change under us)
+                // and not yet in any page queue.
+                unsafe {
+                    debug_assert!(!page.is_loaned());
+                    pq.set_pager_backed_dirty(page, self, offset);
+                }
+            }
+        } else {
+            debug_assert!(
+                self.page_source_type() == PageSourceType::Anonymous
+                    || self.page_source_type() == PageSourceType::Contiguous
+            );
+            // Place pages from contiguous VMOs in the wired queue, as they are notionally pinned
+            // until the owner explicitly releases them.
+            if self.can_decommit_zero_pages() {
+                if self.high_priority_count_locked(token) != 0 && !pq.reclaim_is_only_pager_backed()
+                {
+                    core::hint::cold_path();
+                    // If anonymous pages are reclaimable, and this VMO is high priority, then
+                    // places our pages in the high priority queue instead of the anonymous one to
+                    // avoid reclamation.
+                    // SAFETY: `page` is owned by `self` and not yet in any page queue.
+                    unsafe {
+                        pq.set_high_priority(page, self, offset);
+                    }
+                } else {
+                    let mut cannot_reclaim = false;
+                    // If this is a discardable VMO but not currently unlocked, it cannot be
+                    // reclaimed. The reclamation code is tolerant to this, but avoid wasted work.
+                    if let Some(tracker) = self.discardable_tracker() {
+                        core::hint::cold_path();
+                        // SAFETY: `tracker` belongs to `self` and `self`'s lock is held.
+                        cannot_reclaim =
+                            !unsafe { tracker.is_eligible_for_reclamation_locked(token) };
+                    }
+                    // If the VMO is mapped uncached, it cannot be reclaimed. The reclamation code
+                    // is tolerant to this and will skip the page anyway, but uncached memory is
+                    // typically used by drivers and tends to back large buffers, so avoid wasted
+                    // work.
+                    if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
+                        cannot_reclaim = (paged.get_mapping_cache_policy_locked(token) as u32
+                            & ZX_CACHE_POLICY_MASK)
+                            != ZX_CACHE_POLICY_CACHED;
+                    }
+                    // SAFETY: `page` is owned by `self` and not yet in any page queue.
+                    unsafe {
+                        pq.set_anonymous(page, self, offset, /*skip_reclaim=*/ cannot_reclaim);
+                    }
+                }
+            } else {
+                // SAFETY: `page` is owned by `self` and not yet in any page queue.
+                unsafe {
+                    pq.set_wired(page, self, offset);
+                }
+            }
+        }
+    }
+
+    /// Updates the page's dirty state to the one specified, and also moves the page between page
+    /// queues if required by the dirty state. `dirty_state` should be a valid dirty tracking
+    /// state, i.e. one of `Clean`, `AwaitingClean`, or `Dirty`.
+    ///
+    /// `offset` is the page-aligned offset of the page in this object.
+    ///
+    /// `is_pending_add` indicates whether this page is yet to be added to this object's page list.
+    /// If the page is yet to be added, this function will skip updating the page queue as an
+    /// optimization, since the page queue will be updated later when the page gets added to the
+    /// page list. `is_pending_add` also helps determine certain validation checks that can be
+    /// performed on the page.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not backed by a user pager, if `dirty_state` is not one of `Clean`,
+    /// `AwaitingClean`, or `Dirty`, or if the requested transition is not valid for the page's
+    /// current dirty state (see the per-state assertions below).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `VmPage` in the `OBJECT` state that is either owned by `self` and
+    /// already in `self`'s page list (`is_pending_add == false`), or exclusively owned by the
+    /// caller and about to be added to `self` (`is_pending_add == true`).
+    unsafe fn update_dirty_state_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        offset: u64,
+        dirty_state: DirtyState,
+        is_pending_add: bool,
+    ) {
+        assert!(self.page_source_type() == PageSourceType::UserPager);
+
+        // SAFETY: Per this function's `# Safety`, `page` is in the `OBJECT` state (its `object`
+        // union variant is active). When `!is_pending_add` the page is in `self`'s page list, so
+        // every `PageQueues` update of `object_priv` / `page_offset_priv` and every writer of the
+        // packed `flags` byte is initiated under `self`'s lock, proven held by `token`; when
+        // `is_pending_add` the caller has exclusive ownership of the not-yet-inserted page. Either
+        // way none of the reads below can race. Each `is_page_*` reads the `dirty_state` bits.
+        let (is_dirty, is_clean, is_awaiting_clean) = unsafe {
+            (
+                Self::is_page_dirty(page),
+                Self::is_page_clean(page),
+                Self::is_page_awaiting_clean(page),
+            )
+        };
+
+        // If the page is not pending being added to the page list, it should have valid object
+        // info.
+        // SAFETY: As above; these read `object_priv` and `page_offset_priv`.
+        debug_assert!(
+            is_pending_add
+                || unsafe { page.get_object() } == self.as_raw().cast::<core::ffi::c_void>()
+        );
+        debug_assert!(is_pending_add || unsafe { page.get_page_offset() } == offset);
+
+        // If the page is Dirty or AwaitingClean, it should not be loaned.
+        // SAFETY: `page` is owned by `self` (or exclusively by the caller when `is_pending_add`),
+        // so its loaned state cannot change under us.
+        debug_assert!(!(is_dirty || is_awaiting_clean) || !unsafe { page.is_loaned() });
+
+        // Perform state-specific checks. We will finally update the state below.
+        let mut update_page_queues = false;
+        match dirty_state {
+            DirtyState::Clean => {
+                // If the page is not in the process of being added, we can only see a transition
+                // to Clean from AwaitingClean.
+                assert!(is_pending_add || is_awaiting_clean);
+
+                // If we are expecting a pending `add_[new_]page_locked`, we can defer updating the
+                // page queue.
+                if !is_pending_add {
+                    update_page_queues = true;
+                }
+            }
+            DirtyState::Dirty => {
+                // If the page is not in the process of being added, we can only see a transition
+                // to Dirty from Clean or AwaitingClean.
+                assert!(is_pending_add || is_clean || is_awaiting_clean);
+
+                // A loaned page cannot be marked Dirty as loaned pages are reclaimed by eviction;
+                // Dirty pages cannot be evicted.
+                // SAFETY: As above.
+                debug_assert!(!unsafe { page.is_loaned() });
+
+                // If we are expecting a pending `add_[new_]page_locked`, we can defer updating the
+                // page queue.
+                if !is_pending_add {
+                    update_page_queues = true;
+                }
+            }
+            DirtyState::AwaitingClean => {
+                // A newly added page cannot start off as AwaitingClean.
+                assert!(!is_pending_add);
+                // A pinned page will be kept Dirty as long as it is pinned.
+                //
+                // Note that there isn't a similar constraint when setting the Clean state as it is
+                // possible to pin a page for read after it has been marked AwaitingClean. Since it
+                // is a pinned read it does not need to dirty the page. So when the writeback is
+                // done it can transition from AwaitingClean -> Clean with a non-zero pin count.
+                //
+                // It is also possible for us to observe an intermediate pin count for a write-pin
+                // that has not fully completed yet, as we will only attempt to dirty pages after
+                // pinning them. So it is possible for a thread to be waiting on a DIRTY request on
+                // a pinned page, while a racing writeback transitions the page from
+                // AwaitingClean -> Clean with a non-zero pin count.
+                // SAFETY: As above; `pin_count` lives in the packed `flags` byte.
+                assert!(unsafe { page.get_pin_count() } == 0);
+                // We can only transition to AwaitingClean from Dirty.
+                assert!(is_dirty);
+                // A loaned page cannot be marked AwaitingClean as loaned pages are reclaimed by
+                // eviction; AwaitingClean pages cannot be evicted.
+                // SAFETY: As above.
+                debug_assert!(!unsafe { page.is_loaned() });
+                // No page queue update. Leave the page in the Dirty queue for now as it is not
+                // clean yet; it will be moved out on WritebackEnd.
+                // SAFETY: `page` is in the `OBJECT` state and, being `!is_pending_add`, already
+                // assigned to a page queue; the read of `page_queue_priv` is atomic.
+                debug_assert!(unsafe { pmm_page_queues().debug_page_is_pager_backed_dirty(page) });
+            }
+            DirtyState::Untracked | DirtyState::NumStates => {
+                panic!("Invalid dirty state");
+            }
+        }
+
+        // SAFETY: `page` is in the `OBJECT` state and, as established above, no other writer of
+        // the packed `flags` byte can run concurrently (owning lock held, or exclusive ownership
+        // of a not-yet-inserted page).
+        unsafe { page.set_dirty_state(dirty_state as u8) };
+        // SAFETY: As above; `update_page_queues` implies `!is_pending_add`.
+        if update_page_queues && unsafe { page.get_pin_count() } == 0 {
+            // Move the page to the appropriate page queue, checking for global state such as
+            // high priority count etc.
+            //
+            // If Clean:
+            // Move to evictable pager backed queue to start tracking age information.
+            //
+            // If Dirty:
+            // Move the page to the Dirty queue, which does not track page age. While the page
+            // is in the Dirty queue, age information is not required (yet). It will be required
+            // when the page becomes Clean (and hence evictable) again, at which point it will
+            // get moved to the MRU pager backed queue and will age as normal.
+            // TODO(rashaeqbal): We might want age tracking for the Dirty queue in the future
+            // when the kernel generates writeback pager requests.
+            // SAFETY: `update_page_queues` implies `!is_pending_add`, i.e. `page` is already in
+            // `self`'s page list and therefore assigned to a page queue, as
+            // `move_to_not_pinned_locked` requires.
+            unsafe { self.move_to_not_pinned_locked(token, page, offset) };
+        }
+    }
+
+    /// The `VmObjectPaged` is changing its cache mapping policy. Clean / invalidate all existing
+    /// pages and update page queues if required.
+    pub fn finish_cache_policy_transition_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) {
+        // No need to perform clean/invalidate if size is zero because there can be no pages.
+        if self.size_locked(token) == 0 {
+            return;
+        }
+
+        let _ = self.page_list_locked(token).for_every_page(move |p, off| {
+            if !p.is_page() {
+                return Status::NEXT;
+            }
+            let page = p.page();
+            // SAFETY: `page` is in `self`'s page list in the `OBJECT` state while `self`'s lock is
+            // held, and `vaddr` is its valid physmap virtual address of length `::page::SIZE`.
+            unsafe {
+                debug_assert_eq!(page.get_pin_count(), 0);
+                // Refreshing the page queue will move the page to an unreclaimable one if
+                // applicable.
+                self.move_to_not_pinned_locked(token, page, off);
+                let paddr = page.paddr();
+                let vaddr = paddr_to_physmap(paddr);
+                arch_clean_invalidate_cache_range(vaddr.0, ::page::SIZE);
+            }
+            Status::NEXT
+        });
+    }
+
+    /// See `VmObject::debug_is_range_pinned`.
+    pub fn debug_is_range_pinned_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> bool {
+        self.assert_canary();
+        debug_assert!(range.is_page_aligned());
+
+        let mut pinned_count: u64 = 0;
+        let _ = self.page_list_locked(token).for_every_page_in_range(
+            range.offset,
+            range.end(),
+            |p, _off| {
+                // SAFETY: `p.page()` is in `self`'s page list and `self`'s lock is held.
+                if p.is_page() && unsafe { p.page().get_pin_count() } > 0 {
+                    pinned_count += 1;
+                    return Status::NEXT;
+                }
+                Status::STOP
+            },
+        );
+        pinned_count == range.len / (::page::SIZE as u64)
+    }
+
+    /// Internal check if any pages in a range are pinned.
+    fn any_pages_pinned_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        len: usize,
+    ) -> bool {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        debug_assert!(::page::is_page_rounded(len));
+
+        let start_page_offset = offset;
+        let end_page_offset = offset + (len as u64);
+
+        if self.pinned_page_count_locked(token) == 0 {
+            return false;
+        }
+        core::hint::cold_path();
+
+        let mut found_pinned = false;
+        let _ = self.page_list_locked(token).for_every_page_in_range(
+            start_page_offset,
+            end_page_offset,
+            |p, off| {
+                debug_assert!(off >= start_page_offset && off < end_page_offset);
+                // SAFETY: `p.page()` is in `self`'s page list and `self`'s lock is held.
+                if p.is_page() && unsafe { p.page().get_pin_count() } > 0 {
+                    found_pinned = true;
+                    return Status::STOP;
+                }
+                Status::NEXT
+            },
+        );
+
+        found_pinned
+    }
+
+    /// See `VmObject::lookup`.
+    pub fn lookup_locked<F>(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        mut lookup_fn: F,
+    ) -> Result<(), Status>
+    where
+        F: FnMut(u64, PAddr) -> Status,
+    {
+        self.assert_canary();
+        if range.is_empty() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // verify that the range is within the object
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let start_page_offset = ::page::round_down(range.offset as usize) as u64;
+        let end_page_offset = ::page::round_up(range.end() as usize) as u64;
+
+        self.page_list_locked(token).for_every_page_in_range(
+            start_page_offset,
+            end_page_offset,
+            |p, off| {
+                if !p.is_page() {
+                    // Skip non pages.
+                    return Status::NEXT;
+                }
+                // SAFETY: `p.page()` is a valid `VmPage` in `self`'s page list.
+                let pa = unsafe { p.page().paddr() };
+                lookup_fn(off, pa)
+            },
+        )
+    }
+
+    /// See `VmObject::enumerate_dirty_ranges`.
+    pub fn enumerate_dirty_ranges_locked<F>(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        mut dirty_range_fn: F,
+    ) -> Result<(), Status>
+    where
+        F: FnMut(u64, u64, bool) -> Status,
+    {
+        self.assert_canary();
+
+        // Dirty pages are only tracked if the page source is a user pager.
+        if self.page_source_type() != PageSourceType::UserPager {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let start_offset = ::page::round_down(range.offset as usize) as u64;
+        let end_offset = ::page::round_up(range.end() as usize) as u64;
+
+        let status = self.page_list_locked(token).for_every_page_and_contiguous_run_in_range(
+            start_offset,
+            end_offset,
+            |p, _off| {
+                // Enumerate both AwaitingClean and Dirty pages, i.e. anything that is not Clean.
+                // AwaitingClean pages are "dirty" too for the purposes of this enumeration, since
+                // their modified contents are still in the process of being written back.
+                if p.is_page() {
+                    let page = p.page();
+                    // SAFETY: `page` is in `self`'s page list and `self`'s lock is held.
+                    unsafe {
+                        debug_assert!(Self::is_page_dirty_tracked(page));
+                        debug_assert!(Self::is_page_clean(page) || !page.is_loaned());
+                        return !Self::is_page_clean(page);
+                    }
+                }
+                // Enumerate any dirty zero intervals.
+                if p.is_interval_zero() {
+                    // For now we do not support clean intervals.
+                    debug_assert!(!p.is_zero_interval_clean());
+                    return p.is_zero_interval_dirty();
+                }
+                // Pager-backed VMOs cannot have compressed references, so the only other type is a
+                // marker.
+                debug_assert!(p.is_marker());
+                false
+            },
+            |p, off| {
+                if p.is_page() {
+                    let page = p.page();
+                    // SAFETY: `page` is in `self`'s page list and `self`'s lock is held.
+                    unsafe {
+                        debug_assert!(Self::is_page_dirty_tracked(page));
+                        debug_assert!(!Self::is_page_clean(page));
+                        debug_assert!(!page.is_loaned());
+                        debug_assert_eq!(page.get_page_offset(), off);
+                    }
+                } else if p.is_interval_zero() {
+                    debug_assert!(p.is_zero_interval_dirty());
+                }
+                Status::NEXT
+            },
+            |start, end, is_interval| {
+                // Zero intervals are enumerated as zero ranges.
+                dirty_range_fn(start, end - start, /*range_is_zero=*/ is_interval)
+            },
+        );
+
+        self.continuous_attribution_validation_assert(token);
+        status
+    }
+
+    #[inline]
+    fn continuous_attribution_validation_assert(&self, token: &LockToken<'_, VmCowPagesLockClass>) {
+        if cfg!(lk_debuglevel_gt2)
+            && cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled")
+        {
+            assert!(self.debug_validate_continuous_attribution_locked(token));
+        }
+    }
+
+    /// Slow validation of the continuously tracked populated slots count.
+    ///
+    /// Returns true if the tracked populated slots count equals the number of pages, references,
+    /// and parent content markers in the local page list.
+    ///
+    /// Panics if the populated slots feature is not enabled.
+    #[allow(clippy::assertions_on_constants)]
+    pub fn debug_validate_continuous_attribution_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> bool {
+        assert!(
+            cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled"),
+            "The feature is required to check the continuously tracked populated slots count."
+        );
+
+        let mut populated_slots: u32 = 0;
+        let status = self.page_list_locked(token).for_every_page(|slot, _| {
+            if slot.is_page_or_ref() || slot.is_parent_content() {
+                populated_slots += 1;
+            }
+            Status::NEXT
+        });
+        debug_assert!(status.is_ok());
+
+        let tracked_size = self.continuous_attribution_tracker_locked(token).fetch_current();
+        let okay = populated_slots == tracked_size;
+        if !okay {
+            core::hint::cold_path();
+            dprintf!(
+                INFO,
+                "debug_validate_continuous_attribution_locked: found {} populated slots, \
+                 but we are tracking {} populated slots\n",
+                populated_slots,
+                tracked_size
+            );
+        }
+        okay
     }
 
     #[inline]
@@ -2094,6 +2842,15 @@ impl VmCowPages {
     ) -> *mut VmPageList {
         // SAFETY: The VmCowPages lock is held.
         unsafe { self.state().page_list.as_mut_ptr(token) }
+    }
+
+    #[inline]
+    fn continuous_attribution_tracker_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+    ) -> &'a AttributionTracker {
+        // SAFETY: The VmCowPages lock is held.
+        unsafe { self.state().continuous_attribution_tracker.get(token) }
     }
 
     #[inline]
@@ -2556,6 +3313,317 @@ unsafe extern "C" fn rust_vm_cow_pages_set_root_parent_offset_locked(this: &VmCo
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let mut token = unsafe { LockToken::new() };
     this.set_root_parent_offset_locked(&mut token, v)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `stats` must be non-null, aligned and valid for a write of `zx_pager_vmo_stats_t`; it may
+///   point to uninitialised memory (it is only written, and only on `ZX_OK`).
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_query_pager_vmo_stats_locked(
+    this: &VmCowPages,
+    reset: bool,
+    stats: *mut zx_pager_vmo_stats_t,
+) -> zx_status_t {
+    debug_assert!(!stats.is_null());
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    Status::result_into_raw(this.query_pager_vmo_stats_locked(&mut token, reset).map(|value| {
+        // SAFETY: `stats` is valid for writes per `# Safety`; `ptr::write` does not read or drop
+        // the (possibly uninitialised) previous contents.
+        unsafe { stats.write(value) };
+    }))
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must be a valid `VmPagePtr` in the `OBJECT` state already in a page queue.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_move_to_pinned_locked(
+    this: &VmCowPages,
+    page: VmPagePtr,
+    offset: u64,
+) {
+    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
+    unsafe {
+        let token = LockToken::new();
+        this.move_to_pinned_locked(&token, page, offset);
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must be a valid `VmPagePtr` in the `OBJECT` state owned by `this` and already in a
+///   page queue.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_move_to_not_pinned_locked(
+    this: &VmCowPages,
+    page: VmPagePtr,
+    offset: u64,
+) {
+    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
+    unsafe {
+        let token = LockToken::new();
+        this.move_to_not_pinned_locked(&token, page, offset);
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must be a valid `VmPagePtr` in the `OBJECT` state owned by `this` and not yet in any
+///   page queue.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_set_not_pinned_locked(
+    this: &VmCowPages,
+    page: VmPagePtr,
+    offset: u64,
+) {
+    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
+    unsafe {
+        let token = LockToken::new();
+        this.set_not_pinned_locked(&token, page, offset);
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must be null or a valid `vm_page_t` in the `OBJECT` state owned by `this` (or
+///   pending add). A null `page` panics, matching the C++ `ASSERT(page)`.
+/// * `dirty_state` must be one of the `VmCowPages::DirtyState` enumerators.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_update_dirty_state_locked(
+    this: &VmCowPages,
+    page: Option<VmPagePtr>,
+    offset: u64,
+    dirty_state: DirtyState,
+    is_pending_add: bool,
+) {
+    let page = page.expect("page");
+    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
+    unsafe {
+        let token = LockToken::new();
+        this.update_dirty_state_locked(&token, page, offset, dirty_state, is_pending_add);
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_finish_cache_policy_transition_locked(this: &VmCowPages) {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.finish_cache_policy_transition_locked(&token);
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_any_pages_pinned_locked(
+    this: &VmCowPages,
+    offset: u64,
+    len: usize,
+) -> bool {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.any_pages_pinned_locked(&token, offset, len)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_range_pinned_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> bool {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.debug_is_range_pinned_locked(&token, range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `lookup_fn` must point to a valid `VmObject::LookupFunction` for the duration of the call.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    lookup_fn: *mut c_void,
+) -> zx_status_t {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    Status::result_into_raw(this.lookup_locked(&token, range, move |offset, pa| {
+        // SAFETY: `lookup_fn` is a valid `VmObject::LookupFunction` for the duration of this call.
+        // `ZX_OK` is not representable as a `Status`; a C++ callback returning it ends the walk
+        // with `ZX_OK`, which is exactly `Status::STOP`'s contract. All other codes map 1:1.
+        Status::try_from_raw(unsafe {
+            bindings::cpp_vm_cow_pages_call_lookup_fn(lookup_fn, offset, pa.0 as zx_paddr_t)
+        })
+        .unwrap_or(Status::STOP)
+    }))
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `dirty_range_fn` must point to a valid `DirtyRangeEnumerateFunction` for the duration of
+///   the call.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_enumerate_dirty_ranges_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    dirty_range_fn: *mut c_void,
+) -> zx_status_t {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    Status::result_into_raw(this.enumerate_dirty_ranges_locked(
+        &token,
+        range,
+        move |range_offset, range_len, range_is_zero| {
+            // SAFETY: `dirty_range_fn` is a valid `DirtyRangeEnumerateFunction` for the duration
+            // of this call. `ZX_OK` is not representable as a `Status`; a C++ callback returning
+            // it ends the walk with `ZX_OK`, which is exactly `Status::STOP`'s contract. All other
+            // codes map 1:1.
+            Status::try_from_raw(unsafe {
+                bindings::cpp_vm_cow_pages_call_dirty_range_fn(
+                    dirty_range_fn,
+                    range_offset,
+                    range_len,
+                    range_is_zero,
+                )
+            })
+            .unwrap_or(Status::STOP)
+        },
+    ))
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_validate_continuous_attribution_locked(
+    this: &VmCowPages,
+) -> bool {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.debug_validate_continuous_attribution_locked(&token)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_page_count_locked(this: &VmCowPages) -> u64 {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.debug_get_page_count_locked(&token)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_page(this: &VmCowPages, offset: u64) -> bool {
+    this.debug_is_page(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_marker(this: &VmCowPages, offset: u64) -> bool {
+    this.debug_is_marker(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_marker_share_count(
+    this: &VmCowPages,
+    offset: u64,
+) -> u32 {
+    this.debug_get_marker_share_count(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_parent_content(
+    this: &VmCowPages,
+    offset: u64,
+) -> bool {
+    this.debug_is_parent_content(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_empty(this: &VmCowPages, offset: u64) -> bool {
+    this.debug_is_empty(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_page(
+    this: &VmCowPages,
+    offset: u64,
+) -> Option<VmPagePtr> {
+    this.debug_get_page(offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_page_locked(
+    this: &VmCowPages,
+    offset: u64,
+) -> Option<VmPagePtr> {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.debug_get_page_locked(&token, offset)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_is_high_memory_priority(this: &VmCowPages) -> bool {
+    this.debug_is_high_memory_priority()
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_populated_slots_count(this: &VmCowPages) -> u32 {
+    this.debug_get_populated_slots_count()
 }
 
 #[cfg(ktest)]

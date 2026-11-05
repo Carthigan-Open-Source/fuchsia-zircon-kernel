@@ -49,12 +49,8 @@ PmmOptDelayReuse cpp_vm_cow_pages_should_delay_reuse_on_free(const VmCowPages* c
 VmCowPages* cpp_vm_cow_pages_debug_get_parent(VmCowPages* cow);
 bool cpp_vm_cow_pages_dedup_zero_page(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 zx_status_t cpp_vm_cow_pages_evict_loaned_page(VmCowPages* cow, vm_page_t* page, uint64_t offset);
-vm_page_t* cpp_vm_cow_pages_debug_get_page(const VmCowPages* cow, uint64_t offset);
-bool cpp_vm_cow_pages_debug_is_empty(const VmCowPages* cow, uint64_t offset);
-bool cpp_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset);
-bool cpp_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow);
 bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow);
-DiscardableVmoTracker* cpp_vm_cow_pages_debug_get_discardable_tracker(const VmCowPages* cow);
+__PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
 bool cpp_vm_cow_pages_reclaim_page(VmCowPages* cow, vm_page_t* page, uint64_t offset,
                                    VmCowPages::EvictionAction eviction_action,
                                    VmCompressor* compressor, VmCowReclaimSuccess* out_success,
@@ -63,6 +59,11 @@ zx_status_t cpp_vm_cow_pages_debug_lookup_readable(VmCowPages* cow, VmCowRange r
                                                    cpp_vm_cow_pages_lookup_readable_fn callback);
 
 void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
+// Invoke the VmObject::LookupFunction / VmCowPages::DirtyRangeEnumerateFunction that
+// |lookup_fn| / |dirty_range_fn| point at.
+zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset, paddr_t pa);
+zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t range_offset,
+                                                 uint64_t range_len, bool range_is_zero);
 void cpp_vm_cow_pages_deferred_ops_construct(ffi::Uninitialized<VmCowPages::DeferredOps>* ops,
                                              VmCowPages* cow);
 void cpp_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
@@ -102,15 +103,12 @@ zx_status_t cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange ran
 void cpp_vm_cow_pages_range_change_update_locked(VmCowPages* cow, VmCowRange range,
                                                  VmObject::RangeChangeOp op,
                                                  VmCowPages::DeferredOps* deferred);
-uint32_t cpp_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow);
-bool cpp_vm_cow_pages_debug_is_parent_content(const VmCowPages* cow, uint64_t offset);
 bool cpp_vm_cow_pages_can_borrow(const VmCowPages* cow);
 bool cpp_vm_cow_pages_can_evict(const VmCowPages* cow);
-bool cpp_vm_cow_pages_is_discardable(const VmCowPages* cow);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);
-void cpp_vm_cow_pages_debug_get_discardable_page_counts(
-    const VmCowPages* cow, VmCowPages::DiscardablePageCounts* out_counts);
 void cpp_vm_cow_pages_debug_dump_reclaim_counters();
+__PURE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow);
+__PURE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow);
 
 void cpp_priority_changer_construct(ffi::Uninitialized<PriorityChanger>* out, VmCowPages* cow,
                                     int64_t delta);

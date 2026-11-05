@@ -214,11 +214,6 @@ void VmCowPages::DebugDumpReclaimCounters() {
          vm_reclaim_compress_fail_uncached.SumAcrossAllCpus());
 }
 
-uint32_t VmCowPages::DebugGetPopulatedSlotsCount() const {
-  Guard<CriticalMutex> guard{lock()};
-  return continuous_attribution_tracker_locked().FetchCurrent();
-}
-
 // Helper for walking up a VmCowPages hierarchy where the start node is locked, and the immediate
 // parent may or may not be locked.
 class LockedParentWalker {
@@ -3058,91 +3053,6 @@ VmCowPages::PageLookup VmCowPages::FindInitialPageContentLocked(uint64_t offset)
   return {VMPLCursor(), LockedPtr(), offset, offset + kPageSize};
 }
 
-void VmCowPages::UpdateDirtyStateLocked(vm_page_t* page, uint64_t offset, DirtyState dirty_state,
-                                        bool is_pending_add) {
-  ASSERT(page);
-  ASSERT(page_source_type() == PageSourceType::UserPager);
-
-  // If the page is not pending being added to the page list, it should have valid object info.
-  DEBUG_ASSERT(is_pending_add || page->object.get_object() == this);
-  DEBUG_ASSERT(is_pending_add || page->object.get_page_offset() == offset);
-
-  // If the page is Dirty or AwaitingClean, it should not be loaned.
-  DEBUG_ASSERT(!(is_page_dirty(page) || is_page_awaiting_clean(page)) || !page->is_loaned());
-
-  // Perform state-specific checks. We will finally update the state below.
-  bool update_page_queues = false;
-  switch (dirty_state) {
-    case DirtyState::Clean:
-      // If the page is not in the process of being added, we can only see a transition to Clean
-      // from AwaitingClean.
-      ASSERT(is_pending_add || is_page_awaiting_clean(page));
-
-      // If we are expecting a pending Add[New]PageLocked, we can defer updating the page queue.
-      if (!is_pending_add) {
-        update_page_queues = true;
-      }
-      break;
-    case DirtyState::Dirty:
-      // If the page is not in the process of being added, we can only see a transition to Dirty
-      // from Clean or AwaitingClean.
-      ASSERT(is_pending_add || (is_page_clean(page) || is_page_awaiting_clean(page)));
-
-      // A loaned page cannot be marked Dirty as loaned pages are reclaimed by eviction; Dirty pages
-      // cannot be evicted.
-      DEBUG_ASSERT(!page->is_loaned());
-
-      // If we are expecting a pending Add[New]PageLocked, we can defer updating the page queue.
-      if (!is_pending_add) {
-        update_page_queues = true;
-      }
-      break;
-    case DirtyState::AwaitingClean:
-      // A newly added page cannot start off as AwaitingClean.
-      ASSERT(!is_pending_add);
-      // A pinned page will be kept Dirty as long as it is pinned.
-      //
-      // Note that there isn't a similar constraint when setting the Clean state as it is possible
-      // to pin a page for read after it has been marked AwaitingClean. Since it is a pinned read it
-      // does not need to dirty the page. So when the writeback is done it can transition from
-      // AwaitingClean -> Clean with a non-zero pin count.
-      //
-      // It is also possible for us to observe an intermediate pin count for a write-pin that has
-      // not fully completed yet, as we will only attempt to dirty pages after pinning them. So it
-      // is possible for a thread to be waiting on a DIRTY request on a pinned page, while a racing
-      // writeback transitions the page from AwaitingClean -> Clean with a non-zero pin count.
-      ASSERT(page->object.pin_count == 0);
-      // We can only transition to AwaitingClean from Dirty.
-      ASSERT(is_page_dirty(page));
-      // A loaned page cannot be marked AwaitingClean as loaned pages are reclaimed by eviction;
-      // AwaitingClean pages cannot be evicted.
-      DEBUG_ASSERT(!page->is_loaned());
-      // No page queue update. Leave the page in the Dirty queue for now as it is not clean yet;
-      // it will be moved out on WritebackEnd.
-      DEBUG_ASSERT(pmm_page_queues()->DebugPageIsPagerBackedDirty(page));
-      break;
-    default:
-      ASSERT(false);
-  }
-  page->object.dirty_state = static_cast<uint8_t>(dirty_state) & VM_PAGE_OBJECT_DIRTY_STATES_MASK;
-  if (update_page_queues && page->object.pin_count == 0) {
-    // Move the page to the appropriate page queue, checking for global state such as high priority
-    // count etc.
-    //
-    // If Clean:
-    // Move to evictable pager backed queue to start tracking age information.
-    //
-    // If Dirty:
-    // Move the page to the Dirty queue, which does not track page age. While the page is in the
-    // Dirty queue, age information is not required (yet). It will be required when the page
-    // becomes Clean (and hence evictable) again, at which point it will get moved to the MRU
-    // pager backed queue and will age as normal.
-    // TODO(rashaeqbal): We might want age tracking for the Dirty queue in the future when the
-    // kernel generates writeback pager requests.
-    MoveToNotPinnedLocked(page, offset);
-  }
-}
-
 zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range, LazyPageRequest* page_request,
                                               uint64_t* dirty_len_out) {
   DEBUG_ASSERT(range.is_page_aligned());
@@ -4767,110 +4677,6 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesLocked(VmCowRange range, b
   return ZeroPagesNoDirectPageSourceLocked(range, deferred, page_request);
 }
 
-void VmCowPages::MoveToPinnedLocked(vm_page_t* page, uint64_t offset) {
-  pmm_page_queues()->MoveToWired(page);
-}
-
-void VmCowPages::MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) {
-  PageQueues* pq = pmm_page_queues();
-  if (page_source_type() == PageSourceType::UserPager) {
-    DEBUG_ASSERT(is_page_dirty_tracked(page));
-    // We can only move Clean pages to the pager backed queues as they track age information for
-    // eviction; only Clean pages can be evicted. Pages in AwaitingClean and Dirty are protected
-    // from eviction in the Dirty queue.
-    if (is_page_clean(page)) {
-      if (high_priority_count_locked() != 0) {
-        // If this VMO is high priority then do not place in the pager backed queue as that is
-        // reclaimable, place in the high priority queue instead.
-        pq->MoveToHighPriority(page);
-      } else {
-        pq->MoveToReclaim(page);
-      }
-    } else {
-      DEBUG_ASSERT(!page->is_loaned());
-      pq->MoveToPagerBackedDirty(page);
-    }
-  } else {
-    // Place pages from contiguous VMOs in the wired queue, as they are notionally pinned until the
-    // owner explicitly releases them.
-    if (can_decommit_zero_pages()) {
-      if (high_priority_count_locked() != 0 && !pq->ReclaimIsOnlyPagerBacked()) {
-        // If anonymous pages are reclaimable, and this VMO is high priority, then places our pages
-        // in the high priority queue instead of the anonymous one to avoid reclamation.
-        pq->MoveToHighPriority(page);
-      } else {
-        bool cannot_reclaim = false;
-        // If this is a discardable VMO but not currently unlocked, it cannot be reclaimed. The
-        // reclamation code is tolerant to this, but avoid wasted work.
-        if (is_discardable()) {
-          cannot_reclaim = !discardable_tracker_->IsEligibleForReclamationLocked(lock_ref());
-        }
-        // If the VMO is mapped uncached, it cannot be reclaimed. The reclamation code is tolerant
-        // to this and will skip the page anyway, but uncached memory is typically used by drivers
-        // and tends to back large buffers, so avoid wasted work.
-        if (!cannot_reclaim && paged_ref_) {
-          cannot_reclaim = (paged_backlink_locked(this)->GetMappingCachePolicyLocked() &
-                            ZX_CACHE_POLICY_MASK) != ZX_CACHE_POLICY_CACHED;
-        }
-        pq->MoveToAnonymous(page, /*skip_reclaim=*/cannot_reclaim);
-      }
-    } else {
-      pq->MoveToWired(page);
-    }
-  }
-}
-
-void VmCowPages::SetNotPinnedLocked(vm_page_t* page, uint64_t offset) {
-  PageQueues* pq = pmm_page_queues();
-  if (page_source_type() == PageSourceType::UserPager) {
-    DEBUG_ASSERT(is_page_dirty_tracked(page));
-    // We can only move Clean pages to the pager backed queues as they track age information for
-    // eviction; only Clean pages can be evicted. Pages in AwaitingClean and Dirty are protected
-    // from eviction in the Dirty queue.
-    if (is_page_clean(page)) {
-      if (high_priority_count_locked() != 0) {
-        // If this VMO is high priority then do not place in the pager backed queue as that is
-        // reclaimable, place in the high priority queue instead.
-        pq->SetHighPriority(page, this, offset);
-      } else {
-        pq->SetReclaim(page, this, offset);
-      }
-    } else {
-      DEBUG_ASSERT(!page->is_loaned());
-      pq->SetPagerBackedDirty(page, this, offset);
-    }
-  } else {
-    DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous ||
-                 page_source_type() == PageSourceType::Contiguous);
-    // Place pages from contiguous VMOs in the wired queue, as they are notionally pinned until the
-    // owner explicitly releases them.
-    if (can_decommit_zero_pages()) {
-      if (high_priority_count_locked() != 0 && !pq->ReclaimIsOnlyPagerBacked()) {
-        // If anonymous pages are reclaimable, and this VMO is high priority, then places our pages
-        // in the high priority queue instead of the anonymous one to avoid reclamation.
-        pq->SetHighPriority(page, this, offset);
-      } else {
-        bool cannot_reclaim = false;
-        // If this is a discardable VMO but not currently unlocked, it cannot be reclaimed. The
-        // reclamation code is tolerant to this, but avoid wasted work.
-        if (is_discardable()) {
-          cannot_reclaim = !discardable_tracker_->IsEligibleForReclamationLocked(lock_ref());
-        }
-        // If the VMO is mapped uncached, it cannot be reclaimed. The reclamation code is tolerant
-        // to this and will skip the page anyway, but uncached memory is typically used by drivers
-        // and tends to back large buffers, so avoid wasted work.
-        if (!cannot_reclaim && paged_ref_) {
-          cannot_reclaim = (paged_backlink_locked(this)->GetMappingCachePolicyLocked() &
-                            ZX_CACHE_POLICY_MASK) != ZX_CACHE_POLICY_CACHED;
-        }
-        pq->SetAnonymous(page, this, offset, /*skip_reclaim=*/cannot_reclaim);
-      }
-    } else {
-      pq->SetWired(page, this, offset);
-    }
-  }
-}
-
 zx_status_t VmCowPages::PromoteRangeForReclamation(VmCowRange range) {
   AssertCanary();
 
@@ -5354,51 +5160,6 @@ void VmCowPages::UnpinLocked(VmCowRange range, DeferredOps* deferred) {
   return;
 }
 
-bool VmCowPages::DebugIsRangePinnedLocked(VmCowRange range) {
-  AssertCanary();
-  DEBUG_ASSERT(range.is_page_aligned());
-
-  uint64_t pinned_count = 0;
-  page_list_locked().ForEveryPageInRange(
-      [&pinned_count](const auto* p, uint64_t off) {
-        if (p->IsPage() && p->Page()->object.pin_count > 0) {
-          pinned_count++;
-          return ZX_ERR_NEXT;
-        }
-        return ZX_ERR_STOP;
-      },
-      range.offset, range.end());
-  return pinned_count == range.len / kPageSize;
-}
-
-bool VmCowPages::AnyPagesPinnedLocked(uint64_t offset, size_t len) {
-  AssertCanary();
-  DEBUG_ASSERT(lock_ref().lock().IsHeld());
-  DEBUG_ASSERT(IsPageRounded(offset));
-  DEBUG_ASSERT(IsPageRounded(len));
-
-  const uint64_t start_page_offset = offset;
-  const uint64_t end_page_offset = offset + len;
-
-  if (pinned_page_count_locked() == 0) {
-    return false;
-  }
-
-  bool found_pinned = false;
-  page_list_locked().ForEveryPageInRange(
-      [&found_pinned, start_page_offset, end_page_offset](const auto* p, uint64_t off) {
-        DEBUG_ASSERT(off >= start_page_offset && off < end_page_offset);
-        if (p->IsPage() && p->Page()->object.pin_count > 0) {
-          found_pinned = true;
-          return ZX_ERR_STOP;
-        }
-        return ZX_ERR_NEXT;
-      },
-      start_page_offset, end_page_offset);
-
-  return found_pinned;
-}
-
 void VmCowPages::InvalidateReadRequestsLocked(uint64_t offset, uint64_t len) {
   DEBUG_ASSERT(IsPageRounded(offset));
   DEBUG_ASSERT(IsPageRounded(len));
@@ -5650,32 +5411,6 @@ zx_status_t VmCowPages::Resize(uint64_t s) {
     }
   }
   return ZX_OK;
-}
-
-zx_status_t VmCowPages::LookupLocked(VmCowRange range, VmObject::LookupFunction lookup_fn) {
-  AssertCanary();
-  if (unlikely(range.is_empty())) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // verify that the range is within the object
-  if (unlikely(!range.IsBoundedBy(size_locked()))) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  const uint64_t start_page_offset = RoundDownPageSize(range.offset);
-  const uint64_t end_page_offset = RoundUpPageSize(range.end());
-
-  return page_list_locked().ForEveryPageInRange(
-      [&lookup_fn](const auto* p, uint64_t off) {
-        if (!p->IsPage()) {
-          // Skip non pages.
-          return ZX_ERR_NEXT;
-        }
-        paddr_t pa = p->Page()->paddr();
-        return lookup_fn(off, pa);
-      },
-      start_page_offset, end_page_offset);
 }
 
 zx_status_t VmCowPages::LookupReadableLocked(VmCowRange range, LookupReadableFunction lookup_fn) {
@@ -6618,65 +6353,6 @@ zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* all
   return status;
 }
 
-zx_status_t VmCowPages::EnumerateDirtyRangesLocked(VmCowRange range,
-                                                   DirtyRangeEnumerateFunction&& dirty_range_fn) {
-  AssertCanary();
-
-  // Dirty pages are only tracked if the page source is a user pager.
-  if (page_source_type() != PageSourceType::UserPager) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  if (!range.IsBoundedBy(size_locked())) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  const uint64_t start_offset = RoundDownPageSize(range.offset);
-  const uint64_t end_offset = RoundUpPageSize(range.end());
-
-  zx_status_t status = page_list_locked().ForEveryPageAndContiguousRunInRange(
-      [](const VmPageOrMarker* p, uint64_t off) {
-        // Enumerate both AwaitingClean and Dirty pages, i.e. anything that is not Clean.
-        // AwaitingClean pages are "dirty" too for the purposes of this enumeration, since their
-        // modified contents are still in the process of being written back.
-        if (p->IsPage()) {
-          vm_page_t* page = p->Page();
-          DEBUG_ASSERT(is_page_dirty_tracked(page));
-          DEBUG_ASSERT(is_page_clean(page) || !page->is_loaned());
-          return !is_page_clean(page);
-        }
-        // Enumerate any dirty zero intervals.
-        if (p->IsIntervalZero()) {
-          // For now we do not support clean intervals.
-          DEBUG_ASSERT(!p->IsZeroIntervalClean());
-          return p->IsZeroIntervalDirty();
-        }
-        // Pager-backed VMOs cannot have compressed references, so the only other type is a marker.
-        DEBUG_ASSERT(p->IsMarker());
-        return false;
-      },
-      [](const VmPageOrMarker* p, uint64_t off) {
-        if (p->IsPage()) {
-          vm_page_t* page = p->Page();
-          DEBUG_ASSERT(is_page_dirty_tracked(page));
-          DEBUG_ASSERT(!is_page_clean(page));
-          DEBUG_ASSERT(!page->is_loaned());
-          DEBUG_ASSERT(page->object.get_page_offset() == off);
-        } else if (p->IsIntervalZero()) {
-          DEBUG_ASSERT(p->IsZeroIntervalDirty());
-        }
-        return ZX_ERR_NEXT;
-      },
-      [&dirty_range_fn](uint64_t start, uint64_t end, bool is_interval) {
-        // Zero intervals are enumerated as zero ranges.
-        return dirty_range_fn(start, end - start, /*range_is_zero=*/is_interval);
-      },
-      start_offset, end_offset);
-
-  CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
-  return status;
-}
-
 zx_status_t VmCowPages::WritebackBeginLocked(VmCowRange range, bool is_zero_range) {
   AssertCanary();
 
@@ -7189,26 +6865,6 @@ void VmCowPages::RangeChangeUpdateCowChildren(LockedPtr self, VmCowRange range, 
       candidate = cursor.NextSibling();
     }
   }
-}
-
-void VmCowPages::FinishCachePolicyTransitionLocked() {
-  // No need to perform clean/invalidate if size is zero because there can be no pages.
-  if (size_locked() == 0) {
-    return;
-  }
-
-  page_list_locked().ForEveryPage([this](const VmPageOrMarker* p, uint64_t off) {
-    if (!p->IsPage()) {
-      return ZX_ERR_NEXT;
-    }
-    vm_page_t* page = p->Page();
-    DEBUG_ASSERT(page->object.pin_count == 0);
-    // Refreshing the page queue will move the page to an unreclaimable one if applicable.
-    AssertHeld(lock_ref());
-    MoveToNotPinnedLocked(page, off);
-    arch_clean_invalidate_cache_range((vaddr_t)paddr_to_physmap(page->paddr()), kPageSize);
-    return ZX_ERR_NEXT;
-  });
 }
 
 template <typename T>
@@ -7807,30 +7463,6 @@ zx_status_t VmCowPages::ReplacePageLocked(vm_page_t* before_page, uint64_t offse
   return ZX_OK;
 }
 
-bool VmCowPages::DebugValidateContinuousAttribution() const TA_REQ(lock()) {
-  ASSERT_MSG(EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED,
-             "The feature is required to check the continuously tracked populated slots count.");
-
-  uint32_t populated_slots = 0;
-  zx_status_t status =
-      page_list_locked().ForEveryPage([&populated_slots](const VmPageOrMarker* slot, uint64_t) {
-        if (slot->IsPageOrRef() || slot->IsParentContent()) {
-          ++populated_slots;
-        }
-        return ZX_ERR_NEXT;
-      });
-  DEBUG_ASSERT(status == ZX_OK);
-
-  const uint32_t tracked_size = continuous_attribution_tracker_locked().FetchCurrent();
-  const bool okay = populated_slots == tracked_size;
-  if (unlikely(!okay)) {
-    printf("%s: found %" PRIu32 " populated slots, but we are tracking %" PRIu32
-           " populated slots\n",
-           __FUNC__, populated_slots, tracked_size);
-  }
-  return okay;
-}
-
 bool VmCowPages::IsLockRangeValidLocked(VmCowRange range) const {
   return range.offset == 0 && range.len == size_locked();
 }
@@ -7941,128 +7573,6 @@ zx_status_t VmCowPages::UnlockRangeLocked(VmCowRange range) {
   }
 
   return status;
-}
-
-uint64_t VmCowPages::DebugGetPageCountLocked() const {
-  AssertCanary();
-  uint64_t page_count = 0;
-  zx_status_t status = page_list_locked().ForEveryPage([&page_count](auto* p, uint64_t offset) {
-    if (!p->IsPageOrRef()) {
-      return ZX_ERR_NEXT;
-    }
-    ++page_count;
-    return ZX_ERR_NEXT;
-  });
-  // We never stop early in lambda above.
-  DEBUG_ASSERT(status == ZX_OK);
-  return page_count;
-}
-
-bool VmCowPages::DebugIsPage(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  Guard<CriticalMutex> guard{lock()};
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  return p && p->IsPage();
-}
-
-bool VmCowPages::DebugIsMarker(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  Guard<CriticalMutex> guard{lock()};
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  return p && p->IsMarker();
-}
-
-uint32_t VmCowPages::DebugGetMarkerShareCount(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  Guard<CriticalMutex> guard{lock()};
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  DEBUG_ASSERT(p && p->IsMarker());
-  return p->GetMarkerShareCount();
-}
-
-bool VmCowPages::DebugIsParentContent(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  Guard<CriticalMutex> guard{lock()};
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  return p && p->IsParentContent();
-}
-
-bool VmCowPages::DebugIsEmpty(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  Guard<CriticalMutex> guard{lock()};
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  return !p || p->IsEmpty();
-}
-
-vm_page_t* VmCowPages::DebugGetPage(uint64_t offset) const {
-  AssertCanary();
-  Guard<CriticalMutex> guard{lock()};
-  return DebugGetPageLocked(offset);
-}
-
-vm_page_t* VmCowPages::DebugGetPageLocked(uint64_t offset) const {
-  AssertCanary();
-  DEBUG_ASSERT(IsPageRounded(offset));
-  const VmPageOrMarker* p = page_list_locked().Lookup(offset);
-  if (p && p->IsPage()) {
-    return p->Page();
-  }
-  return nullptr;
-}
-
-bool VmCowPages::DebugIsHighMemoryPriority() const {
-  AssertCanary();
-  Guard<CriticalMutex> guard{lock()};
-  return is_high_memory_priority_locked();
-}
-
-VmCowPages::DiscardablePageCounts VmCowPages::DebugGetDiscardablePageCounts() const {
-  AssertCanary();
-  DiscardablePageCounts counts = {};
-
-  // Not a discardable VMO.
-  if (!discardable_tracker_) {
-    return counts;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-
-  const DiscardableVmoTracker::DiscardableState state =
-      discardable_tracker_->discardable_state_locked(lock_ref());
-  // This is a discardable VMO but hasn't opted into locking / unlocking yet.
-  if (state == DiscardableVmoTracker::DiscardableState::kUnset) {
-    return counts;
-  }
-
-  uint64_t pages = 0;
-  page_list_locked().ForEveryPage([&pages](const auto* p, uint64_t) {
-    // TODO(https://fxbug.dev/42138396) Figure out attribution between pages and references.
-    if (p->IsPageOrRef()) {
-      ++pages;
-    }
-    return ZX_ERR_NEXT;
-  });
-
-  switch (state) {
-    case DiscardableVmoTracker::DiscardableState::kReclaimable:
-      counts.unlocked = pages;
-      break;
-    case DiscardableVmoTracker::DiscardableState::kUnreclaimable:
-      counts.locked = pages;
-      break;
-    case DiscardableVmoTracker::DiscardableState::kDiscarded:
-      DEBUG_ASSERT(pages == 0);
-      break;
-    default:
-      break;
-  }
-
-  return counts;
 }
 
 zx::result<uint64_t> VmCowPages::DiscardPagesLocked(DeferredOps& deferred) {

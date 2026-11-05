@@ -1869,7 +1869,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_wired(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
         ksync::lock!(let mut guard = self.lock_list_lock());
         // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a PageQueue.
@@ -1886,7 +1885,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_anonymous(
         &self,
         page: VmPagePtr,
@@ -1928,7 +1926,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_reclaim(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -1952,7 +1949,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_pager_backed_dirty(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
         ksync::lock!(let mut guard = self.lock_list_lock());
         // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a PageQueue.
@@ -1972,7 +1968,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_anonymous_zero_fork(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2008,7 +2003,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
-    #[inline]
     pub unsafe fn set_high_priority(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
         ksync::lock!(let mut guard = self.lock_list_lock());
         // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a PageQueue.
@@ -2032,7 +2026,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_wired(&self, page: VmPagePtr) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2051,7 +2044,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_anonymous(&self, page: VmPagePtr, skip_reclaim: bool) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2085,7 +2077,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_reclaim(&self, page: VmPagePtr) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2103,7 +2094,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_reclaim_dont_need(&self, page: VmPagePtr) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2121,7 +2111,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_pager_backed_dirty(&self, page: VmPagePtr) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());
@@ -2139,7 +2128,6 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
-    #[inline]
     pub unsafe fn move_to_high_priority(&self, page: VmPagePtr) {
         {
             ksync::lock!(let mut guard = self.lock_list_lock());

@@ -55,6 +55,19 @@ impl VmObjectPaged {
         unsafe { RefPtr::try_from_raw(ptr.cast::<Self>()) }
     }
 
+    /// Domain-specific conversion: constructs a `&VmObjectPaged` from a raw pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a valid, non-null pointer to a `VmObjectPaged` that remains live for the
+    /// lifetime `'a`.
+    pub(crate) unsafe fn from_raw_ref<'a>(ptr: *const bindings::VmObjectPaged) -> &'a Self {
+        let ptr: *const Self = ptr.cast();
+        // SAFETY: `bindings::VmObjectPaged` is layout-compatible with `VmObjectPaged`, and the
+        // caller guarantees `ptr` is valid for `'a`.
+        unsafe { ptr.as_ref_unchecked() }
+    }
+
     /// Create a new paged VMO.
     pub fn create(
         pmm_alloc_flags: u32,
