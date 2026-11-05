@@ -71,6 +71,8 @@ namespace power_management {
 
 // forward declarations.
 class EnergyModel;
+class PowerDomain;
+class PowerDomainSet;
 class PowerLevel;
 class PowerLevelTransition;
 
@@ -157,6 +159,30 @@ bool rust_energy_model_find_power_level(const power_management::EnergyModel* mod
                                         uint8_t* out_level);
 const power_management::PowerLevel* rust_energy_model_find_active_power_level_for_rate(
     const power_management::EnergyModel* model, power_management::ProcessingRate processing_rate);
+
+zx_status_t rust_power_domain_set_create(const fbl::RefPtr<power_management::PowerDomain>* domains,
+                                         size_t domain_count,
+                                         power_management::PowerDomainSet* out_set);
+void rust_power_domain_set_create_for_test(const fbl::RefPtr<power_management::PowerDomain>& domain,
+                                           power_management::PowerDomainSet* out_set);
+power_management::PowerDomain* rust_power_domain_set_find_by_domain_id(
+    const power_management::PowerDomainSet* set, uint32_t domain_id);
+power_management::PowerDomain* rust_power_domain_set_find_by_cpu_num(
+    const power_management::PowerDomainSet* set, uint32_t cpu_num);
+uint64_t rust_power_domain_set_lookup_active_power_coefficient(
+    const power_management::PowerDomainSet* set, uint32_t cpu_num,
+    power_management::ProcessingRate processing_rate);
+uint64_t rust_power_domain_set_lookup_power_cost(const power_management::PowerDomainSet* set,
+                                                 uint32_t cpu_num,
+                                                 power_management::ProcessingRate processing_rate);
+bool rust_power_domain_set_lookup_power_level(const power_management::PowerDomainSet* set,
+                                              uint32_t cpu_num,
+                                              power_management::ProcessingRate processing_rate,
+                                              uint8_t* out_level);
+power_management::Utilization rust_power_domain_set_lookup_total_normalized_utilization(
+    const power_management::PowerDomainSet* set, uint32_t cpu_num);
+size_t rust_power_domain_set_count(const power_management::PowerDomainSet* set);
+bool rust_power_domain_set_is_empty(const power_management::PowerDomainSet* set);
 
 }  // extern "C"
 
@@ -505,8 +531,6 @@ class EnergyModel {
   }
 };
 
-class PowerDomain;
-
 }  // namespace power_management
 
 extern "C" const std::atomic<int64_t>* cpp_power_domain_total_normalized_utilization_ptr(
@@ -607,25 +631,12 @@ class PowerDomainSet {
   // each domain has a non-zero CPU mask, and no two domains share a domain ID or
   // have intersecting CPU masks.
   static zx::result<PowerDomainSet> Create(std::span<const fbl::RefPtr<PowerDomain>> domains) {
-    if (domains.size() > kMaxPowerDomains) {
-      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    PowerDomainSet set;
+    const zx_status_t status = rust_power_domain_set_create(domains.data(), domains.size(), &set);
+    if (status != ZX_OK) {
+      return zx::error(status);
     }
-
-    ArrayType array{};
-    for (size_t i = 0; i < domains.size(); ++i) {
-      const auto& domain = domains[i];
-      if (!domain || domain->cpus() == 0) {
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      for (size_t j = 0; j < i; ++j) {
-        if (array[j]->id() == domain->id() || (array[j]->cpus() & domain->cpus()) != 0) {
-          return zx::error(ZX_ERR_INVALID_ARGS);
-        }
-      }
-      array[i] = domain;
-    }
-
-    return zx::ok(PowerDomainSet{std::move(array)});
+    return zx::ok(std::move(set));
   }
 
   static zx::result<PowerDomainSet> Create(
@@ -641,73 +652,46 @@ class PowerDomainSet {
 
   // Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
   static PowerDomainSet CreateForTest(const fbl::RefPtr<PowerDomain>& domain) {
-    return PowerDomainSet{{domain}};
+    PowerDomainSet set;
+    rust_power_domain_set_create_for_test(domain, &set);
+    return set;
   }
 
   // Returns a borrowed pointer to the power domain with the given id, or nullptr if there isn't
   // one. Returns a raw pointer to avoid unnecessary ref count changes in contexts where the set is
   // guaranteed not to change and maintain the lifetime of its power domain elements.
   PowerDomain* FindByDomainId(uint32_t domain_id) const {
-    for (const auto& element : domains_) {
-      if (element && element->id() == domain_id) {
-        return element.get();
-      }
-    }
-    return nullptr;
+    return rust_power_domain_set_find_by_domain_id(this, domain_id);
   }
 
   // Returns a borrowed pointer to the power domain for the given CPU id, or nullptr if there isn't
   // one. Returns a raw pointer to avoid unnecessary ref count changes in contexts where the set is
   // guaranteed not to change and maintain the lifetime of its power domain elements.
   PowerDomain* FindByCpuNum(uint32_t cpu_num) const {
-    ZX_DEBUG_ASSERT(cpu_num < sizeof(cpu_mask_t) * 8);
-    const cpu_mask_t cpu_mask = cpu_num_to_mask(cpu_num);
-    for (const auto& element : domains_) {
-      if (element && (element->cpus() & cpu_mask)) {
-        return element.get();
-      }
-    }
-    return nullptr;
+    return rust_power_domain_set_find_by_cpu_num(this, cpu_num);
   }
 
   // Looks up the active power coefficient for the given CPU operating at the given processing rate.
   // Returns 0 if there is no power domain for the given CPU or if there is no active power level
   // that lower bounds the given processing rate.
   uint64_t LookupActivePowerCoefficient(uint32_t cpu_num, ProcessingRate processing_rate) const {
-    if (const PowerDomain* power_domain = FindByCpuNum(cpu_num)) {
-      if (const PowerLevel* power_level =
-              power_domain->model().FindActivePowerLevelForRate(processing_rate)) {
-        return power_level->power_coefficient_nw();
-      }
-    }
-    return 0u;
+    return rust_power_domain_set_lookup_active_power_coefficient(this, cpu_num, processing_rate);
   }
 
   uint64_t LookupPowerCost(uint32_t cpu_num, ProcessingRate processing_rate) const {
-    if (const PowerDomain* power_domain = FindByCpuNum(cpu_num)) {
-      if (const PowerLevel* power_level =
-              power_domain->model().FindActivePowerLevelForRate(processing_rate)) {
-        return power_level->power_cost_nw_per_rate();
-      }
-    }
-    return 0u;
+    return rust_power_domain_set_lookup_power_cost(this, cpu_num, processing_rate);
   }
 
   std::optional<uint8_t> LookupPowerLevel(uint32_t cpu_num, ProcessingRate processing_rate) const {
-    if (PowerDomain* power_domain = FindByCpuNum(cpu_num)) {
-      if (const PowerLevel* power_level =
-              power_domain->model().FindActivePowerLevelForRate(processing_rate)) {
-        return power_level->level();
-      }
+    uint8_t level = 0;
+    if (rust_power_domain_set_lookup_power_level(this, cpu_num, processing_rate, &level)) {
+      return level;
     }
     return std::nullopt;
   }
 
   Utilization LookupTotalNormalizedUtilization(uint32_t cpu_num) const {
-    if (const PowerDomain* power_domain = FindByCpuNum(cpu_num)) {
-      return power_domain->total_normalized_utilization();
-    }
-    return Utilization{0};
+    return rust_power_domain_set_lookup_total_normalized_utilization(this, cpu_num);
   }
 
   // Visits each non-empty power domain element with the given callable.
@@ -729,18 +713,12 @@ class PowerDomainSet {
   constexpr const ArrayType& domains() const { return domains_; }
 
   // Returns the count of non-empty array elements.
-  constexpr size_t count() const {
-    return std::ranges::count_if(domains_.begin(), domains_.end(),
-                                 [](const auto& element) { return bool{element}; });
-  }
+  size_t count() const { return rust_power_domain_set_count(this); }
 
   // Returns true if all of the array elements are empty.
-  constexpr bool is_empty() const { return count() == 0u; }
+  bool is_empty() const { return rust_power_domain_set_is_empty(this); }
 
  private:
-  // Private constructor used by the testing named constructors.
-  explicit PowerDomainSet(ArrayType domains) : domains_{std::move(domains)} {}
-
   ArrayType domains_;
 
   static void CheckLayout() {

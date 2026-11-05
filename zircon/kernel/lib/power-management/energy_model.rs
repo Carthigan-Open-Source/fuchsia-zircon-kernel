@@ -29,6 +29,8 @@ use super::energy_model_ffi::{
     cpp_power_level_controller_get_current_power_level, cpp_power_level_controller_is_serving,
 };
 use super::{ControlInterface, ProcessingRate, Utilization};
+#[cfg(not(feature = "userspace"))]
+use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask};
 
 /// Power level option bit indicating that a power level may be transitioned on a per-CPU basis
 /// without affecting other CPUs in the same power domain.
@@ -915,6 +917,9 @@ impl PowerDomain {
     }
 }
 
+/// Array type for storing power domains in a [`PowerDomainSet`].
+pub type ArrayType = [Option<RefPtr<PowerDomain>>; MAX_POWER_DOMAINS];
+
 /// Maintains an array of ref pointers to the power domains in the system. This is used for both
 /// the power domain registry storage and processor-local caches of the power domain set.
 /// Processor-local caches avoid cross-processor and central lock contention when consulting a
@@ -922,7 +927,8 @@ impl PowerDomain {
 #[repr(C)]
 #[derive(Clone, Default)]
 pub struct PowerDomainSet {
-    domains: [Option<RefPtr<PowerDomain>>; MAX_POWER_DOMAINS],
+    /// Array of reference-counted power domains in the set.
+    domains: ArrayType,
 }
 
 zr::static_assert!(size_of::<Option<RefPtr<PowerDomain>>>() == 8);
@@ -932,35 +938,166 @@ zr::static_assert!(align_of::<PowerDomainSet>() == 8);
 zr::static_assert!(offset_of!(PowerDomainSet, domains) == 0);
 
 impl PowerDomainSet {
+    /// Maximum number of power domains supported in a [`PowerDomainSet`].
+    pub const MAX_POWER_DOMAINS: usize = MAX_POWER_DOMAINS;
+
     /// Creates an empty `PowerDomainSet`.
     #[inline]
     pub const fn new() -> Self {
-        Self { domains: [None, None, None, None] }
+        Self { domains: [const { None }; MAX_POWER_DOMAINS] }
     }
 
-    /// Creates a `PowerDomainSet` with the given `PowerDomain` as its only entry for testing.
+    /// Creates a PowerDomainSet from a span of PowerDomain references.
+    /// Validates that domain count is <= MAX_POWER_DOMAINS, all pointers are non-null,
+    /// each domain has a non-zero CPU mask, and no two domains share a domain ID or
+    /// have intersecting CPU masks.
+    pub fn create(domains: &[Option<RefPtr<PowerDomain>>]) -> Result<Self, Status> {
+        if domains.len() > MAX_POWER_DOMAINS {
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        for (i, domain) in domains.iter().enumerate() {
+            let Some(domain) = domain.as_ref().filter(|d| d.cpus() != 0) else {
+                return Err(Status::INVALID_ARGS);
+            };
+            for prev in domains[..i].iter().flatten() {
+                if prev.id() == domain.id() || (prev.cpus() & domain.cpus()) != 0 {
+                    return Err(Status::INVALID_ARGS);
+                }
+            }
+        }
+
+        Ok(Self { domains: core::array::from_fn(|i| domains.get(i).and_then(Option::clone)) })
+    }
+
+    /// Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
     #[inline]
-    pub fn create_for_test(domain: &RefPtr<PowerDomain>) -> Self {
-        Self { domains: [Some(RefPtr::clone(domain)), None, None, None] }
+    pub fn create_for_test(domain: Option<&RefPtr<PowerDomain>>) -> Self {
+        let mut domains = [const { None }; MAX_POWER_DOMAINS];
+        domains[0] = domain.cloned();
+        Self { domains }
+    }
+
+    /// Returns a borrowed reference to the power domain with the given id, or `None` if there
+    /// isn't one. Returns a reference to avoid unnecessary ref count changes in contexts where the
+    /// set is guaranteed not to change and maintain the lifetime of its power domain elements.
+    #[inline]
+    pub fn find_by_domain_id(&self, domain_id: u32) -> Option<&RefPtr<PowerDomain>> {
+        for element in &self.domains {
+            if element.as_ref().is_some_and(|element| element.id() == domain_id) {
+                return element.as_ref();
+            }
+        }
+        None
     }
 
     /// Returns a borrowed reference to the power domain for the given CPU id, or `None` if there
-    /// isn't one (`PowerDomainSet::FindByCpuNum`). Returns a reference to avoid unnecessary ref
-    /// count changes in contexts where the set is guaranteed not to change and maintain the
-    /// lifetime of its power domain elements.
+    /// isn't one. Returns a reference to avoid unnecessary ref count changes in contexts where the
+    /// set is guaranteed not to change and maintain the lifetime of its power domain elements.
     #[inline]
     pub fn find_by_cpu_num(&self, cpu_num: u32) -> Option<&RefPtr<PowerDomain>> {
         #[cfg(not(feature = "userspace"))]
         let cpu_mask = {
-            debug_assert!(cpu_num < crate::kernel::types::cpu_mask_t::BITS);
-            crate::kernel::types::cpu_num_to_mask(cpu_num) as u64
+            debug_assert!(cpu_num < cpu_mask_t::BITS);
+            cpu_num_to_mask(cpu_num) as u64
         };
         #[cfg(feature = "userspace")]
         let cpu_mask = {
             debug_assert!(cpu_num < u64::BITS);
             1u64.checked_shl(cpu_num).unwrap_or(0)
         };
-        self.domains.iter().flatten().find(|element| (element.cpus() & cpu_mask) != 0)
+        for element in &self.domains {
+            if element.as_ref().is_some_and(|element| (element.cpus() & cpu_mask) != 0) {
+                return element.as_ref();
+            }
+        }
+        None
+    }
+
+    /// Looks up the active power coefficient for the given CPU operating at the given processing
+    /// rate. Returns 0 if there is no power domain for the given CPU or if there is no active
+    /// power level that lower bounds the given processing rate.
+    #[inline]
+    pub fn lookup_active_power_coefficient(
+        &self,
+        cpu_num: u32,
+        processing_rate: ProcessingRate,
+    ) -> u64 {
+        #[expect(clippy::collapsible_if)]
+        if let Some(power_domain) = self.find_by_cpu_num(cpu_num) {
+            if let Some(power_level) =
+                power_domain.model().find_active_power_level_for_rate(processing_rate)
+            {
+                return power_level.power_coefficient_nw();
+            }
+        }
+        0
+    }
+
+    /// Looks up the power cost for the given CPU operating at the given processing rate.
+    #[inline]
+    pub fn lookup_power_cost(&self, cpu_num: u32, processing_rate: ProcessingRate) -> u64 {
+        #[expect(clippy::collapsible_if)]
+        if let Some(power_domain) = self.find_by_cpu_num(cpu_num) {
+            if let Some(power_level) =
+                power_domain.model().find_active_power_level_for_rate(processing_rate)
+            {
+                return power_level.power_cost_nw_per_rate();
+            }
+        }
+        0
+    }
+
+    /// Looks up the active power level for the given CPU operating at the given processing rate.
+    #[inline]
+    pub fn lookup_power_level(&self, cpu_num: u32, processing_rate: ProcessingRate) -> Option<u8> {
+        #[expect(clippy::collapsible_if)]
+        if let Some(power_domain) = self.find_by_cpu_num(cpu_num) {
+            if let Some(power_level) =
+                power_domain.model().find_active_power_level_for_rate(processing_rate)
+            {
+                return Some(power_level.level());
+            }
+        }
+        None
+    }
+
+    /// Looks up the total normalized utilization for the power domain containing `cpu_num`.
+    #[inline]
+    pub fn lookup_total_normalized_utilization(&self, cpu_num: u32) -> Utilization {
+        if let Some(power_domain) = self.find_by_cpu_num(cpu_num) {
+            return power_domain.total_normalized_utilization();
+        }
+        Utilization::from_raw(0)
+    }
+
+    /// Visits each non-empty power domain element with the given callable.
+    #[inline]
+    pub fn visit(&self, mut visitor: impl FnMut(&RefPtr<PowerDomain>)) {
+        #[expect(clippy::manual_flatten)]
+        for element in &self.domains {
+            if let Some(element) = element {
+                visitor(element);
+            }
+        }
+    }
+
+    /// Returns a const reference to the underlying power domain array.
+    #[inline]
+    pub const fn domains(&self) -> &ArrayType {
+        &self.domains
+    }
+
+    /// Returns the count of non-empty array elements.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.domains.iter().filter(|e| e.is_some()).count()
+    }
+
+    /// Returns true if all of the array elements are empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
     }
 }
 

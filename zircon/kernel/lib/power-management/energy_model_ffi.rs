@@ -4,18 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! FFI declarations for `EnergyModel`, `PowerDomain`, and `CppPowerLevelController`.
+//! FFI declarations and C entry points for `EnergyModel`, `PowerLevel`, `PowerDomain`,
+//! `PowerDomainSet`, and `CppPowerLevelController`.
 
 use core::sync::atomic::AtomicI64;
 
+use fbl::RefPtr;
 use zx_status::Status;
 use zx_types::zx_status_t;
 
 use super::energy_model::{
-    CppPowerLevelController, EnergyModel, PowerDomain, PowerLevel, PowerLevelTransition,
-    ProcessorPowerLevel, ProcessorPowerLevelTransition,
+    CppPowerLevelController, EnergyModel, PowerDomain, PowerDomainSet, PowerLevel,
+    PowerLevelTransition, ProcessorPowerLevel, ProcessorPowerLevelTransition,
 };
-use super::{ControlInterface, ProcessingRate};
+use super::{ControlInterface, ProcessingRate, Utilization};
 
 unsafe extern "C" {
     /// Recycles a `PowerDomain` instance when its last `RefPtr` reference is dropped.
@@ -355,4 +357,112 @@ pub extern "C" fn rust_energy_model_find_active_power_level_for_rate(
     model
         .find_active_power_level_for_rate(processing_rate)
         .map_or(core::ptr::null(), core::ptr::from_ref)
+}
+
+/// FFI entry point for [`PowerDomainSet::create`].
+///
+/// # Safety
+///
+/// If `domain_count > 0`, `domains` must point to a valid array of `domain_count` elements of
+/// `fbl::RefPtr<PowerDomain>` (layout-compatible with `Option<RefPtr<PowerDomain>>`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_power_domain_set_create(
+    domains: *const Option<RefPtr<PowerDomain>>,
+    domain_count: usize,
+    out_set: &mut PowerDomainSet,
+) -> zx_status_t {
+    if domains.is_null() && domain_count > 0 {
+        return Status::INVALID_ARGS.into_raw();
+    }
+    // SAFETY: If `domain_count > 0`, `domains` was checked non-null and the caller guarantees it
+    // points to `domain_count` valid `fbl::RefPtr<PowerDomain>` elements.
+    let slice = unsafe { zr::slice_from_raw_parts(domains, domain_count) };
+    Status::result_into_raw(PowerDomainSet::create(slice).map(|set| {
+        *out_set = set;
+    }))
+}
+
+/// FFI entry point for [`PowerDomainSet::create_for_test`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_create_for_test(
+    domain: &Option<RefPtr<PowerDomain>>,
+    out_set: &mut PowerDomainSet,
+) {
+    *out_set = PowerDomainSet::create_for_test(domain.as_ref());
+}
+
+/// FFI entry point for [`PowerDomainSet::find_by_domain_id`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_find_by_domain_id(
+    set: &PowerDomainSet,
+    domain_id: u32,
+) -> *mut PowerDomain {
+    set.find_by_domain_id(domain_id).map_or(core::ptr::null_mut(), |d| RefPtr::as_ptr(d).cast_mut())
+}
+
+/// FFI entry point for [`PowerDomainSet::find_by_cpu_num`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_find_by_cpu_num(
+    set: &PowerDomainSet,
+    cpu_num: u32,
+) -> *mut PowerDomain {
+    set.find_by_cpu_num(cpu_num).map_or(core::ptr::null_mut(), |d| RefPtr::as_ptr(d).cast_mut())
+}
+
+/// FFI entry point for [`PowerDomainSet::lookup_active_power_coefficient`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_lookup_active_power_coefficient(
+    set: &PowerDomainSet,
+    cpu_num: u32,
+    processing_rate: ProcessingRate,
+) -> u64 {
+    set.lookup_active_power_coefficient(cpu_num, processing_rate)
+}
+
+/// FFI entry point for [`PowerDomainSet::lookup_power_cost`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_lookup_power_cost(
+    set: &PowerDomainSet,
+    cpu_num: u32,
+    processing_rate: ProcessingRate,
+) -> u64 {
+    set.lookup_power_cost(cpu_num, processing_rate)
+}
+
+/// FFI entry point for [`PowerDomainSet::lookup_power_level`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_lookup_power_level(
+    set: &PowerDomainSet,
+    cpu_num: u32,
+    processing_rate: ProcessingRate,
+    out_level: &mut u8,
+) -> bool {
+    match set.lookup_power_level(cpu_num, processing_rate) {
+        Some(level) => {
+            *out_level = level;
+            true
+        }
+        None => false,
+    }
+}
+
+/// FFI entry point for [`PowerDomainSet::lookup_total_normalized_utilization`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_lookup_total_normalized_utilization(
+    set: &PowerDomainSet,
+    cpu_num: u32,
+) -> Utilization {
+    set.lookup_total_normalized_utilization(cpu_num)
+}
+
+/// FFI entry point for [`PowerDomainSet::count`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_count(set: &PowerDomainSet) -> usize {
+    set.count()
+}
+
+/// FFI entry point for [`PowerDomainSet::is_empty`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_domain_set_is_empty(set: &PowerDomainSet) -> bool {
+    set.is_empty()
 }
