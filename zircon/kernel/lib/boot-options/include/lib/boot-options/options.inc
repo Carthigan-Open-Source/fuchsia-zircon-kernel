@@ -967,8 +967,8 @@ of deadline threads, when selecting a CPU for a waking or migrating thread. A
 fair thread whose estimated demand cannot be supplied by a candidate CPU at its
 maximum processing rate is placed elsewhere when a feasible candidate exists.
 
-When disabled, only constant bandwidth demand is considered, and fair threads
-are placed by queue length alone.
+When disabled, only constant bandwidth demand and the weights of the fair
+threads already runnable on each candidate are considered.
 
 TODO(https://fxbug.dev/448195120): Remove once enabled by default.
 )""")
