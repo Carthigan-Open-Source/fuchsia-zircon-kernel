@@ -957,6 +957,21 @@ are placed by queue length alone.
 TODO(https://fxbug.dev/448195120): Remove once enabled by default.
 )""")
 
+DEFINE_OPTION("kernel.scheduler.variable-demand-migration", bool,
+              scheduler_variable_demand_migration, {false}, R"""(
+When enabled, together with kernel.scheduler.variable-demand-placement, a fair
+thread that keeps exhausting its time slice on a CPU whose capacity is saturated
+is periodically re-placed as if it demanded more than that CPU can supply at its
+maximum processing rate. If another CPU with a higher maximum processing rate
+can accommodate it, the thread migrates there. This moves CPU-bound work off
+small cores on heterogeneous systems without requiring affinity configuration.
+
+Has no effect on systems with a single power domain, or when
+kernel.scheduler.variable-demand-placement is disabled.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+)""")
+
 DEFINE_OPTION("kernel.ubsan.action", CheckFailAction, ubsan_action, {CheckFailAction::kPanic}, R"""(
 When the kernel is instrumented with UndefinedBehaviorSanitizer, problems
 it detects are reported on the serial console.  These can be fatal or not.

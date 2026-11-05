@@ -608,6 +608,36 @@ pub fn variable_demand_placement_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_variable_demand_placement
 }
 
+/// Returns true if fair threads that saturate a CPU's capacity are periodically re-placed
+/// on CPUs with a higher maximum processing rate. Requires variable demand placement.
+#[inline]
+pub fn variable_demand_migration_enabled() -> bool {
+    variable_demand_placement_enabled()
+        && boot_options::BootOptions::get().scheduler_variable_demand_migration
+}
+
+/// Minimum interval between evaluations of a thread for demand-driven migration. Bounds
+/// re-placement churn for a thread that remains CPU-bound, independent of how long its time
+/// slices happen to be on the CPU it is on.
+const DEMAND_MIGRATION_EVAL_INTERVAL: SchedDuration = sched_ms(100);
+
+/// Upper bound (exclusive) on the per-evaluation jitter added to
+/// `DEMAND_MIGRATION_EVAL_INTERVAL`, in milliseconds. Threads that started together would
+/// otherwise re-evaluate in lockstep and race for the same idle CPU.
+const DEMAND_MIGRATION_EVAL_JITTER_MS: i64 = 64;
+
+/// Amount by which the placement demand of a thread pending demand-driven migration exceeds
+/// the maximum processing rate of the CPU it saturated (2^-6, about 1.6%). Any CPU with a
+/// maximum rate no greater than that CPU's is thereby infeasible for the thread, while a larger
+/// CPU with headroom is not. The margin must exceed the truncation error of
+/// `K_RECIPROCAL_DEFAULT_FAIR_PERIOD` (about 0.35%), since the floor is stored as an expected
+/// runtime and converted back to a utilization by `ThreadDemand::variable_utilization`.
+const DEMAND_MIGRATION_EPSILON: SchedUtilization = SchedUtilization::from_raw(1 << 25);
+
+/// A CPU is considered saturated when its total demand is at least its maximum processing
+/// rate less this fraction of that rate (expressed as a right shift, i.e. 1/16).
+const DEMAND_MIGRATION_SATURATION_MARGIN_SHIFT: u32 = 4;
+
 /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
 /// normalized busy time elapsed since the last relevant state change.
 pub fn get_projected_cpu_stats(cpu_num: CpuNum) -> CpuStats {
@@ -1459,6 +1489,19 @@ pub struct SchedulerState {
     /// The scheduling state of the thread.
     pub state: ThreadState,
 
+    /// Set when the thread was removed from its CPU for demand-driven migration (see
+    /// `Scheduler::should_migrate_for_demand`) and has not yet been placed. While set, CPU
+    /// selection treats the thread as demanding more than its last CPU can supply at its maximum
+    /// processing rate. Cleared on insertion into a run queue. Guarded by the thread's lock.
+    pub demand_migration_pending: bool,
+
+    /// The CPU `Scheduler::should_migrate_for_demand` found room on when it set
+    /// `demand_migration_pending`. CPU selection starts its search there so that, if it is still
+    /// feasible, the thread lands on it rather than on whichever CPU the generic search from the
+    /// last CPU reaches first. Valid only while `demand_migration_pending` is set. Guarded by the
+    /// thread's lock.
+    pub demand_migration_target: u8,
+
     pub base_profile: BaseProfile,
     pub inherited_profile_values: InheritedProfileValues,
     pub effective_profile: EffectiveProfile,
@@ -1511,6 +1554,11 @@ pub struct SchedulerState {
     /// The set of CPUs the thread should run on if possible. The thread may be
     /// assigned to CPUs outside of this set if necessary.
     pub soft_affinity: CpuMask,
+
+    /// Earliest time at which the thread is next evaluated for demand-driven migration (see
+    /// `Scheduler::should_migrate_for_demand`). Guarded by the thread's lock together with the
+    /// owning scheduler's `queue_lock_`.
+    pub demand_migration_next_eval_time: SchedTime,
 }
 
 /// Internal weight values greater than or equal to zero indicate a fair
@@ -1691,6 +1739,8 @@ impl SchedulerState {
                 min_weight: SchedWeight::from_raw(0),
             },
             state: ThreadState::Initial,
+            demand_migration_pending: false,
+            demand_migration_target: 0,
             base_profile,
             inherited_profile_values: InheritedProfileValues {
                 total_weight: SchedWeight::from_raw(0),
@@ -1711,6 +1761,7 @@ impl SchedulerState {
             last_cpu: INVALID_CPU,
             hard_affinity: CPU_MASK_ALL,
             soft_affinity: CPU_MASK_ALL,
+            demand_migration_next_eval_time: SchedTime::from_raw(0),
         }
     }
 
@@ -2202,13 +2253,15 @@ zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 24);
 zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 28);
 
 // SchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerState>() == 224);
+zr::static_assert!(core::mem::size_of::<SchedulerState>() == 232);
 zr::static_assert!(core::mem::align_of::<SchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, start_time) == 0);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, finish_time) == 8);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, activation_count) == 16);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, subtree_invariants) == 24);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, state) == 40);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_pending) == 41);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_target) == 42);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, base_profile) == 48);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, inherited_profile_values) == 80);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, effective_profile) == 112);
@@ -2224,6 +2277,7 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, curr_cpu) == 208);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, last_cpu) == 212);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 216);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 220);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 224);
 
 // SchedulerQueueState layout assertions
 zr::static_assert!(core::mem::size_of::<SchedulerQueueState>() == 40);
@@ -4098,6 +4152,42 @@ impl Scheduler {
                 // Insertion can happen from a different CPU. Set the thread's current
                 // CPU to the one this scheduler instance services.
                 (*state_ptr).curr_cpu = self.this_cpu();
+                // Any pending demand-driven migration is resolved by this placement. The thread
+                // saturated its previous CPU, so its demand is known to be at least that CPU's
+                // maximum rate even though its estimate (bounded by what that CPU supplied)
+                // reads lower. Raise the estimate to that bound so the thread is not immediately
+                // stolen back by an idle CPU of the class it just left (see `steal_work`), and so
+                // the new CPU's demand reflects it until the next sample.
+                if (*state_ptr).demand_migration_pending {
+                    (*state_ptr).demand_migration_pending = false;
+                    if (*state_ptr).effective_profile.is_fair()
+                        && (*state_ptr).last_cpu != INVALID_CPU
+                    {
+                        let last_cpu_max_rate = SchedProcessingRate::from_raw(
+                            (*(*cpp_scheduler_get((*state_ptr).last_cpu)).state.get())
+                                .exported_max_processing_rate
+                                .load(),
+                        );
+                        let this_cpu_max_rate = SchedProcessingRate::from_raw(
+                            (*self.state.get()).exported_max_processing_rate.load(),
+                        );
+                        // Only when the thread did move to a larger CPU: if placement fell
+                        // back to its last CPU or to a sibling of the same class (the target
+                        // filled up after the queue lock dropped), an inflated estimate would
+                        // only stop idle siblings from stealing it later.
+                        if this_cpu_max_rate > last_cpu_max_rate {
+                            let floor_runtime_ns = SchedDuration::from(
+                                ThreadDemand::migration_placement_utilization(
+                                    SchedUtilization::from_raw(0),
+                                    last_cpu_max_rate,
+                                ) * K_DEFAULT_FAIR_PERIOD,
+                            );
+                            if (*state_ptr).expected_runtime_ns < floor_runtime_ns {
+                                (*state_ptr).expected_runtime_ns = floor_runtime_ns;
+                            }
+                        }
+                    }
+                }
                 self.update_total_expected_runtime((*state_ptr).expected_runtime_ns);
 
                 if (*state_ptr).effective_profile.is_fair() {
@@ -6647,6 +6737,147 @@ impl Scheduler {
         (state.get_effective_cpu_mask(active_mask) & current_cpu_mask) == 0
     }
 
+    /// Returns true if the thread owning `state`, whose time slice is expiring on this CPU,
+    /// should be migrated because it is CPU-bound on a saturated CPU and a CPU with a higher
+    /// maximum processing rate can accommodate it. On success, marks the thread so that CPU
+    /// selection treats its demand as exceeding this CPU's maximum rate (see
+    /// `ThreadDemand::get`).
+    ///
+    /// Only fair threads are considered: deadline threads declare their demand and are placed
+    /// by it. A thread is CPU-bound when it exhausts its time slice without blocking, which is
+    /// what `timeslice_expired` indicates for a thread that is still ready. This CPU is
+    /// saturated when its total demand is within a small margin of its maximum processing
+    /// rate; the estimate of a thread that saturates a CPU cannot exceed what the CPU supplied,
+    /// so the estimate alone cannot show that the thread wants more.
+    ///
+    /// Each thread is evaluated at most once per `DEMAND_MIGRATION_EVAL_INTERVAL` to bound
+    /// re-placement churn, and only on systems with more than one power domain.
+    ///
+    /// # Safety
+    /// The caller must ensure that:
+    /// - `state` is the `SchedulerState` of a valid, non-idle `Thread` that is active on this
+    ///   scheduler.
+    /// - Both this scheduler's `queue_lock_` and that thread's lock are held exclusively.
+    unsafe fn should_migrate_for_demand(
+        &self,
+        state: *mut SchedulerState,
+        now: SchedTime,
+        timeslice_expired: bool,
+    ) -> bool {
+        if !timeslice_expired || !variable_demand_migration_enabled() {
+            return false;
+        }
+        // SAFETY: `state` belongs to a thread locked exclusively by the caller, and
+        // `queue_lock_` is held.
+        unsafe {
+            if (*state).state != ThreadState::Ready || !(*state).effective_profile.is_fair() {
+                return false;
+            }
+            if now < (*state).demand_migration_next_eval_time {
+                return false;
+            }
+            // Whether or not a target is found, wait before evaluating this thread again. Add
+            // jitter so threads that started together do not keep racing for the same CPU.
+            let jitter_ms = (now.raw_value() / 1_000_000 + (*self.state.get()).this_cpu as i64)
+                % DEMAND_MIGRATION_EVAL_JITTER_MS;
+            (*state).demand_migration_next_eval_time =
+                now + DEMAND_MIGRATION_EVAL_INTERVAL + sched_ms(jitter_ms);
+        }
+
+        // SAFETY: `queue_lock_` is held by the caller.
+        if unsafe { cpp_scheduler_get_power_domain_set_count(self) } <= 1 {
+            return false;
+        }
+
+        // Is this CPU saturated even at its maximum processing rate? Compare the total demand
+        // (which includes this thread) with the maximum rate rather than the current rate: a CPU
+        // below its maximum rate can still be ramped by power level control, and moving the
+        // thread off it before that happens only shuffles saturation around the system.
+        // SAFETY: `queue_lock_` is held by the caller.
+        let (this_cpu, rate, max_rate, total_demand) = unsafe {
+            let sched_state = self.state.get();
+            (
+                (*sched_state).this_cpu,
+                (*sched_state).power_level_control.processing_rate,
+                SchedProcessingRate::from_raw((*sched_state).exported_max_processing_rate.load()),
+                // Unclamped demand, as `CandidatePlacement::evaluate` reads it: the clamped
+                // exports include `processing_rate_limit_min`, which a boost raises to the
+                // maximum rate and would make idle CPUs look saturated.
+                SchedUtilization::from_raw((*sched_state).exported_deadline_utilization.load())
+                    + SchedUtilization::from_raw((*sched_state).exported_fair_utilization.load()),
+            )
+        };
+        let saturation_threshold = SchedUtilization::from_raw(
+            max_rate.raw_value()
+                - (max_rate.raw_value() >> DEMAND_MIGRATION_SATURATION_MARGIN_SHIFT),
+        );
+        if total_demand < saturation_threshold {
+            return false;
+        }
+
+        // The thread's placement demand will be just above this CPU's maximum rate (see
+        // `ThreadDemand::get`). Look for another permitted CPU with a higher maximum rate that
+        // can accommodate that demand right now, so that the migration is not a no-op. Skip
+        // CPUs whose demand already meets their current rate: they are saturated at their
+        // current power level, and stacking more work on them before they ramp would only move
+        // the problem. CPU selection makes the final choice; this is only a filter.
+        // SAFETY: `state` belongs to a thread locked by the caller.
+        let mut candidates = unsafe { (*state).get_effective_cpu_mask(peek_active_mask()) }
+            & !cpu_num_to_mask(this_cpu);
+        let placement_demand =
+            SchedUtilization::from_raw(max_rate.raw_value()) + DEMAND_MIGRATION_EPSILON;
+        let mut target: Option<CpuNum> = None;
+        while candidates != 0 {
+            let cpu = remove_cpu_from_mask(&mut candidates);
+            // SAFETY: `cpu` is a valid CPU number from the active mask, and the `exported_*`
+            // fields are atomic shadow values safe for lock-free cross-CPU reads.
+            let (candidate_rate, candidate_max_rate, candidate_demand) = unsafe {
+                let candidate_state = (*cpp_scheduler_get(cpu)).state.get();
+                (
+                    SchedProcessingRate::from_raw(
+                        (*candidate_state).exported_processing_rate.load(),
+                    ),
+                    SchedProcessingRate::from_raw(
+                        (*candidate_state).exported_max_processing_rate.load(),
+                    ),
+                    SchedUtilization::from_raw(
+                        (*candidate_state).exported_deadline_utilization.load(),
+                    ) + SchedUtilization::from_raw(
+                        (*candidate_state).exported_fair_utilization.load(),
+                    ),
+                )
+            };
+            if candidate_max_rate > max_rate
+                && candidate_demand < SchedUtilization::from_raw(candidate_rate.raw_value())
+                && candidate_demand + placement_demand
+                    <= SchedUtilization::from_raw(candidate_max_rate.raw_value())
+            {
+                target = Some(cpu);
+                break;
+            }
+        }
+
+        ktrace_rs::instant!(
+            "kernel:sched-demand",
+            "Thread:DemandMigration",
+            "cpu" => this_cpu,
+            "rate" => Self::round_1000(SchedUtilization::from_raw(rate.raw_value())),
+            "max_rate" => Self::round_1000(SchedUtilization::from_raw(max_rate.raw_value())),
+            "total_demand" => Self::round_1000(total_demand),
+            "target_found" => target.is_some(),
+            "target" => target.unwrap_or(INVALID_CPU),
+        );
+
+        if let Some(target_cpu) = target {
+            // SAFETY: `state` belongs to a thread locked exclusively by the caller.
+            unsafe {
+                (*state).demand_migration_pending = true;
+                (*state).demand_migration_target = target_cpu as u8;
+            }
+        }
+        target.is_some()
+    }
+
     /// Returns true if the thread owning `state` has a time slice that is
     /// adjustable under changes to the fair scheduler demand on the CPU.
     ///
@@ -6884,9 +7115,15 @@ impl Scheduler {
             }
         }
 
-        // If the current thread needs to be migrated, remove it for migration.
+        // If the current thread needs to be migrated, remove it for migration. A thread is
+        // migrated when its affinity no longer permits this CPU, or when it is CPU-bound and this
+        // CPU's capacity is saturated while a larger CPU could accommodate it.
         // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
-        let current_is_migrating = unsafe { self.needs_migration_local(current_state) };
+        let current_is_migrating = unsafe {
+            self.needs_migration_local(current_state)
+                || (!curr_is_idle
+                    && self.should_migrate_for_demand(current_state, now, timeslice_expired))
+        };
         if current_is_migrating {
             // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
             unsafe { self.remove(now, current_thread, INVALID_CPU) };
@@ -9668,14 +9905,18 @@ impl Scheduler {
                 if result.current_is_migrating {
                     let target_cpu =
                         Self::find_active_scheduler_for_thread(current_thread, |thread, target| {
+                            // The target can be this CPU: an affinity migration whose
+                            // soft-affinity targets deactivated in the meantime falls back to
+                            // hard affinity, and a demand-driven migration can find the larger
+                            // CPU it was aiming for filled up. The thread is then simply
+                            // re-inserted here and runs after the next reschedule.
                             target.insert(now, thread, Placement::Migration);
                         });
                     if target_cpu == current_cpu {
-                        // Soft-affinity target CPU(s) deactivated after `needs_migration_local`,
-                        // causing `find_active_scheduler_for_thread` to fall back to hard
-                        // affinity and re-select `self`. Skip `MIGRATE_STAGE_SAVE` since the
-                        // thread stayed on `current_cpu`, and send a self-IPI (`mp::reschedule`
-                        // masks out the local CPU) so `current_cpu` re-evaluates its run queue.
+                        // The thread stayed on `current_cpu`: skip `MIGRATE_STAGE_SAVE`, and
+                        // send a self-IPI (`mp::reschedule` masks out the local CPU) so
+                        // `current_cpu` re-evaluates its run queue after the context switch
+                        // below.
                         super::mp::reschedule_self();
                     } else {
                         cpp_thread_call_migrate_fn_locked(current_thread, MIGRATE_STAGE_SAVE);
@@ -10069,6 +10310,9 @@ struct ThreadDemand {
     /// Whether variable demand participates in this placement. Latched once per placement
     /// from the boot option so that every candidate is evaluated consistently.
     variable_demand_enabled: bool,
+    /// The CPU to start the search from instead of the last CPU, if any: the target a pending
+    /// demand-driven migration was aiming for.
+    preferred_cpu: CpuNum,
 }
 
 impl ThreadDemand {
@@ -10088,6 +10332,20 @@ impl ThreadDemand {
         core::cmp::min(utilization, K_THREAD_UTILIZATION_MAX)
     }
 
+    /// Returns the demand used to place a thread that saturated a CPU with the given maximum
+    /// processing rate: the larger of its estimate and just above that maximum rate, so that
+    /// only CPUs with a higher maximum rate and room for it are feasible.
+    fn migration_placement_utilization(
+        estimated: SchedUtilization,
+        saturated_cpu_max_rate: SchedProcessingRate,
+    ) -> SchedUtilization {
+        let floor = SchedUtilization::from_raw(saturated_cpu_max_rate.raw_value())
+            + DEMAND_MIGRATION_EPSILON;
+        // A CPU at the maximum rate (or one whose thermal cap lifted after the queue lock
+        // dropped) must not produce a demand above one CPU.
+        core::cmp::min(core::cmp::max(estimated, floor), K_THREAD_UTILIZATION_MAX)
+    }
+
     /// Returns the thread demand parameters for the given thread and unblock type.
     /// When the unblock type is synchronous, values from the current thread are
     /// also considered.
@@ -10100,19 +10358,43 @@ impl ThreadDemand {
         let woken_state = unsafe { &*cpp_thread_get_scheduler_state(woken_thread.cast_mut()) };
         let woken_thread_finish_time = woken_state.finish_time;
         let variable_demand_enabled = variable_demand_placement_enabled();
+        let mut preferred_cpu = INVALID_CPU;
         let (woken_utilization, woken_variable_utilization) = if woken_state
             .effective_profile
             .is_deadline()
         {
             (woken_state.effective_profile.deadline().utilization, SchedUtilization::from_raw(0))
         } else {
-            (
-                SchedUtilization::from_raw(0),
-                Self::variable_utilization(
-                    woken_state.expected_runtime_ns,
-                    variable_demand_enabled,
-                ),
-            )
+            let estimated = Self::variable_utilization(
+                woken_state.expected_runtime_ns,
+                variable_demand_enabled,
+            );
+            // A thread removed from its CPU for demand-driven migration saturated that CPU, so
+            // its demand is at least what that CPU could supply at its maximum rate, and the
+            // estimate (which cannot exceed what the CPU actually supplied) under-reads it.
+            // Place it as demanding slightly more than that maximum rate so that only CPUs with
+            // a higher maximum rate, and room for it, are feasible.
+            let pending = variable_demand_enabled
+                && woken_state.demand_migration_pending
+                && woken_state.last_cpu != INVALID_CPU;
+            if pending {
+                preferred_cpu = woken_state.demand_migration_target as CpuNum;
+                // SAFETY: `last_cpu` is a valid CPU number, and `exported_max_processing_rate`
+                // is an atomic shadow value safe for lock-free cross-CPU reads.
+                let last_cpu_max_rate = unsafe {
+                    SchedProcessingRate::from_raw(
+                        (*(*cpp_scheduler_get(woken_state.last_cpu)).state.get())
+                            .exported_max_processing_rate
+                            .load(),
+                    )
+                };
+                (
+                    SchedUtilization::from_raw(0),
+                    Self::migration_placement_utilization(estimated, last_cpu_max_rate),
+                )
+            } else {
+                (SchedUtilization::from_raw(0), estimated)
+            }
         };
 
         // Bandwidth demand is based only on the woken thread for the normal
@@ -10128,6 +10410,7 @@ impl ThreadDemand {
                 current_thread_cpu: INVALID_CPU,
                 is_fair: woken_state.effective_profile.is_fair(),
                 variable_demand_enabled,
+                preferred_cpu,
             };
             local_ktrace_instant!(
                 QUEUE,
@@ -10196,6 +10479,7 @@ impl ThreadDemand {
             current_thread_cpu,
             is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
             variable_demand_enabled,
+            preferred_cpu,
         };
         local_ktrace_instant!(
             QUEUE,
@@ -10253,6 +10537,8 @@ impl ThreadDemand {
     fn initial_cpu(&self) -> CpuNum {
         if self.current_thread_cpu != INVALID_CPU {
             self.current_thread_cpu
+        } else if self.preferred_cpu != INVALID_CPU {
+            self.preferred_cpu
         } else {
             self.woken_thread_last_cpu
         }
@@ -10942,8 +11228,10 @@ impl Scheduler {
             unsafe { panic_no_available_cpu(thread, hard_affinity, soft_affinity, active_mask) };
         }
 
+        // Locality is relative to the CPU the thread last ran on, not to where the search
+        // started (which is the migration target during a demand-driven migration).
         let is_local = if unblock_type == UnblockType::Normal {
-            last_cpu == target_queue.cpu
+            demand.woken_thread_last_cpu == target_queue.cpu
         } else {
             demand.current_thread_cpu == target_queue.cpu
         };
@@ -10951,7 +11239,7 @@ impl Scheduler {
 
         ktrace_rs::end_scope!(
             trace,
-            "last_cpu" => last_cpu,
+            "last_cpu" => demand.woken_thread_last_cpu,
             "target_cpu" => target_queue.cpu,
         );
 
@@ -10976,6 +11264,11 @@ impl Scheduler {
         let current_cpu = unsafe { self.this_cpu() };
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
         let active_cpu_mask = peek_active_mask();
+        let variable_demand_enabled = variable_demand_placement_enabled();
+        // SAFETY: `exported_max_processing_rate` is an atomic shadow value.
+        let max_processing_rate = SchedProcessingRate::from_raw(unsafe {
+            (*self.state.get()).exported_max_processing_rate.load()
+        });
 
         // SAFETY: `current_cpu` is valid and the CPU search set is initialized during boot.
         let (count, entries_ptr) = unsafe {
@@ -11164,10 +11457,25 @@ impl Scheduler {
                 };
 
                 // Returns true if the given thread in the run queue meets the criteria to
-                // run on this CPU.
+                // run on this CPU. When variable demand placement is enabled, a fair thread
+                // whose estimated demand exceeds what this CPU can supply at its maximum rate
+                // is left where it is: it is better off sharing a larger CPU than owning this
+                // one, and stealing it would undo a placement or demand-driven migration that
+                // put it there. This mirrors the deadline predicate above.
                 let fair_predicate = |thread: *mut Thread| -> bool {
+                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held,
+                    // so `expected_runtime_ns` is stable; project it via raw pointer since
+                    // `thread`'s lock is not held.
+                    let fits = !variable_demand_enabled
+                        || unsafe {
+                            let state_ptr = cpp_thread_get_scheduler_state(thread);
+                            ThreadDemand::variable_utilization(
+                                (*state_ptr).expected_runtime_ns,
+                                true,
+                            ) <= SchedUtilization::from_raw(max_processing_rate.raw_value())
+                        };
                     // SAFETY: `thread` is valid and `scheduler`'s `queue_lock_` is held.
-                    check_affinity(thread) && !unsafe { cpp_thread_has_migrate_fn(thread) }
+                    check_affinity(thread) && fits && !unsafe { cpp_thread_has_migrate_fn(thread) }
                 };
 
                 // Attempt to find a critical deadline thread that can run on this CPU.
@@ -14050,6 +14358,7 @@ mod tests {
             current_thread_cpu: INVALID_CPU,
             is_fair: true,
             variable_demand_enabled,
+            preferred_cpu: INVALID_CPU,
         }
     }
 
@@ -14157,6 +14466,83 @@ mod tests {
         // still applies: a 100 us queue does not justify leaving the cluster.
         let little_idle = candidate(1, 0, sched_us(10), ONE * 4 / 10, ONE / 10);
         unittest::expect_false!(little_idle.is_better_than(&big_busy, &demand));
+    }
+
+    /// Verifies a thread pending demand-driven migration is infeasible on its saturated CPU's class.
+    #[test]
+    fn test_candidate_placement_demand_migration_prefers_larger_cpu() {
+        // A thread saturating a little core (max rate 0.4) reads as 0.4 demand; after being
+        // marked for demand-driven migration it is placed as demanding just over 0.4.
+        let little_max = SchedProcessingRate::from_raw(ONE * 4 / 10);
+        let placed = ThreadDemand::migration_placement_utilization(
+            SchedUtilization::from_raw(ONE * 4 / 10),
+            little_max,
+        );
+        unittest::expect_true!(placed.raw_value() > little_max.raw_value());
+        unittest::expect_true!(placed.raw_value() < ONE / 2);
+        // A larger estimate is not reduced.
+        unittest::expect_eq!(
+            ThreadDemand::migration_placement_utilization(
+                SchedUtilization::from_raw(ONE),
+                little_max
+            )
+            .raw_value(),
+            ONE
+        );
+
+        let demand = fair_demand(placed.raw_value(), true);
+
+        // Every little core, idle or not, is infeasible; an idle big core is not.
+        let little_idle = candidate(0, 0, sched_us(0), ONE * 4 / 10, placed.raw_value());
+        let other_little = candidate(1, 0, sched_us(0), ONE * 4 / 10, placed.raw_value());
+        let big_idle = candidate(7, 2, sched_us(0), ONE, placed.raw_value());
+        unittest::expect_false!(little_idle.is_admissible());
+        unittest::expect_false!(other_little.is_admissible());
+        unittest::expect_true!(big_idle.is_admissible());
+        unittest::expect_true!(big_idle.is_better_than(&little_idle, &demand));
+        unittest::expect_false!(other_little.is_better_than(&little_idle, &demand));
+        unittest::expect_false!(little_idle.is_better_than(&big_idle, &demand));
+
+        // A big core already running 0.7 cannot take it either. Both candidates then have a
+        // shortfall and the smaller one wins: the little core is over by only the epsilon,
+        // the big core by ~0.1, so the thread stays on the little core. This is why
+        // `should_migrate_for_demand` only marks a thread when a larger CPU has room.
+        let big_busy = candidate(7, 2, sched_us(0), ONE, ONE * 7 / 10 + placed.raw_value());
+        unittest::expect_false!(big_busy.is_admissible());
+        unittest::expect_true!(little_idle.is_better_than(&big_busy, &demand));
+    }
+
+    /// Verifies a pending demand-driven migration starts the CPU search at its chosen target.
+    #[test]
+    fn test_thread_demand_initial_cpu_prefers_migration_target() {
+        let mut demand = fair_demand(ONE / 4, true);
+        demand.woken_thread_last_cpu = 1;
+        unittest::expect_eq!(demand.initial_cpu(), 1);
+
+        demand.preferred_cpu = 5;
+        unittest::expect_eq!(demand.initial_cpu(), 5);
+
+        // A synchronous wakeup still starts at the current thread's CPU.
+        demand.current_thread_cpu = 3;
+        unittest::expect_eq!(demand.initial_cpu(), 3);
+    }
+
+    /// Verifies the demand floor a migrated thread carries keeps it out of its old CPU class.
+    #[test]
+    fn test_migration_floor_exceeds_source_class_max_rate() {
+        // A thread that saturated a little core (max rate 0.4) and was placed with the
+        // migration floor has an estimate just above 0.4 of a period, so an idle little core
+        // asking "does this fit at my maximum rate?" (the steal predicate) gets no.
+        let little_max = SchedProcessingRate::from_raw(ONE * 4 / 10);
+        let floor = ThreadDemand::migration_placement_utilization(
+            SchedUtilization::from_raw(0),
+            little_max,
+        );
+        let floor_runtime = SchedDuration::from(floor * super::K_DEFAULT_FAIR_PERIOD);
+        let as_utilization = ThreadDemand::variable_utilization(floor_runtime, true);
+        unittest::expect_true!(as_utilization > SchedUtilization::from_raw(little_max.raw_value()));
+        // ...while a big core (max rate 1.0) can take it.
+        unittest::expect_true!(as_utilization <= SchedUtilization::from_raw(ONE));
     }
 
     /// Verifies fair placement ignores capacity shortfall when variable demand is disabled.
