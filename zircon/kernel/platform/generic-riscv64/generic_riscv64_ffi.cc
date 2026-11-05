@@ -21,11 +21,6 @@
 
 #include <ktl/enforce.h>
 
-// <platform/efi.h>, whose declaration needs the EFI library headers this
-// platform does not otherwise use.
-
-bool IsEfiExpected() { return rust_is_efi_expected(); }
-
 // <platform.h>
 
 void platform_early_init() { rust_platform_early_init(); }

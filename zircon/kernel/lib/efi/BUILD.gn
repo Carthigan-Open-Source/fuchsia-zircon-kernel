@@ -31,10 +31,20 @@ kernel_bindgen_crate("efi-bindings") {
   notice_year = 2026
   headers = [ "efi_bindgen.h" ]
   non_rust_deps = [ ":headers" ]
+  deps = [ "//third_party/rust_crates:zerocopy" ]
 
   type_allowlist = [
+    "efi_boot_services",
     "efi_guid",
+    "efi_memory_attributes_table_header",
+    "efi_memory_descriptor",
+    "efi_memory_type",
+    "efi_runtime_services",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
     "efi_status",
+    "efi_system_table",
+    "efi_time",
   ]
   var_allowlist = [
     "EFI_VARIABLE_.*",
@@ -42,13 +52,31 @@ kernel_bindgen_crate("efi-bindings") {
     "kEfi.*",
   ]
 
+  # Reachable from efi_system_table but never dereferenced by the kernel.
+  opaque_types = [
+    "efi_boot_services",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
+  ]
+
   std_derives = [
+    "default",
     "eq",
     "partialeq",
   ]
 
+  no_debug_types = [ "efi_runtime_services" ]
+
+  additional_bindgen_flags = [
+    "--with-derive-custom-struct=efi_memory_(descriptor|attributes_table_header)=zerocopy::FromBytes,zerocopy::KnownLayout,zerocopy::Immutable",
+
+    # Function pointers are not meaningfully comparable.
+    "--no-partialeq=efi_runtime_services",
+  ]
+
   expect_lints = [
     "non_camel_case_types",
+    "non_snake_case",
     "non_upper_case_globals",
   ]
 

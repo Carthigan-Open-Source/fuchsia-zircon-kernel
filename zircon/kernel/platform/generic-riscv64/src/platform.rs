@@ -100,8 +100,8 @@ static HALTED: AtomicBool = AtomicBool::new(false);
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 
 /// Whether EFI services are expected on this platform.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_is_efi_expected() -> bool {
+#[unsafe(export_name = "IsEfiExpected")]
+pub extern "C" fn is_efi_expected() -> bool {
     false
 }
 

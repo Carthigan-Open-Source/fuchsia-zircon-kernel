@@ -423,6 +423,45 @@ where
 /// `Peekable` yields the exact same items in the exact same order as the underlying iterator.
 unsafe impl<I> NormalizedRangeIterator for Peekable<I> where I: NormalizedRangeIterator {}
 
+/// An iterator over a collection of ranges that the caller asserts is normalized.
+#[derive(Clone)]
+pub struct NormalizedRangeUncheckedIterator<I> {
+    iter: I,
+}
+
+impl<I> NormalizedRangeUncheckedIterator<I>
+where
+    I: Iterator<Item = Range>,
+{
+    /// Creates a normalized range iterator over `ranges` without verifying them.
+    ///
+    /// # Safety
+    ///
+    /// `ranges` must be normalized: lexicographically sorted on endpoint, mutually disjoint, and
+    /// maximally contiguous (see [`NormalizedRangeIterator`]).
+    pub unsafe fn new(ranges: impl IntoIterator<IntoIter = I>) -> Self {
+        Self { iter: ranges.into_iter() }
+    }
+}
+
+impl<I> Iterator for NormalizedRangeUncheckedIterator<I>
+where
+    I: Iterator<Item = Range>,
+{
+    type Item = Range;
+
+    fn next(&mut self) -> Option<Range> {
+        self.iter.next()
+    }
+}
+
+/// Safety: The caller of [`NormalizedRangeUncheckedIterator::new`] guarantees that the underlying
+/// ranges are normalized.
+unsafe impl<I> NormalizedRangeIterator for NormalizedRangeUncheckedIterator<I> where
+    I: Iterator<Item = Range>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::*;
@@ -712,6 +751,20 @@ mod tests {
     fn normalized_range_iterator_test_filter_map_ram() {
         let mut actual =
             testing::NormalizedRangeCheckingIterator::new(TEST_RANGES).filter_map_ram();
+        assert_eq!(actual.next(), Some(Range::new(0, 0x3000, Type::FreeRam)));
+        assert_eq!(actual.next(), Some(Range::new(0x5000, 0x2000, Type::FreeRam)));
+        assert_eq!(actual.next(), None);
+    }
+
+    // The unchecked iterator yields the ranges unmodified, so it composes like the checking one.
+    //
+    // Input:  [ Book ][ Zbi ][ Test ][Peri ]     [ Test ][Kern ]
+    // Output: [      FreeRam        ]            [   FreeRam   ]
+    #[test]
+    fn normalized_range_unchecked_iterator_test_filter_map_ram() {
+        // SAFETY: `TEST_RANGES` is sorted, disjoint, and maximally contiguous.
+        let mut actual =
+            unsafe { NormalizedRangeUncheckedIterator::new(TEST_RANGES) }.filter_map_ram();
         assert_eq!(actual.next(), Some(Range::new(0, 0x3000, Type::FreeRam)));
         assert_eq!(actual.next(), Some(Range::new(0x5000, 0x2000, Type::FreeRam)));
         assert_eq!(actual.next(), None);

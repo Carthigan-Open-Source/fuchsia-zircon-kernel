@@ -15,8 +15,6 @@ source_set("platform") {
   sources = [
     "crashlog_ffi.cc",
     "debug_ffi.cc",
-    "efi.cc",
-    "efi_ffi.cc",
     "power_ffi.cc",
     "timer_ffi.cc",
   ]
@@ -33,15 +31,12 @@ source_set("platform") {
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/efi:headers",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/instrumentation:headers",
     "//zircon/kernel/lib/jtrace:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/persistent-debuglog",
     "//zircon/kernel/lib/root_resource_filter",
     "//zircon/kernel/phys/handoff",
-    "//zircon/kernel/phys/lib/memalloc",
     "//zircon/system/ulib/affine:headers",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/ram-crashlog",
@@ -55,14 +50,10 @@ library_headers("headers") {
 
 source_set("tests") {
   testonly = true
-  sources = [
-    "efi_test.cc",
-    "suspend_tests.cc",
-  ]
+  sources = [ "suspend_tests.cc" ]
   deps = [
     ":platform",
     "//zircon/kernel/lib/debuglog",
-    "//zircon/kernel/lib/efi",
     "//zircon/kernel/lib/io",
     "//zircon/kernel/lib/unittest",
   ]
@@ -122,6 +113,7 @@ kernel_rust_mod("platform-rs") {
     "efi_bootbyte.rs",
     "efi_crashlog.rs",
     "efi_ffi.rs",
+    "efi_test.rs",
     "halt_helper.rs",
     "halt_token.rs",
     "mapped_crashlog.rs",
@@ -141,11 +133,17 @@ kernel_rust_mod("platform-rs") {
     "//src/lib/lazy_init",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
+    "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/cbuf:cbuf_rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/efi:efi-rs",
+    "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/libc:rust",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/fbl/rust:fbl",
   ]
 }

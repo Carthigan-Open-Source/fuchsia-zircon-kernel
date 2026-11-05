@@ -9,7 +9,9 @@
 
 #include <zircon/compiler.h>
 
+#include <efi/boot-services.h>
 #include <efi/runtime-services.h>
+#include <efi/system-table.h>
 #include <efi/types.h>
 #include <efi/zircon.h>
 
@@ -19,6 +21,10 @@ static const efi_status kEfiSuccess = EFI_SUCCESS;
 static const efi_status kEfiInvalidParameter =
     EFI_INVALID_PARAMETER;                             // NOLINT(bugprone-signed-bitwise)
 static const efi_status kEfiNotFound = EFI_NOT_FOUND;  // NOLINT(bugprone-signed-bitwise)
+
+static const uint64_t kEfiMemoryRuntime = EFI_MEMORY_RUNTIME;
+static const uint64_t kEfiMemoryRo = EFI_MEMORY_RO;
+static const uint64_t kEfiMemoryXp = EFI_MEMORY_XP;
 
 extern const efi_guid kEfiZirconVendorGuid;
 extern const char16_t kEfiZirconCrashlogEfivar[9];

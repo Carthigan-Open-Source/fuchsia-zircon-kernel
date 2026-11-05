@@ -19,9 +19,7 @@
 __BEGIN_CDECLS
 
 // The Rust platform's entry points, behind the C++-linkage declarations of
-// <platform.h>, <platform/efi.h>, <platform/timer.h> and <dev/init.h>.
-
-bool rust_is_efi_expected(void);
+// <platform.h>, <platform/timer.h> and <dev/init.h>.
 
 void rust_platform_early_init(void);
 void rust_platform_prevm_init(void);

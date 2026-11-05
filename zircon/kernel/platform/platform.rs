@@ -8,6 +8,8 @@ pub mod efi;
 pub mod efi_bootbyte;
 pub mod efi_crashlog;
 mod efi_ffi;
+#[cfg(ktest)]
+mod efi_test;
 pub mod halt_helper;
 pub mod halt_token;
 pub mod mapped_crashlog;

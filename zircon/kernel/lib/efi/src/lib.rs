@@ -14,7 +14,23 @@ pub use efi_bindings::{
 
 pub type EfiGuid = efi_bindings::efi_guid;
 pub type EfiStatus = efi_bindings::efi_status;
+pub type EfiMemoryAttributesTableHeader = efi_bindings::efi_memory_attributes_table_header;
+pub type EfiMemoryDescriptor = efi_bindings::efi_memory_descriptor;
+pub type EfiMemoryType = efi_bindings::efi_memory_type;
+pub type EfiRuntimeServices = efi_bindings::efi_runtime_services;
+pub type EfiSystemTable = efi_bindings::efi_system_table;
+pub type EfiTime = efi_bindings::efi_time;
 
 pub const EFI_SUCCESS: EfiStatus = efi_bindings::kEfiSuccess;
 pub const EFI_INVALID_PARAMETER: EfiStatus = efi_bindings::kEfiInvalidParameter;
 pub const EFI_NOT_FOUND: EfiStatus = efi_bindings::kEfiNotFound;
+
+pub const EFI_MEMORY_RUNTIME: u64 = efi_bindings::kEfiMemoryRuntime;
+pub const EFI_MEMORY_RO: u64 = efi_bindings::kEfiMemoryRo;
+pub const EFI_MEMORY_XP: u64 = efi_bindings::kEfiMemoryXp;
+
+pub const EFI_RUNTIME_SERVICES_CODE: EfiMemoryType =
+    efi_bindings::efi_memory_type_EfiRuntimeServicesCode;
+pub const EFI_RUNTIME_SERVICES_DATA: EfiMemoryType =
+    efi_bindings::efi_memory_type_EfiRuntimeServicesData;
+pub const EFI_MEMORY_MAPPED_IO: EfiMemoryType = efi_bindings::efi_memory_type_EfiMemoryMappedIO;
