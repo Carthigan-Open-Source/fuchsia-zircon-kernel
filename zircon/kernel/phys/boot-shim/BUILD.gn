@@ -128,6 +128,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/linux-boot-config",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/runtime:headers",
       "//zircon/system/ulib/fbl",
     ]
 
