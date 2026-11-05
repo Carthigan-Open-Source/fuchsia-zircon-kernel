@@ -134,7 +134,7 @@ if (toolchain_environment == "kernel.phys" ||
 
     deps = [
       ":address-space",
-      ":main",
+      "runtime:headers",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys/lib/memalloc",
     ]
@@ -179,8 +179,9 @@ if (toolchain_environment == "kernel.phys" ||
     ]
 
     public_deps = [
-      # "symbolize.h" has #include <phys/main.h>.
-      ":main",
+      # "symbolize.h" has #include <phys/runtime/main.h>.
+      # "symbolize.h" has #include <phys/runtime/stack.h>.
+      "runtime:headers",
 
       # "symbolize.h" has #include <phys/stdio.h>.
       ":stdio",
@@ -212,28 +213,15 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       ":boot-options",
-      ":exception",
-      ":main",
       ":stdio",
       ":uart-console",
       ":zbi-memory",
+      "runtime",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/crypto:crypto-entropy-src",
       "//zircon/system/ulib/uart",
     ]
-  }
-
-  # TODO(https://fxbug.dev/578667733): Remove once users have been updated to
-  # depend on //zircon/kernel/phys/runtime.
-  group("exception") {
-    public_deps = [ "runtime" ]
-  }
-
-  # TODO(https://fxbug.dev/578667733): Remove once users have been updated to
-  # depend on //zircon/kernel/phys/runtime.
-  group("main") {
-    public_deps = [ "runtime:headers" ]
   }
 
   source_set("address-space.header") {
@@ -252,7 +240,6 @@ if (toolchain_environment == "kernel.phys" ||
     ]
 
     public_deps = [
-      ":main",
       "runtime:headers",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
@@ -348,8 +335,8 @@ if (toolchain_environment == "kernel.phys" ||
     sources = [ "boot-options.cc" ]
 
     public_deps = [
-      # boot-options.h has #include "main.h"
-      ":main",
+      # boot-options.h has #include <phys/runtime/early-boot.h>
+      "runtime:headers",
       "//zircon/kernel/lib/ktl",
     ]
 
@@ -380,7 +367,7 @@ if (toolchain_environment == "kernel.phys" ||
       sources = [ "allocation.cc" ]
       deps = [
         ":address-space.header",
-        ":main",
+        "runtime:headers",
         "//zircon/kernel/phys/lib/memalloc",
       ]
     }
@@ -459,8 +446,8 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":address-space",
       ":allocation-init",
-      ":main",
       ":symbolize",
+      "runtime:headers",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",
@@ -484,8 +471,8 @@ if (toolchain_environment == "kernel.phys" ||
     public = [ "include/phys/boot-zbi.h" ]
     public_deps = [
       ":allocation",
-      ":main",
       ":stdio",
+      "runtime:headers",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/ktl",
@@ -628,7 +615,7 @@ if (toolchain_environment == "kernel.phys" ||
     if (is_ubsan) {
       sources = [ "ubsan-runtime.cc" ]
       deps = [
-        ":main",
+        "runtime:headers",
         "//src/lib/ubsan-custom:handlers",
         "//zircon/kernel/lib/boot-options",
         "//zircon/kernel/lib/ktl",
@@ -672,14 +659,5 @@ group("boot_tests") {
     foreach(cpu, standard_fuchsia_cpus) {
       deps += [ "test:$cpu" ]
     }
-  }
-}
-
-if (is_kernel) {
-  # TODO(https://fxbug.dev/578667733): Remove once users outside of fuchsia.git
-  # have been updated to depend on //zircon/kernel/phys/runtime.
-  group("arch-phys-info") {
-    visibility = [ "//vendor/google/*" ]
-    public_deps = [ "runtime:headers" ]
   }
 }

@@ -27,8 +27,8 @@
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
-#include <phys/main.h>
 #include <phys/new.h>
+#include <phys/runtime/main.h>
 #include <phys/stdio.h>
 #include <phys/symbolize.h>
 #include <phys/uart.h>

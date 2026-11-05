@@ -71,8 +71,8 @@ if (have_devicetree) {
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation-init",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:symbolize",
+      "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/fbl",
     ]
   }
@@ -91,9 +91,9 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation",
       "//zircon/kernel/phys:boot-zbi",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys:zbi-memory",
+      "//zircon/kernel/phys/runtime",
     ]
   }
 
@@ -119,7 +119,6 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys:allocation-init",
       "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys:boot-zbi",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:new",
       "//zircon/kernel/phys:stdio",
       "//zircon/kernel/phys:symbolize",

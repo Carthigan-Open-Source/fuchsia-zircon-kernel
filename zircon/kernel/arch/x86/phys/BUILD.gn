@@ -26,11 +26,11 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/acpi_lite",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation-init",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys:uart-console",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/runtime:headers",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/hwreg",
       "//zircon/system/ulib/pretty",
@@ -78,9 +78,9 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/runtime:headers",
       "//zircon/system/ulib/zircon-internal",
     ]
     public_deps = [
@@ -107,9 +107,9 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/phys:address-space.header",
       "//zircon/kernel/phys:allocation",
-      "//zircon/kernel/phys:main",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/runtime:headers",
     ]
     include_dirs = [ "//." ]
   }

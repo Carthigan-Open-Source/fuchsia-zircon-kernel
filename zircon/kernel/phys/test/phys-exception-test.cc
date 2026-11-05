@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <zircon/assert.h>
 
-#include <phys/exception.h>
+#include <phys/runtime/exception.h>
 #include <phys/symbolize.h>
 
 #ifdef __aarch64__

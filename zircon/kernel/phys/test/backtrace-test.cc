@@ -11,7 +11,7 @@
 #include <zircon/assert.h>
 
 #include <ktl/iterator.h>
-#include <phys/stack.h>
+#include <phys/runtime/stack.h>
 #include <phys/symbolize.h>
 
 #include "test-main.h"

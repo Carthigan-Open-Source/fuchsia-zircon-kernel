@@ -10,7 +10,7 @@
 
 #include <ktl/utility.h>
 #include <phys/boot-options.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/uart-console.h>
 
 #include "test-main.h"

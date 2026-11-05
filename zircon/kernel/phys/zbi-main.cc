@@ -10,8 +10,8 @@
 
 #include <ktl/utility.h>
 #include <phys/boot-options.h>
-#include <phys/early-boot.h>
-#include <phys/main.h>
+#include <phys/runtime/early-boot.h>
+#include <phys/runtime/main.h>
 #include <phys/uart-console.h>
 
 #include <ktl/enforce.h>

@@ -20,8 +20,8 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/main.h>
-#include <phys/stack.h>
+#include <phys/runtime/main.h>
+#include <phys/runtime/stack.h>
 #include <phys/stdio.h>
 
 // FileMarkupWriter{{stdout}} et al can be used with SymbolizerContext et al.

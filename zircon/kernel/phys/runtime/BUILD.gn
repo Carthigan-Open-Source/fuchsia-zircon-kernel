@@ -18,13 +18,6 @@ library_headers("headers") {
     "phys/runtime/info.h",
     "phys/runtime/main.h",
     "phys/runtime/stack.h",
-
-    # TODO(https://fxbug.dev/578667733): Remove once users have been updated
-    # to include <phys/runtime/*.h>.
-    "phys/early-boot.h",
-    "phys/exception.h",
-    "phys/main.h",
-    "phys/stack.h",
   ]
   if (zircon_cpu == "arm64") {
     headers += [ "phys/runtime/arm64/smccc.h" ]
@@ -109,10 +102,7 @@ if (toolchain_environment == "kernel.phys" ||
         deps += [ ":riscv64-info-asm" ]
       } else if (zircon_cpu == "x86") {
         sources += [ "x86/gdt.cc" ]
-        deps += [
-          ":riscv64-info-asm",
-          "//sdk/lib/fit",
-        ]
+        deps += [ "//sdk/lib/fit" ]
       }
     }
   }

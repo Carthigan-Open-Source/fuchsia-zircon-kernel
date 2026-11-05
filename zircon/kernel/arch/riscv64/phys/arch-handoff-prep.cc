@@ -9,7 +9,7 @@
 #include <zircon/assert.h>
 
 #include <phys/handoff/handoff.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/runtime/riscv64/info.h>
 
 #include "handoff-prep.h"

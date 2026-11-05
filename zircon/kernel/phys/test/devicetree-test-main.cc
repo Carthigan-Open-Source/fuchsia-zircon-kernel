@@ -25,7 +25,7 @@
 #include <phys/allocation.h>
 #include <phys/boot-options.h>
 #include <phys/boot-shim/devicetree.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/uart-console.h>
 
 #include "test-main.h"

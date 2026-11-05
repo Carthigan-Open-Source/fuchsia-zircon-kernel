@@ -12,7 +12,7 @@
 #include <phys/address-space.h>
 #include <phys/allocation.h>
 #include <phys/boot-zbi.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/symbolize.h>
 
 // This is a trivial "no-op" ZBI-to-ZBI boot shim.  It simply treats the data

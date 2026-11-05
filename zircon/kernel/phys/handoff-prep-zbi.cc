@@ -26,7 +26,7 @@
 #include <phys/allocation.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 
 #include "handoff-entropy.h"
 #include "handoff-prep.h"

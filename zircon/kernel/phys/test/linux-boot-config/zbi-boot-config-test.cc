@@ -12,7 +12,7 @@
 
 #include "../test-main.h"
 #include "lib/zbi-format/zbi.h"
-#include "phys/main.h"
+#include "phys/runtime/main.h"
 
 #include <ktl/enforce.h>
 

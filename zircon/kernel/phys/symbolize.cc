@@ -21,9 +21,9 @@
 #include <ktl/utility.h>
 #include <ktl/variant.h>
 #include <phys/elf-image.h>
-#include <phys/exception.h>
-#include <phys/main.h>
-#include <phys/stack.h>
+#include <phys/runtime/exception.h>
+#include <phys/runtime/main.h>
+#include <phys/runtime/stack.h>
 #include <pretty/hexdump.h>
 
 #include <ktl/enforce.h>

@@ -47,9 +47,9 @@ source_set("qemu-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:boot-options",
-    "..:exception",
     "..:stdio",
     "..:uart-console",
+    "../runtime",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
@@ -70,11 +70,10 @@ source_set("devicetree-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:address-space",
-    "..:exception",
-    "..:main",
     "..:stdio",
     "..:uart",
     "../boot-shim:devicetree",
+    "../runtime",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
@@ -104,8 +103,8 @@ source_set("test-main") {
   public = [ "test-main.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
-    "..:main",
     "..:symbolize",
+    "../runtime:headers",
     "//zircon/kernel/lib/arch:headers",
   ]
 }
@@ -402,7 +401,7 @@ qemu_kernel_test("qemu-phys-exception-test") {
   sources = [ "phys-exception-test.cc" ]
   deps = [
     ":test-main",
-    "..:exception",
+    "../runtime",
     "//zircon/kernel/lib/libc",
   ]
 }

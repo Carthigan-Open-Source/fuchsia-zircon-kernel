@@ -19,7 +19,7 @@
 #include <phys/address-space.h>
 #include <phys/allocation.h>
 #include <phys/boot-zbi.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/symbolize.h>
 #include <phys/uart-console.h>
 

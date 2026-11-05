@@ -8,7 +8,7 @@
 
 #include <ktl/array.h>
 #include <ktl/string_view.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/stdio.h>
 #include <phys/uart-console.h>
 

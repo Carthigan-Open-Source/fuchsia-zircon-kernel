@@ -9,7 +9,7 @@
 #include <fbl/alloc_checker.h>
 #include <phys/address-space.h>
 #include <phys/allocation.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/symbolize.h>
 
 namespace {

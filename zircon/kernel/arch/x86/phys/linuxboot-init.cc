@@ -12,7 +12,7 @@
 #include <ktl/byte.h>
 #include <ktl/span.h>
 #include <phys/address-space.h>
-#include <phys/main.h>
+#include <phys/runtime/main.h>
 #include <phys/symbolize.h>
 
 #include "legacy-boot.h"
