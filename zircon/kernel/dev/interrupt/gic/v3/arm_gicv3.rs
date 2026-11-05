@@ -1629,11 +1629,13 @@ unsafe extern "C" {
 }
 
 extern "C" fn sgi_generic_handler(_: *mut c_void) {
-    mbx_generic_irq();
+    // SAFETY: SGI handlers execute in hard-IRQ context with interrupts and preemption disabled.
+    unsafe { mbx_generic_irq() };
 }
 
 extern "C" fn sgi_reschedule_handler(_: *mut c_void) {
-    mbx_reschedule_irq();
+    // SAFETY: SGI handlers execute in hard-IRQ context with interrupts and preemption disabled.
+    unsafe { mbx_reschedule_irq() };
 }
 
 extern "C" fn sgi_interrupt_handler(_: *mut c_void) {

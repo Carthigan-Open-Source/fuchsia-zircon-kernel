@@ -653,4 +653,17 @@ FFI_ALWAYS_INLINE int64_t cpp_lockup_get_no_heartbeat_oops_count() {
   return lockup_get_no_heartbeat_oops_count();
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_lockup_percpu_shutdown() { lockup_percpu_shutdown(); }
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_can_dump_registers_and_backtrace() {
+  return CanDumpRegistersAndBacktrace();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_dump_registers_and_backtrace_stdout(cpu_num_t cpu) {
+  return DumpRegistersAndBacktrace(cpu, stdout);
+}
+
 }  // extern "C"

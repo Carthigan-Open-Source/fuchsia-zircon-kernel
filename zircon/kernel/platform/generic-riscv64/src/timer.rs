@@ -155,10 +155,15 @@ pub extern "C" fn rust_platform_stop_timer() {
 }
 
 /// Shuts the timer of the current CPU down, ahead of taking the CPU offline.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_shutdown_timer() {
+pub fn platform_shutdown_timer() {
     debug_assert!(timer_is_initialized());
     let _ = riscv_sbi_timer_shutdown();
+}
+
+/// FFI entry point for [`platform_shutdown_timer`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_platform_shutdown_timer() {
+    platform_shutdown_timer();
 }
 
 /// Suspending the timer of the current CPU is not supported on this platform.

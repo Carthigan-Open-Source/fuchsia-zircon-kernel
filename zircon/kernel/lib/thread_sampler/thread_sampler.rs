@@ -519,10 +519,13 @@ impl ThreadSampler {
         });
 
         self.set_state(SamplingState::Running, guard.token());
-        sync_exec(MpIpiTarget::All, 0, || {
-            // SAFETY: `sync_exec` callbacks execute with interrupts disabled on the target CPU.
-            unsafe { self.schedule_marking() };
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled, and `sync_exec`
+        // callbacks execute with interrupts disabled on the target CPU.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                self.schedule_marking();
+            });
+        }
         Ok(())
     }
 
@@ -548,10 +551,13 @@ impl ThreadSampler {
         // the `MarkingsScheduled` bits. As the timer callback occurs with interrupts disabled, we
         // cancel the timers on the CPUs they trigger to serialize the cancellation with a
         // potential callback.
-        sync_exec(MpIpiTarget::All, 0, || {
-            // SAFETY: `sync_exec` callbacks execute with interrupts disabled on the target CPU.
-            unsafe { self.cancel_marking() };
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled, and `sync_exec`
+        // callbacks execute with interrupts disabled on the target CPU.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                self.cancel_marking();
+            });
+        }
 
         // Some timers may not have been able to be canceled, so we need to wait for any samples
         // that have already started to finish.
@@ -1103,9 +1109,12 @@ mod tests {
         assert_ok!(test_state.start());
 
         let before = timer_current_mono_ticks().0 as u64;
-        sync_exec(MpIpiTarget::All, 0, || {
-            write_synthetic_sample(test_state, curr_cpu_num() as u64, 1);
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                write_synthetic_sample(test_state, curr_cpu_num() as u64, 1);
+            });
+        }
         let after = timer_current_mono_ticks().0 as u64;
         assert_ok!(test_state.stop());
 
@@ -1371,9 +1380,12 @@ mod tests {
         assert_ok!(sampler.start());
 
         let before = timer_current_mono_ticks().0 as u64;
-        sync_exec(MpIpiTarget::All, 0, || {
-            write_synthetic_sample(&THREAD_SAMPLER, curr_cpu_num() as u64, 1);
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                write_synthetic_sample(&THREAD_SAMPLER, curr_cpu_num() as u64, 1);
+            });
+        }
         let after = timer_current_mono_ticks().0 as u64;
 
         const NUM_WORDS: usize = 68;

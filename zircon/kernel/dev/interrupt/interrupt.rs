@@ -199,6 +199,7 @@ mod sys {
         pub fn msi_supports_masking() -> bool;
         pub fn msi_mask_unmask(block: *const MsiBlock, msi_id: u32, mask: bool);
         pub fn msi_register_handler(block: *const MsiBlock, msi_id: u32, handler: InterruptHandler);
+        pub fn shutdown_interrupts_curr_cpu();
     }
 }
 
@@ -332,4 +333,15 @@ pub fn msi_supports_masking() -> bool {
 pub fn msi_mask_unmask(block: &MsiBlock, msi_id: u32, mask: bool) {
     // SAFETY: `block` is a valid reference to an `MsiBlock`.
     unsafe { sys::msi_mask_unmask(block, msi_id, mask) }
+}
+
+/// Shuts down the interrupt controller for the calling CPU.
+///
+/// # Safety
+///
+/// Must only be called on a CPU that is being shut down, with interrupts disabled.
+#[inline]
+pub unsafe fn shutdown_interrupts_curr_cpu() {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { sys::shutdown_interrupts_curr_cpu() }
 }

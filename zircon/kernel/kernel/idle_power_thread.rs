@@ -185,11 +185,11 @@ impl PendingPowerWorkPredicate {
 /// The result of a transition request, including the status code of the request and the current
 /// state when the request was made.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct TransitionResult {
+pub(crate) struct TransitionResult {
     /// Status code of the transition request.
-    status: Result<(), Status>,
+    pub(crate) status: Result<(), Status>,
     /// Observed state of the CPU when the transition started or completed.
-    starting_state: State,
+    pub(crate) starting_state: State,
 }
 
 /// FFI representation of [`TransitionResult`] returned across `extern "C"` boundaries.
@@ -633,7 +633,7 @@ impl IdlePowerThread {
     ///
     /// Must be called on the unplugging CPU with interrupts disabled while its target state is
     /// [`State::Offline`].
-    unsafe fn flush_and_halt(&self) -> ! {
+    pub(crate) unsafe fn flush_and_halt(&self) -> ! {
         debug_assert!(ints_disabled());
 
         // `Acquire` synchronizes with the transition request that set `target` to `Offline`.
@@ -896,7 +896,15 @@ impl IdlePowerThread {
     ///     case, the CPU's state is `Offline`.
     ///   - `{error, starting state}` if the transition completed, but querying the CPU's power
     ///     state failed with `error`. Note that in this case, the CPU's state is `Offline`.
-    fn transition_active_to_offline(&self, timeout_at: zx_instant_mono_t) -> TransitionResult {
+    /// # Safety
+    ///
+    /// `self` must be an initialized per-CPU [`IdlePowerThread`] for a non-boot CPU, and the caller
+    /// must execute in a normal thread context where blocking is permitted with no spinlocks,
+    /// `TransitionLock`, or active `ChainLockTransaction` held.
+    pub(crate) unsafe fn transition_active_to_offline(
+        &self,
+        timeout_at: zx_instant_mono_t,
+    ) -> TransitionResult {
         ksync::lock!(let guard = TransitionLock::get().lock());
         self.transition_active_to_offline_locked(
             timeout_at,
@@ -1676,13 +1684,16 @@ init::lk_init_hook!(idle_power_thread_platform, init_hook, init::LK_INIT_LEVEL_P
 ///
 /// # Safety
 ///
-/// `ipt` must reference a valid initialized per-CPU [`IdlePowerThread`].
+/// `ipt` must reference a valid initialized per-CPU [`IdlePowerThread`] for a non-boot CPU, and
+/// the caller must execute in a normal thread context where blocking is permitted with no
+/// spinlocks, `TransitionLock`, or active `ChainLockTransaction` held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_idle_power_thread_transition_active_to_offline(
     ipt: &IdlePowerThread,
     timeout_at: zx_instant_mono_t,
 ) -> IdlePowerThreadTransitionResult {
-    ipt.transition_active_to_offline(timeout_at).into()
+    // SAFETY: Caller upholds all preconditions of `IdlePowerThread::transition_active_to_offline`.
+    unsafe { ipt.transition_active_to_offline(timeout_at) }.into()
 }
 
 /// FFI trampoline for [`IdlePowerThread::transition_offline_to_active`].

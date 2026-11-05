@@ -71,13 +71,6 @@ unsafe extern "C" {
     // against C++ `struct percpu`.
     #[allow(improper_ctypes)]
     fn cpp_arch_get_curr_percpu() -> &'static PerCpu;
-    #[cfg(not(target_arch = "riscv64"))]
-    #[link_name = "arch_mp_send_ipi"]
-    fn c_arch_mp_send_ipi(
-        target: crate::kernel::mp::MpIpiTarget,
-        mask: crate::kernel::mp::cpu_mask_t,
-        ipi: crate::kernel::mp::MpIpi,
-    );
     #[cfg(target_arch = "x86_64")]
     fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
 }
@@ -458,23 +451,144 @@ pub fn set_blocking_disallowed(value: bool) {
     unsafe { cpp_arch_set_blocking_disallowed(value) }
 }
 
-/// Send inter processor interrupt, if supported.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod sys {
+    unsafe extern "C" {
+        #[cfg(target_arch = "x86_64")]
+        pub fn arch_mp_send_ipi(
+            target: crate::kernel::mp::MpIpiTarget,
+            mask: crate::kernel::types::cpu_mask_t,
+            ipi: crate::kernel::mp::MpIpi,
+        );
+        #[cfg(target_arch = "x86_64")]
+        pub fn arch_mp_reschedule(mask: crate::kernel::types::cpu_mask_t);
+        #[cfg(target_arch = "x86_64")]
+        pub fn arch_mp_cpu_hotplug(
+            cpu_id: crate::kernel::types::cpu_num_t,
+        ) -> zx_types::zx_status_t;
+        #[cfg(target_arch = "aarch64")]
+        pub fn platform_mp_prep_cpu_unplug(
+            cpu_id: crate::kernel::types::cpu_num_t,
+        ) -> zx_types::zx_status_t;
+        #[cfg(target_arch = "aarch64")]
+        pub fn platform_mp_cpu_unplug(
+            cpu_id: crate::kernel::types::cpu_num_t,
+        ) -> zx_types::zx_status_t;
+    }
+}
+
+/// Sends an inter-processor interrupt (IPI) to the specified target CPUs.
 ///
 /// Note: Calling with [`crate::kernel::mp::MpIpiTarget::AllButLocal`] requires interrupts to be
 /// disabled on the calling CPU.
 #[inline(always)]
-pub fn arch_mp_send_ipi(
+pub fn mp_send_ipi(
     target: crate::kernel::mp::MpIpiTarget,
-    mask: crate::kernel::mp::cpu_mask_t,
+    mask: crate::kernel::types::cpu_mask_t,
     ipi: crate::kernel::mp::MpIpi,
 ) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        arm64::mp::arch_mp_send_ipi(target, mask, ipi);
+    }
     #[cfg(target_arch = "riscv64")]
     {
-        riscv64::mp::arch_mp_send_ipi(target, mask, ipi)
+        riscv64::mp::arch_mp_send_ipi(target, mask, ipi);
     }
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Foreign function call into architecture-specific IPI dispatch.
-        unsafe { c_arch_mp_send_ipi(target, mask, ipi) }
+        // SAFETY: Foreign function call with value arguments.
+        unsafe { sys::arch_mp_send_ipi(target, mask, ipi) };
+    }
+}
+
+pub use mp_send_ipi as arch_mp_send_ipi;
+
+/// Reschedules tasks on the CPUs specified by `mask`.
+#[inline(always)]
+pub fn mp_reschedule(mask: crate::kernel::types::cpu_mask_t) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        arm64::mp::arch_mp_reschedule(mask);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        riscv64::mp::arch_mp_reschedule(mask);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `arch_mp_reschedule` masks `mask` to `< x86_num_cpus` before indexing
+        // `bp_percpu` / `ap_percpus`.
+        unsafe { sys::arch_mp_reschedule(mask) };
+    }
+}
+
+/// Asks the architecture layer to bring a CPU up and enter it into the scheduler.
+///
+/// # Safety
+///
+/// The caller must serialize this with every other hotplug and unplug of `cpu_id`, and `cpu_id`
+/// must be fully stopped (not still booting and not partway through halting).
+#[inline(always)]
+pub unsafe fn mp_cpu_hotplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<(), Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller upholds the serialization and stopped-CPU preconditions.
+        unsafe { arm64::mp::arch_mp_cpu_hotplug(cpu_id) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller upholds the serialization and stopped-CPU preconditions.
+        unsafe { riscv64::mp::arch_mp_cpu_hotplug(cpu_id) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller upholds the serialization and stopped-CPU preconditions.
+        Status::ok(unsafe { sys::arch_mp_cpu_hotplug(cpu_id) })
+    }
+}
+
+/// Prepares the platform for CPU unplug.
+#[inline(always)]
+pub fn platform_mp_prep_cpu_unplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<(), Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Foreign function call with value argument.
+        Status::ok(unsafe { sys::platform_mp_prep_cpu_unplug(cpu_id) })
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_mp_prep_cpu_unplug(cpu_id)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::platform::platform_mp_prep_cpu_unplug(cpu_id)
+    }
+}
+
+/// Shuts down the specified CPU at the platform level after it is no longer scheduled on.
+///
+/// # Safety
+///
+/// `cpu_id` must not be the calling CPU and must already be offline/halted and no longer scheduled
+/// on.
+#[inline(always)]
+pub unsafe fn platform_mp_cpu_unplug(
+    cpu_id: crate::kernel::types::cpu_num_t,
+) -> Result<(), Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees `cpu_id` is not the calling CPU and is already offline/halted.
+        Status::ok(unsafe { sys::platform_mp_cpu_unplug(cpu_id) })
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_mp_cpu_unplug(cpu_id)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller guarantees `cpu_id` is not the calling CPU and is already offline/halted
+        // and no longer scheduled on.
+        unsafe { crate::platform_pc::platform::platform_mp_cpu_unplug(cpu_id) }
     }
 }

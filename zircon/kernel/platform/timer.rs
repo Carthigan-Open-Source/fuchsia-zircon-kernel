@@ -507,6 +507,23 @@ pub fn platform_stop_timer() {
     unsafe { cpp_platform_stop_timer() }
 }
 
+/// Shuts down the calling CPU's platform timer.
+#[inline]
+pub fn platform_shutdown_timer() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm_generic_timer::platform_shutdown_timer();
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::timer::platform_shutdown_timer();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::timer::platform_shutdown_timer();
+    }
+}
+
 /// Platform timer tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "platform_timer")]
