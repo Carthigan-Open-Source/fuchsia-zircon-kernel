@@ -795,21 +795,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   // the derived type to know how to apply and update the memory priority.
   zx_status_t SetMemoryPriorityLocked(MemoryPriority priority) TA_REQ(lock());
 
-  enum class RangeOpType {
-    Commit,
-    Decommit,
-    MapRange,
-    Zero,
-    DontNeed,
-    AlwaysNeed,
-    Prefetch,
-  };
-
-  // Apply |op| to VMO mappings in the specified range of pages.
-  zx_status_t RangeOp(RangeOpType op, vaddr_t base, size_t len,
-                      VmAddressRegionOpChildren op_children, user_inout_ptr<void> buffer,
-                      size_t buffer_size);
-
   // Unmap a subset of the region of memory in the containing address space,
   // returning it to this region to allocate.  If a subregion is entirely in
   // the range, and op_children is Yes, that subregion is destroyed. If a subregion is partially in

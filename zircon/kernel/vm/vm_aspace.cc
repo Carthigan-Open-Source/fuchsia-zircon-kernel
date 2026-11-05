@@ -761,14 +761,6 @@ void VmAspace::DropUserPageTables() {
   arch_aspace().Unmap(base(), size() / kPageSize, ArchUnmapOptions::Enlarge);
 }
 
-bool VmAspace::IntersectsVdsoCodeLocked(vaddr_t base, size_t size) const {
-  if (vdso_code_mapping_) {
-    return Intersects(vdso_code_mapping_->base(), vdso_code_mapping_->size(), base, size);
-  }
-
-  return false;
-}
-
 bool VmAspace::IsHighMemoryPriority() const {
   int64_t val = high_priority_count_.load(ktl::memory_order_relaxed);
   DEBUG_ASSERT(val >= 0);

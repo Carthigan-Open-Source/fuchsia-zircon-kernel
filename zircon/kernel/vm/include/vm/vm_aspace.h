@@ -227,9 +227,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   uintptr_t vdso_base_address() const;
   uintptr_t vdso_code_address() const;
 
-  // Helper function to test for collision with vdso_code_mapping_.
-  bool IntersectsVdsoCodeLocked(vaddr_t base, size_t size) const TA_REQ(lock_);
-
   // Returns whether this aspace is currently set to be a high memory priority.
   bool IsHighMemoryPriority() const;
 

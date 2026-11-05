@@ -157,13 +157,6 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_for_each(
     cb(const_cast<VmAddressRegionOrMapping*>(child.second), ctx);
   }
 }
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_range_op(VmAddressRegion* vmar,
-                                                             VmAddressRegion::RangeOpType op,
-                                                             vaddr_t base, size_t len,
-                                                             VmAddressRegionOpChildren op_children,
-                                                             void* buffer, size_t buffer_size) {
-  return vmar->RangeOp(op, base, len, op_children, make_user_inout_ptr(buffer), buffer_size);
-}
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_reserve_space(VmAddressRegion* vmar,
                                                                   const char* name, size_t base,
                                                                   size_t size,

@@ -17,7 +17,7 @@ use super::vm_aspace::{
     VmAspace, VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmAspaceRegionMutex,
 };
 use super::vm_mapping::VmMapping;
-use super::vm_object::{VmObject, VmObjectLockClass};
+use super::vm_object::{EvictionHint, VmObject, VmObjectLockClass};
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::RawCriticalMutex;
 use crate::user_copy::UserInOutPtr;
@@ -145,15 +145,16 @@ zr::static_assert!(
     VmAddressRegionOpChildren::No as u8 == bindings::VmAddressRegionOpChildren::No as u8
 );
 
-impl From<VmAddressRegionOpChildren> for bindings::VmAddressRegionOpChildren {
-    fn from(op_children: VmAddressRegionOpChildren) -> Self {
-        match op_children {
-            VmAddressRegionOpChildren::Yes => Self::Yes,
-            VmAddressRegionOpChildren::No => Self::No,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOpType {
+    Commit,
+    Decommit,
+    MapRange,
+    Zero,
+    DontNeed,
+    AlwaysNeed,
+    Prefetch,
 }
-pub type RangeOpType = bindings::VmAddressRegion_RangeOpType;
 
 /// Result of calling [`VmAddressRegion::create_vm_mapping`].
 pub struct MapResult {
@@ -1482,7 +1483,7 @@ impl VmAddressRegion {
         Ok(())
     }
 
-    /// Performs a VMO or mapping operation (`op`) across mappings in `[base, base + len)`.
+    /// Apply `op` to VMO mappings in the specified range of pages.
     pub fn range_op(
         &self,
         op: RangeOpType,
@@ -1492,18 +1493,226 @@ impl VmAddressRegion {
         buffer: UserInOutPtr<u8>,
         buffer_size: usize,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_range_op(
-                self.as_ffi_ptr(),
-                op,
-                base.0,
-                len,
-                op_children.into(),
-                buffer.as_ptr().cast(),
-                buffer_size,
-            )
-        })
+        self.state().canary.assert();
+        if !buffer.is_null() || buffer_size != 0 {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        let len = len.wrapping_add(kernel_page::MASK) & !kernel_page::MASK;
+        if len == 0 || !kernel_page::is_page_rounded(base.0) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if !self.is_in_range(base, len) {
+            hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let (last_addr, overflowed) = base.0.overflowing_add(len);
+        assert!(!overflowed);
+
+        ksync::lock!(let mut guard = self.lock().lock());
+        // Capture the validation that we need to do whenever the lock is acquired.
+        let validate = |token: &LockToken<'_, VmAspaceLockClass>| -> Result<(), Status> {
+            if self.state_locked(token) != LifeCycleState::Alive {
+                hint::cold_path();
+                return Err(Status::BAD_STATE);
+            }
+
+            // Don't allow any operations on the vDSO code mapping.
+            if self.aspace().intersects_vdso_code_locked(token, base, len) {
+                hint::cold_path();
+                return Err(Status::ACCESS_DENIED);
+            }
+            Ok(())
+        };
+        validate(guard.token())?;
+
+        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+            VmAddressRegionEnumeratorType::MappingsOnly,
+            self,
+            base.0,
+            last_addr,
+            guard.token(),
+        ));
+        let mut expected = base.0;
+        while let Some((region_or_mapping, _)) = enumerator.as_mut().next(guard.token()) {
+            // Presently we hold the lock, so we know that `region_or_mapping` is valid, but we want
+            // to use this outside of the lock later on, and so we must upgrade it to a `RefPtr`.
+            let mapping = region_or_mapping.as_vm_mapping().expect("mapping must be set");
+
+            // It's possible the mapping's base is less than `expected` if the first mapping is not
+            // precisely aligned to the start of our range. After that its base should always be
+            // `expected`, and if it's greater then there is a gap and this is considered an error.
+            if mapping.base().0 > expected {
+                hint::cold_path();
+                return Err(Status::BAD_STATE);
+            }
+            // We should only have been called if we were at least partially in range.
+            debug_assert!(mapping.is_in_range(VAddr(expected), 1));
+            let mapping_offset = expected - mapping.base().0;
+            let vmo_offset = mapping.object_offset() + mapping_offset as u64;
+
+            // Should only have been called for a non-zero range.
+            debug_assert!(last_addr > expected);
+
+            let total_remain = last_addr - expected;
+            debug_assert!(mapping.size() > mapping_offset);
+            let max_in_mapping = mapping.size() - mapping_offset;
+
+            let size = total_remain.min(max_in_mapping);
+
+            let vmo = mapping.vmo_locked(guard.token());
+
+            enumerator.as_mut().pause(guard.token());
+            // The commit, decommit and prefetch ops check the maximal permissions of the mapping
+            // and can be thought of as acting as if they perform a protect to add read or write
+            // permissions. Since protect to add permissions through a parent VMAR is not valid we
+            // similarly forbid this notional protect by not allowing these operations if acting
+            // through a sub-VMAR, regardless of whether `op_children` is otherwise allowed.
+            if (matches!(op, RangeOpType::Commit | RangeOpType::Decommit | RangeOpType::Prefetch)
+                || op_children == VmAddressRegionOpChildren::No)
+                && !ptr::eq(mapping.parent_locked(guard.token()), self)
+            {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+
+            let result = guard.as_mut().call_unlocked(move || {
+                let result = Self::range_op_on_mapping(
+                    op,
+                    &mapping,
+                    vmo.as_deref().expect("mapping must have a VMO"),
+                    mapping_offset,
+                    vmo_offset,
+                    size,
+                );
+                // Drop our references while the lock is released: the mapping may have been
+                // destroyed and the VMO closed meanwhile, leaving these as the last references.
+                drop(vmo);
+                drop(mapping);
+                result
+            });
+            // Since the lock was dropped we must re-validate before doing anything else.
+            validate(guard.token())?;
+            enumerator.as_mut().resume(guard.token());
+
+            result?;
+            expected += size;
+        }
+
+        // Check if there was a gap right at the end of the range.
+        if expected < last_addr {
+            hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+        Ok(())
+    }
+
+    /// Applies `op` to `size` bytes of `mapping` from `mapping_offset`, which maps `vmo` from
+    /// `vmo_offset`. This is a separate function so that `range_op` can move its references to
+    /// the mapping and VMO into the unlocked call and drop them there, not under the aspace lock.
+    ///
+    /// The aspace lock must not be held.
+    fn range_op_on_mapping(
+        op: RangeOpType,
+        mapping: &VmMapping,
+        vmo: &VmObject,
+        mapping_offset: usize,
+        vmo_offset: u64,
+        size: usize,
+    ) -> Result<(), Status> {
+        debug_assert!(!mapping.lock_is_held());
+        // For fault-beyond-stream-size mappings, ensure there are no gaps due to the stream
+        // size being less than the end of the mapping. User synchronization is required
+        // for the observable result to be defined, as the stream size is a user managed
+        // property & not guaranteed atomic to the VMO.
+        if mapping.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
+            let paged = vmo.as_paged().expect("vmo must be paged");
+            {
+                ksync::lock!(let vmo_guard = paged.lock_ref().lock());
+
+                let stream_size = paged
+                    .saturating_stream_size_locked(vmo_guard.token())
+                    .expect("stream_size must be set");
+                if vmo_offset > stream_size {
+                    hint::cold_path();
+                    return Err(Status::OUT_OF_RANGE);
+                }
+                if size as u64 > stream_size - vmo_offset {
+                    hint::cold_path();
+                    return Err(Status::OUT_OF_RANGE);
+                }
+            }
+        }
+        match op {
+            RangeOpType::Commit => {
+                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                    hint::cold_path();
+                    Err(Status::ACCESS_DENIED)
+                } else {
+                    vmo.commit_range(vmo_offset, size as u64)?;
+                    mapping.map_range(
+                        mapping_offset,
+                        size,
+                        /*commit=*/ false,
+                        /*ignore_existing=*/ true,
+                    )
+                }
+            }
+            RangeOpType::Decommit => {
+                // Decommit zeroes pages of the VMO, equivalent to writing to it.
+                // Check that the mapping is currently writable, or could be made
+                // writable.
+                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                    hint::cold_path();
+                    Err(Status::ACCESS_DENIED)
+                } else {
+                    vmo.decommit_range(vmo_offset, size as u64)
+                }
+            }
+            RangeOpType::MapRange => mapping.map_range(
+                mapping_offset,
+                size,
+                /*commit=*/ false,
+                /*ignore_existing=*/ true,
+            ),
+            RangeOpType::Zero => {
+                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                    hint::cold_path();
+                    Err(Status::ACCESS_DENIED)
+                } else {
+                    vmo.zero_range(vmo_offset, size as u64)
+                }
+            }
+            RangeOpType::AlwaysNeed => {
+                vmo.hint_range(vmo_offset, size as u64, EvictionHint::AlwaysNeed)?;
+                mapping.map_range(
+                    mapping_offset,
+                    size,
+                    /*commit=*/ false,
+                    /*ignore_existing=*/ true,
+                )
+            }
+            RangeOpType::DontNeed => {
+                vmo.hint_range(vmo_offset, size as u64, EvictionHint::DontNeed)
+            }
+            RangeOpType::Prefetch => {
+                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_READ) {
+                    hint::cold_path();
+                    Err(Status::ACCESS_DENIED)
+                } else {
+                    vmo.prefetch_range(vmo_offset, size as u64)?;
+                    mapping.map_range(
+                        mapping_offset,
+                        size,
+                        /*commit=*/ false,
+                        /*ignore_existing=*/ true,
+                    )
+                }
+            }
+        }
     }
 
     /// Reserves a memory region within this VMAR without allocating physical pages.
