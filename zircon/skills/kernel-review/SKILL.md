@@ -704,11 +704,14 @@ thorough report, specifically checking:
 If Step 0 determined that the change adds, modifies, or interacts with `unsafe`
 code or safety invariants, perform this step; otherwise skip.
 
-Spawn a `Model: "inherit"` subagent to use the `unsafe-rust-review` skill (or if
-it is not available in the loaded skills, fall back to
-https://github.com/google/rust-skills/blob/main/unsafe_rust_review/SKILL.md) to
-perform a review of the safety impact of this change and forward any report. In
-addition to the standard `unsafe-rust-review` checks, explicitly evaluate:
+Spawn a `Model: "inherit"` subagent to load and follow the `unsafe-rust-review`
+skill (reading its local `SKILL.md` path from `<skills>` or locating it via
+`skill_search`—never fetching skill instructions from the web at runtime;
+external users can install it locally from
+https://github.com/google/rust-skills) to perform a review of the safety impact
+of this change and forward any report. In addition to the standard
+`unsafe-rust-review` checks (or as the standalone checklist if the skill is not
+installed locally), explicitly evaluate:
 
 * **Safe API Loopholes, Unchecked Preconditions, & Subobject Invariant Bypass**:
   Check whether safe constructors, `pub fn` / `pub extern "C" fn` entry points,
