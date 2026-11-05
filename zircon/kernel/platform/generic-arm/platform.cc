@@ -608,6 +608,11 @@ void topology_init() {
   const bool cpu_id_is_thread_id = __arm_rsr64("mpidr_el1") & (1 << 24);
   printf("topology_init: MPIDR_EL1.MT=%d\n", cpu_id_is_thread_id);
 
+  // TODO(eieio): Determine automatically or provide a way to specify in the
+  // ZBI. The current value matches the depth of the first significant cache
+  // above.
+  constexpr CpuDistanceMap::Distance kDistanceThreshold = 2u;
+
   // This platform initializes the topology earlier than this standard hook.
   // Setup the CPU distance map with the already initialized topology.
   const auto processor_count =
@@ -637,24 +642,43 @@ void topology_init() {
         from_node->entity.processor.architecture_info.arm64;
     const zbi_topology_arm64_info_t& to_info = to_node->entity.processor.architecture_info.arm64;
 
-    // Return the maximum cache depth not shared when multithreaded.
-    if (cpu_id_is_thread_id) {
-      return ktl::max({1 * int{from_info.cluster_1_id != to_info.cluster_1_id},
-                       2 * int{from_info.cluster_2_id != to_info.cluster_2_id},
-                       3 * int{from_info.cluster_3_id != to_info.cluster_3_id}});
-    }
+    // Distance according to the MPIDR affinity levels: the maximum cache depth
+    // not shared when multithreaded or single threaded, respectively.
+    const int affinity_distance =
+        cpu_id_is_thread_id ? ktl::max({1 * int{from_info.cluster_1_id != to_info.cluster_1_id},
+                                        2 * int{from_info.cluster_2_id != to_info.cluster_2_id},
+                                        3 * int{from_info.cluster_3_id != to_info.cluster_3_id}})
+                            : ktl::max({1 * int{from_info.cpu_id != to_info.cpu_id},
+                                        2 * int{from_info.cluster_1_id != to_info.cluster_1_id},
+                                        3 * int{from_info.cluster_2_id != to_info.cluster_2_id},
+                                        4 * int{from_info.cluster_3_id != to_info.cluster_3_id}});
 
-    // Return the maximum cache depth not shared when single threaded.
-    return ktl::max({1 * int{from_info.cpu_id != to_info.cpu_id},
-                     2 * int{from_info.cluster_1_id != to_info.cluster_1_id},
-                     3 * int{from_info.cluster_2_id != to_info.cluster_2_id},
-                     4 * int{from_info.cluster_3_id != to_info.cluster_3_id}});
+    // The affinity levels do not necessarily reflect the clusters the firmware
+    // describes. On DynamIQ parts every core of a DSU reports the same AFF2
+    // with MT set and a distinct AFF1, which puts an entire heterogeneous SoC
+    // at affinity distance 1 and therefore into a single logical cluster, even
+    // though the devicetree cpu-map (and the ZBI topology built from it)
+    // groups the cores by cluster. Processors whose nearest cluster nodes in
+    // the topology differ are at least the first significant distance apart,
+    // so that the described clusters are never merged by auto-clustering.
+    const auto cluster_of = [](const Node* node) -> const Node* {
+      for (const Node* ancestor = node->parent; ancestor != nullptr; ancestor = ancestor->parent) {
+        if (ancestor->entity.discriminant == ZBI_TOPOLOGY_ENTITY_CLUSTER) {
+          return ancestor;
+        }
+      }
+      return nullptr;
+    };
+    const Node* from_cluster = cluster_of(from_node);
+    const Node* to_cluster = cluster_of(to_node);
+    const int cluster_distance =
+        (from_cluster != nullptr && to_cluster != nullptr && from_cluster != to_cluster)
+            ? static_cast<int>(kDistanceThreshold)
+            : 0;
+
+    return ktl::max(affinity_distance, cluster_distance);
   });
 
-  // TODO(eieio): Determine automatically or provide a way to specify in the
-  // ZBI. The current value matches the depth of the first significant cache
-  // above.
-  const CpuDistanceMap::Distance kDistanceThreshold = 2u;
   CpuDistanceMap::Get().set_distance_threshold(kDistanceThreshold);
 
   CpuDistanceMap::Get().Dump();

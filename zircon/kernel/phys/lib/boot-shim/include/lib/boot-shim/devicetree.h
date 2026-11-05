@@ -603,6 +603,12 @@ class RiscvDevicetreePlicItem
 // the actual value of the performance class is only a representative of the relative difference
 // between difference clusters.
 //
+// On DynamIQ and similar systems, a single '/cpus/cpu-map' cluster may describe a shared DSU/cache
+// domain whose cores span multiple DVFS or capacity groups. Leaf clusters whose active cores span
+// distinct 'operating-points-v2' tables (or, when 'cpu-map' defines only a single cluster,
+// distinct 'capacity-dmips-mhz' values) are split into sibling ZBI_TOPOLOGY_ENTITY_CLUSTER nodes
+// so each performance group receives its own cluster and performance class.
+//
 // See:
 // https://www.kernel.org/doc/Documentation/devicetree/bindings/arm/cpu-capacity.txt
 // https://www.kernel.org/doc/Documentation/devicetree/bindings/cpu/cpu-topology.txt
@@ -735,6 +741,11 @@ class DevicetreeCpuTopologyItem : public DevicetreeItemBase<DevicetreeCpuTopolog
   // This MUST be called AFTER |UpdateEntryCpuLinks|.
   fit::result<ItemBase::DataZbi::Error, size_t> MarkSkippedMapEntries() const;
 
+  // Splits leaf clusters in |map_entries_| whose active cores span multiple DVFS or capacity
+  // groups into sibling clusters sharing the original cluster's parent.
+  // This MUST be called AFTER |UpdateEntryCpuLinks| and |MarkSkippedMapEntries|.
+  fit::result<ItemBase::DataZbi::Error> SplitHeterogeneousClusters();
+
   // After both |entries_| and |cpus_| have been filled this routine will fill up
   // the reference from an entry to a 'cpu' node.
   fit::result<ItemBase::DataZbi::Error> UpdateEntryCpuLinks() const;
@@ -760,6 +771,7 @@ class DevicetreeCpuTopologyItem : public DevicetreeItemBase<DevicetreeCpuTopolog
   uint32_t cluster_count_ = 0;
 
   size_t topology_node_count_ = 0;
+  std::optional<DataZbi::Error> init_error_;
 
   // Allocation is environment specific, so we delegate that to a lambda.
   mutable const Allocator* allocator_ = nullptr;
