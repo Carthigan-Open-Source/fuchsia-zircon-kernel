@@ -55,7 +55,7 @@ library_headers("headers") {
     ":*",
     "//zircon/kernel/lib/kconcurrent:*",
   ]
-  deps = [ "//sdk/lib/stdcompat" ]
+  public_deps = [ "//sdk/lib/stdcompat" ]
 }
 
 source_set("concurrent") {

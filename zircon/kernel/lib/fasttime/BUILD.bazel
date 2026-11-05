@@ -8,9 +8,8 @@
 # bazel2gn cannot handle, either annotate the rule (or attribute) here with
 # `@bazel2gn:skip` (placed on a `#` comment line immediately above it) and
 # maintain its GN definition manually above the sentinel in BUILD.gn (using
-# LINT.IfChange / LINT.ThenChange to keep them in sync), or emit the GN
-# directly with a `@bazel2gn:raw_attribute` annotation, as is done for the
-# `public_deps` of :headers below.
+# IfChange / ThenChange lint markers to keep them in sync), or emit the GN
+# directly with a `@bazel2gn:raw_attribute` annotation.
 
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
@@ -25,12 +24,9 @@ alias(
     ],
 )
 
-# In GN, library_headers() should get its header dependencies via
-# `public_deps`, and //zircon/kernel/lib/arch is the full arch library, whereas
-# the Bazel //zircon/kernel/lib/arch target only provides <lib/arch/intrin.h>.
-# So bazel2gn skips the Bazel `deps` and the GN `public_deps` are written out
-# by hand.
-# @bazel2gn:raw_attribute:public_deps = [ "//zircon/kernel/lib/arch", "//zircon/system/public", "//zircon/system/ulib/affine" ]
+# Note that //zircon/kernel/lib/arch is the full arch library in GN, whereas
+# the Bazel target with the same label only provides <lib/arch/intrin.h>. GN
+# consumers of these headers get the full library through `public_deps`.
 fx_cc_library_headers(
     name = "headers",
     hdrs = [
@@ -43,7 +39,6 @@ fx_cc_library_headers(
         "//src/starnix/kernel:__subpackages__",
         "//zircon/kernel:__subpackages__",
     ],
-    # @bazel2gn:skip
     deps = [
         "//zircon/kernel/lib/arch",
         "//zircon/system/public",
