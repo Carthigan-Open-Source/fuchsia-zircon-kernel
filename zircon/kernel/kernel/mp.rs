@@ -645,7 +645,7 @@ mod tests {
 
 /// Synchronous IPI unit tests.
 #[cfg(ktest)]
-#[unittest::suite(name = "sync_ipi_tests_rust")]
+#[unittest::suite]
 mod sync_ipi_tests {
     use crate::arch_rs::{
         InterruptDisableGuard, blocking_disallowed, curr_cpu_num, ints_disabled, max_num_cpus,

@@ -105,7 +105,6 @@ if (toolchain_environment == "kernel") {
       "scheduler_run_queue_tests.cc",
       "scheduler_state_tests.cc",
       "string_tests.cc",
-      "sync_ipi_tests.cc",
       "timer_tests.cc",
       "variant_tests.cc",
     ]
