@@ -8,6 +8,10 @@
 //!
 //! A lock holds the number of the CPU holding it plus one, so 0 means unheld.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 use super::mp::{arch_curr_cpu_num, read_percpu_field, write_percpu_field};
 use crate::kernel::spin_tracing::{EncodedLockId, FinishType, Tracer};
 use crate::kernel::types::cpu_num_t;

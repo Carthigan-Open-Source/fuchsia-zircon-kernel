@@ -15,6 +15,9 @@
 #![allow(internal_features)]
 #![feature(atomic_volatile)]
 #![feature(cfg_sanitize)]
+// TODO(https://fxbug.dev/581987928): Remove once compiler options can control atomic coverage
+// counter updates.
+#![feature(coverage_attribute)]
 #![feature(link_llvm_intrinsics)]
 #![feature(sanitize)]
 

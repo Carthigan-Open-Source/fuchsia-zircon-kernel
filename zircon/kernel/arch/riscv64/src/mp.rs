@@ -153,6 +153,9 @@ pub extern "C" fn riscv64_boot_hart_id() -> hart_id_t {
 }
 
 /// Get the current logical CPU number from s11 percpu pointer.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_curr_cpu_num() -> cpu_num_t {
     // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
@@ -167,6 +170,9 @@ pub extern "C" fn riscv64_curr_hart_id() -> hart_id_t {
 }
 
 /// Increments the count of spinlocks held on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn percpu_inc_num_spinlocks() {
     // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
@@ -178,6 +184,9 @@ pub fn percpu_inc_num_spinlocks() {
 }
 
 /// Decrements the count of spinlocks held on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn percpu_dec_num_spinlocks() {
     // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.

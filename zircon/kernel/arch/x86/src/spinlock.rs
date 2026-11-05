@@ -8,6 +8,10 @@
 //!
 //! Stores the current CPU number + 1 so that 0 represents an unheld lock.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::x86::{

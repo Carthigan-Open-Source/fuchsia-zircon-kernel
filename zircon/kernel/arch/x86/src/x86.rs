@@ -557,6 +557,9 @@ pub const PERCPU_INTERRUPT_STACKS_NMI_OFFSET: usize = 0x20e0;
 ///
 /// The caller must ensure that `%gs.base` is initialized to a valid `x86_percpu` structure and
 /// `OFFSET` is a valid 8-byte aligned field offset within `x86_percpu`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_read_gs_offset64<const OFFSET: usize>() -> u64 {
     let ret: u64;
@@ -579,6 +582,9 @@ pub unsafe fn x86_read_gs_offset64<const OFFSET: usize>() -> u64 {
 /// The caller must ensure that `%gs.base` is initialized to a valid `x86_percpu` structure and
 /// `OFFSET` is a valid 64-bit field offset within `x86_percpu` that is safe to overwrite with
 /// `val`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_write_gs_offset64<const OFFSET: usize>(val: u64) {
     // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 64-bit per-CPU field.
@@ -598,6 +604,9 @@ pub unsafe fn x86_write_gs_offset64<const OFFSET: usize>(val: u64) {
 ///
 /// The caller must ensure that `%gs.base` is initialized to a valid `x86_percpu` structure and
 /// `OFFSET` is a valid 4-byte aligned field offset within `x86_percpu`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_read_gs_offset32<const OFFSET: usize>() -> u32 {
     let ret: u32;
@@ -620,6 +629,9 @@ pub unsafe fn x86_read_gs_offset32<const OFFSET: usize>() -> u32 {
 /// The caller must ensure that `%gs.base` is initialized to a valid `x86_percpu` structure and
 /// `OFFSET` is a valid 4-byte aligned field offset within `x86_percpu` that is safe to overwrite
 /// with `val`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_write_gs_offset32<const OFFSET: usize>(val: u32) {
     // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 32-bit per-CPU field.
@@ -640,6 +652,9 @@ pub unsafe fn x86_write_gs_offset32<const OFFSET: usize>(val: u32) {
 /// The caller must ensure that `%gs.base` is initialized to a valid `x86_percpu` structure,
 /// interrupts are disabled on the calling CPU, and `OFFSET` is a valid 4-byte aligned field offset
 /// within `x86_percpu` that is safe to modify.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_add_gs_offset32<const OFFSET: usize, const DELTA: i32>() {
     // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 32-bit per-CPU field with exclusive

@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #![cfg_attr(not(test), no_std)]
+// TODO(https://fxbug.dev/581987928): Remove once compiler options can control atomic coverage
+// counter updates.
+#![feature(coverage_attribute)]
 
 pub mod arm64;
 pub mod riscv64;

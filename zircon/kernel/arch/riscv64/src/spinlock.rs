@@ -9,6 +9,10 @@
 //! Simple spinning lock, using LR/SC CAS instructions.  Stores the current cpu
 //! number + 1 for debugging purposes, so that 0 means unheld.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 use super::arch::arch_yield;
 use super::mp::{percpu_dec_num_spinlocks, percpu_inc_num_spinlocks};
 use crate::kernel::spin_tracing::{EncodedLockId, FinishType, Tracer};

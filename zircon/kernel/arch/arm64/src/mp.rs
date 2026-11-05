@@ -282,6 +282,9 @@ macro_rules! write_percpu_field {
 pub(super) use write_percpu_field;
 
 /// Returns the number of the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_curr_cpu_num() -> cpu_num_t {
     read_percpu_field!(cpu_num)

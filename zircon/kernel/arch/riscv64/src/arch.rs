@@ -173,6 +173,9 @@ pub unsafe fn riscv64_csr_clear<const CSR: u16>(val: u64) {
 }
 
 /// Hint to the processor that the CPU is in a spin-wait loop.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_yield() {
     // SAFETY: Low-level RISC-V pause instruction.

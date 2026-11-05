@@ -201,4 +201,11 @@ rustc_library("arch-rs") {
   } else {
     deps += [ "//src/lib/regio" ]
   }
+
+  # TODO(https://fxbug.dev/581987928): Remove once compiler options can control
+  # atomic coverage counter updates without `#![feature(coverage_attribute)]`.
+  # Allow unstable features such as `#![feature(coverage_attribute)]` so
+  # spin-wait intrinsics (`arch::yield`) can use `#[coverage(off)]`.
+  configs += [ "//build/config/rust:no_features" ]
+  configs -= [ "//build/config/rust:no_features" ]
 }
