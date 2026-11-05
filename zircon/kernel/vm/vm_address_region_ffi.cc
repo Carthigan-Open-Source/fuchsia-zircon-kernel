@@ -106,13 +106,10 @@ FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_fin
   // const.
   return const_cast<VmAddressRegionOrMapping*>(vmar->subregions_.FindRegion(addr));
 }
-FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_include_or_higher(
-    const VmAddressRegion* vmar, vaddr_t base) TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto it = vmar->subregions_.IncludeOrHigher(base);
-  if (it == vmar->subregions_.end()) {
-    return nullptr;
-  }
-  return const_cast<VmAddressRegionOrMapping*>((*it).second);
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_include_or_higher(
+    VmAddressRegion* vmar, vaddr_t base,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
+  out_cursor->Initialize(vmar->subregions_.IncludeOrHigher(base));
 }
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_subregions_insert_region(
     VmAddressRegion* vmar, VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -145,6 +142,10 @@ FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cur
     const VmAddressRegionSubregionsCursor* cursor) {
   return (*cursor->iter).second;
 }
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_cursor_next(
+    VmAddressRegionSubregionsCursor* cursor) {
+  ++cursor->iter;
+}
 FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return vmar->subregions_.size_slow();
@@ -155,17 +156,6 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_for_each(
   for (const auto& child : vmar->subregions_) {
     cb(const_cast<VmAddressRegionOrMapping*>(child.second), ctx);
   }
-}
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_unmap(VmAddressRegion* vmar, vaddr_t base,
-                                                          size_t size,
-                                                          VmAddressRegionOpChildren op_children) {
-  return vmar->Unmap(base, size, op_children);
-}
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base,
-                                                            size_t size,
-                                                            arch_mmu_flags_t new_arch_mmu_flags,
-                                                            VmAddressRegionOpChildren op_children) {
-  return vmar->Protect(base, size, new_arch_mmu_flags, op_children);
 }
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_range_op(VmAddressRegion* vmar,
                                                              VmAddressRegion::RangeOpType op,

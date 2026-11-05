@@ -12,7 +12,7 @@ use super::vm_address_region::VmAddressRegion;
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
 use crate::kernel::thread::ThreadPtr;
-use crate::kernel::types::PAddr;
+use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::RawCriticalMutex;
 use core::ffi::{CStr, c_void};
 use core::pin::Pin;
@@ -341,6 +341,29 @@ impl VmAspace {
     ) -> *const VmMapping {
         // SAFETY: The aspace lock is held, proven by `_token`.
         unsafe { bindings::cpp_vm_aspace_vdso_code_mapping_locked(self.as_ffi_ptr()).cast() }
+    }
+
+    /// Helper function to test for collision with `vdso_code_mapping`.
+    pub(super) fn intersects_vdso_code_locked(
+        &self,
+        token: &LockToken<'_, VmAspaceLockClass>,
+        base: VAddr,
+        size: usize,
+    ) -> bool {
+        let vdso_code_mapping = self.vdso_code_mapping_locked(token);
+        if !vdso_code_mapping.is_null() {
+            // SAFETY: `vdso_code_mapping` is non-null and kept alive by `self` while the aspace
+            // lock (`token`) is held.
+            let vdso_code_mapping = unsafe { &*vdso_code_mapping };
+            return range_check::intersects_offset_len(
+                vdso_code_mapping.base().0 as u64,
+                vdso_code_mapping.size() as u64,
+                base.0 as u64,
+                size as u64,
+            );
+        }
+
+        false
     }
 
     pub fn is_aslr_enabled(&self) -> bool {

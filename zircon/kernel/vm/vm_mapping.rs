@@ -1313,7 +1313,7 @@ impl VmMapping {
     /// callback is called in virtual address order for each protection type. `Status::NEXT` and
     /// `Status::STOP` can be used to control iteration, with any other status becoming the return
     /// value of this method.
-    pub fn enumerate_protection_ranges_locked<F>(
+    pub(super) fn enumerate_protection_ranges_locked<F>(
         &self,
         token: &LockToken<'_, VmAspaceLockClass>,
         base: usize,
@@ -1674,7 +1674,7 @@ impl VmMapping {
     /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within
     /// this mapping and may have its permissions changed and be unmapped, and `new_arch_mmu_flags`
     /// has no cache flags and is valid for this mapping.
-    unsafe fn protect_locked(
+    pub(super) unsafe fn protect_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         base: usize,
@@ -1910,7 +1910,7 @@ impl VmMapping {
     ///
     /// `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is a
     /// strict subrange of `[this.base(), this.base() + this.size())` that may be unmapped.
-    unsafe fn unmap_locked(
+    pub(super) unsafe fn unmap_locked(
         this: &RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -4256,17 +4256,6 @@ pub extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
 
 /// # Safety
 ///
-/// The aspace lock or the object lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_first_region_arch_mmu_flags(
-    this: &VmMapping,
-) -> ArchMmuFlags {
-    // SAFETY: The aspace lock or the object lock is held by the caller.
-    unsafe { *this.state().first_region_arch_mmu_flags.get() }
-}
-
-/// # Safety
-///
 /// The aspace lock is held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_arch_mmu_flags_locked(
@@ -4392,28 +4381,6 @@ pub unsafe extern "C" fn rust_vm_mapping_debug_protect(
 
 /// # Safety
 ///
-/// The aspace lock is held. `size` is not zero, `base` and `size` are page aligned,
-/// `[base, base + size)` is within `this` and may have its permissions changed and be unmapped,
-/// and `new_arch_mmu_flags` has no cache flags and is valid for `this`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_protect_locked(
-    this: &VmMapping,
-    base: usize,
-    size: usize,
-    new_arch_mmu_flags: ArchMmuFlags,
-) -> zx_status_t {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is
-    // within `this` and may have its permissions changed and be unmapped, and
-    // `new_arch_mmu_flags` has no cache flags and is valid for `this`.
-    Status::result_into_raw(unsafe {
-        this.protect_locked(&mut token, base, size, new_arch_mmu_flags)
-    })
-}
-
-/// # Safety
-///
 /// The object lock is held, `this` is in its VMO's mapping list, `offset` and `len` are page
 /// aligned, and the pages that map `[offset, offset + len)` of the VMO in `this` may be unmapped.
 /// If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any mappings of that range only map
@@ -4465,32 +4432,6 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_debug_unpin_locked_object(
     // SAFETY: The object lock is held by the caller.
     let token = unsafe { LockToken::new() };
     this.aspace_debug_unpin_locked_object(&token, offset, len);
-}
-
-/// # Safety
-///
-/// `this` points to a live `VmMapping`. The region lock and the aspace lock are held, the object
-/// lock is not held, and the children of the parent are not being iterated. `size` is not zero,
-/// `base` and `size` are page aligned, and `[base, base + size)` is a strict subrange of
-/// `[this.base(), this.base() + this.size())` that may be unmapped.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_unmap_locked(
-    this: *const VmMapping,
-    base: usize,
-    size: usize,
-) -> zx_status_t {
-    // Take a ref to ourselves in case we drop the last one when removing from our parent.
-    // SAFETY: `this` points to a live `VmMapping`.
-    let this = RefPtr::from_ref(unsafe { &*this });
-    // SAFETY: The region lock is held.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is
-    // a strict subrange of `[this.base(), this.base() + this.size())` that may be unmapped.
-    Status::result_into_raw(unsafe {
-        VmMapping::unmap_locked(&this, &mut region_token, &mut aspace_token, base, size)
-    })
 }
 
 /// # Safety

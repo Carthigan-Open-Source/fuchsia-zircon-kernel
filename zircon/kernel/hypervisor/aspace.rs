@@ -614,12 +614,16 @@ mod tests {
         let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
 
-        expect_ok!(gpa.root_vmar().protect(
-            VAddr(0),
-            page::SIZE,
-            ARCH_MMU_FLAG_PERM_WRITE,
-            VmAddressRegionOpChildren::Yes,
-        ));
+        // SAFETY: Changes permissions on a guest physical address range rather than active host
+        // kernel memory.
+        expect_ok!(unsafe {
+            gpa.root_vmar().protect(
+                VAddr(0),
+                page::SIZE,
+                ARCH_MMU_FLAG_PERM_WRITE,
+                VmAddressRegionOpChildren::Yes,
+            )
+        });
     }
 
     /// Verifies `ArchVmAspace::query` across mappings with various permission flags.

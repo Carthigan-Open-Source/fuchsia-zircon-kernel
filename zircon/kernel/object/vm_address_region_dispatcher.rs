@@ -304,7 +304,10 @@ impl VmAddressRegionDispatcher {
             return Err(Status::INVALID_ARGS);
         }
 
-        state.vmar.protect(base, len, arch_mmu_flags, op_children)
+        // SAFETY: `VmAddressRegionDispatcher` only wraps user or guest address regions, so
+        // changing permissions or unmapping addresses within it cannot invalidate active kernel
+        // memory references.
+        unsafe { state.vmar.protect(base, len, arch_mmu_flags, op_children) }
     }
 
     /// Converts a syscall `ZX_VMAR_OP_*` code to a `RangeOpType`.

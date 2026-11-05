@@ -5,7 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
+    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
+    ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
 };
 use super::attribution::AttributionCounts;
 use super::name::name_to_c_buf;
@@ -20,6 +21,7 @@ use super::vm_object::{VmObject, VmObjectLockClass};
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::RawCriticalMutex;
 use crate::user_copy::UserInOutPtr;
+use ::page as kernel_page;
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
 use core::hint;
@@ -1042,7 +1044,9 @@ impl VmAddressRegion {
 
         // Look for a region in the parent starting from our desired base. If any region is found,
         // make sure we do not intersect with it.
-        if let Some(candidate) = region_list::include_or_higher(parent, aspace_token, self.base()) {
+        if let Some(candidate) =
+            region_list::include_or_higher(parent, aspace_token, self.base()).get()
+        {
             debug_assert!(candidate.lock_is_held());
             assert!(candidate.base().0 >= self.base().0.wrapping_add(self.size()));
         }
@@ -1158,7 +1162,10 @@ impl VmAddressRegion {
         Ok(())
     }
 
-    /// Unmaps a subset of the region of memory in the containing address space.
+    /// Unmap a subset of the region of memory in the containing address space,
+    /// returning it to this region to allocate. If a subregion is entirely in
+    /// the range, and `op_children` is `Yes`, that subregion is destroyed. If a subregion is
+    /// partially in the range, `unmap()` will fail.
     ///
     /// # Safety
     ///
@@ -1169,35 +1176,310 @@ impl VmAddressRegion {
         size: usize,
         op_children: VmAddressRegionOpChildren,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_unmap(
-                self.as_ffi_ptr(),
-                base.0,
+        self.state().canary.assert();
+
+        let size = size.wrapping_add(kernel_page::MASK) & !kernel_page::MASK;
+        if size == 0 || !kernel_page::is_page_rounded(base.0) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        ksync::lock!(let mut region_guard = self.region_lock().lock());
+        ksync::lock!(let mut guard = self.lock().lock());
+        if self.state_locked(guard.token()) != LifeCycleState::Alive {
+            hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+
+        // SAFETY: `size` is not zero, `base` and `size` are page aligned, and the virtual
+        // address range `[base, base + size)` is no longer used.
+        unsafe {
+            self.unmap_internal_locked(
+                region_guard.as_mut().token_mut(),
+                guard.as_mut().token_mut(),
+                base,
                 size,
-                op_children.into(),
+                op_children == VmAddressRegionOpChildren::Yes, /* can_destroy_regions */
             )
-        })
+        }
     }
 
-    /// Changes protections on a subset of the region of memory in the containing address space.
-    pub fn protect(
+    /// Implementation for `unmap()` and the C++ `OverwriteVmMappingLocked()` that does not acquire
+    /// the region and aspace locks. If `can_destroy_regions` is true, then this may destroy
+    /// VMARs that it completely covers.
+    ///
+    /// # Safety
+    ///
+    /// `size` is not zero, `base` and `size` are page aligned, and the virtual address range
+    /// `[base, base + size)` is no longer used.
+    unsafe fn unmap_internal_locked(
+        &self,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        base: VAddr,
+        size: usize,
+        can_destroy_regions: bool,
+    ) -> Result<(), Status> {
+        if !self.is_in_range(base, size) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if region_list::is_empty(self, aspace_token) {
+            return Ok(());
+        }
+
+        // Any unmap spanning the vDSO code mapping is verboten.
+        if self.aspace().intersects_vdso_code_locked(aspace_token, base, size) {
+            hint::cold_path();
+            return Err(Status::ACCESS_DENIED);
+        }
+
+        debug_assert!(size > 0);
+        let (end_addr_byte, overflowed) = base.0.overflowing_add(size - 1);
+        assert!(!overflowed);
+
+        // Check if we're partially spanning a subregion, or aren't allowed to
+        // destroy regions and are spanning a region, and bail if we are.
+        let mut itr = region_list::include_or_higher(self, aspace_token, base);
+        while let Some(curr) = itr.get() {
+            if curr.base().0 > end_addr_byte {
+                break;
+            }
+            debug_assert!(curr.lock_is_held());
+            debug_assert!(curr.size() > 0);
+            let (itr_end_byte, overflowed) = curr.base().0.overflowing_add(curr.size() - 1);
+            assert!(!overflowed);
+            if !curr.is_mapping()
+                && (!can_destroy_regions || curr.base().0 < base.0 || itr_end_byte > end_addr_byte)
+            {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+            itr.next();
+        }
+
+        // TODO(https://fxbug.dev/503042881): Every deletion invalidates our iterator, hence we have
+        // to look up a new one every time.
+        while let Some(curr_region) = region_list::include_or_higher(self, aspace_token, base).get()
+        {
+            if curr_region.base().0 > end_addr_byte {
+                break;
+            }
+
+            debug_assert!(curr_region.lock_is_held());
+            debug_assert!(curr_region.region_lock_is_held());
+
+            assert!(curr_region.size() > 0);
+            let (curr_end_byte, overflowed) =
+                curr_region.base().0.overflowing_add(curr_region.size() - 1);
+            assert!(!overflowed);
+            let unmap_base = curr_region.base().0.max(base.0);
+            let unmap_end_byte = curr_end_byte.min(end_addr_byte);
+            assert!(unmap_base <= unmap_end_byte);
+            let (unmap_size, overflowed) = (unmap_end_byte - unmap_base).overflowing_add(1);
+            assert!(!overflowed);
+            if unmap_base == curr_region.base().0 && unmap_size == curr_region.size() {
+                if let Err(status) = VmAddressRegionOrMapping::destroy_locked(
+                    RefPtr::from_ref(curr_region),
+                    region_token,
+                    aspace_token,
+                ) {
+                    hint::cold_path();
+                    debug_assert!(status == Status::NO_MEMORY);
+                    return Err(status);
+                }
+            } else {
+                let mapping = curr_region.as_vm_mapping();
+                // Already validated in the loop above that the only kind of region we can partially
+                // span is a mapping.
+                assert!(mapping.is_some());
+                let mapping = mapping.unwrap();
+                // Unmapping can fail if an allocation needed to happen. Nothing can be done to
+                // rollback here so the only option is to propagate the `Status::NO_MEMORY` up. If
+                // this is happening in response to a user request then they will most likely panic,
+                // as users have no ability to resolve `Status::NO_MEMORY`.
+                // SAFETY: `unmap_size` is not zero, `unmap_base` and `unmap_size` are page
+                // aligned, and `[unmap_base, unmap_base + unmap_size)` is a strict subrange of
+                // `mapping` that may be unmapped.
+                if let Err(status) = unsafe {
+                    VmMapping::unmap_locked(
+                        &mapping,
+                        region_token,
+                        aspace_token,
+                        unmap_base,
+                        unmap_size,
+                    )
+                } {
+                    hint::cold_path();
+                    assert!(status == Status::NO_MEMORY);
+                    return Err(status);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Change protections on a subset of the region of memory in the containing
+    /// address space. If the requested range overlaps with a subregion and `op_children` is `No`,
+    /// `protect()` will fail, otherwise the mapping permissions in the subregion may only be
+    /// reduced.
+    ///
+    /// # Safety
+    ///
+    /// The virtual address range `[base, base + size)` may have its permissions changed and be
+    /// unmapped.
+    pub unsafe fn protect(
         &self,
         base: VAddr,
         size: usize,
         new_arch_mmu_flags: ArchMmuFlags,
         op_children: VmAddressRegionOpChildren,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_protect(
-                self.as_ffi_ptr(),
+        self.state().canary.assert();
+
+        let size = size.wrapping_add(kernel_page::MASK) & !kernel_page::MASK;
+        if size == 0 || !kernel_page::is_page_rounded(base.0) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        ksync::lock!(let mut guard = self.lock().lock());
+        let token = guard.as_mut().token_mut();
+        if self.state_locked(token) != LifeCycleState::Alive {
+            hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+
+        if !self.is_in_range(base, size) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Do not allow changing caching.
+        if (new_arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) != 0 {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // The last byte of the range.
+        let (end_addr_byte, overflowed) = base.0.overflowing_add(size - 1);
+        assert!(!overflowed);
+
+        // Check part of the range is not mapped, or the new permissions are invalid for some
+        // mapping in the range.
+        {
+            let token = &*token;
+            pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+                VmAddressRegionEnumeratorType::MappingsOnly,
+                self,
                 base.0,
-                size,
-                new_arch_mmu_flags,
-                op_children.into(),
-            )
-        })
+                end_addr_byte,
+                token,
+            ));
+            let mut expected = base.0;
+            while let Some((entry, _)) = enumerator.as_mut().next(token) {
+                let mapping = entry.as_vm_mapping_ptr();
+                debug_assert!(mapping.is_some());
+                let mapping = mapping.unwrap();
+                debug_assert!(mapping.lock_is_held());
+                if mapping.base().0 > expected {
+                    hint::cold_path();
+                    return Err(Status::NOT_FOUND);
+                }
+                let (end, overflowed) = mapping.base().0.overflowing_add(mapping.size());
+                assert!(!overflowed);
+                if !mapping.is_valid_mapping_flags(new_arch_mmu_flags) {
+                    hint::cold_path();
+                    return Err(Status::ACCESS_DENIED);
+                }
+                if ptr::eq(self.aspace().vdso_code_mapping_locked(token), mapping) {
+                    hint::cold_path();
+                    return Err(Status::ACCESS_DENIED);
+                }
+                if !ptr::eq(mapping.parent_locked(token), self) {
+                    if op_children == VmAddressRegionOpChildren::No {
+                        hint::cold_path();
+                        return Err(Status::INVALID_ARGS);
+                    }
+                    // As this is a subregion we cannot increase its mapping flags, even if they
+                    // might otherwise be permissible. A mapping might have multiple different
+                    // protect regions so need to check all of them within the protection range.
+                    // Already know that `expected` is within the mapping, calculate a length that
+                    // is within the range of `mapping`.
+                    let len = end_addr_byte.min(end - 1) - expected + 1;
+                    mapping.enumerate_protection_ranges_locked(
+                        token,
+                        expected,
+                        len,
+                        move |_, _, flags| {
+                            if (flags & new_arch_mmu_flags) != new_arch_mmu_flags {
+                                hint::cold_path();
+                                return Err(Status::ACCESS_DENIED);
+                            }
+                            Err(Status::NEXT)
+                        },
+                    )?;
+                }
+                expected = end;
+            }
+            if expected < end_addr_byte {
+                hint::cold_path();
+                return Err(Status::NOT_FOUND);
+            }
+        }
+
+        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
+            VmAddressRegionEnumeratorType::MappingsOnly,
+            self,
+            base.0,
+            end_addr_byte,
+            token,
+        ));
+        while let Some((entry, _)) = enumerator.as_mut().next(token) {
+            let mapping = entry.as_vm_mapping_ptr();
+            debug_assert!(mapping.is_some());
+            let mapping = ptr::from_ref(mapping.unwrap());
+            // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in
+            // this loop, so `mapping` stays live for the duration of the iteration.
+            let mapping = unsafe { &*mapping };
+
+            // The last byte of the current region.
+            debug_assert!(mapping.lock_is_held());
+            let (curr_end_byte, overflowed) = mapping.base().0.overflowing_add(mapping.size() - 1);
+            assert!(!overflowed);
+            let protect_base = mapping.base().0.max(base.0);
+            let protect_end_byte = curr_end_byte.min(end_addr_byte);
+            let (protect_size, overflowed) = (protect_end_byte - protect_base).overflowing_add(1);
+            assert!(!overflowed);
+
+            // `protect_locked` mutates the mapping's protection ranges in place, and so we must
+            // pause the enumerator to safely perform mutations. Note that even though we are
+            // pausing the enumerator here, it is *NOT* okay to drop the lock between the pause and
+            // resume. We need to mutate permissions on all the mappings in the requested range
+            // atomically (except for failure due to `Status::NO_MEMORY`) and so the lock must be
+            // held throughout.
+            enumerator.as_mut().pause(token);
+            // SAFETY: `protect_size` is not zero, `protect_base` and `protect_size` are page
+            // aligned, `[protect_base, protect_base + protect_size)` is within `mapping` and may
+            // have its permissions changed and be unmapped, and `new_arch_mmu_flags` has no cache
+            // flags and is valid for `mapping`.
+            if let Err(status) = unsafe {
+                mapping.protect_locked(token, protect_base, protect_size, new_arch_mmu_flags)
+            } {
+                hint::cold_path();
+                // We can error out only due to failed allocations. Other error conditions should
+                // have already been checked above.
+                assert!(status == Status::NO_MEMORY);
+                // TODO(teisenbe): Try to work out a way to guarantee success, or
+                // provide a full unwind?
+                return Err(status);
+            }
+            enumerator.as_mut().resume(token);
+        }
+
+        Ok(())
     }
 
     /// Performs a VMO or mapping operation (`op`) across mappings in `[base, base + len)`.
@@ -1340,7 +1622,8 @@ pub(super) mod region_list {
     use zr::Opaque;
     use zx_status::Status;
 
-    struct Cursor<'a> {
+    /// A cursor into a VMAR's region list, valid while the aspace lock is held for `'a`.
+    pub(in crate::vm) struct Cursor<'a> {
         raw: Opaque<bindings::VmAddressRegionSubregionsCursor>,
         _vmar: PhantomData<&'a VmAddressRegion>,
     }
@@ -1364,7 +1647,7 @@ pub(super) mod region_list {
         }
 
         #[inline]
-        fn get(&self) -> Option<&'a VmAddressRegionOrMapping> {
+        pub(in crate::vm) fn get(&self) -> Option<&'a VmAddressRegionOrMapping> {
             if !self.is_valid() {
                 return None;
             }
@@ -1373,6 +1656,13 @@ pub(super) mod region_list {
                 unsafe { bindings::cpp_vm_address_region_subregions_cursor_get(self.raw.get()) };
             // SAFETY: `raw` points to a child of the VMAR that is live for `'a`.
             Some(unsafe { &*raw.cast::<VmAddressRegionOrMapping>() })
+        }
+
+        /// Advance to the next region in address order.
+        #[inline]
+        pub(in crate::vm) fn next(&mut self) {
+            // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_next(self.raw.get()) }
         }
     }
 
@@ -1398,13 +1688,18 @@ pub(super) mod region_list {
         vmar: &'a VmAddressRegion,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
         base: VAddr,
-    ) -> Option<&'a VmAddressRegionOrMapping> {
-        // SAFETY: `vmar` is live and the aspace lock is held.
-        let raw = unsafe {
-            bindings::cpp_vm_address_region_subregions_include_or_higher(vmar.as_ffi_ptr(), base.0)
-        };
-        // SAFETY: `raw` is null or points to a child of `vmar` that is live for `'a`.
-        unsafe { raw.cast::<VmAddressRegionOrMapping>().as_ref() }
+    ) -> Cursor<'a> {
+        // SAFETY: `vmar` is live, the aspace lock is held for `'a`, `out` is valid for writes, and
+        // the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_include_or_higher(
+                    vmar.as_ffi_ptr(),
+                    base.0,
+                    out.cast(),
+                )
+            })
+        }
     }
 
     /// Insert `region` to the region list. On failure the region list is unmodified.
@@ -1813,6 +2108,68 @@ pub extern "C" fn rust_vm_address_region_assert_canary(this: &VmAddressRegion) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_has_parent(this: &VmAddressRegion) -> bool {
     this.has_parent()
+}
+
+/// # Safety
+///
+/// The specified virtual address range to unmap is no longer used.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_unmap(
+    this: &VmAddressRegion,
+    base: usize,
+    size: usize,
+    op_children: VmAddressRegionOpChildren,
+) -> zx_status_t {
+    // SAFETY: The specified virtual address range to unmap is no longer used.
+    Status::result_into_raw(unsafe { this.unmap(VAddr(base), size, op_children) })
+}
+
+/// # Safety
+///
+/// The region lock and the aspace lock are held and the object lock is not held. `size` is not
+/// zero, `base` and `size` are page aligned, and the virtual address range
+/// `[base, base + size)` is no longer used.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_unmap_internal_locked(
+    this: &VmAddressRegion,
+    base: usize,
+    size: usize,
+    can_destroy_regions: bool,
+) -> zx_status_t {
+    // SAFETY: The region lock is held.
+    let mut region_token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    let mut aspace_token = unsafe { LockToken::new() };
+    // SAFETY: `size` is not zero, `base` and `size` are page aligned, and the virtual address
+    // range `[base, base + size)` is no longer used.
+    Status::result_into_raw(unsafe {
+        this.unmap_internal_locked(
+            &mut region_token,
+            &mut aspace_token,
+            VAddr(base),
+            size,
+            can_destroy_regions,
+        )
+    })
+}
+
+/// # Safety
+///
+/// The virtual address range `[base, base + size)` may have its permissions changed and be
+/// unmapped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_protect(
+    this: &VmAddressRegion,
+    base: usize,
+    size: usize,
+    new_arch_mmu_flags: ArchMmuFlags,
+    op_children: VmAddressRegionOpChildren,
+) -> zx_status_t {
+    // SAFETY: The virtual address range `[base, base + size)` may have its permissions changed and
+    // be unmapped.
+    Status::result_into_raw(unsafe {
+        this.protect(VAddr(base), size, new_arch_mmu_flags, op_children)
+    })
 }
 
 #[unsafe(no_mangle)]

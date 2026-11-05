@@ -56,11 +56,6 @@ VmAddressRegion* cpp_vm_address_region_or_mapping_as_vm_address_region(
     VmAddressRegionOrMapping* region_or_mapping);
 VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
     VmAddressRegionOrMapping* region_or_mapping);
-zx_status_t cpp_vm_address_region_unmap(VmAddressRegion* vmar, vaddr_t base, size_t size,
-                                        VmAddressRegionOpChildren op_children);
-zx_status_t cpp_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,
-                                          arch_mmu_flags_t new_arch_mmu_flags,
-                                          VmAddressRegionOpChildren op_children);
 zx_status_t cpp_vm_address_region_range_op(VmAddressRegion* vmar, VmAddressRegion::RangeOpType op,
                                            vaddr_t base, size_t len,
                                            VmAddressRegionOpChildren op_children, void* buffer,
