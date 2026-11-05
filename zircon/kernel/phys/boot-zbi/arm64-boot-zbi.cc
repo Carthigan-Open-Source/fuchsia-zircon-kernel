@@ -7,7 +7,7 @@
 #include <lib/arch/arm64/system.h>
 #include <lib/arch/cache.h>
 
-#include <phys/boot-zbi.h>
+#include <phys/boot-zbi/boot-zbi.h>
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
   // The ZBI protocol requires that any data cache lines backing the kernel

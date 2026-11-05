@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <phys/boot-zbi.h>
+#include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/info.h>
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {

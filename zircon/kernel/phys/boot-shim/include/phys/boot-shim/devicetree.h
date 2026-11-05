@@ -29,7 +29,7 @@
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
 #include <phys/address-space.h>
-#include <phys/boot-zbi.h>
+#include <phys/boot-zbi/boot-zbi.h>
 #include <phys/new.h>
 #include <phys/runtime/info.h>
 #include <phys/runtime/main.h>

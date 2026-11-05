@@ -118,30 +118,6 @@ if (toolchain_environment == "kernel.phys" ||
   group("phys_config_source_deps") {
   }
 
-  source_set("fixed-address-boot-zbi") {
-    visibility = [
-      "./*",
-
-      # Required for legacy-boot-shim
-      "//zircon/kernel/arch/x86/*",
-    ]
-
-    sources = [ "fixed-address-boot-zbi.cc" ]
-
-    public = [ "include/phys/fixed-address-boot-zbi.h" ]
-
-    public_deps = [ ":boot-zbi" ]
-
-    deps = [
-      ":address-space",
-      "runtime:headers",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/phys/lib/memalloc",
-    ]
-
-    public_configs = [ ":includes" ]
-  }
-
   config("defines") {
     # Always enable tests and asserts in phys code.
     defines = [ "LK_DEBUGLEVEL=2" ]
@@ -461,31 +437,6 @@ if (toolchain_environment == "kernel.phys" ||
       # allocation.h has #include <fbl/alloc_checker.h>.
       "//zircon/system/ulib/fbl",
     ]
-  }
-
-  source_set("boot-zbi.deps") {
-    visibility = [
-      ":boot-zbi",
-      "$arch_phys:arch-boot-zbi",
-    ]
-    public = [ "include/phys/boot-zbi.h" ]
-    public_deps = [
-      ":allocation",
-      ":stdio",
-      "runtime:headers",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-      "//zircon/system/ulib/pretty",
-      "//zircon/system/ulib/zx",
-    ]
-  }
-
-  source_set("boot-zbi") {
-    sources = [ "boot-zbi.cc" ]
-    public_deps = [ ":boot-zbi.deps" ]
-    deps = [ "$arch_phys:arch-boot-zbi" ]
   }
 
   source_set("handoff-entropy") {

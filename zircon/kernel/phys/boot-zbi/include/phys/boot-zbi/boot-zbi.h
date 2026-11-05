@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_ZBI_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_ZBI_H_
+#ifndef ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_BOOT_ZBI_H_
+#define ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_BOOT_ZBI_H_
 
 #include <lib/fit/result.h>
 #include <lib/zbitl/image.h>
@@ -170,4 +170,4 @@ class BootZbi {
   const zbitl::KernelImage* kernel_ = nullptr;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_ZBI_H_
+#endif  // ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_BOOT_ZBI_H_

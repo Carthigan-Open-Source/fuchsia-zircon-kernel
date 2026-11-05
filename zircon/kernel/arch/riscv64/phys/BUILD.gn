@@ -48,15 +48,6 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     include_dirs = [ "//zircon/kernel/phys" ]
   }
-
-  source_set("arch-boot-zbi") {
-    sources = [ "arch-boot-zbi.cc" ]
-    deps = [
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/phys:boot-zbi.deps",
-      "//zircon/kernel/phys/runtime:headers",
-    ]
-  }
 }
 
 config("includes") {

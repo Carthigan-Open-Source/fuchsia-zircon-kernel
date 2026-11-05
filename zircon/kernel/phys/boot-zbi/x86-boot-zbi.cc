@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <phys/boot-zbi.h>
+#include <phys/boot-zbi/boot-zbi.h>
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
   // Clear the stack and frame pointers so no misleading breadcrumbs are left.

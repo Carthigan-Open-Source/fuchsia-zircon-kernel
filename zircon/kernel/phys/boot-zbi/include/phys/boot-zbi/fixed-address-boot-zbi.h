@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_FIXED_ADDRESS_BOOT_ZBI_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_FIXED_ADDRESS_BOOT_ZBI_H_
+#ifndef ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_FIXED_ADDRESS_BOOT_ZBI_H_
+#define ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_FIXED_ADDRESS_BOOT_ZBI_H_
 
 #include <zircon/assert.h>
 
@@ -13,8 +13,6 @@
 
 #include "boot-zbi.h"
 
-// TODO(https://fxbug.dev/408020980): Rename to <phys/fixed-address-boot-zbi.h>
-//
 // This BootZbi subclass provides support for booting ZBI kernels at a fixed
 // load address. It requires that the provided current locations of the kernel
 // and data do not overlap with their respective intended load addresses.
@@ -59,4 +57,4 @@ class FixedAddressBootZbi : public BootZbi {
   uint64_t kernel_entry_address_ = 0;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_FIXED_ADDRESS_BOOT_ZBI_H_
+#endif  // ZIRCON_KERNEL_PHYS_BOOT_ZBI_INCLUDE_PHYS_BOOT_ZBI_FIXED_ADDRESS_BOOT_ZBI_H_
