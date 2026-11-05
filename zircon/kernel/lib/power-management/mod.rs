@@ -30,6 +30,7 @@ pub type Time = ffl::FastFixed<i64, 0>;
 pub use energy_model::{
     CppPowerLevelController, EnergyModel, MAX_POWER_DOMAINS,
     POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainSet, PowerLevel,
+    PowerLevelType, ProcessorPowerLevel,
 };
 #[cfg(not(feature = "userspace"))]
 pub use pdev_power_level_controller::PDevPowerLevelController;

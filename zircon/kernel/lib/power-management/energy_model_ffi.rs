@@ -10,8 +10,10 @@ use core::sync::atomic::AtomicI64;
 
 use zx_types::zx_status_t;
 
-use super::ControlInterface;
-use super::energy_model::{CppPowerLevelController, EnergyModel, PowerDomain, PowerLevel};
+use super::energy_model::{
+    CppPowerLevelController, EnergyModel, PowerDomain, PowerLevel, ProcessorPowerLevel,
+};
+use super::{ControlInterface, ProcessingRate};
 
 unsafe extern "C" {
     /// Recycles a `PowerDomain` instance when its last `RefPtr` reference is dropped.
@@ -132,4 +134,42 @@ unsafe extern "C" {
         control_argument: u64,
         out_level: &mut u8,
     ) -> bool;
+}
+
+/// FFI entry point for [`PowerLevel::to_processing_rate`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_level_to_processing_rate(
+    processing_rate: u64,
+    max_processing_rate: u64,
+) -> ProcessingRate {
+    PowerLevel::to_processing_rate(processing_rate, max_processing_rate)
+}
+
+/// FFI entry point for [`PowerLevel::from_processing_rate`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_power_level_from_processing_rate(
+    processing_rate: ProcessingRate,
+    max_processing_rate: u64,
+) -> u64 {
+    PowerLevel::from_processing_rate(processing_rate, max_processing_rate)
+}
+
+/// Initializes a `PowerLevel` in-place at `out_level` (`PowerLevel::PowerLevel`).
+///
+/// # Safety
+///
+/// If `level.diagnostic_name` is non-null, it must point to a valid NUL-terminated C string or at
+/// least `ZX_MAX_NAME_LEN - 1` readable bytes, and `out_level` must be a valid, aligned pointer to
+/// writable `PowerLevel` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_power_level_init(
+    out_level: *mut PowerLevel,
+    level_index: u8,
+    level: &ProcessorPowerLevel,
+    max_processing_rate: u64,
+) {
+    // SAFETY: If `level.diagnostic_name` is non-null, it must point to a valid NUL-terminated C
+    // string or at least `ZX_MAX_NAME_LEN - 1` readable bytes, and `out_level` must be a valid,
+    // aligned pointer to writable `PowerLevel` storage.
+    unsafe { out_level.write(PowerLevel::new(level_index, level, max_processing_rate)) };
 }

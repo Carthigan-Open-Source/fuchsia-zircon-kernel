@@ -1,19 +1,19 @@
-// Copyright 2026 The Fuchsia Authors
+// Copyright 2024 The Fuchsia Authors
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Safe Rust facades for `PowerLevel`, `EnergyModel`, `PowerLevelController`, `PowerDomain`, and
-//! `PowerDomainSet`.
+//! CPU energy model, power levels, transition costs, and power domains.
 
+use core::ffi::c_char;
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use fbl::RefPtr;
 use zr::OpaqueFacade;
 use zx_status::Status;
-use zx_types::ZX_MAX_NAME_LEN;
+use zx_types::{ZX_MAX_NAME_LEN, ZX_PROCESSOR_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT};
 
 use super::energy_model_ffi::{
     cpp_energy_model_find_power_level, cpp_energy_model_idle_levels_size,
@@ -25,35 +25,87 @@ use super::energy_model_ffi::{
 };
 use super::{ControlInterface, ProcessingRate, Utilization};
 
-/// Option flag indicating that a power level transition targets individual CPUs independently of
-/// the power domain (`kPowerLevelOptionsDomainIndependent`).
-pub const POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT: u64 = 1 << 0;
+/// Power level option bit indicating that a power level may be transitioned on a per-CPU basis
+/// without affecting other CPUs in the same power domain.
+pub const POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT: u64 =
+    ZX_PROCESSOR_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT;
 
 /// Maximum number of power domains in a `PowerDomainSet` (`PowerDomainSet::kMaxPowerDomains`).
 pub const MAX_POWER_DOMAINS: usize = 4;
 
+/// Input descriptor for constructing a [`PowerLevel`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ProcessorPowerLevel {
+    /// Power level options (e.g. [`POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`]).
+    pub options: u64,
+    /// Processing rate associated with this power level.
+    pub processing_rate: u64,
+    /// Power consumption coefficient in nanowatts.
+    pub power_coefficient_nw: u64,
+    /// Control interface handling transitions to this power level.
+    pub control_interface: ControlInterface,
+    /// Control argument passed to the control interface.
+    pub control_argument: u64,
+    /// Optional NUL-terminated diagnostic name string pointer.
+    pub diagnostic_name: *const c_char,
+}
+
+impl Default for ProcessorPowerLevel {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            options: 0,
+            processing_rate: 0,
+            power_coefficient_nw: 0,
+            control_interface: ControlInterface::CpuDriver,
+            control_argument: 0,
+            diagnostic_name: core::ptr::null(),
+        }
+    }
+}
+
+zr::static_assert!(size_of::<ProcessorPowerLevel>() == 48);
+zr::static_assert!(align_of::<ProcessorPowerLevel>() == 8);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, options) == 0);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, processing_rate) == 8);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, power_coefficient_nw) == 16);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, control_interface) == 24);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, control_argument) == 32);
+zr::static_assert!(offset_of!(ProcessorPowerLevel, diagnostic_name) == 40);
+
+/// Power level classification.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PowerLevelType {
+    /// Entity is not eligible for active work.
+    Idle = 0,
+    /// Entity is eligible for work, but the rate at which work is completed is determined by the
+    /// active power level.
+    Active = 1,
+}
+
 /// Kernel representation of `zx_processor_power_level_t` with useful accessors and option support.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct PowerLevel {
-    /// Options (`PowerLevel::options_`).
+    /// Options.
     options: u64,
-    /// Control interface used to transition to this level (`PowerLevel::control_`).
+    /// Control interface used to transition to this level.
     control: ControlInterface,
-    /// Argument to be provided to the control interface (`PowerLevel::control_argument_`).
+    /// Argument to be provided to the control interface.
     control_argument: u64,
-    /// Processing rate (`PowerLevel::processing_rate_`).
+    /// Processing rate.
     processing_rate: ProcessingRate,
-    /// Power coefficient in nanowatts (`PowerLevel::power_coefficient_nw_`).
+    /// Power coefficient in nanowatts.
     power_coefficient_nw: u64,
-    /// Power cost. Memoized value of `power_coefficient_nw_ / processing_rate_`
-    /// (`PowerLevel::power_cost_nw_per_rate_`).
+    /// Power cost. Memoized value of `power_coefficient_nw / processing_rate`.
     power_cost_nw_per_rate: u64,
-    /// Diagnostic name (`PowerLevel::name_`).
+    /// Diagnostic name.
     name: [u8; ZX_MAX_NAME_LEN],
-    /// Length of the diagnostic name (`PowerLevel::name_len_`).
+    /// Length of the diagnostic name.
     name_len: usize,
-    /// Level as described in the model shared with user (`PowerLevel::level_`).
+    /// Level as described in the model shared with user.
     level: u8,
 }
 
@@ -70,6 +122,98 @@ zr::static_assert!(offset_of!(PowerLevel, name_len) == 80);
 zr::static_assert!(offset_of!(PowerLevel, level) == 88);
 
 impl PowerLevel {
+    /// Scale for processing rates communicated to/from the userspace limits interface.
+    pub const USER_PROCESSING_RATE_SCALE: u64 = 1000;
+
+    /// Normalizes an integer processing rate relative to the maximum rate.
+    #[inline]
+    pub fn to_processing_rate(processing_rate: u64, max_processing_rate: u64) -> ProcessingRate {
+        if max_processing_rate == 0 {
+            core::hint::cold_path();
+            return ProcessingRate::from_raw(0);
+        }
+        let quotient = ffl::FastFixed::<u64, 31>::from(
+            ffl::FastFixed::<u64, 0>::from_raw(processing_rate)
+                / ffl::FastFixed::<u64, 0>::from_raw(max_processing_rate),
+        );
+        ProcessingRate::from_raw(quotient.raw_value().min(i64::MAX as u64) as i64)
+    }
+
+    /// Converts a normalized `ProcessingRate` back to an integer rate relative to the maximum rate.
+    #[inline]
+    pub fn from_processing_rate(processing_rate: ProcessingRate, max_processing_rate: u64) -> u64 {
+        let rate = ffl::FastFixed::<u64, 31>::from_raw(processing_rate.raw_value().max(0) as u64);
+        ffl::FastFixed::<u64, 0>::from(
+            rate * ffl::FastFixed::<u64, 0>::from_raw(max_processing_rate),
+        )
+        .raw_value()
+    }
+
+    /// Constructs a `PowerLevel` from a `ProcessorPowerLevel` descriptor.
+    ///
+    /// # Safety
+    ///
+    /// If `level.diagnostic_name` is non-null, it must point to a valid NUL-terminated C string
+    /// or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
+    pub unsafe fn new(
+        level_index: u8,
+        level: &ProcessorPowerLevel,
+        max_processing_rate: u64,
+    ) -> Self {
+        let rate_scale =
+            if max_processing_rate > 0 { max_processing_rate } else { level.processing_rate };
+        let processing_rate = Self::to_processing_rate(level.processing_rate, rate_scale);
+        #[expect(clippy::manual_checked_ops)]
+        let power_cost_nw_per_rate = if level.processing_rate > 0 {
+            (level.power_coefficient_nw * rate_scale) / level.processing_rate
+        } else {
+            0
+        };
+        let mut name = [0u8; ZX_MAX_NAME_LEN];
+        let mut name_len = 0;
+        if !level.diagnostic_name.is_null() {
+            while name_len < name.len() - 1 {
+                // SAFETY: The caller guarantees that diagnostic_name points to a valid
+                // NUL-terminated C string or at least ZX_MAX_NAME_LEN - 1 readable bytes.
+                let b = unsafe { *level.diagnostic_name.add(name_len).cast::<u8>() };
+                if b == 0 {
+                    break;
+                }
+                name[name_len] = b;
+                name_len += 1;
+            }
+        }
+        Self {
+            options: level.options,
+            control: level.control_interface,
+            control_argument: level.control_argument,
+            processing_rate,
+            power_coefficient_nw: level.power_coefficient_nw,
+            power_cost_nw_per_rate,
+            name,
+            name_len,
+            level: level_index,
+        }
+    }
+
+    /// Power level type. Idle and Active power levels are orthogonal, that is, an entity may be
+    /// idle while keeping its active power level unchanged. This means that the actual power level
+    /// of an entity should be determined by the tuple `<Idle Power Level*, Active Power Level>`,
+    /// where if `Idle Power Level` is absent then that means that the entity is active and the
+    /// active power level should be used.
+    ///
+    /// This situation happens for example, when a CPU transitions from an active power level A
+    /// (which may be interpreted as a known OPP or P-State) into an idle state, such as suspension,
+    /// idle thread or even powering it off.
+    #[inline]
+    pub const fn r#type(&self) -> PowerLevelType {
+        if self.processing_rate.raw_value() == 0 {
+            PowerLevelType::Idle
+        } else {
+            PowerLevelType::Active
+        }
+    }
+
     /// Processing rate when this power level is active. This is key to determining the available
     /// bandwidth of the entity.
     #[inline]
@@ -107,20 +251,26 @@ impl PowerLevel {
     }
 
     /// This level may be transitioned on a per-CPU basis, without affecting other entities in the
-    /// same power domain (`TargetsCpus`).
+    /// same power domain.
     #[inline]
     pub const fn targets_cpus(&self) -> bool {
         (self.options & POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT) != 0
     }
 
     /// This level may be transitioned on a per-power-domain basis, that is, all other entities in
-    /// the power domain will be transitioned together (`TargetsPowerDomain`).
+    /// the power domain will be transitioned together.
     ///
     /// This means that underlying hardware elements are shared and it is not possible to
     /// transition a single member of the power domain.
     #[inline]
     pub const fn targets_power_domain(&self) -> bool {
         (self.options & POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT) == 0
+    }
+
+    /// Name used to identify this power level, for diagnostic purposes.
+    #[inline]
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
     }
 
     /// Power level index as understood from the original model perspective.
@@ -130,10 +280,30 @@ impl PowerLevel {
     }
 }
 
+impl Default for PowerLevel {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            options: 0,
+            control: ControlInterface::CpuDriver,
+            control_argument: 0,
+            processing_rate: ProcessingRate::from_raw(0),
+            power_coefficient_nw: 0,
+            power_cost_nw_per_rate: 0,
+            name: [0; ZX_MAX_NAME_LEN],
+            name_len: 0,
+            level: 0,
+        }
+    }
+}
+
 /// Opaque Rust facade for C++ `power_management::PowerLevelController`.
-// Safety invariant: Any reference `&CppPowerLevelController` aliases a live, initialized C++
-// `power_management::PowerLevelController` instance; this zero-sized type is never constructed by
-// value in Rust.
+///
+/// # Safety Invariant
+///
+/// Any reference `&CppPowerLevelController` aliases a live, initialized C++
+/// `power_management::PowerLevelController` instance; this zero-sized type is never constructed by
+/// value in Rust.
 #[repr(C)]
 pub struct CppPowerLevelController {
     _facade: OpaqueFacade,
@@ -179,9 +349,12 @@ impl CppPowerLevelController {
 /// EnergyModel describes the power consumption rates of the available active and idle states a
 /// processor may enter, which interfaces to use to effect state transitions, and properties of
 /// the state transitions, such as energy cost and latency.
-// Safety invariant: Any reference `&EnergyModel` aliases a live, initialized C++
-// `power_management::EnergyModel` whose `power_levels_` vector is immutable after construction and
-// contains initialized `PowerLevel` elements with valid `ControlInterface` discriminants.
+///
+/// # Safety Invariant
+///
+/// Any reference `&EnergyModel` aliases a live, initialized C++ `power_management::EnergyModel`
+/// whose `power_levels_` vector is immutable after construction and contains initialized
+/// `PowerLevel` elements with valid `ControlInterface` discriminants.
 #[repr(C)]
 pub struct EnergyModel {
     _facade: OpaqueFacade,
@@ -285,6 +458,12 @@ fbl::impl_opaque_ref_counted_facade!(
     /// the active power levels for the set of CPUs.
     ///
     /// Instances of PowerDomain are safe for concurrent use.
+    ///
+    /// # Safety Invariant
+    ///
+    /// Any reference `&PowerDomain` aliases a live, initialized C++
+    /// `power_management::PowerDomain` instance; this zero-sized type is never constructed by
+    /// value in Rust.
     pub struct PowerDomain,
     cpp_power_domain_recycle,
 );
@@ -405,5 +584,123 @@ impl PowerDomainSet {
             1u64.checked_shl(cpu_num).unwrap_or(0)
         };
         self.domains.iter().flatten().find(|element| (element.cpus() & cpu_mask) != 0)
+    }
+}
+
+/// Unit tests for the processor energy model.
+#[cfg(ktest)]
+#[unittest::suite(name = "energy_model_rust")]
+mod tests {
+    use unittest::{expect_eq, expect_false, expect_true};
+
+    use super::{
+        ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerLevel, PowerLevelType,
+        ProcessingRate, ProcessorPowerLevel,
+    };
+
+    /// Verifies `PowerLevel::to_processing_rate` and `PowerLevel::from_processing_rate`.
+    #[test]
+    fn to_from_rate() {
+        let min_rate = ProcessingRate::from_raw(0);
+        let max_rate = ProcessingRate::from(ffl::Fixed::<i64, 31>::from_integer(1));
+        let min_raw_rate = 0u64;
+        let max_raw_rate = 1024u64;
+
+        expect_eq!(
+            min_rate.raw_value(),
+            PowerLevel::to_processing_rate(min_raw_rate, max_raw_rate).raw_value()
+        );
+        expect_eq!(
+            max_rate.raw_value(),
+            PowerLevel::to_processing_rate(max_raw_rate, max_raw_rate).raw_value()
+        );
+        expect_eq!(min_raw_rate, PowerLevel::from_processing_rate(min_rate, max_raw_rate));
+        expect_eq!(max_raw_rate, PowerLevel::from_processing_rate(max_rate, max_raw_rate));
+    }
+
+    /// Verifies `PowerLevel::new` with domain-dependent options.
+    #[test]
+    fn power_level_ctor() {
+        let default_desc = ProcessorPowerLevel::default();
+        expect_eq!(default_desc.options, 0);
+        expect_eq!(default_desc.processing_rate, 0);
+        expect_eq!(default_desc.power_coefficient_nw, 0);
+        expect_eq!(default_desc.control_interface, ControlInterface::CpuDriver);
+        expect_eq!(default_desc.control_argument, 0);
+        expect_true!(default_desc.diagnostic_name.is_null());
+
+        let default_level = PowerLevel::default();
+        expect_eq!(default_level.level(), 0);
+        expect_eq!(default_level.processing_rate().raw_value(), 0);
+        expect_eq!(default_level.power_coefficient_nw(), 0);
+        expect_eq!(default_level.power_cost_nw_per_rate(), 0);
+        expect_eq!(default_level.control(), ControlInterface::CpuDriver);
+        expect_eq!(default_level.control_argument(), 0);
+        expect_eq!(default_level.r#type(), PowerLevelType::Idle);
+        expect_true!(default_level.name().is_empty());
+        expect_true!(default_level.targets_power_domain());
+        expect_false!(default_level.targets_cpus());
+
+        let desc = ProcessorPowerLevel {
+            options: 0,
+            processing_rate: 456,
+            power_coefficient_nw: 789,
+            control_interface: ControlInterface::ArmPsci,
+            control_argument: 12345,
+            diagnostic_name: c"foobar one two three".as_ptr(),
+        };
+
+        // SAFETY: `desc.diagnostic_name` is a valid NUL-terminated C string literal.
+        let level = unsafe { PowerLevel::new(0, &desc, PowerLevel::USER_PROCESSING_RATE_SCALE) };
+
+        expect_eq!(level.level(), 0);
+        expect_eq!(
+            level.processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(
+                desc.processing_rate,
+                PowerLevel::USER_PROCESSING_RATE_SCALE
+            )
+            .raw_value()
+        );
+        expect_eq!(level.power_coefficient_nw(), desc.power_coefficient_nw);
+        expect_eq!(level.control(), desc.control_interface);
+        expect_eq!(level.control_argument(), desc.control_argument);
+        expect_eq!(level.r#type(), PowerLevelType::Active);
+        expect_true!(level.name() == b"foobar one two three");
+        expect_true!(level.targets_power_domain());
+        expect_false!(level.targets_cpus());
+    }
+
+    /// Verifies `PowerLevel::new` with `POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`.
+    #[test]
+    fn power_level_ctor2() {
+        let desc = ProcessorPowerLevel {
+            options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+            processing_rate: 123,
+            power_coefficient_nw: 789,
+            control_interface: ControlInterface::ArmPsci,
+            control_argument: 12345,
+            diagnostic_name: c"foobar one two three".as_ptr(),
+        };
+
+        // SAFETY: `desc.diagnostic_name` is a valid NUL-terminated C string literal.
+        let level = unsafe { PowerLevel::new(123, &desc, PowerLevel::USER_PROCESSING_RATE_SCALE) };
+
+        expect_eq!(level.level(), 123);
+        expect_eq!(
+            level.processing_rate().raw_value(),
+            PowerLevel::to_processing_rate(
+                desc.processing_rate,
+                PowerLevel::USER_PROCESSING_RATE_SCALE
+            )
+            .raw_value()
+        );
+        expect_eq!(level.power_coefficient_nw(), desc.power_coefficient_nw);
+        expect_eq!(level.control(), desc.control_interface);
+        expect_eq!(level.control_argument(), desc.control_argument);
+        expect_eq!(level.r#type(), PowerLevelType::Active);
+        expect_true!(level.name() == b"foobar one two three");
+        expect_false!(level.targets_power_domain());
+        expect_true!(level.targets_cpus());
     }
 }

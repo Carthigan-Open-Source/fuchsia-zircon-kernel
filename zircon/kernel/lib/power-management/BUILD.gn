@@ -94,7 +94,10 @@ if (is_kernel) {
 
 group("tests") {
   testonly = true
-  deps = [ ":power-management-unittests-package" ]
+  deps = [
+    ":power-management-unittests($host_toolchain)",
+    ":power-management-unittests-package",
+  ]
 }
 
 group("boot_tests") {

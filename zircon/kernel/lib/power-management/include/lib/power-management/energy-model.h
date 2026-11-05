@@ -66,8 +66,9 @@ __END_CDECLS
 
 namespace power_management {
 
-// forward declaration.
+// forward declarations.
 class EnergyModel;
+class PowerLevel;
 
 struct ProcessorPowerLevel {
   uint64_t options;
@@ -78,6 +79,15 @@ struct ProcessorPowerLevel {
   const char* diagnostic_name;
 };
 
+static_assert(sizeof(ProcessorPowerLevel) == 48);
+static_assert(alignof(ProcessorPowerLevel) == 8);
+static_assert(offsetof(ProcessorPowerLevel, options) == 0);
+static_assert(offsetof(ProcessorPowerLevel, processing_rate) == 8);
+static_assert(offsetof(ProcessorPowerLevel, power_coefficient_nw) == 16);
+static_assert(offsetof(ProcessorPowerLevel, control_interface) == 24);
+static_assert(offsetof(ProcessorPowerLevel, control_argument) == 32);
+static_assert(offsetof(ProcessorPowerLevel, diagnostic_name) == 40);
+
 struct ProcessorPowerLevelTransition {
   zx_duration_mono_t latency;
   uint64_t energy_nj;
@@ -86,6 +96,31 @@ struct ProcessorPowerLevelTransition {
 };
 
 constexpr uint64_t kPowerLevelOptionsDomainIndependent = 1u << 0;
+
+}  // namespace power_management
+
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+#endif
+
+extern "C" {
+
+power_management::ProcessingRate rust_power_level_to_processing_rate(uint64_t processing_rate,
+                                                                     uint64_t max_processing_rate);
+uint64_t rust_power_level_from_processing_rate(power_management::ProcessingRate processing_rate,
+                                               uint64_t max_processing_rate);
+void rust_power_level_init(power_management::PowerLevel* out_level, uint8_t level_index,
+                           const power_management::ProcessorPowerLevel& level,
+                           uint64_t max_processing_rate);
+
+}  // extern "C"
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+
+namespace power_management {
 
 // Kernel representation of `zx_processor_power_level_t` with useful accessors and option support.
 class PowerLevel {
@@ -103,44 +138,17 @@ class PowerLevel {
   static constexpr uint64_t kUserProcessingRateScale = 1000u;
 
   // Normalizes an integer processing rate relative to the maximum rate.
-  static constexpr ProcessingRate ToProcessingRate(uint64_t processing_rate,
-                                                   uint64_t max_processing_rate) {
-    if (max_processing_rate == 0) {
-      return ProcessingRate{0};
-    }
-    return ffl::FromRatio<uint64_t>(processing_rate, max_processing_rate);
+  static ProcessingRate ToProcessingRate(uint64_t processing_rate, uint64_t max_processing_rate) {
+    return rust_power_level_to_processing_rate(processing_rate, max_processing_rate);
   }
-  static constexpr uint64_t FromProcessingRate(ProcessingRate processing_rate,
-                                               uint64_t max_processing_rate) {
-    return ffl::Round<uint64_t>(processing_rate * max_processing_rate);
+  static uint64_t FromProcessingRate(ProcessingRate processing_rate, uint64_t max_processing_rate) {
+    return rust_power_level_from_processing_rate(processing_rate, max_processing_rate);
   }
 
   constexpr PowerLevel() = default;
   explicit PowerLevel(uint8_t level_index, const ProcessorPowerLevel& level,
-                      uint64_t max_processing_rate = 0)
-      : options_(level.options),
-        control_(level.control_interface),
-        control_argument_(level.control_argument),
-        processing_rate_(ToProcessingRate(
-            level.processing_rate, max_processing_rate > 0
-                                       ? max_processing_rate
-                                       : (level.processing_rate > 0 ? level.processing_rate : 1))),
-        power_coefficient_nw_(level.power_coefficient_nw),
-        power_cost_nw_per_rate_(
-            level.processing_rate > 0
-                ? (level.power_coefficient_nw *
-                   (max_processing_rate > 0 ? max_processing_rate : level.processing_rate)) /
-                      level.processing_rate
-                : 0),
-        level_(level_index) {
-    if (level.diagnostic_name) {
-      size_t i = 0;
-      for (; i < name_.size() - 1 && level.diagnostic_name[i] != '\0'; ++i) {
-        name_[i] = level.diagnostic_name[i];
-      }
-      name_[i] = '\0';
-      name_len_ = i;
-    }
+                      uint64_t max_processing_rate = 0) {
+    rust_power_level_init(this, level_index, level, max_processing_rate);
   }
 
   // Power level type. Idle and Active power levels are orthogonal, that is, an entity may be idle
@@ -321,10 +329,10 @@ class EnergyModel {
 
   // Scale used to normalize raw integer rates into fixed-point ProcessingRate.
   constexpr uint64_t max_processing_rate_scale() const { return max_processing_rate_scale_; }
-  constexpr ProcessingRate ToProcessingRate(uint64_t processing_rate) const {
+  ProcessingRate ToProcessingRate(uint64_t processing_rate) const {
     return PowerLevel::ToProcessingRate(processing_rate, max_processing_rate_scale_);
   }
-  constexpr uint64_t FromProcessingRate(ProcessingRate processing_rate) const {
+  uint64_t FromProcessingRate(ProcessingRate processing_rate) const {
     return PowerLevel::FromProcessingRate(processing_rate, max_processing_rate_scale_);
   }
 
