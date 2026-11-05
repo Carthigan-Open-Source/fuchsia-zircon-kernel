@@ -947,6 +947,8 @@ LIBC_NO_SAFESTACK NO_ASAN static zx_status_t map_library(zx_handle_t vmo, zx_han
   zx_status_t status = _zx_vmo_get_size(vmo, &l);
   if (status != ZX_OK)
     return status;
+  if (l < sizeof(*eh))
+    goto noexec;
   status = _zx_vmo_read(vmo, &buf, 0, sizeof(buf) < l ? sizeof(buf) : l);
   if (status != ZX_OK)
     return status;
@@ -957,12 +959,17 @@ LIBC_NO_SAFESTACK NO_ASAN static zx_status_t map_library(zx_handle_t vmo, zx_han
   // been loaded.  It's also policy in Fuchsia that all executables are
   // PIEs to maximize ASLR security benefits.  So don't even try to
   // handle loading ET_EXEC.
-  if (l < sizeof *eh || eh->e_type != ET_DYN)
+  if (eh->e_type != ET_DYN)
     goto noexec;
-  phsize = eh->e_phentsize * eh->e_phnum;
+  if (eh->e_phnum == 0 || eh->e_phentsize != sizeof(Phdr))
+    goto noexec;
+  phsize = (size_t)eh->e_phentsize * eh->e_phnum;
   if (phsize > sizeof(buf.phdrs))
     goto noexec;
-  if (eh->e_phoff + phsize > l) {
+  if (eh->e_phoff > l || phsize > l - eh->e_phoff)
+    goto noexec;
+  if (eh->e_phoff < sizeof(*eh) || eh->e_phoff + phsize > sizeof(buf) ||
+      eh->e_phoff % alignof(Phdr) != 0) {
     status = _zx_vmo_read(vmo, buf.phdrs, eh->e_phoff, phsize);
     if (status != ZX_OK)
       goto error;
