@@ -2931,6 +2931,10 @@ impl ArmArchVmAspace {
         ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags:#x}\n");
 
         assert!(!self.tt_virt.load(Ordering::Relaxed).is_null());
+        debug_assert!(
+            self.aspace_type != ArmAspaceType::kKernel
+                || existing_action != ExistingEntryAction::Upgrade
+        );
 
         debug_assert!(self.is_valid_vaddr(vaddr));
         if !self.is_valid_vaddr(vaddr) {

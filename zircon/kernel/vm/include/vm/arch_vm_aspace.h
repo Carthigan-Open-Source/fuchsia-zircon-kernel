@@ -119,7 +119,9 @@ class ArchVmAspaceInterface {
   //  - |Error| - Existing mappings result in a ZX_ERR_ALREADY_EXISTS error.
   //  - |Upgrade| - Upgrade any existing mappings, meaning a read-only mapping
   //                can be converted to read-write, or the mapping can have its
-  //                paddr changed.
+  //                paddr changed. Must not be used on kernel address spaces, as
+  //                changing an existing mapping's paddr may perform
+  //                break-before-make and transiently unmap the page.
   //
   // On error none of the provided pages will be mapped. In the case of |Upgrade| the state of any
   // previous mappings is undefined, and could either still be present or be unmapped.

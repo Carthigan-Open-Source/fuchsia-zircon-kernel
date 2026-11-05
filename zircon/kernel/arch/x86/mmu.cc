@@ -949,6 +949,8 @@ zx_status_t X86ArchVmAspace::MapContiguous(vaddr_t vaddr, paddr_t paddr, size_t 
 zx_status_t X86ArchVmAspace::Map(vaddr_t vaddr, paddr_t* phys, size_t count,
                                  arch_mmu_flags_t mmu_flags, ExistingEntryAction existing_action) {
   DEBUG_ASSERT(!pt_->IsUnified());
+  DEBUG_ASSERT(!(flags_ & ARCH_ASPACE_FLAG_KERNEL) ||
+               existing_action != ExistingEntryAction::Upgrade);
   if (!IsValidVaddr(vaddr))
     return ZX_ERR_INVALID_ARGS;
 

@@ -2347,6 +2347,7 @@ unsafe fn aspace_map(
     if top_table.is_null() {
         return Err(Status::BAD_STATE);
     }
+    debug_assert!(!aspace.is_kernel() || existing_action != ExistingEntryAction::Upgrade);
     debug_assert!(aspace.is_valid_vaddr(vaddr));
     debug_assert!((vaddr & PAGE_MASK) == 0);
     let count = phys.len();
