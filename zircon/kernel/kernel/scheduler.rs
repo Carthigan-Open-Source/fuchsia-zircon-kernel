@@ -601,6 +601,18 @@ pub fn enable_new_wakeup_accounting() -> bool {
     }
 }
 
+/// Returns true if the decay of a fair thread's expected runtime estimate is weighted by the
+/// length of each sample relative to the fair period.
+#[inline]
+pub fn fair_demand_weighted_decay_enabled() -> bool {
+    boot_options::BootOptions::get().scheduler_fair_demand_weighted_decay
+}
+
+/// Minimum weight applied to the decay of a fair thread's expected runtime estimate when
+/// weighted decay is enabled, as a right shift of the full rate (1/16). Ensures that a thread
+/// which has become mostly idle still sheds a stale estimate within a few dozen samples.
+const K_EXPECTED_RUNTIME_MIN_DECAY_WEIGHT_SHIFT: u32 = 4;
+
 /// Returns true if the estimated (variable) bandwidth demand of fair threads is
 /// considered when selecting a CPU for a waking or migrating thread.
 #[inline]
@@ -6925,13 +6937,36 @@ impl Scheduler {
     /// different rates for peak and decay:
     ///
     ///   D  = Yn - Sn-1
-    ///        [ Sn-1 + a * D      if D < 0
+    ///        [ Sn-1 + a * w * D  if D < 0
     ///   Sn = [
     ///        [ Sn-1 + b * D      if D >= 0
-    fn peak_decay_delta(value: SchedDuration, sample: SchedDuration) -> SchedDuration {
+    ///
+    /// When `weighted_decay` is set, the decay rate is additionally scaled by `w`, the fraction
+    /// of the default fair period the sample spans (floored at 1/16 and capped at 1). A sample
+    /// is closed whenever the thread blocks, so without this a thread alternating brief runs
+    /// and blocks (e.g. one leg of an IPC round trip per sample) decays its estimate at the full
+    /// rate many times per period and loses it almost entirely before its next long run,
+    /// even though it may be busy for most of that period. Weighting by sample length makes a
+    /// brief sample count for what it is: a small amount of evidence.
+    fn peak_decay_delta(
+        value: SchedDuration,
+        sample: SchedDuration,
+        weighted_decay: bool,
+    ) -> SchedDuration {
         let delta = sample - value;
         let scaled_delta = if delta >= 0 {
             SchedDuration::from(K_EXPECTED_RUNTIME_BETA * delta)
+        } else if weighted_decay {
+            let min_sample = SchedDuration::from_raw(
+                K_DEFAULT_FAIR_PERIOD.raw_value() >> K_EXPECTED_RUNTIME_MIN_DECAY_WEIGHT_SHIFT,
+            );
+            let clamped_sample =
+                core::cmp::min(core::cmp::max(sample, min_sample), K_DEFAULT_FAIR_PERIOD);
+            // `weight` is in [1/16, 1] as a fixed point fraction. Fold alpha into the weight
+            // in fixed point so the product is rounded to nanoseconds only once.
+            let weight = SchedUtilization::from(K_RECIPROCAL_DEFAULT_FAIR_PERIOD * clamped_sample);
+            let weighted_alpha = FastFixed::<i64, 33>::from(K_EXPECTED_RUNTIME_ALPHA * weight);
+            SchedDuration::from(weighted_alpha * delta)
         } else {
             SchedDuration::from(K_EXPECTED_RUNTIME_ALPHA * delta)
         };
@@ -7408,8 +7443,11 @@ impl Scheduler {
 
                 if timeslice_expired || !(*current_queue_state).active {
                     let sample_ns = (*current_state).banked_runtime_ns;
-                    let delta_ns =
-                        Self::peak_decay_delta((*current_state).expected_runtime_ns, sample_ns);
+                    let delta_ns = Self::peak_decay_delta(
+                        (*current_state).expected_runtime_ns,
+                        sample_ns,
+                        fair_demand_weighted_decay_enabled(),
+                    );
                     (*current_state).expected_runtime_ns += delta_ns;
                     (*current_state).banked_runtime_ns = SchedDuration::from_raw(0);
 
@@ -13840,7 +13878,7 @@ mod tests {
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidatePlacement,
         EffectiveProfile, INVALID_CPU, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
         SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, SchedulerState, Slope, ThreadDemand, sched_ms, sched_ns, sched_us,
+        SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand, sched_ms, sched_ns, sched_us,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -14385,6 +14423,62 @@ mod tests {
 
     // Utilization and processing rate share the same fixed point scale: 1.0 == 1 << 31.
     const ONE: i64 = 1 << 31;
+
+    /// Verifies weighted decay scales the decay step by sample length and leaves peaks alone.
+    #[test]
+    fn test_peak_decay_delta_weighted() {
+        let value = sched_ms(8);
+
+        // Peaks are instant with or without weighting.
+        unittest::expect_eq!(
+            Scheduler::peak_decay_delta(value, sched_ms(10), false).raw_value(),
+            sched_ms(2).raw_value()
+        );
+        unittest::expect_eq!(
+            Scheduler::peak_decay_delta(value, sched_ms(10), true).raw_value(),
+            sched_ms(2).raw_value()
+        );
+
+        // Unweighted: a 500 us sample decays an 8 ms estimate by alpha * (0.5 - 8) = -1.875 ms.
+        let unweighted = Scheduler::peak_decay_delta(value, sched_us(500), false).raw_value();
+        unittest::expect_eq!(unweighted, -sched_us(1875).raw_value());
+
+        // `K_RECIPROCAL_DEFAULT_FAIR_PERIOD` is truncated, so compare within 1%.
+        let approx = |actual: i64, expected: i64| {
+            let tolerance = expected.abs() / 100 + 1;
+            actual > expected - tolerance && actual < expected + tolerance
+        };
+
+        // Weighted: the same sample is 1/20 of the period, floored to 1/16, so the decay is
+        // 1/16 of the unweighted step.
+        let weighted = Scheduler::peak_decay_delta(value, sched_us(500), true).raw_value();
+        unittest::expect_true!(weighted < 0);
+        unittest::expect_true!(approx(weighted, unweighted / 16));
+
+        // A 5 ms sample is half the period, so it decays at half the unweighted rate.
+        let unweighted_5ms = Scheduler::peak_decay_delta(value, sched_ms(5), false).raw_value();
+        let weighted_5ms = Scheduler::peak_decay_delta(value, sched_ms(5), true).raw_value();
+        unittest::expect_true!(approx(weighted_5ms, unweighted_5ms / 2));
+
+        // A zero-length sample is floored to 1/16 of the period.
+        let z = sched_ms(0);
+        let unweighted_z = Scheduler::peak_decay_delta(sched_ms(10), z, false).raw_value();
+        let weighted_z = Scheduler::peak_decay_delta(sched_ms(10), z, true).raw_value();
+        unittest::expect_true!(approx(weighted_z, unweighted_z / 16));
+
+        // A sample equal to the estimate changes nothing.
+        unittest::expect_eq!(
+            Scheduler::peak_decay_delta(sched_ms(10), sched_ms(10), true).raw_value(),
+            0
+        );
+
+        // A sample longer than the period is capped at a weight of 1 (within the truncation of
+        // `K_RECIPROCAL_DEFAULT_FAIR_PERIOD`): a 15 ms sample decays a 20 ms estimate as the
+        // unweighted step does.
+        let unweighted_15ms = Scheduler::peak_decay_delta(sched_ms(20), sched_ms(15), false);
+        let weighted_15ms = Scheduler::peak_decay_delta(sched_ms(20), sched_ms(15), true);
+        unittest::expect_true!(approx(weighted_15ms.raw_value(), unweighted_15ms.raw_value()));
+    }
 
     /// Verifies `ThreadDemand::variable_utilization` scaling, clamping, and disabled behavior.
     #[test]
