@@ -1183,12 +1183,10 @@ impl VmCowPages {
     /// holding the owning `VmCowPages` lock).
     #[inline]
     unsafe fn page_dirty_state(page: VmPagePtr) -> u8 {
-        // SAFETY: The caller guarantees `page` is a valid `VmPage` pointer.
-        let page = unsafe { page.as_ref() };
         debug_assert_eq!(page.state(), VmPageState::OBJECT);
         // SAFETY: The caller guarantees `object` is the active union variant and that reading its
         // flags does not race with concurrent writes.
-        unsafe { (*(*page.state_union.get()).object).dirty_state() }
+        unsafe { page.get_dirty_state() }
     }
 
     /// # Safety
