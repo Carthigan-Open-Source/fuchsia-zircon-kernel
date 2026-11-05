@@ -53,8 +53,8 @@ source_set("ffl") {
   sources = [ "string.cc" ]
   visibility = [
     ":*",
-    "//src/developer/memory/metrics:*",
     "//src/media/audio/*",
+    "//src/memory/legacy/metrics:*",
     "//zircon/kernel/lib/power-management:*",
     "//zircon/kernel/lib/sched:*",
     "//zircon/kernel/vm:*",

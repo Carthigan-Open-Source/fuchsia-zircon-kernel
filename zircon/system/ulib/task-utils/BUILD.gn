@@ -47,6 +47,7 @@ zx_library("task-utils") {
     ":*",
     "//src/bringup/bin/critical-services/storage-watchdog:*",
     "//src/developer/*",
+    "//src/memory/*",
     "//src/performance/cpu_profiler:*",
     "//src/sys/bin/psutils:*",
     "//src/virtualization/tests/lib:*",

@@ -26,6 +26,7 @@ cc_source_library_zx(
     visibility = [
         "//src/bringup/bin/critical-services/storage-watchdog:__pkg__",
         "//src/developer:__subpackages__",
+        "//src/memory:__subpackages__",
         "//src/performance/cpu_profiler:__pkg__",
         "//src/sys/bin/psutils:__pkg__",
         "//src/virtualization/tests/lib:__pkg__",

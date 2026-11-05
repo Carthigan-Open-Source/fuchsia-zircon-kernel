@@ -28,8 +28,8 @@ fx_cc_library(
     name = "ffl",
     srcs = ["string.cc"],
     visibility = [
-        "//src/developer/memory/metrics:__pkg__",
         "//src/media/audio:__subpackages__",
+        "//src/memory/legacy/metrics:__pkg__",
         "//zircon/kernel/lib/power-management:__pkg__",
         "//zircon/kernel/lib/sched:__pkg__",
         "//zircon/kernel/vm:__pkg__",
