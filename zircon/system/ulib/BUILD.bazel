@@ -12,5 +12,6 @@ test_suite(
     tests = [
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
+        "//zircon/system/ulib/zircon-internal/rust:tests",
     ],
 )
