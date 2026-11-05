@@ -24,6 +24,7 @@ pub type EfiTime = efi_bindings::efi_time;
 pub const EFI_SUCCESS: EfiStatus = efi_bindings::kEfiSuccess;
 pub const EFI_INVALID_PARAMETER: EfiStatus = efi_bindings::kEfiInvalidParameter;
 pub const EFI_NOT_FOUND: EfiStatus = efi_bindings::kEfiNotFound;
+pub const EFI_UNSUPPORTED: EfiStatus = efi_bindings::kEfiUnsupported;
 
 pub const EFI_MEMORY_RUNTIME: u64 = efi_bindings::kEfiMemoryRuntime;
 pub const EFI_MEMORY_RO: u64 = efi_bindings::kEfiMemoryRo;

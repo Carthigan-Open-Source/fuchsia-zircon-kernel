@@ -379,34 +379,35 @@ where
     fn next(&mut self) -> Option<Range> {
         // The strategy here is to run a sliding window [prev, cur] across the underlying ranges,
         // using `self.pending` to both store `cur` and collect adjacent ranges of the same type.
-        // A tail-recursive call indicates we slide the window by one without yielding anything.
+        // A `continue` indicates we slide the window by one without yielding anything.
+        loop {
+            let Some(cur) = self.ranges.next() else {
+                // Our sliding window has reached the end.
+                return self.pending.take();
+            };
 
-        let Some(cur) = self.ranges.next() else {
-            // Our sliding window has reached the end.
-            return self.pending.take();
-        };
+            // Send cur to f(cur).
+            let Some(ty) = (self.f)(cur.ty) else {
+                // The `f` map discards this range.
+                continue;
+            };
 
-        // Send cur to f(cur).
-        let Some(ty) = (self.f)(cur.ty) else {
-            // The `f` map discards this range.
-            return self.next();
-        };
+            let cur = Range { addr: cur.addr, size: cur.size, ty };
 
-        let cur = Range { addr: cur.addr, size: cur.size, ty };
+            let Some(prev) = self.pending.take() else {
+                // This is the first call to `next()`.
+                self.pending = Some(cur);
+                continue;
+            };
 
-        let Some(prev) = self.pending.take() else {
-            // This is the first call to `next()`.
+            if prev.end() == cur.addr && prev.ty == cur.ty {
+                self.pending = Some(Range::new(prev.addr, prev.size + cur.size, prev.ty));
+                continue;
+            }
+
             self.pending = Some(cur);
-            return self.next();
-        };
-
-        if prev.end() == cur.addr && prev.ty == cur.ty {
-            self.pending = Some(Range::new(prev.addr, prev.size + cur.size, prev.ty));
-            return self.next();
+            return Some(prev);
         }
-
-        self.pending = Some(cur);
-        Some(prev)
     }
 }
 
@@ -424,7 +425,7 @@ where
 unsafe impl<I> NormalizedRangeIterator for Peekable<I> where I: NormalizedRangeIterator {}
 
 /// An iterator over a collection of ranges that the caller asserts is normalized.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct NormalizedRangeUncheckedIterator<I> {
     iter: I,
 }
@@ -452,6 +453,10 @@ where
 
     fn next(&mut self) -> Option<Range> {
         self.iter.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
     }
 }
 

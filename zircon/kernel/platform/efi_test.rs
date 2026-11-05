@@ -71,27 +71,28 @@ mod tests {
         // `VmAspace` is not switched or destroyed before `services` is dropped, and this function
         // is tagged `#[sanitize(address = "off")]`.
         let services = unsafe { try_activate_efi_services() };
-        if !services.valid() {
-            // We may not have EFI services.
-            return true;
+        // We may not have EFI services.
+        if let Some(rt) = services.get() {
+            // Ensure we can call `GetTime` and get a reasonable year (between 2000 and 2100).
+            let mut time = EfiTime::default();
+            // SAFETY: `rt` points at the firmware's runtime services table, mapped 1:1 in the
+            // aspace the guard activated.
+            if let Some(get_time) = unsafe { (*rt.as_ptr()).GetTime } {
+                // SAFETY: `get_time` is the firmware's `GetTime`, and `time` is a live local.
+                let result = unsafe { get_time(&mut time, ptr::null_mut()) };
+                expect_eq!(result, EFI_SUCCESS);
+                expect_gt!(time.Year, 2000);
+                expect_lt!(time.Year, 2100);
+            } else {
+                expect_true!(false, "EFI RuntimeServices->GetTime is null");
+            }
         }
-
-        // Ensure we can call `GetTime` and get a reasonable year (between 2000 and 2100).
-        let mut time = EfiTime::default();
-        // SAFETY: `services` is valid, so it points at the firmware's runtime services table,
-        // mapped 1:1 in the aspace the guard activated; `time` is a live local for the call.
-        let result = unsafe {
-            ((*services.get().unwrap().as_ptr()).GetTime.unwrap())(&mut time, ptr::null_mut())
-        };
-        expect_eq!(result, EFI_SUCCESS);
-        expect_gt!(time.Year, 2000);
-        expect_lt!(time.Year, 2100);
     }
 
     /// Tests that every descriptor of a well-formed table is visited.
     #[test]
     fn test_memory_attributes_table_valid() {
-        const TRUNCATED_DATA: [u32; 24] = [
+        const VALID_DATA: [u32; 24] = [
             0x2,                                     // header.version
             0x2,                                     // header.number_of_entries
             size_of::<EfiMemoryDescriptor>() as u32, // header.descriptor_size
@@ -120,7 +121,7 @@ mod tests {
             0, // descriptor.Attribute (64-bit)
         ];
 
-        let bytes: &[u8] = TRUNCATED_DATA.as_bytes();
+        let bytes: &[u8] = VALID_DATA.as_bytes();
 
         let mut callback_count: usize = 0;
         expect_ok!(for_each_memory_attribute_entry_safe(bytes, |_| {
@@ -186,7 +187,7 @@ mod tests {
     /// Tests that a header whose descriptor size is smaller than a descriptor is rejected.
     #[test]
     fn test_memory_attributes_table_short_descriptor() {
-        const TRUNCATED_DATA: [u32; 15] = [
+        const SHORT_DESCRIPTOR_DATA: [u32; 15] = [
             0x2,                                         // header.version
             0x10,                                        // header.number_of_entries
             size_of::<EfiMemoryDescriptor>() as u32 - 3, // header.descriptor_size
@@ -206,12 +207,12 @@ mod tests {
             EFI_RUNTIME_SERVICES_DATA,
         ];
 
-        let bytes: &[u8] = TRUNCATED_DATA.as_bytes();
+        let bytes: &[u8] = SHORT_DESCRIPTOR_DATA.as_bytes();
 
         let mut did_callback = false;
         expect_err!(
             for_each_memory_attribute_entry_safe(bytes, |_| {
-                // The first descriptor is valid so this should be called at least once.
+                // The descriptor size is too small, so this should never be called.
                 did_callback = true;
                 Ok(())
             }),
@@ -290,15 +291,16 @@ mod tests {
         // `VmAspace` is not switched or destroyed before `services` is dropped, and this function
         // is tagged `#[sanitize(address = "off")]`.
         let services = unsafe { try_activate_efi_services() };
-        if !services.valid() {
-            // We may not have EFI services.
-            return true;
+        // We may not have EFI services.
+        if services.valid() {
+            expect_eq!(
+                EFI_INVALID_PARAMETER,
+                services.set_variable(&[], &EfiGuid::default(), 0, &[])
+            );
+            expect_eq!(
+                EFI_INVALID_PARAMETER,
+                services.set_variable(&[0x41], &EfiGuid::default(), 0, &[])
+            );
         }
-
-        expect_eq!(EFI_INVALID_PARAMETER, services.set_variable(&[], &EfiGuid::default(), 0, &[]));
-        expect_eq!(
-            EFI_INVALID_PARAMETER,
-            services.set_variable(&[0x41], &EfiGuid::default(), 0, &[])
-        );
     }
 }

@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <stdint.h>
+#include <zircon/assert.h>
 
 #include <kernel/ffi.h>
 #include <phys/handoff/boot-constants.h>
@@ -71,6 +72,7 @@ FFI_ALWAYS_INLINE const memalloc::Range* cpp_phys_handoff_memory(size_t* count) 
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const uint8_t* cpp_phys_handoff_efi_memory_attributes(size_t* size) {
+  ZX_DEBUG_ASSERT(gPhysHandoff != nullptr);
   std::span<const std::byte> efi_memory_attributes = gPhysHandoff->efi_memory_attributes.get();
   *size = efi_memory_attributes.size();
   return reinterpret_cast<const uint8_t*>(efi_memory_attributes.data());

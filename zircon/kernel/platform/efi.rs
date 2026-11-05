@@ -15,14 +15,14 @@ use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::{Type, VmAspace};
 use crate::vm::vm_object_physical::VmObjectPhysical;
 use crate::vm::vmm;
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use debug::dprintf;
 use efi::{
     EFI_INVALID_PARAMETER, EFI_MEMORY_MAPPED_IO, EFI_MEMORY_RO, EFI_MEMORY_RUNTIME, EFI_MEMORY_XP,
-    EfiGuid, EfiMemoryAttributesTableHeader, EfiMemoryDescriptor, EfiRuntimeServices, EfiStatus,
-    EfiSystemTable,
+    EFI_UNSUPPORTED, EfiGuid, EfiMemoryAttributesTableHeader, EfiMemoryDescriptor,
+    EfiRuntimeServices, EfiStatus, EfiSystemTable,
 };
 use fbl::RefPtr;
 use handoff::PhysHandoff;
@@ -33,20 +33,23 @@ use zx_status::Status;
 
 /// EFI system table physical address.
 ///
-/// Written at most once on the boot CPU at `LK_INIT_LEVEL_PLATFORM - 1` before `platform_init`
-/// starts secondary CPUs, so `Ordering::Relaxed` suffices for all accesses.
+/// Written at most once, at the end of a successful `init_efi_services` and before `EFI_ASPACE` is
+/// published with `Ordering::Release`. Readers only use it after an `Ordering::Acquire` load of a
+/// non-null `EFI_ASPACE`, so `Ordering::Relaxed` suffices for all accesses.
 static EFI_SYSTEM_TABLE: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `EFI_SYSTEM_TABLE` has been set.
 ///
-/// Written at most once alongside `EFI_SYSTEM_TABLE`, so `Ordering::Relaxed` suffices.
+/// Written at most once, alongside `EFI_SYSTEM_TABLE` at the end of a successful
+/// `init_efi_services`, so `Ordering::Relaxed` suffices for the same reason. A failed
+/// initialization leaves it unset.
 static EFI_SYSTEM_TABLE_SET: AtomicBool = AtomicBool::new(false);
 
 /// Address space with EFI services mapped in 1:1.
 ///
-/// Published at most once at the end of `init_efi_services` (after all 1:1 runtime mappings are in
-/// place) on the boot CPU at `LK_INIT_LEVEL_PLATFORM - 1` before `platform_init` starts secondary
-/// CPUs, so `Ordering::Relaxed` suffices for all accesses.
+/// Published at most once at the end of `init_efi_services`, after all 1:1 runtime mappings are in
+/// place, with `Ordering::Release`. `try_activate_efi_services` loads it with `Ordering::Acquire`,
+/// so a reader that sees a non-null aspace also sees the mappings and `EFI_SYSTEM_TABLE`.
 static EFI_ASPACE: AtomicPtr<VmAspace> = AtomicPtr::new(ptr::null_mut());
 
 fn efi_init_hook(_level: init::LkInitLevel) {
@@ -74,17 +77,26 @@ fn map_unaligned_region(
     name: &str,
     mut arch_mmu_flags: ArchMmuFlags,
 ) -> Result<(), Status> {
-    // Check that the given region does not intersect with any RAM.
+    if size == 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+    let aligned_base = PAddr(page::round_down(base.0));
+    let aligned_size = size
+        .checked_add(base.0 - aligned_base.0)
+        .and_then(|unrounded_size| unrounded_size.checked_next_multiple_of(page::SIZE))
+        .ok_or(Status::INVALID_ARGS)?;
+    let aligned_end = PAddr(aligned_base.0.checked_add(aligned_size).ok_or(Status::INVALID_ARGS)?);
+
+    // Check that the given region, rounded out to whole pages, does not intersect with any RAM.
     {
-        let end = PAddr(base.0.wrapping_add(size));
         let mut reserved = true;
         let mut check_intersection_with_ram = |ram: &Range| -> bool {
             // We need only check for intersection with the first RAM range ending after the
             // beginning the region.
-            if ram.end() <= base.0 as u64 {
+            if ram.end() <= aligned_base.0 as u64 {
                 return true;
             }
-            reserved = end.0 as u64 <= ram.addr();
+            reserved = aligned_end.0 as u64 <= ram.addr();
             false
         };
         let mut count = 0usize;
@@ -105,8 +117,8 @@ fn map_unaligned_region(
             kprint!(
                 "ERROR: Attempted to map EFI region [0x{:x}, 0x{:x}) ({:s}), which is not a \
                  reserved region.\n",
-                base.0,
-                end.0,
+                aligned_base.0,
+                aligned_end.0,
                 name
             );
             return Err(Status::INVALID_ARGS);
@@ -114,9 +126,6 @@ fn map_unaligned_region(
     }
 
     let vmar = aspace.root_vmar().expect("uefi aspace has no root VMAR");
-    let aligned_base = PAddr(page::round_down(base.0));
-    let aligned_size =
-        size.wrapping_add(base.0 - aligned_base.0).wrapping_add(page::MASK) & !page::MASK;
     let vmo = VmObjectPhysical::create(aligned_base, aligned_size)?;
 
     // SAFETY: `vmo` was just created and has no mappings or children yet.
@@ -176,8 +185,9 @@ pub(super) fn for_each_memory_attribute_entry_safe(
         return Err(Status::INVALID_ARGS);
     }
 
+    let desc_size = header.descriptor_size as usize;
     for _ in 0..header.number_of_entries {
-        if entries.len() < size_of::<EfiMemoryDescriptor>() {
+        if entries.len() < desc_size {
             return Err(Status::INVALID_ARGS);
         }
         let entry = &entries[..size_of::<EfiMemoryDescriptor>()];
@@ -186,10 +196,7 @@ pub(super) fn for_each_memory_attribute_entry_safe(
 
         callback(&desc)?;
 
-        if header.descriptor_size as usize > entries.len() {
-            return Err(Status::INVALID_ARGS);
-        }
-        entries = &entries[header.descriptor_size as usize..];
+        entries = &entries[desc_size..];
     }
 
     Ok(())
@@ -199,13 +206,11 @@ pub(super) fn for_each_memory_attribute_entry_safe(
 #[sanitize(address = "off")]
 fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     assert!(!EFI_SYSTEM_TABLE_SET.load(Ordering::Relaxed));
-    EFI_SYSTEM_TABLE_SET.store(true, Ordering::Relaxed);
-    EFI_SYSTEM_TABLE.store(efi_system_table, Ordering::Relaxed);
-
-    // Create a new address space.
-    let Some(efi_aspace) = VmAspace::create(Type::LowKernel, b"uefi") else {
-        return Err(Status::NO_RESOURCES);
-    };
+    if efi_system_table == 0
+        || !(efi_system_table as usize).is_multiple_of(align_of::<EfiSystemTable>())
+    {
+        return Err(Status::INVALID_ARGS);
+    }
 
     // gPhysHandoff currently points into physical pages that are part of the ZBI VMO.
     // This is safe for now, because we call the efi_init_hook at LK_INIT_LEVEL_PLATFORM, which is
@@ -227,6 +232,15 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         dprintf!(CRITICAL, "EFI did not provide memory table, cannot map runtime services.\n");
         return Err(Status::NOT_SUPPORTED);
     }
+
+    // Create a new address space.
+    let Some(efi_aspace) = VmAspace::create(Type::LowKernel, b"uefi") else {
+        return Err(Status::NO_RESOURCES);
+    };
+    let aspace_for_cleanup = efi_aspace.clone();
+    let mut cleanup = zr::defer(move || {
+        let _ = aspace_for_cleanup.destroy();
+    });
 
     // SAFETY: `efi_memory_attributes` is non-null and points to `size` bytes of hand-off memory
     // that stay mapped and unwritten for the duration of this call.
@@ -254,10 +268,19 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
             }
         }
 
+        let Some(region_size) = desc.NumberOfPages.checked_mul(page::SIZE as u64) else {
+            dprintf!(
+                CRITICAL,
+                "EFI region base=0x{:x} has an invalid page count 0x{:x}\n",
+                desc.PhysicalStart,
+                desc.NumberOfPages
+            );
+            return Err(Status::INVALID_ARGS);
+        };
         let result = map_unaligned_region(
             &efi_aspace,
             PAddr(desc.PhysicalStart as usize),
-            desc.NumberOfPages.wrapping_mul(page::SIZE as u64) as usize,
+            region_size as usize,
             "efi_runtime",
             arch_mmu_flags,
         );
@@ -266,7 +289,7 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
                 CRITICAL,
                 "Failed to map EFI region base=0x{:x} size=0x{:x}: {}\n",
                 desc.PhysicalStart,
-                desc.NumberOfPages.wrapping_mul(page::SIZE as u64),
+                region_size,
                 result.into_raw()
             );
             return Err(result);
@@ -275,7 +298,10 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         Ok(())
     })?;
 
-    EFI_ASPACE.store(RefPtr::into_raw(efi_aspace).cast_mut(), Ordering::Relaxed);
+    cleanup.cancel();
+    EFI_SYSTEM_TABLE_SET.store(true, Ordering::Relaxed);
+    EFI_SYSTEM_TABLE.store(efi_system_table, Ordering::Relaxed);
+    EFI_ASPACE.store(RefPtr::into_raw(efi_aspace).cast_mut(), Ordering::Release);
     Ok(())
 }
 
@@ -304,7 +330,7 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
 #[sanitize(address = "off")]
 pub unsafe fn try_activate_efi_services() -> EfiServicesActivation {
     // Ensure we have EFI services available and it has been initialised.
-    let efi_aspace = EFI_ASPACE.load(Ordering::Relaxed);
+    let efi_aspace = EFI_ASPACE.load(Ordering::Acquire);
     if efi_aspace.is_null() {
         return EfiServicesActivation::default();
     }
@@ -313,10 +339,10 @@ pub unsafe fn try_activate_efi_services() -> EfiServicesActivation {
     // Switch into the address space where EFI services have been mapped.
     // SAFETY: The reference is immediately converted to a pointer and stored; the caller keeps
     // that aspace valid until the guard restores it.
-    let old_aspace = unsafe { thread::current_active_aspace() };
-    // SAFETY: `efi_aspace` is published once into `EFI_ASPACE` at the end of `init_efi_services` on
-    // the boot CPU before `platform_init` starts secondary CPUs (so `Relaxed` suffices), is never
-    // destroyed, and the caller restores the previous aspace through the guard.
+    let old_aspace = unsafe { thread::current_active_aspace() }.map(NonNull::from);
+    // SAFETY: `efi_aspace` is published once into `EFI_ASPACE` at the end of `init_efi_services`
+    // (and loaded with `Acquire` above), is never destroyed, and the caller restores the previous
+    // aspace through the guard.
     unsafe { vmm::set_active_aspace(Some(&*efi_aspace)) };
 
     // Return the services.
@@ -326,16 +352,20 @@ pub unsafe fn try_activate_efi_services() -> EfiServicesActivation {
     // SAFETY: `sys` is the firmware's system table, which `init_efi_services` mapped 1:1 into the
     // aspace that is now active, and this function is `#[sanitize(address = "off")]`.
     let runtime_services = unsafe { (*sys).RuntimeServices };
-    EfiServicesActivation {
-        previous_aspace: old_aspace.map(NonNull::from),
-        services: NonNull::new(runtime_services),
-    }
+    let Some(services) = NonNull::new(runtime_services) else {
+        // SAFETY: `old_aspace` was the thread's active aspace above, and the caller keeps it valid.
+        unsafe { vmm::set_active_aspace(old_aspace.map(|p| p.as_ref())) };
+        return EfiServicesActivation::default();
+    };
+    EfiServicesActivation { previous_aspace: Some(old_aspace), services: Some(services) }
 }
 
 /// Manages access to [`EfiRuntimeServices`] and restoration of the previous address space on drop.
 #[derive(Default)]
 pub struct EfiServicesActivation {
-    previous_aspace: Option<NonNull<VmAspace>>,
+    /// `None` when inactive or already reset. Otherwise, the thread's active aspace when the guard
+    /// was created, which is `Some(None)` for a thread with no active aspace.
+    previous_aspace: Option<Option<NonNull<VmAspace>>>,
     services: Option<NonNull<EfiRuntimeServices>>,
 }
 
@@ -351,19 +381,19 @@ impl EfiServicesActivation {
     /// # Safety
     ///
     /// Any inner [`EfiServicesActivation`] guards on the current thread must already have been
-    /// reset or dropped (strict LIFO order), and the caller must not call [`Self::set_variable`] or
-    /// dereference [`Self::get`] after calling `reset`.
+    /// reset or dropped (strict LIFO order), and the caller must not dereference a pointer
+    /// previously returned by [`Self::get`] after calling `reset`.
     #[sanitize(address = "off")]
     pub(super) unsafe fn reset(&mut self) {
-        let Some(previous_aspace) = self.previous_aspace else {
+        self.services = None;
+        let Some(previous_aspace) = self.previous_aspace.take() else {
             return;
         };
 
         // Restore the previous address space.
         // SAFETY: `previous_aspace` was the thread's active aspace when this guard was created,
         // and the caller of `try_activate_efi_services` keeps it valid until the guard is reset.
-        unsafe { vmm::set_active_aspace(Some(previous_aspace.as_ref())) };
-        self.previous_aspace = None;
+        unsafe { vmm::set_active_aspace(previous_aspace.map(|p| p.as_ref())) };
     }
 
     /// Get pointer to EFI services.
@@ -386,15 +416,20 @@ impl EfiServicesActivation {
         }
         let services = self.get().unwrap();
         // SAFETY: `services` is the firmware's runtime services table, mapped 1:1 in the aspace
-        // this guard activated, and this function is `#[sanitize(address = "off")]`. `var_name` is
-        // NUL-terminated, and `SetVariable` only reads it, `vendor_guid` and `data` while it runs.
+        // this guard activated, and this function is `#[sanitize(address = "off")]`.
+        let Some(set_variable) = (unsafe { (*services.as_ptr()).SetVariable }) else {
+            return EFI_UNSUPPORTED;
+        };
+        let data_ptr = if data.is_empty() { ptr::null() } else { data.as_ptr().cast() };
+        // SAFETY: `set_variable` is the firmware's `SetVariable`. `var_name` is NUL-terminated, and
+        // `SetVariable` only reads it, `vendor_guid` and `data` while it runs.
         unsafe {
-            ((*services.as_ptr()).SetVariable.unwrap())(
+            set_variable(
                 var_name.as_ptr().cast_mut(),
                 ptr::from_ref(vendor_guid).cast_mut(),
                 attributes,
                 data.len(),
-                data.as_ptr().cast(),
+                data_ptr,
             )
         }
     }

@@ -19,8 +19,9 @@ __BEGIN_CDECLS
 
 static const efi_status kEfiSuccess = EFI_SUCCESS;
 static const efi_status kEfiInvalidParameter =
-    EFI_INVALID_PARAMETER;                             // NOLINT(bugprone-signed-bitwise)
-static const efi_status kEfiNotFound = EFI_NOT_FOUND;  // NOLINT(bugprone-signed-bitwise)
+    EFI_INVALID_PARAMETER;                                  // NOLINT(bugprone-signed-bitwise)
+static const efi_status kEfiNotFound = EFI_NOT_FOUND;       // NOLINT(bugprone-signed-bitwise)
+static const efi_status kEfiUnsupported = EFI_UNSUPPORTED;  // NOLINT(bugprone-signed-bitwise)
 
 static const uint64_t kEfiMemoryRuntime = EFI_MEMORY_RUNTIME;
 static const uint64_t kEfiMemoryRo = EFI_MEMORY_RO;
