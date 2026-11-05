@@ -1784,8 +1784,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 if (pte & MMU_PTE_OUTPUT_ADDR_MASK) == (new_pte & MMU_PTE_OUTPUT_ADDR_MASK) {
                     // Upgrading permissions in place with the same output address acts like a
                     // protect: skip when nothing changes or when permissions would only be
-                    // reduced.
-                    if !ro && new_pte != pte {
+                    // reduced. `new_pte` does not carry `MMU_PTE_RES_PARITY` yet, so strip it
+                    // from `pte` before comparing.
+                    if !ro && new_pte != (pte & !MMU_PTE_RES_PARITY) {
                         ltrace! {
                             let entry_addr = core::ptr::from_ref(entry).addr();
                             let page_table =
@@ -1801,15 +1802,14 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                         cm.as_mut().flush_entry(vaddr, true);
                     }
                 } else {
-                    if !ro {
-                        // Output address is changing and the new mapping is not read-only: perform
-                        // break-before-make regardless of ALLOW_BBM so concurrent writes cannot be
-                        // lost across differing output addresses.
-                        update_pte(entry, MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
-                        cm.as_mut().flush_entry(vaddr, true);
-                        // Force the flush to complete before installing `new_pte`.
-                        cm.as_mut().flush();
-                    }
+                    // Output address is changing: perform break-before-make regardless of
+                    // ALLOW_BBM or permissions so stale translations are invalidated before
+                    // installing `new_pte` and concurrent writes cannot be lost across differing
+                    // output addresses.
+                    update_pte(entry, MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                    cm.as_mut().flush_entry(vaddr, true);
+                    // Force the flush to complete before installing `new_pte`.
+                    cm.as_mut().flush();
                     ltrace! {
                         let entry_addr = core::ptr::from_ref(entry).addr();
                         let page_table =
@@ -4268,7 +4268,9 @@ zr::static_assert_size_and_align!(
 #[unittest::suite(name = "arm64_mmu")]
 mod tests {
     use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
-    use unittest::{assert_false, assert_ok, expect_eq, expect_ok, expect_true, subtest};
+    use unittest::{
+        assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok, expect_true, subtest,
+    };
 
     const TEST_VIRTUAL_ADDRESS: usize = 1usize << 30; // arbitrary address
 
@@ -4425,6 +4427,153 @@ mod tests {
         // SAFETY: `aspace` is local and inactive.
         expect_ok!(unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 1, ARCH_UNMAP_OPTION_NONE) });
 
+        // SAFETY: `aspace` was never active on any CPU and all mappings have been unmapped.
+        expect_ok!(unsafe { aspace.destroy() });
+    }
+
+    #[doc = "upgrade-parity-and-ro-bbm"]
+    #[test]
+    fn upgrade_parity_and_ro_bbm() {
+        stack_pin_init!(
+            let aspace = ArmArchVmAspace::new(
+                USER_ASPACE_BASE,
+                USER_ASPACE_SIZE,
+                ArmAspaceType::kUser,
+                None,
+            )
+        );
+        // SAFETY: `aspace` is freshly constructed with valid user range `[USER_ASPACE_BASE, ...)`.
+        assert_ok!(unsafe { aspace.init() });
+
+        // Align `pa0` to `2 * page::SIZE` outside the physmap so `pa1 = pa0 | page::SIZE` toggles
+        // bit 12 without carry, guaranteeing opposite popcount parities (`MMU_PTE_RES_PARITY` set
+        // on exactly one of the two leaf PTEs).
+        // SAFETY: `gPhysmapSize` is a boot-initialized read-only global variable.
+        let pa0 = ((page::round_up(unsafe { bindings::gPhysmapSize }) + page::SIZE)
+            & !(2 * page::SIZE - 1)) as u64;
+        let pa1 = pa0 | (page::SIZE as u64);
+        assert_ne!(pa0.count_ones() % 2, pa1.count_ones() % 2);
+
+        const RW_FLAGS: ArchMmuFlags =
+            ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const RO_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
+
+        // SAFETY: `aspace` is never switched onto a CPU so no hardware dereferences `pa0` or `pa1`.
+        assert_ok!(unsafe {
+            aspace.map(TEST_VIRTUAL_ADDRESS, &[pa0, pa1], RW_FLAGS, ExistingEntryAction::Error)
+        });
+
+        {
+            lock!(let guard = aspace.lock_lock());
+            let locked = LockedAspace::new(&aspace, &guard);
+            let vaddr_base = aspace.vaddr_base.load(Ordering::Relaxed);
+            let top_size_shift = aspace.top_size_shift.load(Ordering::Relaxed);
+            let top_index_shift = aspace.top_index_shift.load(Ordering::Relaxed);
+            let tt_virt = aspace.tt_virt.load(Ordering::Relaxed);
+
+            // Re-upgrading unchanged non-RO entries across both parity states must skip PTE writes
+            // and queue zero TLB invalidations.
+            {
+                stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+                let paddrs = [pa0, pa1];
+                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, TEST_VIRTUAL_ADDRESS);
+                assert_true!(
+                    cursor.set_vaddr_relative_offset(vaddr_base, 1usize << top_size_shift)
+                );
+                // SAFETY: `aspace` is initialized and `tt_virt` is protected by `guard`.
+                let (res, mapped) = unsafe {
+                    locked.map_page_table(
+                        aspace.mmu_params_from_flags(RW_FLAGS),
+                        false,
+                        top_index_shift,
+                        tt_virt,
+                        ExistingEntryAction::Upgrade,
+                        &mut cursor,
+                        cm.as_mut(),
+                    )
+                };
+                expect_ok!(res);
+                expect_eq!(mapped, 0);
+                expect_eq!(cm.num_pending_tlbs, 0);
+            }
+
+            // Upgrading with `ro = true` and the same output address must neither downgrade
+            // permissions nor flush.
+            {
+                stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+                cm.as_mut().flush_entry(TEST_VIRTUAL_ADDRESS + 2 * page::SIZE, true);
+                expect_eq!(cm.num_pending_tlbs, 1);
+
+                let paddrs = [pa0];
+                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, TEST_VIRTUAL_ADDRESS);
+                assert_true!(
+                    cursor.set_vaddr_relative_offset(vaddr_base, 1usize << top_size_shift)
+                );
+                // SAFETY: `aspace` is initialized and `tt_virt` is protected by `guard`.
+                let (res, mapped) = unsafe {
+                    locked.map_page_table(
+                        aspace.mmu_params_from_flags(RO_FLAGS),
+                        true,
+                        top_index_shift,
+                        tt_virt,
+                        ExistingEntryAction::Upgrade,
+                        &mut cursor,
+                        cm.as_mut(),
+                    )
+                };
+                expect_ok!(res);
+                expect_eq!(mapped, 0);
+                expect_eq!(cm.num_pending_tlbs, 1);
+                let mut query_pa = 0;
+                let mut query_flags = 0;
+                expect_ok!(locked.query_locked(TEST_VIRTUAL_ADDRESS).map(|(pa_out, flags_out)| {
+                    query_pa = pa_out;
+                    query_flags = flags_out;
+                }));
+                expect_eq!(pa0, query_pa);
+                expect_eq!(RW_FLAGS, query_flags);
+            }
+
+            // Upgrading with `ro = true` and a different output address must perform synchronous
+            // break-before-make (draining `cm` via `cm.flush()`) before installing the new PTE.
+            {
+                stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+                cm.as_mut().flush_entry(TEST_VIRTUAL_ADDRESS + 2 * page::SIZE, true);
+                expect_eq!(cm.num_pending_tlbs, 1);
+
+                let paddrs = [pa1];
+                let mut cursor = MappingCursor::new(&paddrs, page::SIZE, TEST_VIRTUAL_ADDRESS);
+                assert_true!(
+                    cursor.set_vaddr_relative_offset(vaddr_base, 1usize << top_size_shift)
+                );
+                // SAFETY: `aspace` is initialized and `tt_virt` is protected by `guard`.
+                let (res, mapped) = unsafe {
+                    locked.map_page_table(
+                        aspace.mmu_params_from_flags(RO_FLAGS),
+                        true,
+                        top_index_shift,
+                        tt_virt,
+                        ExistingEntryAction::Upgrade,
+                        &mut cursor,
+                        cm.as_mut(),
+                    )
+                };
+                expect_ok!(res);
+                expect_eq!(mapped, 0);
+                expect_eq!(cm.num_pending_tlbs, 0);
+                let mut query_pa = 0;
+                let mut query_flags = 0;
+                expect_ok!(locked.query_locked(TEST_VIRTUAL_ADDRESS).map(|(pa_out, flags_out)| {
+                    query_pa = pa_out;
+                    query_flags = flags_out;
+                }));
+                expect_eq!(pa1, query_pa);
+                expect_eq!(RO_FLAGS, query_flags);
+            }
+        }
+
+        // SAFETY: `aspace` is local and inactive; unmap both pages before teardown.
+        expect_ok!(unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 2, ARCH_UNMAP_OPTION_NONE) });
         // SAFETY: `aspace` was never active on any CPU and all mappings have been unmapped.
         expect_ok!(unsafe { aspace.destroy() });
     }
