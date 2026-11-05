@@ -39,11 +39,16 @@ idk_cc_shared_library_zx(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//build/cpp:__pkg__",
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/graphics:__subpackages__",
+        "//src/lib/ddk:__pkg__",
         "//src/lib/trace/rust:__pkg__",
-        "//src/storage/lib/vfs/rust:__pkg__",
-        "//zircon/system/ulib/perftest:__pkg__",
-        "//zircon/system/ulib/trace:__pkg__",
-        "//zircon/system/ulib/trace-provider:__pkg__",
+        "//src/performance:__subpackages__",
+        "//src/storage:__subpackages__",
+        "//src/zircon:__subpackages__",
+        "//zircon/system:__subpackages__",
     ],
     deps = [
         ":trace-engine-headersonly",
@@ -69,7 +74,12 @@ idk_cc_source_library(
     category = "partner",
     idk_name = "trace-engine-headersonly",
     stable = True,
-    visibility = ["//visibility:private"],
+    visibility = [
+        "//zircon/system/ulib/trace:__pkg__",
+        "//zircon/system/ulib/trace-provider:__pkg__",
+        "//zircon/system/ulib/trace-reader:__pkg__",
+        "//zircon/system/ulib/trace-vthread:__pkg__",
+    ],
     deps = [
         # <trace-engine/handler.h> has #include <lib/async/dispatcher.h>.
         "//sdk/lib/async",
