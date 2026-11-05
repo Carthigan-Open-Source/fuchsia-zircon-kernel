@@ -37,7 +37,7 @@ use core::fmt::Write;
 use core::mem::{MaybeUninit, align_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use fbl::{Recyclable, RefPtr, UninitRecyclable, UniquePtr, pin_make_ref_counted, ref_counted};
 use kprint::kprintln;
 use lazy_init::LazyInit;
@@ -3112,10 +3112,15 @@ mod pi_tests {
                     pressure1_remaining_time_slice.raw_value(),
                     max_expected_pressure_remaining_capacity
                 );
-                expect_gt!(pressure2_remaining_time_slice.raw_value(), 0);
-                expect_lt!(
+                // The long waiter keeps its own window, which extends long_period -
+                // short_period past the compressed one, so it also keeps the capacity the
+                // join deferred past the short finish time (U * (long_period - short_period)
+                // = long_pressure_capacity / 2). It is charged only its proportional share of
+                // the spin (spin_duration / 4), not the compression shift.
+                expect_gt!(pressure2_remaining_time_slice.raw_value(), long_pressure_capacity / 2);
+                expect_le!(
                     pressure2_remaining_time_slice.raw_value(),
-                    max_expected_pressure_remaining_capacity
+                    long_pressure_capacity - spin_duration / 4
                 );
 
                 // The long waiter should leave the split with its own relative deadline and
@@ -3262,5 +3267,183 @@ mod pi_tests {
                 }
             }
         }
+    }
+
+    /// deadline to fair split preserves waiter period
+    #[test]
+    fn pi_test_deadline_to_fair_split_preserves_waiter_period() {
+        // Regression test for b/577229298: a short-period deadline waiter (2.6ms / 3ms)
+        // blocks on a running fair owner; the owner runs >= 1ms and releases the
+        // waiter. Verifies that the departing waiter keeps its own activation (3ms
+        // window, `0 < remaining <= capacity`) rather than adopting whatever activation
+        // the owner happened to have at the split.
+        const WAITER_CAP: zx_duration_mono_t = zx_usec(2600);
+        const WAITER_PERIOD: zx_duration_mono_t = zx_msec(3);
+        const OWNER_SPIN: zx_duration_mono_t = zx_msec(1);
+        const RETRY_WARNING_COUNT: usize = 1000;
+
+        let fair_profile = FairProfile::create(TEST_DEFAULT_WEIGHT, InheritableProfile::Yes);
+        let deadline_profile = DeadlineProfile::create(WAITER_CAP, WAITER_PERIOD);
+        assert_true!(fair_profile.is_some());
+        assert_true!(deadline_profile.is_some());
+        let fair_profile = fair_profile.unwrap();
+        let deadline_profile = deadline_profile.unwrap();
+
+        let owq_count = |owq: &LockedOwnedWaitQueue| -> u32 {
+            let owq_base: &OwnedWaitQueue = owq;
+            single_chain_lock_guard_owned!(
+                guard,
+                owq_base,
+                IRQ_SAVE_OPTION,
+                clt_tag!("pi_tests::d2f_split_preserves_period_poll")
+            );
+            guard.proof().count()
+        };
+
+        let mut retry_count: usize = 0;
+        let mut retry_test;
+        loop {
+            retry_test = false;
+
+            let owq1 = LockedOwnedWaitQueue::try_new();
+            let done_wq = LockedOwnedWaitQueue::try_new();
+            assert_true!(owq1.is_ok());
+            assert_true!(done_wq.is_ok());
+            let owq1 = owq1.unwrap();
+            let done_wq = done_wq.unwrap();
+
+            let owner_thread = TestThread::default();
+            let waiter_thread = TestThread::default();
+            let owner_ready = AtomicBool::new(false);
+            let abort_owner = AtomicBool::new(false);
+            // The waiter's dynamic parameters sampled right after the split, as raw values.
+            let post_start = AtomicI64::new(0);
+            let post_finish = AtomicI64::new(0);
+            let post_time_slice = AtomicI64::new(0);
+            let post_remaining = AtomicI64::new(0);
+
+            TestThread::reset_shutdown_barrier();
+            // On the happy path both threads are reset below and this is a no-op. On any early
+            // exit a worker may not have reached its blocking call yet, so release the queues
+            // and kill the workers rather than wait for them: an uninterrupted
+            // `block_and_assign_owner` with an infinite deadline would never return. The waiter
+            // goes first because its op borrows `owner_thread.thread()`.
+            let _cleanup = zr::defer(|| {
+                abort_owner.store(true, Ordering::SeqCst);
+                TestThread::clear_shutdown_barrier();
+                owq1.release_all_threads();
+                done_wq.release_all_threads();
+                let _ = waiter_thread.reset(true);
+                let _ = owner_thread.reset(true);
+            });
+
+            assert_true!(owner_thread.create(fair_profile.clone()));
+            assert_true!(waiter_thread.create(deadline_profile.clone()));
+
+            let owner_op = || {
+                owner_ready.store(true, Ordering::SeqCst);
+                // Stay actively Running while waiting for the deadline waiter to join: spin
+                // with the architectural pause hint rather than yielding the CPU.
+                while owq_count(&owq1) != 1 && !abort_owner.load(Ordering::SeqCst) {
+                    libarch::r#yield();
+                }
+                if abort_owner.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                let spin_until = current_mono_time().0 + OWNER_SPIN;
+                while current_mono_time().0 < spin_until {
+                    // Consume time slice under the inherited deadline.
+                }
+
+                owq1.release_all_threads();
+
+                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+                // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `done_wq`
+                // remains valid for the duration of the test.
+                unsafe {
+                    let preempt_disabled = PreemptDisabledToken::new();
+                    let _ = done_wq.block_and_assign_owner(
+                        &Deadline::infinite(),
+                        None,
+                        ResourceOwnership::Normal,
+                        Interruptible::Yes,
+                        &preempt_disabled,
+                    );
+                }
+            };
+            // SAFETY: All borrowed locals (`owq1`, `done_wq`, `owner_ready`, `abort_owner`,
+            // `owq_count`) are declared before `_cleanup`, which joins `owner_thread` before any
+            // of those locals go out of scope.
+            assert_true!(unsafe { owner_thread.run_op(owner_op) });
+
+            while !owner_ready.load(Ordering::SeqCst) {
+                let _ = sleep_relative(DurationMono(zx_usec(50)));
+            }
+
+            let waiter_op = || {
+                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+                // SAFETY: Preemption is disabled by `_eager_resched_disabler`, and `owq1`,
+                // `done_wq`, and `owner_thread` remain valid for the duration of the test.
+                unsafe {
+                    let preempt_disabled = PreemptDisabledToken::new();
+                    let _ = owq1.block_and_assign_owner(
+                        &Deadline::infinite(),
+                        Some(owner_thread.thread()),
+                        ResourceOwnership::Normal,
+                        Interruptible::Yes,
+                        &preempt_disabled,
+                    );
+                    let snap = waiter_thread.snapshot();
+                    post_start.store(snap.start_time.raw_value(), Ordering::SeqCst);
+                    post_finish.store(snap.finish_time.raw_value(), Ordering::SeqCst);
+                    post_time_slice.store(snap.time_slice_ns.raw_value(), Ordering::SeqCst);
+                    post_remaining
+                        .store(snap.remaining_time_slice_ns.raw_value(), Ordering::SeqCst);
+                    let _ = done_wq.block_and_assign_owner(
+                        &Deadline::infinite(),
+                        None,
+                        ResourceOwnership::Normal,
+                        Interruptible::Yes,
+                        &preempt_disabled,
+                    );
+                }
+            };
+            // SAFETY: As above; `_cleanup` joins `waiter_thread` before the captured locals drop.
+            assert_true!(unsafe { waiter_thread.run_op(waiter_op) });
+
+            while owq_count(&done_wq) != 2 {
+                let _ = sleep_relative(DurationMono(zx_usec(200)));
+            }
+
+            let start = post_start.load(Ordering::SeqCst);
+            let finish = post_finish.load(Ordering::SeqCst);
+            let time_slice = post_time_slice.load(Ordering::SeqCst);
+            let remaining = post_remaining.load(Ordering::SeqCst);
+            if remaining <= 0 {
+                // A hypervisor preemption that stalls `waiter_thread` past its 2.6ms slice
+                // before it blocks can leave `remaining_time_slice_ns <= 0` until its next
+                // activation; that is not what this test is about.
+                retry_test = true;
+            } else {
+                expect_eq!(finish - start, WAITER_PERIOD);
+                expect_eq!(time_slice, WAITER_CAP);
+                expect_gt!(remaining, 0);
+                expect_true!(remaining <= WAITER_CAP);
+            }
+
+            done_wq.release_all_threads();
+            assert_true!(waiter_thread.wait_for(TestThreadCondition::WaitingForShutdown));
+            assert_true!(owner_thread.wait_for(TestThreadCondition::WaitingForShutdown));
+            TestThread::clear_shutdown_barrier();
+            assert_true!(waiter_thread.reset(false));
+            assert_true!(owner_thread.reset(false));
+
+            retry_count += 1;
+            if !retry_test || retry_count >= RETRY_WARNING_COUNT {
+                break;
+            }
+        }
+        assert_false!(retry_test, "Reached retry limit due to suspected time loss");
     }
 }

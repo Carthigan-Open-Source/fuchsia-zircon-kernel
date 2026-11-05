@@ -8447,11 +8447,57 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
             target_old_ep.deadline().deadline_ns,
         );
 
-        // Give the dynamic deadline parameters over to the upstream node.
-        upstream.set_start_time(target.start_time());
-        upstream.set_finish_time(target.finish_time());
-        upstream.set_time_slice_ns(target.time_slice_ns());
-        upstream.set_time_slice_used_ns(target.time_slice_used_ns());
+        // The upstream node keeps the dynamic parameters of its own activation.
+        // While it was blocked nothing wrote them (a join only updates the
+        // target), so they still describe its own job: its own relative
+        // deadline, its own remaining capacity. If its finish time passed while
+        // it was blocked, `update_activation` starts a fresh activation when it
+        // is next queued, as for any thread.
+        //
+        // The target ran under the upstream's deadline on the upstream's
+        // capacity, so charge the upstream for what the target consumed since
+        // the join. The join gave the target the upstream's capacity and a
+        // finish time no later than the upstream's (the earliest of its
+        // waiters'), so if the target still holds that activation (same
+        // capacity, finish time not later, time slice used not less than the
+        // upstream's, which has not changed since), the difference in time
+        // slice used is the consumption plus, when the window was compressed
+        // to an earlier finish time by a shorter-period waiter, the
+        // compression shift `U * (upstream finish - target finish)` that the
+        // deadline-to-deadline split moves into time slice used (the lag
+        // equation). Subtract the shift so that only consumption is charged;
+        // otherwise the longer-period waiter would lose part of its capacity.
+        // If the target's parameters are something else, they are not a
+        // record of the inherited job and nothing is charged: a target that
+        // was between READY and RUNNING when the join landed keeps its fair
+        // activation, for example. Adopting the target's parameters wholesale
+        // in that case gave a deadline thread a window as long as the fair
+        // period (10 ms for a 3 ms deadline on Iris), under which it ran at
+        // lower urgency than its profile and, as the upstream of a later
+        // deadline-to-deadline join, pushed the composed start time past the
+        // other node's finish time and left that node ineligible for
+        // milliseconds on an idle CPU (b/577229298). Forgoing the charge there
+        // costs the upstream's peers at most one capacity over its current
+        // activation; the lag accounting in b/574119196 charges it exactly in
+        // every case.
+        if target.time_slice_ns() == upstream.time_slice_ns()
+            && target.finish_time() <= upstream.finish_time()
+            && target.time_slice_used_ns() >= upstream.time_slice_used_ns()
+        {
+            let zero = SchedDuration::from_raw(0);
+            let compression_shift = SchedDuration::from(
+                upstream_ep.deadline().utilization
+                    * (upstream.finish_time() - target.finish_time()),
+            );
+            let consumed = core::cmp::max(
+                target.time_slice_used_ns() - upstream.time_slice_used_ns() - compression_shift,
+                zero,
+            );
+            upstream.set_time_slice_used_ns(core::cmp::min(
+                upstream.time_slice_used_ns() + consumed,
+                upstream.time_slice_ns(),
+            ));
+        }
 
         // TODO(eieio): Just expire the time slice for now. This should actually
         // be split out the same way as for deadline threads.
@@ -13364,7 +13410,7 @@ mod tests {
     use super::{
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, EffectiveProfile,
         SchedDeadlineParams, SchedDuration, SchedTime, SchedUtilization, SchedWeight,
-        SchedulerState, Slope, sched_ms, sched_ns,
+        SchedulerState, Slope, sched_ms, sched_ns, sched_us,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -13743,5 +13789,129 @@ mod tests {
         }
         unittest::expect_eq!(state.start_time.raw_value(), 5_000);
         unittest::expect_eq!(state.finish_time.raw_value(), 15_000);
+    }
+
+    /// Builds a deadline `SchedulerState` with the given activation.
+    fn deadline_state(
+        capacity: SchedDuration,
+        period: SchedDuration,
+        start: SchedTime,
+        used: SchedDuration,
+    ) -> super::SchedulerState {
+        let mut state = super::SchedulerState::new(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(capacity, period),
+            false,
+        ));
+        state.start_time = start;
+        state.finish_time = start + period;
+        state.time_slice_ns = capacity;
+        state.time_slice_used_ns = used;
+        state
+    }
+
+    /// Builds a fair `SchedulerState` that inherits a deadline from a single waiter, returning
+    /// the state together with its deadline (old) and fair (new) effective profiles as seen by
+    /// a deadline-to-fair split.
+    fn fair_target_inheriting(
+        waiter: &super::SchedulerState,
+    ) -> (super::SchedulerState, EffectiveProfile, EffectiveProfile) {
+        let mut target = super::SchedulerState::new(BaseProfile::new_fair(16));
+        let params = waiter.effective_profile.deadline();
+        target.inherited_profile_values.uncapped_utilization = params.utilization;
+        target.inherited_profile_values.min_deadline = params.deadline_ns;
+        target.effective_profile.mark_inherited_profile_changed();
+        target.recompute_effective_profile();
+        let old_ep = target.effective_profile;
+        assert!(old_ep.is_deadline());
+        target.inherited_profile_values.uncapped_utilization = SchedUtilization::from_raw(0);
+        target.inherited_profile_values.min_deadline = SchedDuration::from_raw(i64::MAX);
+        target.effective_profile.mark_inherited_profile_changed();
+        target.recompute_effective_profile();
+        let new_ep = target.effective_profile;
+        assert!(new_ep.is_fair());
+        (target, old_ep, new_ep)
+    }
+
+    /// Deadline waiter splitting from a fair target holding a fair activation keeps its own.
+    #[test]
+    fn test_deadline_to_fair_split_keeps_waiter_activation() {
+        // The target was between READY and RUNNING when the join landed, so it kept its fair
+        // activation rather than adopting the waiter's; the waiter must not adopt it back and
+        // is not charged (b/577229298).
+        let capacity = sched_us(2600);
+        let period = sched_ms(3);
+        let mut waiter = deadline_state(
+            capacity,
+            period,
+            SchedTime::from_raw(sched_ms(10).raw_value()),
+            sched_us(250),
+        );
+        let (mut target, old_ep, new_ep) = fair_target_inheriting(&waiter);
+        // A 10 ms fair window with the inherited capacity, 1 ms consumed.
+        target.start_time = SchedTime::from_raw(sched_ms(10).raw_value());
+        target.finish_time = SchedTime::from_raw(sched_ms(20).raw_value());
+        target.time_slice_ns = capacity;
+        target.time_slice_used_ns = sched_ms(1);
+
+        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
+            SchedTime::from_raw(sched_ms(11).raw_value())
+        });
+
+        unittest::expect_eq!(waiter.start_time.raw_value(), sched_ms(10).raw_value());
+        unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(13).raw_value());
+        unittest::expect_eq!(waiter.time_slice_ns.raw_value(), capacity.raw_value());
+        unittest::expect_eq!(waiter.time_slice_used_ns.raw_value(), sched_us(250).raw_value());
+    }
+
+    /// Deadline waiter splitting from a target still holding its lent activation is charged.
+    #[test]
+    fn test_deadline_to_fair_split_charges_waiter_for_consumption() {
+        let capacity = sched_us(2600);
+        let period = sched_ms(3);
+        let mut waiter = deadline_state(
+            capacity,
+            period,
+            SchedTime::from_raw(sched_ms(10).raw_value()),
+            sched_us(250),
+        );
+        let (mut target, old_ep, new_ep) = fair_target_inheriting(&waiter);
+        // The target holds the waiter's activation and has run 1 ms more under it.
+        target.start_time = waiter.start_time;
+        target.finish_time = waiter.finish_time;
+        target.time_slice_ns = capacity;
+        target.time_slice_used_ns = sched_us(1250);
+
+        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
+            SchedTime::from_raw(sched_ms(11).raw_value())
+        });
+
+        unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(13).raw_value());
+        unittest::expect_eq!(waiter.time_slice_ns.raw_value(), capacity.raw_value());
+        unittest::expect_eq!(waiter.time_slice_used_ns.raw_value(), sched_us(1250).raw_value());
+    }
+
+    /// Deadline waiter splitting from a target with a window compressed by another waiter pays only consumption.
+    #[test]
+    fn test_deadline_to_fair_split_charges_consumption_not_compression() {
+        // The target's window was compressed to the shorter waiter's finish time, so its time
+        // slice used includes the compression shift `U * (8 ms - 4 ms) = 1 ms` on top of the
+        // 0.5 ms actually consumed; only the consumption is charged to the longer-period waiter.
+        let capacity = sched_ms(2);
+        let period = sched_ms(8);
+        let mut waiter = deadline_state(capacity, period, SchedTime::from_raw(0), sched_ms(0));
+        let (mut target, old_ep, new_ep) = fair_target_inheriting(&waiter);
+        // Composed with a 1 ms / 4 ms waiter: finish 4 ms, slice 2 ms, used 1.5 ms after the
+        // shorter waiter split off (0.5 ms consumed + 1 ms compression shift).
+        target.start_time = SchedTime::from_raw(0);
+        target.finish_time = SchedTime::from_raw(sched_ms(4).raw_value());
+        target.time_slice_ns = capacity;
+        target.time_slice_used_ns = sched_us(1500);
+
+        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
+            SchedTime::from_raw(sched_ms(1).raw_value())
+        });
+
+        unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(8).raw_value());
+        unittest::expect_eq!(waiter.time_slice_used_ns.raw_value(), sched_us(500).raw_value());
     }
 }
