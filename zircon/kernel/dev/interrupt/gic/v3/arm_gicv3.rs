@@ -1818,7 +1818,7 @@ mod tests {
             // Send a reschedule IPI to ourselves.  Interrupts are disabled, so it remains pending.
             expect_ok!(GICV3_DRIVER.send_ipi(cpu_num_to_mask(cpu), MpIpi::Reschedule));
             let pending_before = (0..MAX_POLLS).any(|_| {
-                core::hint::spin_loop();
+                libarch::r#yield();
                 is_sgi_ppi_pending(cpu, vector)
             });
             assert_true!(pending_before, "self IPI did not become pending");
@@ -1844,7 +1844,7 @@ mod tests {
 
         // Now that interrupts are enabled again, the preserved IPI should be taken (harmlessly).
         let taken = (0..MAX_POLLS).any(|_| {
-            core::hint::spin_loop();
+            libarch::r#yield();
             !is_sgi_ppi_pending(cpu, vector)
         });
         expect_true!(taken);

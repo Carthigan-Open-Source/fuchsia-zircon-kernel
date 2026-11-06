@@ -5559,7 +5559,7 @@ mod preempt_disable_tests {
         });
         // Spin until timer_ran is set by the interrupt handler.
         while !timer_ran.load(Ordering::SeqCst) {
-            core::hint::spin_loop();
+            libarch::r#yield();
         }
         expect_eq!(preemption_state.preempts_pending(), cpu_num_to_mask(curr_cpu_num()));
         // SAFETY: `preemption_state` is the current thread's, this pairs with the

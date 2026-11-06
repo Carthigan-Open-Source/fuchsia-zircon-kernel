@@ -1189,7 +1189,7 @@ mod tests {
             // `owq` lock acquisition above to the test thread's reads after it observes `held`.
             ctx.held.store(true, Ordering::Release);
             while current_mono_time().0 < hold_until {
-                core::hint::spin_loop();
+                libarch::r#yield();
             }
             TransactionResult::DONE
         });
