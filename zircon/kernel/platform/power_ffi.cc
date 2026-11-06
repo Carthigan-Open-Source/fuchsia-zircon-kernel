@@ -48,7 +48,10 @@ FFI_ALWAYS_INLINE void cpp_platform_specific_halt(platform_halt_action suggested
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_platform_panic_start() { platform_panic_start(); }
+FFI_ALWAYS_INLINE void cpp_platform_panic_start(bool halt_other_cpus) {
+  platform_panic_start(halt_other_cpus ? PanicStartHaltOtherCpus::Yes
+                                       : PanicStartHaltOtherCpus::No);
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_platform_halt_cpu() { platform_halt_cpu(); }

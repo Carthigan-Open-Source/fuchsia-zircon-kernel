@@ -12738,7 +12738,7 @@ impl Scheduler {
     /// - Interrupts are disabled.
     /// - No `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is held
     ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
-    unsafe fn migrate_unpinned_threads(this: *mut Self) {
+    pub(crate) unsafe fn migrate_unpinned_threads(this: *mut Self) {
         let _trace = local_ktrace_begin_scope!(COMMON, "sched_migrate_unpinned");
         let current_cpu = crate::arch_rs::curr_cpu_num();
         // SAFETY: `this` points to an initialized `Scheduler`.

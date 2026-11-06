@@ -209,6 +209,9 @@ unsafe extern "C" {
     fn cpp_lockup_get_critical_section_oops_count() -> i64;
     /// Returns the number of times a "no heartbeat" oops was triggered.
     fn cpp_lockup_get_no_heartbeat_oops_count() -> i64;
+    fn cpp_lockup_percpu_shutdown();
+    fn cpp_can_dump_registers_and_backtrace() -> bool;
+    fn cpp_dump_registers_and_backtrace_stdout(cpu: u32) -> zx_types::zx_status_t;
 }
 
 #[inline]
@@ -432,6 +435,31 @@ pub fn lockup_get_critical_section_oops_count() -> i64 {
 pub fn lockup_get_no_heartbeat_oops_count() -> i64 {
     // SAFETY: Sums a kernel counter across CPUs with no preconditions.
     unsafe { cpp_lockup_get_no_heartbeat_oops_count() }
+}
+
+/// Shuts down the lockup detector for the calling CPU.
+#[inline]
+pub fn lockup_percpu_shutdown() {
+    // SAFETY: Shuts down the lockup detector on the calling CPU.
+    unsafe { cpp_lockup_percpu_shutdown() };
+}
+
+/// Returns `true` if the target architecture supports dumping registers and backtraces for a CPU.
+#[inline]
+pub fn can_dump_registers_and_backtrace() -> bool {
+    // SAFETY: Pure query function with no preconditions.
+    unsafe { cpp_can_dump_registers_and_backtrace() }
+}
+
+/// Dumps registers and backtrace for `cpu` to stdout.
+#[inline]
+pub fn dump_registers_and_backtrace_stdout(cpu: u32) -> Result<(), zx_status::Status> {
+    if !crate::kernel::types::is_valid_cpu_num(cpu) || cpu >= crate::arch_rs::max_num_cpus() {
+        return Err(zx_status::Status::INVALID_ARGS);
+    }
+    // SAFETY: `cpu` is a valid CPU index strictly less than both `SMP_MAX_CPUS` and
+    // `max_num_cpus()`, and `stdout` is passed internally in C++.
+    zx_status::Status::ok(unsafe { cpp_dump_registers_and_backtrace_stdout(cpu) })
 }
 
 #[cfg(console_enabled)]

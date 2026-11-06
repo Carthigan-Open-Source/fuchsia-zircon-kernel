@@ -167,7 +167,9 @@ FFI_ALWAYS_INLINE void cpp_lock_dep_acquire(void* lock, const void* class_id, vo
         // `KMutexGuardMultiple`).
         ZX_DEBUG_ASSERT(!assert_nestable ||
                         lockdep::ValidatorLockClassState::IsNestable(entry->id()));
-        lockdep::ThreadLockState::Get(flags)->Acquire(entry);
+        if (!lockdep::ValidatorLockClassState::IsTrackingDisabled(entry->id())) {
+          lockdep::ThreadLockState::Get(flags)->Acquire(entry);
+        }
       }
     }
   }
@@ -180,7 +182,8 @@ FFI_ALWAYS_INLINE void cpp_lock_dep_release(void* entry_storage, lockdep::LockFl
     if (entry_storage != nullptr) {
       LockValidationGuard guard;
       auto* entry = static_cast<lockdep::AcquiredLockEntry*>(entry_storage);
-      if (entry->id() != lockdep::kInvalidLockClassId) {
+      if (entry->id() != lockdep::kInvalidLockClassId &&
+          !lockdep::ValidatorLockClassState::IsTrackingDisabled(entry->id())) {
         lockdep::ThreadLockState::Get(flags)->Release(entry);
       }
       entry->~AcquiredLockEntry();
@@ -195,7 +198,8 @@ FFI_ALWAYS_INLINE void cpp_lock_validate_release(void* entry_storage, lockdep::L
     if (entry_storage != nullptr) {
       LockValidationGuard guard;
       auto* entry = static_cast<lockdep::AcquiredLockEntry*>(entry_storage);
-      if (entry->id() != lockdep::kInvalidLockClassId) {
+      if (entry->id() != lockdep::kInvalidLockClassId &&
+          !lockdep::ValidatorLockClassState::IsTrackingDisabled(entry->id())) {
         lockdep::ThreadLockState::Get(flags)->Release(entry);
       }
     }
@@ -209,7 +213,8 @@ FFI_ALWAYS_INLINE void cpp_lock_validate_acquire(void* entry_storage, lockdep::L
     if (entry_storage != nullptr) {
       LockValidationGuard guard;
       auto* entry = static_cast<lockdep::AcquiredLockEntry*>(entry_storage);
-      if (entry->id() != lockdep::kInvalidLockClassId) {
+      if (entry->id() != lockdep::kInvalidLockClassId &&
+          !lockdep::ValidatorLockClassState::IsTrackingDisabled(entry->id())) {
         lockdep::ThreadLockState::Get(flags)->Acquire(entry);
       }
     }

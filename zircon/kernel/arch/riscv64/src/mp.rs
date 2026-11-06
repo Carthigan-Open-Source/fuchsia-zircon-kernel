@@ -17,13 +17,8 @@ type hart_id_t = u32;
 
 unsafe extern "C" {
     pub static mut riscv64_num_cpus: u32;
-    fn cpp_mp_get_online_mask() -> cpu_mask_t;
     fn cpp_interrupt_send_ipi(cpu_mask: cpu_mask_t, ipi: MpIpi) -> Result<(), Status>;
     fn cpp_interrupt_init_percpu();
-    fn cpp_mp_mbx_reschedule_irq();
-    fn cpp_mp_mbx_generic_irq();
-    fn cpp_mp_mbx_interrupt_irq();
-    fn cpp_mp_is_cpu_online(cpu_id: cpu_num_t) -> bool;
     fn cpp_platform_halt_cpu();
 }
 
@@ -275,13 +270,11 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t
     // translate the high level target + mask mechanism into just a mask
     match target {
         MpIpiTarget::All => {
-            // SAFETY: Reads the C++ layer online CPU mask scalar.
-            cpu_mask = unsafe { cpp_mp_get_online_mask() };
+            cpu_mask = crate::kernel::mp::get_online_mask();
         }
         MpIpiTarget::AllButLocal => {
             let curr_cpu = arch_curr_cpu_num();
-            // SAFETY: Reads the C++ layer online CPU mask scalar.
-            cpu_mask = (unsafe { cpp_mp_get_online_mask() }) & !(1u32 << curr_cpu);
+            cpu_mask = crate::kernel::mp::get_online_mask() & !(1u32 << curr_cpu);
         }
         MpIpiTarget::Mask => {}
     }
@@ -351,18 +344,17 @@ pub extern "C" fn riscv64_software_exception() {
     };
 
     if (reason & (1u32 << (crate::kernel::mp::MpIpi::Reschedule as u8))) != 0 {
-        // SAFETY: Delegating generic IPI callback processing to C++.
-        unsafe { cpp_mp_mbx_reschedule_irq() };
+        // SAFETY: Called from the supervisor software interrupt handler with interrupts disabled.
+        unsafe { crate::kernel::mp::mbx_reschedule_irq() };
         reason &= !(1u32 << (crate::kernel::mp::MpIpi::Reschedule as u8));
     }
     if (reason & (1u32 << (crate::kernel::mp::MpIpi::Generic as u8))) != 0 {
-        // SAFETY: Delegating generic IPI callback processing to C++.
-        unsafe { cpp_mp_mbx_generic_irq() };
+        // SAFETY: Called from the supervisor software interrupt handler with interrupts disabled.
+        unsafe { crate::kernel::mp::mbx_generic_irq() };
         reason &= !(1u32 << (crate::kernel::mp::MpIpi::Generic as u8));
     }
     if (reason & (1u32 << (crate::kernel::mp::MpIpi::Interrupt as u8))) != 0 {
-        // SAFETY: Delegating interrupt IPI callback processing to C++.
-        unsafe { cpp_mp_mbx_interrupt_irq() };
+        crate::kernel::mp::mbx_interrupt_irq();
         reason &= !(1u32 << (crate::kernel::mp::MpIpi::Interrupt as u8));
     }
     if (reason & (1u32 << (crate::kernel::mp::MpIpi::Halt as u8))) != 0 {
@@ -443,8 +435,7 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> 
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: takes a CPU number by value and queries the generic online mask.
-    if unsafe { cpp_mp_is_cpu_online(cpu_id) } {
+    if crate::kernel::mp::is_cpu_online(cpu_id) {
         return Err(Status::BAD_STATE);
     }
     let hart_id = arch_cpu_num_to_hart_id(cpu_id);

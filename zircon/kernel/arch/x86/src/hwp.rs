@@ -226,11 +226,14 @@ mod console {
             return Status::INVALID_ARGS.into_raw();
         };
 
-        sync_exec(MpIpiTarget::All, 0, || {
-            let cpuid = RealCpuId;
-            let mut msr = RealMsrAccess;
-            intel_hwp_init(&cpuid, &mut msr, policy);
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                let cpuid = RealCpuId;
+                let mut msr = RealMsrAccess;
+                intel_hwp_init(&cpuid, &mut msr, policy);
+            });
+        }
 
         kprintln!("Policy updated to '{:s}'.", argv[0].as_str());
         ZX_OK
@@ -251,11 +254,14 @@ mod console {
         let desired_perf = PerformanceLevel(desired_freq as u8);
         let request =
             make_hwp_request(desired_perf, desired_perf, desired_perf, MAX_PERFORMANCE_EPP);
-        sync_exec(MpIpiTarget::All, 0, || {
-            let mut msr = RealMsrAccess;
-            msr.write_msr(X86_MSR_IA32_PM_ENABLE, 1);
-            msr.write_msr(X86_MSR_IA32_HWP_REQUEST, request);
-        });
+        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {
+                let mut msr = RealMsrAccess;
+                msr.write_msr(X86_MSR_IA32_PM_ENABLE, 1);
+                msr.write_msr(X86_MSR_IA32_HWP_REQUEST, request);
+            });
+        }
 
         kprintln!("Frequency set to target {desired_freq}.");
         ZX_OK

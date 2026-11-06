@@ -33,14 +33,17 @@ pub unsafe fn read_msr_on_cpu(cpu: cpu_num_t, msr_id: u32) -> Result<u64, Status
     let executed = AtomicBool::new(false);
     let val = AtomicU64::new(0);
     let mask = cpu_num_to_mask(cpu);
-    sync_exec(MpIpiTarget::Mask, mask, || {
-        // SAFETY: Caller guarantees `msr_id` is an implemented, readable MSR on `cpu`.
-        let msr_val = unsafe { read_msr(msr_id) };
-        // Ordering::Relaxed is sufficient because `sync_exec` provides the cross-CPU
-        // synchronization barrier before returning to the caller.
-        val.store(msr_val, Ordering::Relaxed);
-        executed.store(true, Ordering::Relaxed);
-    });
+    // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled, and the caller
+    // guarantees `msr_id` is an implemented, readable MSR on `cpu`.
+    unsafe {
+        sync_exec(MpIpiTarget::Mask, mask, || {
+            let msr_val = read_msr(msr_id);
+            // Ordering::Relaxed is sufficient because `sync_exec` provides the cross-CPU
+            // synchronization barrier before returning to the caller.
+            val.store(msr_val, Ordering::Relaxed);
+            executed.store(true, Ordering::Relaxed);
+        });
+    }
     if !executed.into_inner() {
         core::hint::cold_path();
         return Err(Status::BAD_STATE);
@@ -67,13 +70,16 @@ pub unsafe fn write_msr_on_cpu(cpu: cpu_num_t, msr_id: u32, val: u64) -> Result<
 
     let executed = AtomicBool::new(false);
     let mask = cpu_num_to_mask(cpu);
-    sync_exec(MpIpiTarget::Mask, mask, || {
-        // SAFETY: Caller guarantees `msr_id` is writable and `val` is valid on `cpu`.
-        unsafe { write_msr(msr_id, val) };
-        // Ordering::Relaxed is sufficient because `sync_exec` provides the cross-CPU
-        // synchronization barrier before returning to the caller.
-        executed.store(true, Ordering::Relaxed);
-    });
+    // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled, and the caller
+    // guarantees `msr_id` is writable and `val` is valid on `cpu`.
+    unsafe {
+        sync_exec(MpIpiTarget::Mask, mask, || {
+            write_msr(msr_id, val);
+            // Ordering::Relaxed is sufficient because `sync_exec` provides the cross-CPU
+            // synchronization barrier before returning to the caller.
+            executed.store(true, Ordering::Relaxed);
+        });
+    }
     if !executed.into_inner() {
         core::hint::cold_path();
         return Err(Status::BAD_STATE);

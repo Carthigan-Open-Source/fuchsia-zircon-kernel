@@ -23,7 +23,6 @@ source_set("kernel") {
     "init.cc",
     "interrupt_ffi.cc",
     "koid_ffi.cc",
-    "mp.cc",
     "mp_ffi.cc",
     "mutex.cc",
     "owned_wait_queue.cc",
