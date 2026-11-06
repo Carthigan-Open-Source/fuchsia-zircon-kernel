@@ -2577,3 +2577,14 @@ TEST(ImageFormat, P010BitsPerPixel) {
   EXPECT_EQ(2 * ImageFormatStrideBytesPerWidthPixel(nv12),
             ImageFormatStrideBytesPerWidthPixel(p010));
 }
+
+TEST(ImageFormat, TenBitRgbColorSpaces) {
+  for (auto pixel_format :
+       {fuchsia_images2::PixelFormat::kA2B10G10R10, fuchsia_images2::PixelFormat::kA2R10G10B10}) {
+    PixelFormatAndModifier format(pixel_format, fuchsia_images2::PixelFormatModifier::kLinear);
+    EXPECT_TRUE(
+        ImageFormatIsSupportedColorSpaceForPixelFormat(fuchsia_images2::ColorSpace::kSrgb, format));
+    EXPECT_FALSE(ImageFormatIsSupportedColorSpaceForPixelFormat(
+        fuchsia_images2::ColorSpace::kRec2020, format));
+  }
+}

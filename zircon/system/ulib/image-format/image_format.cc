@@ -99,8 +99,8 @@ const std::map<PixelFormatWire, SamplingInfo> kPixelFormatSamplingInfo = {
     {PixelFormat::kR8, {{8}, {kColorType_RGB, kColorType_YUV}}},
 
     {PixelFormat::kR8G8, {{8}, {kColorType_RGB}}},
-    {PixelFormat::kA2B10G10R10, {{8}, {kColorType_RGB}}},
-    {PixelFormat::kA2R10G10B10, {{8}, {kColorType_RGB}}},
+    {PixelFormat::kA2B10G10R10, {{10}, {kColorType_RGB}}},
+    {PixelFormat::kA2R10G10B10, {{10}, {kColorType_RGB}}},
 };
 
 constexpr CheckedNumeric<uint32_t> kTransactionEliminationAlignment = 64;
