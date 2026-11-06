@@ -1018,19 +1018,8 @@ a lock holder) eligible to run:
    to what lag conservation allows (by at most the target's old remaining time
    slice) and is reported by the scheduler.pi.join-slice-preserved counters.
 
- * A fair target whose start time is in the future (it exhausted its previous
-   activation) starts a new activation immediately when it gains inherited
-   weight, rather than remaining ineligible for the rest of its period while
-   the fair thread that boosted it waits.
-
- * A target that becomes fair again, by shedding an inherited deadline or by
-   a base profile change, starts a new fair activation immediately instead of
-   running out its stale deadline activation. (A target that becomes deadline
-   always starts a new deadline activation, carrying over the consumed
-   fraction of its fair time slice; that is not gated by this option.)
-
 When disabled, the time slice of a deadline target is composed strictly by the
-lag equation and clamped at zero, and fair activations are left as they are.
+lag equation and clamped at zero.
 
 TODO(https://fxbug.dev/573204130): Remove once enabled by default.
 )""")
