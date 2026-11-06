@@ -6,7 +6,7 @@
 
 use crate::arch_rs::ints_disabled;
 use crate::counters::define_kcounter;
-use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
+use crate::kernel::deadline::Deadline;
 use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::kernel::scheduler::peek_active_mask;
 use crate::kernel::thread::{AutoPreemptDisabler, THREAD_SIGNAL_SUSPEND};
@@ -25,7 +25,7 @@ use boot_options::BootOptions;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use fbl::{DoublyLinkedList, SinglyLinkedListNode};
@@ -33,14 +33,12 @@ use ksync::{KMutex, LockToken, guarded, kcell_init};
 use pin_init::{PinInit, Wrapper, pin_data, pin_init};
 use pmm_node_bindings as bindings;
 use zx_status::Status;
-use zx_types::{zx_duration_t, zx_instant_mono_t, zx_status_t};
+use zx_types::{zx_paddr_t, zx_status_t};
 
 const LOCAL_TRACE: u32 = 0;
 
-// TODO(https://fxbug.dev/549318457): Ideally we would use an rng from the standard rand crate, but
-// even the smallest rng source is 128 bits, and to maintain data layout compatibility with C++ it
-// must be 64-bits. Once C++ no longer references the data structure directly this can be dropped,
-// the C library rand_r no longer used and this definition removed.
+// TODO(https://fxbug.dev/549318457): Replace the C library `rand_r` with an RNG from the standard
+// `rand` crate and remove this definition.
 const RAND_MAX: core::ffi::c_int = 0x7fff_ffff;
 
 // TODO(https://fxbug.dev/521834554): Replicating the C++ version of this constant here until a
@@ -51,10 +49,9 @@ define_kcounter!(PMM_ALLOC_FAILED, "vm.pmm.alloc.failed", Sum);
 define_kcounter!(PMM_ALLOC_DELAYED, "vm.pmm.alloc.delayed", Sum);
 
 /// The source of a user-visible allocation failure reported to [`PmmNode::report_alloc_failure`].
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum AllocFailureType {
-    None = 0,
+    None,
     Pmm,
     Heap,
     Handle,
@@ -89,7 +86,6 @@ pub const ALLOC_FLAG_CAN_WAIT: u32 = bindings::PMM_ALLOC_FLAG_CAN_WAIT;
 /// Tell this PmmNode that we've failed a user-visible allocation.  Calling this method will
 /// (optionally) trigger an asynchronous OOM response. To improve diagnostics some information
 /// about the source of the failure can be provided.
-#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AllocFailure {
     pub r#type: AllocFailureType,
@@ -119,32 +115,7 @@ impl AllocFailure {
     }
 }
 
-// Compile-time layout assertions against the C++ storage reserved for `AllocFailure`. C++ zero
-// initializes this storage, so the all-zeros pattern must be `AllocFailure::default()`.
-zr::static_assert!(
-    core::mem::size_of::<AllocFailure>()
-        == core::mem::size_of::<bindings::PmmNode_AllocFailureStorage>()
-);
-zr::static_assert!(
-    core::mem::align_of::<AllocFailure>()
-        == core::mem::align_of::<bindings::PmmNode_AllocFailureStorage>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(AllocFailure, r#type)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, type_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(AllocFailure, size)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, size)
-);
-zr::static_assert!(
-    core::mem::offset_of!(AllocFailure, free_count)
-        == core::mem::offset_of!(bindings::PmmNode_AllocFailureStorage, free_count)
-);
-zr::static_assert!(AllocFailureType::None as u8 == 0);
-
 /// Controls the behavior of requests that have the PMM_ALLOC_FLAG_CAN_WAIT.
-#[repr(u32)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ShouldWaitState {
     /// The PMM_ALLOC_FLAG_CAN_WAIT should never be followed and we will always attempt to perform
@@ -157,22 +128,6 @@ pub enum ShouldWaitState {
     /// level is reset.
     UntilReset,
 }
-
-// Compile-time layout assertions against C++ ShouldWaitState
-zr::static_assert!(
-    core::mem::size_of::<ShouldWaitState>()
-        == core::mem::size_of::<bindings::PmmNode_ShouldWaitState>()
-);
-zr::static_assert!(
-    ShouldWaitState::Never as u32 == bindings::PmmNode_ShouldWaitState::Never as u32
-);
-zr::static_assert!(
-    ShouldWaitState::OnceLevelTripped as u32
-        == bindings::PmmNode_ShouldWaitState::OnceLevelTripped as u32
-);
-zr::static_assert!(
-    ShouldWaitState::UntilReset as u32 == bindings::PmmNode_ShouldWaitState::UntilReset as u32
-);
 
 /// Waiter node for loaned page freeing synchronization.
 #[derive(fbl::SinglyLinkedListContainable)]
@@ -212,12 +167,12 @@ pub struct FreeLoanedPagesHolder {
     /// FreeLoanedPagesHolder repeatedly having pages moved into it and free'd to the PMM
     /// concurrently with attempts to wait on it.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
-    /// PmmNode::loaned_list_lock_.
+    /// `PmmNode::loaned_list_lock`.
     pub used: bool,
     /// List of pages presently owned by this object. Every page in this list is defined to be in
     /// the ALLOC state with |owner| set to this object.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
-    /// PmmNode::loaned_list_lock_.
+    /// `PmmNode::loaned_list_lock`.
     #[pin]
     pub pages: VmPageDoublyLinkedList,
     /// Maintain a list of waiters to be notified once pages have been freed. The Waiter object
@@ -322,6 +277,8 @@ fn return_pages_to_free_list(
 }
 
 /// Per-NUMA node collection of physical memory arenas and bookkeeping.
+// `repr(C)` preserves the declaration order of the fields, which groups related fields together,
+// rather than allowing the compiler to reorder them.
 #[repr(C)]
 #[guarded]
 pub struct PmmNode {
@@ -330,8 +287,9 @@ pub struct PmmNode {
     #[mutex]
     lock: KMutex<TrackedMutex>,
 
-    #[guarded_by(lock)]
-    arena_cumulative_size: u64,
+    /// Total bytes across all initialized arenas. Only mutated during single-threaded early boot
+    /// (`init_arena`) and read-only thereafter.
+    arena_cumulative_size: UnsafeCell<u64>,
     // This is both an atomic and guarded by lock as we would like modifications to require the
     // lock, as logic in the system relies on the free_count not changing whilst the lock is
     // held, but also be an atomic so it can be correctly read without the lock.
@@ -443,158 +401,54 @@ pub struct PmmNode {
     #[guarded_by(lock)]
     random_should_wait_seed: usize,
 
-    #[guarded_by(lock)]
-    used_arena_count: usize,
-    #[guarded_by(lock)]
-    arenas: [PmmArena; PmmNode::ARENA_COUNT],
-
-    phantom: core::marker::PhantomData<core::marker::PhantomPinned>,
+    // Initialized once during single-threaded early boot (`init_arena`) and read-only thereafter,
+    // allowing lockless shared references after boot (`PmmArena` interior state mutated at runtime
+    // is atomic).
+    // Safety invariant: `used_arena_count <= Self::ARENA_COUNT`.
+    used_arena_count: UnsafeCell<usize>,
+    arenas: UnsafeCell<[PmmArena; PmmNode::ARENA_COUNT]>,
 }
 
-// Compile-time layout assertions against the C++ PmmNode type via bindgen.
-zr::static_assert!(core::mem::size_of::<PmmNode>() == core::mem::size_of::<bindings::PmmNode>());
-zr::static_assert!(core::mem::align_of::<PmmNode>() == core::mem::align_of::<bindings::PmmNode>());
+zr::static_assert!(PmmNode::ARENA_COUNT == (1 << PmmNode::ARENA_BITS));
+// C++ code that packs page indices (see <vm/vm_page_list.h>) relies on this value.
+zr::static_assert!(PmmNode::INDEX_ZERO_BITS == bindings::PmmNode_kIndexZeroBits);
+// `page_to_index` packs a 1-based page index (`get_index(page) + 1`), so `MAX_PAGES_PER_ARENA`
+// must fit without overflowing the `u32` representation when shifted into place.
 zr::static_assert!(
-    core::mem::offset_of!(PmmNode, canary) == core::mem::offset_of!(bindings::PmmNode, canary_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, lock) == core::mem::offset_of!(bindings::PmmNode, lock_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, arena_cumulative_size)
-        == core::mem::offset_of!(bindings::PmmNode, arena_cumulative_size_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, free_count)
-        == core::mem::offset_of!(bindings::PmmNode, free_count_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, free_loaned_count)
-        == core::mem::offset_of!(bindings::PmmNode, free_loaned_count_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, loaned_count)
-        == core::mem::offset_of!(bindings::PmmNode, loaned_count_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, loan_cancelled_count)
-        == core::mem::offset_of!(bindings::PmmNode, loan_cancelled_count_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, free_list)
-        == core::mem::offset_of!(bindings::PmmNode, free_list_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, loaned_list_lock)
-        == core::mem::offset_of!(bindings::PmmNode, loaned_list_lock_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, free_loaned_list)
-        == core::mem::offset_of!(bindings::PmmNode, free_loaned_list_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, phys_handoff_temporary_list)
-        == core::mem::offset_of!(bindings::PmmNode, phys_handoff_temporary_list_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, phys_handoff_vmo_list)
-        == core::mem::offset_of!(bindings::PmmNode, phys_handoff_vmo_list_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, permanently_reserved_list)
-        == core::mem::offset_of!(bindings::PmmNode, permanently_reserved_list_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, should_wait)
-        == core::mem::offset_of!(bindings::PmmNode, should_wait_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, should_wait_free_pages_level)
-        == core::mem::offset_of!(bindings::PmmNode, should_wait_free_pages_level_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, may_allocate_evt)
-        == core::mem::offset_of!(bindings::PmmNode, may_allocate_evt_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, alloc_failed_no_mem)
-        == core::mem::offset_of!(bindings::PmmNode, alloc_failed_no_mem_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, first_alloc_failure)
-        == core::mem::offset_of!(bindings::PmmNode, first_alloc_failure_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, mem_signal)
-        == core::mem::offset_of!(bindings::PmmNode, mem_signal_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, mem_signal_lower_bound)
-        == core::mem::offset_of!(bindings::PmmNode, mem_signal_lower_bound_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, mem_signal_upper_bound)
-        == core::mem::offset_of!(bindings::PmmNode, mem_signal_upper_bound_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, page_queues)
-        == core::mem::offset_of!(bindings::PmmNode, page_queues_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, evictor) == core::mem::offset_of!(bindings::PmmNode, evictor_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, compression_lock)
-        == core::mem::offset_of!(bindings::PmmNode, compression_lock_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, page_compression)
-        == core::mem::offset_of!(bindings::PmmNode, page_compression_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, free_fill_enabled)
-        == core::mem::offset_of!(bindings::PmmNode, free_fill_enabled_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, all_free_pages_filled)
-        == core::mem::offset_of!(bindings::PmmNode, all_free_pages_filled_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, checker) == core::mem::offset_of!(bindings::PmmNode, checker_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, random_should_wait_seed)
-        == core::mem::offset_of!(bindings::PmmNode, random_should_wait_seed_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, used_arena_count)
-        == core::mem::offset_of!(bindings::PmmNode, used_arena_count_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmNode, arenas) == core::mem::offset_of!(bindings::PmmNode, arenas_)
+    (((PmmNode::MAX_PAGES_PER_ARENA as u64) << PmmNode::ARENA_BITS) << PmmNode::INDEX_ZERO_BITS)
+        <= u32::MAX as u64
 );
 
+// SAFETY: All mutable state in `PmmNode` is either atomic, guarded by one of its locks (enforced
+// via lock tokens), or is only mutated during single-threaded early boot. This is required for the
+// global `PmmNode` to be stored in a `static` (see pmm.rs).
 unsafe impl Sync for PmmNode {}
+// SAFETY: `PmmNode` has no thread affinity; the raw pointers it holds (e.g. `mem_signal`) refer to
+// kernel objects that may be accessed from any thread.
 unsafe impl Send for PmmNode {}
 
 impl PmmNode {
     /// Arenas are allocated from the node itself to avoid any boot allocations. Walking linearly
     /// through them at run time should also be fairly efficient.
-    const ARENA_COUNT: usize = bindings::PmmNode_kArenaCount;
+    const ARENA_COUNT: usize = 16;
     /// Bit constants to fold a vm_page_t pointer into a uint32 and back. The format from LSB
     /// to MSB is : zero-bits | arena-index | page-index |. Where arena-index is 4 bits wide and
-    /// zero-bits is 3 bits wide. This limits the number of pages per arena to 2^25.
-    const ARENA_BITS: i32 = bindings::PmmNode_kArenaBits;
-    pub const INDEX_ZERO_BITS: i32 = bindings::PmmNode_kIndexZeroBits;
-    const MAX_PAGES_PER_ARENA: usize = bindings::PmmNode_kMaxPagesPerArena;
-    const ARENA_MASK: u32 = bindings::PmmNode_kArenaMask;
+    /// zero-bits is 3 bits wide. As page-index is 1-based so that 0 can represent "no page", this
+    /// limits the number of pages per arena to 2^25 - 1.
+    const ARENA_BITS: i32 = 4;
+    pub const INDEX_ZERO_BITS: i32 = 3;
+    const MAX_PAGES_PER_ARENA: usize = (1 << (32 - (Self::ARENA_BITS + Self::INDEX_ZERO_BITS))) - 1;
+    const ARENA_MASK: u32 = (1 << Self::ARENA_BITS) - 1;
 
     /// Creates an in-place pinned initializer for `PmmNode`.
+    ///
+    /// This is used early in the boot sequence (see `pmm_node_init`), so must not do any "real
+    /// work" or depend on any globals.
     pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             canary: fbl::Canary::new(),
             lock <- KMutex::init(),
-            arena_cumulative_size: 0.into(),
+            arena_cumulative_size: UnsafeCell::new(0),
             free_count: AtomicU64::new(0).into(),
             free_loaned_count: AtomicU64::new(0).into(),
             loaned_count: AtomicU64::new(0).into(),
@@ -621,9 +475,8 @@ impl PmmNode {
             all_free_pages_filled: false.into(),
             checker <- UnsafeCell::pin_init(PmmChecker::init()),
             random_should_wait_seed: 0.into(),
-            used_arena_count: 0.into(),
-            arenas: [const { PmmArena::new() }; PmmNode::ARENA_COUNT].into(),
-            phantom: core::marker::PhantomData,
+            used_arena_count: UnsafeCell::new(0),
+            arenas: UnsafeCell::new([const { PmmArena::new() }; PmmNode::ARENA_COUNT]),
         })
     }
 
@@ -703,9 +556,7 @@ impl PmmNode {
         assert!(!allocation_excluded);
 
         // Now mark all pre-PMM allocations and holes within our arenas as reserved.
-        // SAFETY: Caller guarantees single-threaded early boot.
-        let token = unsafe { LockToken::new() };
-        let arenas = self.active_arenas(&token);
+        let arenas = self.active_arenas();
         let mut arena_idx = 0;
         let aligned =
             arena::AlignedAllocationOrHoleIterator::<_, { page::SIZE as u64 }>::new(ranges);
@@ -740,13 +591,14 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// Must only be called during single-threaded early boot.
+    /// Caller must ensure no concurrent access to `self` (e.g., during single-threaded early boot
+    /// before `self` is shared across threads), and if `selected` is within arena limits, its arena
+    /// and bookkeeping ranges must refer to valid, unaliased physical memory mapped in the physmap.
     unsafe fn init_arena(&self, selected: arena::Selection) -> Result<(), Status> {
         // No need to acquire the global pmm lock, this function can only be called within a single
         // threaded context.
-        // SAFETY: Caller guarantees single-threaded early boot.
-        let mut token = unsafe { LockToken::new() };
-        let used_count = unsafe { *self.used_arena_count.get(&token) };
+        // SAFETY: Caller guarantees exclusive access to `self` with no concurrent readers/writers.
+        let used_count = unsafe { *self.used_arena_count.get() };
         if used_count >= Self::ARENA_COUNT {
             return Err(Status::NOT_SUPPORTED);
         }
@@ -755,19 +607,21 @@ impl PmmNode {
             return Err(Status::NOT_SUPPORTED);
         }
 
-        // SAFETY: `token` is valid in single-threaded early boot, and `PmmArena::init` only
-        // accesses `self.free_list`, `self.free_count`, and `self.may_allocate_evt` (via
-        // `add_free_pages`), which do not alias `self.arenas[used_count]`.
+        // SAFETY: Caller guarantees no concurrent access to `self` and valid physical memory
+        // ranges, `used_count < Self::ARENA_COUNT`, and `PmmArena::init` only accesses
+        // `self.free_list`, `self.free_count`, and `self.may_allocate_evt` (via `add_free_pages`),
+        // which do not alias `self.arenas`, `self.used_arena_count`, or
+        // `self.arena_cumulative_size`.
         unsafe {
-            self.arenas.get_mut(&mut token)[used_count].init(
+            (&mut *self.arenas.get().cast::<PmmArena>().add(used_count)).init(
                 selected.arena().base(),
                 selected.arena().size(),
                 selected.bookkeeping().base(),
                 selected.bookkeeping().size(),
                 self,
             );
-            *self.used_arena_count.get_mut(&mut token) = used_count + 1;
-            *self.arena_cumulative_size.get_mut(&mut token) += selected.arena().size();
+            *self.used_arena_count.get() = used_count + 1;
+            *self.arena_cumulative_size.get() += selected.arena().size();
         }
         Ok(())
     }
@@ -843,10 +697,19 @@ impl PmmNode {
 
     /// Return the slice of arenas from the built-in array that are known to be active. Used in
     /// loops that iterate across all arenas.
-    fn active_arenas<'a>(&'a self, token: &'a LockToken<'_, PmmNodeLockClass>) -> &'a [PmmArena] {
-        // SAFETY: The lock token proves that either the lock protecting these fields is held, or
-        // the caller has determined it is safe.
-        unsafe { &self.arenas.get(token)[..*self.used_arena_count.get(token)] }
+    fn active_arenas(&self) -> &[PmmArena] {
+        // SAFETY: `used_arena_count` and `arenas` are only mutated in `init_arena` before `self` is
+        // shared across threads, and `PmmArena` uses atomics for all post-boot interior mutation
+        // (`search_hint`), so forming shared references here never aliases a `&mut`.
+        // `used_arena_count` never exceeds `ARENA_COUNT` as `init_arena` refuses to add more arenas
+        // than that, so the range is in bounds. Using an unchecked range avoids inlining a panic
+        // path into every caller, including the C++ callers of `PmmNode::PaddrToPage()` and
+        // `PmmNode::PageToIndex()`.
+        unsafe {
+            let used = *self.used_arena_count.get();
+            debug_assert!(used <= Self::ARENA_COUNT);
+            (*self.arenas.get()).get_unchecked(..used)
+        }
     }
 
     /// Converts the number returned by page_to_index() back to a VmPagePtr pointer.
@@ -857,15 +720,20 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// The `index` must be a valid PMM page index.
+    /// The `index` must be a non-zero value previously returned by `page_to_index` on `self`.
     pub unsafe fn index_to_page(&self, index: u32) -> VmPagePtr {
         let index = index >> Self::INDEX_ZERO_BITS;
         let arena_ix = (index & Self::ARENA_MASK) as usize;
         let page_ix = (index >> Self::ARENA_BITS) as usize;
-        // SAFETY: Active arenas are initialized during early boot and arena metadata is immutable.
+        // SAFETY: `arenas` and `used_arena_count` are only mutated in `init_arena` before `self` is
+        // shared across threads, and all post-boot interior mutation in `PmmArena` is atomic. The
+        // caller guarantees `index` came from `page_to_index`, so `arena_ix` refers to an active
+        // arena and `page_ix` is a valid, non-zero, one-based page index within it.
         unsafe {
-            let token = LockToken::new();
-            VmPagePtr::new(self.active_arenas(&token)[arena_ix].get_page(page_ix - 1))
+            debug_assert!(arena_ix < *self.used_arena_count.get());
+            // `arena_ix` is masked to `ARENA_BITS`, so indexing the full `ARENA_COUNT` sized array
+            // needs no runtime bounds check (or load of `used_arena_count`) on this hot path.
+            VmPagePtr::new((*self.arenas.get())[arena_ix].get_page(page_ix - 1))
         }
     }
 
@@ -875,11 +743,10 @@ impl PmmNode {
     ///
     /// Note: This method needs to traverse (up to) all the memory pools so it's cost is
     ///       low but not trivial.
+    #[inline(always)]
     pub fn page_to_index(&self, page: VmPagePtr) -> u32 {
         let page_raw = page.as_raw();
-        // SAFETY: Active arenas are initialized during early boot and arena metadata is immutable.
-        let token = unsafe { LockToken::new() };
-        for (arena_ix, a) in self.active_arenas(&token).iter().enumerate() {
+        for (arena_ix, a) in self.active_arenas().iter().enumerate() {
             // SAFETY: `page` is a valid VmPagePtr so `page_raw` is a valid pointer.
             if unsafe { a.page_belongs_to_arena(page_raw) } {
                 // SAFETY: `page_raw` belongs to this arena's `page_array`.
@@ -899,15 +766,19 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// The `index` must be a valid PMM page index.
+    /// The `index` must be a non-zero value previously returned by `page_to_index` on `self`.
     pub unsafe fn index_to_paddr(&self, index: u32) -> PAddr {
         let index = index >> Self::INDEX_ZERO_BITS;
         let arena_ix = (index & Self::ARENA_MASK) as usize;
         let page_ix = (index >> Self::ARENA_BITS) as usize;
-        // SAFETY: Active arenas are initialized during early boot and arena metadata is immutable.
+        // SAFETY: `arenas` and `used_arena_count` are only mutated in `init_arena` before `self` is
+        // shared across threads, and all post-boot interior mutation in `PmmArena` is atomic. The
+        // caller guarantees `index` came from `page_to_index`, so `arena_ix` refers to an active
+        // arena and `page_ix` is a valid, non-zero, one-based page index within it.
         unsafe {
-            let token = LockToken::new();
-            let base = self.active_arenas(&token)[arena_ix].base().0;
+            debug_assert!(arena_ix < *self.used_arena_count.get());
+            // See `index_to_page` for why the full array is indexed.
+            let base = (*self.arenas.get())[arena_ix].base().0;
             PAddr(base + (page_ix - 1) * page::SIZE)
         }
     }
@@ -932,9 +803,7 @@ impl PmmNode {
 
     /// Converts physical address to VmPagePtr if it belongs to any active arena.
     pub fn paddr_to_page(&self, addr: PAddr) -> Option<VmPagePtr> {
-        // SAFETY: Active arenas are initialized during early boot and arena metadata is immutable.
-        let token = unsafe { LockToken::new() };
-        for a in self.active_arenas(&token) {
+        for a in self.active_arenas() {
             if a.address_in_arena(addr) {
                 let index = (addr.0 - a.base().0) / page::SIZE;
                 // SAFETY: index is within arena bounds.
@@ -1121,27 +990,12 @@ impl PmmNode {
                 *self.guard_lock_from_guard(&guard).all_free_pages_filled();
             let token = guard.as_mut().token_mut();
 
-            // SAFETY: token proves lock is held.
-            let num_arenas = unsafe { *self.used_arena_count.get(token) };
             // walk through the arenas, looking to see if the physical page belongs to it.
-            for arena_idx in 0..num_arenas {
-                loop {
-                    if allocated >= count {
-                        break;
-                    }
-                    // SAFETY: token proves lock is held, arena_idx < num_arenas.
-                    let in_arena =
-                        unsafe { self.arenas.get(token) }[arena_idx].address_in_arena(address);
-                    if !in_arena {
-                        break;
-                    }
-                    // SAFETY: token proves lock is held, arena_idx < num_arenas.
-                    let page_nonnull =
-                        unsafe { self.arenas.get(token) }[arena_idx].find_specific(address);
-                    let Some(page_nonnull) = page_nonnull else {
+            for arena in self.active_arenas() {
+                while allocated < count && arena.address_in_arena(address) {
+                    let Some(page_ptr) = arena.find_specific(address) else {
                         break;
                     };
-                    let page_ptr = page_nonnull;
 
                     // As we hold lock_, we can assume that any page in the FREE state is owned by
                     // us, and protected by lock_, and so should is_free() be true we will be
@@ -1231,16 +1085,11 @@ impl PmmNode {
         ksync::lock!(let mut guard = self.lock.lock());
         let token = guard.as_mut().token_mut();
 
-        // SAFETY: token proves lock is held.
-        let num_arenas = unsafe { *self.used_arena_count.get(token) };
-        for arena_idx in 0..num_arenas {
+        for arena in self.active_arenas() {
             // find_free_contiguous will search the arena for FREE pages. As we hold lock, any pages
             // in the FREE state are assumed to be owned by us, and would only be modified if lock
             // were held.
-            // SAFETY: token proves lock is held, arena_idx < num_arenas.
-            let p_nonnull = unsafe { self.arenas.get_mut(token) }[arena_idx]
-                .find_free_contiguous(count, alignment_log2);
-            let Some(p_nonnull) = p_nonnull else {
+            let Some(p_nonnull) = arena.find_free_contiguous(count, alignment_log2) else {
                 continue;
             };
             let p = p_nonnull.as_ptr();
@@ -1251,13 +1100,9 @@ impl PmmNode {
             let mut curr_pa = pa;
             // remove the pages from the run out of the free list.
             for _ in 0..count {
-                // SAFETY: token proves lock is held, arena_idx < num_arenas.
-                let curr_nonnull =
-                    unsafe { self.arenas.get(token) }[arena_idx].find_specific(curr_pa);
-                let Some(curr_nonnull) = curr_nonnull else {
+                let Some(curr_p) = arena.find_specific(curr_pa) else {
                     panic!("arena find_specific failed on page allocated from it");
                 };
-                let curr_p = curr_nonnull;
                 // SAFETY: curr_p is valid VmPage in arena and was verified free.
                 unsafe {
                     let page = curr_p.as_ref();
@@ -1391,9 +1236,9 @@ impl PmmNode {
 
     /// Return amount of physical memory in this node, in bytes.
     pub fn count_total_bytes(&self) -> u64 {
-        let token = unsafe { LockToken::new() };
-        // SAFETY: Reading arena_cumulative_size.
-        unsafe { *self.arena_cumulative_size.get(&token) }
+        // SAFETY: `arena_cumulative_size` is only mutated in `init_arena` before `self` is shared
+        // across threads.
+        unsafe { *self.arena_cumulative_size.get() }
     }
 
     /// Enable the free fill checker with the specified fill size and action, and begin filling
@@ -1564,7 +1409,7 @@ impl PmmNode {
 
     /// Waits the system to exit low memory state and then attempts to allocate.
     ///
-    /// To prevent herding problem, and because allocation compete for the `PmmNode::lock_` anyway,
+    /// To prevent herding problem, and because allocation compete for the `PmmNode::lock` anyway,
     /// only one thread is woken up a time, only if the previous thread successfully allocated.
     ///
     /// In normal conditions,  when the system is in low memory state, this method will return
@@ -2234,10 +2079,7 @@ impl PmmNode {
 
     /// Returns the number of active arenas.
     pub fn num_arenas(&self) -> usize {
-        ksync::lock!(let guard = self.lock.lock());
-        let token = guard.token();
-        // SAFETY: token proves lock is held.
-        unsafe { *self.used_arena_count.get(token) }
+        self.active_arenas().len()
     }
 
     /// Fills |buffer| with PmmArenaInfo objects starting at |offset| arena, ordered by base
@@ -2249,9 +2091,7 @@ impl PmmNode {
         offset: usize,
         buffer: &'a mut [MaybeUninit<PmmArenaInfo>],
     ) -> Result<&'a mut [PmmArenaInfo], Status> {
-        ksync::lock!(let guard = self.lock.lock());
-        let token = guard.token();
-        let active = self.active_arenas(token);
+        let active = self.active_arenas();
         let active_len = active.len();
 
         if buffer.is_empty() || offset >= active_len || buffer.len() > active_len - offset {
@@ -2284,8 +2124,7 @@ impl PmmNode {
             let loaned_token = unsafe { LockToken::new() };
             let free_loaned_count =
                 unsafe { self.free_loaned_count.get(&loaned_token) }.load(Ordering::Relaxed);
-            // SAFETY: token proves lock is held or synthesized in panic.
-            let total_size = unsafe { *self.arena_cumulative_size.get(token) };
+            let total_size = self.count_total_bytes();
             kprint::kprintln!(
                 "pmm node {:p}: free_count {} ({} bytes), free_loaned_count: {} ({} bytes), total \
                  size {}\n",
@@ -2297,7 +2136,7 @@ impl PmmNode {
                 total_size
             );
             let mut count_sum = PmmStateCount::default();
-            for a in self.active_arenas(token) {
+            for a in self.active_arenas() {
                 a.dump(false, false, Some(&mut count_sum));
             }
             kprint::kprintln!("Totals\n");
@@ -2315,14 +2154,24 @@ impl PmmNode {
         }
     }
 
+    /// Returns the raw pointer to any page compression instance.
+    fn page_compression_ptr(&self) -> Option<NonNull<VmCompression>> {
+        ksync::lock!(let guard = self.lock_compression_lock());
+        guard.page_compression().as_ref().map(|ptr| {
+            // Return the `RefPtr` pointer directly rather than round-tripping through
+            // `&VmCompression` so callers (such as FFI) retain full provenance.
+            // SAFETY: `RefPtr` wraps a `NonNull<VmCompression>`, so `as_ptr` is always non-null.
+            unsafe { NonNull::new_unchecked(fbl::RefPtr::as_ptr(ptr).cast_mut()) }
+        })
+    }
+
     /// Retrieve any page compression instance. If this returns non-null then it's return value will
     /// not change and the result can be cached.
     pub fn get_page_compression(&self) -> Option<&VmCompression> {
-        ksync::lock!(let guard = self.compression_lock.lock());
-        let token = guard.token();
-        // SAFETY: token proves lock is held. Once `page_compression` is set to `Some`, it is never
-        // modified or cleared for the lifetime of `self`.
-        unsafe { self.page_compression.get(token).as_ref().map(|ptr| &*fbl::RefPtr::as_ptr(ptr)) }
+        // SAFETY: Once `page_compression` is set to `Some` in `set_page_compression`, it is never
+        // modified or cleared for the lifetime of `self`, and `RefPtr<VmCompression>` only permits
+        // shared access.
+        self.page_compression_ptr().map(|ptr| unsafe { ptr.as_ref() })
     }
 
     /// Set the page compression instance. Returns an error if one has already been set.
@@ -2818,6 +2667,72 @@ mod witness {
 
 use witness::*;
 
+/// FFI wrapper for [`PmmNode::paddr_to_page`]; see `PmmNode::PaddrToPage()`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_pmm_node_paddr_to_page(
+    node: &PmmNode,
+    addr: zx_paddr_t,
+) -> *mut page_bindings::vm_page_t {
+    node.paddr_to_page(PAddr(addr)).map_or(core::ptr::null_mut(), VmPagePtr::as_ffi)
+}
+
+/// FFI wrapper for [`PmmNode::page_to_index`]; see `PmmNode::PageToIndex()`.
+///
+/// # Safety
+///
+/// `page` must be a non-null, valid pointer to a `vm_page_t`.
+// This is on the hot path of encoding pages into a `VmPageOrMarker`, so the inline C++
+// `PmmNode::PageToIndex()` forces it to be inlined (via LTO) into its callers. `page_to_index` is
+// `#[inline(always)]` so that this function contains the whole implementation.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_node_page_to_index(
+    node: &PmmNode,
+    page: *const page_bindings::vm_page_t,
+) -> u32 {
+    debug_assert!(!page.is_null());
+    // SAFETY: The caller guarantees `page` is a non-null, valid page.
+    node.page_to_index(unsafe { VmPagePtr::from_ffi_unchecked(page.cast_mut()) })
+}
+
+/// FFI wrapper for [`PmmNode::index_to_page`]; see `PmmNode::IndexToPage()`.
+///
+/// # Safety
+///
+/// `index` must be a non-zero value previously returned by [`rust_pmm_node_page_to_index`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_node_index_to_page(
+    node: &PmmNode,
+    index: u32,
+) -> *mut page_bindings::vm_page_t {
+    // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
+    unsafe { node.index_to_page(index) }.as_ffi()
+}
+
+/// FFI wrapper for [`PmmNode::index_to_paddr`]; see `PmmNode::IndexToPaddr()`.
+///
+/// # Safety
+///
+/// `index` must be a non-zero value previously returned by [`rust_pmm_node_page_to_index`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_node_index_to_paddr(node: &PmmNode, index: u32) -> zx_paddr_t {
+    // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
+    unsafe { node.index_to_paddr(index) }.0
+}
+
+/// FFI wrapper for [`PmmNode::page_queues`]; see `PmmNode::GetPageQueues()`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_pmm_node_get_page_queues(node: &PmmNode) -> *mut PageQueues {
+    // Return the `UnsafeCell` pointer directly, rather than round tripping through `&PageQueues`,
+    // so that the pointer handed to C++ retains the provenance of the cell.
+    node.page_queues.get()
+}
+
+/// FFI wrapper for [`PmmNode::get_page_compression`]; see `PmmNode::GetPageCompression()`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_pmm_node_get_page_compression(node: &PmmNode) -> *mut VmCompression {
+    node.page_compression_ptr().map_or(ptr::null_mut(), NonNull::as_ptr)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_alloc_page(
     node: *mut PmmNode,
@@ -2946,29 +2861,6 @@ unsafe extern "C" fn rust_pmm_node_begin_free_loaned_array(
             },
             flph,
         );
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_wait_for_single_page_allocation(
-    node: *mut PmmNode,
-    deadline: zx_instant_mono_t,
-    slack_amount: zx_duration_t,
-    slack_mode: SlackMode,
-    suspendable: bool,
-    out_page: *mut *mut page_bindings::vm_page_t,
-) -> zx_status_t {
-    // SAFETY: node and out_page are valid.
-    let node = unsafe { &*node };
-    let slack =
-        TimerSlack::new(crate::platform_rs::timer::DurationUnknown(slack_amount), slack_mode);
-    let deadline = Deadline::new(crate::platform_rs::timer::InstantUnknown(deadline), slack);
-    match node.wait_for_single_page_allocation(deadline, suspendable) {
-        Ok(page) => {
-            unsafe { *out_page = page.as_ffi() };
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
     }
 }
 
@@ -3172,6 +3064,26 @@ mod pmm_node_rust {
     #[test]
     fn smoke() {
         stack_pin_init!(let _pmm = PmmNode::init());
+    }
+
+    /// Rejects arenas whose page count would overflow packed indices.
+    #[test]
+    fn init_arena_rejects_overflowing_page_count() {
+        // An arena with 2^25 pages (`MAX_PAGES_PER_ARENA + 1`) would assign 1-based page index
+        // 2^25 to its top page, overflowing the packed u32 index in `page_to_index` to 0.
+        stack_pin_init!(let node = PmmNode::init());
+        let too_many_pages_bytes = ((PmmNode::MAX_PAGES_PER_ARENA + 1) * page::SIZE) as u64;
+        let selected = arena::Selection::new(
+            arena::Range::new(0, too_many_pages_bytes),
+            arena::Range::new(0, page::SIZE as u64),
+            0,
+        );
+        // SAFETY: `node` is local to this stack frame with no concurrent readers or writers, and
+        // `selected` exceeds `MAX_PAGES_PER_ARENA` so `init_arena` returns before dereferencing
+        // physical addresses.
+        let status = unsafe { node.init_arena(selected) };
+        expect_true!(status == Err(Status::NOT_SUPPORTED));
+        expect_eq!(node.num_arenas(), 0);
     }
 
     /// Allocates more than one page and frees them.

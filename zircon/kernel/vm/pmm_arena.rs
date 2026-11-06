@@ -11,6 +11,7 @@ use crate::vm::page_state::{VmPageState, page_state_to_string};
 use crate::vm::physmap;
 use crate::vm::pmm_node::PmmNode;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 use debug::{dprintf, ltracef};
 use kprint::kprintln;
 use page_bindings::{self, vm_page_state};
@@ -73,7 +74,7 @@ pub const PMM_ARENA_FLAG_LO_MEM: u32 = bindings::PMM_ARENA_FLAG_LO_MEM;
 pub struct PmmArena {
     info: PmmArenaInfo,
     page_array: *mut VmPage,
-    search_hint: u64,
+    search_hint: AtomicU64,
 }
 
 // Compile-time layout assertions against the C++ PmmArena type via bindgen.
@@ -103,7 +104,11 @@ fn align(offset: u64, alignment_log2: u8, first_aligned_offset: u64) -> u64 {
 impl PmmArena {
     /// Creates an empty `PmmArena`.
     pub const fn new() -> Self {
-        Self { info: PmmArenaInfo::DEFAULT, page_array: core::ptr::null_mut(), search_hint: 0 }
+        Self {
+            info: PmmArenaInfo::DEFAULT,
+            page_array: core::ptr::null_mut(),
+            search_hint: AtomicU64::new(0),
+        }
     }
 
     /// Initializes the arena and allocates memory for internal data structures.
@@ -158,6 +163,7 @@ impl PmmArena {
         let page_array_size = selected_bookkeeping_size as usize;
         self.page_array =
             physmap::paddr_to_physmap(PAddr(selected_bookkeeping_base as usize)).0 as *mut VmPage;
+        self.search_hint.store(0, Ordering::Relaxed);
 
         ltracef!(
             "arena for base {:#x} size {:#x} page array at {:p} size {:#x}\n",
@@ -223,6 +229,7 @@ impl PmmArena {
     pub unsafe fn init_for_test(&mut self, info: &PmmArenaInfo, page_array: *mut VmPage) {
         self.info = info.clone();
         self.page_array = page_array;
+        self.search_hint.store(0, Ordering::Relaxed);
     }
 
     /// Returns a reference to the arena's info structure.
@@ -290,7 +297,7 @@ impl PmmArena {
 
     /// Finds a free run of contiguous pages.
     pub fn find_free_contiguous(
-        &mut self,
+        &self,
         count: usize,
         mut alignment_log2: u8,
     ) -> Option<NonNull<VmPage>> {
@@ -309,7 +316,7 @@ impl PmmArena {
         let first_aligned_offset = (aligned_base - (base.0 as u64)) / (kernel_page::SIZE as u64);
         // Start our search at the hint so that we can skip over regions previously
         // known to be in use.
-        let initial = self.search_hint;
+        let initial = self.search_hint.load(Ordering::Relaxed);
         debug_assert!(initial < arena_count, "initial {initial}");
         let mut candidate = align(initial, alignment_log2, first_aligned_offset);
         // Keep track of how many runs of pages we examine before finding a
@@ -338,7 +345,8 @@ impl PmmArena {
                 match self.find_last_non_free(candidate, count) {
                     Err(_) => {
                         // Candidate region is free.  We're done.
-                        self.search_hint = (candidate + count as u64) % arena_count;
+                        self.search_hint
+                            .store((candidate + count as u64) % arena_count, Ordering::Relaxed);
                         // SAFETY: `candidate` is within `arena_count`.
                         result = Some(unsafe { self.get_page(candidate as usize) });
                         debug_assert!(
@@ -402,7 +410,7 @@ impl PmmArena {
         let flags = self.flags();
         let this_ptr = self as *const Self;
         let page_array_ptr = self.page_array;
-        let search_hint = self.search_hint;
+        let search_hint = self.search_hint.load(Ordering::Relaxed);
 
         kprintln!(
             "  arena {:p}: name '{:s}' base {:#x} size ({:#x}) flags {:#x}",

@@ -14,6 +14,11 @@
 
 __BEGIN_CDECLS
 
+vm_page_t* rust_pmm_node_paddr_to_page(PmmNode* node, paddr_t addr);
+vm_page_t* rust_pmm_node_index_to_page(PmmNode* node, uint32_t index);
+paddr_t rust_pmm_node_index_to_paddr(PmmNode* node, uint32_t index);
+PageQueues* rust_pmm_node_get_page_queues(PmmNode* node);
+VmCompression* rust_pmm_node_get_page_compression(PmmNode* node);
 zx_status_t rust_pmm_node_alloc_page(PmmNode* node, uint32_t alloc_flags, vm_page_t** out_page);
 void rust_pmm_node_free_page(PmmNode* node, vm_page_t* page, PmmOptDelayReuse delay_reuse);
 void rust_pmm_node_free_list(PmmNode* node, VmPageDoublyLinkedList* list,
@@ -30,10 +35,6 @@ void rust_pmm_node_begin_free_loaned_array(PmmNode* node, vm_page_t** pages, siz
                                                                 VmPageDoublyLinkedList*,
                                                                 void* cookie),
                                            void* cookie, FreeLoanedPagesHolder* flph);
-zx_status_t rust_pmm_node_wait_for_single_page_allocation(PmmNode* node, zx_instant_mono_t deadline,
-                                                          zx_duration_t slack_amount,
-                                                          slack_mode slack_mode, bool suspendable,
-                                                          vm_page_t** out_page);
 
 __END_CDECLS
 

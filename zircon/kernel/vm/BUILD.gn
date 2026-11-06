@@ -255,78 +255,37 @@ kernel_bindgen_crate("pmm-node-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/pmm_node_ffi.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "pmm_node_bindings.rs"
   cpp = true
 
   notice_year = 2026
   type_allowlist = [
     "PmmOptDelayReuse",
+
+    # Only needed for `PmmNode::kIndexZeroBits`, which Rust asserts matches its
+    # own constant.
     "PmmNode",
-    "PmmNode_.*",
-    "ktl::atomic",
-    "std::atomic",
     "FreeLoanedPagesHolder",
     "FreeLoanedPagesHolder::Waiter",
   ]
   type_blocklist = [
-    "vm_page_t",
-    "zx_paddr_t",
-    "zx_status_t",
-    "zx_instant_mono_t",
-    "zx_duration_mono_t",
-    "uint",
-    "PmmArena",
-    "PageQueues",
-    "Evictor",
-    "PmmChecker",
-    "AutounsignalEvent",
     "Event",
-    "VmCompression",
     "VmPageDoublyLinkedList",
   ]
-  opaque_types = [
-    "fbl::RefPtr",
-    "ktl::atomic",
-    "std::atomic",
-    "FreeLoanedPagesHolder::Waiter",
-  ]
+  opaque_types = [ "FreeLoanedPagesHolder::Waiter" ]
   function_blocklist = [
     "PmmNode_.*",
     "FreeLoanedPagesHolder_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  rustified_enum = [
-    "PmmOptDelayReuse",
-    "PmmNode_ShouldWaitState",
-  ]
-  deps = [
-    ":compression-bindings",
-    ":evictor-bindings",
-    ":page-bindings",
-    ":page-queues-bindings",
-    ":pmm-arena-bindings",
-    ":pmm-checker-bindings",
-    "//sdk/rust/zx-types",
-    "//zircon/kernel/kernel:event-bindings",
-  ]
+  rustified_enum = [ "PmmOptDelayReuse" ]
+  deps = [ "//zircon/kernel/kernel:event-bindings" ]
   var_allowlist = [ "PMM_ALLOC_FLAG_.*" ]
-  edition = "2024"
   raw_lines = [
     "#![no_std]",
-    "pub use compression_bindings::VmCompression;",
-    "pub use event_bindings::{AutounsignalEvent, Event};",
-    "pub use evictor_bindings::Evictor;",
-    "pub use page_bindings::vm_page_t;",
-    "pub use page_queues_bindings::PageQueues;",
-    "pub use pmm_arena_bindings::PmmArena;",
-    "pub use pmm_checker_bindings::PmmChecker;",
-    "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t, zx_paddr_t, zx_status_t};",
+    "pub use event_bindings::Event;",
     "pub type VmPageDoublyLinkedList = usize;",
   ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_upper_case_globals" ]
 }
 
 kernel_bindgen_crate("pmm-arena-bindings") {

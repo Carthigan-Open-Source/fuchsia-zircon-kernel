@@ -8,41 +8,21 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_H_
 
-#include <lib/lazy_init/lazy_init.h>
 #include <lib/memalloc/range.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <ktl/span.h>
 #include <vm/page.h>
+#include <vm/pmm_arena.h>
 #include <vm/pmm_node.h>
-
-// Pmm class exists purely to serve as a way to define private storage and public accessor of the
-// global PmmNode.
-class Pmm {
- public:
-  // Retrieve the global PmmNode. Must not be called before InitHook() has run.
-  static PmmNode& Node() { return node_.Get(); }
-
-  // Constructs the global PmmNode. This should only be called from the LK init hook in pmm.cc,
-  // which runs just before platform_early_init(), the earliest point at which the PmmNode is used.
-  static void InitHook(uint level);
-
- private:
-  // The global PmmNode is explicitly constructed by InitHook() rather than by a global constructor.
-  //
-  // Note: This is referenced directly from Rust as a `PmmNode` and changing the name of this or the
-  // class will result in a link error. This relies on the LazyInit having no state of its own, such
-  // that the PmmNode is at the start of it.
-  using NodeStorage =
-      lazy_init::LazyInit<PmmNode, lazy_init::CheckType::None, lazy_init::Destructor::Disabled>;
-  static_assert(sizeof(NodeStorage) == sizeof(PmmNode));
-  static_assert(alignof(NodeStorage) == alignof(PmmNode));
-  static NodeStorage node_;
-};
 
 // The following functions are implemented in Rust (see pmm.rs).
 __BEGIN_CDECLS
+
+// Returns the global PmmNode. See Pmm::Node(). The returned PmmNode is not constructed until the
+// Rust `pmm_node_init` LK init hook has run at LK_INIT_LEVEL_PLATFORM_EARLY - 1.
+PmmNode* rust_pmm_node();
 
 // See pmm_init().
 zx_status_t rust_pmm_init(const memalloc::Range* ranges, size_t count);
@@ -100,6 +80,15 @@ void rust_pmm_checker_init_from_cmdline();
 void pmm_asan_poison_all_free_pages();
 
 __END_CDECLS
+
+// Pmm class exists purely to serve as a way to provide a public accessor of the global PmmNode,
+// which is owned by Rust.
+class Pmm {
+ public:
+  // Retrieve the global PmmNode. Must not be called before the Rust `pmm_node_init` LK init hook
+  // has run, which happens just before platform_early_init().
+  static PmmNode& Node() { return *rust_pmm_node(); }
+};
 
 // Initializes the PMM with the provided normalized memory ranges. This in
 // particular initializes its arenas and wires any previously allocated special

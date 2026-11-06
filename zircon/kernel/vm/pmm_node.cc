@@ -8,6 +8,16 @@
 
 #include <vm/pmm_node_ffi.h>
 
+vm_page_t* PmmNode::PaddrToPage(paddr_t addr) { return rust_pmm_node_paddr_to_page(this, addr); }
+
+vm_page_t* PmmNode::IndexToPage(uint32_t index) { return rust_pmm_node_index_to_page(this, index); }
+
+paddr_t PmmNode::IndexToPaddr(uint32_t index) { return rust_pmm_node_index_to_paddr(this, index); }
+
+PageQueues* PmmNode::GetPageQueues() { return rust_pmm_node_get_page_queues(this); }
+
+VmCompression* PmmNode::GetPageCompression() { return rust_pmm_node_get_page_compression(this); }
+
 zx::result<vm_page_t*> PmmNode::AllocLoanedPage(
     fit::inline_function<void(vm_page_t*), 32> allocated) {
   vm_page_t* out_page = nullptr;
@@ -64,15 +74,4 @@ void PmmNode::BeginFreeLoanedArray(
 
 void PmmNode::FreeList(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse) {
   rust_pmm_node_free_list(this, list, delay_reuse);
-}
-
-zx::result<vm_page_t*> PmmNode::WaitForSinglePageAllocation(Deadline deadline, bool suspendable) {
-  vm_page_t* out_page = nullptr;
-  zx_status_t status = rust_pmm_node_wait_for_single_page_allocation(
-      this, deadline.when(), deadline.slack().amount(), deadline.slack().mode(), suspendable,
-      &out_page);
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  return zx::ok(out_page);
 }

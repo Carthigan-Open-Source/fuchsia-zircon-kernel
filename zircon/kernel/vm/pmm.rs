@@ -21,6 +21,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use debug::dprintf;
 use kprint::kprint;
+use lazy_init::{LazyInit, NoCheck};
 use page_bindings::vm_page_t;
 use zx_status::Status;
 use zx_types::zx_status_t;
@@ -28,16 +29,23 @@ use zx_types::zx_status_t;
 // Number of bytes available in the PMM after kernel init, but before userspace init.
 define_kcounter!(BOOT_MEMORY_BYTES, "boot.memory.post_init_free_bytes", Sum);
 
-// One of the members of the PmmNode has a zero sized type, which is not FFI compliant, however we
-// are separately validating the equivalence of the final layout of the C++ and Rust objects so
-// this is okay.
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    // C++ name mangled form of `Pmm::node_`, a `LazyInit<PmmNode>` that has no state beyond the
-    // `PmmNode` itself, and so can be accessed directly as one.
-    #[link_name = "_ZN3Pmm5node_E"]
-    static PMM_NODE: PmmNode;
+/// The (currently) one and only PMM node, constructed by `pmm_node_init`.
+static PMM_NODE: LazyInit<PmmNode, NoCheck> = LazyInit::uninit();
+
+/// Constructs the global `PmmNode`.
+///
+/// The earliest use of the PmmNode is by `platform_early_init`, which initializes the PMM checker
+/// and then the PMM itself, so this runs at the init level just before that.
+fn pmm_node_init(_level: init::LkInitLevel) {
+    // SAFETY: This is a primary CPU only init hook and so runs exactly once, during single-threaded
+    // early boot, and nothing accesses the PmmNode before this hook.
+    unsafe { Pin::static_ref(&PMM_NODE).init_pin(PmmNode::init()) }.unwrap();
 }
+init::lk_init_hook!(
+    pmm_node_init,
+    pmm_node_init,
+    init::LkInitLevel(init::LK_INIT_LEVEL_PLATFORM_EARLY.0 - 1)
+);
 
 /// Check that if random should wait is requested that this is a debug build with assertions as it
 /// is currently assumed that enabling this in a non-debug build would be a mistake that should be
@@ -180,12 +188,14 @@ pub fn evictor() -> &'static Evictor {
 }
 
 /// Returns a reference to the global `PmmNode` instance.
+///
+/// Must not be called before the `pmm_node_init` init hook has run, which happens just before
+/// `platform_early_init`.
 #[inline]
 pub fn node() -> &'static PmmNode {
-    // SAFETY: `PMM_NODE` is the static `Pmm::node_` singleton, which is constructed by an init
-    // hook before its first use in `platform_early_init` and is valid for the lifetime of the
-    // kernel.
-    unsafe { &PMM_NODE }
+    // SAFETY: `PMM_NODE` is constructed by `pmm_node_init` before its first use in
+    // `platform_early_init`, and is never destroyed.
+    unsafe { PMM_NODE.get_unchecked() }
 }
 
 /// Returns the total number of bytes across all physical memory arenas.
@@ -345,6 +355,15 @@ pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompr
 }
 
 // C++ entry points, declared in <vm/pmm.h>.
+
+/// Returns the global `PmmNode`; see `Pmm::Node()`.
+///
+/// The pointee is uninitialized until `pmm_node_init` has run, and must not be dereferenced before
+/// then.
+#[unsafe(no_mangle)]
+extern "C" fn rust_pmm_node() -> *mut PmmNode {
+    PMM_NODE.as_ptr()
+}
 
 /// C++ entry point for [`init`]; see `pmm_init()`.
 ///

@@ -43,46 +43,61 @@
 enum class PmmOptDelayReuse : bool { Default, Yes };
 
 class FreeLoanedPagesHolder;
+class PmmNode;
 class VmCompression;
+
+// Implemented in Rust (see pmm_node.rs). Declared here, rather than in <vm/pmm_node_ffi.h>, so that
+// PmmNode::PageToIndex() can be defined inline.
+__BEGIN_CDECLS
+uint32_t rust_pmm_node_page_to_index(PmmNode* node, const vm_page_t* page);
+__END_CDECLS
 
 // Per numa node collection of pmm arenas and worker threads.
 //
-// The implementation of this class lives in Rust (see pmm_node.rs), which overlays this object and
-// asserts that its layout matches. The C++ definition exists to own the storage of the global
-// instance and to provide the subset of the interface that C++ code needs.
+// This is an opaque handle to a PmmNode that is implemented, and owned, by Rust (see pmm_node.rs).
+// It has no state of its own, cannot be constructed from C++, and forwards all of its methods to
+// Rust. The global instance is retrieved with Pmm::Node().
 class PmmNode {
  public:
-  // This constructor may be called early in the boot sequence so make sure it does not do any "real
-  // work" or depend on any globals.
-  PmmNode() = default;
-  ~PmmNode() = default;
+  PmmNode() = delete;
+  ~PmmNode() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(PmmNode);
 
-  vm_page_t* PaddrToPage(paddr_t addr) TA_NO_THREAD_SAFETY_ANALYSIS;
+  vm_page_t* PaddrToPage(paddr_t addr);
 
   static constexpr int kIndexZeroBits = 3;
 
   // Returns compressed representation a page_t*, with the following characteristics:
   // - zeros in the last kIndexZeroBits bits, used by clients to store metadata.
   // - The value 0 is never returned, it can be used as "no page" marker.
+  // |page| must not be null. If |page| is not part of any arena then 0 is returned.
   //
   // Note: This method needs to traverse (up to) all the memory pools so it's cost is
   //       low but not trivial.
-  uint32_t PageToIndex(const vm_page_t* page) TA_NO_THREAD_SAFETY_ANALYSIS;
+  uint32_t PageToIndex(const vm_page_t* page) {
+    // This is on the hot path of encoding pages into a VmPageOrMarker, so force the Rust
+    // implementation to be inlined (via LTO) into the caller.
+#ifdef __clang__
+    [[clang::always_inline]]
+#endif
+    return rust_pmm_node_page_to_index(this, page);
+  }
   // Converts the number returned by PageToIndex() back to a page_t* pointer.
-  // It does not check for invalid indexes such as 0.
+  // |index| must be a non-zero value previously returned by PageToIndex(). Invalid indexes, such
+  // as 0, are not checked for.
   //
   // Note: This method is faster than PageToIndex(), about the cost of some basic math
   //       and bit manipulation.
-  vm_page_t* IndexToPage(uint32_t index) TA_NO_THREAD_SAFETY_ANALYSIS;
+  vm_page_t* IndexToPage(uint32_t index);
 
   // Converts the number returned by PageToIndex() back to a paddr_t.
-  // It does not check for invalid indexes such as 0 or kIndexReserved0.
+  // |index| must be a non-zero value previously returned by PageToIndex(). Invalid indexes, such
+  // as 0 or kIndexReserved0, are not checked for.
   //
   // Note: This method is faster than IndexToPage()->paddr() as the vm_page_t itself does not have
   //       to be de-referenced, saving a memory load.
-  paddr_t IndexToPaddr(uint32_t index) TA_NO_THREAD_SAFETY_ANALYSIS;
+  paddr_t IndexToPaddr(uint32_t index);
 
   // main allocator routines
   zx::result<vm_page_t*> AllocPage(uint alloc_flags);
@@ -125,210 +140,12 @@ class PmmNode {
       fit::inline_function<void(vm_page_t**, size_t, VmPageDoublyLinkedList*)> release_list,
       FreeLoanedPagesHolder& flph);
 
-  // Waits the system to exit low memory state and then attempts to allocate.
-  //
-  // To prevent herding problem, and because allocation compete for the `PmmNode::lock_` anyway,
-  // only one thread is woken up a time, only if the previous thread successfully allocated.
-  //
-  // In normal conditions,  when the system is in low memory state, this method will return
-  // `ZX_ERR_TIMED_OUT` if the system didn't transition fast enough. If we run into a TOC to TOU,
-  // for the system race `ZX_ERR_SHOULD_WAIT` will be returned, that is the system transitioned
-  // out and back into low memory state before we managed to perform the allocation.
-  //
-  // If `BootOptions::Get()->pmm_alloc_random_wait` is true, then the system
-  // may return spurious `ZX_ERR_SHOULD_WAIT`, in such cases, if the system is
-  // not in a low memory state, a thread is woken up anyway, so forward
-  // progress can be made.
-  //
-  // If |suspendable| is true, the wait will terminate early with
-  // `ZX_ERR_INTERNAL_INTR_RETRY` if the thread is suspended. If false, suspension is ignored and
-  // the wait continues.
-  zx::result<vm_page_t*> WaitForSinglePageAllocation(Deadline deadline, bool suspendable);
-
-  PageQueues* GetPageQueues() { return &page_queues_; }
+  PageQueues* GetPageQueues();
 
   // Retrieve any page compression instance. If this returns non-null then it's return value will
   // not change and the result can be cached.
-  VmCompression* GetPageCompression() {
-    Guard<Mutex> guard{&compression_lock_};
-    return page_compression_.get();
-  }
-
- private:
-  // Fields marked [[maybe_unused]] are only accessed from Rust; C++ merely reserves their storage.
-  fbl::Canary<fbl::magic("PNOD")> canary_;
-
-  mutable DECLARE_MUTEX(PmmNode) lock_;
-
-  [[maybe_unused]] uint64_t arena_cumulative_size_ TA_GUARDED(lock_) = 0;
-  // This is both an atomic and guarded by lock_ as we would like modifications to require the lock,
-  // as logic in the system relies on the free_count_ not changing whilst the lock is held, but also
-  // be an atomic so it can be correctly read without the lock.
-  [[maybe_unused]] ktl::atomic<uint64_t> free_count_ TA_GUARDED(lock_) = 0;
-  [[maybe_unused]] ktl::atomic<uint64_t> free_loaned_count_ TA_GUARDED(loaned_list_lock_) = 0;
-  [[maybe_unused]] ktl::atomic<uint64_t> loaned_count_ TA_GUARDED(loaned_list_lock_) = 0;
-  [[maybe_unused]] ktl::atomic<uint64_t> loan_cancelled_count_ TA_GUARDED(loaned_list_lock_) = 0;
-
-  // Free pages where !loaned.
-  [[maybe_unused]] VmPageDoublyLinkedList free_list_ TA_GUARDED(lock_);
-  // Free pages where loaned && !loan_cancelled.
-  mutable DECLARE_MUTEX(PmmNode) loaned_list_lock_;
-  [[maybe_unused]] VmPageDoublyLinkedList free_loaned_list_ TA_GUARDED(loaned_list_lock_);
-
-  // The pages comprising the memory temporarily used during phys hand-off,
-  // populated on pmm_init(). It is the responsibility of pmm_end_handoff() to
-  // free this list.
-  [[maybe_unused]] VmPageDoublyLinkedList phys_handoff_temporary_list_;
-
-  // The pages comprising the page-aligned regions of memory that we expect to
-  // turn into VMOs to hand-off to userspace - as determined by
-  // PhysHandoff::IsPhysVmoType() - populated and marked as wired on pmm_init().
-  //
-  // It is expected that this memory will be unwired and turned into VMOs by the
-  // end of the phys hand-off phase, and it is the responsibility of
-  // pmm_end_handoff() to ensure afterward that this list is empty.
-  [[maybe_unused]] VmPageDoublyLinkedList phys_handoff_vmo_list_ TA_GUARDED(lock_);
-
-  // The pages intended to be permanently reserved.
-  [[maybe_unused]] VmPageDoublyLinkedList permanently_reserved_list_ TA_GUARDED(lock_);
-
-  // Controls the behavior of requests that have the PMM_ALLOC_FLAG_CAN_WAIT.
-  enum class ShouldWaitState {
-    // The PMM_ALLOC_FLAG_CAN_WAIT should never be followed and we will always attempt to perform
-    // the allocation, or fail with ZX_ERR_NO_MEMORY. This state is permanent and cannot be left.
-    Never,
-    // Allocations do not need to be delayed, but the should_wait_free_pages_level_ should be
-    // monitored and once tripped should be delayed.
-    OnceLevelTripped,
-    // State indicates that the level got tripped, and we should delay any allocations until the
-    // level is reset.
-    UntilReset,
-  };
-  [[maybe_unused]] ShouldWaitState should_wait_ TA_GUARDED(lock_) =
-      ShouldWaitState::OnceLevelTripped;
-
-  // Below this number of free pages the PMM will transition into delaying allocations.
-  [[maybe_unused]] uint64_t should_wait_free_pages_level_ TA_GUARDED(lock_) = 0;
-
-  // The event acts a gate keeper for waking up threads waiting for allocations one at time.
-  // The event gets signalled when there MAY be pages available.
-  [[maybe_unused]] AutounsignalEvent may_allocate_evt_{true};
-
-  // Indicates whether a PMM alloc call has ever failed with ZX_ERR_NO_MEMORY.  Used to trigger an
-  // OOM response.  See |MemoryWatchdog::WorkerThread|.
-  [[maybe_unused]] ktl::atomic<bool> alloc_failed_no_mem_{false};
-
-  // A record of the first time an allocation failure is reported to aid in diagnostics. This is
-  // storage for the Rust `AllocFailure` type (see pmm_node.rs), whose initial value is all zeros.
-  struct AllocFailureStorage {
-    uint8_t type;
-    size_t size;
-    uint64_t free_count;
-  };
-  [[maybe_unused]] AllocFailureStorage first_alloc_failure_ TA_GUARDED(lock_) = {};
-
-  // If mem_signal_ is not null, then once the available free memory falls outside of the defined
-  // lower and upper bound the signal is raised. This is a one-shot signal and is cleared after
-  // firing.
-  [[maybe_unused]] Event* mem_signal_ TA_GUARDED(lock_) = nullptr;
-  [[maybe_unused]] uint64_t mem_signal_lower_bound_ TA_GUARDED(lock_) = 0;
-  [[maybe_unused]] uint64_t mem_signal_upper_bound_ TA_GUARDED(lock_) = 0;
-
-  PageQueues page_queues_;
-
-  Evictor evictor_;
-
-  // The page_compression_ is a lazily initialized RefPtr to keep the PmmNode constructor simple, at
-  // the cost needing to hold a lock to read the RefPtr. To avoid unnecessarily contending on the
-  // main pmm lock_, use a separate one.
-  DECLARE_MUTEX(PmmNode) compression_lock_;
-  fbl::RefPtr<VmCompression> page_compression_ TA_GUARDED(compression_lock_);
-
-  // Indicates whether pages should have a pattern filled into them when they are freed. This value
-  // can only transition from false->true, and never back to false again. Once this value is set,
-  // the fill size in checker_ may no longer be changed, and it becomes safe to call FillPattern
-  // even without the lock held.
-  // This is an atomic to allow for reading this outside of the lock, but modifications only happen
-  // with the lock held.
-  [[maybe_unused]] ktl::atomic<bool> free_fill_enabled_ TA_GUARDED(lock_)
-      TA_GUARDED(loaned_list_lock_) = false;
-  // Indicates whether it is known that all pages in the free list have had a pattern filled into
-  // them. This value can only transition from false->true, and never back to false again. Once this
-  // value is set the action and armed state in checker_ may no longer be changed, and it becomes
-  // safe to call AssertPattern even without the lock held.
-  [[maybe_unused]] bool all_free_pages_filled_ TA_GUARDED(loaned_list_lock_)
-      TA_GUARDED(lock_) = false;
-  PmmChecker checker_;
-
-  // The rng state for random waiting on allocations. This allows us to use rand_r, which requires
-  // no further thread synchronization, unlike rand().
-  [[maybe_unused]] uintptr_t random_should_wait_seed_ TA_GUARDED(lock_) = 0;
-
-  // Arenas are allocated from the node itself to avoid any boot allocations. Walking linearly
-  // through them at run time should also be fairly efficient.
-  static constexpr size_t kArenaCount = 16;
-
-  // Bit constants to fold a vm_page_t pointer into a uint32 and back. The format from LSB
-  // to MSB is : zero-bits | arena-index | page-index |. Where arena-index is 4 bits wide and
-  // zero-bits is 3 bits wide. This limits the number of pages per arena to 2^25.
-  static constexpr int kArenaBits = 4;
-  static_assert(kArenaCount == (1ul << kArenaBits));
-  static constexpr size_t kMaxPagesPerArena = 1u << (32u - (kArenaBits + kIndexZeroBits));
-  static constexpr uint32_t kArenaMask = (1u << kArenaBits) - 1u;
-
-  size_t used_arena_count_ TA_GUARDED(lock_) = 0;
-  PmmArena arenas_[kArenaCount] TA_GUARDED(lock_);
-
-  // Return the span of arenas from the built-in array that are known to be active. Used in loops
-  // that iterate across all arenas.
-  ktl::span<PmmArena> active_arenas() TA_REQ(lock_) {
-    return ktl::span<PmmArena>(arenas_, used_arena_count_);
-  }
-  ktl::span<const PmmArena> active_arenas() const TA_REQ(lock_) {
-    return ktl::span<const PmmArena>(arenas_, used_arena_count_);
-  }
+  VmCompression* GetPageCompression();
 };
-
-// We don't need to hold the arena lock while executing this, since it is
-// only accesses values that are set once during system initialization.
-inline vm_page_t* PmmNode::PaddrToPage(paddr_t addr) TA_NO_THREAD_SAFETY_ANALYSIS {
-  for (auto& a : active_arenas()) {
-    if (a.address_in_arena(addr)) {
-      size_t index = (addr - a.base()) / kPageSize;
-      return a.get_page(index);
-    }
-  }
-  return nullptr;
-}
-
-// Same locking requirements as PaddrToPage().
-inline vm_page_t* PmmNode::IndexToPage(uint32_t index) TA_NO_THREAD_SAFETY_ANALYSIS {
-  index = index >> kIndexZeroBits;
-  uint32_t arena_ix = index & kArenaMask;
-  uint32_t page_ix = (index >> kArenaBits);
-  return active_arenas()[arena_ix].get_page(page_ix - 1);
-}
-
-// Same locking requirements as PaddrToPage().
-inline paddr_t PmmNode::IndexToPaddr(uint32_t index) TA_NO_THREAD_SAFETY_ANALYSIS {
-  index = index >> kIndexZeroBits;
-  uint32_t arena_ix = index & kArenaMask;
-  uint32_t page_ix = (index >> kArenaBits);
-  return active_arenas()[arena_ix].base() + (static_cast<uint64_t>(page_ix - 1) * kPageSize);
-}
-
-// Same locking requirements as PaddrToPage().
-inline uint32_t PmmNode::PageToIndex(const vm_page_t* page) TA_NO_THREAD_SAFETY_ANALYSIS {
-  uint32_t arena_ix = 0;
-  for (auto& a : active_arenas()) {
-    if (a.page_belongs_to_arena(page)) {
-      auto page_ix = static_cast<uint32_t>(a.get_index(page) + 1);
-      return ((page_ix << kArenaBits) | arena_ix) << kIndexZeroBits;
-    }
-    arena_ix += 1;
-  }
-  return 0;
-}
 
 // Object for managing freeing of loaned pages via a temporary holding object. Can be instantiated
 // on the stack and then passed into different PmmNode methods, the object itself has no publicly
@@ -353,12 +170,12 @@ class FreeLoanedPagesHolder {
   // FreeLoanedPagesHolder repeatedly having pages moved into it and free'd to the PMM concurrently
   // with attempts to wait on it.
   // Although the lock cannot be annotated, this member is guarded by the relevant
-  // PmmNode::loaned_list_lock_.
+  // PmmNode loaned list lock.
   [[maybe_unused]] bool used_ = false;
   // List of pages presently owned by this object. Every page in this list is defined to be in the
   // ALLOC state with |owner| set to this object.
   // Although the lock cannot be annotated, this member is guarded by the relevant
-  // PmmNode::loaned_list_lock_.
+  // PmmNode loaned list lock.
   [[maybe_unused]] VmPageDoublyLinkedList pages_;
 
   struct Waiter : fbl::SinglyLinkedListable<Waiter*> {
