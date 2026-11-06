@@ -1386,6 +1386,7 @@ void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* greg
   // of signal processing. Store this information in a local so that we can process all signals
   // before actually exiting.
   bool exit_to_normal_mode = false;
+  bool sampled_stack = false;
 
   // It's possible for certain signals to be asserted, processed, and then re-asserted during this
   // method so loop until there are no pending signals.
@@ -1542,10 +1543,18 @@ void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* greg
     // THREAD_SIGNAL_SAMPLE_STACK
     //
     if (signals & THREAD_SIGNAL_SAMPLE_STACK) {
-      // Sampling the user stack may page fault as we try to do usercopies.
-      arch_enable_ints();
-      Thread::Current::DoSampleStack(source, gregs);
-      arch_disable_ints();
+      if (!sampled_stack) {
+        sampled_stack = true;
+        // Sampling the user stack may page fault as we try to do usercopies.
+        arch_enable_ints();
+        Thread::Current::DoSampleStack(source, gregs);
+        arch_disable_ints();
+      }
+      // Clear any THREAD_SIGNAL_SAMPLE_STACK re-asserted by the sampling timer while interrupts
+      // were enabled. The thread has not executed any new user instructions since `gregs` was
+      // captured, and re-sampling the identical register state in a loop can livelock under
+      // high-frequency sampling (e.g. in coverage builds).
+      current_thread->clear_signals(THREAD_SIGNAL_SAMPLE_STACK);
     }
   }
 
