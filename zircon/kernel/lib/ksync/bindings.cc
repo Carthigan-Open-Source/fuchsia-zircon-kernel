@@ -68,14 +68,22 @@ static_assert(alignof(lockdep::AcquiredLockEntry) == 8,
               "AcquiredLockEntry alignment must be exactly 8 bytes.");
 
 #if WITH_LOCK_DEP
-using SystemBrwLockType = lockdep::LockDep<void, BrwLockPi, lockdep::LockFlagsMultiAcquire>;
+using SystemBrwLockType = lockdep::LockDep<void, BrwLockPi, 0, lockdep::LockFlagsMultiAcquire>;
+using SystemBrwLockNoPiType =
+    lockdep::LockDep<void, BrwLockNoPi, 0, lockdep::LockFlagsMultiAcquire>;
 #else
 using SystemBrwLockType = BrwLockPi;
+using SystemBrwLockNoPiType = BrwLockNoPi;
 #endif
 
+constexpr size_t kExpectedBrwLockNoPiSize =
+    ((kSchedulerLockSpinTracingEnabled || kLockNameTracingEnabled) ? 80 : 72) +
+    (kWithLockDep ? 8 : 0);
+constexpr size_t kExpectedBrwLockNoPiAlign = 8;
+
 #if defined(__riscv)
-constexpr size_t kExpectedBrwLockSize = kWithLockDep ? 80 : 72;
-constexpr size_t kExpectedBrwLockAlign = 8;
+constexpr size_t kExpectedBrwLockSize = kExpectedBrwLockNoPiSize;
+constexpr size_t kExpectedBrwLockAlign = kExpectedBrwLockNoPiAlign;
 #else
 constexpr size_t kExpectedBrwLockSize = kWithLockDep ? 144 : 128;
 constexpr size_t kExpectedBrwLockAlign = 16;
@@ -84,9 +92,14 @@ constexpr size_t kExpectedBrwLockAlign = 16;
 static_assert(sizeof(SystemBrwLockType) == kExpectedBrwLockSize, "SystemBrwLockType size mismatch");
 static_assert(alignof(SystemBrwLockType) == kExpectedBrwLockAlign,
               "SystemBrwLockType alignment mismatch");
+static_assert(sizeof(SystemBrwLockNoPiType) == kExpectedBrwLockNoPiSize,
+              "SystemBrwLockNoPiType size mismatch");
+static_assert(alignof(SystemBrwLockNoPiType) == kExpectedBrwLockNoPiAlign,
+              "SystemBrwLockNoPiType alignment mismatch");
 
 extern "C" {
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_brwlock_pi_init(BrwLockPi* lock, const void* class_id) {
   new (lock) BrwLockPi();
   lock->SetLockClassId(reinterpret_cast<lockdep::LockClassId>(class_id));
@@ -107,6 +120,33 @@ FFI_ALWAYS_INLINE void cpp_brwlock_pi_acquire_write(BrwLockPi* lock) TA_NO_THREA
 }
 
 FFI_ALWAYS_INLINE void cpp_brwlock_pi_release_write(BrwLockPi* lock) TA_NO_THREAD_SAFETY_ANALYSIS {
+  lock->WriteRelease();
+}
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_init(BrwLockNoPi* lock, const void* class_id) {
+  new (lock) BrwLockNoPi();
+  lock->SetLockClassId(reinterpret_cast<lockdep::LockClassId>(class_id));
+}
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_destroy(BrwLockNoPi* lock) { lock->~BrwLockNoPi(); }
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_acquire_read(BrwLockNoPi* lock)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  lock->ReadAcquire();
+}
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_release_read(BrwLockNoPi* lock)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  lock->ReadRelease();
+}
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_acquire_write(BrwLockNoPi* lock)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  lock->WriteAcquire();
+}
+
+FFI_ALWAYS_INLINE void cpp_brwlock_no_pi_release_write(BrwLockNoPi* lock)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
   lock->WriteRelease();
 }
 

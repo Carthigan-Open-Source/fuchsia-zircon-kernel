@@ -9,8 +9,8 @@
 //! This module is compiled directly into the kernel crate (it is a `kernel_rust_mod`, mounted at
 //! `crate::ksync_kernel`), rather than being part of the generic `ksync` crate. As a result, the
 //! `ksync` crate and any other non-kernel crate cannot name the kernel's raw locks
-//! ([`TrackedMutex`], [`TrackedCriticalMutex`], [`TrackedSpinlock`], [`TrackedMonitoredSpinlock`]
-//! and [`RawBrwLockPi`]) directly.
+//! ([`TrackedMutex`], [`TrackedCriticalMutex`], [`TrackedSpinlock`], [`TrackedMonitoredSpinlock`],
+//! [`RawBrwLockPi`], and [`RawBrwLockNoPi`]) directly.
 //! Such generic code must instead be parameterized over its [`ksync::RawLock`] (or
 //! [`ksync::RawSharedLock`]) type, with the final usage site in the kernel crate supplying the
 //! concrete raw lock.
@@ -31,6 +31,7 @@ pub use crate::kernel::spinlock::{
     TrackedSpinlock, TryAcquireResult,
 };
 pub use raw_kernel_brwlock::{
+    RawBrwLockNoPi, RawBrwLockNoPiReadPolicy, RawBrwLockNoPiStorage, RawBrwLockNoPiWritePolicy,
     RawBrwLockPi, RawBrwLockPiReadPolicy, RawBrwLockPiStorage, RawBrwLockPiWritePolicy,
 };
 
