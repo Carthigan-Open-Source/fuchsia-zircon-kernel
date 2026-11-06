@@ -1406,11 +1406,11 @@ impl TimerQueue {
     ///
     /// The caller must be running on the CPU that owns `self`, the CPU that owns `source` must be
     /// offline, and `source` must not be `self`.
-    // TODO(https://fxbug.dev/575806167): The caller in idle_power_thread.rs picks `self` with
-    // `PerCpu::get_current()` while preemption is enabled, so it may migrate before `TimerLock` is
-    // taken. A follow-up should resolve the destination queue inside the lock.
+    // TODO(https://fxbug.dev/575806167): The callers in mp.cc and idle_power_thread.rs pick
+    // `self` with `percpu::GetCurrent()` / `PerCpu::get_current()` while preemption is enabled, so
+    // they may migrate before `TimerLock` is taken. A follow-up should resolve the destination
+    // queue inside the lock.
     pub(crate) unsafe fn transition_off_cpu(&self, source: &TimerQueue) {
-        assert!(!ptr::eq(self, source));
         ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
         let token = guard.as_mut().token_mut();
 

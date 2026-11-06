@@ -129,20 +129,13 @@ struct PlatformCpuStateResult {
 #[cfg(target_arch = "aarch64")]
 zr::static_assert_size_and_align!(PlatformCpuStateResult, 8, 4);
 
-/// Whether [`platform_panic_start_with_option`] should halt other CPUs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanicStartHaltOtherCpus {
-    No,
-    Yes,
-}
-
 unsafe extern "C" {
     fn cpp_platform_specific_halt(
         suggested_action: PlatformHaltAction,
         reason: ZirconCrashReason,
         halt_on_panic: bool,
     ) -> !;
-    fn cpp_platform_panic_start(halt_other_cpus: bool);
+    fn cpp_platform_panic_start();
 }
 
 pub use super::debug::{platform_serial_is_suspended, platform_serial_suspended_at};
@@ -409,14 +402,8 @@ pub extern "C" fn rust_platform_halt(
 /// console to a mode that works without them.
 #[inline]
 pub fn platform_panic_start() {
-    platform_panic_start_with_option(PanicStartHaltOtherCpus::Yes);
-}
-
-/// Prepares the platform to print a panic, optionally halting other CPUs.
-#[inline]
-pub fn platform_panic_start_with_option(option: PanicStartHaltOtherCpus) {
     // SAFETY: no preconditions; safe to call from any CPU at any time.
-    unsafe { cpp_platform_panic_start(matches!(option, PanicStartHaltOtherCpus::Yes)) }
+    unsafe { cpp_platform_panic_start() }
 }
 
 /// # Safety

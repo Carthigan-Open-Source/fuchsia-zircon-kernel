@@ -327,13 +327,11 @@ impl IoBitmap {
             // the IPI arriving on another CPU that context-switched away from this aspace.
             // A follow-up should optimize this by invalidating the TSS I/O map base
             // on context switch.
-            // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled, and
-            // `mp::sync_exec` executes the closure with interrupts disabled on each target CPU.
-            unsafe {
-                mp::sync_exec(MpIpiTarget::All, 0, || {
-                    Self::update_task();
-                });
-            }
+            mp::sync_exec(MpIpiTarget::All, 0, || {
+                // SAFETY: `mp::sync_exec` executes the closure with interrupts disabled on
+                // each target CPU.
+                unsafe { Self::update_task() };
+            });
 
             // Now that we've returned from `mp::sync_exec`, we know this CPU's state
             // matches the updated `bitmap`. It's now safe to re-enable preemption.

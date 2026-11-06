@@ -467,13 +467,10 @@ mod x64_platform_tests {
 
         // Restore the policy to default across all CPUs.
         let policy = BootOptions::get().x86_hwp_policy;
-        // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
-        unsafe {
-            sync_exec(MpIpiTarget::All, 0, || {
-                let mut msr = RealMsrAccess;
-                intel_hwp_init(&RealCpuId, &mut msr, policy);
-            });
-        }
+        sync_exec(MpIpiTarget::All, 0, || {
+            let mut msr = RealMsrAccess;
+            intel_hwp_init(&RealCpuId, &mut msr, policy);
+        });
     }
 
     // TODO(https://fxbug.dev/42169592): Unconditionally re-enable this test when

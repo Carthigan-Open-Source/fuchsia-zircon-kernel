@@ -1399,38 +1399,35 @@ mod tests {
         let counter_a = AtomicUsize::new(0);
         let counter_b = AtomicUsize::new(0);
 
-        // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled.
-        unsafe {
-            sync_exec(MpIpiTarget::Mask, online_mask, || {
-                let cpu = curr_cpu_num();
-                for _ in 0..50 {
-                    // Note: `sync_exec` runs with interrupts disabled in IPI context, so we use
-                    // `NO_IRQ_SAVE_OPTION`.
-                    ChainLockTransaction::until_done(
-                        NO_IRQ_SAVE_OPTION,
-                        clt_tag!("multi_cpu_contention"),
-                        |token| -> TransactionResult<()> {
-                            let acquired = if (cpu & 1) == 0 {
-                                acquire_both_or_backoff(&lock_a, &lock_b, token)
-                            } else {
-                                acquire_both_or_backoff(&lock_b, &lock_a, token)
-                            };
-                            if !acquired {
-                                return Action::Backoff.into();
-                            }
-                            ChainLockTransaction::finalize(token);
+        sync_exec(MpIpiTarget::Mask, online_mask, || {
+            let cpu = curr_cpu_num();
+            for _ in 0..50 {
+                // Note: `sync_exec` runs with interrupts disabled in IPI context, so we use
+                // `NO_IRQ_SAVE_OPTION`.
+                ChainLockTransaction::until_done(
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("multi_cpu_contention"),
+                    |token| -> TransactionResult<()> {
+                        let acquired = if (cpu & 1) == 0 {
+                            acquire_both_or_backoff(&lock_a, &lock_b, token)
+                        } else {
+                            acquire_both_or_backoff(&lock_b, &lock_a, token)
+                        };
+                        if !acquired {
+                            return Action::Backoff.into();
+                        }
+                        ChainLockTransaction::finalize(token);
 
-                            counter_a.fetch_add(1, Ordering::Relaxed);
-                            counter_b.fetch_add(1, Ordering::Relaxed);
+                        counter_a.fetch_add(1, Ordering::Relaxed);
+                        counter_b.fetch_add(1, Ordering::Relaxed);
 
-                            lock_b.release(token);
-                            lock_a.release(token);
-                            TransactionResult::DONE
-                        },
-                    );
-                }
-            });
-        }
+                        lock_b.release(token);
+                        lock_a.release(token);
+                        TransactionResult::DONE
+                    },
+                );
+            }
+        });
 
         let expected = (online_mask.count_ones() as usize) * 50;
         expect_eq!(counter_a.load(Ordering::Relaxed), expected);

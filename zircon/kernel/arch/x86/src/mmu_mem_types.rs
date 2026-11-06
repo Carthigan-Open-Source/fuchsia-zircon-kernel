@@ -177,14 +177,11 @@ pub(super) unsafe fn pat_sync(mut targets: cpu_mask_t) {
         // and `context` barriers match the single participating CPU.
         unsafe { pat_sync_task(&context) };
     } else {
-        // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled; `mp::sync_exec`
-        // runs with interrupts disabled at CPL 0 on all target CPUs in `targets`, `THE_MTRRS` is
-        // initialized, and `mp::sync_exec` blocks until all complete.
-        unsafe {
-            mp::sync_exec(MpIpiTarget::Mask, targets, || {
-                pat_sync_task(&context);
-            });
-        }
+        mp::sync_exec(MpIpiTarget::Mask, targets, || {
+            // SAFETY: `mp::sync_exec` runs with interrupts disabled at CPL 0 on all target CPUs in
+            // `targets`, `THE_MTRRS` is initialized, and `mp::sync_exec` blocks until all complete.
+            unsafe { pat_sync_task(&context) };
+        });
     }
 }
 
@@ -503,10 +500,7 @@ mod console {
                 let num_cpus = max_num_cpus();
                 for i in 0..num_cpus {
                     kprintln!("CPU {i} Page Attribute Table types:");
-                    // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled.
-                    unsafe {
-                        sync_exec(MpIpiTarget::Mask, mp::cpu_num_to_mask(i), print_pat_entries);
-                    }
+                    sync_exec(MpIpiTarget::Mask, mp::cpu_num_to_mask(i), print_pat_entries);
                 }
             } else {
                 kprintln!("unknown command");

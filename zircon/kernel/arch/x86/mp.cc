@@ -349,11 +349,6 @@ __NO_SAFESTACK int x86_apic_id_to_cpu_num(uint32_t apic_id) {
 }
 
 void arch_mp_reschedule(cpu_mask_t mask) {
-  DEBUG_ASSERT(x86_num_cpus <= sizeof(cpu_mask_t) * CHAR_BIT);
-  const cpu_mask_t valid_mask = x86_num_cpus < sizeof(cpu_mask_t) * CHAR_BIT
-                                    ? static_cast<cpu_mask_t>((1ULL << x86_num_cpus) - 1)
-                                    : CPU_MASK_ALL;
-  mask &= valid_mask;
   cpu_mask_t needs_ipi = 0;
   if (use_monitor) {
     while (mask) {

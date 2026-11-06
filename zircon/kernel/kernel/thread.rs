@@ -3326,13 +3326,6 @@ pub fn preempt_set_pending() {
     }
 }
 
-/// Marks a pending preemption for `reschedule_mask` on the current thread's preemption state.
-#[inline]
-pub fn preempt_set_pending_mask(reschedule_mask: cpu_mask_t) {
-    // SAFETY: As in `preempt_disable`.
-    unsafe { (*current_preemption_state()).preempt_set_pending(reschedule_mask) }
-}
-
 /// Returns `true` if preemption is enabled for the current thread.
 #[inline]
 pub fn preempt_is_enabled() -> bool {

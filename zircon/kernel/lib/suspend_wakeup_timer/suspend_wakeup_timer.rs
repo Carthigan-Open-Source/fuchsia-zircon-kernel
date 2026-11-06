@@ -481,12 +481,9 @@ mod tests {
     /// Runs `timer.ensure_started()` on `BOOT_CPU_ID` with interrupts disabled, matching the
     /// protocol requirements of `SuspendWakeupTimer::ensure_started`.
     fn ensure_started_on_boot_cpu(timer: &SuspendWakeupTimer) {
-        // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled.
-        unsafe {
-            sync_exec(MpIpiTarget::Mask, cpu_num_to_mask(BOOT_CPU_ID), || {
-                timer.ensure_started();
-            });
-        }
+        sync_exec(MpIpiTarget::Mask, cpu_num_to_mask(BOOT_CPU_ID), || {
+            timer.ensure_started();
+        });
     }
 
     /// Verifies that `cancel_timer` is idempotent and resets the deadline.

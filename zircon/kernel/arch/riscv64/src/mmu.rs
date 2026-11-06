@@ -724,10 +724,7 @@ fn flush_tlb_entry_run(vaddr: usize, count: usize, target: &FlushTarget) {
 
 /// Executes `sfence.vma` for `args` on every CPU.
 fn mp_sync_sfence(args: &SfenceVmaArgs) {
-    // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
-    unsafe {
-        crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || sfence_vma(args));
-    }
+    crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || sfence_vma(args));
 }
 
 /// Flush an entire ASID on all CPUs.
@@ -2703,14 +2700,11 @@ pub extern "C" fn rust_riscv64_icache_sync_addr(start: usize, len: usize) {
 pub extern "C" fn rust_riscv64_icache_finish() {
     // Shootdown on all cores.  Using mp::sync_exec instead of an SBI remote fence
     // to handle race conditions with cores going offline.
-    // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled, and `fence.i` only
-    // invalidates this hart's instruction cache, which is a cache of memory that has already been
-    // written.
-    unsafe {
-        crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || {
-            core::arch::asm!("fence.i", options(nostack, preserves_flags))
-        });
-    }
+    // SAFETY: `fence.i` only invalidates this hart's instruction cache, which is a
+    // cache of memory that has already been written.
+    crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || unsafe {
+        core::arch::asm!("fence.i", options(nostack, preserves_flags))
+    });
 }
 
 /// C++ `ArchVmAspaceInterface::page_alloc_fn_t`: the hook a test can install to

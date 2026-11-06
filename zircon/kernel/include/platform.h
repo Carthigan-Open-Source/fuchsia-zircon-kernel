@@ -275,7 +275,7 @@ inline zx_instant_boot_t platform_serial_suspended_at() {
 // to safely ensure that the panic message will be visible to the user.
 enum class PanicStartHaltOtherCpus { No = 0, Yes };
 void platform_panic_start(PanicStartHaltOtherCpus option = PanicStartHaltOtherCpus::Yes);
-extern "C" void cpp_platform_panic_start(bool halt_other_cpus);
+extern "C" void cpp_platform_panic_start();
 
 // Start the given cpu in a way the platform finds appropriate.
 // 'context' contains an opaque value passed through to the new cpu for the
