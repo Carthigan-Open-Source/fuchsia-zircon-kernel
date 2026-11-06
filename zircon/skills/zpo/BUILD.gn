@@ -7,8 +7,9 @@ import("//build/bazel/bazel_test_suite.gni")
 
 if (is_host) {
   bazel_host_tool("bin") {
-    bazel_target = ":zpo"
+    bazel_target = ":zpo_with_trace_processor"
     bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/zpo"
+    companion_files = [ "zpo_trace_processor_shell" ]
     output_name = "zpo"
     install_host_tool = true
   }

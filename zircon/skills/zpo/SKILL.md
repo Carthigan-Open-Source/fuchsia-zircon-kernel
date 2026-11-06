@@ -51,6 +51,7 @@ is code or hardware.
 ```sh
 $ZPO session-init --session ~/zpo/touch --task "…" --load-mode manual --instruction "Swipe for 15s"
 $ZPO measure --session ~/zpo/touch --name baseline
+$ZPO profile-apply --session ~/zpo/touch --name baseline --dry-run   # the recommended proposals
 $ZPO profile-set --role <role> --capacity 150us --period 850us --dry-run
 $ZPO ota
 $ZPO measure --session ~/zpo/touch --name candidate-1

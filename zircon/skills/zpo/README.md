@@ -75,7 +75,9 @@ there are no API keys, tokens or service accounts in the source.
 ## The browser UI
 
 ```sh
-zpo ui              # prints http://localhost:8765/ (--host 0.0.0.0 for a remote workstation)
+zpo ui              # prints http://localhost:8765/
+# On a remote workstation, tunnel the port instead of binding another address:
+ssh -L 8765:127.0.0.1:8765 <workstation>
 ```
 
 The UI walks you through three steps:
@@ -87,7 +89,9 @@ The UI walks you through three steps:
 | **3 Results** | read top to bottom. *Did It Get Faster?* shows every measurement on one scale and the comparison with the baseline. The tabs pick one measurement for sections 1 to 4: where the p90 tail goes, whether each thread's work fits its capacity, the slowest job, and what to do next. If the verdict is code or hardware: change the code, then press *Build + OTA*. If it is scheduling: under section 2, tick the proposed capacities, pick the role names and press *Apply Selected*. Then measure a candidate in step 2; the UI brings you back here. | analyzes the task along its critical path and decides: *code* / *dependency hops* / *hardware* / *scheduling* / *fine*. *Apply* edits the board's `.profiles` file in your checkout, runs `fx build`, pushes the build to the device and verifies it. Once a candidate exists, *Did It Get Faster?* compares it with the baseline and passes only if the target improved and **nothing** regressed (the target in any condition, the load's throughput, every deadline thread's p99 wait) |
 
 Repeat Measure → Results until the comparison says "improved" and the verdict
-is "fine", or the comparison says "neutral".
+is "fine", or the comparison says "neutral". An improved candidate is "fine"
+only when its own verdict recommends no further profile change; otherwise it
+keeps its own verdict and the headline starts with "Improved vs. baseline".
 
 ## Naming the task
 
@@ -183,12 +187,15 @@ How the numbers are derived (so you can argue with them):
 
 *   **period**: your `--window`, else the shortest period already configured on
     the path (all stages aligned), else the 1st percentile of the measured
-    inter-arrival (bursts merged). A thread that already has its own, different
-    period keeps it and is flagged.
+    inter-arrival (bursts merged), rounded down to 10 µs. A thread that already
+    has its own, different period keeps it and is flagged.
 *   **capacity**: p99 of the thread's *normalized* work per period window:
     runtime × CPU processing rate, which is what the kernel charges (from the
     trace's `kernel:power` `Rate:CPU:n` counters, or the board file if the
-    trace lacks them), plus 15 % headroom, rounded up to 5 µs. Never lower than
+    trace lacks them). The capacity is the upper 95% bootstrap confidence
+    bound of that p99, pooled over the repeats of the condition, rounded up to
+    10 µs: it covers the sampling error of the measured p99 instead of a fixed
+    margin, since a deadline thread's quota is hard. Never lower than
     the current capacity unless you pass `--allow-shrink`. When a job was
     throttled, the window is the kernel period it ran out in, with the stall
     cut out, so work from an earlier job in that same period counts too: they
@@ -216,7 +223,8 @@ is happy.
 Once a candidate exists, *Did It Get Faster?* runs the **gate**, which compares
 it with the baseline, condition by condition (idle, stress):
 
-*   `IMPROVED`: target p50/p90/p99 better beyond bootstrap noise, nothing worse.
+*   `IMPROVED`: target p50/p90/p99 better beyond bootstrap noise and by at
+    least 5% in every baseline/candidate capture pair, nothing worse.
 *   `NEUTRAL`: no significant change either way (what you get from a harmless
     edit).
 *   `REGRESSED`: something got worse: the target in some condition, the number
@@ -234,10 +242,12 @@ Everything the UI does is also a command (`zpo <cmd> --help`):
 ```sh
 zpo analyze --trace t.fxt --task "events:irq:716->ipc-in:…OnInputReports" [--window 850us] [--out report.md] [--dump-job -1]
 zpo session-init --session ~/zpo/touch --task "…" --load-mode manual --instruction "Swipe for 15s" [--repeats 2] [--no-stress] [--profile]
-zpo measure      --session ~/zpo/touch --name baseline
+zpo measure      --session ~/zpo/touch --name baseline   # prints the verdict and proposals
+zpo profile-apply --session ~/zpo/touch --name baseline [--role LABEL=ROLE …] [--all] [--dry-run]
 zpo profile-set  --role <role> --capacity 150us --period 850us [--dry-run]
 zpo ota                                           # fx build + push + verify
 zpo measure      --session ~/zpo/touch --name candidate-1
+zpo session-analyze --session ~/zpo/touch --name candidate-1   # re-run the analysis
 zpo gate         --session ~/zpo/touch --candidate candidate-1
 zpo roles        --analysis out.json              # role-name suggestions
 zpo explain      --report report.md               # agent narrative + fix suggestions
@@ -245,6 +255,13 @@ zpo explain      --report report.md               # agent narrative + fix sugges
 
 `--dump-job -1` prints the slowest job's segment-by-segment timeline, which is
 the fastest way to *see* the chain.
+
+`measure` and `session-analyze` write the same `summary.json` the UI shows and
+print its verdict and proposals. `profile-apply` writes a measurement's
+recommended proposals (with the top suggested role unless `--role` names one)
+through the same merge as the UI's *Apply Selected*: threads sharing a role get
+the largest capacity, the shortest period and the union of their CPUs, and a
+proposal without CPUs gets the board's default affinity, as in `profile-set`.
 
 ## Extensions
 

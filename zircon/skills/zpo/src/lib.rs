@@ -8,5 +8,9 @@
 //! when the answer is "the scheduler" derives deadline-profile parameters for
 //! the board's `.profiles` file, then verifies them on the device.
 
+pub mod model;
+pub mod proc;
+pub mod tp;
+
 /// The version reported by `zpo --version`.
 pub const VERSION: &str = "0.1.0";
