@@ -190,6 +190,25 @@ define_kcounter!(COUNTER_WAKEUP_SYNCHRONOUS_LOCAL, "scheduler.wakeup.synchronous
 // different CPU than the CPU the waker ran on.
 define_kcounter!(COUNTER_WAKEUP_SYNCHRONOUS_MIGRATED, "scheduler.wakeup.synchronous-migrated", Sum);
 
+// Counts the number of deadline PI joins in which the lag equation left the
+// target with less remaining time slice than it had before the join and the
+// target's remaining time slice was preserved instead. See
+// `join_deadline_pi_nodes`.
+define_kcounter!(
+    COUNTER_PI_JOIN_SLICE_PRESERVED_COUNT,
+    "scheduler.pi.join-slice-preserved.count",
+    Sum
+);
+
+// Counts the total time slice (ns) granted by `join_deadline_pi_nodes` beyond
+// what the lag equation produced, i.e. the positive lag injected to keep PI
+// targets eligible.
+define_kcounter!(
+    COUNTER_PI_JOIN_SLICE_PRESERVED_TIME,
+    "scheduler.pi.join-slice-preserved.time",
+    Sum
+);
+
 #[inline]
 fn counter_wakeup_add(is_sync: bool, is_local: bool) {
     match (is_sync, is_local) {
@@ -625,6 +644,15 @@ pub fn variable_demand_placement_enabled() -> bool {
 #[inline]
 pub fn variable_demand_reservation_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_variable_demand_reservation
+}
+
+/// Returns true if priority inheritance keeps its target eligible: a deadline target keeps at
+/// least its own remaining time slice when a deadline upstream joins it, and a fair target that
+/// is ineligible (its start time is in the future) starts a new activation immediately when it
+/// gains inherited weight or sheds an inherited deadline. See `join_deadline_pi_nodes`.
+#[inline]
+pub fn pi_target_eligibility_enabled() -> bool {
+    boot_options::BootOptions::get().scheduler_pi_target_eligibility
 }
 
 /// Returns true if fair threads that saturate a CPU's capacity are periodically re-placed
@@ -8122,6 +8150,10 @@ pub unsafe extern "C" fn rust_kernel_run_queue_destroy(rq: *mut RunQueue) {
 /// target type, where each type might be either a `Thread` or an
 /// `OwnedWaitQueue`.
 trait PiNodeState {
+    /// Whether the node is a thread (as opposed to an `OwnedWaitQueue` or a test
+    /// node). Per-thread statistics are recorded only for thread nodes so that a
+    /// join propagating through intermediate queue nodes is counted once.
+    const IS_THREAD: bool;
     /// The node's current effective profile (base profile combined with any
     /// inherited profile), as of the last `recompute_effective_profile`.
     fn effective_profile(&self) -> EffectiveProfile;
@@ -8144,7 +8176,7 @@ trait PiNodeState {
     fn set_time_slice_used_ns(&mut self, val: SchedDuration);
 
     /// Time slice remaining in the current period. Never negative after a PI
-    /// update; see the clamping in `join_node_to_pi_graph_impl`.
+    /// update; see the clamping in `join_deadline_pi_nodes`.
     fn remaining_time_slice_ns(&self) -> SchedDuration {
         self.time_slice_ns() - self.time_slice_used_ns()
     }
@@ -8238,6 +8270,7 @@ fn panic_pi_deadline_param_mismatch(
 }
 
 impl PiNodeState for SchedulerState {
+    const IS_THREAD: bool = true;
     fn effective_profile(&self) -> EffectiveProfile {
         self.effective_profile
     }
@@ -8278,6 +8311,7 @@ impl PiNodeState for SchedulerState {
 // 2) Cannot contribute to a scheduler's bookkeeping (because OWQs are not
 //    things which get scheduled).
 impl PiNodeState for WaitQueueInheritedSchedulerState {
+    const IS_THREAD: bool = false;
     fn effective_profile(&self) -> EffectiveProfile {
         self.get_effective_profile()
     }
@@ -8806,54 +8840,120 @@ fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         target.set_time_slice_ns(upstream.time_slice_ns());
         target.set_time_slice_used_ns(upstream.time_slice_used_ns());
     } else {
-        // The target was already a deadline thread, then we need to recompute the
-        // target's dynamic deadline parameters using the lag equation. Compute
-        // the remaining periods of the target and upstream threads.
+        // The target was already a deadline node: recompute its dynamic deadline
+        // parameters by composing the two jobs.
         let mono_now = mono_now();
-        let zero = SchedDuration::from_raw(0);
-        let target_remaining_period = core::cmp::max(target.finish_time() - mono_now, zero);
-        let upstream_remaining_period = core::cmp::max(upstream.finish_time() - mono_now, zero);
-        let min_remaining_period =
-            core::cmp::min(target_remaining_period, upstream_remaining_period);
-
-        target.set_finish_time(core::cmp::min(target.finish_time(), upstream.finish_time()));
-        target.set_start_time(target.finish_time() - target_new_ep.deadline().deadline_ns);
-
-        // Verify the start/finish times of the target node have the required
-        // relationship.
-        // TODO(https://fxbug.dev/448121736): Start time == finish time.
-        debug_assert_pi_start_before_finish(
-            "target_new_ep",
+        join_deadline_pi_nodes(
+            upstream,
             target,
-            target_new_ep.deadline().deadline_ns,
+            target_old_ep,
+            target_new_ep,
+            mono_now,
+            pi_target_eligibility_enabled(),
         );
+    }
+}
 
-        // TODO(eieio): If a period is expired, the full bandwidth contribution of
-        // the respective task is available to the target and downstream, if any.
-        let new_remaining_time_slice = target.remaining_time_slice_ns()
-            + upstream.remaining_time_slice_ns()
-            + (target_old_ep.deadline().utilization
-                * (min_remaining_period - target_remaining_period))
-            + (upstream_ep.deadline().utilization
-                * (min_remaining_period - upstream_remaining_period));
+/// Recomputes the dynamic deadline parameters of a deadline `target` that a
+/// deadline `upstream` node has just joined.
+///
+/// The target's new finish time is the earlier of the two finish times and its
+/// remaining time slice is composed by the lag equation: each node's remaining
+/// time slice is adjusted by its utilization times the change in its finish
+/// time, so that the lag of the composed node is the sum of the lags of its
+/// constituents. The composed slice is bounded by the time until the new finish
+/// time and by the capacity of the new effective profile.
+///
+/// When `preserve_target_slice` is set, the composed slice is additionally
+/// bounded below by the target's own remaining time slice (within the same
+/// bounds). The lag equation produces a result smaller than that, possibly zero
+/// or negative, when the target has consumed more of its capacity than its
+/// share of the shortened window allows (negative lag relative to the new
+/// finish time). Issuing that result would exhaust the target immediately and
+/// start its next activation at the new finish time, leaving the lock holder
+/// ineligible until the deadline of the thread waiting on it (the convoy in
+/// https://fxbug.dev/573204130). The floor is not lag conserving: it grants the
+/// target up to `min(remaining period, old remaining slice)` more than the lag
+/// equation does, borrowed from the idle time of the CPU and not recovered when
+/// the graph splits. It is a bounded stop gap; the lag conserving remedy is to
+/// derive a synthetic finish time (and period) from the combined lag instead of
+/// inheriting the minimum finish time, which requires decoupling the dynamic
+/// period from the effective profile (https://fxbug.dev/574119196).
+fn join_deadline_pi_nodes<U: PiNodeState, T: PiNodeState>(
+    upstream: &U,
+    target: &mut T,
+    target_old_ep: &EffectiveProfile,
+    target_new_ep: &EffectiveProfile,
+    mono_now: SchedTime,
+    preserve_target_slice: bool,
+) {
+    let upstream_ep = upstream.effective_profile();
+    debug_assert!(upstream_ep.is_deadline());
+    debug_assert!(target_old_ep.is_deadline());
+    debug_assert!(target_new_ep.is_deadline());
 
-        // Limit the TSR. It cannot be less than zero nor can it be more than the
-        // time until the absolute deadline of the new combined thread.
-        //
-        // TODO(johngro): If we did have to clamp the TSR, the amount we clamp by
-        // needs to turn into carried lag.
-        let clamped_remaining_time_slice =
-            new_remaining_time_slice.clamp(zero, min_remaining_period);
-        let target_cap = target_new_ep.deadline().capacity_ns;
-        target.set_time_slice_ns(target_cap);
-        target.set_time_slice_used_ns(target_cap - clamped_remaining_time_slice);
-        if cfg!(debug_assertions) && target.remaining_time_slice_ns() < zero {
-            panic_pi_negative_remaining_time_slice(
-                target_cap,
-                new_remaining_time_slice,
-                min_remaining_period,
-            );
+    // Compute the remaining periods of the target and upstream threads.
+    let zero = SchedDuration::from_raw(0);
+    let target_remaining_period = core::cmp::max(target.finish_time() - mono_now, zero);
+    let upstream_remaining_period = core::cmp::max(upstream.finish_time() - mono_now, zero);
+    let min_remaining_period = core::cmp::min(target_remaining_period, upstream_remaining_period);
+
+    target.set_finish_time(core::cmp::min(target.finish_time(), upstream.finish_time()));
+    target.set_start_time(target.finish_time() - target_new_ep.deadline().deadline_ns);
+
+    // Verify the start/finish times of the target node have the required
+    // relationship.
+    // TODO(https://fxbug.dev/448121736): Start time == finish time.
+    debug_assert_pi_start_before_finish(
+        "target_new_ep",
+        target,
+        target_new_ep.deadline().deadline_ns,
+    );
+
+    // TODO(eieio): If a period is expired, the full bandwidth contribution of
+    // the respective task is available to the target and downstream, if any.
+    let target_remaining_time_slice = target.remaining_time_slice_ns();
+    let composed_remaining_time_slice = target_remaining_time_slice
+        + upstream.remaining_time_slice_ns()
+        + (target_old_ep.deadline().utilization * (min_remaining_period - target_remaining_period))
+        + (upstream_ep.deadline().utilization * (min_remaining_period - upstream_remaining_period));
+
+    // Limit the remaining time slice. It cannot be less than zero nor can it
+    // be more than the time until the absolute deadline of the combined node
+    // or the capacity of the combined node.
+    //
+    // TODO(johngro): If we did have to clamp the TSR, the amount we clamp by
+    // needs to turn into carried lag.
+    let target_cap = target_new_ep.deadline().capacity_ns;
+    let max_remaining_time_slice = core::cmp::min(min_remaining_period, target_cap);
+    let lag_remaining_time_slice =
+        composed_remaining_time_slice.clamp(zero, max_remaining_time_slice);
+
+    let new_remaining_time_slice = if preserve_target_slice {
+        let preserved_remaining_time_slice =
+            core::cmp::min(target_remaining_time_slice, max_remaining_time_slice);
+        if preserved_remaining_time_slice > lag_remaining_time_slice {
+            if T::IS_THREAD {
+                COUNTER_PI_JOIN_SLICE_PRESERVED_COUNT.add(1);
+                COUNTER_PI_JOIN_SLICE_PRESERVED_TIME
+                    .add((preserved_remaining_time_slice - lag_remaining_time_slice).raw_value());
+            }
+            preserved_remaining_time_slice
+        } else {
+            lag_remaining_time_slice
         }
+    } else {
+        lag_remaining_time_slice
+    };
+
+    target.set_time_slice_ns(target_cap);
+    target.set_time_slice_used_ns(target_cap - new_remaining_time_slice);
+    if cfg!(debug_assertions) && target.remaining_time_slice_ns() < zero {
+        panic_pi_negative_remaining_time_slice(
+            target_cap,
+            composed_remaining_time_slice,
+            min_remaining_period,
+        );
     }
 }
 
@@ -14408,9 +14508,10 @@ mod tests {
     use super::{
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidatePlacement,
         EffectiveProfile, INVALID_CPU, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
-        SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand, projected_fair_share,
-        sched_ms, sched_ns, sched_us, should_steal_fair,
+        PiNodeState, SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime,
+        SchedUtilization, SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand,
+        join_deadline_pi_nodes, projected_fair_share, sched_ms, sched_ns, sched_us,
+        should_steal_fair,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -15508,5 +15609,214 @@ mod tests {
             SchedProcessingRate::from_raw(mid_b),
         );
         unittest::expect_false!(steal(mid_migrated.raw_value(), false, mid_a, 0, big, 0, big, w2));
+    }
+
+    /// Minimal `PiNodeState` for exercising the PI join arithmetic without threads.
+    struct TestPiNode {
+        ep: EffectiveProfile,
+        start_time: SchedTime,
+        finish_time: SchedTime,
+        time_slice_ns: SchedDuration,
+        time_slice_used_ns: SchedDuration,
+    }
+
+    impl PiNodeState for TestPiNode {
+        const IS_THREAD: bool = false;
+        fn effective_profile(&self) -> EffectiveProfile {
+            self.ep
+        }
+        fn start_time(&self) -> SchedTime {
+            self.start_time
+        }
+        fn set_start_time(&mut self, val: SchedTime) {
+            self.start_time = val;
+        }
+        fn finish_time(&self) -> SchedTime {
+            self.finish_time
+        }
+        fn set_finish_time(&mut self, val: SchedTime) {
+            self.finish_time = val;
+        }
+        fn time_slice_ns(&self) -> SchedDuration {
+            self.time_slice_ns
+        }
+        fn set_time_slice_ns(&mut self, val: SchedDuration) {
+            self.time_slice_ns = val;
+        }
+        fn time_slice_used_ns(&self) -> SchedDuration {
+            self.time_slice_used_ns
+        }
+        fn set_time_slice_used_ns(&mut self, val: SchedDuration) {
+            self.time_slice_used_ns = val;
+        }
+    }
+
+    /// Builds a deadline effective profile with the given capacity and relative deadline.
+    fn deadline_ep(capacity_ns: SchedDuration, deadline_ns: SchedDuration) -> EffectiveProfile {
+        let mut ep = EffectiveProfile::new(&BaseProfile::new_fair(0));
+        ep.set_deadline(
+            SchedDeadlineParams {
+                capacity_ns,
+                deadline_ns,
+                utilization: SchedUtilization::from(capacity_ns / deadline_ns),
+            },
+            false,
+        );
+        ep
+    }
+
+    /// Builds a deadline node with `remaining_ns` of its capacity left and the given finish time.
+    fn deadline_node(
+        ep: EffectiveProfile,
+        remaining_ns: SchedDuration,
+        finish_time: SchedTime,
+    ) -> TestPiNode {
+        let params = ep.deadline();
+        TestPiNode {
+            ep,
+            start_time: finish_time - params.deadline_ns,
+            finish_time,
+            time_slice_ns: params.capacity_ns,
+            time_slice_used_ns: params.capacity_ns - remaining_ns,
+        }
+    }
+
+    /// Joins `upstream` to `target`, whose combined effective profile is `target_new_ep`, at time
+    /// zero and returns the target's remaining time slice. Fixed point utilization products are
+    /// within a few ns of exact, so callers compare with `near`.
+    fn join_remaining(
+        upstream: &TestPiNode,
+        target: &mut TestPiNode,
+        target_new_ep: &EffectiveProfile,
+        preserve_target_slice: bool,
+    ) -> i64 {
+        let target_old_ep = target.ep;
+        join_deadline_pi_nodes(
+            upstream,
+            target,
+            &target_old_ep,
+            target_new_ep,
+            SchedTime::from_raw(0),
+            preserve_target_slice,
+        );
+        target.remaining_time_slice_ns().raw_value()
+    }
+
+    fn near(actual: i64, expected: i64) -> bool {
+        (actual - expected).abs() <= 1_000
+    }
+
+    fn t_ms(ms: i64) -> SchedTime {
+        SchedTime::from_raw(sched_ms(ms).raw_value())
+    }
+
+    /// Verifies that the deadline PI join preserves lag when the target is not in debt.
+    #[test]
+    fn test_pi_join_lag_equation() {
+        // Target: 20 ms per 100 ms (0.2) with 10 ms left and 50 ms until its deadline.
+        // Upstream: 1 ms per 10 ms (0.1) with 1 ms left and 5 ms until its deadline.
+        // Combined: 0.3 over the 10 ms minimum deadline, i.e. 3 ms capacity.
+        let upstream = deadline_node(deadline_ep(sched_ms(1), sched_ms(10)), sched_ms(1), t_ms(5));
+        let combined_ep = deadline_ep(sched_ms(3), sched_ms(10));
+
+        // Lag equation: 10 + 1 + 0.2 * (5 - 50) + 0.1 * (5 - 5) = 2 ms, positive, so the join
+        // conserves lag with or without preservation... except that the target's own 10 ms exceeds
+        // it. Without preservation the result is exactly the lag equation.
+        let mut target =
+            deadline_node(deadline_ep(sched_ms(20), sched_ms(100)), sched_ms(10), t_ms(50));
+        let remaining = join_remaining(&upstream, &mut target, &combined_ep, false);
+        unittest::expect_true!(near(remaining, sched_ms(2).raw_value()));
+        unittest::expect_eq!(target.finish_time.raw_value(), sched_ms(5).raw_value());
+        unittest::expect_eq!(target.start_time.raw_value(), -sched_ms(5).raw_value());
+        unittest::expect_eq!(target.time_slice_ns.raw_value(), sched_ms(3).raw_value());
+
+        // With preservation the target keeps its 10 ms, bounded by the 3 ms combined capacity:
+        // 1 ms of positive lag is injected relative to the lag equation.
+        let mut target =
+            deadline_node(deadline_ep(sched_ms(20), sched_ms(100)), sched_ms(10), t_ms(50));
+        let remaining = join_remaining(&upstream, &mut target, &combined_ep, true);
+        unittest::expect_eq!(remaining, sched_ms(3).raw_value());
+
+        // When the target's own remaining slice does not exceed the lag equation result, the
+        // preservation floor has no effect: same finish times, 1 ms + 1 ms = 2 ms either way.
+        for preserve in [false, true] {
+            let mut target =
+                deadline_node(deadline_ep(sched_ms(20), sched_ms(100)), sched_ms(1), t_ms(5));
+            let remaining = join_remaining(&upstream, &mut target, &combined_ep, preserve);
+            unittest::expect_eq!(remaining, sched_ms(2).raw_value());
+        }
+    }
+
+    /// Verifies that a deadline PI target in debt keeps its remaining slice only when preserved.
+    #[test]
+    fn test_pi_join_target_in_debt() {
+        // Target: 0.2 with only 2 ms of 20 ms left and 50 ms until its deadline. Relative to the
+        // upstream's 5 ms window the lag equation yields 2 + 1 + 0.2 * (5 - 50) = -6 ms.
+        let upstream = deadline_node(deadline_ep(sched_ms(1), sched_ms(10)), sched_ms(1), t_ms(5));
+        let combined_ep = deadline_ep(sched_ms(3), sched_ms(10));
+
+        // Without preservation the slice is clamped to zero: the target is exhausted on the spot
+        // and its next activation starts at the upstream's deadline.
+        let mut target =
+            deadline_node(deadline_ep(sched_ms(20), sched_ms(100)), sched_ms(2), t_ms(50));
+        let remaining = join_remaining(&upstream, &mut target, &combined_ep, false);
+        unittest::expect_eq!(remaining, 0);
+        unittest::expect_eq!(target.time_slice_used_ns.raw_value(), sched_ms(3).raw_value());
+
+        // With preservation the target keeps its 2 ms (less than both the 5 ms window and the
+        // 3 ms capacity) and remains eligible.
+        let mut target =
+            deadline_node(deadline_ep(sched_ms(20), sched_ms(100)), sched_ms(2), t_ms(50));
+        let remaining = join_remaining(&upstream, &mut target, &combined_ep, true);
+        unittest::expect_eq!(remaining, sched_ms(2).raw_value());
+        unittest::expect_eq!(target.time_slice_used_ns.raw_value(), sched_ms(1).raw_value());
+        unittest::expect_eq!(target.finish_time.raw_value(), sched_ms(5).raw_value());
+    }
+
+    /// Verifies that the composed deadline PI slice never exceeds the window or the capacity.
+    #[test]
+    fn test_pi_join_slice_bounds() {
+        // Two fresh nodes whose utilizations sum past the per-thread maximum: 0.8 + 0.6 is capped
+        // to 1.0 over 10 ms, and both have 9 ms until the same deadline.
+        let upstream = deadline_node(deadline_ep(sched_ms(6), sched_ms(10)), sched_ms(6), t_ms(9));
+        let combined_ep = deadline_ep(sched_ms(10), sched_ms(10));
+        unittest::expect_eq!(
+            combined_ep.deadline().utilization.raw_value(),
+            K_THREAD_UTILIZATION_MAX.raw_value()
+        );
+
+        // The lag equation yields 8 + 6 = 14 ms; the 9 ms window bounds it in both modes.
+        for preserve in [false, true] {
+            let mut target =
+                deadline_node(deadline_ep(sched_ms(8), sched_ms(10)), sched_ms(8), t_ms(9));
+            let remaining = join_remaining(&upstream, &mut target, &combined_ep, preserve);
+            unittest::expect_eq!(remaining, sched_ms(9).raw_value());
+            unittest::expect_eq!(target.time_slice_ns.raw_value(), sched_ms(10).raw_value());
+            unittest::expect_eq!(target.time_slice_used_ns.raw_value(), sched_ms(1).raw_value());
+        }
+
+        // A preserved slice is bounded by the combined capacity, not only by the window: a 0.5
+        // target with 20 ms of 40 ms left and 70 ms to go, joined by a 0.1 upstream with 9 ms to
+        // go, is in debt (20 + 1 + 0.5 * (9 - 70) < 0) and keeps min(20, 9, 6) = 6 ms.
+        let upstream = deadline_node(deadline_ep(sched_ms(1), sched_ms(10)), sched_ms(1), t_ms(9));
+        let combined_ep = deadline_ep(sched_ms(6), sched_ms(10));
+        let mut target =
+            deadline_node(deadline_ep(sched_ms(40), sched_ms(80)), sched_ms(20), t_ms(70));
+        let remaining = join_remaining(&upstream, &mut target, &combined_ep, true);
+        unittest::expect_eq!(remaining, sched_ms(6).raw_value());
+
+        // An expired upstream deadline (finish time before now) leaves no window: the
+        // composed finish time is the expired one and the slice is bounded to zero in both
+        // modes, so the target renews at its next activation.
+        let expired =
+            deadline_node(deadline_ep(sched_ms(2), sched_ms(10)), sched_ms(2), t_ms(-1));
+        let combined_ep = deadline_ep(sched_ms(10), sched_ms(10));
+        for preserve in [false, true] {
+            let mut target =
+                deadline_node(deadline_ep(sched_ms(8), sched_ms(10)), sched_ms(8), t_ms(9));
+            let remaining = join_remaining(&expired, &mut target, &combined_ep, preserve);
+            unittest::expect_eq!(remaining, 0);
+            unittest::expect_eq!(target.finish_time.raw_value(), t_ms(-1).raw_value());
+        }
     }
 }
