@@ -65,6 +65,7 @@ kernel_rust_mod("syscalls-rs") {
     "profile.rs",
     "resource.rs",
     "restricted.rs",
+    "safe_syscall_argument.rs",
     "sampler.rs",
     "smc.rs",
     "socket.rs",
@@ -95,11 +96,12 @@ kernel_rust_mod("syscalls-rs") {
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/crypto",
     "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/ktrace:ktrace-rs",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/wake-vector:wake-vector-rs",
     "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
-  public_deps = [ "//zircon/vdso:syscall-signatures" ]
+  public_deps = [ "//zircon/vdso:kernel-rust-sources" ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }

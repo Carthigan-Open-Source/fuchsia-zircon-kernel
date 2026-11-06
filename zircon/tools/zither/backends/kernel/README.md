@@ -16,8 +16,9 @@ for further, flexible, generation logic:
   from userspace's point of view;
 * `<lib/syscalls/zx-syscall-numbers.h>`: `#define`s of syscall numbers.
 
-The remaining files are Rust sources for the kernel crate to `include!`, given
-by their paths under the output directory:
+The kernel's syscall dispatch is written in Rust, so the remaining files are
+Rust sources for the kernel crate to `include!`, given by their paths under the
+output directory:
 * `lib/syscalls/kernel_wrappers.rs`: the kernel-side `wrapper_<syscall>`
   entry points called by the architecture syscall dispatcher;
 * `lib/syscalls/syscall_numbers.rs`: syscall number constants and the
@@ -25,8 +26,9 @@ by their paths under the output directory:
 * `lib/syscalls/syscall_sigs.rs`: the kernel-side signature of each
   syscall's `sys_<syscall>` implementation.
 
-The C++ outputs are formatted by the backend's `formatter` (clang-format) and
-the Rust outputs by its separate `rust_formatter` (rustfmt).
+The C++ outputs are formatted by the backend's `cppFormatter` (clang-format)
+and the Rust outputs by its separate `rustFormatter` (rustfmt). (GN and Bazel
+backend specifications still spell them `formatter` and `rust_formatter`.)
 
 ## GN integration
 

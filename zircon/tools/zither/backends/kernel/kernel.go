@@ -54,9 +54,6 @@ func NewGenerator(cppFormatter, rustFormatter fidlgen.Formatter) *Generator {
 		"KernelIncDecl": func(syscall zither.Syscall) string {
 			return SyscallCDecl(syscall, PointerViewKernel, cDeclMacro)
 		},
-		"LastParameterIndex": func(syscall zither.Syscall) int {
-			return len(syscall.Parameters) - 1
-		},
 		"RustKernelParameterType": rustKernelParameterType,
 		"RustKernelReturnType":    rustKernelReturnType,
 		"RustName":                rust.LowerCaseWithUnderscores,
