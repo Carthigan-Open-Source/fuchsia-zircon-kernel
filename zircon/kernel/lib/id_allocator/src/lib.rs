@@ -24,6 +24,7 @@ use zx_status::Status;
 /// `M` is the raw lock type of the allocator's mutex. There is no default since the kernel's
 /// `TrackedMutex` is not visible to this crate; the kernel supplies its `TrackedMutex`.
 #[guarded]
+#[repr(C)]
 pub struct IdAllocator<
     T: Copy + Ord + TryFrom<usize> + TryInto<usize> + 'static,
     M: RawLock,

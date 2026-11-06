@@ -6,5 +6,7 @@
 
 //! x86 hypervisor support.
 
+pub mod guest;
+mod guest_ffi;
 pub mod pv;
 mod pv_ffi;

@@ -218,6 +218,7 @@ source_set("x86") {
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/fbl",
+    "//zircon/kernel/lib/id_allocator",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/instrumentation",
     "//zircon/kernel/lib/ktl",
@@ -248,8 +249,8 @@ library_headers("headers") {
     # <arch/x86/hypervisor.h> has #include <hypervisor/aspace.h>.
     "//zircon/kernel/hypervisor:headers",
 
-    # <arch/x86/hypervisor.h> has #include <lib/id_allocator.h>.
-    "//zircon/kernel/lib/id_allocator:headers",
+    # <arch/hypervisor.h> has #include <lib/object-constants.h>.
+    "//zircon/kernel/lib/object-constants:headers",
 
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
