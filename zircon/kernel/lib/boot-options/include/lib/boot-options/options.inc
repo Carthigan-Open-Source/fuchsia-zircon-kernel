@@ -1004,26 +1004,6 @@ When disabled, variable demand is withdrawn as soon as the thread blocks.
 TODO(https://fxbug.dev/448195120): Remove once enabled by default.
 )""")
 
-DEFINE_OPTION("kernel.scheduler.pi-target-eligibility", bool,
-              scheduler_pi_target_eligibility, {false}, R"""(
-When enabled, priority inheritance keeps the thread it boosts (the target, e.g.
-a lock holder) eligible to run:
-
- * A deadline target joined by a deadline thread keeps at least its own
-   remaining time slice, bounded by the time until the combined deadline and
-   the combined capacity. Without this, a target that has consumed more of its
-   capacity than its share of the shorter inherited window allows is issued a
-   zero time slice, exhausts immediately, and is ineligible until the deadline
-   of the very thread waiting on it. The preserved slice is granted in addition
-   to what lag conservation allows (by at most the target's old remaining time
-   slice) and is reported by the scheduler.pi.join-slice-preserved counters.
-
-When disabled, the time slice of a deadline target is composed strictly by the
-lag equation and clamped at zero.
-
-TODO(https://fxbug.dev/573204130): Remove once enabled by default.
-)""")
-
 DEFINE_OPTION("kernel.ubsan.action", CheckFailAction, ubsan_action, {CheckFailAction::kPanic}, R"""(
 When the kernel is instrumented with UndefinedBehaviorSanitizer, problems
 it detects are reported on the serial console.  These can be fatal or not.
