@@ -2107,16 +2107,26 @@ mod pi_tests {
             DistroSpec::with_seed(DistroSpecType::Shuffle, 0xb51e_76ca_5cf2_0875),
         ];
 
-        let threads: [TestThread; CHAIN_LEN] = core::array::from_fn(|_| TestThread::default());
-        stack_pin_init!(
-            let links = pin_init_array_from_fn::<_, LINK_LEN, _, _>(|_| {
-                pin_init!(Link {
-                    queue <- LockedOwnedWaitQueue::init(),
-                    active: Cell::new(false),
-                })
+        // Keep the thread and link fixtures off the stack: kernel threads have 8 KiB stacks on
+        // non-instrumented builds, and the test runner thread must leave room for thread
+        // teardown in `TestThread::reset` plus any interrupt and preemption that lands on top
+        // of it.
+        let threads =
+            kalloc::Box::try_pin_init(pin_init_array_from_fn::<_, CHAIN_LEN, _, _>(|_| {
+                TestThread::default()
+            }));
+        assert_true!(threads.is_ok());
+        let threads = threads.unwrap();
+        let threads: &[TestThread; CHAIN_LEN] = threads.as_ref().get_ref();
+        let links = kalloc::Box::try_pin_init(pin_init_array_from_fn::<_, LINK_LEN, _, _>(|_| {
+            pin_init!(Link {
+                queue <- LockedOwnedWaitQueue::init(),
+                active: Cell::new(false),
             })
-        );
-        let links: &[Link; LINK_LEN] = links.into_ref().get_ref();
+        }));
+        assert_true!(links.is_ok());
+        let links = links.unwrap();
+        let links: &[Link; LINK_LEN] = links.as_ref().get_ref();
         let mut release_deck = [0usize; LINK_LEN];
 
         for profile in &profile_deck {
@@ -2150,7 +2160,7 @@ mod pi_tests {
                     for l in links {
                         l.queue.release_all_threads();
                     }
-                    for t in &threads {
+                    for t in threads {
                         let _ = t.reset(false);
                     }
                 });
@@ -2303,7 +2313,14 @@ mod pi_tests {
             }
         }
 
-        let waiters: [Waiter; WAITER_CNT] = core::array::from_fn(|_| Waiter::default());
+        // Keep the waiter fixtures off the stack (see `pi_test_chain`).
+        let waiters =
+            kalloc::Box::try_pin_init(pin_init_array_from_fn::<_, WAITER_CNT, _, _>(|_| {
+                Waiter::default()
+            }));
+        assert_true!(waiters.is_ok());
+        let waiters = waiters.unwrap();
+        let waiters: &[Waiter; WAITER_CNT] = waiters.as_ref().get_ref();
 
         for bt_profile in &profile_deck {
             print_loop_iter!(bt_profile, print_bt_profile);
@@ -2316,7 +2333,7 @@ mod pi_tests {
                     TestThread::clear_shutdown_barrier();
                     blocking_queue.release_all_threads();
                     let _ = blocking_thread.reset(false);
-                    for w in &waiters {
+                    for w in waiters {
                         w.reset();
                     }
                 });
@@ -2358,7 +2375,7 @@ mod pi_tests {
                     assert_true!(owner.is_some());
                     let owner = owner.unwrap();
                     owner.initial_profile().set_expected_base_profile(&mut expected_profile);
-                    for waiter in &waiters {
+                    for waiter in waiters {
                         if waiter.is_waiting.get() {
                             waiter
                                 .thread
@@ -2426,7 +2443,7 @@ mod pi_tests {
                     let mut new_owner: Option<&TestThread> = None;
                     let deadline = current_mono_time().0 + zx_sec(10);
                     while current_mono_time().0 < deadline {
-                        for w in &waiters {
+                        for w in waiters {
                             // If the waiter's is_waiting flag is set, but the thread has
                             // reached the WaitingForShutdown state, then we know that
                             // this was a thread which was just woken.
@@ -2455,7 +2472,7 @@ mod pi_tests {
                         core::ptr::from_ref(new_owner_ref),
                         core::ptr::from_ref(current_owner.get().unwrap())
                     );
-                    for w in &waiters {
+                    for w in waiters {
                         if w.is_waiting.get() {
                             assert_eq!(TestThreadState::Started, w.thread.state());
                         } else {
@@ -2516,17 +2533,19 @@ mod pi_tests {
         }
 
         let blocking_thread = TestThread::default();
-        stack_pin_init!(
-            let queues = pin_init_array_from_fn::<_, QUEUE_CNT, _, _>(|_| {
+        // Keep the waiter fixtures off the stack (see `pi_test_chain`).
+        let queues =
+            kalloc::Box::try_pin_init(pin_init_array_from_fn::<_, QUEUE_CNT, _, _>(|_| {
                 pin_init!(Waiter {
                     thread: TestThread::default(),
                     queue <- LockedOwnedWaitQueue::init(),
                     is_started: Cell::new(false),
                     is_waiting: Cell::new(false),
                 })
-            })
-        );
-        let queues: &[Waiter; QUEUE_CNT] = queues.into_ref().get_ref();
+            }));
+        assert_true!(queues.is_ok());
+        let queues = queues.unwrap();
+        let queues: &[Waiter; QUEUE_CNT] = queues.as_ref().get_ref();
 
         const PRIORITY_GENERATORS: [DistroSpec; 4] = [
             DistroSpec::new(DistroSpecType::Ascending),
