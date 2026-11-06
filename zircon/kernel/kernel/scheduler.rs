@@ -655,6 +655,18 @@ pub fn pi_target_eligibility_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_pi_target_eligibility
 }
 
+/// Returns the policy weighing a fair thread's last cluster against CPUs that are available
+/// now when placing it. See `kernel.scheduler.fair-placement-affinity`.
+#[inline]
+pub fn fair_placement_affinity() -> boot_options::FairPlacementAffinity {
+    boot_options::BootOptions::get().scheduler_fair_placement_affinity
+}
+
+/// Demand assumed for a fair thread whose demand is not yet known when deciding whether a busy
+/// candidate's projected headroom makes it available under the `headroom` placement policy:
+/// a tenth of a CPU (0.1 in Q31).
+const PLACEMENT_UNKNOWN_DEMAND_FLOOR: SchedUtilization = SchedUtilization::from_raw(214_748_365);
+
 /// Returns true if fair threads that saturate a CPU's capacity are periodically re-placed
 /// on CPUs with a higher maximum processing rate. Requires variable demand placement.
 #[inline]
@@ -10704,6 +10716,25 @@ const PLACEMENT_DEFICIT_MARGIN: SchedUtilization = SchedUtilization::from_raw(1 
 /// clusters; same-cluster steals are not subject to it.
 const STEAL_SHARE_MARGIN: SchedUtilization = SchedUtilization::from_raw(1 << 27);
 
+/// Returns true if a candidate is available to a fair thread: it is idle, or its projected fair
+/// `headroom` for the thread covers the thread's demand. A thread whose demand is not yet known
+/// (zero estimate, or variable demand placement disabled) is taken as needing
+/// `PLACEMENT_UNKNOWN_DEMAND_FLOOR` rather than nothing; a thread whose demand is known to be
+/// light keeps its own figure, so a small core that can supply it is not ruled out. Used by the
+/// `headroom` placement affinity policy; false for deadline threads.
+fn fair_candidate_available(
+    is_idle: bool,
+    headroom: SchedUtilization,
+    demand: &ThreadDemand,
+) -> bool {
+    let required = if demand.woken_thread_variable_utilization == SchedUtilization::from_raw(0) {
+        PLACEMENT_UNKNOWN_DEMAND_FLOOR
+    } else {
+        demand.woken_thread_variable_utilization
+    };
+    is_idle || (demand.is_fair && headroom >= required)
+}
+
 /// Returns the processing rate a fair thread of weight `weight` with estimated demand `demand`
 /// can expect on a CPU with maximum rate `max_rate`, whose runnable fair threads have total
 /// weight `fair_weight_total`, whose constant (deadline) demand is `deadline_utilization`,
@@ -11192,6 +11223,11 @@ struct CandidatePlacement {
     is_idle: bool,
     /// True if the candidate is in the woken thread's last cluster.
     is_last_cluster: bool,
+    /// For a fair thread, true if the candidate is idle or its projected fair headroom covers
+    /// the thread's demand (at least `PLACEMENT_UNKNOWN_DEMAND_FLOOR`), i.e. the thread would get
+    /// what it needs there without waiting out a busier CPU's work. Used by the `headroom`
+    /// placement affinity policy. See `fair_candidate_available`.
+    is_available: bool,
     processing_rate: SchedProcessingRate,
     max_processing_rate: SchedProcessingRate,
     required_processing_rate: SchedProcessingRate,
@@ -11218,6 +11254,7 @@ impl CandidatePlacement {
             cluster: 0,
             is_idle: false,
             is_last_cluster: false,
+            is_available: false,
             processing_rate: SchedProcessingRate::from_raw(0),
             max_processing_rate: SchedProcessingRate::from_raw(0),
             required_processing_rate: SchedProcessingRate::from_raw(0),
@@ -11427,6 +11464,7 @@ impl CandidatePlacement {
             cluster,
             is_idle,
             is_last_cluster: cluster == demand.woken_thread_last_cluster,
+            is_available: fair_candidate_available(is_idle, fair_headroom, demand),
             processing_rate: cpu_processing_rate,
             max_processing_rate: cpu_max_processing_rate,
             required_processing_rate: new_required_processing_rate,
@@ -11493,8 +11531,44 @@ impl CandidatePlacement {
             }
     }
 
+    /// Returns the leading tie-break keys for a fair thread under `policy` (lower is better):
+    ///
+    /// - `cluster`: last cluster, then idle. A busy CPU in the last cluster beats an idle CPU
+    ///   elsewhere, which keeps cache affinity but leaves a thread whose demand is not yet
+    ///   known behind other work in a small cluster.
+    /// - `idle`: idle, then last cluster. Any idle CPU beats a busy CPU in the last cluster.
+    /// - `headroom` (default): available (idle, or projected headroom covers the demand), then
+    ///   last cluster, then idle. Light threads stay in their cluster while threads that need more
+    ///   than the cluster can give them go to free capacity immediately.
+    fn fair_affinity_criteria(
+        &self,
+        policy: boot_options::FairPlacementAffinity,
+    ) -> (bool, bool, bool) {
+        match policy {
+            boot_options::FairPlacementAffinity::Cluster => {
+                (!self.is_last_cluster, !self.is_idle, false)
+            }
+            boot_options::FairPlacementAffinity::Idle => {
+                (!self.is_idle, !self.is_last_cluster, false)
+            }
+            boot_options::FairPlacementAffinity::Headroom => {
+                (!self.is_available, !self.is_last_cluster, !self.is_idle)
+            }
+        }
+    }
+
     /// Returns true if this candidate is a better alternative than the current target.
     fn is_better_than(&self, current_target: &Self, demand: &ThreadDemand) -> bool {
+        self.is_better_than_with_policy(current_target, demand, fair_placement_affinity())
+    }
+
+    /// `is_better_than` under an explicit fair placement affinity `policy`.
+    fn is_better_than_with_policy(
+        &self,
+        current_target: &Self,
+        demand: &ThreadDemand,
+        policy: boot_options::FairPlacementAffinity,
+    ) -> bool {
         local_ktrace_instant!(
             QUEUE,
             "compare",
@@ -11521,22 +11595,20 @@ impl CandidatePlacement {
         }
 
         if demand.is_fair {
-            // Among candidates that serve the thread about equally well, stay in the last
-            // cluster for cache affinity, then prefer an idle CPU (the thread runs immediately
-            // rather than after the current activation), then the one with the lowest power
-            // cost, then the one with the largest projected fair headroom and weight
-            // entitlement, then the least deadline-loaded.
+            // Among candidates that serve the thread about equally well, weigh the last
+            // cluster (cache affinity) against CPUs that are available now according to the
+            // placement affinity policy (see `fair_affinity_criteria`), then prefer the lowest
+            // power cost, then the largest projected fair headroom and weight entitlement, then
+            // the least deadline-loaded.
             let candidate_criteria = (
-                !self.is_last_cluster,
-                !self.is_idle,
+                self.fair_affinity_criteria(policy),
                 self.estimated_power_delta_nw,
                 core::cmp::Reverse(self.fair_headroom),
                 core::cmp::Reverse(self.fair_entitlement),
                 self.deadline_utilization,
             );
             let current_criteria = (
-                !current_target.is_last_cluster,
-                !current_target.is_idle,
+                current_target.fair_affinity_criteria(policy),
                 current_target.estimated_power_delta_nw,
                 core::cmp::Reverse(current_target.fair_headroom),
                 core::cmp::Reverse(current_target.fair_entitlement),
@@ -15227,6 +15299,7 @@ mod tests {
             cluster,
             is_idle,
             is_last_cluster: cluster == demand.woken_thread_last_cluster,
+            is_available: fair_candidate_available(is_idle, fair_headroom, demand),
             processing_rate: max_rate,
             max_processing_rate: max_rate,
             required_processing_rate: SchedProcessingRate::from_raw(required.raw_value()),
@@ -15566,6 +15639,95 @@ mod tests {
         unittest::expect_true!(as_utilization > SchedUtilization::from_raw(little_max.raw_value()));
         // ...while a big core (max rate 1.0) can take it.
         unittest::expect_true!(as_utilization <= SchedUtilization::from_raw(ONE));
+    }
+
+    /// Verifies how each fair placement affinity policy weighs the last cluster against availability.
+    #[test]
+    fn test_candidate_placement_fair_affinity_policy() {
+        use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle};
+        let w = unit_weight();
+        let w2 = SchedWeight::from_raw(w.raw_value() * 2);
+
+        // A thread with no demand estimate yet (a fresh launch thread): a busy little core in
+        // its last cluster, saturated by an equal-weight thread (headroom 0.4 * 1/2 = 0.2 of the
+        // little's 0.4 rate, i.e. above the 0.1 floor), versus an idle big core elsewhere.
+        let unknown = fair_demand(0, true);
+        let busy_little = candidate(&unknown, 0, 0, false, ONE * 4 / 10, 0, ONE * 4 / 10, w);
+        let idle_big = candidate(&unknown, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_eq!(busy_little.deficit(&unknown).raw_value(), 0);
+        unittest::expect_true!(busy_little.is_available);
+        // cluster: the busy home cluster wins. idle: the idle big wins. headroom: the little's
+        // projected share (0.2) covers the unknown-demand floor (0.1), so it is available and
+        // the home cluster wins again.
+        unittest::expect_true!(
+            busy_little.is_better_than_with_policy(&idle_big, &unknown, Cluster)
+        );
+        unittest::expect_false!(busy_little.is_better_than_with_policy(&idle_big, &unknown, Idle));
+        unittest::expect_true!(idle_big.is_better_than_with_policy(&busy_little, &unknown, Idle));
+        unittest::expect_true!(
+            busy_little.is_better_than_with_policy(&idle_big, &unknown, Headroom)
+        );
+
+        // The same little core shared with two equal-weight saturating threads: headroom
+        // 0.4 / 3 = 0.133 still clears the floor, so it is available; with a 0.47 deadline load
+        // on top the post-deadline surplus is 0, so it is not available and headroom sends the
+        // thread to the idle big while cluster keeps it home.
+        let crowded = candidate(&unknown, 0, 0, false, ONE * 4 / 10, 0, ONE * 4 / 10, w2);
+        unittest::expect_true!(crowded.is_available);
+        let starved =
+            candidate(&unknown, 1, 0, false, ONE * 4 / 10, ONE * 47 / 100, ONE * 4 / 10, w2);
+        unittest::expect_false!(starved.is_available);
+        unittest::expect_true!(starved.is_better_than_with_policy(&idle_big, &unknown, Cluster));
+        unittest::expect_true!(idle_big.is_better_than_with_policy(&starved, &unknown, Headroom));
+        unittest::expect_false!(starved.is_better_than_with_policy(&idle_big, &unknown, Headroom));
+
+        // A thread with a known light demand of 0.02: a little core with a 0.2 deadline load and
+        // two saturating equal-weight peers has only 0.2 / 3 = 0.067 of headroom for it, below the
+        // unknown-demand floor but above its actual demand, so it fits, is available, and the
+        // home cluster keeps it under the `headroom` policy.
+        let light = fair_demand(ONE * 2 / 100, true);
+        let tight_little =
+            candidate(&light, 1, 0, false, ONE * 4 / 10, ONE * 2 / 10, ONE * 4 / 10, w2);
+        let idle_big_l = candidate(&light, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_eq!(tight_little.deficit(&light).raw_value(), 0);
+        unittest::expect_true!(tight_little.fair_headroom < PLACEMENT_UNKNOWN_DEMAND_FLOOR);
+        unittest::expect_true!(tight_little.is_available);
+        unittest::expect_true!(tight_little.is_better_than_with_policy(
+            &idle_big_l,
+            &light,
+            Headroom
+        ));
+        unittest::expect_false!(idle_big_l.is_better_than_with_policy(
+            &tight_little,
+            &light,
+            Headroom
+        ));
+
+        // A thread with a known demand of 0.3: the crowded little (share 0.133) cannot supply
+        // it, so it has a deficit there and every policy prefers the idle big; availability is
+        // moot once feasibility differs.
+        let heavy = fair_demand(ONE * 3 / 10, true);
+        let crowded_h = candidate(&heavy, 0, 0, false, ONE * 4 / 10, 0, ONE * 4 / 10, w2);
+        let idle_big_h = candidate(&heavy, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_true!(crowded_h.deficit(&heavy) > SchedUtilization::from_raw(0));
+        unittest::expect_false!(crowded_h.is_available);
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(
+                idle_big_h.is_better_than_with_policy(&crowded_h, &heavy, policy)
+            );
+        }
+
+        // Deadline threads ignore the policy entirely: availability is never set and the
+        // ordering is power, deadline load, idle.
+        let mut dl = fair_demand(0, true);
+        dl.is_fair = false;
+        dl.woken_thread_utilization = SchedUtilization::from_raw(ONE / 10);
+        let dl_busy = candidate(&dl, 0, 0, false, ONE * 4 / 10, 0, 0, w);
+        let dl_idle = candidate(&dl, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_false!(dl_busy.is_available);
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(dl_idle.is_better_than_with_policy(&dl_busy, &dl, policy));
+        }
     }
 
     /// Verifies that without variable demand a fair thread is placed by cluster, idle, and headroom.
