@@ -602,6 +602,9 @@ impl Drop for VmPageOrMarker {
 /// This allows for the majority of `VmPageList` iterations that are not intended to allow for
 /// clearing entries to the Empty state to allow limited mutation (such as between different content
 /// states), without being completely mutable.
+// Passed by value across `extern "C"` as the trivially-copyable single-pointer C++
+// `VmPageOrMarkerRef`.
+#[repr(transparent)]
 pub struct VmPageOrMarkerRef<'a> {
     slot: &'a mut VmPageOrMarker,
 }

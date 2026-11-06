@@ -8,21 +8,26 @@ use super::anonymous_page_request::AnonymousPageRequest;
 use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
+use super::page_source::PageSource;
 use super::page_state::VmPageState;
-use super::physmap::paddr_to_physmap;
-use super::pmm::page_queues as pmm_page_queues;
+use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_ptr};
+use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
+use super::vm::vm_get_zero_page_paddr;
 pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
-use super::vm_page_list::{VmPageList, VmPageSpliceList};
+use super::vm_page_list::{VmPageList, VmPageOrMarkerRef, VmPageSpliceList};
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
+use crate::arch_rs::ops::zero_page;
+use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
+use crate::page_cache::{PageCache, PageList};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::page_source::MultiPageRequest;
 use crate::vm::pmm_node::PmmOptDelayReuse;
 use bitflags::bitflags;
-use core::cmp;
+use boot_options::BootOptions;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
@@ -30,11 +35,16 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::{cmp, debug_assert_matches};
 use debug::dprintf;
-use fbl::{Canary, HasRefCount, HasRefCountUpgradeable, Recyclable, RefCounted, RefPtr};
+use fbl::{
+    Canary, DoublyLinkedListContainable, HasRefCount, HasRefCountUpgradeable, Recyclable,
+    RefCounted, RefPtr,
+};
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
-use pin_init::{PinInit, pin_data, pin_init_from_closure};
+use lazy_init::LazyInit;
+use pin_init::{PinInit, pin_data, pin_init_from_closure, stack_pin_init};
 use vm_constants_rs as constants;
 use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
@@ -1447,10 +1457,13 @@ impl VmCowPages {
         unsafe { bindings::cpp_vm_cow_pages_lock_is_held(self.as_raw()) }
     }
 
-    /// Returns whether page reuse should be delayed on free (i.e. if ever pinned).
+    /// Returns an appropriate `PmmOptDelayReuse` value for use when freeing pages from this
+    /// object.
+    #[inline]
     pub fn should_delay_reuse_on_free(&self) -> PmmOptDelayReuse {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_should_delay_reuse_on_free(self.as_raw()) }
+        // If this object has ever held a pinned page, we want to delay reuse of its pages to
+        // reduce impact of a "bad DMA" bug should one occur.
+        if self.ever_pinned() { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default }
     }
 
     /// Returns the parent `VmCowPages` in the COW hierarchy, if any.
@@ -1932,6 +1945,21 @@ impl VmCowPages {
         } else {
             // SAFETY: `raw` points to a live `DiscardableVmoTracker` owned by `self`.
             Some(unsafe { DiscardableVmoTracker::from_raw_ref(raw) })
+        }
+    }
+
+    /// The page source, if any.
+    #[inline]
+    fn page_source(&self) -> Option<&PageSource> {
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer, and `page_source_` is const
+        // for the lifetime of `VmCowPages`.
+        let ptr = unsafe { bindings::cpp_vm_cow_pages_page_source(self.as_raw()) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` points to a live `PageSource` owned by `self.page_source_`, which is a
+            // `const fbl::RefPtr<PageSource>` member, so the pointee outlives `&self`.
+            Some(unsafe { PageSource::from_raw_ref(ptr.cast_const()) })
         }
     }
 
@@ -2879,12 +2907,407 @@ impl VmCowPages {
         // SAFETY: The VmCowPages lock is held.
         *unsafe { self.state().root_parent_offset.get_mut(token) } = offset;
     }
+
+    /// Helper to free `pages` to the PMM. This function will also try to invoke `free_pages()` on
+    /// the backing page source if it supports it. Given the allowance of freeing pages from any
+    /// object in the hierarchy, but the page source only being on the root, it is a requirement
+    /// (and checked on clone creation), that if a page source is handling free then it may not
+    /// have CoW children. There is also an equivalent assumption that if the page source is
+    /// handling free, then the page source will be supplying all the pages and this object must
+    /// never allocate directly from the PMM.
+    ///
+    /// Callers should avoid calling `pmm::free_list()` directly from inside `VmCowPages`, and
+    /// instead should use this helper.
+    ///
+    /// # Safety
+    ///
+    /// `pages` must contain valid allocated pages owned by this `VmCowPages` that are not in any
+    /// page queues.
+    #[inline]
+    pub unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
+        match self.page_source_type() {
+            PageSourceType::Anonymous | PageSourceType::UserPager => {
+                // SAFETY: The caller guarantees `pages` contains valid allocated pages ready to be
+                // freed.
+                unsafe { Self::cache_free_list(pages, self.should_delay_reuse_on_free()) };
+            }
+            PageSourceType::Contiguous => {
+                core::hint::cold_path();
+                let page_source = self.page_source().expect("contiguous VMO must have page_source");
+                // SAFETY: The caller guarantees `pages` contains valid pages belonging to `self`'s
+                // contiguous page source.
+                unsafe { page_source.free_pages(pages) };
+            }
+        }
+    }
+
+    /// Helper to free `page` to the PMM. This function will also try to invoke `free_pages()` on
+    /// the backing page source if it supports it. Given the allowance of freeing pages from any
+    /// object in the hierarchy, but the page source only being on the root, it is a requirement
+    /// (and checked on clone creation), that if a page source is handling free then it may not
+    /// have CoW children. There is also an equivalent assumption that if the page source is
+    /// handling free, then the page source will be supplying all the pages and this object must
+    /// never allocate directly from the PMM.
+    ///
+    /// Callers should avoid calling `pmm::free_page()` directly from inside `VmCowPages`, and
+    /// instead should use this helper.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid allocated page owned by this `VmCowPages` that is not in any page
+    /// queue or list.
+    #[inline]
+    pub unsafe fn free_page(&self, page: VmPagePtr) {
+        // SAFETY: `page` is a valid `VmPage`.
+        debug_assert!(!unsafe { page.as_ref() }.get_node().in_container());
+        match self.page_source_type() {
+            PageSourceType::Anonymous | PageSourceType::UserPager => {
+                // SAFETY: The caller guarantees `page` is a valid allocated page ready to be freed.
+                unsafe { Self::cache_free_page(page, self.should_delay_reuse_on_free()) };
+            }
+            PageSourceType::Contiguous => {
+                core::hint::cold_path();
+                let page_source = self.page_source().expect("contiguous VMO must have page_source");
+                stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+                // SAFETY: `page` is not in any container.
+                unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+                // SAFETY: `list` contains `page` which belongs to `self`'s contiguous page source.
+                unsafe { page_source.free_pages(list) };
+            }
+        }
+    }
+
+    /// Allocates a single uninitialized page from the COW `PageCache` (or directly from the PMM if
+    /// the page cache is not yet initialized).
+    fn cache_alloc_page(alloc_flags: u32) -> Result<VmPagePtr, Status> {
+        if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
+            core::hint::cold_path();
+            return pmm::node().alloc_page(alloc_flags);
+        }
+
+        stack_pin_init!(let list = PageList::new());
+        PAGE_CACHE.allocate(1, alloc_flags, list.as_mut())?;
+
+        let page = list.as_mut().list_mut().pop_front();
+        debug_assert!(page.is_some());
+        // SAFETY: `allocate` succeeded, so `list` holds exactly the one page requested.
+        let page = unsafe { page.unwrap_unchecked() };
+        debug_assert!(list.is_empty());
+        Ok(VmPagePtr::new(page))
+    }
+
+    /// Frees a list of pages to the COW `PageCache` (or directly to the PMM if the page cache is
+    /// not yet initialized or `delay_reuse == PmmOptDelayReuse::Yes`).
+    ///
+    /// # Safety
+    ///
+    /// `list` must contain valid allocated pages that are not in any page queues.
+    unsafe fn cache_free_list(
+        list: Pin<&mut VmPageDoublyLinkedList>,
+        delay_reuse: PmmOptDelayReuse,
+    ) {
+        if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) || delay_reuse == PmmOptDelayReuse::Yes {
+            core::hint::cold_path();
+            // SAFETY: The caller guarantees `list` contains valid allocated pages.
+            unsafe { pmm::node().free_list(list, delay_reuse) };
+            return;
+        }
+
+        // SAFETY: The caller guarantees `list` contains valid, exclusively owned, non-loaned
+        // allocated PMM pages that are not in any page queue.
+        stack_pin_init!(let page_list = unsafe { PageList::from_list(list) });
+        PAGE_CACHE.free(page_list);
+    }
+
+    /// Frees a single page to the COW `PageCache` (or directly to the PMM if the page cache is
+    /// not yet initialized or `delay_reuse == PmmOptDelayReuse::Yes`).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid allocated page that is not in any page queue or list.
+    unsafe fn cache_free_page(page: VmPagePtr, delay_reuse: PmmOptDelayReuse) {
+        if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) || delay_reuse == PmmOptDelayReuse::Yes {
+            core::hint::cold_path();
+            // SAFETY: The caller guarantees `page` is a valid allocated page.
+            unsafe { pmm::node().free_page(page, delay_reuse) };
+            return;
+        }
+
+        stack_pin_init!(let list = PageList::new());
+        // SAFETY: The caller guarantees `page` is not in any list.
+        unsafe { list.as_mut().list_mut().push_back_raw(page.as_non_null()) };
+        PAGE_CACHE.free(list);
+    }
+
+    /// Helper for allocating a page for this VMO. The allocated page is not yet initialized, and
+    /// `initialize_vm_page` must be called on it prior to use. Callers most likely want
+    /// `alloc_page` instead, with this method being useful in rare cases where you want to defer
+    /// initialization till `add_new_pages_locked` or similar.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, the returned page is a valid `VmPage` in the `ALLOC` state, is in no list, and is
+    /// conceptually owned by the caller.
+    fn alloc_uninitialized_page(
+        &self,
+        mut request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert_matches!(
+            self.page_source_type(),
+            PageSourceType::Anonymous | PageSourceType::UserPager
+        );
+        // Another layer has already allocated a page for us.
+        if let Some(page) = request.as_deref_mut().and_then(AnonymousPageRequest::take_page) {
+            return Ok(page);
+        }
+
+        let res = Self::cache_alloc_page(self.pmm_alloc_flags());
+        if let Err(Status::SHOULD_WAIT) = res
+            && let Some(req) = request
+        {
+            core::hint::cold_path();
+            req.make_active();
+        }
+        res
+    }
+
+    /// Helper to allocate a new page for the VMO, filling out the page request if necessary.
+    pub fn alloc_page(
+        &self,
+        request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        let page = self.alloc_uninitialized_page(request)?;
+        // SAFETY: Per `alloc_uninitialized_page`'s postcondition, `page` is a valid `VmPage` in
+        // the `ALLOC` state, in no list, and conceptually owned by this function.
+        unsafe { initialize_vm_page(page) };
+        Ok(page)
+    }
+
+    /// Changes a Reference in the provided `VmPageOrMarkerRef` into a real `VmPagePtr`. The
+    /// allocated page is assumed to be for this `VmCowPages`, and so uses `pmm_alloc_flags`, but
+    /// it is not assumed that `page_or_mark` is actually yet in this `page_list`, and so the
+    /// allocated page is not added to the page queues. It is the responsibility of the caller to
+    /// add to the page queues if `page_or_mark` is not stack owned.
+    ///
+    /// `page_request` must be `Some` if `pmm_alloc_flags` allow for delayed allocation, in which
+    /// case this may return `Err(Status::SHOULD_WAIT)` if the `page_request` is filled out.
+    ///
+    /// # Safety
+    ///
+    /// * `page_or_mark` must currently hold a valid, live compressed reference belonging to the
+    ///   PMM's `VmCompression` instance.
+    /// * Either `page_or_mark` is a slot in `self`'s page list and the caller holds `self`'s lock,
+    ///   or it is a slot that is not in any `VmCowPages` page list (such as a `VmPageSpliceList`
+    ///   entry); in the latter case it cannot hold the compressor's temporary reference, because
+    ///   `VmCompression::move_reference` converts a temporary reference back to a page before it
+    ///   is moved out of the owning VMO's page list.
+    /// * The caller must be in ordinary blocking thread context with no chain-lock transaction
+    ///   active.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, `page_or_mark` holds a freshly initialized `OBJECT`-state page owned by this
+    /// `VmCowPages` that is not yet in any page queue.
+    unsafe fn make_page_from_reference(
+        &self,
+        page_or_mark: &mut VmPageOrMarkerRef<'_>,
+        page_request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<(), Status> {
+        let _memory_stall =
+            BootOptions::get().experimental_expand_memory_stall.then(ScopedMemoryStall::new);
+        debug_assert!(page_or_mark.is_reference());
+        let compression = pmm::node().get_page_compression().expect("compression must be present");
+
+        let p = self.alloc_page(page_request)?;
+
+        let r = page_or_mark.swap_reference_for_page(p);
+        // SAFETY: `p` is a valid allocated physical page in the physmap.
+        let page_data = paddr_to_physmap_mut::<u8>(unsafe { p.as_ref() }.paddr());
+        let mut page_metadata: u32 = 0;
+        // SAFETY: `decompress` contract: (1) by this function's `# Safety` contract `page_or_mark`
+        // held a valid live reference of this compressor, and `r` was just swapped out of it, so
+        // this function exclusively owns `r` and does not use it again; (2) by the same contract,
+        // if `r` is the temporary reference then `page_or_mark` is a slot of `self`'s page list and
+        // the caller holds `self`'s lock, which is the lock `decompress` requires; (3) `page_data`
+        // is the physmap mapping of the freshly allocated, not-yet-shared page `p`, valid for
+        // exclusive writes of `page::SIZE` bytes and disjoint from any compressed storage; (4) by
+        // the same contract this runs in ordinary blocking thread context with no chain-lock
+        // transaction active.
+        unsafe { compression.decompress(r, page_data, &mut page_metadata) };
+        // Ensure the share count is propagated from the compressed page.
+        // SAFETY: `alloc_page` returned `p` in the `OBJECT` state (so `object` is the active union
+        // variant), and `p` is reachable only through `page_or_mark`, which this function holds
+        // `&mut` to, so no other thread can access `share_count` concurrently.
+        unsafe { p.set_share_count(page_metadata) };
+
+        Ok(())
+    }
+
+    /// Replaces the Reference in `VmPageOrMarkerRef` owned by this `page_list` for a real
+    /// `VmPagePtr`. Unlike `make_page_from_reference` this updates the page queues to track the
+    /// newly added page. Use of `page_request` and implications on return value are the same as
+    /// `make_page_from_reference`.
+    ///
+    /// # Safety
+    ///
+    /// `page_or_mark` must be a slot of `self`'s page list at `offset` that currently holds a
+    /// valid, live compressed reference belonging to the PMM's `VmCompression` instance.
+    unsafe fn replace_reference_with_page_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        page_or_mark: &mut VmPageOrMarkerRef<'_>,
+        offset: u64,
+        page_request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<(), Status> {
+        // First replace the ref with a page.
+        // SAFETY: By this function's `# Safety` contract `page_or_mark` is a slot of `self`'s page
+        // list holding a valid reference, and `token` proves `self`'s lock (a mutex) is held, so
+        // this is blocking thread context with no chain-lock transaction active.
+        unsafe { self.make_page_from_reference(page_or_mark, page_request)? };
+        // Add the new page to the page queues for tracking. References are by definition not
+        // pinned, so we know this is not wired.
+        // SAFETY: Per `make_page_from_reference`'s postcondition, `page_or_mark` now holds an
+        // initialized `OBJECT`-state page owned by `self` at `offset` that is not yet in any page
+        // queue.
+        unsafe {
+            self.set_not_pinned_locked(token, page_or_mark.page(), offset);
+        }
+        Ok(())
+    }
+
+    /// Allocates a new page and populates it with the data at `parent_paddr`.
+    ///
+    /// # Safety
+    ///
+    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
+    ///   conceptually owns.
+    /// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid
+    ///   page-aligned physical RAM address in the physmap that is not concurrently mutated for the
+    ///   duration of the copy.
+    unsafe fn allocate_copy_page(
+        &self,
+        parent_paddr: PAddr,
+        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
+        mut request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert!(request.is_some() || (self.pmm_alloc_flags() & ALLOC_FLAG_CAN_WAIT) == 0);
+        debug_assert_matches!(
+            self.page_source_type(),
+            PageSourceType::Anonymous | PageSourceType::UserPager
+        );
+
+        let p_clone = match request
+            .as_deref_mut()
+            .and_then(AnonymousPageRequest::take_page)
+            .or_else(|| alloc_list.and_then(|list| list.pop_front().map(VmPagePtr::new)))
+        {
+            Some(page) => page,
+            None => self.alloc_uninitialized_page(request)?,
+        };
+        // SAFETY: `p_clone` was taken from `AnonymousPageRequest`, popped from `alloc_list` (per
+        // `# Safety`), or returned by `alloc_uninitialized_page`, so the caller conceptually owns
+        // it in the `ALLOC` state and it is not in any list.
+        unsafe { initialize_vm_page(p_clone) };
+
+        // SAFETY: `p_clone` is a valid allocated page in the physmap.
+        let dst_paddr = unsafe { p_clone.as_ref() }.paddr();
+        let dst = paddr_to_physmap_mut::<u8>(dst_paddr);
+        debug_assert!(!dst.is_null());
+
+        if parent_paddr != vm_get_zero_page_paddr() {
+            // Do a direct copy of the two pages.
+            let src = paddr_to_physmap_ptr::<u8>(parent_paddr);
+            debug_assert!(!src.is_null());
+            // SAFETY: `src` and `dst` point to distinct, valid `PAGE_SIZE`-byte physmap pages.
+            unsafe {
+                ptr::copy_nonoverlapping(src, dst, ::page::SIZE);
+            }
+        } else {
+            // Avoid pointless fetches by directly zeroing `dst`.
+            // SAFETY: `dst_paddr` maps to a valid writable `PAGE_SIZE`-byte physmap page.
+            unsafe {
+                zero_page(paddr_to_physmap(dst_paddr));
+            }
+        }
+
+        Ok(p_clone)
+    }
 }
 
-fn initialize_page_cache(level: init::LkInitLevel) {
+/// Transitions a newly allocated `VmPage` from `ALLOC` to `OBJECT` and initializes its `object`
+/// metadata fields.
+///
+/// Note that this takes `VmPagePtr` rather than `&mut VmPage` because `VmPage` instances live in
+/// PMM arenas where `PmmNode` may concurrently access `loaned_state_priv` atomically (see the
+/// `VmPage` type-level documentation on conceptual vs. Rust ownership).
+///
+/// # Safety
+///
+/// `p` must point to a valid `VmPage` in the `ALLOC` state that the caller conceptually owns and
+/// that is not in any list or container (so the caller has exclusive access to `state_priv` and
+/// `state_union`). Passing a page in any state other than `ALLOC` is undefined behavior, as
+/// another subsystem may own `state_union` or rely on its active union variant.
+#[inline]
+unsafe fn initialize_vm_page(p: VmPagePtr) {
+    // SAFETY: By this function's `# Safety` contract `p` is a live `VmPage` (so `as_ref` is
+    // valid) in the `ALLOC` state that the caller conceptually owns and that is in no list, so no
+    // other CPU or subsystem reads or writes `state_priv` or `state_union` during this function;
+    // that discharges the "no data race" / ownership obligations of `set_state` and of every
+    // `object`-variant accessor below. `set_state(OBJECT)` is executed first, after which `object`
+    // is the active union variant required by `set_share_count`, `set_pin_count`,
+    // `set_always_need`, `set_dirty_state`, `set_object`, `set_page_offset` and
+    // `get_page_queue_ref`. A `Relaxed` store suffices because the page is not yet visible to
+    // any other thread; publication happens later under the owning VMO lock.
     unsafe {
-        bindings::cpp_vm_cow_pages_initialize_page_cache(level.0);
+        let page = p.as_ref();
+        debug_assert!(!page.get_node().in_container());
+        // Page should be in the ALLOC state so we can transition it to the OBJECT state.
+        debug_assert_eq!(page.state(), VmPageState::ALLOC);
+        page.set_state(VmPageState::OBJECT);
+        page.set_share_count(0);
+        page.set_pin_count(0);
+        page.set_always_need(false);
+        page.set_dirty_state(DirtyState::Untracked as u8);
+        page.set_object(ptr::null_mut());
+        page.set_page_offset(0);
+        page.get_page_queue_ref().store(0, Ordering::Relaxed);
     }
+}
+
+/// C++ `InitializeVmPage` entry point.
+///
+/// # Safety
+///
+/// `page` must satisfy the preconditions of [`initialize_vm_page`]: it must point to a valid
+/// `VmPage` in the `ALLOC` state that the caller conceptually owns and that is not in any list.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_initialize_vm_page(page: VmPagePtr) {
+    // SAFETY: Caller upholds the `initialize_vm_page` preconditions.
+    unsafe { initialize_vm_page(page) };
+}
+
+/// `PageCache` instance for COW page allocations.
+static PAGE_CACHE: LazyInit<PageCache> = LazyInit::uninit();
+static PAGE_CACHE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Initializes the PageCache instance for COW page allocations.
+fn initialize_page_cache(level: init::LkInitLevel) {
+    static INIT_ONCE: AtomicBool = AtomicBool::new(false);
+    assert!(!INIT_ONCE.swap(true, Ordering::AcqRel));
+    assert!(level < init::LK_INIT_LEVEL_THREADING);
+
+    const RESERVE_PAGES: usize = 64;
+    let cache = PageCache::new(RESERVE_PAGES).expect("PageCache::new failed");
+
+    if BootOptions::get().pmm_alloc_random_should_wait {
+        cache.seed_random_should_wait();
+    }
+
+    // SAFETY: `INIT_ONCE` ensures single initialization on the boot CPU prior to
+    // `LK_INIT_LEVEL_THREADING`, and callers gate access on `PAGE_CACHE_INITIALIZED` with
+    // Acquire/Release ordering.
+    unsafe { PAGE_CACHE.init(cache) };
+    PAGE_CACHE_INITIALIZED.store(true, Ordering::Release);
 }
 
 // Initialize the cache after the percpu data structures are initialized.
@@ -3624,6 +4047,164 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_is_high_memory_priority(this: &VmCo
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_debug_get_populated_slots_count(this: &VmCowPages) -> u32 {
     this.debug_get_populated_slots_count()
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_should_delay_reuse_on_free(
+    this: &VmCowPages,
+) -> PmmOptDelayReuse {
+    this.should_delay_reuse_on_free()
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `pages` must contain allocated pages conceptually owned by `this` that are not in any page
+///   queue.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_free_pages(
+    this: &VmCowPages,
+    pages: Pin<&mut VmPageDoublyLinkedList>,
+) {
+    // SAFETY: Caller guarantees `pages` contains allocated pages owned by `this` that are not in
+    // any page queue.
+    unsafe { this.free_pages(pages) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must be a valid allocated `VmPage` owned by `this` that is not in any list or page
+///   queue.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_free_page(this: &VmCowPages, page: VmPagePtr) {
+    // SAFETY: Caller upholds `free_page` safety preconditions.
+    unsafe { this.free_page(page) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must point to writable, properly aligned storage for a `VmPagePtr`.
+/// * `page_request` must be null or point to a valid `AnonymousPageRequest` that no other code
+///   accesses for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_alloc_uninitialized_page(
+    this: &VmCowPages,
+    page: &mut MaybeUninit<VmPagePtr>,
+    page_request: *mut AnonymousPageRequest,
+) -> Result<(), Status> {
+    // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
+    // code accesses for the duration of the call.
+    let req = unsafe { page_request.as_mut() };
+    this.alloc_uninitialized_page(req).map(|p| {
+        page.write(p);
+    })
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page` must point to writable, properly aligned storage for a `VmPagePtr`.
+/// * `page_request` must be null or point to a valid `AnonymousPageRequest` that no other code
+///   accesses for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_alloc_page(
+    this: &VmCowPages,
+    page: &mut MaybeUninit<VmPagePtr>,
+    page_request: *mut AnonymousPageRequest,
+) -> Result<(), Status> {
+    // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
+    // code accesses for the duration of the call.
+    let req = unsafe { page_request.as_mut() };
+    this.alloc_page(req).map(|p| {
+        page.write(p);
+    })
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid page-aligned
+///   physical RAM address in the physmap that is not concurrently mutated for the duration of the
+///   copy.
+/// * `alloc_list` must be null or a non-null, aligned pointer to an initialized
+///   `VmPageDoublyLinkedList` that no other code accesses for the duration of the call and that
+///   is never moved, and every page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state
+///   that the caller conceptually owns.
+/// * `request` must be null or point to a valid `AnonymousPageRequest` that no other code
+///   accesses for the duration of the call.
+/// * `clone` must point to writable, properly aligned storage for a `VmPagePtr`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_allocate_copy_page(
+    this: &VmCowPages,
+    parent_paddr: PAddr,
+    alloc_list: *mut VmPageDoublyLinkedList,
+    request: *mut AnonymousPageRequest,
+    clone: &mut MaybeUninit<VmPagePtr>,
+) -> Result<(), Status> {
+    // SAFETY: `alloc_list` is either null or valid, exclusively accessed and never moved.
+    let list = unsafe { alloc_list.as_mut().map(|l| Pin::new_unchecked(l)) };
+    // SAFETY: `request` is either null or a valid `AnonymousPageRequest` that no other
+    // code accesses for the duration of the call.
+    let req = unsafe { request.as_mut() };
+    // SAFETY: Caller upholds the `allocate_copy_page` preconditions on `parent_paddr` and
+    // `alloc_list`.
+    unsafe { this.allocate_copy_page(parent_paddr, list, req) }.map(|p| {
+        clone.write(p);
+    })
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `page_or_mark` must wrap a non-null `VmPageOrMarker*` holding a valid, live compressed
+///   reference of the PMM's `VmCompression` that no other code accesses for the duration of the
+///   call. If it is a slot of a `VmCowPages` page list the caller must hold that VMO's lock;
+///   otherwise it must not be in any `VmCowPages` page list.
+/// * The caller must be in ordinary blocking thread context with no chain-lock transaction
+///   active.
+/// * `page_request` must be null or point to a valid `AnonymousPageRequest` that no other code
+///   accesses for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_make_page_from_reference(
+    this: &VmCowPages,
+    mut page_or_mark: VmPageOrMarkerRef<'_>,
+    page_request: *mut AnonymousPageRequest,
+) -> Result<(), Status> {
+    // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
+    // code accesses for the duration of the call.
+    let req = unsafe { page_request.as_mut() };
+    // SAFETY: The caller upholds `make_page_from_reference`'s preconditions (see above).
+    unsafe { this.make_page_from_reference(&mut page_or_mark, req) }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `page_or_mark` must wrap a non-null `VmPageOrMarker*` in `this.page_list` at `offset`
+///   holding a valid, live compressed reference of the PMM's `VmCompression` that no other code
+///   accesses for the duration of the call.
+/// * `page_request` must be null or point to a valid `AnonymousPageRequest` that no other code
+///   accesses for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_replace_reference_with_page_locked(
+    this: &VmCowPages,
+    mut page_or_mark: VmPageOrMarkerRef<'_>,
+    offset: u64,
+    page_request: *mut AnonymousPageRequest,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
+    // code accesses for the duration of the call.
+    let req = unsafe { page_request.as_mut() };
+    // SAFETY: The caller upholds `replace_reference_with_page_locked`'s slot precondition (see
+    // above).
+    unsafe { this.replace_reference_with_page_locked(&token, &mut page_or_mark, offset, req) }
 }
 
 #[cfg(ktest)]

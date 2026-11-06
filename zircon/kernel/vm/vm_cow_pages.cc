@@ -7,11 +7,9 @@
 #include "vm/vm_cow_pages.h"
 
 #include <lib/arch/intrin.h>
-#include <lib/boot-options/boot-options.h>
 #include <lib/counters.h>
 #include <lib/fit/defer.h>
 #include <lib/page/size.h>
-#include <lib/page_cache.h>
 #include <trace.h>
 
 #include <cstdint>
@@ -19,7 +17,6 @@
 #include <kernel/range_check.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
-#include <lk/init.h>
 #include <vm/compression.h>
 #include <vm/discardable_vmo_tracker.h>
 #include <vm/fault.h>
@@ -43,8 +40,6 @@
       ASSERT(x);                                                                    \
     }                                                                               \
   } while (0)
-
-page_cache::PageCache VmCowPages::page_cache_;
 
 namespace {
 
@@ -117,20 +112,7 @@ bool IsZeroPage(vm_page_t* p) {
   return true;
 }
 
-void InitializeVmPage(vm_page_t* p) {
-  DEBUG_ASSERT(p);
-  DEBUG_ASSERT(!p->queue_node.InContainer());
-  // Page should be in the ALLOC state so we can transition it to the OBJECT state.
-  DEBUG_ASSERT(p->state() == vm_page_state::ALLOC);
-  p->set_state(vm_page_state::OBJECT);
-  p->object.share_count = 0;
-  p->object.pin_count = 0;
-  p->object.always_need = 0;
-  p->object.dirty_state = uint8_t(VmCowPages::DirtyState::Untracked);
-  p->object.set_object(nullptr);
-  p->object.set_page_offset(0);
-  p->object.get_page_queue_ref().store(0, ktl::memory_order_relaxed);
-}
+void InitializeVmPage(vm_page_t* p) { rust_vm_cow_pages_initialize_vm_page(p); }
 
 inline uint64_t CheckedAdd(uint64_t a, uint64_t b) {
   uint64_t result;
@@ -814,73 +796,6 @@ class VmCowPages::TreeWalkCursor
 
 bool VmCowRange::IsBoundedBy(uint64_t max) const { return InRange(offset, len, max); }
 
-// Allocates a new page and populates it with the data at |parent_paddr|.
-zx_status_t VmCowPages::AllocateCopyPage(paddr_t parent_paddr, VmPageDoublyLinkedList* alloc_list,
-                                         AnonymousPageRequest* request, vm_page_t** clone) {
-  DEBUG_ASSERT(request || !(pmm_alloc_flags() & PMM_ALLOC_FLAG_CAN_WAIT));
-  DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous ||
-               page_source_type() == PageSourceType::UserPager);
-
-  vm_page_t* p_clone = nullptr;
-
-  if (request->has_page()) {
-    p_clone = request->take_page();
-  } else if (alloc_list) {
-    p_clone = alloc_list->pop_front();
-  }
-
-  if (p_clone) {
-    InitializeVmPage(p_clone);
-  } else {
-    zx_status_t status = AllocPage(&p_clone, request);
-    if (status != ZX_OK) {
-      return status;
-    }
-    DEBUG_ASSERT(p_clone);
-  }
-
-  void* dst = paddr_to_physmap(p_clone->paddr());
-  DEBUG_ASSERT(dst);
-
-  if (parent_paddr != vm_get_zero_page_paddr()) {
-    // do a direct copy of the two pages
-    const void* src = paddr_to_physmap(parent_paddr);
-    DEBUG_ASSERT(src);
-    memcpy(dst, src, kPageSize);
-  } else {
-    // avoid pointless fetches by directly zeroing dst
-    arch_zero_page(dst);
-  }
-
-  *clone = p_clone;
-
-  return ZX_OK;
-}
-
-zx_status_t VmCowPages::AllocUninitializedPage(vm_page_t** page, AnonymousPageRequest* request) {
-  DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous ||
-               page_source_type() == PageSourceType::UserPager);
-  // Another layer has already allocated a page for us.
-  if (request->has_page()) {
-    *page = request->take_page();
-    return ZX_OK;
-  }
-
-  zx_status_t status = CacheAllocPage(pmm_alloc_flags(), page);
-  if (status == ZX_ERR_SHOULD_WAIT) {
-    request->MakeActive();
-  }
-  return status;
-}
-
-zx_status_t VmCowPages::AllocPage(vm_page_t** page, AnonymousPageRequest* request) {
-  zx_status_t status = AllocUninitializedPage(page, request);
-  if (status == ZX_OK) {
-    InitializeVmPage(*page);
-  }
-  return status;
-}
-
 template <typename F>
 zx::result<vm_page_t*> VmCowPages::AllocLoanedPage(F allocated) {
   DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous ||
@@ -899,89 +814,6 @@ void VmCowPages::RemovePageLocked(vm_page_t* page, DeferredOps& ops) {
     pmm_page_queues()->Remove(page);
     ops.FreedList(this).List()->push_back(page);
   }
-}
-
-zx_status_t VmCowPages::CacheAllocPage(uint alloc_flags, vm_page_t** p) {
-  if (!page_cache_) {
-    auto result = Pmm::Node().AllocPage(alloc_flags);
-    if (result.is_ok()) {
-      *p = *result;
-    }
-    return result.status_value();
-  }
-
-  zx::result result = page_cache_.Allocate(1, alloc_flags);
-  if (result.is_error()) {
-    return result.error_value();
-  }
-
-  vm_page_t* page = result->page_list.pop_front();
-  DEBUG_ASSERT(page != nullptr);
-  DEBUG_ASSERT(result->page_list.is_empty());
-
-  *p = page;
-  return ZX_OK;
-}
-
-void VmCowPages::CacheFree(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse) {
-  if (!page_cache_ || delay_reuse == PmmOptDelayReuse::Yes) {
-    pmm_free(list, delay_reuse);
-    return;
-  }
-
-  page_cache_.Free(ktl::move(*list));
-}
-
-void VmCowPages::CacheFree(vm_page_t* p, PmmOptDelayReuse delay_reuse) {
-  if (!page_cache_ || delay_reuse == PmmOptDelayReuse::Yes) {
-    pmm_free_page(p, delay_reuse);
-    return;
-  }
-
-  page_cache::PageCache::PageList list;
-  list.push_back(p);
-
-  page_cache_.Free(ktl::move(list));
-}
-
-zx_status_t VmCowPages::MakePageFromReference(VmPageOrMarkerRef page_or_mark,
-                                              AnonymousPageRequest* page_request) {
-  ktl::optional<ScopedMemoryStall> memory_stall;
-  if (BootOptions::Get()->experimental_expand_memory_stall) {
-    memory_stall.emplace();
-  }
-  DEBUG_ASSERT(page_or_mark->IsReference());
-  VmCompression* compression = Pmm::Node().GetPageCompression();
-  DEBUG_ASSERT(compression);
-
-  vm_page_t* p;
-  zx_status_t status = AllocPage(&p, page_request);
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  const auto ref = page_or_mark.SwapReferenceForPage(p);
-  void* page_data = paddr_to_physmap(p->paddr());
-  uint32_t page_metadata;
-  compression->Decompress(ref, page_data, &page_metadata);
-  // Ensure the share count is propagated from the compressed page.
-  p->object.share_count = page_metadata;
-
-  return ZX_OK;
-}
-
-zx_status_t VmCowPages::ReplaceReferenceWithPageLocked(VmPageOrMarkerRef page_or_mark,
-                                                       uint64_t offset,
-                                                       AnonymousPageRequest* page_request) {
-  // First replace the ref with a page.
-  zx_status_t status = MakePageFromReference(page_or_mark, page_request);
-  if (status != ZX_OK) {
-    return status;
-  }
-  // Add the new page to the page queues for tracking. References are by definition not pinned, so
-  // we know this is not wired.
-  SetNotPinnedLocked(page_or_mark->Page(), offset);
-  return ZX_OK;
 }
 
 VmCowPages::VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
@@ -7722,19 +7554,5 @@ void VmCowPages::DeferredOps::AddRange(VmCowPages* self, VmCowRange range, Range
     range_op_->range = range_op_->range.Cover(range);
   } else {
     range_op_ = DeferredRangeOp{.op = op, .range = range};
-  }
-}
-
-void VmCowPages::InitializePageCache(uint32_t level) {
-  ASSERT(level < LK_INIT_LEVEL_THREADING);
-
-  const size_t reserve_pages = 64;
-  zx::result<page_cache::PageCache> result = page_cache::PageCache::Create(reserve_pages);
-
-  ASSERT(result.is_ok());
-  page_cache_ = ktl::move(result.value());
-
-  if (BootOptions::Get()->pmm_alloc_random_should_wait) {
-    page_cache_.SeedRandomShouldWait();
   }
 }

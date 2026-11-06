@@ -144,10 +144,6 @@ using AttributionTracker = ContinuousAttributionTracker;
 using AttributionTracker = StubContinuousAttributionTracker;
 #endif  // EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
 
-namespace page_cache {
-class PageCache;
-}  // namespace page_cache
-
 class ScopedPageFreedList;
 
 extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
@@ -155,6 +151,7 @@ extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
 extern "C" __PURE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow);
 extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
     const VmCowPages* cow);
+extern "C" __PURE PageSource* cpp_vm_cow_pages_page_source(const VmCowPages* cow);
 
 // Implements a copy-on-write hierarchy of pages in a VmPageList.
 // VmCowPages have a life cycle where they start in an Init state to allow them to have
@@ -822,9 +819,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // directly accessed externally, but this exposed specifically for tests.
   fbl::RefPtr<VmCowPages> DebugGetParent();
 
-  // Initializes the PageCache instance for COW page allocations.
-  static void InitializePageCache(uint32_t level);
-
   // Unlocked wrapper around ReplacePageLocked, exposed for the physical page provider to cancel
   // loans with.
   zx_status_t ReplacePage(vm_page_t* before_page, uint64_t offset, bool with_loaned,
@@ -862,15 +856,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   //
   // Callers should avoid calling pmm_free() directly from inside VmCowPages, and instead should use
   // this helper.
-  void FreePages(VmPageDoublyLinkedList* pages) {
-    if (page_source_type() == PageSourceType::Anonymous ||
-        page_source_type() == PageSourceType::UserPager) {
-      CacheFree(pages, should_delay_reuse_on_free());
-      return;
-    }
-    DEBUG_ASSERT(page_source_type() == PageSourceType::Contiguous);
-    page_source_->FreePages(pages);
-  }
+  void FreePages(VmPageDoublyLinkedList* pages);
 
   // Helper to free |pages| to the PMM. This function will also try to invoke FreePages() on the
   // backing page source if it supports it. Given the allowance of freeing pages from any object in
@@ -882,25 +868,10 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   //
   // Callers should avoid calling pmm_free_page() directly from inside VmCowPages, and instead
   // should use this helper.
-  void FreePage(vm_page_t* page) {
-    DEBUG_ASSERT(!page->queue_node.InContainer());
-    if (page_source_type() == PageSourceType::Anonymous ||
-        page_source_type() == PageSourceType::UserPager) {
-      CacheFree(page, should_delay_reuse_on_free());
-      return;
-    }
-    DEBUG_ASSERT(page_source_type() == PageSourceType::Contiguous);
-    VmPageDoublyLinkedList list;
-    list.push_back(page);
-    page_source_->FreePages(&list);
-  }
+  void FreePage(vm_page_t* page);
 
   // Returns an appropriate PmmOptDelayReuse value for use when freeing pages from this object.
-  PmmOptDelayReuse should_delay_reuse_on_free() const {
-    // If this object has ever held a pinned page, we want to delay reuse of its pages to reduced
-    // impact of a "bad DMA" bug should one occur.
-    return ever_pinned() ? PmmOptDelayReuse::Yes : PmmOptDelayReuse::Default;
-  }
+  PmmOptDelayReuse should_delay_reuse_on_free() const;
 
   static void DebugDumpReclaimCounters();
 
@@ -926,6 +897,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // Trailing return type: `PageSourceType ::cpp_...` would parse as a qualified name.
   friend auto ::cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) -> PageSourceType;
   friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
+  friend PageSource* ::cpp_vm_cow_pages_page_source(const VmCowPages* cow);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -1156,10 +1128,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   zx_status_t AllocateCopyPage(paddr_t parent_paddr, VmPageDoublyLinkedList* alloc_list,
                                AnonymousPageRequest* request, vm_page_t** clone);
-
-  static zx_status_t CacheAllocPage(uint alloc_flags, vm_page_t** p);
-  static void CacheFree(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse);
-  static void CacheFree(vm_page_t* p, PmmOptDelayReuse delay_reuse);
 
   // Helper for allocating and initializing a loaned page.
   template <typename F>
@@ -1702,9 +1670,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   bool ever_pinned() const;
   bool ever_pinned_locked() const TA_REQ(lock());
   void set_ever_pinned_locked(bool v) TA_REQ(lock());
-
-  // PageCache instance for COW page allocations.
-  static page_cache::PageCache page_cache_;
 };
 
 // Implements a cursor that allows for retrieving successive pages over a range in a VMO. The
@@ -2346,7 +2311,31 @@ vm_page_t* rust_vm_cow_pages_debug_get_page(const VmCowPages* cow, uint64_t offs
 vm_page_t* rust_vm_cow_pages_debug_get_page_locked(const VmCowPages* cow, uint64_t offset);
 bool rust_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow);
 uint32_t rust_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow);
+PmmOptDelayReuse rust_vm_cow_pages_should_delay_reuse_on_free(const VmCowPages* cow);
+void rust_vm_cow_pages_free_pages(VmCowPages* cow, VmPageDoublyLinkedList* pages);
+void rust_vm_cow_pages_free_page(VmCowPages* cow, vm_page_t* page);
+zx_status_t rust_vm_cow_pages_alloc_uninitialized_page(VmCowPages* cow, vm_page_t** page,
+                                                       AnonymousPageRequest* page_request);
+zx_status_t rust_vm_cow_pages_alloc_page(VmCowPages* cow, vm_page_t** page,
+                                         AnonymousPageRequest* page_request);
+zx_status_t rust_vm_cow_pages_allocate_copy_page(VmCowPages* cow, paddr_t parent_paddr,
+                                                 VmPageDoublyLinkedList* alloc_list,
+                                                 AnonymousPageRequest* request, vm_page_t** clone);
+void rust_vm_cow_pages_initialize_vm_page(vm_page_t* page);
+zx_status_t rust_vm_cow_pages_make_page_from_reference(VmCowPages* cow,
+                                                       VmPageOrMarkerRef page_or_mark,
+                                                       AnonymousPageRequest* page_request);
+zx_status_t rust_vm_cow_pages_replace_reference_with_page_locked(
+    VmCowPages* cow, VmPageOrMarkerRef page_or_mark, uint64_t offset,
+    AnonymousPageRequest* page_request);
 }
+
+// VmPageOrMarkerRef is passed by value to Rust (`rust_vm_cow_pages_make_page_from_reference`,
+// `rust_vm_cow_pages_replace_reference_with_page_locked`) as a single pointer register.
+static_assert(ktl::is_trivially_copyable_v<VmPageOrMarkerRef> &&
+              ktl::is_trivially_destructible_v<VmPageOrMarkerRef> &&
+              sizeof(VmPageOrMarkerRef) == sizeof(VmPageOrMarker*) &&
+              alignof(VmPageOrMarkerRef) == alignof(VmPageOrMarker*));
 
 inline void VmCowPages::AssertCanary() const { rust_vm_cow_pages_assert_canary(this); }
 inline uint32_t VmCowPages::pmm_alloc_flags() const {
@@ -2514,6 +2503,35 @@ inline bool VmCowPages::DebugIsHighMemoryPriority() const {
 }
 inline uint32_t VmCowPages::DebugGetPopulatedSlotsCount() const {
   return rust_vm_cow_pages_debug_get_populated_slots_count(this);
+}
+inline PmmOptDelayReuse VmCowPages::should_delay_reuse_on_free() const {
+  return rust_vm_cow_pages_should_delay_reuse_on_free(this);
+}
+inline void VmCowPages::FreePages(VmPageDoublyLinkedList* pages) {
+  rust_vm_cow_pages_free_pages(this, pages);
+}
+inline void VmCowPages::FreePage(vm_page_t* page) { rust_vm_cow_pages_free_page(this, page); }
+inline zx_status_t VmCowPages::AllocUninitializedPage(vm_page_t** page,
+                                                      AnonymousPageRequest* page_request) {
+  return rust_vm_cow_pages_alloc_uninitialized_page(this, page, page_request);
+}
+inline zx_status_t VmCowPages::AllocPage(vm_page_t** page, AnonymousPageRequest* page_request) {
+  return rust_vm_cow_pages_alloc_page(this, page, page_request);
+}
+inline zx_status_t VmCowPages::AllocateCopyPage(paddr_t parent_paddr,
+                                                VmPageDoublyLinkedList* alloc_list,
+                                                AnonymousPageRequest* request, vm_page_t** clone) {
+  return rust_vm_cow_pages_allocate_copy_page(this, parent_paddr, alloc_list, request, clone);
+}
+inline zx_status_t VmCowPages::MakePageFromReference(VmPageOrMarkerRef page_or_mark,
+                                                     AnonymousPageRequest* page_request) {
+  return rust_vm_cow_pages_make_page_from_reference(this, page_or_mark, page_request);
+}
+inline zx_status_t VmCowPages::ReplaceReferenceWithPageLocked(VmPageOrMarkerRef page_or_mark,
+                                                              uint64_t offset,
+                                                              AnonymousPageRequest* page_request) {
+  return rust_vm_cow_pages_replace_reference_with_page_locked(this, page_or_mark, offset,
+                                                              page_request);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_

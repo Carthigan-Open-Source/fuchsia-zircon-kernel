@@ -159,4 +159,9 @@ FFI_ALWAYS_INLINE void cpp_page_source_on_pages_dirtied(PageSource* page_source,
                                                         uint64_t len) {
   page_source->OnPagesDirtied(offset, len);
 }
+
+FFI_ALWAYS_INLINE void cpp_page_source_free_pages(PageSource* page_source,
+                                                  VmPageDoublyLinkedList* pages) {
+  page_source->FreePages(pages);
+}
 }  // extern "C"

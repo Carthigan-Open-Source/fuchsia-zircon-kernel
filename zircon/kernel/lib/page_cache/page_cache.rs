@@ -73,6 +73,21 @@ impl PageList {
         })
     }
 
+    /// Creates an in-place initializer for a `PageList` by splicing the contents of `other`.
+    ///
+    /// # Safety
+    ///
+    /// Every page in `other` must be a valid, exclusively owned, non-loaned allocated PMM page
+    /// that is not in any page queue.
+    pub unsafe fn from_list(
+        other: Pin<&mut VmPageDoublyLinkedList>,
+    ) -> impl PinInit<Self, core::convert::Infallible> {
+        Self::new().pin_chain(move |this| {
+            this.list_mut().splice(other);
+            Ok(())
+        })
+    }
+
     /// Returns a shared reference to the underlying `VmPageDoublyLinkedList`.
     pub fn list(&self) -> &VmPageDoublyLinkedList {
         &self.pages
@@ -96,6 +111,7 @@ impl Deref for PageList {
 impl PinnedDrop for PageList {
     fn drop(self: Pin<&mut Self>) {
         if !self.pages.is_empty() {
+            core::hint::cold_path();
             // SAFETY: Pages in `self.pages` are valid allocated PMM pages that have not
             // already been freed.
             unsafe {

@@ -57,6 +57,7 @@ zx_status_t cpp_page_source_request_dirty_transition(PageSource* page_source, Pa
                                                      VmoDebugInfo vmo_debug_info);
 void cpp_page_source_on_pages_supplied(PageSource* page_source, uint64_t offset, uint64_t len);
 void cpp_page_source_on_pages_dirtied(PageSource* page_source, uint64_t offset, uint64_t len);
+void cpp_page_source_free_pages(PageSource* page_source, VmPageDoublyLinkedList* pages);
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_FFI_H_

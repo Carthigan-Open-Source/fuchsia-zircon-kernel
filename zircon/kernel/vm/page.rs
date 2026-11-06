@@ -570,6 +570,21 @@ impl VmPage {
         unsafe { (&raw const (*self.object_ptr()).share_count).read_unaligned() }
     }
 
+    /// Sets the share count.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `object` is the currently active union variant, and that no
+    /// other thread can access `share_count` for the duration of the call: either the caller
+    /// exclusively owns the page (it is not yet reachable through any page list or page queue), or
+    /// the caller holds the lock of the `VmCowPages` that owns the page.
+    #[inline]
+    pub unsafe fn set_share_count(&self, count: u32) {
+        // SAFETY: The caller guarantees `object` is active and exclusive access to `share_count`;
+        // the field is written through a raw projection (see `object_ptr`).
+        unsafe { (&raw mut (*self.object_ptr()).share_count).write_unaligned(count) };
+    }
+
     /// Returns the raw dirty state bits.
     ///
     /// # Safety
@@ -618,6 +633,26 @@ impl VmPage {
         // SAFETY: The caller guarantees `object` is active and that reading `flags` does not race
         // with concurrent writes; the byte is read through a raw projection (see `object_ptr`).
         unsafe { (&raw const (*self.object_ptr()).flags).read().always_need() }
+    }
+
+    /// Sets whether the page is marked as always needed.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `object` is the currently active union variant, and that no
+    /// other thread can read or write the packed `flags` byte (shared with `pin_count` and
+    /// `dirty_state`) for the duration of the call: either the page has not yet been inserted into
+    /// a `VmCowPages` and the caller has exclusive ownership of it, or the owning `VmCowPages` lock
+    /// is held, which serialises every access to `flags`.
+    #[inline]
+    pub unsafe fn set_always_need(&self, needed: bool) {
+        // SAFETY: Per the `# Safety` contract `object` is the active union variant and the caller
+        // excludes all concurrent reads and writes of `flags`, so this read-modify-write of the
+        // byte cannot race; it goes through a raw projection (see `object_ptr`).
+        unsafe {
+            let flags_ptr = &raw mut (*self.object_ptr()).flags;
+            flags_ptr.write(flags_ptr.read().with_always_need(needed));
+        }
     }
 
     /// Get a reference to the page queue atomic.
@@ -961,6 +996,21 @@ impl VmPagePtr {
     pub unsafe fn get_share_count(self) -> u32 {
         // SAFETY: Safety deferred to caller per function safety preconditions.
         unsafe { self.as_ref().get_share_count() }
+    }
+
+    /// Sets the share count of the page when attached to a VM object.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the page is attached to a VM object (`state_union` is in the
+    /// `object` variant) and that no other thread can access `share_count` for the duration of the
+    /// call: either the caller exclusively owns the page (it is not yet reachable through any page
+    /// list or page queue), or the caller holds the lock of the `VmCowPages` that owns the page.
+    #[inline]
+    pub unsafe fn set_share_count(self, count: u32) {
+        // SAFETY: The caller upholds `VmPage::set_share_count`'s preconditions (active `object`
+        // variant, exclusive access to `share_count`).
+        unsafe { self.as_ref().set_share_count(count) }
     }
 
     /// Returns the raw dirty state bits of the page when attached to a VM object.

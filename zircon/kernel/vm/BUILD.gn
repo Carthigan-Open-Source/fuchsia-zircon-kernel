@@ -892,6 +892,7 @@ kernel_bindgen_crate("page-source-bindings") {
     "cpp_page_source_request_dirty_transition",
     "cpp_page_source_on_pages_supplied",
     "cpp_page_source_on_pages_dirtied",
+    "cpp_page_source_free_pages",
   ]
   type_allowlist = [
     "LazyPageRequest",
@@ -904,6 +905,7 @@ kernel_bindgen_crate("page-source-bindings") {
   ]
   type_blocklist = [
     "AnonymousPageRequest",
+    "VmPageDoublyLinkedList",
     "zx_status_t",
   ]
   opaque_types = [
@@ -928,6 +930,7 @@ kernel_bindgen_crate("page-source-bindings") {
     "#![no_std]",
     "pub use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use zx_types::zx_status_t;",
+    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
   ]
   expect_lints = [
     "non_camel_case_types",
@@ -1361,10 +1364,8 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_state",
     "cpp_vm_cow_pages_free",
     "cpp_vm_cow_pages_get_ref_counted",
-    "cpp_vm_cow_pages_initialize_page_cache",
     "cpp_vm_cow_pages_replace_page",
     "cpp_vm_cow_pages_replace_page_with_loaned",
-    "cpp_vm_cow_pages_should_delay_reuse_on_free",
     "cpp_vm_cow_pages_debug_get_parent",
     "cpp_vm_cow_pages_dedup_zero_page",
     "cpp_vm_cow_pages_evict_loaned_page",
@@ -1395,6 +1396,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_debug_dump_reclaim_counters",
     "cpp_vm_cow_pages_page_source_type",
+    "cpp_vm_cow_pages_page_source",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
     "cpp_priority_changer_construct",
     "cpp_priority_changer_destroy",
@@ -1426,7 +1428,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   type_blocklist = [
     "AnonymousPageRequest",
     "MultiPageRequest",
-    "PmmOptDelayReuse",
+    "PageSource",
     "SupplyOptions",
     "VmCompressor",
     "VmCompressor_.*",
@@ -1485,7 +1487,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     ":compressor-bindings",
     ":page-bindings",
     ":page-source-bindings",
-    ":pmm-node-bindings",
     ":vm-object-bindings",
     ":vm-page-list-bindings",
     "//sdk/rust/zx-types",
@@ -1496,13 +1497,12 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use compressor_bindings::VmCompressor;",
     "use page_bindings::vm_page_t;",
-    "use page_source_bindings::MultiPageRequest;",
-    "pub use pmm_node_bindings::PmmOptDelayReuse;",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
+    "use page_source_bindings::{MultiPageRequest, PageSource};",
     "pub use vm_object_bindings::{SupplyOptions, VmObject_RangeChangeOp};",
     "use vm_page_list_bindings::VmPageSpliceList;",
     "use zx_types::zx_paddr_t as paddr_t;",
     "use zx_types::zx_status_t;",
+    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
     "pub type VmObjectPaged = core::ffi::c_void;",
   ]
 }

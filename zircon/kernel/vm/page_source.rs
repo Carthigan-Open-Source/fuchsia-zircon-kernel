@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::page::VmPageDoublyLinkedList;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -498,6 +499,24 @@ impl PageSource {
     pub fn on_pages_dirtied(&self, offset: u64, len: u64) {
         // SAFETY: `self.as_raw()` points to an initialized C++ `PageSource`.
         unsafe { bindings::cpp_page_source_on_pages_dirtied(self.as_raw(), offset, len) }
+    }
+
+    /// Frees `pages`.
+    ///
+    /// # Safety
+    ///
+    /// `pages` must contain valid pages owned by this page source's VMO.
+    #[inline]
+    pub unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
+        // SAFETY: `self.as_raw()` points to an initialized C++ `PageSource`, and `pages` is a valid
+        // pinned `VmPageDoublyLinkedList` whose layout matches C++ `VmPageDoublyLinkedList`.
+        // `PageSource::FreePages` only pops elements in place and never moves the list header.
+        unsafe {
+            bindings::cpp_page_source_free_pages(
+                self.as_raw(),
+                core::ptr::from_mut(pages.get_unchecked_mut()).cast(),
+            )
+        }
     }
 }
 
