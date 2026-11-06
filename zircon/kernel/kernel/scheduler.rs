@@ -11702,13 +11702,17 @@ impl CandidatePlacement {
 
         // Feasibility first: the candidate that leaves less of the thread's demand unmet wins,
         // when the difference is more than noise. This is what keeps a thread off a CPU that
-        // cannot supply it, regardless of cluster.
+        // cannot supply it, regardless of cluster. The noise margin applies to the projected
+        // fair share only; a deadline thread's demand is exact, so any shortfall separates a
+        // CPU that cannot admit it from one that can.
         let candidate_deficit = self.deficit(demand);
         let current_deficit = current_target.deficit(demand);
-        if candidate_deficit + PLACEMENT_DEFICIT_MARGIN < current_deficit {
+        let margin =
+            if demand.is_fair { PLACEMENT_DEFICIT_MARGIN } else { SchedUtilization::from_raw(0) };
+        if candidate_deficit + margin < current_deficit {
             return true;
         }
-        if current_deficit + PLACEMENT_DEFICIT_MARGIN < candidate_deficit {
+        if current_deficit + margin < candidate_deficit {
             return false;
         }
 
@@ -15685,6 +15689,43 @@ mod tests {
             busy_two_co.fair_headroom.raw_value()
         );
         unittest::expect_true!(busy_one_co.is_better_than(&busy_two_co, &light));
+    }
+
+    /// Verifies a deadline thread is never placed on a CPU short of its demand when one fits.
+    #[test]
+    fn test_candidate_placement_deadline_strict_fit() {
+        let none = SchedWeight::from_raw(0);
+        let mut demand = fair_demand(0, true);
+        demand.is_fair = false;
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE / 2);
+
+        // A CPU that admits the thread exactly, and a lower-power CPU short of it by less than
+        // `PLACEMENT_DEFICIT_MARGIN`. The margin is noise for a projected fair share; a declared
+        // deadline demand has none, so the fitting CPU wins regardless of power.
+        let short_by = PLACEMENT_DEFICIT_MARGIN.raw_value() / 2;
+        let mut fits = candidate(&demand, 7, 2, true, ONE / 2, 0, 0, none);
+        fits.estimated_power_delta_nw = 500;
+        let mut short = candidate(&demand, 0, 0, true, ONE / 2 - short_by, 0, 0, none);
+        short.estimated_power_delta_nw = 100;
+        unittest::expect_eq!(fits.deficit(&demand).raw_value(), 0);
+        unittest::expect_eq!(short.deficit(&demand).raw_value(), short_by);
+        unittest::expect_true!(fits.is_better_than(&short, &demand));
+        unittest::expect_false!(short.is_better_than(&fits, &demand));
+
+        // Between two CPUs that both admit it, the lower power cost still wins.
+        let mut fits_cheap = candidate(&demand, 4, 1, true, ONE / 2, 0, 0, none);
+        fits_cheap.estimated_power_delta_nw = 300;
+        unittest::expect_true!(fits_cheap.is_better_than(&fits, &demand));
+
+        // The same shortfall on a fair thread is within the noise margin, so power decides.
+        let mut fair = fair_demand(ONE / 2, true);
+        fair.woken_thread_last_cluster = usize::MAX;
+        let mut fair_fits = candidate(&fair, 7, 2, true, ONE / 2, 0, 0, none);
+        fair_fits.estimated_power_delta_nw = 500;
+        let mut fair_short = candidate(&fair, 0, 0, true, ONE / 2 - short_by, 0, 0, none);
+        fair_short.estimated_power_delta_nw = 100;
+        unittest::expect_true!(fair_short.deficit(&fair) <= PLACEMENT_DEFICIT_MARGIN);
+        unittest::expect_true!(fair_short.is_better_than(&fair_fits, &fair));
     }
 
     /// Verifies a thread pending demand-driven migration is infeasible on its saturated CPU's class.
