@@ -190,7 +190,6 @@ macro_rules! impl_dispatcher_facade_with_state {
         $obj_type:expr,
         $offset_const:expr,
         $lock_class:ty,
-        $lock_ret:ty,
         $get_lock:expr
     ) => {
         paste::paste! {
@@ -214,16 +213,16 @@ macro_rules! impl_dispatcher_facade_with_state {
             ///
             /// # Safety
             ///
-            /// When `$type` has a lock, `ptr` must point to a valid, initialized `$state`.
-            ///
-            /// # Panics
-            ///
-            /// Panics if `$type` does not have an internal lock (e.g. configured with `no_lock`).
+            /// `ptr` must point to a valid, initialized `$state`.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<rust_ $type:snake _state_get_lock>](
                 ptr: *const $state,
-            ) -> $lock_ret {
-                ($get_lock)(ptr)
+            ) -> *mut ksync::KMutex<$lock_class, $crate::ksync_kernel::TrackedCriticalMutex> {
+                let lock_ref: &ksync::KMutex<
+                    $lock_class,
+                    $crate::ksync_kernel::TrackedCriticalMutex,
+                > = ($get_lock)(ptr);
+                zr::ToMutPtr::to_mut_ptr(lock_ref)
             }
 
             /// Destroys a `$state` in-place.
@@ -243,32 +242,6 @@ macro_rules! impl_dispatcher_facade_with_state {
             }
         }
     };
-    (
-        @base
-        $(#[$meta:meta])* $vis:vis struct $type:ident,
-        $state:ident,
-        $obj_type:expr,
-        $offset_const:expr,
-        $lock_class:ty,
-        $get_lock:expr
-    ) => {
-        $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-            @base
-            $(#[$meta])* $vis struct $type,
-            $state,
-            $obj_type,
-            $offset_const,
-            $lock_class,
-            *mut ksync::KMutex<$lock_class, $crate::ksync_kernel::TrackedCriticalMutex>,
-            |ptr: *const $state| {
-                let lock_ref: &ksync::KMutex<
-                    $lock_class,
-                    $crate::ksync_kernel::TrackedCriticalMutex,
-                > = ($get_lock)(ptr);
-                zr::ToMutPtr::to_mut_ptr(lock_ref)
-            }
-        );
-    };
     ($(#[$meta:meta])* $vis:vis struct $type:ident, $state:ident, $obj_type:expr, $offset_const:expr) => {
         paste::paste! {
             $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
@@ -283,24 +256,6 @@ macro_rules! impl_dispatcher_facade_with_state {
                 |ptr: *const $state| unsafe { &(*ptr).lock }
             );
         }
-    };
-    (
-        $(#[$meta:meta])* $vis:vis struct $type:ident,
-        $state:ident,
-        $obj_type:expr,
-        $offset_const:expr,
-        no_lock $(,)?
-    ) => {
-        $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-            @base
-            $(#[$meta])* $vis struct $type,
-            $state,
-            $obj_type,
-            $offset_const,
-            (),
-            *mut core::ffi::c_void,
-            |_ptr: *const $state| panic!(concat!(stringify!($type), " does not have a lock"))
-        );
     };
 }
 pub(crate) use impl_dispatcher_facade_with_state;
