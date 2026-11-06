@@ -103,6 +103,56 @@ fn warn_critical_deadline_utilization_exceeded(utilization: SchedUtilization, cp
     );
 }
 
+/// Reports a fair thread whose activation window is empty or inverted when its
+/// bandwidth is adjusted (https://fxbug.dev/578020457); see
+/// `Scheduler::adjust_fair_bandwidth`. Rate limited to one report per second so
+/// a recurring corruption cannot flood the log.
+///
+/// # Safety
+/// `thread` must point to a valid `Thread`.
+#[cold]
+#[inline(never)]
+unsafe fn warn_fair_invalid_period(
+    thread: *const Thread,
+    state: &SchedulerState,
+    cpu: CpuNum,
+    now: SchedTime,
+) {
+    // Relaxed suffices: `LAST_LOG_TIME_NS` only gates the diagnostic rate limit
+    // and does not synchronize any other memory access. Zero means no report has
+    // been made yet, so a report in the first second after boot is not suppressed.
+    static LAST_LOG_TIME_NS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+    let last_ns = LAST_LOG_TIME_NS.load(core::sync::atomic::Ordering::Relaxed);
+    if (last_ns != 0 && now.raw_value() - last_ns < sched_s(1).raw_value())
+        || LAST_LOG_TIME_NS
+            .compare_exchange(
+                last_ns,
+                now.raw_value(),
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+    // SAFETY: `thread` is valid per the caller's contract.
+    let (name, tid) = unsafe { (thread_name(thread), Thread::tid_ptr(thread)) };
+    debug::dprintf!(
+        CRITICAL,
+        "SCHEDULER WARNING: fair thread {} (tid {}) has an invalid activation window on CPU {} \
+         (start {} finish {} slice {} used {} last_cpu {} now {}); starting a new activation\n",
+        name,
+        tid,
+        cpu,
+        state.start_time.raw_value(),
+        state.finish_time.raw_value(),
+        state.time_slice_ns.raw_value(),
+        state.time_slice_used_ns.raw_value(),
+        state.last_cpu,
+        now.raw_value(),
+    );
+}
+
 /// Reports a thread with no CPU available to run on; see `Scheduler::find_target_cpu`.
 ///
 /// Kept out of line and cold so that the formatting state does not occupy the
@@ -169,6 +219,14 @@ define_kcounter!(COUNTER_FIND_TARGET_CPU_RETRIES, "scheduler.find_target_cpu.ret
 // Counts the number of times the fair timeline was snapped forward to make a
 // fair thread eligible to run.
 define_kcounter!(COUNTER_FAIR_TIMELINE_SNAP_COUNT, "scheduler.fair-timeline-snap.count", Sum);
+// Counts the number of times a fair thread's activation window was found empty or
+// inverted when its bandwidth was adjusted and a new activation was started in
+// its place (https://fxbug.dev/578020457).
+define_kcounter!(
+    COUNTER_FAIR_INVALID_PERIOD_COUNT,
+    "scheduler.fair-invalid-period-recovered.count",
+    Sum
+);
 
 // Counts the amount of variable time the fair timeline was snapped forward to
 // make a fair thread eligible to run.
@@ -4109,7 +4167,35 @@ impl Scheduler {
         // conserved, keeping the same finish time.
         let time_until_finish_time_ns = state.finish_time - now;
 
+        // SAFETY: `queue_lock_` is held.
+        let fair_period = unsafe { self.fair_period() };
+
         let old_effective_period = state.effective_period();
+        if old_effective_period <= SchedDuration::from_raw(0) {
+            core::hint::cold_path();
+            // The activation window is empty or inverted, which the lag-conserving adjustment
+            // below cannot work with (it divides by the period). This should not happen; it has
+            // been seen on threads arriving through work stealing
+            // (https://fxbug.dev/578020457). Rather than panic, start a fresh activation now
+            // with the current fair slice, as `update_activation` does for an expired one, and
+            // record the event. The diagnostic is emitted before the debug assertion so that a
+            // debug build also logs the state.
+            COUNTER_FAIR_INVALID_PERIOD_COUNT.add(1);
+            // SAFETY: `this_cpu` is initialized once the scheduler runs threads, and `thread`
+            // is valid per this function's contract.
+            unsafe {
+                let cpu = self.this_cpu();
+                warn_fair_invalid_period(thread, state, cpu, now);
+            }
+            debug_assert!(false, "fair thread with an invalid activation window");
+            state.start_time = now;
+            state.finish_time = now + fair_period;
+            state.time_slice_ns = time_slice_ns;
+            state.time_slice_used_ns = SchedDuration::from_raw(0);
+            state.activation_count += 1;
+            ktrace_rs::end_scope!(trace, "invalid_period" => true);
+            return;
+        }
         let old_utilization = SchedUtilization::from(state.time_slice_ns / old_effective_period);
         // SAFETY: `queue_lock_` is held.
         let reciprocal_fair_period = unsafe { self.reciprocal_fair_period() };
@@ -4127,8 +4213,6 @@ impl Scheduler {
         state.time_slice_used_ns =
             time_slice_ns - core::cmp::min(new_remaining_time_slice, time_until_finish_time_ns);
 
-        // SAFETY: `queue_lock_` is held.
-        let fair_period = unsafe { self.fair_period() };
         let period_delta = fair_period - old_effective_period;
         state.start_time = state.finish_time - fair_period;
 
