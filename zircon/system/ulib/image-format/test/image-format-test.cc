@@ -2565,3 +2565,15 @@ TEST(ImageFormat, GoldfishOptimalSupportsOnlyLinearPixelFormats) {
     }
   }
 }
+
+TEST(ImageFormat, P010BitsPerPixel) {
+  PixelFormatAndModifier p010(fuchsia_images2::PixelFormat::kP010,
+                              fuchsia_images2::PixelFormatModifier::kLinear);
+  PixelFormatAndModifier nv12(fuchsia_images2::PixelFormat::kNv12,
+                              fuchsia_images2::PixelFormatModifier::kLinear);
+  EXPECT_EQ(12u, ImageFormatBitsPerPixel(nv12));
+  // P010 has the same layout as NV12, with each sample in 2 bytes instead of 1.
+  EXPECT_EQ(2 * ImageFormatBitsPerPixel(nv12), ImageFormatBitsPerPixel(p010));
+  EXPECT_EQ(2 * ImageFormatStrideBytesPerWidthPixel(nv12),
+            ImageFormatStrideBytesPerWidthPixel(p010));
+}

@@ -58,7 +58,9 @@ bool ImageFormatIsSupported(const fuchsia_sysmem::wire::PixelFormat& pixel_forma
 // that contain pixel data.
 //
 // For example, NV12 is 12 bits per pixel.  This accounts for sub-sampling in
-// both horizontal and vertical.
+// both horizontal and vertical.  This counts all the bits of the bytes that
+// contain samples, including padding bits, so P010 (10-bit samples stored in
+// 16 bits each) is 24 bits per pixel.
 uint32_t ImageFormatBitsPerPixel(const PixelFormatAndModifier& pixel_format);
 uint32_t ImageFormatBitsPerPixel(const fuchsia_sysmem::wire::PixelFormat& pixel_format);
 

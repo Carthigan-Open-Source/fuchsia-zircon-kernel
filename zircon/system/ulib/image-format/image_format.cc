@@ -1434,7 +1434,8 @@ uint32_t ImageFormatBitsPerPixel(const PixelFormatAndModifier& pixel_format) {
     case PixelFormat::kNv12:
       return 12u;
     case PixelFormat::kP010:
-      return 15u;
+      // Each 10-bit sample is stored in 16 bits, with 4:2:0 subsampling: 16 * 1.5.
+      return 24u;
     case PixelFormat::kYuy2:
       return 2u * 8u;
     case PixelFormat::kYv12:
