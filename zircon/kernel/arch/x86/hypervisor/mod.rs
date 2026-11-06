@@ -8,5 +8,7 @@
 
 pub mod guest;
 mod guest_ffi;
+pub mod invalidate;
+mod invalidate_ffi;
 pub mod pv;
 mod pv_ffi;

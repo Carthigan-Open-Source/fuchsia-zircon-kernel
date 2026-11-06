@@ -10,7 +10,6 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("hypervisor") {
   sources = [
     "guest.cc",
-    "invalidate.cc",
     "vcpu.cc",
     "vmexit.cc",
     "vmx.S",
@@ -77,6 +76,8 @@ kernel_rust_mod("hypervisor-rs") {
   sources = [
     "guest.rs",
     "guest_ffi.rs",
+    "invalidate.rs",
+    "invalidate_ffi.rs",
     "mod.rs",
     "pv.rs",
     "pv_ffi.rs",
