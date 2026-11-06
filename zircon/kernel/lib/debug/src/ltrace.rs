@@ -73,21 +73,7 @@
 //! * `LTRACEF_LEVEL(lvl, x...)` -> [`ltracef_level!`]
 
 #[doc(hidden)]
-pub struct KernelConsoleWriter;
-
-impl core::fmt::Write for KernelConsoleWriter {
-    #[cfg(not(test))]
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        kprint::kprint!("{:s}", s);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        std::print!("{}", s);
-        Ok(())
-    }
-}
+pub use crate::KernelConsoleWriter;
 
 #[doc(hidden)]
 #[cold]

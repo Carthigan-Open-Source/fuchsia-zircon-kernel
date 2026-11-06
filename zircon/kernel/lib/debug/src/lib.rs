@@ -29,6 +29,23 @@ pub const DRIVER_OOPS_BANNER: &str = "\nDRIVER OOPS\n";
 pub const DRIVER_WARN_BANNER: &str = "\nDRIVER WARNING\n";
 // LINT.ThenChange(//zircon/kernel/include/debug.h)
 
+/// Zero-sized [`core::fmt::Write`] adapter that writes directly to the kernel console.
+pub struct KernelConsoleWriter;
+
+impl core::fmt::Write for KernelConsoleWriter {
+    #[cfg(not(test))]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        kprint::kprint!("{:s}", s);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        std::print!("{}", s);
+        Ok(())
+    }
+}
+
 /// Fixed-size stack buffer implementing [`core::fmt::Write`] that truncates on a UTF-8 character
 /// boundary when full.
 struct StackBufWriter<const N: usize> {
@@ -63,12 +80,13 @@ impl<const N: usize> core::fmt::Write for StackBufWriter<N> {
 
 #[doc(hidden)]
 #[cold]
+#[inline(never)]
 pub fn print_with_banner(banner: &str, args: core::fmt::Arguments<'_>) {
     use core::fmt::Write as _;
     let mut buf = StackBufWriter::<512>::new();
     let _ = buf.write_str(banner);
     let _ = buf.write_fmt(args);
-    let _ = dprintf::KernelConsoleWriter.write_str(buf.as_str());
+    let _ = KernelConsoleWriter.write_str(buf.as_str());
 }
 
 /// A [`kprint`]-like macro which prepend's the user's message with the special
