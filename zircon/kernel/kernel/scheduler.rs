@@ -4317,10 +4317,12 @@ impl Scheduler {
                     }
                 }
 
-                let delta = SchedDuration::from_raw(-expected_runtime_ns.raw_value());
-                self.update_total_expected_runtime(delta);
-
+                // Only fair threads contribute to the CPU's variable demand; a deadline
+                // thread's demand is its declared utilization, accounted for below.
                 if discipline == SchedDiscipline::Fair {
+                    let delta = SchedDuration::from_raw(-expected_runtime_ns.raw_value());
+                    self.update_total_expected_runtime(delta);
+
                     let mut weight_total = self.weight_total();
                     weight_total -= (*ep_ptr).weight;
                     debug_assert!(weight_total.raw_value() >= 0);
@@ -4403,9 +4405,13 @@ impl Scheduler {
                 // Any demand still reserved for this thread on this CPU is superseded by its
                 // expected runtime being counted again below; drop it so it is not counted twice.
                 // A reservation left on a different CPU expires on its own.
-                if variable_demand_reservation_enabled() && self.power_level_control_is_enabled() {
-                    (*self.state.get()).variable_reservation_cache.remove(Thread::tid_ptr(thread));
-                }
+                let dropped_variable_reservation = if variable_demand_reservation_enabled()
+                    && self.power_level_control_is_enabled()
+                {
+                    (*self.state.get()).variable_reservation_cache.remove(Thread::tid_ptr(thread))
+                } else {
+                    SchedUtilization::from_raw(0)
+                };
                 if (*state_ptr).variable_reservation_cpu == self.this_cpu() as u8 {
                     (*state_ptr).variable_reservation_cpu = NO_RESERVATION_CPU;
                 }
@@ -4445,9 +4451,11 @@ impl Scheduler {
                         }
                     }
                 }
-                self.update_total_expected_runtime((*state_ptr).expected_runtime_ns);
-
                 if (*state_ptr).effective_profile.is_fair() {
+                    // Only fair threads contribute to the CPU's variable demand; a deadline
+                    // thread's demand is its declared utilization, accounted for below.
+                    self.update_total_expected_runtime((*state_ptr).expected_runtime_ns);
+
                     let mut weight_total = self.weight_total();
                     weight_total += (*state_ptr).effective_profile.weight;
                     debug_assert!(weight_total.raw_value() > 0);
@@ -4479,6 +4487,16 @@ impl Scheduler {
                         }
                     }
                 } else {
+                    // The thread blocked as a fair thread and wakes as a deadline thread (via
+                    // inheritance or a profile change). The fair branch above refreshes the
+                    // exported fair demand through `update_total_expected_runtime`; this branch
+                    // does not, so refresh it here if dropping the reservation changed it.
+                    // Otherwise cross-CPU readers would count both the cancelled fair
+                    // reservation and the new deadline load until the next fair event here.
+                    if dropped_variable_reservation.raw_value() > 0 {
+                        self.trace_fair_demand();
+                    }
+
                     // Remove the thread from the bandwidth demand cache, if present, and
                     // subtract any cached utilization that is still reflected in the
                     // total demand. This value may be different than the thread's current
@@ -7274,8 +7292,9 @@ impl Scheduler {
             }
 
             // Adjust the aggregate value by the same amount. The adjustment is only necessary
-            // when the thread is active on this CPU.
-            if (*queue_state).active {
+            // when the thread is active on this CPU, and only fair threads contribute to the
+            // variable demand total.
+            if (*queue_state).active && (*state).effective_profile.is_fair() {
                 self.update_total_expected_runtime(delta_ns);
             }
         }
@@ -8726,6 +8745,21 @@ where
                     let weight_total = (*scheduler).weight_total() + weight_delta;
                     (*scheduler).set_weight_total(weight_total);
                     (*scheduler).update_fair_bandwidth_period(now.mono_time);
+                }
+            }
+            // Only fair threads contribute their runtime estimate to the CPU's variable
+            // demand: move it in or out when the effective discipline changes.
+            if old_ep.is_fair() != new_ep.is_fair() {
+                bandwidth_demand_changed = true;
+                // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
+                unsafe {
+                    let expected_runtime_ns = (*state_ptr).expected_runtime_ns;
+                    let delta = if new_ep.is_fair() {
+                        expected_runtime_ns
+                    } else {
+                        SchedDuration::from_raw(-expected_runtime_ns.raw_value())
+                    };
+                    (*scheduler).update_total_expected_runtime(delta);
                 }
             }
             if utilization_delta.raw_value() != 0 {
