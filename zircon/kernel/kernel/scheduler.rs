@@ -8487,7 +8487,7 @@ unsafe fn owq_get_effective_profile(owq: *const OwnedWaitQueue) -> EffectiveProf
 ///   be held in the active `ChainLockTransaction`.
 unsafe fn pi_common_thread<F>(thread: *mut Thread, update_dynamic_params: F)
 where
-    F: FnOnce(&mut SchedulerState, &EffectiveProfile, &EffectiveProfile, SchedTime),
+    F: FnOnce(&mut SchedulerState, &EffectiveProfile, &EffectiveProfile, PiTargetContext),
 {
     let _trace = local_ktrace_begin_scope!(COMMON, "Pi::Common(Thread)");
     // SAFETY: `thread` is valid and its lock is held by the caller.
@@ -8661,9 +8661,33 @@ where
                 >= SchedUtilization::from_raw(0)
         );
 
+        let ctx = PiTargetContext {
+            mono_now: now.mono_time,
+            // SAFETY: `scheduler`'s `queue_lock_` is held.
+            fair_period: unsafe { (*scheduler).fair_period() },
+            in_transition: thread_state == ThreadState::Ready
+                && disposition != QueueDisposition::Enqueued as i32,
+        };
         // SAFETY: Both `thread`'s lock and `scheduler`'s `queue_lock_` are held, and
         // no other reference to `*state_ptr` is active during `update_dynamic_params`.
-        update_dynamic_params(unsafe { &mut *state_ptr }, &old_ep, &new_ep, now.mono_time);
+        update_dynamic_params(unsafe { &mut *state_ptr }, &old_ep, &new_ep, ctx);
+
+        // A running thread that just went from deadline to fair had its activation reset to
+        // the minimum fair capacity (see `reset_pi_fair_activation`). It keeps running, so no
+        // reschedule recomputes its time slice before that minimum is consumed; compute the
+        // slice for its weight share now, as `next_thread_timeslice` would.
+        if thread_state == ThreadState::Running
+            && old_ep.is_deadline()
+            && new_ep.is_fair()
+            && pi_target_eligibility_enabled()
+        {
+            // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, and no
+            // reference to its `SchedulerState` is live.
+            unsafe {
+                let time_slice_ns = (*scheduler).calculate_timeslice(thread);
+                (*state_ptr).time_slice_ns = time_slice_ns;
+            }
+        }
 
         if thread_state == ThreadState::Ready {
             if disposition == QueueDisposition::Enqueued as i32 {
@@ -8734,12 +8758,16 @@ where
             // SAFETY: `thread`'s lock is held exclusively by the caller.
             unsafe { (*state_ptr).recompute_effective_profile() };
         }
-        let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
         // SAFETY: `thread`'s lock is held exclusively by the caller.
         let new_ep = unsafe { (*state_ptr).effective_profile };
         // SAFETY: `thread`'s lock is held exclusively and no other reference to
         // `*state_ptr` is active during `update_dynamic_params`.
-        update_dynamic_params(unsafe { &mut *state_ptr }, &old_ep, &new_ep, now);
+        update_dynamic_params(
+            unsafe { &mut *state_ptr },
+            &old_ep,
+            &new_ep,
+            PiTargetContext::current_detached(),
+        );
     }
 
     // SAFETY: `thread`'s lock is held exclusively by the caller.
@@ -8786,6 +8814,48 @@ unsafe fn pi_common_owq<F>(
     }
 }
 
+/// Scheduler context for updating the dynamic parameters of a PI target node.
+#[derive(Clone, Copy)]
+struct PiTargetContext {
+    /// The current monotonic time.
+    mono_now: SchedTime,
+    /// The fair period of the scheduler the target is associated with, or the
+    /// default fair period when it is not associated with one (an
+    /// `OwnedWaitQueue` node or a blocked thread).
+    fair_period: SchedDuration,
+    /// True when the target is a `Ready` thread that has been dequeued but has
+    /// not started running yet (`Associated` or `Stolen` disposition). Such a
+    /// thread was selected as eligible and its fair timeline may still be in
+    /// variable time with a monotonic update pending, so a fair activation
+    /// reset would compare against the wrong timeline and be overwritten.
+    in_transition: bool,
+}
+
+impl PiTargetContext {
+    /// A context for a target that is not associated with a scheduler.
+    fn detached(mono_now: SchedTime) -> Self {
+        Self { mono_now, fair_period: K_DEFAULT_FAIR_PERIOD, in_transition: false }
+    }
+
+    /// A detached context at the current time.
+    fn current_detached() -> Self {
+        Self::detached(current_sched_time())
+    }
+}
+
+/// Resets the dynamic scheduling parameters of a fair `target` to a new
+/// activation starting now, making it immediately eligible. The period is the
+/// associated scheduler's fair period and the time slice is set to the minimum
+/// fair capacity; the actual fair time slice is determined by the scheduler
+/// when the target is next scheduled (or immediately by `pi_common_thread` for
+/// a running thread).
+fn reset_pi_fair_activation<T: PiNodeState>(target: &mut T, ctx: PiTargetContext) {
+    target.set_start_time(ctx.mono_now);
+    target.set_finish_time(ctx.mono_now + ctx.fair_period);
+    target.set_time_slice_ns(K_MINIMUM_FAIR_CAPACITY);
+    target.set_time_slice_used_ns(SchedDuration::from_raw(0));
+}
+
 // Called when a new edge is added connecting the target of one PI graph (the
 // upstream node) to a different PI graph.
 //
@@ -8800,20 +8870,39 @@ fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
     target: &mut T,
     target_old_ep: &EffectiveProfile,
     target_new_ep: &EffectiveProfile,
-    mono_now: impl FnOnce() -> SchedTime,
+    ctx: impl FnOnce() -> PiTargetContext,
 ) {
     let upstream_ep = upstream.effective_profile();
 
-    // If our upstream node is fair, then we have nothing more to do in the
-    // common path. Our target's effective profile has already been updated
-    // appropriately, and no changes to the target's dynamic deadline scheduling
-    // parameters needs to be done (since new pressure from a fair thread
-    // currently has no effect on deadline utilization). Any scheduler specific
-    // side effects will be handled by the active thread path in `pi_common_thread`
-    // if the target is an active thread.
+    // If our upstream node is fair, then no changes to the target's dynamic
+    // deadline scheduling parameters need to be done (since new pressure from a
+    // fair thread currently has no effect on deadline utilization). Our
+    // target's effective profile has already been updated appropriately, and
+    // any scheduler specific side effects will be handled by the active thread
+    // path in `pi_common_thread` if the target is an active thread.
+    //
+    // However, a fair target whose start time is in the future is ineligible:
+    // it exhausted its previous activation and is waiting for the next one to
+    // begin. Gaining weight does not make it eligible, so the fair thread now
+    // waiting on it waits for the remainder of that period as well. When PI
+    // target eligibility is enabled, start a new activation now instead. This
+    // forgives the target's remaining fair debt (bounded by one fair time
+    // slice and absorbed by its fair peers) rather than combining the lags of
+    // the target and the upstream, which requires the fair-to-fair dynamic
+    // parameter transfer that does not exist yet.
     // TODO(https://fxbug.dev/42182908): Implement fair-to-fair priority
     // inheritance.
     if upstream_ep.is_fair() {
+        if pi_target_eligibility_enabled()
+            && target_old_ep.is_fair()
+            && target_new_ep.is_fair()
+            && target_new_ep.weight > target_old_ep.weight
+        {
+            let ctx = ctx();
+            if !ctx.in_transition && target.start_time() > ctx.mono_now {
+                reset_pi_fair_activation(target, ctx);
+            }
+        }
         return;
     }
 
@@ -8842,7 +8931,7 @@ fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
     } else {
         // The target was already a deadline node: recompute its dynamic deadline
         // parameters by composing the two jobs.
-        let mono_now = mono_now();
+        let mono_now = ctx().mono_now;
         join_deadline_pi_nodes(
             upstream,
             target,
@@ -8972,7 +9061,7 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
     target: &mut T,
     target_old_ep: &EffectiveProfile,
     target_new_ep: &EffectiveProfile,
-    mono_now: impl FnOnce() -> SchedTime,
+    ctx: impl FnOnce() -> PiTargetContext,
 ) {
     let upstream_ep = upstream.effective_profile();
 
@@ -9060,9 +9149,16 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
             ));
         }
 
-        // TODO(eieio): Just expire the time slice for now. This should actually
-        // be split out the same way as for deadline threads.
-        target.set_time_slice_used_ns(target.time_slice_ns());
+        if pi_target_eligibility_enabled() {
+            // Start a new fair activation now so the target does not wait out
+            // the remainder of the deadline activation it just handed over
+            // before becoming eligible as a fair thread.
+            reset_pi_fair_activation(target, ctx());
+        } else {
+            // TODO(eieio): Just expire the time slice for now. This should actually
+            // be split out the same way as for deadline threads.
+            target.set_time_slice_used_ns(target.time_slice_ns());
+        }
     } else {
         // OK, the target node is still a deadline node. If the upstream node is a
         // fair node, we don't have to do anything at all. A fair node splitting
@@ -9076,7 +9172,7 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         // absolute deadlines are.
         if upstream_ep.is_deadline() {
             // Compute the time until absolute deadline of the target and upstream.
-            let mono_now = mono_now();
+            let mono_now = ctx().mono_now;
             let zero = SchedDuration::from_raw(0);
             let target_remaining_period = core::cmp::max(target.finish_time() - mono_now, zero);
             let upstream_remaining_period = core::cmp::max(upstream.finish_time() - mono_now, zero);
@@ -9150,19 +9246,22 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
     }
 }
 
-/// Updates a target PI node's dynamic scheduling parameters when a base profile
-/// change causes its effective profile to become or remain deadline.
+/// Updates a target PI node's dynamic scheduling parameters after a base profile
+/// change: a node that becomes or remains deadline gets parameters consistent
+/// with the deadline profile, and a node that goes from deadline to fair starts
+/// a new fair activation when PI target eligibility is enabled.
 fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
     target: &mut T,
     target_old_ep: &EffectiveProfile,
     target_new_ep: &EffectiveProfile,
-    mono_now: impl FnOnce() -> SchedTime,
+    ctx: impl FnOnce() -> PiTargetContext,
 ) {
     // Make sure the start, finish, and time slice parameters are consistent with
     // the bandwidth parameters of the deadline profile. Consistency in fair
-    // profiles is handled by `Scheduler::adjust_fair_bandwidth`.
+    // profiles is handled by `Scheduler::adjust_fair_bandwidth`, except for the
+    // deadline-to-fair transition below.
     if target_new_ep.is_deadline() {
-        let mono_now = mono_now();
+        let mono_now = ctx().mono_now;
         let deadline = target_new_ep.deadline();
         let target_relative_start_time = target.finish_time() - deadline.deadline_ns;
         // If either the original profile is fair, or the original profile is deadline and the
@@ -9194,6 +9293,11 @@ fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
             target.set_time_slice_ns(deadline.capacity_ns);
             target.set_time_slice_used_ns(used_ns);
         }
+    } else if target_old_ep.is_deadline() && pi_target_eligibility_enabled() {
+        // The target just became a fair node. Start a new fair activation now
+        // so that it does not wait out the remainder of its stale deadline
+        // activation.
+        reset_pi_fair_activation(target, ctx());
     }
 }
 
@@ -9222,12 +9326,12 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_thread_base_profile_changed(th
         (*cpp_thread_get_scheduler_state(thread))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
-        pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, ctx| {
             update_base_profile_changed_dynamic_params(
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9266,12 +9370,12 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
         (*cpp_thread_get_scheduler_state(_upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             update_base_profile_changed_dynamic_params(
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9304,7 +9408,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
                     target_iss,
                     target_old_ep,
                     target_new_ep,
-                    current_sched_time,
+                    PiTargetContext::current_detached,
                 );
             },
             None,
@@ -9334,14 +9438,14 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_thread(
         (*cpp_thread_get_scheduler_state(upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_state = &*cpp_thread_get_scheduler_state(upstream.cast_mut());
             join_node_to_pi_graph_impl(
                 upstream_state,
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9374,7 +9478,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_owq(
                     target_iss,
                     target_old_ep,
                     target_new_ep,
-                    current_sched_time,
+                    PiTargetContext::current_detached,
                 );
             },
             None,
@@ -9400,14 +9504,14 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_thread(
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_iss = &*cpp_owq_get_inherited_state_const(upstream);
             join_node_to_pi_graph_impl(
                 upstream_iss,
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9438,7 +9542,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_owq(
                     target_iss,
                     target_old_ep,
                     target_new_ep,
-                    current_sched_time,
+                    PiTargetContext::current_detached,
                 );
             },
             None,
@@ -9467,14 +9571,14 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_thread(
         (*cpp_thread_get_scheduler_state(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_state = &mut *cpp_thread_get_scheduler_state(upstream);
             split_node_from_pi_graph_impl(
                 upstream_state,
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9509,7 +9613,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_owq(
                     target_iss,
                     target_old_ep,
                     target_new_ep,
-                    current_sched_time,
+                    PiTargetContext::current_detached,
                 );
             },
             old_target_ep.as_ref(),
@@ -9534,14 +9638,14 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_thread(
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, mono_now| {
+        pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_iss = &mut *cpp_owq_get_inherited_state(upstream);
             split_node_from_pi_graph_impl(
                 upstream_iss,
                 target_state,
                 target_old_ep,
                 target_new_ep,
-                || mono_now,
+                || ctx,
             );
         });
     }
@@ -9574,7 +9678,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_owq(
                     target_iss,
                     target_old_ep,
                     target_new_ep,
-                    current_sched_time,
+                    PiTargetContext::current_detached,
                 );
             },
             old_target_ep.as_ref(),
@@ -14490,11 +14594,13 @@ pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
 mod tests {
     use super::{
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidatePlacement,
-        EffectiveProfile, INVALID_CPU, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
-        PiNodeState, SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime,
-        SchedUtilization, SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand,
-        join_deadline_pi_nodes, projected_fair_share, sched_ms, sched_ns, sched_us,
-        should_steal_fair,
+        EffectiveProfile, INVALID_CPU, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
+        K_THREAD_UTILIZATION_MAX, PiNodeState, PiTargetContext, SchedDeadlineParams, SchedDuration,
+        SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerState,
+        Slope, ThreadDemand, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
+        pi_target_eligibility_enabled, projected_fair_share, sched_ms, sched_ns, sched_us,
+        should_steal_fair, split_node_from_pi_graph_impl,
+        update_base_profile_changed_dynamic_params,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -14971,7 +15077,7 @@ mod tests {
         target.time_slice_used_ns = sched_ms(1);
 
         super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            SchedTime::from_raw(sched_ms(11).raw_value())
+            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(11).raw_value()))
         });
 
         unittest::expect_eq!(waiter.start_time.raw_value(), sched_ms(10).raw_value());
@@ -14999,7 +15105,7 @@ mod tests {
         target.time_slice_used_ns = sched_us(1250);
 
         super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            SchedTime::from_raw(sched_ms(11).raw_value())
+            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(11).raw_value()))
         });
 
         unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(13).raw_value());
@@ -15025,7 +15131,7 @@ mod tests {
         target.time_slice_used_ns = sched_us(1500);
 
         super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            SchedTime::from_raw(sched_ms(1).raw_value())
+            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(1).raw_value()))
         });
 
         unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(8).raw_value());
@@ -15756,6 +15862,118 @@ mod tests {
         unittest::expect_eq!(target.finish_time.raw_value(), sched_ms(5).raw_value());
     }
 
+    /// Builds a fair effective profile with the given priority.
+    fn fair_ep(priority: i32) -> EffectiveProfile {
+        EffectiveProfile::new(&BaseProfile::new_fair(priority))
+    }
+
+    /// Builds a fair node with the given activation window and slice.
+    fn fair_node(
+        ep: EffectiveProfile,
+        start_time: SchedTime,
+        finish_time: SchedTime,
+        time_slice_ns: SchedDuration,
+        time_slice_used_ns: SchedDuration,
+    ) -> TestPiNode {
+        TestPiNode { ep, start_time, finish_time, time_slice_ns, time_slice_used_ns }
+    }
+
+    /// A context at `now_ms` with a 20 ms fair period, distinguishable from the default period.
+    fn ctx_ms(now_ms: i64, in_transition: bool) -> PiTargetContext {
+        PiTargetContext { mono_now: t_ms(now_ms), fair_period: sched_ms(20), in_transition }
+    }
+
+    /// Checks that `$node` holds the fair activation `reset_pi_fair_activation` starts for `$ctx`.
+    macro_rules! expect_reset_fair_activation {
+        ($node:expr, $ctx:expr) => {{
+            let (node, ctx): (&TestPiNode, PiTargetContext) = (&$node, $ctx);
+            unittest::expect_eq!(node.start_time.raw_value(), ctx.mono_now.raw_value());
+            unittest::expect_eq!(
+                node.finish_time.raw_value(),
+                (ctx.mono_now + ctx.fair_period).raw_value()
+            );
+            unittest::expect_eq!(
+                node.time_slice_ns.raw_value(),
+                K_MINIMUM_FAIR_CAPACITY.raw_value()
+            );
+            unittest::expect_eq!(node.time_slice_used_ns.raw_value(), 0);
+        }};
+    }
+
+    /// A deadline target splitting to fair starts a new fair activation with the scheduler's period.
+    #[test]
+    fn test_pi_split_deadline_to_fair_resets_activation() {
+        // The target inherited the waiter's 2 ms / 10 ms job, ran 0.5 ms of it, and the waiter
+        // now leaves at 3 ms into the window.
+        let ep = deadline_ep(sched_ms(2), sched_ms(10));
+        let mut waiter = deadline_node(ep, sched_ms(2), t_ms(10));
+        let mut target = deadline_node(ep, sched_us(1500), t_ms(10));
+        let ctx = ctx_ms(3, false);
+        split_node_from_pi_graph_impl(&mut waiter, &mut target, &ep, &fair_ep(16), || ctx);
+        if pi_target_eligibility_enabled() {
+            expect_reset_fair_activation!(target, ctx);
+        } else {
+            // Without the option the deadline activation is merely expired.
+            unittest::expect_eq!(target.start_time.raw_value(), 0);
+            unittest::expect_eq!(target.finish_time.raw_value(), t_ms(10).raw_value());
+            unittest::expect_eq!(target.remaining_time_slice_ns().raw_value(), 0);
+        }
+        // Either way the waiter is charged the 0.5 ms the target consumed.
+        unittest::expect_eq!(waiter.time_slice_used_ns.raw_value(), sched_us(500).raw_value());
+    }
+
+    /// A deadline target whose base profile becomes fair starts a new fair activation.
+    #[test]
+    fn test_pi_base_profile_deadline_to_fair_resets_activation() {
+        let ep = deadline_ep(sched_ms(2), sched_ms(10));
+        let mut target = deadline_node(ep, sched_us(1500), t_ms(10));
+        let ctx = ctx_ms(3, false);
+        update_base_profile_changed_dynamic_params(&mut target, &ep, &fair_ep(16), || ctx);
+        if pi_target_eligibility_enabled() {
+            expect_reset_fair_activation!(target, ctx);
+        } else {
+            unittest::expect_eq!(target.start_time.raw_value(), 0);
+            unittest::expect_eq!(target.finish_time.raw_value(), t_ms(10).raw_value());
+            unittest::expect_eq!(target.time_slice_used_ns.raw_value(), sched_us(500).raw_value());
+        }
+    }
+
+    /// A fair target gaining weight while ineligible starts a new activation unless in transition.
+    #[test]
+    fn test_pi_join_fair_gaining_weight_resets_future_activation() {
+        let old_ep = fair_ep(16);
+        let new_ep = fair_ep(20);
+        unittest::expect_true!(new_ep.weight > old_ep.weight);
+        let upstream = fair_node(fair_ep(20), t_ms(0), t_ms(10), sched_ms(5), sched_ms(1));
+        let fresh = || fair_node(old_ep, t_ms(10), t_ms(20), sched_ms(5), sched_ms(5));
+
+        // Start time in the future (exhausted previous activation): reset to now.
+        let mut target = fresh();
+        let ctx = ctx_ms(3, false);
+        join_node_to_pi_graph_impl(&upstream, &mut target, &old_ep, &new_ep, || ctx);
+        if pi_target_eligibility_enabled() {
+            expect_reset_fair_activation!(target, ctx);
+        } else {
+            unittest::expect_eq!(target.start_time.raw_value(), t_ms(10).raw_value());
+        }
+
+        // The same thread between dequeue and run keeps its (variable time) activation.
+        let mut target = fresh();
+        join_node_to_pi_graph_impl(&upstream, &mut target, &old_ep, &new_ep, || ctx_ms(3, true));
+        unittest::expect_eq!(target.start_time.raw_value(), t_ms(10).raw_value());
+        unittest::expect_eq!(target.finish_time.raw_value(), t_ms(20).raw_value());
+
+        // An eligible target (start time not in the future) is left alone.
+        let mut target = fresh();
+        join_node_to_pi_graph_impl(&upstream, &mut target, &old_ep, &new_ep, || ctx_ms(12, false));
+        unittest::expect_eq!(target.start_time.raw_value(), t_ms(10).raw_value());
+
+        // Losing weight never resets.
+        let mut target = fair_node(new_ep, t_ms(10), t_ms(20), sched_ms(5), sched_ms(5));
+        join_node_to_pi_graph_impl(&upstream, &mut target, &new_ep, &old_ep, || ctx_ms(3, false));
+        unittest::expect_eq!(target.start_time.raw_value(), t_ms(10).raw_value());
+    }
+
     /// Verifies that the composed deadline PI slice never exceeds the window or the capacity.
     #[test]
     fn test_pi_join_slice_bounds() {
@@ -15791,8 +16009,7 @@ mod tests {
         // An expired upstream deadline (finish time before now) leaves no window: the
         // composed finish time is the expired one and the slice is bounded to zero in both
         // modes, so the target renews at its next activation.
-        let expired =
-            deadline_node(deadline_ep(sched_ms(2), sched_ms(10)), sched_ms(2), t_ms(-1));
+        let expired = deadline_node(deadline_ep(sched_ms(2), sched_ms(10)), sched_ms(2), t_ms(-1));
         let combined_ep = deadline_ep(sched_ms(10), sched_ms(10));
         for preserve in [false, true] {
             let mut target =
