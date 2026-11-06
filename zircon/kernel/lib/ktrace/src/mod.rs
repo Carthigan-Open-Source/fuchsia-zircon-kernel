@@ -216,6 +216,18 @@ impl<'a> StringRef<'a> {
         }
     }
 }
+/// Runs `f` out of line.
+///
+/// The trace macros build their `Argument` arrays inside a closure passed here, so the arrays
+/// occupy this helper's frame instead of the instrumented function's frame. The compiler reserves
+/// stack for those arrays whether or not the category is enabled, which matters for functions on
+/// paths that run on arbitrary thread stacks, such as interrupt handling and preemption.
+#[inline(never)]
+#[cold]
+pub fn outlined<F: FnOnce()>(f: F) {
+    f()
+}
+
 #[derive(Clone, Copy)]
 pub struct Argument<'a> {
     name: &'static InternedString,
