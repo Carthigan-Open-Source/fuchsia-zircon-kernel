@@ -80,6 +80,9 @@ enum class EntropyTestSource : uint8_t { kHwRng, kJitterEntropy };
 // See kernel.page-scanner.eviction_policy.
 enum class PageTableEvictionPolicy : uint8_t { kOnRequest, kNever, kAlways };
 
+// See kernel.scheduler.fair-placement-affinity.
+enum class FairPlacementAffinity : uint8_t { kCluster, kIdle, kHeadroom };
+
 // See kernel.enable-serial-syscalls.
 enum class SerialDebugSyscalls : uint8_t {
   kDisabled,

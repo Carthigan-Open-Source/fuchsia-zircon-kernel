@@ -1035,6 +1035,33 @@ lag equation and clamped at zero, and fair activations are left as they are.
 TODO(https://fxbug.dev/573204130): Remove once enabled by default.
 )""")
 
+DEFINE_OPTION("kernel.scheduler.fair-placement-affinity", FairPlacementAffinity,
+              scheduler_fair_placement_affinity, {FairPlacementAffinity::kHeadroom}, R"""(
+When a fair thread wakes or migrates, candidate CPUs that can supply its
+estimated demand about equally well are ordered by a secondary policy. This
+option selects how the thread's last cluster (cache affinity) is weighed against
+CPUs that are available right now:
+
+ * `cluster`: prefer the last cluster, then an idle CPU, then the lowest power
+   cost. A busy CPU in the last cluster is preferred over an idle CPU elsewhere,
+   which keeps cache affinity but leaves a thread whose demand is not yet
+   known waiting behind other work in a small cluster (measured as a ~20 ms
+   cold-start regression on a heterogeneous device).
+ * `idle`: prefer an idle CPU, then the last cluster, then the lowest power cost.
+   Any idle CPU is preferred over a busy CPU in the last cluster.
+ * `headroom` (default): prefer an available CPU, then the last cluster, then an idle CPU,
+   then the lowest power cost. A CPU is available if it is idle or if its
+   projected fair headroom for the thread covers the thread's estimated demand
+   (at least a tenth of a CPU when the demand is not yet known), so light
+   threads stay in their cluster while threads that need more go to free
+   capacity immediately.
+
+The remaining tie-breaks (projected headroom, weight entitlement, deadline load)
+are the same under every policy. Deadline threads are not affected.
+
+TODO(https://fxbug.dev/448195120): Remove once a policy is chosen.
+)""")
+
 DEFINE_OPTION("kernel.ubsan.action", CheckFailAction, ubsan_action, {CheckFailAction::kPanic}, R"""(
 When the kernel is instrumented with UndefinedBehaviorSanitizer, problems
 it detects are reported on the serial console.  These can be fatal or not.
