@@ -18,6 +18,7 @@ test_suite(
         "//zircon/system/ulib/perftest/test:tests",
         "//zircon/system/ulib/pretty/test:tests",
         "//zircon/system/ulib/refcount/test:tests",
+        "//zircon/system/ulib/sysmem-version/test:sysmem-version-test-pkg",
         "//zircon/system/ulib/test-exceptions/test:tests",
         "//zircon/system/ulib/tftp/test:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",
