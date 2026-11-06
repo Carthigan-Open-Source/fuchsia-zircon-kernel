@@ -760,7 +760,7 @@ class Scheduler {
     // The overall size of Scheduler depends on build configuration (e.g. lockdep
     // changes sizeof(MonitoredSpinLock)); the Rust side derives it from the
     // bindgen-generated percpu bindings instead of a fixed constant.
-    static_assert(sizeof(RustSchedulerState) == 728);
+    static_assert(sizeof(RustSchedulerState) == 624);
     static_assert(alignof(RustSchedulerState) == 8);
     static_assert(offsetof(RustSchedulerState, fair_run_queue) == 0);
     static_assert(offsetof(RustSchedulerState, deadline_run_queue) == 32);
@@ -793,7 +793,6 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerState, processor_idle_time_ns) == 312);
     static_assert(offsetof(RustSchedulerState, bandwidth_reservation_cache) == 320);
     static_assert(offsetof(RustSchedulerState, power_level_control) == 520);
-    static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 624);
   }
 
  public:
@@ -961,7 +960,6 @@ class Scheduler {
 
   // Track bandwidth reservations for up to 8 recently blocked threads.
   static constexpr size_t kMaxBandwidthReservations = 8;
-  static constexpr size_t kMaxVariableReservations = 4;
   using BandwidthReservationCache =
       power_management::BandwidthReservationCache<kMaxBandwidthReservations>;
 
@@ -1011,11 +1009,6 @@ class Scheduler {
     ktl::atomic<zx_duration_mono_t> processor_idle_time_ns{0};
     BandwidthReservationCache bandwidth_reservation_cache{};
     PowerLevelControlState power_level_control{};
-    // Variable (fair) demand reservations. Owned and documented by the Rust
-    // scheduler (RustSchedulerState::variable_reservation_cache); mirrored
-    // here only to keep the layout in sync.
-    power_management::BandwidthReservationCache<kMaxVariableReservations>
-        variable_reservation_cache;
   };
 
  private:

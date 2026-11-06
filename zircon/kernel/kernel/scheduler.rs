@@ -620,13 +620,6 @@ pub fn variable_demand_placement_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_variable_demand_placement
 }
 
-/// Returns true if the variable demand of a fair thread stays reserved on the CPU it blocked
-/// on for one fair period after it blocks.
-#[inline]
-pub fn variable_demand_reservation_enabled() -> bool {
-    boot_options::BootOptions::get().scheduler_variable_demand_reservation
-}
-
 /// Returns true if fair threads that saturate a CPU's capacity are periodically re-placed
 /// on CPUs with a higher maximum processing rate. Requires variable demand placement.
 #[inline]
@@ -1521,14 +1514,6 @@ pub struct SchedulerState {
     /// thread's lock.
     pub demand_migration_target: u8,
 
-    /// CPU on which this thread's variable demand is currently reserved (see
-    /// `Scheduler::remove` and `kernel.scheduler.variable-demand-reservation`), or
-    /// `NO_RESERVATION_CPU` if none was made the last time it blocked. Only a reservation that
-    /// was actually added is recorded, so CPU selection does not infer one for a thread that
-    /// left its CPU ready (migration, steal). Valid together with `variable_reservation_until`.
-    /// Guarded by the thread's lock together with the owning scheduler's `queue_lock_`.
-    pub variable_reservation_cpu: u8,
-
     pub base_profile: BaseProfile,
     pub inherited_profile_values: InheritedProfileValues,
     pub effective_profile: EffectiveProfile,
@@ -1586,16 +1571,7 @@ pub struct SchedulerState {
     /// `Scheduler::should_migrate_for_demand`). Guarded by the thread's lock together with the
     /// owning scheduler's `queue_lock_`.
     pub demand_migration_next_eval_time: SchedTime,
-
-    /// Time until which the reservation recorded by `variable_reservation_cpu` lasts. The
-    /// reservation cache may still drop it earlier under pressure, in which case readers
-    /// over-count that CPU by this thread's demand for the remainder of the period, which is
-    /// the conservative direction.
-    pub variable_reservation_until: SchedTime,
 }
-
-/// Marker for `SchedulerState::variable_reservation_cpu` when no reservation is recorded.
-pub const NO_RESERVATION_CPU: u8 = u8::MAX;
 
 /// Internal weight values greater than or equal to zero indicate a fair
 /// profile. The internal values of the deadline parameters are invalid and may
@@ -1777,7 +1753,6 @@ impl SchedulerState {
             state: ThreadState::Initial,
             demand_migration_pending: false,
             demand_migration_target: 0,
-            variable_reservation_cpu: NO_RESERVATION_CPU,
             base_profile,
             inherited_profile_values: InheritedProfileValues {
                 total_weight: SchedWeight::from_raw(0),
@@ -1799,7 +1774,6 @@ impl SchedulerState {
             hard_affinity: CPU_MASK_ALL,
             soft_affinity: CPU_MASK_ALL,
             demand_migration_next_eval_time: SchedTime::from_raw(0),
-            variable_reservation_until: SchedTime::from_raw(0),
         }
     }
 
@@ -2291,7 +2265,7 @@ zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 24);
 zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 28);
 
 // SchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerState>() == 240);
+zr::static_assert!(core::mem::size_of::<SchedulerState>() == 232);
 zr::static_assert!(core::mem::align_of::<SchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, start_time) == 0);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, finish_time) == 8);
@@ -2300,7 +2274,6 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, subtree_invariants) == 
 zr::static_assert!(core::mem::offset_of!(SchedulerState, state) == 40);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_pending) == 41);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_target) == 42);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_cpu) == 43);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, base_profile) == 48);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, inherited_profile_values) == 80);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, effective_profile) == 112);
@@ -2317,7 +2290,6 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, last_cpu) == 212);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 216);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 220);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 224);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_until) == 232);
 
 // SchedulerQueueState layout assertions
 zr::static_assert!(core::mem::size_of::<SchedulerQueueState>() == 40);
@@ -2885,45 +2857,6 @@ impl<const N: usize> BandwidthReservationCache<N> {
         utilization
     }
 
-    /// Like `add`, for reservations that all share the same horizon (variable demand: one fair
-    /// period from `now`): entries that have expired at `now` are reclaimed first, and when the
-    /// cache is still full the entry expiring soonest is evicted rather than the new entry being
-    /// dropped, since the new reservation has the most of its period left.
-    ///
-    /// Returns true if the reservation was added.
-    pub fn add_evicting_expired(
-        &mut self,
-        tid: zx_types::zx_koid_t,
-        now: SchedTime,
-        finish_time: SchedTime,
-        utilization: SchedUtilization,
-    ) -> bool {
-        const { assert!(N > 0) };
-        self.prune(now);
-        let mut empty_or_self: Option<usize> = None;
-        let mut earliest_idx = 0;
-        for (i, entry) in self.entries.iter().enumerate() {
-            if entry.tid == tid || (!entry.is_valid() && empty_or_self.is_none()) {
-                empty_or_self = Some(i);
-                if entry.tid == tid {
-                    break;
-                }
-            }
-            if entry.finish_time < self.entries[earliest_idx].finish_time {
-                earliest_idx = i;
-            }
-        }
-        let idx = empty_or_self.unwrap_or(earliest_idx);
-        let replaced = self.entries[idx];
-        if replaced.is_valid() {
-            self.total_deferred_utilization -= replaced.utilization;
-        }
-        self.entries[idx] = BandwidthReservationEntry { finish_time, utilization, tid };
-        self.total_deferred_utilization += utilization;
-        debug_assert!(self.total_deferred_utilization >= SchedUtilization::from_raw(0));
-        true
-    }
-
     /// Removes the given `tid` from the cache, if present.
     ///
     /// Returns the utilization of the reservation that was removed from the cache,
@@ -3119,13 +3052,6 @@ pub struct RustSchedulerState {
     /// Encapsulates the CPU energy model and power level control interface state
     /// for energy aware scheduling.
     pub power_level_control: PowerLevelControlState,
-
-    /// Tracks the variable (fair) bandwidth demand of up to 4 recently blocked fair threads
-    /// until one fair period after each blocked, so that the processing rate stays provisioned
-    /// for a periodic thread between its jobs. Unlike `bandwidth_reservation_cache`, entries are
-    /// never cleared when the CPU idles: the point is to carry the demand across the idle gap.
-    /// Only used when `variable_demand_reservation_enabled()`.
-    pub variable_reservation_cache: BandwidthReservationCache<4>,
 }
 
 const CPP_SCHEDULER_TAIL_BYTES: usize =
@@ -3178,7 +3104,7 @@ zr::static_assert!(core::mem::size_of::<BandwidthReservationCache<8>>() == 200);
 zr::static_assert!(core::mem::align_of::<BandwidthReservationCache<8>>() == 8);
 
 // RustSchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 728);
+zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 624);
 zr::static_assert!(core::mem::align_of::<RustSchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_run_queue) == 0);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, deadline_run_queue) == 32);
@@ -3219,7 +3145,6 @@ zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_affine_transfo
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time_ns) == 312);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 320);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 520);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 624);
 
 zr::static_assert!(core::mem::offset_of!(Scheduler, state) == 0);
 zr::static_assert!(
@@ -4136,10 +4061,7 @@ impl Scheduler {
     ///
     /// # Safety
     /// `thread` must point to a valid `Thread` associated with this scheduler, and
-    /// the caller must hold `queue_lock_`. When `stolen_by` is `INVALID_CPU` (the
-    /// thread is blocking, exiting or being migrated by its own CPU rather than
-    /// stolen), the caller must also hold `thread`'s lock: only then are the
-    /// thread's state and reservation record read and written.
+    /// the caller must hold `queue_lock_`.
     unsafe fn remove(&self, now: SchedTime, thread: *mut Thread, stolen_by: CpuNum) {
         let _trace = local_ktrace_begin_scope!(DETAILED, "remove");
         // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held.
@@ -4158,51 +4080,10 @@ impl Scheduler {
             // Ensure that removal happens only once, even if block() is called multiple times.
             if queue_state.on_remove(stolen_by) {
                 let expected_runtime_ns = (*state_ptr).expected_runtime_ns;
-                let discipline = EffectiveProfile::discipline_raw(ep_ptr);
-
-                // Keep a blocking fair thread's variable demand reserved on this CPU for one
-                // fair period so a periodic thread finds the processing rate still provisioned
-                // when it wakes. Not when stolen or migrating (the thread is still ready): the
-                // demand moves with the thread, and a reservation it may still hold on another
-                // CPU stays valid. Reserve before withdrawing the expected runtime so the
-                // exported demand never dips. The thread's state and reservation record are
-                // only touched when `thread`'s lock is held (`stolen_by == INVALID_CPU`).
-                if stolen_by == INVALID_CPU {
-                    let thread_state = (*state_ptr).state;
-                    if thread_state != ThreadState::Ready {
-                        (*state_ptr).variable_reservation_cpu = NO_RESERVATION_CPU;
-                        if discipline == SchedDiscipline::Fair
-                            && thread_state != ThreadState::Death
-                            && expected_runtime_ns >= K_MINIMUM_FAIR_CAPACITY
-                            && variable_demand_reservation_enabled()
-                            && self.power_level_control_is_enabled()
-                        {
-                            let utilization = core::cmp::min(
-                                SchedUtilization::from(
-                                    K_RECIPROCAL_DEFAULT_FAIR_PERIOD * expected_runtime_ns,
-                                ),
-                                K_THREAD_UTILIZATION_MAX,
-                            );
-                            let until = now + K_DEFAULT_FAIR_PERIOD;
-                            if (*self.state.get())
-                                .variable_reservation_cache
-                                .add_evicting_expired(
-                                    Thread::tid_ptr(thread),
-                                    now,
-                                    until,
-                                    utilization,
-                                )
-                            {
-                                (*state_ptr).variable_reservation_cpu = self.this_cpu() as u8;
-                                (*state_ptr).variable_reservation_until = until;
-                            }
-                        }
-                    }
-                }
-
                 let delta = SchedDuration::from_raw(-expected_runtime_ns.raw_value());
                 self.update_total_expected_runtime(delta);
 
+                let discipline = EffectiveProfile::discipline_raw(ep_ptr);
                 if discipline == SchedDiscipline::Fair {
                     let mut weight_total = self.weight_total();
                     weight_total -= (*ep_ptr).weight;
@@ -4283,15 +4164,6 @@ impl Scheduler {
                 // Insertion can happen from a different CPU. Set the thread's current
                 // CPU to the one this scheduler instance services.
                 (*state_ptr).curr_cpu = self.this_cpu();
-                // Any demand still reserved for this thread on this CPU is superseded by its
-                // expected runtime being counted again below; drop it so it is not counted twice.
-                // A reservation left on a different CPU expires on its own.
-                if variable_demand_reservation_enabled() && self.power_level_control_is_enabled() {
-                    (*self.state.get()).variable_reservation_cache.remove(Thread::tid_ptr(thread));
-                }
-                if (*state_ptr).variable_reservation_cpu == self.this_cpu() as u8 {
-                    (*state_ptr).variable_reservation_cpu = NO_RESERVATION_CPU;
-                }
                 // Any pending demand-driven migration is resolved by this placement. The thread
                 // saturated its previous CPU, so its demand is known to be at least that CPU's
                 // maximum rate even though its estimate (bounded by what that CPU supplied)
@@ -4591,29 +4463,17 @@ impl Scheduler {
         );
     }
 
-    /// Returns the variable (fair) bandwidth demand of this processor: the expected runtime of
-    /// its fair threads over the default fair period, plus any demand still reserved for fair
-    /// threads that blocked within the last period.
-    ///
-    /// # Safety
-    /// The caller must hold this scheduler's `queue_lock_`.
-    #[inline]
-    unsafe fn fair_demand(&self) -> SchedUtilization {
-        // SAFETY: `queue_lock_` is held by the caller.
-        unsafe {
-            let state = self.state.get();
-            SchedUtilization::from(
-                K_RECIPROCAL_DEFAULT_FAIR_PERIOD * (*state).total_expected_runtime_ns,
-            ) + (*state).variable_reservation_cache.total_deferred_utilization()
-        }
-    }
-
     /// # Safety
     /// The caller must ensure that the scheduler's queue lock is held.
     unsafe fn trace_fair_demand(&self) {
         // SAFETY: The caller holds `queue_lock_`. We read scalar fields first so no
         // Rust reference is live across `cpp_scheduler_get_normalized_utilization`.
-        let (this_cpu, fair_demand) = unsafe { ((*self.state.get()).this_cpu, self.fair_demand()) };
+        let (this_cpu, total_expected_runtime_ns) = unsafe {
+            let state = self.state.get();
+            ((*state).this_cpu, (*state).total_expected_runtime_ns)
+        };
+        let fair_demand =
+            SchedUtilization::from(K_RECIPROCAL_DEFAULT_FAIR_PERIOD * total_expected_runtime_ns);
         // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held.
         let deadline_util = unsafe { cpp_scheduler_get_normalized_utilization(self) };
         let total_demand = deadline_util + fair_demand;
@@ -4664,7 +4524,8 @@ impl Scheduler {
         // to `exported_clamped_total_utilization`.
         let (this_cpu, total_demand) = unsafe {
             let state = self.state.get();
-            let total_demand = utilization + self.fair_demand();
+            let fair_demand = K_RECIPROCAL_DEFAULT_FAIR_PERIOD * (*state).total_expected_runtime_ns;
+            let total_demand = utilization + fair_demand;
             let clamped_total = (*state).power_level_control.clamp_demand(total_demand);
             (*state).exported_clamped_total_utilization.store(clamped_total.raw_value());
             ((*state).this_cpu, total_demand)
@@ -4835,7 +4696,7 @@ impl Scheduler {
         // and `power_level_control`.
         unsafe {
             let state = self.state.get();
-            let fair_demand = self.fair_demand();
+            let fair_demand = K_RECIPROCAL_DEFAULT_FAIR_PERIOD * (*state).total_expected_runtime_ns;
             (*state).power_level_control.clamp_demand(norm_deadline + fair_demand)
         }
     }
@@ -5268,7 +5129,9 @@ impl Scheduler {
         let norm_deadline = unsafe { cpp_scheduler_get_normalized_utilization(self) };
         // SAFETY: `queue_lock_` is held by the caller.
         unsafe {
-            let fair_demand = self.fair_demand();
+            let fair_demand = SchedUtilization::from(
+                K_RECIPROCAL_DEFAULT_FAIR_PERIOD * (*state).total_expected_runtime_ns,
+            );
             let total_demand = norm_deadline + fair_demand;
 
             let clamped_deadline = (*state).power_level_control.clamp_demand(norm_deadline);
@@ -7110,73 +6973,6 @@ impl Scheduler {
         core::cmp::max(scaled_delta, -value)
     }
 
-    /// Banks `runtime_ns` of the thread owning `state`, scaled by the relative performance of
-    /// this CPU so that runtime at different performance levels is comparable in the estimate.
-    /// The relative performance scale is in the range (0.0, 1.0], so the banked runtime is at
-    /// most the monotonic runtime.
-    ///
-    /// # Safety
-    /// `state` must belong to a thread whose lock is held exclusively, and `queue_lock_` must
-    /// be held.
-    unsafe fn bank_runtime(&self, state: *mut SchedulerState, runtime_ns: SchedDuration) {
-        // SAFETY: `queue_lock_` is held, as `scale_down` requires, and `state` is locked.
-        unsafe {
-            let adjusted_runtime_ns = self.scale_down(runtime_ns);
-            (*state).banked_runtime_ns += adjusted_runtime_ns;
-        }
-    }
-
-    /// Folds the banked runtime of the thread owning `state` into its expected runtime estimate
-    /// and adjusts this CPU's total by the same amount if the thread is still active here.
-    /// `closed_by_block` records why the sample closed, for tracing.
-    ///
-    /// # Safety
-    /// `state` and `queue_state` must belong to a thread whose lock is held exclusively, and
-    /// `queue_lock_` must be held.
-    unsafe fn fold_expected_runtime(
-        &self,
-        state: *mut SchedulerState,
-        queue_state: *const SchedulerQueueState,
-        closed_by_block: bool,
-    ) {
-        let _trace = local_ktrace_begin_scope!(DETAILED, "update_expected_runtime");
-        // SAFETY: `state` and `queue_state` are locked per the caller's contract.
-        unsafe {
-            let sample_ns = (*state).banked_runtime_ns;
-            let delta_ns = Self::peak_decay_delta(
-                (*state).expected_runtime_ns,
-                sample_ns,
-                fair_demand_weighted_decay_enabled(),
-            );
-            (*state).expected_runtime_ns += delta_ns;
-            (*state).banked_runtime_ns = SchedDuration::from_raw(0);
-
-            // Record the per-thread estimate alongside the per-CPU demand counters so the
-            // estimator's behavior for an individual thread can be inspected in a trace. Only
-            // fair threads contribute to variable demand; deadline threads carry their declared
-            // demand instead.
-            if (*state).effective_profile.is_fair() {
-                let expected_runtime_ns = (*state).expected_runtime_ns;
-                ktrace_rs::instant!(
-                    "kernel:sched-demand",
-                    "Thread:Variable",
-                    "expected_runtime_ns" => expected_runtime_ns,
-                    "sample_ns" => sample_ns,
-                    "closed_by_block" => closed_by_block,
-                    "utilization" => Self::round_1000(SchedUtilization::from(
-                        K_RECIPROCAL_DEFAULT_FAIR_PERIOD * expected_runtime_ns
-                    )),
-                );
-            }
-
-            // Adjust the aggregate value by the same amount. The adjustment is only necessary
-            // when the thread is active on this CPU.
-            if (*queue_state).active {
-                self.update_total_expected_runtime(delta_ns);
-            }
-        }
-    }
-
     /// Common logic for the reschedule API.
     ///
     /// # Safety
@@ -7354,33 +7150,6 @@ impl Scheduler {
             }
         }
 
-        // Bank the runtime of the current thread since the last reschedule (or PI update, which
-        // also resets `last_started_running`) toward its expected runtime estimate, and fold the
-        // banked runtime into the estimate when the thread's time slice has expired or it is
-        // blocking. The time since the start of the slice is not used: it is not reset when the
-        // current thread continues mid-slice and would be banked again at the next reschedule.
-        // This happens before the migration and removal decisions below so that they, and
-        // anything that reserves the thread's demand on its way out, see the estimate including
-        // the slice that just ended.
-        // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
-        let current_is_blocking =
-            unsafe { !curr_is_idle && (*current_state).state != ThreadState::Ready };
-        let mut folded = false;
-        if !curr_is_idle {
-            // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
-            unsafe {
-                self.bank_runtime(current_state, actual_runtime_ns);
-                if timeslice_expired || current_is_blocking {
-                    self.fold_expected_runtime(
-                        current_state,
-                        current_queue_state,
-                        current_is_blocking,
-                    );
-                    folded = true;
-                }
-            }
-        }
-
         // If the current thread needs to be migrated, remove it for migration. A thread is
         // migrated when its affinity no longer permits this CPU, or when it is CPU-bound and this
         // CPU's capacity is saturated while a larger CPU could accommodate it.
@@ -7391,11 +7160,6 @@ impl Scheduler {
                     && self.should_migrate_for_demand(current_state, now, timeslice_expired))
         };
         if current_is_migrating {
-            // A thread leaving for another CPU closes its sample as well.
-            if !folded {
-                // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
-                unsafe { self.fold_expected_runtime(current_state, current_queue_state, false) };
-            }
             // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
             unsafe { self.remove(now, current_thread, INVALID_CPU) };
         }
@@ -7654,6 +7418,64 @@ impl Scheduler {
 
             // Handle any pending migration work.
             cpp_thread_call_migrate_fn_locked(next_thread, MIGRATE_STAGE_RESTORE);
+        }
+
+        // Update the expected runtime of the current thread and the per-CPU total.
+        // Only update the thread and aggregate values if the current thread is still
+        // associated with this CPU or is no longer ready.
+        // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
+        unsafe {
+            let current_is_associated =
+                !(*current_queue_state).active || (*current_state).curr_cpu == current_cpu;
+
+            if !curr_is_idle
+                && current_is_associated
+                && (timeslice_expired || current_thread != next_thread)
+            {
+                let _trace_update_ema =
+                    local_ktrace_begin_scope!(DETAILED, "update_expected_runtime");
+                // Adjust the runtime for the relative performance of the CPU to account for
+                // different performance levels in the estimate. The relative performance
+                // scale is in the range (0.0, 1.0], such that the adjusted runtime is
+                // always less than or equal to the monotonic runtime.
+                let adjusted_total_runtime_ns = self.scale_down(total_runtime_ns);
+                (*current_state).banked_runtime_ns += adjusted_total_runtime_ns;
+
+                if timeslice_expired || !(*current_queue_state).active {
+                    let sample_ns = (*current_state).banked_runtime_ns;
+                    let delta_ns = Self::peak_decay_delta(
+                        (*current_state).expected_runtime_ns,
+                        sample_ns,
+                        fair_demand_weighted_decay_enabled(),
+                    );
+                    (*current_state).expected_runtime_ns += delta_ns;
+                    (*current_state).banked_runtime_ns = SchedDuration::from_raw(0);
+
+                    // Record the per-thread estimate alongside the per-CPU demand counters so the
+                    // estimator's behavior for an individual thread can be inspected in a trace.
+                    // Only fair threads contribute to variable demand; deadline threads carry
+                    // their declared demand instead.
+                    if (*current_state).effective_profile.is_fair() {
+                        let expected_runtime_ns = (*current_state).expected_runtime_ns;
+                        ktrace_rs::instant!(
+                            "kernel:sched-demand",
+                            "Thread:Variable",
+                            "expected_runtime_ns" => expected_runtime_ns,
+                            "sample_ns" => sample_ns,
+                            "closed_by_block" => !(*current_queue_state).active,
+                            "utilization" => Self::round_1000(SchedUtilization::from(
+                                K_RECIPROCAL_DEFAULT_FAIR_PERIOD * expected_runtime_ns
+                            )),
+                        );
+                    }
+
+                    // Adjust the aggregate value by the same amount. The adjustment is only
+                    // necessary when the thread is still active on this CPU.
+                    if (*current_queue_state).active {
+                        self.update_total_expected_runtime(delta_ns);
+                    }
+                }
+            }
         }
 
         RustRescheduleResult {
@@ -8552,10 +8374,6 @@ where
                 (*state_ptr).runtime_ns += actual_runtime_ns;
                 (*state_ptr).time_slice_used_ns += scaled_actual_runtime_ns;
                 (*state_ptr).last_started_running = now.mono_time;
-                // The run segment that ends here is otherwise invisible to the expected
-                // runtime estimator: `reschedule_common` banks the time since
-                // `last_started_running`, which was reset just above.
-                (*scheduler).bank_runtime(state_ptr, actual_runtime_ns);
                 (*(*scheduler).state.get()).start_of_current_time_slice_ns = now.mono_time;
                 (*scheduler).update_estimated_energy_consumption(
                     thread,
@@ -9592,18 +9410,6 @@ impl Scheduler {
                 }
             }
 
-            // Expire variable demand reservations. These are pruned by time only, never cleared
-            // on idle: carrying a periodic thread's demand across the idle gap between its jobs
-            // is their purpose. The cache keeps its own total, so only the exported values need
-            // refreshing when something expired.
-            // SAFETY: `self`'s `queue_lock_` is held exclusively.
-            let variable_expired =
-                unsafe { (*self.state.get()).variable_reservation_cache.prune(now) };
-            if variable_expired > SchedUtilization::from_raw(0) {
-                // SAFETY: `self`'s `queue_lock_` is held.
-                unsafe { self.trace_fair_demand() };
-            }
-
             // SAFETY: `self`'s `queue_lock_` is held with interrupts disabled.
             unsafe {
                 // Evaluate changing the processing rate when the required utilization
@@ -9777,13 +9583,9 @@ impl Scheduler {
         if unsafe { self.power_level_control_is_enabled() } {
             // SAFETY: `self`'s `queue_lock_` is held exclusively.
             preemption_time_ns = unsafe {
-                let state = self.state.get();
-                let clamped = (*state)
+                (*self.state.get())
                     .bandwidth_reservation_cache
-                    .clamp_to_next_finish_time(preemption_time_ns);
-                // Variable reservations must expire on time even while this CPU is idle, since an
-                // unexpired reservation keeps the domain's processing rate up.
-                (*state).variable_reservation_cache.clamp_to_next_finish_time(clamped)
+                    .clamp_to_next_finish_time(preemption_time_ns)
             };
         }
 
@@ -10549,9 +10351,6 @@ struct ThreadDemand {
     /// The CPU to start the search from instead of the last CPU, if any: the target a pending
     /// demand-driven migration was aiming for.
     preferred_cpu: CpuNum,
-    /// Time until which the woken thread's variable demand may still be reserved on its last
-    /// CPU, or `SchedTime::min()` if it cannot be. See `variable_demand_reservation_enabled`.
-    woken_thread_variable_reserved_until: SchedTime,
 }
 
 impl ThreadDemand {
@@ -10598,17 +10397,6 @@ impl ThreadDemand {
         let woken_thread_finish_time = woken_state.finish_time;
         let variable_demand_enabled = variable_demand_placement_enabled();
         let mut preferred_cpu = INVALID_CPU;
-        // A reservation of the woken thread's demand on its last CPU, if `Scheduler::remove`
-        // made one when it blocked (a thread that left its CPU ready has none).
-        let woken_thread_variable_reserved_until = if variable_demand_enabled
-            && woken_state.effective_profile.is_fair()
-            && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
-            && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
-        {
-            woken_state.variable_reservation_until
-        } else {
-            SchedTime::min()
-        };
         let (woken_utilization, woken_variable_utilization) = if woken_state
             .effective_profile
             .is_deadline()
@@ -10661,7 +10449,6 @@ impl ThreadDemand {
                 is_fair: woken_state.effective_profile.is_fair(),
                 variable_demand_enabled,
                 preferred_cpu,
-                woken_thread_variable_reserved_until,
             };
             local_ktrace_instant!(
                 QUEUE,
@@ -10731,7 +10518,6 @@ impl ThreadDemand {
             is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
             variable_demand_enabled,
             preferred_cpu,
-            woken_thread_variable_reserved_until,
         };
         local_ktrace_instant!(
             QUEUE,
@@ -10759,36 +10545,29 @@ impl ThreadDemand {
         // that the expiration of the finish time is compared with the current time
         // here to maximize the accuracy of the prediction of the cached state,
         // which could change in parallel with the overall CPU placement operation.
-        let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
         let woken_thread_demand_likely_cached = power_level_control_enabled
             && cpu_num == self.woken_thread_last_cpu
-            && self.woken_thread_finish_time > now;
-
-        // Likewise for variable demand: when reservations are enabled, a fair thread's demand
-        // stays on its last CPU for one fair period after it blocked, so it is already in that
-        // CPU's total until then. Otherwise variable demand leaves the CPU's total immediately
-        // on block or removal for migration and is never double counted.
-        let woken_thread_variable_demand_likely_reserved = power_level_control_enabled
-            && cpu_num == self.woken_thread_last_cpu
-            && self.woken_thread_variable_reserved_until > now;
+            && self.woken_thread_finish_time
+                > SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
 
         // Return the additional demand that the woken thread would contribute to
         // the given CPU, accounting for demand caching. The demand of the current
         // thread, if contributing to the total demand, is already accounted for on
         // the CPU it is running on.
+        //
+        // Variable demand is not cached when a thread blocks or is removed for
+        // migration (its expected runtime leaves the CPU's total immediately), so it
+        // is never double counted and is added unconditionally.
         let total_utilization = (if !woken_thread_demand_likely_cached {
             self.woken_thread_utilization
         } else {
             SchedUtilization::from_raw(0)
-        }) + (if !woken_thread_variable_demand_likely_reserved {
-            self.woken_thread_variable_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        }) + (if cpu_num != self.current_thread_cpu {
-            self.current_thread_utilization + self.current_thread_variable_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        });
+        }) + self.woken_thread_variable_utilization
+            + (if cpu_num != self.current_thread_cpu {
+                self.current_thread_utilization + self.current_thread_variable_utilization
+            } else {
+                SchedUtilization::from_raw(0)
+            });
 
         core::cmp::min(total_utilization, K_THREAD_UTILIZATION_MAX)
     }
@@ -14380,39 +14159,6 @@ mod tests {
         unittest::expect_eq!(cache.clamp_to_next_finish_time(t(50)).raw_value(), 50);
     }
 
-    /// Verifies `add_evicting_expired` reclaims expired slots and evicts the earliest-expiring entry when full.
-    #[test]
-    fn test_bandwidth_reservation_cache_add_evicting_expired() {
-        let mut cache = BandwidthReservationCache::<4>::new();
-        let t = SchedTime::from_raw;
-        let u = SchedUtilization::from_raw;
-
-        // Four reservations with the same horizon fill the cache.
-        for tid in 1..=4 {
-            unittest::expect_true!(cache.add_evicting_expired(tid, t(0), t(10), u(1)));
-        }
-        unittest::expect_eq!(cache.total_deferred_utilization().raw_value(), 4);
-
-        // A fifth at the same time: nothing has expired, so the earliest-expiring (all equal,
-        // the first) is evicted rather than the new one dropped.
-        unittest::expect_true!(cache.add_evicting_expired(5, t(1), t(11), u(2)));
-        unittest::expect_eq!(cache.total_deferred_utilization().raw_value(), 5);
-        unittest::expect_eq!(cache.remove(1).raw_value(), 0);
-
-        // Once the first entries have expired they are reclaimed before anything is evicted.
-        unittest::expect_true!(cache.add_evicting_expired(6, t(10), t(20), u(3)));
-        unittest::expect_eq!(cache.total_deferred_utilization().raw_value(), 5);
-        unittest::expect_eq!(cache.remove(5).raw_value(), 2);
-        unittest::expect_eq!(cache.remove(6).raw_value(), 3);
-        unittest::expect_eq!(cache.total_deferred_utilization().raw_value(), 0);
-
-        // Re-adding an existing tid replaces its entry.
-        unittest::expect_true!(cache.add_evicting_expired(7, t(20), t(30), u(1)));
-        unittest::expect_true!(cache.add_evicting_expired(7, t(21), t(31), u(4)));
-        unittest::expect_eq!(cache.total_deferred_utilization().raw_value(), 4);
-        unittest::expect_eq!(cache.remove(7).raw_value(), 4);
-    }
-
     /// Verifies `BandwidthReservationCache` mixed add, evict, prune, and remove operations.
     #[test]
     fn test_bandwidth_reservation_cache_mix() {
@@ -14668,7 +14414,6 @@ mod tests {
             is_fair: true,
             variable_demand_enabled,
             preferred_cpu: INVALID_CPU,
-            woken_thread_variable_reserved_until: SchedTime::min(),
         }
     }
 
@@ -14876,22 +14621,6 @@ mod tests {
         let big_busy = candidate(7, 2, sched_us(0), ONE, ONE * 7 / 10 + placed.raw_value());
         unittest::expect_false!(big_busy.is_admissible());
         unittest::expect_true!(little_idle.is_better_than(&big_busy, &demand));
-    }
-
-    /// Verifies a reserved variable demand is not counted again on the thread's last CPU.
-    #[test]
-    fn test_thread_demand_effective_utilization_skips_reserved() {
-        let mut demand = fair_demand(ONE / 4, true);
-        demand.woken_thread_last_cpu = 1;
-        // Reservation far in the future: still reserved on CPU 1, not elsewhere.
-        demand.woken_thread_variable_reserved_until = SchedTime::max();
-        unittest::expect_eq!(demand.get_effective_utilization(1, true).raw_value(), 0);
-        unittest::expect_eq!(demand.get_effective_utilization(2, true).raw_value(), ONE / 4);
-        // Without power level control there are no reservations.
-        unittest::expect_eq!(demand.get_effective_utilization(1, false).raw_value(), ONE / 4);
-        // An expired reservation does not suppress the demand.
-        demand.woken_thread_variable_reserved_until = SchedTime::min();
-        unittest::expect_eq!(demand.get_effective_utilization(1, true).raw_value(), ONE / 4);
     }
 
     /// Verifies a pending demand-driven migration starts the CPU search at its chosen target.
