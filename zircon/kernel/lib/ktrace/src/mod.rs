@@ -70,8 +70,22 @@ impl KTraceState {
 #[unsafe(no_mangle)]
 pub static GLOBAL_KTRACE_STATE: KTraceState = KTraceState::new();
 
+/// The `KTrace` instance owned by the global C++ `KTrace` singleton, or null if it has not been
+/// initialized.
+///
+/// Published by `rust_ktrace_set_active`, which C++ calls only for the global singleton, from
+/// `KTrace::Init` once `rust_ktrace_init` has fully constructed the instance. The singleton is
+/// never destroyed (`KTrace::~KTrace` asserts this), so a published instance is never freed. Test
+/// instances created by `rust_ktrace_init` are never published here.
+///
+/// The store is `Release` and the load in `KTrace::with_instance` is `Acquire`, matching the C++
+/// `KTrace::rust_ktrace_` accesses. That is enough: the non-atomic fields of `KTrace` are written
+/// only by `rust_ktrace_init`, before publication, and the release/acquire pair makes those writes
+/// visible to any reader that sees the pointer. Everything changed after publication (the shared
+/// state and the per-CPU buffer pointers) is atomic and carries its own ordering.
+static ACTIVE_KTRACE: AtomicPtr<KTrace> = AtomicPtr::new(ptr::null_mut());
+
 unsafe extern "C" {
-    fn cpp_ktrace_get_active_instance() -> *mut ffi::c_void;
     #[cfg(ktest)]
     fn cpp_ktrace_get_thread_local_override() -> *mut ffi::c_void;
 }
@@ -739,31 +753,41 @@ impl KTrace {
     /// is guaranteed to remain alive.
     #[inline]
     pub fn with_instance<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
-        // SAFETY: FFI call returns the active KTrace instance pointer (either the global
-        // singleton or a thread-local test override).
-        let ptr = unsafe { cpp_ktrace_get_active_instance() };
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: The pointer returned by `cpp_ktrace_get_active_instance` points to a
-            // valid `KTrace` instance that remains alive for the duration of this call.
-            Some(f(unsafe { &*ptr.cast::<Self>() }))
+        // A thread-local test override takes precedence over the global instance.
+        #[cfg(ktest)]
+        if let Some(ptr) = Self::thread_local_override() {
+            // SAFETY: The pointer set via `cpp_ktrace_set_thread_local_override` points to a
+            // valid `KTrace` instance that remains alive for the duration of this call on the
+            // current thread.
+            return Some(f(unsafe { ptr.as_ref() }));
         }
+        let ptr = NonNull::new(ACTIVE_KTRACE.load(Ordering::Acquire))?;
+        // SAFETY: A non-null `ACTIVE_KTRACE` was published by `rust_ktrace_set_active` with
+        // `Release` after `rust_ktrace_init` finished constructing it, and this `Acquire` load
+        // makes that construction visible. Only the global C++ singleton's instance is published,
+        // and the singleton is never destroyed (the kernel's `__cxa_atexit` discards static
+        // destructors), so the instance outlives this call. `f` only gets a shared reference,
+        // and every field mutated after construction is atomic.
+        Some(f(unsafe { ptr.as_ref() }))
+    }
+
+    /// Returns the current thread's test override instance, if one is set.
+    #[cfg(ktest)]
+    #[inline]
+    fn thread_local_override() -> Option<NonNull<Self>> {
+        // SAFETY: `cpp_ktrace_get_thread_local_override` has no preconditions; it returns null if
+        // there is no current thread or no override.
+        NonNull::new(unsafe { cpp_ktrace_get_thread_local_override() }.cast::<Self>())
     }
 
     #[cfg(ktest)]
     #[inline]
     fn with_override<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
-        // SAFETY: FFI call returns the current thread's test override KTrace pointer, or null.
-        let ptr = unsafe { cpp_ktrace_get_thread_local_override() };
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: The pointer set via `cpp_ktrace_set_thread_local_override` points to a
-            // valid `KTrace` instance that remains alive for the duration of this call on the
-            // current thread.
-            Some(f(unsafe { &*ptr.cast::<Self>() }))
-        }
+        let ptr = Self::thread_local_override()?;
+        // SAFETY: The pointer set via `cpp_ktrace_set_thread_local_override` points to a
+        // valid `KTrace` instance that remains alive for the duration of this call on the
+        // current thread.
+        Some(f(unsafe { ptr.as_ref() }))
     }
 
     /// Returns true if the given category is enabled in the active KTrace state.
@@ -1232,6 +1256,19 @@ pub unsafe extern "C" fn rust_ktrace_free(ktrace_ptr: *mut ffi::c_void) {
         // SAFETY: ktrace_ptr was allocated with Box::into_raw.
         let _ = unsafe { Box::from_raw(ktrace_ptr.cast::<KTrace>()) };
     }
+}
+
+/// Publishes `ktrace_ptr` as the instance returned by `KTrace::with_instance`.
+///
+/// # Safety
+///
+/// `ktrace_ptr` must be a pointer returned by `rust_ktrace_init` for the global C++ `KTrace`
+/// singleton, and that instance must never be freed: `KTrace::with_instance` may observe it at
+/// any time after this call, and there is no way to unpublish it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_ktrace_set_active(ktrace_ptr: *mut ffi::c_void) {
+    // `Release` pairs with the `Acquire` load in `KTrace::with_instance`; see `ACTIVE_KTRACE`.
+    ACTIVE_KTRACE.store(ktrace_ptr.cast::<KTrace>(), Ordering::Release);
 }
 
 /// KTrace tests
