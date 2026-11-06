@@ -37,15 +37,40 @@ kernel_bindgen_crate("guest-bindings") {
 
   notice_year = 2026
 
-  # Layout contract only: the C++ `VpidAllocator` is an opaque facade over the
-  # Rust `VpidAllocator`, so only its size and alignment are taken from C++.
-  type_allowlist = [ "VpidAllocator" ]
-  opaque_types = [ "VpidAllocator" ]
+  # Layout contract only: the Rust `Guest` and `VmxPage` assert their size,
+  # alignment and field offsets against the C++ `Guest` and `VmxPage`. The
+  # remaining field types are opaque C++ facades over Rust types, so only their
+  # sizes and alignments are taken from C++.
+  type_allowlist = [
+    "Guest",
+    "VmxPage",
+    "VpidAllocator",
+    "hypervisor::Page",
+    "hypervisor::GuestPhysicalAspace",
+    "hypervisor::TrapMap",
+    "vm_page",
+  ]
+  opaque_types = [
+    "VpidAllocator",
+    "hypervisor::GuestPhysicalAspace",
+    "hypervisor::TrapMap",
+    "vm_page",
+  ]
+
+  # bindgen still emits nested types of allowlisted opaque classes.
+  type_blocklist = [
+    "hypervisor::TrapMap_LockType",
+    "vm_page_.*",
+  ]
   function_blocklist = [ ".*" ]
   var_allowlist = [ "Guest_kMaxGuestVcpus" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [ "#![no_std]" ]
+  raw_lines = [
+    "#![no_std]",
+    "pub use zx_types::zx_paddr_t;",
+  ]
 }
 
 kernel_rust_mod("hypervisor-rs") {
