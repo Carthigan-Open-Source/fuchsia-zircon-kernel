@@ -67,13 +67,16 @@ TEST_F(DeviceEnumerationTest, Nuc11TNBv5Test) {
   }
 
   static const char* kNodeMonikers[] = {
-      "PC00.pci-root.bus.00_02_0.00_02_0.intel-gpu-core",
+      // keep-sorted start case=no sticky_prefixes=#ifdef group_prefixes=#endif by_regex=".*"
+      "acpi._SB_.PC00.LPCB.RTC_.pt.RTC_-composite-spec.rtc",
       "PC00.pci-root.bus.00_02_0.00_02_0.intel-display-controller.display-coordinator",
+      "PC00.pci-root.bus.00_02_0.00_02_0.intel-gpu-core",
       "PC00.pci-root.bus.00_14_0.00_14_0.xhci.usb-bus",
-      "PC00.pci-root.bus.00_17_0.00_17_0.ahci",
 #ifdef include_packaged_drivers
       "PC00.pci-root.bus.00_14_3.00_14_3.iwlwifi-wlanphy",
 #endif
+      "PC00.pci-root.bus.00_17_0.00_17_0.ahci",
+      // keep-sorted end
   };
   VerifyNodes(kNodeMonikers);
 }
