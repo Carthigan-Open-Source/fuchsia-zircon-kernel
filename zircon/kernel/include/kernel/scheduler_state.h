@@ -690,6 +690,10 @@ class SchedulerState {
   // mirrored here only to keep the layout in sync.
   bool demand_migration_pending_{false};
   uint8_t demand_migration_target_{0};
+  // Variable demand reservation record. Owned and documented by the Rust scheduler
+  // (SchedulerState::variable_reservation_cpu); mirrored here only to keep the
+  // layout in sync.
+  uint8_t variable_reservation_cpu_{0xff};
 
   BaseProfile base_profile_;
   InheritedProfileValues inherited_profile_values_;
@@ -748,13 +752,17 @@ class SchedulerState {
   // (SchedulerState::demand_migration_next_eval_time); mirrored here only to
   // keep the layout in sync.
   SchedTime demand_migration_next_eval_time_{0};
+  // Variable demand reservation record. Owned and documented by the Rust scheduler
+  // (SchedulerState::variable_reservation_until); mirrored here only to keep the
+  // layout in sync.
+  SchedTime variable_reservation_until_{0};
   static void AssertLayout() {
     static_assert(sizeof(SubtreeInvariants) == 16);
     static_assert(alignof(SubtreeInvariants) == 8);
     static_assert(offsetof(SubtreeInvariants, min_finish_time) == 0);
     static_assert(offsetof(SubtreeInvariants, min_weight) == 8);
 
-    static_assert(sizeof(SchedulerState) == 232);
+    static_assert(sizeof(SchedulerState) == 240);
     static_assert(alignof(SchedulerState) == 8);
     static_assert(offsetof(SchedulerState, start_time_) == 0);
     static_assert(offsetof(SchedulerState, finish_time_) == 8);
@@ -763,6 +771,7 @@ class SchedulerState {
     static_assert(offsetof(SchedulerState, state_) == 40);
     static_assert(offsetof(SchedulerState, demand_migration_pending_) == 41);
     static_assert(offsetof(SchedulerState, demand_migration_target_) == 42);
+    static_assert(offsetof(SchedulerState, variable_reservation_cpu_) == 43);
     static_assert(offsetof(SchedulerState, base_profile_) == 48);
     static_assert(offsetof(SchedulerState, inherited_profile_values_) == 80);
     static_assert(offsetof(SchedulerState, effective_profile_) == 112);
@@ -779,6 +788,7 @@ class SchedulerState {
     static_assert(offsetof(SchedulerState, hard_affinity_) == 216);
     static_assert(offsetof(SchedulerState, soft_affinity_) == 220);
     static_assert(offsetof(SchedulerState, demand_migration_next_eval_time_) == 224);
+    static_assert(offsetof(SchedulerState, variable_reservation_until_) == 232);
   }
 };
 
