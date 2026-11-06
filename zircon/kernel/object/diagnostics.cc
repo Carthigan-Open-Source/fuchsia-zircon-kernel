@@ -741,18 +741,6 @@ void DumpVmObjectCowTree(zx_koid_t id) {
   });
 }
 
-void KillProcess(zx_koid_t id) {
-  // search the process list and send a kill if found
-  auto pd = ProcessDispatcher::LookupProcessById(id);
-  if (!pd) {
-    printf("process not found!\n");
-    return;
-  }
-  // if found, outside of the lock hit it with kill
-  printf("killing process %" PRIu64 "\n", id);
-  pd->Kill(ZX_TASK_RETCODE_SYSCALL_KILL);
-}
-
 // Counts memory usage under a VmAspace.
 class VmCounter final : public VmEnumerator {
  public:
@@ -878,9 +866,6 @@ FFI_ALWAYS_INLINE void cpp_dump_process_vm_objects(zx_koid_t id, char format_uni
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_vm_object_cow_tree(zx_koid_t id) { DumpVmObjectCowTree(id); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_kill_process(zx_koid_t id) { KillProcess(id); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_process_address_space(zx_koid_t id) { DumpProcessAddressSpace(id); }

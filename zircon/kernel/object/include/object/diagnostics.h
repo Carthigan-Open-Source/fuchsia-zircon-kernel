@@ -21,7 +21,6 @@ void cpp_dump_orphaned_slices(char format_unit);
 void cpp_dump_orphaned_mapped_vmos(char format_unit);
 void cpp_dump_process_vm_objects(zx_koid_t id, char format_unit);
 void cpp_dump_vm_object_cow_tree(zx_koid_t id);
-void cpp_kill_process(zx_koid_t id);
 void cpp_dump_process_address_space(zx_koid_t id);
 void cpp_dump_process_memory_usage(const char* prefix, size_t min_bytes);
 void cpp_dump_handles_for_koid(zx_koid_t id);

@@ -31,7 +31,7 @@ use super::diagnostics_ffi::{
     dump_all_peer_dispatchers, dump_all_vm_objects, dump_handles_for_koid,
     dump_orphaned_mapped_vmos, dump_orphaned_slices, dump_peer_dispatchers_by_koid,
     dump_process_address_space, dump_process_handles, dump_process_memory_usage,
-    dump_process_vm_objects, dump_vm_object_cow_tree, kill_process,
+    dump_process_vm_objects, dump_vm_object_cow_tree,
 };
 #[cfg(console_enabled)]
 use super::handle::HandleTableArena;
@@ -69,7 +69,8 @@ use zx_types::{
     ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
     ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
     ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
-    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, zx_koid_t,
+    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_TASK_RETCODE_SYSCALL_KILL,
+    zx_koid_t,
 };
 
 /// Abstraction around writing `zx_info_vmo_t`s to user space. As there are multiple versions of the
@@ -673,6 +674,19 @@ fn dump_job_policies_by_koid(id: zx_koid_t) {
         dump_job_policies(job);
     });
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+#[cfg(console_enabled)]
+fn kill_process(id: zx_koid_t) {
+    // search the process list and send a kill if found
+    let pd = ProcessDispatcher::lookup_process_by_id(id);
+    let Some(pd) = pd else {
+        kprintln!("process not found!");
+        return;
+    };
+    // if found, outside of the lock hit it with kill
+    kprintln!("killing process {:u}", id);
+    pd.kill(ZX_TASK_RETCODE_SYSCALL_KILL);
 }
 
 #[cfg(console_enabled)]

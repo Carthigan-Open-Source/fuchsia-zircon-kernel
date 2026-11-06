@@ -16,7 +16,6 @@ unsafe extern "C" {
     fn cpp_dump_orphaned_mapped_vmos(format_unit: c_char);
     fn cpp_dump_process_vm_objects(id: zx_koid_t, format_unit: c_char);
     fn cpp_dump_vm_object_cow_tree(id: zx_koid_t);
-    fn cpp_kill_process(id: zx_koid_t);
     fn cpp_dump_process_address_space(id: zx_koid_t);
     fn cpp_dump_process_memory_usage(prefix: *const c_char, min_bytes: usize);
     fn cpp_dump_handles_for_koid(id: zx_koid_t);
@@ -69,12 +68,6 @@ pub(super) fn dump_process_vm_objects(id: zx_koid_t, format_unit: c_char) {
 pub(super) fn dump_vm_object_cow_tree(id: zx_koid_t) {
     // SAFETY: Takes only a scalar koid and synchronizes VMO/COW-tree access internally.
     unsafe { cpp_dump_vm_object_cow_tree(id) };
-}
-
-/// Sends a kill signal to the process with koid `id` if found.
-pub(super) fn kill_process(id: zx_koid_t) {
-    // SAFETY: Takes only a scalar koid and synchronizes process lookup internally.
-    unsafe { cpp_kill_process(id) };
 }
 
 /// Dumps the address space of the process with koid `id`.

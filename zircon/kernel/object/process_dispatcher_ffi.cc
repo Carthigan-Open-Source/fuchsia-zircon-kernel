@@ -303,4 +303,10 @@ FFI_ALWAYS_INLINE uintptr_t cpp_process_dispatcher_vdso_code_address(ProcessDisp
   return process->vdso_code_address();
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE ProcessDispatcher* cpp_process_dispatcher_lookup_process_by_id(zx_koid_t koid) {
+  fbl::RefPtr<ProcessDispatcher> process = ProcessDispatcher::LookupProcessById(koid);
+  return fbl::ExportToRawPtr(&process);
+}
+
 }  // extern "C"

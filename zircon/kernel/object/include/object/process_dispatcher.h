@@ -100,6 +100,7 @@ bool cpp_shareable_process_state_increment_share_count(ShareableProcessState* st
 void cpp_shareable_process_state_decrement_share_count(ShareableProcessState* state);
 const HandleTable* cpp_shareable_process_state_handle_table(ShareableProcessState* state);
 uintptr_t cpp_process_dispatcher_vdso_code_address(ProcessDispatcher* process);
+ProcessDispatcher* cpp_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
 
 }  // extern "C"
 

@@ -24,13 +24,13 @@ use super::process_dispatcher_ffi::{
     cpp_process_dispatcher_get_threads, cpp_process_dispatcher_get_timer_slack_policy,
     cpp_process_dispatcher_handle_table, cpp_process_dispatcher_is_current,
     cpp_process_dispatcher_job, cpp_process_dispatcher_kill,
-    cpp_process_dispatcher_lookup_thread_by_id, cpp_process_dispatcher_normal_aspace,
-    cpp_process_dispatcher_restricted_aspace, cpp_process_dispatcher_resume,
-    cpp_process_dispatcher_set_critical_to_job, cpp_process_dispatcher_set_debug_addr,
-    cpp_process_dispatcher_set_dyn_break_on_load, cpp_process_dispatcher_shareable_state,
-    cpp_process_dispatcher_state, cpp_process_dispatcher_suspend,
-    cpp_process_dispatcher_vdso_code_address, cpp_process_remove_thread,
-    cpp_shareable_process_state_aspace,
+    cpp_process_dispatcher_lookup_process_by_id, cpp_process_dispatcher_lookup_thread_by_id,
+    cpp_process_dispatcher_normal_aspace, cpp_process_dispatcher_restricted_aspace,
+    cpp_process_dispatcher_resume, cpp_process_dispatcher_set_critical_to_job,
+    cpp_process_dispatcher_set_debug_addr, cpp_process_dispatcher_set_dyn_break_on_load,
+    cpp_process_dispatcher_shareable_state, cpp_process_dispatcher_state,
+    cpp_process_dispatcher_suspend, cpp_process_dispatcher_vdso_code_address,
+    cpp_process_remove_thread, cpp_shareable_process_state_aspace,
 };
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
@@ -733,6 +733,23 @@ impl ProcessDispatcher {
             );
         }
         counts
+    }
+
+    /// Look up a process given its koid.
+    ///
+    /// Returns `None` if not found.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before root job initialization or from a context where acquiring
+    /// `CriticalMutex` is not permitted (such as IRQ context).
+    pub fn lookup_process_by_id(koid: zx_koid_t) -> Option<fbl::RefPtr<Self>> {
+        // SAFETY: `koid` is a scalar value and the C++ implementation synchronizes the job tree
+        // walk internally. Calling this before root job initialization or from an invalid/IRQ
+        // thread context triggers a kernel assert/panic rather than undefined behavior.
+        let ptr = unsafe { cpp_process_dispatcher_lookup_process_by_id(koid) };
+        // SAFETY: `ptr` is exported via `fbl::ExportToRawPtr` with an acquired refcount, or null.
+        unsafe { fbl::RefPtr::try_from_raw(ptr) }
     }
 }
 

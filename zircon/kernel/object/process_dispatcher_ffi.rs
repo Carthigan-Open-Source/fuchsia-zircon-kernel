@@ -24,6 +24,17 @@ unsafe extern "C" {
     /// The caller must only call this when executing within a valid thread context.
     pub(crate) fn cpp_process_dispatcher_current() -> *mut ProcessDispatcher;
 
+    /// Looks up a process given its koid, returning an exported `RefPtr<ProcessDispatcher>` raw
+    /// pointer (or null if not found).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before root job initialization or from a context where acquiring
+    /// `CriticalMutex` is not permitted (such as IRQ context).
+    pub(crate) fn cpp_process_dispatcher_lookup_process_by_id(
+        koid: zx_koid_t,
+    ) -> *mut ProcessDispatcher;
+
     /// Checks if the given ProcessDispatcher is the current process.
     ///
     /// # Safety
