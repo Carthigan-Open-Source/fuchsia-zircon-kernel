@@ -132,9 +132,6 @@ VmAspace* cpp_thread_active_aspace(Thread* thread);
 void cpp_thread_process_pending_signals(void* frame);
 VmAspace* cpp_thread_current_active_aspace();
 
-void cpp_thread_current_memory_allocation_state_enable();
-void cpp_thread_current_memory_allocation_state_disable();
-bool cpp_thread_current_memory_allocation_state_is_enabled();
 void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
                                                 uint32_t policy_exception_data);
 
@@ -165,6 +162,15 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_create_with_profile(
     const SchedulerState::BaseProfile* profile) {
   DEBUG_ASSERT(profile != nullptr);
   return Thread::Create(ktl::string_view{name_ptr, name_len}, entry, arg, *profile);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr, size_t name_len,
+                                                thread_start_routine entry, void* arg,
+                                                const SchedulerState::BaseProfile* profile,
+                                                thread_trampoline_routine alt_trampoline) {
+  return Thread::CreateEtc(t, ktl::string_view{name_ptr, name_len}, entry, arg, *profile,
+                           alt_trampoline);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -364,21 +370,6 @@ FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_memory_allocation_state_enable() {
-  Thread::Current::memory_allocation_state().Enable();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_memory_allocation_state_disable() {
-  Thread::Current::memory_allocation_state().Disable();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_thread_current_memory_allocation_state_is_enabled() {
-  return Thread::Current::memory_allocation_state().IsEnabled();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
                                                                   uint32_t policy_exception_data) {
   Thread::Current::SignalPolicyException(policy_exception_code, policy_exception_data);
@@ -483,6 +474,11 @@ FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace(Backtrace* out_bt) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace* out_bt) {
+  Thread::Current::GetBacktrace(fp, *out_bt);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full) { thread->Dump(full); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -536,6 +532,28 @@ FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach_and_resume(Thread* thread) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx) {
+  thread->SetMigrateFn([ctx](Thread* t, Thread::MigrateStage stage) {
+    rust_thread_invoke_migrate_fn(ctx, t, stage);
+  });
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread) {
+  thread->SetMigrateFn(nullptr);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx) {
+  thread->SetContextSwitchFn([ctx]() { rust_thread_invoke_context_switch_fn(ctx); });
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread) {
+  thread->SetContextSwitchFn(nullptr);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_init(void* storage) {
   new (storage) ThreadRuntimeStats();
 }
@@ -544,6 +562,12 @@ FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_init(void* storage) {
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update(void* storage, thread_state new_state) {
   DEBUG_ASSERT(arch_ints_disabled());
   static_cast<ThreadRuntimeStats*>(storage)->Update(new_state, ThreadRuntimeStats::NoIrqSave);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update_irq_save(void* storage,
+                                                                thread_state new_state) {
+  static_cast<ThreadRuntimeStats*>(storage)->Update(new_state, ThreadRuntimeStats::IrqSave);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -566,8 +590,27 @@ FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated(
   out_stats->Initialize(stats);
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_read(
+    const void* storage, ffi::Uninitialized<ThreadRuntimeStats::ReadResult>* out_result) {
+  out_result->Initialize(static_cast<const ThreadRuntimeStats*>(storage)->Read());
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated_ticks(
+    const void* storage, ffi::Uninitialized<TaskRuntimeStats>* out_stats) {
+  out_stats->Initialize(
+      static_cast<const ThreadRuntimeStats*>(storage)->GetCompensatedTaskRuntimeStats());
+}
+
 static_assert(sizeof(ThreadRuntimeStats) == kThreadRuntimeStatsStorageSize);
 static_assert(alignof(ThreadRuntimeStats) == kThreadRuntimeStatsStorageAlign);
+static_assert(sizeof(TaskRuntimeStats) == 32);
+static_assert(alignof(TaskRuntimeStats) == 8);
+static_assert(sizeof(ThreadRuntimeStats::ThreadStats) == 32);
+static_assert(alignof(ThreadRuntimeStats::ThreadStats) == 8);
+static_assert(sizeof(ThreadRuntimeStats::ReadResult) == 40);
+static_assert(alignof(ThreadRuntimeStats::ReadResult) == 8);
 // The Rust ThreadRuntimeStatsStorage that holds this object has no drop hook, so nothing ever
 // runs a destructor on it.
 static_assert(ktl::is_trivially_destructible_v<ThreadRuntimeStats>);

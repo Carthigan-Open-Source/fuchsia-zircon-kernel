@@ -12592,6 +12592,23 @@ impl Scheduler {
     ///
     /// # Safety
     ///
+    /// The caller must ensure that the current CPU's `Scheduler` is initialized, interrupts are
+    /// disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is held
+    /// (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
+    pub unsafe fn migrate_unpinned_threads_curr_cpu() {
+        // SAFETY: The caller guarantees the current CPU's `Scheduler` is initialized, interrupts
+        // are disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is
+        // held.
+        unsafe {
+            let sched = cpp_scheduler_get(crate::arch_rs::curr_cpu_num());
+            Self::migrate_unpinned_threads(sched);
+        }
+    }
+
+    /// Migrates any threads that can run on other CPUs off of the current CPU.
+    ///
+    /// # Safety
+    ///
     /// The caller must ensure that:
     ///
     /// - `this` points to the current CPU's initialized `Scheduler`

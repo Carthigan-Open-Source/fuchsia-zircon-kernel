@@ -17,6 +17,7 @@
 #include <arch/exception.h>
 #include <fbl/macros.h>
 #include <kernel/ffi.h>
+#include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 
 // A thread's lock, held with interrupts disabled for the life of the object: the
@@ -64,6 +65,7 @@ FFI_ALWAYS_INLINE void cpp_thread_set_memory_stall_state_inactive(Thread* thread
 FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) __NO_RETURN;
 FFI_ALWAYS_INLINE void cpp_thread_current_kill();
 FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace(Backtrace* out_bt);
+FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full);
 FFI_ALWAYS_INLINE zx_duration_mono_t cpp_thread_runtime(const Thread* thread);
@@ -72,16 +74,32 @@ FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach_and_resume(Thread* thread);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_soft_cpu_affinity(const Thread* thread);
 FFI_ALWAYS_INLINE cpu_num_t cpp_thread_last_cpu(const Thread* thread);
+void rust_thread_invoke_migrate_fn(void* ctx, Thread* thread, Thread::MigrateStage stage);
+FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx);
+FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread);
+void rust_thread_invoke_context_switch_fn(void* ctx);
+FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx);
+FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread);
+FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr, size_t name_len,
+                                                thread_start_routine entry, void* arg,
+                                                const SchedulerState::BaseProfile* profile,
+                                                thread_trampoline_routine alt_trampoline);
 
 // Accessors for a ThreadRuntimeStats held in Rust-owned opaque storage (ThreadDispatcherState).
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_init(void* storage);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update(void* storage, thread_state new_state);
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update_irq_save(void* storage,
+                                                                thread_state new_state);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_page_fault_ticks(
     void* storage, zx_duration_mono_ticks_t ticks);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
     void* storage, zx_duration_mono_ticks_t ticks);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated(
     void* storage, ffi::Uninitialized<zx_info_task_runtime_t>* out_stats);
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_read(
+    const void* storage, ffi::Uninitialized<ThreadRuntimeStats::ReadResult>* out_result);
+FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated_ticks(
+    const void* storage, ffi::Uninitialized<TaskRuntimeStats>* out_stats);
 
 FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_init(ffi::Uninitialized<ScopedMemoryStall>* storage);
 FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_destroy(ScopedMemoryStall* stall);

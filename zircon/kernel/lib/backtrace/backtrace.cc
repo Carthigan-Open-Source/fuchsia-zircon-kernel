@@ -48,4 +48,7 @@ FFI_ALWAYS_INLINE const vaddr_t* cpp_backtrace_data(const Backtrace* bt) { retur
 
 FFI_ALWAYS_INLINE size_t cpp_backtrace_size(const Backtrace* bt) { return bt->size(); }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_backtrace_reset(Backtrace* bt) { bt->reset(); }
+
 }  // extern "C"

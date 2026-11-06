@@ -71,6 +71,15 @@ unsafe extern "C" {
         arg: *mut c_void,
         profile: *const SchedulerStateBaseProfile,
     ) -> *mut Thread;
+    fn cpp_thread_create_etc(
+        t: *mut Thread,
+        name_ptr: *const c_char,
+        name_len: usize,
+        entry: Option<extern "C" fn(*mut c_void) -> i32>,
+        arg: *mut c_void,
+        profile: *const SchedulerStateBaseProfile,
+        alt_trampoline: Option<unsafe extern "C" fn() -> !>,
+    ) -> *mut Thread;
     fn cpp_thread_set_base_profile(thread: *mut Thread, profile: *const SchedulerStateBaseProfile);
     fn cpp_thread_resume(thread: *mut Thread);
     fn cpp_thread_detach(thread: *mut Thread) -> zx_status_t;
@@ -124,9 +133,6 @@ unsafe extern "C" {
     fn cpp_thread_current_restricted_state() -> *mut RestrictedState;
     fn cpp_thread_current_set_restricted_state(raw_rs: *mut RestrictedState);
     fn cpp_thread_current_check_for_restricted_kick() -> bool;
-    fn cpp_thread_current_memory_allocation_state_enable();
-    fn cpp_thread_current_memory_allocation_state_disable();
-    fn cpp_thread_current_memory_allocation_state_is_enabled() -> bool;
     fn cpp_thread_current_signal_policy_exception(
         policy_exception_code: u32,
         policy_exception_data: u32,
@@ -146,6 +152,7 @@ unsafe extern "C" {
     fn cpp_thread_id_to_thread_slow(tid: zx_koid_t) -> *mut Thread;
     fn cpp_thread_get_backtrace(thread: *mut Thread, out_bt: *mut Backtrace);
     fn cpp_thread_current_get_backtrace(out_bt: *mut Backtrace);
+    fn cpp_thread_current_get_backtrace_with_fp(fp: usize, out_bt: *mut Backtrace);
     fn cpp_thread_dump(thread: *const Thread, full: bool);
     fn cpp_thread_runtime(thread: *const Thread) -> DurationMono;
     fn cpp_thread_dump_tid(tid: zx_koid_t, full: bool);
@@ -153,6 +160,22 @@ unsafe extern "C" {
     fn cpp_thread_dump_all(match_owner: *const c_char, full: bool);
     fn cpp_thread_dump_all_during_panic(match_owner: *const c_char, full: bool);
     fn cpp_thread_current_reschedule();
+    fn cpp_thread_set_migrate_fn(thread: *mut Thread, ctx: *mut c_void);
+    fn cpp_thread_clear_migrate_fn(thread: *mut Thread);
+    fn cpp_thread_set_context_switch_fn(thread: *mut Thread, ctx: *mut c_void);
+    fn cpp_thread_clear_context_switch_fn(thread: *mut Thread);
+    fn cpp_thread_runtime_stats_init(storage: *mut c_void);
+    fn cpp_thread_runtime_stats_update_irq_save(storage: *mut c_void, new_state: ThreadStateKind);
+    fn cpp_thread_runtime_stats_add_page_fault_ticks(storage: *mut c_void, ticks: i64);
+    fn cpp_thread_runtime_stats_add_lock_contention_ticks(storage: *mut c_void, ticks: i64);
+    fn cpp_thread_runtime_stats_read(
+        storage: *const c_void,
+        out_result: *mut core::mem::MaybeUninit<ReadResult>,
+    );
+    fn cpp_thread_runtime_stats_get_compensated_ticks(
+        storage: *const c_void,
+        out_stats: *mut core::mem::MaybeUninit<TaskRuntimeStats>,
+    );
     fn cpp_scoped_memory_stall_init(storage: *mut core::mem::MaybeUninit<CppScopedMemoryStall>);
     fn cpp_scoped_memory_stall_destroy(stall: *mut CppScopedMemoryStall);
     fn cpp_scoped_thread_exception_context_init(
@@ -173,6 +196,268 @@ unsafe extern "C" {
         vmo_paged_raw: *mut crate::vm::vm_object_paged::VmObjectPaged,
         offset: u64,
     ) -> zx_status_t;
+}
+
+/// Stage at which a migration function may be executed (`Thread::MigrateStage`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrateStage {
+    /// Before the thread has migrated between CPUs. Called from the old CPU.
+    Save = 0,
+    /// After the thread has migrated between CPUs. Called from the new CPU.
+    Restore = 1,
+    /// The thread is exiting. May be called from any CPU.
+    Exiting = 2,
+}
+
+type MigrateTrampoline =
+    unsafe extern "C" fn(ctx: *mut c_void, thread: *mut Thread, stage: MigrateStage);
+
+/// Inline/stack-allocated migration callback storage passed to [`ThreadPtr::set_migrate_fn`].
+#[repr(C)]
+pub struct MigrateFn<F> {
+    invoke: MigrateTrampoline,
+    f: F,
+}
+
+impl<F: FnMut(&Thread, MigrateStage) + Send> MigrateFn<F> {
+    /// Wraps `f` in a [`MigrateFn`] suitable for passing to [`ThreadPtr::set_migrate_fn`].
+    pub const fn new(f: F) -> Self {
+        /// # Safety
+        ///
+        /// `ctx` must point to a valid, exclusively accessed `MigrateFn<F>`, and `thread` must
+        /// point to a valid `Thread`.
+        unsafe extern "C" fn trampoline<F: FnMut(&Thread, MigrateStage)>(
+            ctx: *mut c_void,
+            thread: *mut Thread,
+            stage: MigrateStage,
+        ) {
+            // SAFETY: `ctx` points to a valid `MigrateFn<F>` with exclusive access under the
+            // thread lock, and `thread` points to a valid `Thread`.
+            unsafe {
+                let wrapper = &mut *ctx.cast::<MigrateFn<F>>();
+                (wrapper.f)(&*thread, stage);
+            }
+        }
+
+        Self { invoke: trampoline::<F>, f }
+    }
+}
+
+/// Invokes a type-erased [`MigrateFn`] from C++ `Thread::MigrateFn`.
+///
+/// # Safety
+///
+/// `ctx` must point to a valid [`MigrateFn`] whose first field is a `MigrateTrampoline`, and
+/// `thread` must point to a valid [`Thread`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_invoke_migrate_fn(
+    ctx: *mut c_void,
+    thread: *mut Thread,
+    stage: MigrateStage,
+) {
+    // SAFETY: `MigrateFn<F>` is `#[repr(C)]` with `invoke: MigrateTrampoline` at offset 0, and
+    // the caller guarantees `ctx` and `thread` are valid.
+    unsafe {
+        let invoke = *ctx.cast::<MigrateTrampoline>();
+        invoke(ctx, thread, stage);
+    }
+}
+
+/// Trait for migration callbacks accepted by [`ThreadPtr::set_migrate_fn`].
+pub trait IntoMigrateFn {
+    /// Converts `self` into an optional raw context pointer for `cpp_thread_set_migrate_fn`.
+    fn into_migrate_ctx(self) -> Option<*mut c_void>;
+}
+
+impl<F: FnMut(&Thread, MigrateStage) + Send> IntoMigrateFn for &mut MigrateFn<F> {
+    #[inline]
+    fn into_migrate_ctx(self) -> Option<*mut c_void> {
+        Some(core::ptr::from_mut(self).cast())
+    }
+}
+
+impl<F: FnMut(&Thread, MigrateStage) + Send> IntoMigrateFn for Option<&mut MigrateFn<F>> {
+    #[inline]
+    fn into_migrate_ctx(self) -> Option<*mut c_void> {
+        self.map(|m| core::ptr::from_mut(m).cast())
+    }
+}
+
+type ContextSwitchTrampoline = unsafe extern "C" fn(ctx: *mut c_void);
+
+/// Inline/stack-allocated context-switch callback storage passed to
+/// [`ThreadPtr::set_context_switch_fn`].
+#[repr(C)]
+pub struct ContextSwitchFn<F> {
+    invoke: ContextSwitchTrampoline,
+    f: F,
+}
+
+impl<F: FnMut() + Send> ContextSwitchFn<F> {
+    /// Wraps `f` in a [`ContextSwitchFn`] suitable for passing to
+    /// [`ThreadPtr::set_context_switch_fn`].
+    pub const fn new(f: F) -> Self {
+        /// # Safety
+        ///
+        /// `ctx` must point to a valid, exclusively accessed `ContextSwitchFn<F>`.
+        unsafe extern "C" fn trampoline<F: FnMut()>(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to a valid `ContextSwitchFn<F>` with exclusive access under
+            // the thread lock.
+            unsafe {
+                let wrapper = &mut *ctx.cast::<ContextSwitchFn<F>>();
+                (wrapper.f)();
+            }
+        }
+
+        Self { invoke: trampoline::<F>, f }
+    }
+}
+
+/// Invokes a type-erased [`ContextSwitchFn`] from C++ `Thread::ContextSwitchFn`.
+///
+/// # Safety
+///
+/// `ctx` must point to a valid [`ContextSwitchFn`] whose first field is a
+/// `ContextSwitchTrampoline`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_invoke_context_switch_fn(ctx: *mut c_void) {
+    // SAFETY: `ContextSwitchFn<F>` is `#[repr(C)]` with `invoke: ContextSwitchTrampoline` at
+    // offset 0, and the caller guarantees `ctx` is valid.
+    unsafe {
+        let invoke = *ctx.cast::<ContextSwitchTrampoline>();
+        invoke(ctx);
+    }
+}
+
+/// Trait for context-switch callbacks accepted by [`ThreadPtr::set_context_switch_fn`].
+pub trait IntoContextSwitchFn {
+    /// Converts `self` into an optional raw context pointer for
+    /// `cpp_thread_set_context_switch_fn`.
+    fn into_context_switch_ctx(self) -> Option<*mut c_void>;
+}
+
+impl<F: FnMut() + Send> IntoContextSwitchFn for &mut ContextSwitchFn<F> {
+    #[inline]
+    fn into_context_switch_ctx(self) -> Option<*mut c_void> {
+        Some(core::ptr::from_mut(self).cast())
+    }
+}
+
+impl<F: FnMut() + Send> IntoContextSwitchFn for Option<&mut ContextSwitchFn<F>> {
+    #[inline]
+    fn into_context_switch_ctx(self) -> Option<*mut c_void> {
+        self.map(|c| core::ptr::from_mut(c).cast())
+    }
+}
+
+/// Aggregate runtime statistics (in ticks) for a task (`TaskRuntimeStats`).
+///
+/// Not safe for concurrent use by multiple threads.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TaskRuntimeStats {
+    /// The total duration (in ticks) spent running on a CPU.
+    pub cpu_ticks: i64,
+    /// The total duration (in ticks) spent ready to run (queued).
+    pub queue_ticks: i64,
+    /// The total duration (in ticks) spent handling page faults.
+    pub page_fault_ticks: i64,
+    /// The total duration (in ticks) spent contended on kernel locks.
+    pub lock_contention_ticks: i64,
+}
+
+zr::static_assert_size_and_align!(TaskRuntimeStats, 32, 8);
+
+/// Sequence-locked per-thread scheduling state snapshot (`ThreadRuntimeStats::ThreadStats`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadStats {
+    /// Accumulated ticks spent in `ThreadStateKind::Running`.
+    pub total_running_ticks: i64,
+    /// Accumulated ticks spent in `ThreadStateKind::Ready`.
+    pub total_ready_ticks: i64,
+    /// Timestamp (in ticks) when the thread entered `current_state`.
+    pub state_change_ticks: i64,
+    /// Current scheduling state of the thread.
+    pub current_state: ThreadStateKind,
+}
+
+zr::static_assert_size_and_align!(ThreadStats, 32, 8);
+
+/// Coherent snapshot returned by [`ThreadRuntimeStats::read`] (`ThreadRuntimeStats::ReadResult`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadResult {
+    /// Snapshot of the thread's runtime state.
+    pub stats: ThreadStats,
+    /// Synchronized monotonic ticks sampled inside the seqlock read transaction.
+    pub now: i64,
+}
+
+zr::static_assert_size_and_align!(ReadResult, 40, 8);
+
+zr::define_opaque_storage_ffi! {
+    /// Per-thread runtime stats wrapper (`ThreadRuntimeStats`).
+    pub struct ThreadRuntimeStats(
+        object_constants_rs::kThreadRuntimeStatsStorageSize,
+        object_constants_rs::kThreadRuntimeStatsStorageAlign,
+        8,
+        cpp_thread_runtime_stats_init,
+    );
+}
+
+impl ThreadRuntimeStats {
+    /// Returns an in-place pin-initializer for a default `ThreadRuntimeStats`.
+    pub fn new() -> impl pin_init::PinInit<Self> {
+        // SAFETY: `PinInit` guarantees the destination slot is valid and properly aligned for
+        // `ThreadRuntimeStats`.
+        unsafe { Self::init() }
+    }
+
+    /// Updates the thread state with `IrqSave` seqlock synchronization.
+    pub fn update_irq_save(&self, new_state: ThreadStateKind) {
+        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
+        unsafe { cpp_thread_runtime_stats_update_irq_save(self.as_void_ptr(), new_state) };
+    }
+
+    /// Adds `delta` page fault ticks.
+    pub fn add_page_fault_ticks(&self, delta: i64) {
+        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
+        unsafe { cpp_thread_runtime_stats_add_page_fault_ticks(self.as_void_ptr(), delta) };
+    }
+
+    /// Adds `delta` lock contention ticks.
+    pub fn add_lock_contention_ticks(&self, delta: i64) {
+        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
+        unsafe { cpp_thread_runtime_stats_add_lock_contention_ticks(self.as_void_ptr(), delta) };
+    }
+
+    /// Returns a coherent snapshot of the `ThreadStats` state.
+    pub fn read(&self) -> ReadResult {
+        let mut out = core::mem::MaybeUninit::<ReadResult>::uninit();
+        // SAFETY: `self` is an initialized `ThreadRuntimeStats` and `out` is valid uninitialized
+        // storage initialized by `cpp_thread_runtime_stats_read`.
+        unsafe {
+            cpp_thread_runtime_stats_read(self.as_void_ptr().cast_const(), &raw mut out);
+            out.assume_init()
+        }
+    }
+
+    /// Returns the instantaneous runtime stats for the thread, including the time spent in its
+    /// current state (if `Ready` or `Running`).
+    pub fn get_compensated_task_runtime_stats(&self) -> TaskRuntimeStats {
+        let mut out = core::mem::MaybeUninit::<TaskRuntimeStats>::uninit();
+        // SAFETY: `self` is an initialized `ThreadRuntimeStats` and `out` is valid uninitialized
+        // storage initialized by `cpp_thread_runtime_stats_get_compensated_ticks`.
+        unsafe {
+            cpp_thread_runtime_stats_get_compensated_ticks(
+                self.as_void_ptr().cast_const(),
+                &raw mut out,
+            );
+            out.assume_init()
+        }
+    }
 }
 
 /// Stall accounting state of a thread.
@@ -1387,6 +1672,54 @@ static_assert!(
     offset_of!(MemoryAllocationState, disable_count)
         == layout::MemoryAllocationStateLayout_kDisableCountOffset
 );
+
+impl MemoryAllocationState {
+    /// Increments the memory-allocation disable count for this thread.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called on the current thread's [`MemoryAllocationState`] and must be balanced
+    /// with a corresponding call to [`Self::enable`] on the same thread.
+    #[inline]
+    pub unsafe fn disable(&self) {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: `self.disable_count` is only accessed by the owning thread or interrupt handlers
+        // running in its context, using volatile loads/stores surrounded by `SeqCst` compiler
+        // fences without forming references to the `u32`.
+        unsafe {
+            let count = core::ptr::read_volatile(self.disable_count.get());
+            core::ptr::write_volatile(self.disable_count.get(), count + 1);
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Decrements the memory-allocation disable count for this thread.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called on the current thread's [`MemoryAllocationState`] to balance a prior
+    /// call to [`Self::disable`] on the same thread.
+    #[inline]
+    pub unsafe fn enable(&self) {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: As in `disable`.
+        unsafe {
+            let count = core::ptr::read_volatile(self.disable_count.get());
+            debug_assert!(count > 0);
+            core::ptr::write_volatile(self.disable_count.get(), count - 1);
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Returns true if memory allocation is allowed.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: As in `disable`.
+        let count = unsafe { core::ptr::read_volatile(self.disable_count.get()) };
+        count == 0
+    }
+}
 
 /// A Zircon kernel thread.
 ///
@@ -2958,6 +3291,57 @@ impl ThreadPtr {
         // preconditions.
         unsafe { cpp_thread_dump(self.as_ptr(), full) }
     }
+
+    /// Sets or clears the migrate callback invoked when this thread is migrated between CPUs or
+    /// exits.
+    ///
+    /// The callback is invoked by the scheduler with interrupts disabled, an active
+    /// `ChainLockTransaction`, and `self`'s thread lock held, so it must not block or re-acquire
+    /// `self`'s thread lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid `Thread`, that the caller does not
+    /// hold `self`'s thread lock or an active chain lock transaction, and that the [`MigrateFn`]
+    /// storage (and any data it borrows) outlives the thread's use of the callback (until the
+    /// callback is cleared or the thread is joined) and is not concurrently accessed while
+    /// installed.
+    #[inline]
+    pub unsafe fn set_migrate_fn(self, migrate_fn: impl IntoMigrateFn) {
+        match migrate_fn.into_migrate_ctx() {
+            // SAFETY: `self` points to a valid `Thread`, `ctx` points to valid `MigrateFn`
+            // storage, and the caller upholds the locking and callback lifetime preconditions.
+            Some(ctx) => unsafe { cpp_thread_set_migrate_fn(self.as_raw(), ctx) },
+            // SAFETY: `self` points to a valid `Thread` and the caller upholds the locking
+            // preconditions.
+            None => unsafe { cpp_thread_clear_migrate_fn(self.as_raw()) },
+        }
+    }
+
+    /// Sets or clears the context switch callback invoked when this thread switches context.
+    ///
+    /// The callback is invoked by the scheduler during context switch with interrupts disabled, an
+    /// active `ChainLockTransaction`, and `self`'s thread lock held, so it must not block or
+    /// re-acquire `self`'s thread lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid `Thread`, that the caller does not
+    /// hold `self`'s thread lock or an active chain lock transaction, and that the
+    /// [`ContextSwitchFn`] storage (and any data it borrows) outlives the thread's use of the
+    /// callback (until the callback is cleared or the thread is joined) and is not concurrently
+    /// accessed while installed.
+    #[inline]
+    pub unsafe fn set_context_switch_fn(self, context_switch_fn: impl IntoContextSwitchFn) {
+        match context_switch_fn.into_context_switch_ctx() {
+            // SAFETY: `self` points to a valid `Thread`, `ctx` points to valid `ContextSwitchFn`
+            // storage, and the caller upholds the locking and callback lifetime preconditions.
+            Some(ctx) => unsafe { cpp_thread_set_context_switch_fn(self.as_raw(), ctx) },
+            // SAFETY: `self` points to a valid `Thread` and the caller upholds the locking
+            // preconditions.
+            None => unsafe { cpp_thread_clear_context_switch_fn(self.as_raw()) },
+        }
+    }
 }
 
 /// A thread's lock, held with interrupts disabled until the guard is dropped: the
@@ -3142,6 +3526,38 @@ pub unsafe fn create_with_profile(
             profile,
         )
     };
+    unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
+}
+
+/// Internal thread creation routine (`Thread::CreateEtc`) allowing a custom `alt_trampoline`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `thread` is either null or points to uninitialized storage valid for a `Thread`.
+/// - `entry`, `arg`, and `alt_trampoline` are valid to execute on the new thread, and if
+///   `alt_trampoline` is provided it upholds `Scheduler::TrampolineLockHandoff` and never returns.
+pub unsafe fn create_etc(
+    thread: *mut Thread,
+    name: &str,
+    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    arg: *mut c_void,
+    profile: &SchedulerStateBaseProfile,
+    alt_trampoline: Option<unsafe extern "C" fn() -> !>,
+) -> Result<ThreadPtr, Status> {
+    // SAFETY: Forwarded from caller preconditions.
+    let thread = unsafe {
+        cpp_thread_create_etc(
+            thread,
+            name.as_ptr() as *const c_char,
+            name.len(),
+            entry,
+            arg,
+            profile,
+            alt_trampoline,
+        )
+    };
+    // SAFETY: `cpp_thread_create_etc` returns either null or a valid `Thread*`.
     unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
 }
 
@@ -3399,20 +3815,25 @@ pub use super::auto_preempt_disabler::{
 /// RAII helper to enforce that a block of code does not allocate memory.
 ///
 /// See `Thread::Current::memory_allocation_state()`.
-pub struct ScopedMemoryAllocationDisabled;
+pub struct ScopedMemoryAllocationDisabled {
+    _not_send_sync: PhantomData<*mut ()>,
+}
 
 impl ScopedMemoryAllocationDisabled {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        // SAFETY: Disables memory allocations on the current thread.
-        unsafe { cpp_thread_current_memory_allocation_state_disable() };
-        Self
+        // SAFETY: `ScopedMemoryAllocationDisabled` is only constructed on an initialized thread
+        // and is `!Send`, so `drop` balances this `disable()` on the same thread.
+        unsafe { (*current_memory_allocation_state()).disable() };
+        Self { _not_send_sync: PhantomData }
     }
 }
 
 impl Drop for ScopedMemoryAllocationDisabled {
     fn drop(&mut self) {
-        // SAFETY: Re-enables memory allocations on the current thread when the guard drops.
-        unsafe { cpp_thread_current_memory_allocation_state_enable() };
+        // SAFETY: Balances the `disable()` call in `ScopedMemoryAllocationDisabled::new` on the
+        // same thread.
+        unsafe { (*current_memory_allocation_state()).enable() };
     }
 }
 
@@ -3866,10 +4287,30 @@ pub fn current_check_for_restricted_kick() -> bool {
     unsafe { cpp_thread_current_check_for_restricted_kick() }
 }
 
+/// The current thread's [`MemoryAllocationState`] (`Thread::Current::memory_allocation_state()`),
+/// as a pointer to the field alone so that no `&Thread` is formed.
+///
+/// The returned pointer remains valid for dereferencing as long as the calling thread continues
+/// executing.
+///
+/// # Safety
+///
+/// The calling CPU's current `Thread` pointer must have been initialized (i.e., after
+/// `ConstructFirstThread` on the calling CPU).
+#[inline]
+pub unsafe fn current_memory_allocation_state() -> *const MemoryAllocationState {
+    let current = current_get();
+    // SAFETY: Caller guarantees `current` is the valid, live current thread; projecting the field
+    // through the raw pointer forms no reference.
+    unsafe { &raw const (*current).memory_allocation_state }
+}
+
 /// Returns `true` if memory allocation is allowed on the current thread.
+#[inline]
 pub fn current_memory_allocation_state_is_enabled() -> bool {
-    // SAFETY: Foreign function wrapper for Thread::Current::memory_allocation_state().IsEnabled().
-    unsafe { cpp_thread_current_memory_allocation_state_is_enabled() }
+    // SAFETY: Only called on an initialized thread; the temporary reference does not escape this
+    // call.
+    unsafe { (*current_memory_allocation_state()).is_enabled() }
 }
 
 /// Signals an exception on the current thread, to be handled when the current syscall exits.
@@ -3908,6 +4349,23 @@ pub unsafe fn migrate_to_cpu(target_cpu: cpu_num_t) {
 pub fn current_get_backtrace(out_bt: &mut Backtrace) {
     // SAFETY: `out_bt` is a valid, writable `Backtrace` on the current stack.
     unsafe { cpp_thread_current_get_backtrace(out_bt) };
+}
+
+/// Generate a backtrace for the calling thread starting from frame pointer `fp`.
+///
+/// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot
+/// be obtained, it will be left empty.
+///
+/// # Safety
+///
+/// `fp` must either lie outside the calling thread's stack bounds (such as `0`) or be a valid,
+/// aligned, initialized frame pointer on the calling thread's stack (e.g., returned by
+/// [`crate::get_frame!`]).
+#[inline]
+pub unsafe fn current_get_backtrace_with_fp(fp: usize, out_bt: &mut Backtrace) {
+    // SAFETY: `out_bt` is a valid, writable `Backtrace` on the current stack, and the caller
+    // guarantees `fp` is either out of stack bounds or a valid initialized frame pointer.
+    unsafe { cpp_thread_current_get_backtrace_with_fp(fp, out_bt) };
 }
 
 /// Forwards C++ `Thread::set_signals`.
@@ -4281,51 +4739,53 @@ pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &Preempti
     unsafe { preemption_state.reset() };
 }
 
-/// Unit tests for Thread Rust bindings.
+/// Unit tests for Thread and TaskRuntimeStats.
 #[cfg(ktest)]
-#[unittest::suite(name = "thread_rust")]
+#[unittest::suite(name = "thread")]
 mod tests {
     use super::{
-        AnnotatedAutoEagerReschedDisabler, ChainLocked, DEFAULT_PRIORITY, Interruptible,
-        LOW_PRIORITY, ScopedMemoryAllocationDisabled, Thread, ThreadLockGuard, ThreadPtr,
-        ThreadStateKind, cpp_thread_current_memory_allocation_state_disable,
-        cpp_thread_current_memory_allocation_state_enable, create_with_priority, current_get,
-        current_memory_allocation_state_is_enabled, eager_resched_disable_count, layout,
-        sleep_relative,
+        AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
+        ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY, MigrateFn,
+        MigrateStage, SchedulerStateBaseProfile, ScopedMemoryAllocationDisabled, ScopedMemoryStall,
+        TaskRuntimeStats, Thread, ThreadLockGuard, ThreadPtr, ThreadRuntimeStats, ThreadStallState,
+        ThreadStateKind, create_etc, create_with_priority, current_exit, current_get,
+        current_get_backtrace, current_get_backtrace_with_fp, current_memory_allocation_state,
+        eager_resched_disable_count, layout, sleep_relative, r#yield,
     };
-    use crate::arch_rs::curr_cpu_num;
+    use crate::arch_rs::{curr_cpu_num, enable_ints};
+    use crate::backtrace::Backtrace;
     use crate::kconcurrent::{
-        ChainLockTransaction, DONE, IRQ_SAVE_OPTION, OwnerGuard, SingleChainLockGuard, clt_tag,
-        single_chain_lock_guard_owned,
+        ChainLockProof, ChainLockTransaction, DONE, IRQ_SAVE_OPTION, OwnerGuard,
+        SingleChainLockGuard, clt_tag, single_chain_lock_guard_owned,
     };
+    use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::event::Event;
-    use crate::kernel::mp::{INVALID_CPU, cpu_num_to_mask, get_online_mask};
-    use crate::kernel::types::{cpu_mask_t, cpu_num_t, highest_cpu_set};
+    use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
+    use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
+    use crate::kernel::types::{cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set};
     use crate::kernel::wait_queue::{
         BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
     };
-    use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
-    use core::ffi::{CStr, c_void};
-    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use crate::platform_rs::timer::{
+        DurationMono, InstantMono, current_mono_time, timer_current_mono_ticks,
+    };
+    use core::cell::Cell;
+    use core::ffi::{CStr, c_int, c_void};
+    use core::marker::{PhantomData, PhantomPinned};
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
     use fbl::{WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable};
     use kprint::kprintln;
+    use pin_init::{PinInit, pin_data, pinned_drop};
     use unittest::{
-        assert_eq, assert_ne, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, unwrap_ok,
+        assert_eq, assert_gt, assert_ne, assert_true, expect_eq, expect_err, expect_false,
+        expect_ge, expect_le, expect_ne, expect_ok, expect_true, unwrap_ok,
     };
     use zx_status::Status;
-    use zx_types::{ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK};
-
-    // Wait for condition |cond| to become true, polling with slow exponential backoff
-    // to avoid pegging the CPU.
-    fn wait_for_cond(mut cond: impl FnMut() -> bool) {
-        let mut wait_duration = DurationMono::from_micros(1);
-        while !cond() {
-            let _ = sleep_relative(wait_duration);
-            // Increase wait_duration time by ~10%.
-            wait_duration = DurationMono(wait_duration.0 + (wait_duration.0 / 10 + 1));
-        }
-    }
+    use zx_types::{
+        ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK,
+        zx_duration_mono_ticks_t, zx_instant_mono_ticks_t,
+    };
 
     /// Verifies AnnotatedAutoEagerReschedDisabler and ThreadPtr accessors on the current thread.
     #[test]
@@ -4432,157 +4892,6 @@ mod tests {
         expect_true!(held);
         expect_true!(owner_matches);
         expect_true!(current.lock().is_unlocked());
-    }
-
-    /// Tests setting CPU affinity on the current thread across online CPUs.
-    #[test]
-    fn set_affinity_self_test() {
-        // Our worker thread will attempt to schedule itself onto each core, one at
-        // a time, and ensure it landed in the right location.
-        let mut online_cpus: cpu_mask_t = get_online_mask();
-        assert_ne!(online_cpus, 0u32, "Expected at least one CPU to be online.");
-        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
-            // SAFETY: `arg` points to `online_cpus` on the caller's stack, which remains valid
-            // until the caller joins this thread.
-            let online_cpus = unsafe { *(arg as *const cpu_mask_t) };
-            // SAFETY: Called in a running kernel worker thread context.
-            let this = unsafe { ThreadPtr::current() };
-
-            for c in 0..=highest_cpu_set(online_cpus) {
-                // Skip offline CPUs.
-                if (cpu_num_to_mask(c) & online_cpus) == 0 {
-                    continue;
-                }
-
-                // Set affinity to the given core.
-                // SAFETY: `this` points to the valid current thread.
-                let _ = unsafe { this.set_cpu_affinity(cpu_num_to_mask(c)) };
-
-                // Ensure we are on the correct CPU.
-                let current_cpu: cpu_num_t = curr_cpu_num();
-                if current_cpu != c {
-                    kprintln!(
-                        "Expected to be running on CPU {}, but actually running on {}.",
-                        c,
-                        current_cpu
-                    );
-                    return Status::INTERNAL.into_raw();
-                }
-            }
-
-            Status::result_into_raw(Ok(()))
-        }
-        // SAFETY: `worker_body` is a valid thread entry point and `online_cpus` outlives the
-        // worker thread (joined below).
-        let worker = unwrap_ok!(
-            unsafe {
-                create_with_priority(
-                    c"set_affinity_self_test_worker".as_ptr(),
-                    worker_body,
-                    (&raw mut online_cpus).cast(),
-                    DEFAULT_PRIORITY,
-                )
-            },
-            "thread_create failed."
-        );
-        // SAFETY: `worker` has just been created and not yet resumed or joined.
-        unsafe { worker.resume() };
-
-        // Wait for the worker thread to test itself.
-        // SAFETY: `worker` is valid and has not been joined yet.
-        let worker_retcode =
-            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
-        expect_eq!(worker_retcode, Status::result_into_raw(Ok(())), "Worker thread failed.");
-    }
-
-    /// Tests migrating another running worker thread across online CPUs via `set_cpu_affinity`.
-    #[test]
-    fn set_affinity_other_test() {
-        struct WorkerState {
-            current_cpu: AtomicU32,
-            should_stop: AtomicI32,
-        }
-        let mut state = WorkerState {
-            current_cpu: AtomicU32::new(INVALID_CPU),
-            should_stop: AtomicI32::new(0),
-        };
-
-        // Start a worker, which reports the CPU it is running on.
-        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
-            // SAFETY: `arg` points to `state` on the caller's stack, which remains valid until the
-            // caller joins this thread.
-            let state = unsafe { &*(arg as *const WorkerState) };
-            while state.should_stop.load(Ordering::SeqCst) != 1 {
-                state.current_cpu.store(curr_cpu_num(), Ordering::SeqCst);
-            }
-            0
-        }
-        // SAFETY: `worker_body` is a valid thread entry point and `state` outlives the worker
-        // thread (joined below).
-        let worker = unwrap_ok!(
-            unsafe {
-                create_with_priority(
-                    c"set_affinity_other_test_worker".as_ptr(),
-                    worker_body,
-                    (&raw mut state).cast(),
-                    LOW_PRIORITY,
-                )
-            },
-            "thread_create failed."
-        );
-        // SAFETY: `worker` has just been created and not yet resumed or joined.
-        unsafe { worker.resume() };
-
-        // Migrate the worker task amongst different threads.
-        let online_cpus: cpu_mask_t = get_online_mask();
-        assert_ne!(online_cpus, 0u32, "Expected at least one CPU to be online.");
-        for c in 0..=highest_cpu_set(online_cpus) {
-            // Skip offline CPUs.
-            if (cpu_num_to_mask(c) & online_cpus) == 0 {
-                continue;
-            }
-
-            // Set affinity to the given core.
-            // SAFETY: `worker` is valid and has not been joined yet.
-            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(c)) };
-
-            // Wait for it to land on the correct CPU.
-            wait_for_cond(|| state.current_cpu.load(Ordering::SeqCst) == c);
-        }
-
-        // Done.
-        state.should_stop.store(1, Ordering::SeqCst);
-        // SAFETY: `worker` is valid and has not been joined yet.
-        let _worker_retcode =
-            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
-    }
-
-    /// Tests enabling and disabling thread memory allocation state and nested guards.
-    #[test]
-    fn scoped_allocation_disabled_test() {
-        expect_true!(current_memory_allocation_state_is_enabled());
-
-        // SAFETY: Disables memory allocation on the current thread and re-enables it immediately
-        // below.
-        unsafe { cpp_thread_current_memory_allocation_state_disable() };
-        expect_false!(current_memory_allocation_state_is_enabled());
-        // SAFETY: Balances the preceding `cpp_thread_current_memory_allocation_state_disable` call.
-        unsafe { cpp_thread_current_memory_allocation_state_enable() };
-        expect_true!(current_memory_allocation_state_is_enabled());
-
-        {
-            expect_true!(current_memory_allocation_state_is_enabled());
-            {
-                let _smad = ScopedMemoryAllocationDisabled::new();
-                expect_false!(current_memory_allocation_state_is_enabled());
-                {
-                    let _nested_smad = ScopedMemoryAllocationDisabled::new();
-                    expect_false!(current_memory_allocation_state_is_enabled());
-                }
-                expect_false!(current_memory_allocation_state_is_enabled());
-            }
-            expect_true!(current_memory_allocation_state_is_enabled());
-        }
     }
 
     /// Verifies the `ChainLockProof<'_, Thread>` accessors on the (unblocked) running thread.
@@ -5187,6 +5496,1344 @@ mod tests {
         expect_eq!(joiner_retcode.unwrap_or(ZX_ERR_BAD_STATE), ZX_ERR_TIMED_OUT);
         expect_false!(target_joined);
         expect_eq!(target_retcode.unwrap_or(ZX_ERR_BAD_STATE), 7);
+    }
+
+    unsafe extern "C" {
+        fn rand() -> c_int;
+    }
+
+    /// Wait for condition `cond` to become true, polling with slow exponential backoff
+    /// to avoid pegging the CPU.
+    fn wait_for_cond(mut cond: impl FnMut() -> bool) {
+        let mut wait_duration = DurationMono::from_micros(1);
+        while !cond() {
+            let _ = sleep_relative(wait_duration);
+            // Increase wait_duration time by ~10%.
+            wait_duration = DurationMono(wait_duration.0 + (wait_duration.0 / 10 + 1));
+        }
+    }
+
+    /// Create and manage a spinning thread.
+    #[pin_data(PinnedDrop)]
+    struct WorkerThread {
+        name: Cell<&'static CStr>,
+        worker_iterations: AtomicI32,
+        worker_should_stop: AtomicI32,
+        thread: Cell<Option<ThreadPtr>>,
+        #[pin]
+        _pin: PhantomData<PhantomPinned>,
+    }
+
+    impl WorkerThread {
+        fn new(name: &'static CStr) -> impl PinInit<Self> {
+            pin_init::pin_init!(Self {
+                name: Cell::new(name),
+                worker_iterations: AtomicI32::new(0),
+                worker_should_stop: AtomicI32::new(0),
+                thread: Cell::new(None),
+                _pin: PhantomData,
+            })
+        }
+
+        fn start(&self) {
+            let thread = self.thread();
+            // SAFETY: `thread` is valid and has not yet been resumed or joined.
+            unsafe { thread.resume() };
+        }
+
+        fn join(&self) {
+            if let Some(thread) = self.thread.take() {
+                self.worker_should_stop.store(1, Ordering::SeqCst);
+                // SAFETY: `thread` was taken from `self.thread`, so it is joined at most once.
+                let result = unsafe { thread.join(InstantMono::INFINITE) };
+                assert!(result.is_ok());
+            }
+        }
+
+        fn wait_for_worker_progress(&self) {
+            let start_iterations = self.worker_iterations();
+            wait_for_cond(|| start_iterations != self.worker_iterations());
+        }
+
+        fn thread(&self) -> ThreadPtr {
+            if let Some(thread) = self.thread.get() {
+                return thread;
+            }
+            // SAFETY: `self` is pinned in place and all fields of `WorkerThread` are wrapped in
+            // `UnsafeCell` (`Cell` / `AtomicI32`) or ZST (`PhantomData`), so
+            // `(&raw const *self).cast_mut()` has shared-read-write provenance and remains valid
+            // until `PinnedDrop::drop` joins the worker thread.
+            let thread = unsafe {
+                create_with_priority(
+                    self.name.get().as_ptr(),
+                    Self::worker_body,
+                    (&raw const *self).cast_mut().cast(),
+                    LOW_PRIORITY,
+                )
+            }
+            .expect("Thread::Create failed");
+            self.thread.set(Some(thread));
+            thread
+        }
+
+        fn worker_iterations(&self) -> i32 {
+            self.worker_iterations.load(Ordering::SeqCst)
+        }
+
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            let this = arg.cast::<WorkerThread>();
+            // SAFETY: `this` points to a pinned `WorkerThread` that outlives this thread (joined
+            // before `WorkerThread` is dropped). Projecting directly to the atomic fields avoids
+            // forming a shared reference to the whole `WorkerThread` while the owner thread may
+            // mutate `this.thread`.
+            let (should_stop, iterations) =
+                unsafe { (&(*this).worker_should_stop, &(*this).worker_iterations) };
+            while should_stop.load(Ordering::SeqCst) == 0 {
+                iterations.fetch_add(1, Ordering::SeqCst);
+            }
+            0
+        }
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for WorkerThread {
+        fn drop(self: Pin<&mut Self>) {
+            self.join();
+        }
+    }
+
+    /// Tests setting CPU affinity on the current thread across online CPUs.
+    #[test]
+    fn set_affinity_self_test() {
+        // Our worker thread will attempt to schedule itself onto each core, one at
+        // a time, and ensure it landed in the right location.
+        let mut online_cpus: cpu_mask_t = get_online_mask();
+        assert_ne!(online_cpus, 0u32, "Expected at least one CPU to be online.");
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `online_cpus` on the caller's stack, which remains valid
+            // until the caller joins this thread.
+            let online_cpus = unsafe { *(arg as *const cpu_mask_t) };
+            // SAFETY: Called in a running kernel worker thread context.
+            let this = unsafe { ThreadPtr::current() };
+
+            for c in 0..=highest_cpu_set(online_cpus) {
+                // Skip offline CPUs.
+                if (cpu_num_to_mask(c) & online_cpus) == 0 {
+                    continue;
+                }
+
+                // Set affinity to the given core.
+                // SAFETY: `this` points to the valid current thread.
+                let _ = unsafe { this.set_cpu_affinity(cpu_num_to_mask(c)) };
+
+                // Ensure we are on the correct CPU.
+                let current_cpu: cpu_num_t = curr_cpu_num();
+                if current_cpu != c {
+                    kprintln!(
+                        "Expected to be running on CPU {}, but actually running on {}.",
+                        c,
+                        current_cpu
+                    );
+                    return Status::INTERNAL.into_raw();
+                }
+            }
+
+            Status::result_into_raw(Ok(()))
+        }
+        // SAFETY: `worker_body` is a valid thread entry point and `online_cpus` outlives the
+        // worker thread (joined below).
+        let worker = unwrap_ok!(
+            unsafe {
+                create_with_priority(
+                    c"set_affinity_self_test_worker".as_ptr(),
+                    worker_body,
+                    (&raw mut online_cpus).cast(),
+                    DEFAULT_PRIORITY,
+                )
+            },
+            "thread_create failed."
+        );
+        // SAFETY: `worker` has just been created and not yet resumed or joined.
+        unsafe { worker.resume() };
+
+        // Wait for the worker thread to test itself.
+        // SAFETY: `worker` is valid and has not been joined yet.
+        let worker_retcode =
+            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
+        expect_eq!(worker_retcode, Status::result_into_raw(Ok(())), "Worker thread failed.");
+    }
+
+    /// Tests migrating another running worker thread across online CPUs via `set_cpu_affinity`.
+    #[test]
+    fn set_affinity_other_test() {
+        struct WorkerState {
+            current_cpu: AtomicU32,
+            should_stop: AtomicI32,
+        }
+        let mut state = WorkerState {
+            current_cpu: AtomicU32::new(INVALID_CPU),
+            should_stop: AtomicI32::new(0),
+        };
+
+        // Start a worker, which reports the CPU it is running on.
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `state` on the caller's stack, which remains valid until the
+            // caller joins this thread.
+            let state = unsafe { &*(arg as *const WorkerState) };
+            while state.should_stop.load(Ordering::SeqCst) != 1 {
+                state.current_cpu.store(curr_cpu_num(), Ordering::SeqCst);
+            }
+            0
+        }
+        // SAFETY: `worker_body` is a valid thread entry point and `state` outlives the worker
+        // thread (joined below).
+        let worker = unwrap_ok!(
+            unsafe {
+                create_with_priority(
+                    c"set_affinity_other_test_worker".as_ptr(),
+                    worker_body,
+                    (&raw mut state).cast(),
+                    LOW_PRIORITY,
+                )
+            },
+            "thread_create failed."
+        );
+        // SAFETY: `worker` has just been created and not yet resumed or joined.
+        unsafe { worker.resume() };
+
+        // Migrate the worker task amongst different threads.
+        let online_cpus: cpu_mask_t = get_online_mask();
+        assert_ne!(online_cpus, 0u32, "Expected at least one CPU to be online.");
+        for c in 0..=highest_cpu_set(online_cpus) {
+            // Skip offline CPUs.
+            if (cpu_num_to_mask(c) & online_cpus) == 0 {
+                continue;
+            }
+
+            // Set affinity to the given core.
+            // SAFETY: `worker` is valid and has not been joined yet.
+            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(c)) };
+
+            // Wait for it to land on the correct CPU.
+            wait_for_cond(|| state.current_cpu.load(Ordering::SeqCst) == c);
+        }
+
+        // Done.
+        state.should_stop.store(1, Ordering::SeqCst);
+        // SAFETY: `worker` is valid and has not been joined yet.
+        let _worker_retcode =
+            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
+    }
+
+    /// Tests that `last_cpu` returns `INVALID_CPU` on a newly created, unstarted thread.
+    #[test]
+    fn thread_last_cpu_new_thread() {
+        // Create a worker, but don't start it.
+        pin_init::stack_pin_init!(let worker = WorkerThread::new(c"last_cpu_new_thread"));
+
+        // Ensure we get INVALID_CPU as last cpu.
+        assert_eq!(
+            // SAFETY: `worker` has not been joined yet.
+            unsafe { worker.thread().last_cpu() },
+            INVALID_CPU,
+            "Last CPU on unstarted thread invalid."
+        );
+
+        // Clean up the thread.
+        worker.start();
+        worker.join();
+    }
+
+    /// Tests that `last_cpu` reports the expected CPU as a running thread migrates across cores.
+    #[test]
+    fn thread_last_cpu_running_thread() {
+        pin_init::stack_pin_init!(let worker = WorkerThread::new(c"last_cpu_running_thread"));
+        worker.start();
+
+        // Migrate the worker task across different CPUs.
+        let online_cpus: cpu_mask_t = get_online_mask();
+        assert_ne!(online_cpus, 0u32, "Expected at least one CPU to be online.");
+        for c in 0..=highest_cpu_set(online_cpus) {
+            // Skip offline CPUs.
+            if (cpu_num_to_mask(c) & online_cpus) == 0 {
+                continue;
+            }
+
+            // Set affinity to the given core.
+            // SAFETY: Calling thread does not hold `worker`'s lock or an active chain lock
+            // transaction.
+            let _ = unsafe { worker.thread().set_cpu_affinity(cpu_num_to_mask(c)) };
+
+            // Ensure it is reported at the correct CPU.
+            // SAFETY: `worker` has not been joined yet.
+            wait_for_cond(|| unsafe { worker.thread().last_cpu() } == c);
+        }
+    }
+
+    /// Tests that setting an empty soft CPU affinity mask still allows the thread to make progress.
+    #[test]
+    fn thread_empty_soft_affinity_mask() {
+        pin_init::stack_pin_init!(let worker = WorkerThread::new(c"empty_soft_affinity_mask"));
+        worker.start();
+
+        // Wait for the thread to start running.
+        worker.wait_for_worker_progress();
+
+        // Set affinity to an invalid (empty) mask.
+        // SAFETY: Calling thread does not hold `worker`'s lock or an active chain lock transaction.
+        let _ = unsafe { worker.thread().set_soft_cpu_affinity(0) };
+
+        // Ensure that the thread is still running.
+        worker.wait_for_worker_progress();
+    }
+
+    /// Tests interaction between conflicting soft and hard CPU affinity masks.
+    #[test]
+    fn thread_conflicting_soft_and_hard_affinity() {
+        // Find two different CPUs to run our tests on.
+        let online: cpu_mask_t = get_online_mask();
+        assert_true!(online != 0, "No CPUs online.");
+        let a: cpu_num_t = highest_cpu_set(online);
+        let b: cpu_num_t = lowest_cpu_set(online);
+        if a == b {
+            // Skip test on single CPU machines.
+            kprintln!("Only 1 CPU active in this machine. Skipping test.");
+            return true;
+        }
+
+        pin_init::stack_pin_init!(
+            let worker = WorkerThread::new(c"conflicting_soft_and_hard_affinity")
+        );
+        worker.start();
+
+        // Set soft affinity to CPU A, wait for the thread to start running there.
+        // SAFETY: Calling thread does not hold `worker`'s lock or an active chain lock transaction.
+        let _ = unsafe { worker.thread().set_soft_cpu_affinity(cpu_num_to_mask(a)) };
+        // SAFETY: `worker` has not been joined yet.
+        wait_for_cond(|| unsafe { worker.thread().last_cpu() } == a);
+
+        // Set hard affinity to CPU B, ensure the thread migrates there.
+        // SAFETY: Calling thread does not hold `worker`'s lock or an active chain lock transaction.
+        let _ = unsafe { worker.thread().set_cpu_affinity(cpu_num_to_mask(b)) };
+        // SAFETY: `worker` has not been joined yet.
+        wait_for_cond(|| unsafe { worker.thread().last_cpu() } == b);
+
+        // Remove the hard affinity. Make sure the thread migrates back to CPU A.
+        // SAFETY: Calling thread does not hold `worker`'s lock or an active chain lock transaction.
+        let _ = unsafe { worker.thread().set_cpu_affinity(CPU_MASK_ALL) };
+        // SAFETY: `worker` has not been joined yet.
+        wait_for_cond(|| unsafe { worker.thread().last_cpu() } == a);
+    }
+
+    /// Tests that `set_migrate_fn` invokes the migration callback across Save, Restore, and Exit.
+    #[test]
+    fn set_migrate_fn_test() {
+        let active_cpus: cpu_mask_t = peek_active_mask();
+        if active_cpus == 0 || active_cpus.is_power_of_two() {
+            kprintln!("Expected multiple CPUs to be active.");
+            return true;
+        }
+
+        // The worker thread will attempt to migrate to another CPU.
+        extern "C" fn worker_body(_arg: *mut c_void) -> i32 {
+            let current_cpu: cpu_num_t = curr_cpu_num();
+            // SAFETY: Called in a running kernel worker thread context.
+            let this = unsafe { ThreadPtr::current() };
+            // SAFETY: `this` points to the valid current thread.
+            let _ =
+                unsafe { this.set_cpu_affinity(peek_active_mask() ^ cpu_num_to_mask(current_cpu)) };
+
+            let target_cpu: cpu_num_t = curr_cpu_num();
+            if current_cpu == target_cpu {
+                kprintln!(
+                    "Expected to be running on CPU {}, but actually running on {}.",
+                    target_cpu,
+                    current_cpu
+                );
+                return Status::INTERNAL.into_raw();
+            }
+
+            Status::result_into_raw(Ok(()))
+        }
+        // SAFETY: `worker_body` is a valid thread entry point that ignores its argument.
+        let worker = unwrap_ok!(
+            unsafe {
+                create_with_priority(
+                    c"set_migrate_fn_test_worker".as_ptr(),
+                    worker_body,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )
+            },
+            "thread_create failed."
+        );
+
+        // Set the migrate function, and begin execution.
+        struct MigrateState {
+            count: i32,
+            last_cpu: cpu_num_t,
+            next_stage: MigrateStage,
+            success: bool,
+        }
+        let mut migrate_state = MigrateState {
+            count: 0,
+            last_cpu: INVALID_CPU,
+            next_stage: MigrateStage::Save,
+            success: true,
+        };
+
+        let mut migrate_fn = MigrateFn::new(|thread: &Thread, stage: MigrateStage| {
+            // SAFETY: `set_migrate_fn` callbacks are always invoked by the scheduler with an
+            // active `ChainLockTransaction` and `thread`'s lock held.
+            let token = unsafe { ChainLockTransaction::assert_active() };
+            thread.lock().assert_held(&token);
+            migrate_state.count += 1;
+
+            let current_cpu: cpu_num_t = curr_cpu_num();
+            if (stage == MigrateStage::Restore) && (migrate_state.last_cpu == current_cpu) {
+                kprintln!("Expected to have migrated CPU.");
+                migrate_state.success = false;
+            }
+            migrate_state.last_cpu = current_cpu;
+
+            if migrate_state.next_stage != stage {
+                kprintln!(
+                    "Expected migrate stage {}, but received migrate stage {}.",
+                    migrate_state.next_stage as i32,
+                    stage as i32
+                );
+                migrate_state.success = false;
+            }
+
+            match migrate_state.next_stage {
+                MigrateStage::Save => {
+                    migrate_state.next_stage = MigrateStage::Restore;
+                }
+                MigrateStage::Restore => {
+                    migrate_state.next_stage = MigrateStage::Exiting;
+                    // SAFETY: `thread.lock().assert_held(&token)` above verified that
+                    // `thread`'s lock is held under `token`.
+                    let proof = unsafe { ChainLockProof::assume_held(thread, &token) };
+                    if proof.scheduler_state().last_cpu() != current_cpu {
+                        kprintln!("Expected last CPU to be current CPU after migrate.");
+                        migrate_state.success = false;
+                    }
+                }
+                MigrateStage::Exiting => {}
+            }
+        });
+        // SAFETY: `worker` is valid and has not yet been resumed, and `migrate_fn` (and
+        // `migrate_state`) outlives `worker` (joined below before `migrate_state` is read or
+        // dropped).
+        unsafe {
+            worker.set_migrate_fn(&mut migrate_fn);
+            worker.resume();
+        }
+
+        // Wait for the worker thread to test itself.
+        // SAFETY: `worker` is valid and has not been joined yet.
+        let worker_retcode =
+            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
+        expect_eq!(worker_retcode, Status::result_into_raw(Ok(())), "Worker thread failed.");
+        expect_eq!(migrate_state.count, 3, "Migrate function was not called 3 times.");
+        expect_true!(
+            migrate_state.success,
+            "Migrate function was not called with the expected state."
+        );
+    }
+
+    /// Tests migrating `THREAD_READY` threads queued behind the running thread on the same CPU.
+    #[test]
+    fn set_migrate_ready_threads_test() {
+        let active_cpus: cpu_mask_t = peek_active_mask();
+        if active_cpus == 0 || active_cpus.is_power_of_two() {
+            kprintln!("Expected multiple CPUs to be active.");
+            return true;
+        }
+
+        const STARTING_CPU: cpu_num_t = 0;
+        const TARGET_CPU: cpu_num_t = 1;
+
+        // The worker thread will validate that it is running on the target CPU.
+        extern "C" fn worker_body(_arg: *mut c_void) -> i32 {
+            let current_cpu: cpu_num_t = curr_cpu_num();
+            if current_cpu != TARGET_CPU {
+                kprintln!(
+                    "Expected to be running on CPU {}, but actually running on {}.",
+                    TARGET_CPU,
+                    current_cpu
+                );
+                return Status::INTERNAL.into_raw();
+            }
+            Status::result_into_raw(Ok(()))
+        }
+
+        let mut workers: [Option<ThreadPtr>; 4] = [None, None, None, None];
+
+        for worker_slot in &mut workers {
+            // SAFETY: `worker_body` is a valid thread entry point that ignores its argument.
+            let worker = unwrap_ok!(
+                unsafe {
+                    create_with_priority(
+                        c"set_migrate_ready_threads_test_worker".as_ptr(),
+                        worker_body,
+                        core::ptr::null_mut(),
+                        DEFAULT_PRIORITY,
+                    )
+                },
+                "thread_create failed."
+            );
+            // SAFETY: `worker` was just created and is not locked.
+            let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(STARTING_CPU)) };
+            *worker_slot = Some(worker);
+        }
+        let workers: [ThreadPtr; 4] = workers.map(|w| w.expect("initialized above"));
+
+        // Move the test thread to the same CPU that the workers will start on.
+        // SAFETY: Called in a running kernel test thread context with no locks held.
+        let current_thread = unsafe { ThreadPtr::current() };
+        // SAFETY: `current_thread` is the valid running thread.
+        let original_affinity: cpu_mask_t = unsafe { current_thread.get_cpu_affinity() };
+        // SAFETY: Current thread is not locked and no chain lock transaction is active.
+        let _ = unsafe { current_thread.set_cpu_affinity(cpu_num_to_mask(STARTING_CPU)) };
+        assert_eq!(curr_cpu_num(), STARTING_CPU, "Failed to move test thread to the starting CPU.");
+
+        let _cleanup = zr::defer(|| {
+            // Restore original CPU affinity of the test thread.
+            // SAFETY: Current thread is not locked and no chain lock transaction is active.
+            let _ = unsafe { current_thread.set_cpu_affinity(original_affinity) };
+        });
+
+        {
+            let _preempt_disabled_guard = AutoPreemptDisabler::new();
+            // SAFETY: Preemption is disabled by `_preempt_disabled_guard`, so the current CPU's
+            // `PerCpu` stats remain valid for this read.
+            let context_switches_before = unsafe {
+                crate::kernel::stats::CpuStats::read_atomic_fields_relaxed(
+                    crate::kernel::percpu::PerCpu::get_current().stats.get(),
+                )
+            }
+            .context_switches;
+
+            // Resume the workers with preemption disabled. The workers should stack up
+            // behind the current thread in the run queue. BE CAREFUL not to do anything
+            // that would block until the workers are validated.
+            for worker in workers {
+                // SAFETY: `worker` has not yet been resumed or joined.
+                unsafe { worker.resume() };
+
+                // Validate the thread state.
+                // SAFETY: `worker` is valid and alive until joined below.
+                let worker_ref = unsafe { &*worker.as_ptr() };
+                let (state, curr_cpu) = {
+                    single_chain_lock_guard_owned!(
+                        guard,
+                        worker_ref,
+                        IRQ_SAVE_OPTION,
+                        clt_tag!("set_migrate_ready_threads_test")
+                    );
+                    let proof = guard.proof();
+                    (proof.state(), proof.scheduler_state().curr_cpu())
+                };
+                assert_eq!(state, ThreadStateKind::Ready, "The worker was in the wrong state.");
+                assert_eq!(curr_cpu, STARTING_CPU, "The worker was assigned to the wrong CPU.");
+            }
+
+            // Migrate the ready threads to a different CPU. BE CAREFUL not to do
+            // anything that would block until the workers are migrated.
+            for worker in workers {
+                // SAFETY: `worker` is valid and alive until joined below.
+                let _ = unsafe { worker.set_cpu_affinity(cpu_num_to_mask(TARGET_CPU)) };
+            }
+
+            // SAFETY: Preemption is disabled by `_preempt_disabled_guard`, so the current CPU's
+            // `PerCpu` stats remain valid for this read.
+            let context_switches_after = unsafe {
+                crate::kernel::stats::CpuStats::read_atomic_fields_relaxed(
+                    crate::kernel::percpu::PerCpu::get_current().stats.get(),
+                )
+            }
+            .context_switches;
+            assert_eq!(
+                context_switches_before, context_switches_after,
+                "The test thread context switched during the critical section."
+            );
+        }
+
+        // Wait for the worker thread results.
+        for worker in workers {
+            // SAFETY: `worker` is valid and joined exactly once here.
+            let worker_retcode =
+                unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
+            expect_eq!(worker_retcode, Status::result_into_raw(Ok(())), "Worker thread failed.");
+        }
+    }
+
+    /// Tests `Scheduler::migrate_unpinned_threads_curr_cpu` via a custom trampoline thread.
+    #[test]
+    fn migrate_unpinned_threads_test() {
+        let active_cpus: cpu_mask_t = peek_active_mask();
+        if active_cpus == 0 || active_cpus.is_power_of_two() {
+            kprintln!("Expected multiple CPUs to be active.");
+            return true;
+        }
+
+        const STARTING_CPU: cpu_num_t = 1;
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum TestState {
+            WaitingForWorkerStart = 0,
+            WaitingForMigration = 1,
+            MigrationDone = 2,
+        }
+        let test_state = AtomicU8::new(TestState::WaitingForWorkerStart as u8);
+
+        // Setup the thread that will be migrated.
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `test_state` on the caller's stack, which outlives this
+            // worker thread (joined below).
+            let test_state = unsafe { &*(arg as *const AtomicU8) };
+
+            debug_assert!(
+                test_state.load(Ordering::SeqCst) == TestState::WaitingForWorkerStart as u8
+            );
+            test_state.store(TestState::WaitingForMigration as u8, Ordering::SeqCst);
+            while test_state.load(Ordering::SeqCst) != TestState::MigrationDone as u8 {
+                let _ = sleep_relative(DurationMono::from_micros(100));
+            }
+            0
+        }
+
+        let mut fn_ = MigrateFn::new(|_: &Thread, _: MigrateStage| {
+            test_state.store(TestState::MigrationDone as u8, Ordering::SeqCst);
+        });
+        // SAFETY: `worker_body` is a valid thread entry point and `test_state` outlives `worker`.
+        let worker = unwrap_ok!(unsafe {
+            create_with_priority(
+                c"worker".as_ptr(),
+                worker_body,
+                (&raw const test_state).cast_mut().cast(),
+                DEFAULT_PRIORITY,
+            )
+        });
+        // SAFETY: `worker` has not yet been resumed, and `fn_` (and `test_state`) outlives
+        // `worker` (joined below).
+        unsafe {
+            let _ = worker.set_soft_cpu_affinity(cpu_num_to_mask(STARTING_CPU));
+            worker.set_migrate_fn(&mut fn_);
+            worker.resume();
+        }
+
+        while test_state.load(Ordering::SeqCst) != TestState::WaitingForMigration as u8 {
+            let _ = sleep_relative(DurationMono::from_micros(100));
+        }
+
+        // Setup the thread that will perform the migration.  Note that this is a
+        // trampoline function implementation.  It must call
+        // Scheduler::TrampolineLockHandoff to deal with dropping locks held across
+        // context switches while maintaining ChainLockTransaction invariants.
+        //
+        /// # Safety
+        ///
+        /// Must only be invoked as a thread initial entry trampoline immediately following a
+        /// scheduler context switch with interrupts disabled and the scheduler lock handoff
+        /// pending.
+        unsafe extern "C" fn migrate_body() -> ! {
+            // SAFETY: This is an alternate thread trampoline invoked right after context switch,
+            // so `trampoline_lock_handoff`, `migrate_unpinned_threads_curr_cpu`,
+            // `set_curr_cpu_active`, and `enable_ints` satisfy the scheduler trampoline contract.
+            unsafe {
+                trampoline_lock_handoff();
+                Scheduler::migrate_unpinned_threads_curr_cpu();
+                Scheduler::set_curr_cpu_active(true);
+                enable_ints();
+            }
+            current_exit(0);
+        }
+        let profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);
+        // SAFETY: `migrate_body` is a valid alternate trampoline that performs lock handoff and
+        // calls `current_exit(0)`.
+        let migrate = unwrap_ok!(unsafe {
+            create_etc(
+                core::ptr::null_mut(),
+                "migrate",
+                None,
+                core::ptr::null_mut(),
+                &profile,
+                Some(migrate_body),
+            )
+        });
+        // SAFETY: `migrate` was just created and has not been resumed or joined yet.
+        unsafe {
+            let _ = migrate.set_cpu_affinity(cpu_num_to_mask(STARTING_CPU));
+            migrate.resume();
+        }
+
+        // SAFETY: `migrate` and `worker` are valid and joined exactly once here.
+        let retcode = unwrap_ok!(
+            unsafe { migrate.join(InstantMono::INFINITE) },
+            "Failed to join migrate thread."
+        );
+        expect_eq!(retcode, ZX_OK, "Migrate thread failed.");
+        // SAFETY: `worker` is valid and joined exactly once here.
+        let retcode = unwrap_ok!(
+            unsafe { worker.join(InstantMono::INFINITE) },
+            "Failed to join worker thread."
+        );
+        expect_eq!(retcode, ZX_OK, "Worker thread failed.");
+    }
+
+    /// Stress-tests migrating spinning worker threads across active CPUs.
+    #[test]
+    #[allow(unreachable_code)]
+    fn migrate_stress_test() {
+        if true {
+            // TODO(https://fxbug.dev/78695): Disabled until root cause of hangs on some hardware
+            // can be determined.
+            kprintln!("Test disabled due to https://fxbug.dev/42158849");
+            return true;
+        }
+
+        // Get number of CPUs in the system.
+        let active_cpus: usize = peek_active_mask().count_ones() as usize;
+        kprintln!("Found {} active CPU(s)", active_cpus);
+        if active_cpus <= 1 {
+            kprintln!("Test can only proceed with multiple active CPUs.");
+            return true;
+        }
+
+        // The worker thread body.
+        //
+        // Each thread spins ensuring that it is only running on a single, particular
+        // CPU. The migration function below updates which CPU the thread is allowed
+        // to run on.
+        #[ksync::guarded]
+        struct ThreadState {
+            should_stop: AtomicBool,
+            started: AtomicBool,
+
+            // Prevent reporting lock violations inside the migration function to avoid reentering
+            // the scheduler and interfering with the migration function state.
+            // TODO(https://fxbug.dev/42157332): Figure out how to support violation reporting in
+            // sensitive code paths.
+            #[mutex(flags = lockdep::LOCK_FLAGS_REPORTING_DISABLED)]
+            lock: ksync::KMutex<crate::ksync_kernel::TrackedSpinlock>,
+
+            #[guarded_by(lock)]
+            allowed_cpu: cpu_num_t,
+            #[guarded_by(lock)]
+            is_migrating: bool,
+        }
+
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to this worker's `ThreadState` element in `threads`, which
+            // remains pinned in heap storage until all worker threads are joined.
+            let state = unsafe { &*(arg as *const ThreadState) };
+            state.started.store(true, Ordering::SeqCst);
+
+            // Justification: Relaxed ordering is sufficient because this is a best-effort stop
+            // flag polled in a loop.
+            while !state.should_stop.load(Ordering::Relaxed) {
+                {
+                    ksync::lock!(let guard = state.lock_lock());
+                    let locked = guard.fields();
+                    assert!(
+                        !*locked.is_migrating,
+                        "Worker thread scheduled between MigrationStage::Before and \
+                         MigrationStage::After being called."
+                    );
+                    assert!(
+                        curr_cpu_num() == *locked.allowed_cpu,
+                        "Worker thread running on unexpected CPU: expected = {}, running on = {}",
+                        *locked.allowed_cpu,
+                        curr_cpu_num()
+                    );
+                }
+                r#yield();
+            }
+            0
+        }
+
+        // CPU that all threads start running on. Can be any valid CPU.
+        let starting_cpu: cpu_num_t = curr_cpu_num();
+
+        // Create threads.
+        let num_threads: usize = active_cpus;
+        let threads = fbl::Array::<ThreadState>::try_new_pin_init(num_threads, || {
+            pin_init::pin_init!(ThreadState {
+                should_stop: AtomicBool::new(false),
+                started: AtomicBool::new(false),
+                lock <- ksync::KMutex::init(),
+                allowed_cpu: starting_cpu.into(),
+                is_migrating: false.into(),
+            })
+        })
+        .expect("ThreadState slice allocation failed");
+        let mut worker_threads = fbl::Array::<Option<ThreadPtr>>::try_new(num_threads)
+            .expect("worker_threads allocation failed");
+        let mut migrate_fns =
+            kalloc::Box::try_new_uninit_slice(num_threads).expect("MigrateFn allocation failed");
+
+        for ((state_ref, thread_slot), migrate_fn_slot) in
+            threads.iter().zip(worker_threads.iter_mut()).zip(migrate_fns.iter_mut())
+        {
+            let state_ptr: *mut c_void = (&raw const *state_ref).cast_mut().cast();
+            // Create the thread.
+            // SAFETY: `worker_body` is a valid entry point and `state_ptr` remains valid and
+            // pinned in `threads` until the thread is joined below.
+            let thread = unwrap_ok!(
+                unsafe {
+                    create_with_priority(
+                        c"migrate_stress_test worker".as_ptr(),
+                        worker_body,
+                        state_ptr,
+                        DEFAULT_PRIORITY,
+                    )
+                },
+                "Thread::Create failed."
+            );
+            *thread_slot = Some(thread);
+            {
+                ksync::lock!(let mut guard = state_ref.lock_lock());
+                *guard.as_mut().fields_mut().allowed_cpu = starting_cpu;
+            }
+
+            // SAFETY: `state_ptr` remains valid and pinned in `threads` until all workers are
+            // joined below.
+            let state_for_migrate: &ThreadState = unsafe { &*(state_ptr as *const ThreadState) };
+            let migrate_fn = migrate_fn_slot.write(MigrateFn::new(
+                move |_thread: &Thread, stage: MigrateStage| {
+                    ksync::lock!(let mut guard = state_for_migrate.lock_lock());
+                    let locked = guard.as_mut().fields_mut();
+                    match stage {
+                        MigrateStage::Save => {
+                            assert!(!*locked.is_migrating, "Thread is already migrating");
+                            assert!(
+                                *locked.allowed_cpu == curr_cpu_num(),
+                                "Migrate function called on incorrect CPU."
+                            );
+                            *locked.allowed_cpu = INVALID_CPU;
+                            *locked.is_migrating = true;
+                        }
+                        MigrateStage::Restore => {
+                            assert!(*locked.is_migrating);
+                            *locked.is_migrating = false;
+                            *locked.allowed_cpu = curr_cpu_num();
+                        }
+                        MigrateStage::Exiting => {}
+                    }
+                },
+            ));
+
+            // Set the migration function to ensure that `allowed_cpu` keeps up to date.
+            // SAFETY: `thread` has not been resumed yet, and `migrate_fn` (and `state_ref`)
+            // outlives `thread` (joined below).
+            unsafe {
+                thread.set_migrate_fn(migrate_fn);
+
+                // Start running on `starting_cpu`.
+                let _ = thread.set_soft_cpu_affinity(1 << starting_cpu);
+                thread.resume();
+            }
+        }
+
+        // Wait for the worker threads to execute at least once to ensure the migrate function gets
+        // called. Threads that have never executed are moved without calling the migrate function,
+        // which could cause this test to incorrectly assert in the worker loop.
+        for thread_state in threads.iter() {
+            while !thread_state.started.load(Ordering::SeqCst) {
+                let _ = sleep_relative(DurationMono::from_micros(100));
+            }
+        }
+
+        // Mutate threads as they run.
+        for i in 0..10_000usize {
+            for (j, thread_opt) in worker_threads.iter().enumerate() {
+                let affinity: cpu_mask_t = ((i + j) as cpu_mask_t) & peek_active_mask();
+                if affinity != 0 {
+                    let thread = thread_opt.expect("initialized above");
+                    // SAFETY: `thread` is valid and alive until joined below.
+                    let _ = unsafe { thread.set_soft_cpu_affinity(affinity) };
+                }
+            }
+            let _ = sleep_relative(DurationMono::from_micros(100));
+        }
+
+        // Join threads.
+        for (thread_state, thread_opt) in threads.iter().zip(worker_threads.iter()) {
+            // Inform the thread to stop.
+            thread_state.should_stop.store(true, Ordering::SeqCst);
+
+            // Wait for it to finish.
+            let thread = thread_opt.expect("initialized above");
+            let deadline = Deadline::after_mono(DurationMono::from_seconds(5), TimerSlack::none());
+            // SAFETY: `thread` is valid and joined here.
+            let result = unsafe { thread.join(InstantMono(deadline.when().0)) };
+            if let Err(status) = result {
+                // If the thread has not completed in 5 seconds, it is likely that the
+                // thread has hung for an unknown reason.
+                //
+                // TODO(https://fxbug.dev/42158849): We are currently seeing some flakes in CI/CQ
+                // that cannot be reproduced locally. Once resolved, this additional
+                // logging can be removed.
+                // SAFETY: `thread` is valid and has not exited yet.
+                unsafe { thread.dump(true) };
+                let mut bt = Backtrace::new();
+                // SAFETY: `thread` is valid and `bt` is a valid `Backtrace`.
+                unsafe { thread.get_backtrace(&mut bt) };
+                bt.print();
+
+                panic!("Failed to join worker thread: {}", status.into_raw());
+            }
+        }
+    }
+
+    /// Stress-tests concurrently setting and clearing `set_migrate_fn` on a running thread.
+    #[test]
+    fn set_migrate_fn_stress_test() {
+        // Get number of CPUs in the system.
+        let active_cpus: usize = peek_active_mask().count_ones() as usize;
+        kprintln!("Found {} active CPU(s)", active_cpus);
+        if active_cpus <= 1 {
+            kprintln!("Test can only proceed with multiple active CPUs.");
+            return true;
+        }
+
+        struct Worker {
+            thread: Cell<Option<ThreadPtr>>,
+            should_stop: AtomicBool,
+        }
+
+        impl Worker {
+            fn migrate(_thread: &Thread, _stage: MigrateStage) {}
+
+            extern "C" fn body(arg: *mut c_void) -> i32 {
+                // SAFETY: `arg` points to a valid `Worker` element in `threads`, which outlives
+                // all worker threads (joined below).
+                let state = unsafe { &*(arg as *const Worker) };
+
+                // Justification: Relaxed ordering is sufficient because this is a best-effort stop
+                // flag polled in a loop.
+                while !state.should_stop.load(Ordering::Relaxed) {
+                    // Spin or sleep for 100us.
+                    let delay = DurationMono::from_micros(100);
+                    // SAFETY: `rand` is a thread-safe C library PRNG function in the kernel.
+                    if (unsafe { rand() } & 1) != 0 {
+                        let spin_end = InstantMono(current_mono_time().0.saturating_add(delay.0));
+                        while current_mono_time() < spin_end {
+                            libarch::r#yield();
+                        }
+                    } else {
+                        let _ = sleep_relative(delay);
+                    }
+                }
+
+                0
+            }
+        }
+
+        // Create threads.
+        let num_threads: usize = active_cpus * 2;
+        let mut uninit_threads = kalloc::Box::<[Worker]>::try_new_uninit_slice(num_threads)
+            .expect("Worker slice allocation failed");
+        for slot in uninit_threads.iter_mut() {
+            slot.write(Worker { thread: Cell::new(None), should_stop: AtomicBool::new(false) });
+        }
+        // SAFETY: Every element of `uninit_threads` was initialized above.
+        let threads = unsafe { uninit_threads.assume_init() };
+
+        for worker_ref in threads.iter() {
+            let worker_ptr: *mut c_void = (&raw const *worker_ref).cast_mut().cast();
+            // SAFETY: `Worker::body` is a valid entry point and `worker_ptr` outlives the thread.
+            let thread = unwrap_ok!(
+                unsafe {
+                    create_with_priority(
+                        c"set_migrate_fn_stress_test worker".as_ptr(),
+                        Worker::body,
+                        worker_ptr,
+                        DEFAULT_PRIORITY,
+                    )
+                },
+                "Thread::Create failed."
+            );
+            worker_ref.thread.set(Some(thread));
+            // SAFETY: `thread` was just created and has not been resumed yet.
+            unsafe { thread.resume() };
+        }
+
+        // Periodically set/unset the migrate fn of the first thread.
+        let first_thread = threads[0].thread.get().expect("initialized above");
+        let mut migrate_fn =
+            MigrateFn::new(|thread: &Thread, stage: MigrateStage| Worker::migrate(thread, stage));
+        for i in 0..10000 {
+            let _ = sleep_relative(DurationMono::from_micros(100));
+            let callback = if (i & 1) != 0 { None } else { Some(&mut migrate_fn) };
+            // SAFETY: `first_thread` is valid and `migrate_fn` outlives `first_thread` (joined
+            // below).
+            unsafe { first_thread.set_migrate_fn(callback) };
+        }
+
+        // Join threads.
+        for worker in threads.iter() {
+            // Inform the thread to stop.
+            worker.should_stop.store(true, Ordering::SeqCst);
+
+            let thread = worker.thread.get().expect("initialized above");
+            // Wait for it to finish.
+            loop {
+                let deadline =
+                    Deadline::after_mono(DurationMono::from_seconds(5), TimerSlack::none());
+                // SAFETY: `thread` is valid and joined until it succeeds.
+                if unsafe { thread.join(InstantMono(deadline.when().0)) }.is_ok() {
+                    break;
+                }
+
+                // If the thread has not completed in 5 seconds, either the thread has
+                // hung for an unknown reason or there may have been lost time due to
+                // virtualization. Keep trying until the overall test times out to
+                // differentiate between an indefinite hang and virtualization time
+                // loss.
+                //
+                // TODO(https://fxbug.dev/42158849): We are currently seeing some flakes
+                // in CI/CQ that cannot be reproduced locally. Once resolved, this
+                // additional logging can be removed.
+                // SAFETY: `thread` is still alive because `join` timed out.
+                unsafe { thread.dump(true) };
+                let mut bt = Backtrace::new();
+                // SAFETY: `thread` is still alive and `bt` is a valid `Backtrace`.
+                unsafe { thread.get_backtrace(&mut bt) };
+                bt.print();
+            }
+        }
+    }
+
+    /// Tests that `set_context_switch_fn` invokes the context switch callback as expected.
+    #[test]
+    fn set_context_switch_fn_test() {
+        // The worker thread will attempt to context switch.
+        extern "C" fn worker_body(_arg: *mut c_void) -> i32 {
+            Status::result_into_raw(sleep_relative(DurationMono::from_millis(1)))
+        }
+        // SAFETY: `worker_body` is a valid thread entry point that ignores its argument.
+        let worker = unwrap_ok!(
+            unsafe {
+                create_with_priority(
+                    c"set_context_switch_fn_test_worker".as_ptr(),
+                    worker_body,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )
+            },
+            "thread_create failed."
+        );
+
+        // Set the context switch function, and begin execution.
+        let mut context_switches: i32 = 0;
+        let mut context_switch_fn = ContextSwitchFn::new(|| {
+            context_switches += 1;
+        });
+        // SAFETY: `worker` has not been resumed yet, and `context_switch_fn` (and
+        // `context_switches`) outlives `worker` (joined below before `context_switches` is read or
+        // dropped).
+        unsafe {
+            worker.set_context_switch_fn(&mut context_switch_fn);
+            worker.resume();
+        }
+
+        // Wait for the worker thread to test itself.
+        // SAFETY: `worker` is valid and joined exactly once here.
+        let worker_retcode =
+            unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
+        expect_eq!(worker_retcode, ZX_OK, "Worker thread failed.");
+        // There are at least 4 context switches that occur as part of this test:
+        // 1. When the thread is initially scheduled.
+        // 2. When the thread is blocked for sleep.
+        // 3. When the thread is rescheduled.
+        // 4. When the thread exits.
+        //
+        // Additionally context switches may occur to additional scheduling events
+        // during regular system operation.
+        expect_ge!(context_switches, 4, "Context switch function was not called at least 4 times.");
+    }
+
+    /// Tests enabling and disabling thread memory allocation state and nested guards.
+    #[test]
+    fn scoped_allocation_disabled_test() {
+        // SAFETY: Called in a running kernel test thread context.
+        let state = unsafe { &*current_memory_allocation_state() };
+        expect_true!(state.is_enabled());
+
+        // SAFETY: Balanced with `state.enable()` on the same thread immediately below.
+        unsafe { state.disable() };
+        expect_false!(state.is_enabled());
+        // SAFETY: Balances `state.disable()` above on the same thread.
+        unsafe { state.enable() };
+        expect_true!(state.is_enabled());
+
+        {
+            expect_true!(state.is_enabled());
+            {
+                let _smad = ScopedMemoryAllocationDisabled::new();
+                expect_false!(state.is_enabled());
+                {
+                    let _nested_smad = ScopedMemoryAllocationDisabled::new();
+                    expect_false!(state.is_enabled());
+                }
+                expect_false!(state.is_enabled());
+            }
+            expect_true!(state.is_enabled());
+        }
+    }
+
+    /// Tests capturing backtraces on the current thread via `current_get_backtrace`.
+    #[test]
+    fn backtrace_static_method_test() {
+        let mut bt = Backtrace::new();
+        current_get_backtrace(&mut bt);
+
+        // Make sure we have at least one frames worth.
+        assert_gt!(bt.size(), 1usize);
+
+        bt.reset();
+        // SAFETY: `crate::get_frame!()` returns the current stack frame pointer.
+        unsafe { current_get_backtrace_with_fp(crate::get_frame!() as usize, &mut bt) };
+        assert_gt!(bt.size(), 1usize);
+
+        // See that we don't crash.
+        bt.reset();
+        // SAFETY: `0` is outside the current thread's stack bounds.
+        unsafe { current_get_backtrace_with_fp(0, &mut bt) };
+        assert_eq!(bt.size(), 0usize);
+    }
+
+    /// Tests capturing a backtrace on a running vs. blocked thread instance.
+    #[test]
+    fn backtrace_instance_method_test() {
+        #[pin_data]
+        struct Args {
+            running: AtomicBool,
+            #[pin]
+            event: Event,
+        }
+        pin_init::stack_pin_init!(let args = pin_init::pin_init!(Args {
+            running: AtomicBool::new(false),
+            event <- Event::init_unsignaled(),
+        }));
+
+        extern "C" fn helper(raw_args: *mut c_void) -> i32 {
+            // SAFETY: `raw_args` points to `args` pinned on the caller's stack, which outlives
+            // this helper thread (joined before `args` is dropped).
+            let args = unsafe { &*(raw_args as *const Args) };
+            args.running.store(true, Ordering::SeqCst);
+
+            // Busy wait.
+            while args.running.load(Ordering::SeqCst) {
+                libarch::r#yield();
+            }
+
+            // Block.
+            let _ = args.event.wait_infinite();
+
+            0
+        }
+
+        let args_ptr: *mut c_void = (&raw const *args).cast_mut().cast();
+        // SAFETY: `helper` is a valid thread entry point and `args` outlives `t` (joined by
+        // `cleanup` or explicitly below).
+        let t = unwrap_ok!(unsafe {
+            create_with_priority(c"backtrace helper".as_ptr(), helper, args_ptr, DEFAULT_PRIORITY)
+        });
+        let mut cleanup = zr::defer(|| {
+            // SAFETY: `t` is valid and has not been joined if `cleanup` runs.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+
+        // SAFETY: `t` was just created and has not been resumed yet.
+        unsafe { t.resume() };
+
+        // Wait for the thread to run.
+        while !args.running.load(Ordering::SeqCst) {
+            libarch::r#yield();
+        }
+
+        // Can't take the backtrace of a running thread.
+        let mut bt = Backtrace::new();
+        // SAFETY: `t` points to a valid `Thread` and `bt` is a valid `Backtrace`; `GetBacktrace`
+        // checks `t`'s state under its lock and returns an empty backtrace for a running thread.
+        unsafe { t.get_backtrace(&mut bt) };
+        assert_eq!(0usize, bt.size());
+
+        // Tell the thread to go block.
+        args.running.store(false, Ordering::SeqCst);
+
+        // Wait for it to block.
+        let mut state = ThreadStateKind::Running;
+        while state != ThreadStateKind::Blocked {
+            let _ = sleep_relative(DurationMono::from_micros(200));
+            // SAFETY: `t` is valid and alive until joined below.
+            let t_ref = unsafe { &*t.as_ptr() };
+            single_chain_lock_guard_owned!(
+                guard,
+                t_ref,
+                IRQ_SAVE_OPTION,
+                clt_tag!("backtrace_instance_method_test")
+            );
+            state = guard.proof().state();
+        }
+
+        // See that we can backtrace a blocked thread.
+        bt.reset();
+        // SAFETY: `t` is blocked in `args.event.wait_infinite()` and `bt` is a valid `Backtrace`.
+        unsafe { t.get_backtrace(&mut bt) };
+        assert_gt!(bt.size(), 0usize);
+
+        args.event.signal();
+
+        cleanup.cancel();
+        // SAFETY: `cleanup` was cancelled, so `t` is joined exactly once here.
+        let result = unwrap_ok!(unsafe { t.join(InstantMono::INFINITE) });
+        assert_eq!(ZX_OK, result);
+    }
+
+    /// ScopedMemoryStall is currently meant to be a no-op when executed in a kernel-only thread.
+    #[test]
+    fn scoped_memory_stall_test() {
+        // This test verifies that it, indeed, does not modify the thread's state.
+        let current_thread: *const Thread = current_get();
+
+        // Verify previous state.
+        {
+            let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
+            // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
+            // concurrent writes to `memory_stall_state` occur.
+            let state = unsafe { super::memory_stall_state(current_thread) };
+            assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
+        }
+
+        // Enter a memory stall and verify that the state has not changed.
+        {
+            let _scoped_memory_stall = ScopedMemoryStall::new();
+            let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
+            // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
+            // concurrent writes to `memory_stall_state` occur.
+            let state = unsafe { super::memory_stall_state(current_thread) };
+            assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
+        }
+
+        // After exiting the memory stall, verify that the state has not changed.
+        {
+            let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
+            // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
+            // concurrent writes to `memory_stall_state` occur.
+            let state = unsafe { super::memory_stall_state(current_thread) };
+            assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
+        }
+    }
+
+    /// Tests `ThreadRuntimeStats` state transitions and compensated runtime calculations.
+    #[test]
+    fn thread_runtime_test() {
+        const CPU_TICKS: zx_duration_mono_ticks_t = 10;
+        const QUEUE_TICKS: zx_duration_mono_ticks_t = 20;
+        pin_init::stack_pin_init!(let stats = ThreadRuntimeStats::new());
+        let mut read_res = stats.read();
+        let sched_stats = &read_res.stats;
+
+        expect_eq!(ThreadStateKind::Initial, sched_stats.current_state);
+        expect_eq!(0, sched_stats.state_change_ticks);
+        expect_eq!(0, sched_stats.total_running_ticks);
+        expect_eq!(0, sched_stats.total_ready_ticks);
+
+        let mut trs: TaskRuntimeStats = stats.get_compensated_task_runtime_stats();
+        expect_eq!(0, trs.cpu_ticks);
+        expect_eq!(0, trs.queue_ticks);
+        expect_eq!(0, trs.page_fault_ticks);
+        expect_eq!(0, trs.lock_contention_ticks);
+
+        let delay_ticks = |ticks: zx_duration_mono_ticks_t| {
+            let deadline: zx_instant_mono_ticks_t = timer_current_mono_ticks().0 + ticks;
+            loop {
+                libarch::r#yield();
+                if timer_current_mono_ticks().0 >= deadline {
+                    break;
+                }
+            }
+        };
+
+        // Test that runtime is calculated as a function of the stats and the current time spent
+        // queued.
+        // When the state is set to THREAD_READY, TotalRuntime calculates queue_ticks as:
+        //   runtime.queue_ticks + (current_mono_ticks() - state_change_ticks)
+        //
+        stats.update_irq_save(ThreadStateKind::Ready);
+
+        // Spin for at least QUEUE_TICKS, so we know that the projected amount of
+        // time has to be >= QUEUE_TICKS.
+        delay_ticks(QUEUE_TICKS);
+
+        read_res = stats.read();
+        let sched_stats = &read_res.stats;
+        expect_eq!(ThreadStateKind::Ready, sched_stats.current_state);
+        expect_ne!(0, sched_stats.state_change_ticks);
+        expect_eq!(0, sched_stats.total_running_ticks);
+        expect_eq!(0, sched_stats.total_ready_ticks); // Nothing accumulates into queue ticks until
+        // we leave the READY state.
+
+        trs = stats.get_compensated_task_runtime_stats();
+        expect_le!(QUEUE_TICKS, trs.queue_ticks);
+        expect_eq!(0, trs.cpu_ticks);
+        expect_eq!(0, trs.page_fault_ticks);
+        expect_eq!(0, trs.lock_contention_ticks);
+
+        // Test that runtime is calculated as a function of the stats and the
+        // current time spent running. When the state is set to THREAD_RUNNING,
+        // TotalRuntime calculates cpu_ticks as:
+        //
+        // runtime.cpu_ticks + (current_mono_ticks() - state_change_ticks)
+        //
+        // Start by changing state to running.
+        stats.update_irq_save(ThreadStateKind::Running);
+
+        // When we read the non-compensated stats, the total accumulated queue time
+        // has to be at least the compensated queue time before we switched to
+        // running.  The accumulated CPU time should still be zero, since we have
+        // never been in the running state, then switched out.
+        let queue_ticks_lower_bound: zx_duration_mono_ticks_t = trs.queue_ticks;
+
+        read_res = stats.read();
+        let sched_stats = &read_res.stats;
+        expect_eq!(ThreadStateKind::Running, sched_stats.current_state);
+        expect_ne!(0, sched_stats.state_change_ticks);
+        expect_eq!(0, sched_stats.total_running_ticks);
+        expect_le!(queue_ticks_lower_bound, sched_stats.total_ready_ticks);
+
+        // Spend some time in this state and make sure that only the compensated
+        // stat for the state we are in is advancing.
+        delay_ticks(CPU_TICKS);
+        trs = stats.get_compensated_task_runtime_stats();
+        expect_le!(CPU_TICKS, trs.cpu_ticks);
+        expect_eq!(sched_stats.total_ready_ticks, trs.queue_ticks);
+        expect_eq!(0, trs.page_fault_ticks);
+        expect_eq!(0, trs.lock_contention_ticks);
+
+        // Add other times.
+        const PAGE_FAULT_TICKS: zx_duration_mono_ticks_t = 30;
+        const LOCK_CONTENTION_TICKS: zx_duration_mono_ticks_t = 40;
+        let prev_trs: TaskRuntimeStats = trs;
+
+        stats.add_page_fault_ticks(PAGE_FAULT_TICKS);
+        trs = stats.get_compensated_task_runtime_stats();
+        expect_le!(prev_trs.cpu_ticks, trs.cpu_ticks);
+        expect_eq!(prev_trs.queue_ticks, trs.queue_ticks);
+        expect_eq!(PAGE_FAULT_TICKS, trs.page_fault_ticks);
+        expect_eq!(0, trs.lock_contention_ticks);
+
+        stats.add_lock_contention_ticks(LOCK_CONTENTION_TICKS);
+        trs = stats.get_compensated_task_runtime_stats();
+        expect_le!(prev_trs.cpu_ticks, trs.cpu_ticks);
+        expect_eq!(prev_trs.queue_ticks, trs.queue_ticks);
+        expect_eq!(PAGE_FAULT_TICKS, trs.page_fault_ticks);
+        expect_eq!(LOCK_CONTENTION_TICKS, trs.lock_contention_ticks);
     }
 }
 

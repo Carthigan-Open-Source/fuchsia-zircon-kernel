@@ -95,7 +95,6 @@ source_set("tests") {
   sources = [
     "idle_power_thread_tests.cc",
     "mutex_tests.cc",
-    "thread_test.cc",
   ]
   deps = [
     "//zircon/kernel/lib/arch",

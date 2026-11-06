@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn cpp_backtrace_print_without_version(bt: *const Backtrace, file: *mut FILE);
     fn cpp_backtrace_data(bt: *const Backtrace) -> *const usize;
     fn cpp_backtrace_size(bt: *const Backtrace) -> usize;
+    fn cpp_backtrace_reset(bt: *mut Backtrace);
 }
 
 /// Contains an array of return address values representing a thread's backtrace.
@@ -40,11 +41,24 @@ impl Backtrace {
         Self { _opaque: zr::OpaqueBytes::new([0u8; object_constants::kBacktraceSize]) }
     }
 
+    /// Returns the number of elements in this backtrace.
+    #[inline]
+    pub fn size(&self) -> usize {
+        // SAFETY: `self` is a valid `Backtrace` reference matching the C++ `Backtrace` layout.
+        unsafe { cpp_backtrace_size(self) }
+    }
+
+    /// Resets the size to 0.
+    #[inline]
+    pub fn reset(&mut self) {
+        // SAFETY: `self` is a valid `Backtrace` reference matching the C++ `Backtrace` layout.
+        unsafe { cpp_backtrace_reset(self) }
+    }
+
     /// Returns the recorded frame addresses as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[usize] {
-        // SAFETY: `self` is a valid `Backtrace` reference matching the C++ `Backtrace` layout.
-        let size = unsafe { cpp_backtrace_size(self).min(Self::MAX_SIZE) };
+        let size = self.size().min(Self::MAX_SIZE);
         if size == 0 {
             return &[];
         }
