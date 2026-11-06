@@ -33,6 +33,8 @@ pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
 #[macro_use]
 pub mod api;
 
+pub mod debugger;
+
 pub mod exception;
 pub use exception::{
     ArchExceptionContext, arch_dump_exception_context, arch_exception_context_user_synth_code,

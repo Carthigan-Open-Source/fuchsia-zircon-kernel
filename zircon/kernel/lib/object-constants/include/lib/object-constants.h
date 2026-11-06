@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <zircon/syscalls/debug.h>
 
 // Size and alignment constants for Rust dispatcher states stored in C++ OpaqueStorage.
 // These values must match the exact size and alignment of their corresponding Rust structs,
@@ -240,9 +241,9 @@ constexpr size_t kFutexContextStorageAlign = 8;
 // SeqLock inside runtime_stats, the mutex inside the embedded Exceptionate, and the
 // core_thread_lock spinlock - and each grows by one lock class id when lockdep is enabled. The
 // base value is taken from the compiler, not computed by hand.
-constexpr size_t kThreadDispatcherStateSize = 328 + (4 * kLockClassIdSize);
+constexpr size_t kThreadDispatcherStateSize = 344 + (4 * kLockClassIdSize);
 constexpr size_t kThreadDispatcherStateAlign = 8;
-constexpr size_t kThreadDispatcherStateOffset = 136;
+constexpr size_t kThreadDispatcherStateOffset = 120;
 
 // Size and alignment for ThreadRuntimeStatsStorage (ThreadRuntimeStats).
 constexpr size_t kThreadRuntimeStatsStorageSize = 56 + kLockClassIdSize;
@@ -267,6 +268,23 @@ constexpr size_t kHandleTableStorageSize = 192;
 constexpr size_t kHandleTableStorageSize = 176;
 #endif
 constexpr size_t kHandleTableStorageAlign = 16;
+#endif
+
+// Sizes and alignments for thread architectural register state topics.
+constexpr size_t kThreadStateGeneralRegsSize = sizeof(zx_thread_state_general_regs_t);
+constexpr size_t kThreadStateGeneralRegsAlign = alignof(zx_thread_state_general_regs_t);
+constexpr size_t kThreadStateFpRegsSize = sizeof(zx_thread_state_fp_regs_t);
+constexpr size_t kThreadStateFpRegsAlign = alignof(zx_thread_state_fp_regs_t);
+constexpr size_t kThreadStateVectorRegsSize = sizeof(zx_thread_state_vector_regs_t);
+constexpr size_t kThreadStateVectorRegsAlign = alignof(zx_thread_state_vector_regs_t);
+constexpr size_t kThreadStateDebugRegsSize = sizeof(zx_thread_state_debug_regs_t);
+constexpr size_t kThreadStateDebugRegsAlign = alignof(zx_thread_state_debug_regs_t);
+constexpr size_t kThreadStateSingleStepSize = sizeof(zx_thread_state_single_step_t);
+constexpr size_t kThreadStateSingleStepAlign = alignof(zx_thread_state_single_step_t);
+
+#ifdef __aarch64__
+constexpr size_t kThreadStateArm64SveSize = sizeof(zx_arm64_thread_state_sve_regs_t);
+constexpr size_t kThreadStateArm64SveAlign = alignof(zx_arm64_thread_state_sve_regs_t);
 #endif
 
 #endif  // ZIRCON_KERNEL_LIB_OBJECT_CONSTANTS_INCLUDE_LIB_OBJECT_CONSTANTS_H_

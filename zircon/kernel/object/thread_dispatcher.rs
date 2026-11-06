@@ -15,14 +15,20 @@ use super::thread_dispatcher_ffi::{
     cpp_thread_dispatcher_attach_to_core_thread, cpp_thread_dispatcher_current,
     cpp_thread_dispatcher_get_core_thread, cpp_thread_dispatcher_is_current,
     cpp_thread_dispatcher_lock_acquire, cpp_thread_dispatcher_lock_release,
-    cpp_thread_dispatcher_read_state, cpp_thread_dispatcher_release_core_thread_observation,
-    cpp_thread_dispatcher_reset_core_thread, cpp_thread_dispatcher_set_core_thread,
-    cpp_thread_dispatcher_set_user_entry, cpp_thread_dispatcher_write_state,
+    cpp_thread_dispatcher_release_core_thread_observation, cpp_thread_dispatcher_reset_core_thread,
+    cpp_thread_dispatcher_set_core_thread, cpp_thread_dispatcher_set_user_entry,
     cpp_thread_handle_single_shot_exiting, cpp_thread_runtime_stats_add_lock_contention_ticks,
     cpp_thread_runtime_stats_add_page_fault_ticks, cpp_thread_runtime_stats_get_compensated,
     cpp_thread_runtime_stats_init, cpp_thread_runtime_stats_update, cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
+#[cfg(target_arch = "aarch64")]
+use crate::arch_rs::debugger::{arch_arm64_sve_supported, arch_get_arm64_sve, arch_set_arm64_sve};
+use crate::arch_rs::debugger::{
+    arch_get_debug_regs, arch_get_fp_regs, arch_get_general_regs, arch_get_single_step,
+    arch_get_vector_regs, arch_set_debug_regs, arch_set_fp_regs, arch_set_general_regs,
+    arch_set_single_step, arch_set_vector_regs,
+};
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
 use crate::counters::define_kcounter;
 use crate::kernel::scheduler_state::{
@@ -30,9 +36,11 @@ use crate::kernel::scheduler_state::{
 };
 use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
+use crate::user_copy::{UserInPtr, UserOutPtr};
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use debug::{ltrace_entry_obj, ltrace_exit_obj, ltracef};
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr};
 use kprint::kprintln;
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs as object_constants;
@@ -69,6 +77,7 @@ zr::define_opaque_storage_ffi! {
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct ThreadDispatcherState {
+    /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"THRD") }>,
 
     /// A ref pointer back to the parent process.
@@ -134,6 +143,10 @@ pub struct ThreadDispatcherState {
 
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
+
+    /// Node for membership in process thread list.
+    #[pin]
+    dll_node: DoublyLinkedListNode<ThreadDispatcher>,
 }
 
 zr::static_assert_size_and_align!(
@@ -172,6 +185,7 @@ impl ThreadDispatcherState {
             suspend_count: 0.into(),
             channel_waiter <- MessageWaiter::init(),
             core_thread_lock <- KMutex::init(),
+            dll_node: DoublyLinkedListNode::new(),
             lock <- KMutex::init(),
         })
     }
@@ -252,6 +266,22 @@ impl core::ops::Deref for CurrentThreadDispatcher {
     }
 }
 
+impl DoublyLinkedListContainable<ThreadDispatcher> for ThreadDispatcher {
+    #[inline]
+    fn get_node(&self) -> &DoublyLinkedListNode<ThreadDispatcher> {
+        &self.state().dll_node
+    }
+}
+
+zr::static_assert!(
+    core::mem::size_of::<DoublyLinkedListNode<ThreadDispatcher>>()
+        == 2 * core::mem::size_of::<usize>()
+);
+zr::static_assert!(
+    core::mem::align_of::<DoublyLinkedListNode<ThreadDispatcher>>()
+        == core::mem::align_of::<usize>()
+);
+
 /// A wrapper around a pointer to the current thread's [`MessageWaiter`].
 ///
 /// This type explicitly does not implement [`Send`] or [`Sync`] (`NonNull` is neither),
@@ -286,6 +316,36 @@ impl core::ops::Deref for CurrentMessageWaiter {
 
 /// Default rights for a thread handle.
 const DEFAULT_RIGHTS: zx_rights_t = zx_types::ZX_DEFAULT_THREAD_RIGHTS;
+
+/// 16-byte-aligned stack buffer staging `N` elements of `T` between user memory and the arch
+/// register state accessors.
+#[repr(C, align(16))]
+struct AlignedBytes<const N: usize, T>([T; N]);
+
+zr::static_assert!(
+    object_constants::kThreadStateGeneralRegsAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+zr::static_assert!(
+    object_constants::kThreadStateFpRegsAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+zr::static_assert!(
+    object_constants::kThreadStateVectorRegsAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+zr::static_assert!(
+    object_constants::kThreadStateDebugRegsAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+zr::static_assert!(
+    object_constants::kThreadStateSingleStepAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+#[cfg(target_arch = "aarch64")]
+zr::static_assert!(
+    object_constants::kThreadStateArm64SveAlign <= core::mem::align_of::<AlignedBytes<0, u8>>()
+);
+#[cfg(target_arch = "aarch64")]
+zr::static_assert!(
+    core::mem::size_of::<zx_types::zx_arm64_thread_state_sve_regs_t>()
+        == object_constants::kThreadStateArm64SveSize
+);
 
 impl ThreadDispatcher {
     /// Returns default rights for a thread handle.
@@ -691,11 +751,10 @@ impl ThreadDispatcher {
     /// `token` must have been obtained from locking **this particular instance's** state lock
     /// (`self.state().lock`).
     #[inline]
-    pub(crate) unsafe fn suspended_or_in_exception_locked(
+    unsafe fn suspended_or_in_exception_locked(
         &self,
         token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> bool {
-        self.state().canary.assert();
         // SAFETY: The caller guarantees `token` was obtained by locking `self.state().lock`.
         unsafe {
             self.state().state.get(token).lifecycle() == Lifecycle::Suspended
@@ -885,42 +944,247 @@ impl ThreadDispatcher {
         ltrace_exit_obj!(self);
     }
 
-    /// Reads architectural state from this thread into `buffer`.
+    /// `SIZE` is the size in bytes of the state type to read.
+    /// `F` is a function that gets that state and has signature
+    /// `FnOnce(*mut Thread, &mut [u8; SIZE]) -> Result<(), Status>`.
+    fn read_state_generic<const SIZE: usize, F>(
+        &self,
+        get_state_func: F,
+        buffer: UserOutPtr<u8>,
+        buffer_size: usize,
+    ) -> Result<(), Status>
+    where
+        F: FnOnce(*mut Thread, &mut [u8; SIZE]) -> Result<(), Status>,
+    {
+        if buffer_size < SIZE {
+            return Err(Status::BUFFER_TOO_SMALL);
+        }
+
+        let mut state = AlignedBytes([0u8; SIZE]);
+
+        {
+            ksync::lock!(let guard = self.state().lock_lock());
+            // We can't be reading regs while the thread transitions from SUSPENDED to RUNNING.
+            // SAFETY: `guard` locks `self.state().lock`, so its token belongs to this instance.
+            if !unsafe { self.suspended_or_in_exception_locked(guard.token()) } {
+                return Err(Status::BAD_STATE);
+            }
+            let core_thread = self.core_thread_locked(guard.token());
+            get_state_func(core_thread.as_raw(), &mut state.0)?;
+        }
+
+        // Since copy may fault, copy only after releasing the lock.
+        buffer.reinterpret::<[u8; SIZE]>().copy_to_user(&state.0)
+    }
+
+    /// For debugger usage. Reads architectural state from this thread into `buffer`.
     pub fn read_state(
         &self,
         state_kind: u32,
-        buffer: *mut core::ffi::c_void,
+        buffer: UserOutPtr<u8>,
         buffer_size: usize,
     ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `ThreadDispatcher` reference.
-        let status = unsafe {
-            cpp_thread_dispatcher_read_state(
-                self as *const _ as *mut _,
-                state_kind,
-                buffer,
-                buffer_size,
-            )
-        };
-        Status::ok(status)
+        self.state().canary.assert();
+
+        ltrace_entry_obj!(self);
+
+        match state_kind {
+            zx_types::ZX_THREAD_STATE_GENERAL_REGS => {
+                self.read_state_generic::<{ object_constants::kThreadStateGeneralRegsSize }, _>(
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `out` is
+                    // 16-byte aligned for `zx_thread_state_general_regs_t`.
+                    |thread, out| unsafe { arch_get_general_regs(thread, out.as_mut_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_FP_REGS => {
+                self.read_state_generic::<{ object_constants::kThreadStateFpRegsSize }, _>(
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `out` is
+                    // 16-byte aligned for `zx_thread_state_fp_regs_t`.
+                    |thread, out| unsafe { arch_get_fp_regs(thread, out.as_mut_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_VECTOR_REGS => {
+                self.read_state_generic::<{ object_constants::kThreadStateVectorRegsSize }, _>(
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `out` is
+                    // 16-byte aligned for `zx_thread_state_vector_regs_t`.
+                    |thread, out| unsafe { arch_get_vector_regs(thread, out.as_mut_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_DEBUG_REGS => {
+                self.read_state_generic::<{ object_constants::kThreadStateDebugRegsSize }, _>(
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `out` is
+                    // 16-byte aligned for `zx_thread_state_debug_regs_t`.
+                    |thread, out| unsafe { arch_get_debug_regs(thread, out.as_mut_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_SINGLE_STEP => {
+                self.read_state_generic::<{ object_constants::kThreadStateSingleStepSize }, _>(
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `out` is
+                    // 16-byte aligned for `zx_thread_state_single_step_t`.
+                    |thread, out| unsafe { arch_get_single_step(thread, out.as_mut_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_ARM64_SVE => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if !arch_arm64_sve_supported() {
+                        return Err(Status::NOT_SUPPORTED);
+                    }
+                    self.read_state_generic::<
+                        { core::mem::size_of::<zx_types::zx_arm64_thread_state_sve_regs_t>() },
+                        _,
+                    >(
+                        // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
+                        // suspended or in an exception (no chain lock transaction active) and
+                        // `out` is 16-byte aligned for `zx_arm64_thread_state_sve_regs_t`.
+                        |thread, out| unsafe { arch_get_arm64_sve(thread, out.as_mut_ptr()) },
+                        buffer,
+                        buffer_size,
+                    )
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    Err(Status::NOT_SUPPORTED)
+                }
+            }
+            _ => Err(Status::INVALID_ARGS),
+        }
     }
 
-    /// Writes architectural state to this thread from `buffer`.
+    /// `SIZE` is the size in bytes of the state type to write.
+    /// `F` is a function that sets that state and has signature
+    /// `FnOnce(*mut Thread, &[u8]) -> Result<(), Status>`.
+    fn write_state_generic<const SIZE: usize, F>(
+        &self,
+        set_state_func: F,
+        buffer: UserInPtr<u8>,
+        buffer_size: usize,
+    ) -> Result<(), Status>
+    where
+        F: FnOnce(*mut Thread, &[u8]) -> Result<(), Status>,
+    {
+        if buffer_size < SIZE {
+            return Err(Status::BUFFER_TOO_SMALL);
+        }
+
+        let mut state = AlignedBytes([MaybeUninit::<u8>::uninit(); SIZE]);
+        let state_slice = buffer.copy_slice_from_user(&mut state.0)?;
+
+        ksync::lock!(let guard = self.state().lock_lock());
+
+        // We can't be writing regs while the thread transitions from SUSPENDED to RUNNING.
+        // SAFETY: `guard` locks `self.state().lock`, so its token belongs to this instance.
+        if !unsafe { self.suspended_or_in_exception_locked(guard.token()) } {
+            return Err(Status::BAD_STATE);
+        }
+
+        let core_thread = self.core_thread_locked(guard.token());
+        set_state_func(core_thread.as_raw(), state_slice)
+    }
+
+    /// For debugger usage. Writes architectural state to this thread from `buffer`.
     pub fn write_state(
         &self,
         state_kind: u32,
-        buffer: *const core::ffi::c_void,
+        buffer: UserInPtr<u8>,
         buffer_size: usize,
     ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `ThreadDispatcher` reference.
-        let status = unsafe {
-            cpp_thread_dispatcher_write_state(
-                self as *const _ as *mut _,
-                state_kind,
-                buffer,
-                buffer_size,
-            )
-        };
-        Status::ok(status)
+        self.state().canary.assert();
+
+        ltrace_entry_obj!(self);
+
+        match state_kind {
+            zx_types::ZX_THREAD_STATE_GENERAL_REGS => {
+                self.write_state_generic::<{ object_constants::kThreadStateGeneralRegsSize }, _>(
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `in_` is
+                    // 16-byte aligned and initialized for `zx_thread_state_general_regs_t`.
+                    |thread, in_| unsafe { arch_set_general_regs(thread, in_.as_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_FP_REGS => {
+                self.write_state_generic::<{ object_constants::kThreadStateFpRegsSize }, _>(
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `in_` is
+                    // 16-byte aligned and initialized for `zx_thread_state_fp_regs_t`.
+                    |thread, in_| unsafe { arch_set_fp_regs(thread, in_.as_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_VECTOR_REGS => {
+                self.write_state_generic::<{ object_constants::kThreadStateVectorRegsSize }, _>(
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `in_` is
+                    // 16-byte aligned and initialized for `zx_thread_state_vector_regs_t`.
+                    |thread, in_| unsafe { arch_set_vector_regs(thread, in_.as_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_DEBUG_REGS => {
+                self.write_state_generic::<{ object_constants::kThreadStateDebugRegsSize }, _>(
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `in_` is
+                    // 16-byte aligned and initialized for `zx_thread_state_debug_regs_t`.
+                    |thread, in_| unsafe { arch_set_debug_regs(thread, in_.as_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_SINGLE_STEP => {
+                self.write_state_generic::<{ object_constants::kThreadStateSingleStepSize }, _>(
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
+                    // suspended or in an exception (no chain lock transaction active) and `in_` is
+                    // 16-byte aligned and initialized for `zx_thread_state_single_step_t`.
+                    |thread, in_| unsafe { arch_set_single_step(thread, in_.as_ptr()) },
+                    buffer,
+                    buffer_size,
+                )
+            }
+            zx_types::ZX_THREAD_STATE_ARM64_SVE => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if !arch_arm64_sve_supported() {
+                        return Err(Status::NOT_SUPPORTED);
+                    }
+                    self.write_state_generic::<
+                        { core::mem::size_of::<zx_types::zx_arm64_thread_state_sve_regs_t>() },
+                        _,
+                    >(
+                        // SAFETY: `write_state_generic` holds `self.state().lock` while `thread`
+                        // is suspended or in an exception (no chain lock transaction active) and
+                        // `in_` is 16-byte aligned and initialized for
+                        // `zx_arm64_thread_state_sve_regs_t`.
+                        |thread, in_| unsafe { arch_set_arm64_sve(thread, in_.as_ptr()) },
+                        buffer,
+                        buffer_size,
+                    )
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    Err(Status::NOT_SUPPORTED)
+                }
+            }
+            _ => Err(Status::INVALID_ARGS),
+        }
     }
 
     /// Sets the base profile for this thread.
@@ -1189,7 +1453,7 @@ impl ThreadDispatcher {
     /// Returns thread task runtime stats.
     pub fn get_runtime_stats(&self) -> zx_info_task_runtime_t {
         self.state().canary.assert();
-        let mut info = core::mem::MaybeUninit::<zx_info_task_runtime_t>::uninit();
+        let mut info = MaybeUninit::<zx_info_task_runtime_t>::uninit();
         // SAFETY: `info` is a valid uninitialized out-pointer and the runtime stats pointer
         // is valid.
         unsafe {
@@ -1580,11 +1844,37 @@ mod tests {
     use super::super::job_dispatcher::JobDispatcher;
     use super::super::process_dispatcher::ProcessDispatcher;
     use super::super::singleton::get_root_job_dispatcher;
+    use super::super::wait_signal_observer::WaitSignalObserver;
     use super::{Blocked, Lifecycle, ThreadDispatcher, cpp_thread_dispatcher_reset_core_thread};
-    use crate::arch_rs::{ArchExceptionContext, InterruptDisableGuard};
+    use crate::arch_rs::{ArchExceptionContext, InterruptDisableGuard, UserEntryState};
+    use crate::kernel::event::Event;
     use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, SchedulerStateBaseProfile};
+    use crate::kernel::thread::Thread;
+    use crate::user_copy::{UserInPtr, UserOutPtr};
+    use crate::user_memory::UserMemory;
+    use core::sync::atomic::{AtomicPtr, Ordering};
+    use fbl::{DoublyLinkedList, DoublyLinkedListContainable, RefPtr};
+    use object_constants_rs as object_constants;
     use unittest::{assert_ok, expect_eq, expect_ok, expect_true, unwrap_ok};
+    use zerocopy::FromZeros;
     use zx_status::Status;
+
+    /// Sized, aligned stack storage matching C++ `arch_exception_context_t` for tests.
+    ///
+    /// Rust's [`ArchExceptionContext`] is a zero-sized facade on `x86_64` and `aarch64`, whereas
+    /// C++ `ExceptionDispatcher` dereferences a full 32-byte, 8-byte-aligned
+    /// `arch_exception_context_t`.
+    // LINT.IfChange(arch_exception_context)
+    #[repr(C, align(8))]
+    struct DummyArchExceptionContext([u64; 4]);
+    // LINT.ThenChange(//zircon/kernel/object/thread_dispatcher_ffi.cc:arch_exception_context)
+
+    #[cfg(target_arch = "riscv64")]
+    zr::static_assert_size_and_align!(
+        DummyArchExceptionContext,
+        core::mem::size_of::<ArchExceptionContext>(),
+        core::mem::align_of::<ArchExceptionContext>(),
+    );
 
     /// Tests creating and destroying a thread without initializing it.
     #[test]
@@ -1670,7 +1960,411 @@ mod tests {
         let stats = thread.dispatcher().get_stats_for_userspace();
         expect_true!(stats.is_ok());
 
+        // Verify that a thread that was never added to its process is not linked into the
+        // process thread list.
+        expect_true!(!thread.dispatcher().get_node().in_container());
+
         thread.dispatcher().assert_canary();
+    }
+
+    /// Size of the synthetic state topic used to exercise `read_state_generic` and
+    /// `write_state_generic`.
+    const FAKE_STATE_SIZE: usize = 64;
+
+    /// The `Thread` most recently passed to `fake_get_state`.
+    static FAKE_GET_STATE_THREAD: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// The `Thread` most recently passed to `fake_set_state`.
+    static FAKE_SET_STATE_THREAD: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// Last byte buffer written through `fake_set_state`.
+    static FAKE_SET_STATE_MATCHED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    /// Returns the byte `fake_get_state` writes at `index`.
+    const fn fake_state_byte(index: usize) -> u8 {
+        (index as u8) ^ 0xA5
+    }
+
+    /// Returns the byte `test_read_write_state_generic` stages in user memory at `index`.
+    const fn fake_written_byte(index: usize) -> u8 {
+        (index as u8).wrapping_mul(3) ^ 0x5C
+    }
+
+    /// Getter for the synthetic topic: records `thread` and fills `out` with `fake_state_byte`.
+    fn fake_get_state(thread: *mut Thread, out: &mut [u8; FAKE_STATE_SIZE]) -> Result<(), Status> {
+        FAKE_GET_STATE_THREAD.store(thread, Ordering::Relaxed);
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = fake_state_byte(index);
+        }
+        Ok(())
+    }
+
+    /// Getter that fails without modifying `out`.
+    fn fake_get_state_fail(
+        _thread: *mut Thread,
+        _out: &mut [u8; FAKE_STATE_SIZE],
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Setter for the synthetic topic: records `thread` and checks `in_` against
+    /// `fake_written_byte`.
+    fn fake_set_state(thread: *mut Thread, in_: &[u8]) -> Result<(), Status> {
+        FAKE_SET_STATE_THREAD.store(thread, Ordering::Relaxed);
+        let matched = in_.len() == FAKE_STATE_SIZE
+            && in_.iter().enumerate().all(|(index, &byte)| byte == fake_written_byte(index));
+        FAKE_SET_STATE_MATCHED.store(matched, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Setter that fails without modifying thread state.
+    fn fake_set_state_fail(_thread: *mut Thread, _in: &[u8]) -> Result<(), Status> {
+        Err(Status::INVALID_ARGS)
+    }
+
+    /// Tests register state topic size boundaries, SVE gating, and unknown topic rejection.
+    #[test]
+    fn test_thread_read_write_state_topics() {
+        let (job, _job_rights) =
+            unwrap_ok!(JobDispatcher::create(0, get_root_job_dispatcher().clone()), "job created");
+        let (process, _process_rights, _vmar, _vmar_rights) = unwrap_ok!(
+            ProcessDispatcher::create(job.dispatcher().clone(), b"k-ut-p5", 0),
+            "process created"
+        );
+        let (thread, _rights) = unwrap_ok!(
+            ThreadDispatcher::create(process.dispatcher().clone(), 0, b"k-ut-t5"),
+            "thread created"
+        );
+        assert_ok!(thread.dispatcher().initialize(), "thread init");
+
+        let topics: [(u32, usize); 5] = [
+            (zx_types::ZX_THREAD_STATE_GENERAL_REGS, object_constants::kThreadStateGeneralRegsSize),
+            (zx_types::ZX_THREAD_STATE_FP_REGS, object_constants::kThreadStateFpRegsSize),
+            (zx_types::ZX_THREAD_STATE_VECTOR_REGS, object_constants::kThreadStateVectorRegsSize),
+            (zx_types::ZX_THREAD_STATE_DEBUG_REGS, object_constants::kThreadStateDebugRegsSize),
+            (zx_types::ZX_THREAD_STATE_SINGLE_STEP, object_constants::kThreadStateSingleStepSize),
+        ];
+
+        for (topic, size) in topics {
+            for short_size in [0, size - 1] {
+                expect_true!(
+                    thread.dispatcher().read_state(
+                        topic,
+                        UserOutPtr::new(core::ptr::null_mut()),
+                        short_size,
+                    ) == Err(Status::BUFFER_TOO_SMALL)
+                );
+                expect_true!(
+                    thread.dispatcher().write_state(
+                        topic,
+                        UserInPtr::new(core::ptr::null()),
+                        short_size,
+                    ) == Err(Status::BUFFER_TOO_SMALL)
+                );
+            }
+            for valid_size in [size, size + 1] {
+                expect_true!(
+                    thread.dispatcher().read_state(
+                        topic,
+                        UserOutPtr::new(core::ptr::null_mut()),
+                        valid_size,
+                    ) == Err(Status::BAD_STATE)
+                );
+                expect_true!(
+                    thread.dispatcher().write_state(
+                        topic,
+                        UserInPtr::new(core::ptr::null()),
+                        valid_size,
+                    ) == Err(Status::INVALID_ARGS)
+                );
+            }
+        }
+
+        // `#[unittest::suite]` drops `#[cfg]` on test functions, so exercise ARM64 SVE across all
+        // architectures here: on aarch64 systems with SVE, size validation applies; otherwise
+        // `NOT_SUPPORTED` takes precedence even over a zero-length buffer.
+        #[cfg(target_arch = "aarch64")]
+        let sve_size = if super::arch_arm64_sve_supported() {
+            Some(object_constants::kThreadStateArm64SveSize)
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let sve_size: Option<usize> = None;
+
+        if let Some(size) = sve_size {
+            for short_size in [0, size - 1] {
+                expect_true!(
+                    thread.dispatcher().read_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserOutPtr::new(core::ptr::null_mut()),
+                        short_size,
+                    ) == Err(Status::BUFFER_TOO_SMALL)
+                );
+                expect_true!(
+                    thread.dispatcher().write_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserInPtr::new(core::ptr::null()),
+                        short_size,
+                    ) == Err(Status::BUFFER_TOO_SMALL)
+                );
+            }
+            for valid_size in [size, size + 1] {
+                expect_true!(
+                    thread.dispatcher().read_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserOutPtr::new(core::ptr::null_mut()),
+                        valid_size,
+                    ) == Err(Status::BAD_STATE)
+                );
+                expect_true!(
+                    thread.dispatcher().write_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserInPtr::new(core::ptr::null()),
+                        valid_size,
+                    ) == Err(Status::INVALID_ARGS)
+                );
+            }
+        } else {
+            for size in [0, 4096] {
+                expect_true!(
+                    thread.dispatcher().read_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserOutPtr::new(core::ptr::null_mut()),
+                        size,
+                    ) == Err(Status::NOT_SUPPORTED)
+                );
+                expect_true!(
+                    thread.dispatcher().write_state(
+                        zx_types::ZX_THREAD_STATE_ARM64_SVE,
+                        UserInPtr::new(core::ptr::null()),
+                        size,
+                    ) == Err(Status::NOT_SUPPORTED)
+                );
+            }
+        }
+
+        // Reserved gap topic 3 and out-of-range topics fail with INVALID_ARGS regardless of size.
+        for invalid_topic in [3u32, 999u32] {
+            expect_true!(
+                thread.dispatcher().read_state(
+                    invalid_topic,
+                    UserOutPtr::new(core::ptr::null_mut()),
+                    0,
+                ) == Err(Status::INVALID_ARGS)
+            );
+            expect_true!(
+                thread.dispatcher().write_state(
+                    invalid_topic,
+                    UserInPtr::new(core::ptr::null()),
+                    0
+                ) == Err(Status::INVALID_ARGS)
+            );
+        }
+
+        thread.dispatcher().assert_canary();
+    }
+
+    /// Tests `read_state_generic` and `write_state_generic` user-copy, state gating, and errors.
+    #[test]
+    fn test_read_write_state_generic() {
+        let mem = UserMemory::create(FAKE_STATE_SIZE * 2).expect("user memory created");
+        let root_job = JobDispatcher::create_root_job();
+        let (proc_handle, _proc_rights, _vmar, _vmar_rights) =
+            ProcessDispatcher::create(root_job, b"k-ut-p6", 0).expect("process created");
+        let (thread_handle, _rights) =
+            ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-t6")
+                .expect("thread created");
+        let thread = thread_handle.dispatcher();
+        assert_ok!(thread.initialize(), "thread init");
+
+        let expected_core_thread = {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            let raw = thread.core_thread_locked(guard.token()).as_raw();
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running);
+            }
+            raw
+        };
+
+        // Short caller buffers must be rejected before checking thread state or touching memory.
+        expect_true!(
+            thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_get_state,
+                mem.user_out::<u8>(),
+                FAKE_STATE_SIZE - 1,
+            ) == Err(Status::BUFFER_TOO_SMALL)
+        );
+        expect_true!(
+            thread.write_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_set_state,
+                mem.user_in::<u8>(),
+                FAKE_STATE_SIZE - 1,
+            ) == Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Running without an active exception must reject both reads and writes with BAD_STATE.
+        expect_true!(
+            thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_get_state,
+                mem.user_out::<u8>(),
+                FAKE_STATE_SIZE,
+            ) == Err(Status::BAD_STATE)
+        );
+        expect_true!(
+            thread.write_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_set_state,
+                mem.user_in::<u8>(),
+                FAKE_STATE_SIZE,
+            ) == Err(Status::BAD_STATE)
+        );
+
+        // Transition to Suspended and verify user-memory read/write and oversize buffer handling.
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Suspended);
+            }
+        }
+
+        const SENTINEL: u8 = 0xEE;
+        for i in 0..(FAKE_STATE_SIZE + 8) {
+            unwrap_ok!(mem.put::<u8>(SENTINEL, i));
+        }
+        FAKE_GET_STATE_THREAD.store(core::ptr::null_mut(), Ordering::Relaxed);
+        expect_ok!(thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+            fake_get_state,
+            mem.user_out::<u8>(),
+            FAKE_STATE_SIZE + 8,
+        ));
+        expect_true!(FAKE_GET_STATE_THREAD.load(Ordering::Relaxed) == expected_core_thread);
+        for i in 0..FAKE_STATE_SIZE {
+            expect_eq!(unwrap_ok!(mem.get::<u8>(i)), fake_state_byte(i));
+        }
+        // Bytes past `FAKE_STATE_SIZE` in an oversize caller buffer must remain untouched.
+        for i in FAKE_STATE_SIZE..(FAKE_STATE_SIZE + 8) {
+            expect_eq!(unwrap_ok!(mem.get::<u8>(i)), SENTINEL);
+        }
+
+        for i in 0..FAKE_STATE_SIZE {
+            unwrap_ok!(mem.put::<u8>(fake_written_byte(i), i));
+        }
+        FAKE_SET_STATE_THREAD.store(core::ptr::null_mut(), Ordering::Relaxed);
+        FAKE_SET_STATE_MATCHED.store(false, Ordering::Relaxed);
+        expect_ok!(thread.write_state_generic::<FAKE_STATE_SIZE, _>(
+            fake_set_state,
+            mem.user_in::<u8>(),
+            FAKE_STATE_SIZE + 8,
+        ));
+        expect_true!(FAKE_SET_STATE_THREAD.load(Ordering::Relaxed) == expected_core_thread);
+        expect_true!(FAKE_SET_STATE_MATCHED.load(Ordering::Relaxed));
+
+        // Arch getter and setter errors propagate directly to the caller.
+        expect_true!(
+            thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_get_state_fail,
+                mem.user_out::<u8>(),
+                FAKE_STATE_SIZE,
+            ) == Err(Status::NOT_SUPPORTED)
+        );
+        expect_true!(
+            thread.write_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_set_state_fail,
+                mem.user_in::<u8>(),
+                FAKE_STATE_SIZE,
+            ) == Err(Status::INVALID_ARGS)
+        );
+
+        // User-memory copy failure after releasing the state lock propagates INVALID_ARGS.
+        FAKE_GET_STATE_THREAD.store(core::ptr::null_mut(), Ordering::Relaxed);
+        expect_true!(
+            thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+                fake_get_state,
+                UserOutPtr::new(core::ptr::null_mut()),
+                FAKE_STATE_SIZE,
+            ) == Err(Status::INVALID_ARGS)
+        );
+        expect_true!(FAKE_GET_STATE_THREAD.load(Ordering::Relaxed) == expected_core_thread);
+
+        // Running while blocked in an active exception must also allow both reads and writes.
+        let report = zx_types::zx_exception_report_t {
+            header: zx_types::zx_exception_header_t {
+                size: core::mem::size_of::<zx_types::zx_exception_report_t>() as u32,
+                type_: zx_types::ZX_EXCP_GENERAL,
+            },
+            context: zx_types::zx_exception_context_t::new_zeroed(),
+        };
+        let dummy_arch_context = DummyArchExceptionContext([0; 4]);
+        // SAFETY: `report` and `dummy_arch_context` match the size and alignment of C++
+        // `arch_exception_context_t` and remain valid on this stack frame until `exception.clear()`
+        // is called below.
+        let exception = unsafe {
+            ExceptionDispatcher::create(
+                thread.clone(),
+                zx_types::ZX_EXCP_GENERAL,
+                &raw const report,
+                (&raw const dummy_arch_context).cast::<ArchExceptionContext>(),
+            )
+        }
+        .expect("exception created");
+
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            let token = guard.as_mut().token_mut();
+            // SAFETY: `token` was obtained by locking `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(token, Lifecycle::Running);
+                thread.set_exception_dispatcher_locked(
+                    token,
+                    exception.clone(),
+                    zx_types::ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER,
+                );
+            }
+        }
+
+        expect_ok!(thread.read_state_generic::<FAKE_STATE_SIZE, _>(
+            fake_get_state,
+            mem.user_out::<u8>(),
+            FAKE_STATE_SIZE,
+        ));
+        expect_ok!(thread.write_state_generic::<FAKE_STATE_SIZE, _>(
+            fake_set_state,
+            mem.user_in::<u8>(),
+            FAKE_STATE_SIZE,
+        ));
+
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                expect_eq!(thread.clear_exception_locked(guard.as_mut().token_mut()), false);
+            }
+        }
+        exception.clear();
+
+        // Clean up the unstarted core thread and transition through Dying to Dead before drop.
+        {
+            ksync::lock!(let mut guard = thread.state().lock_lock());
+            // SAFETY: `guard` holds `thread`'s state lock.
+            unsafe {
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dying);
+                thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
+            }
+            if let Some(core_thread) = thread.try_core_thread_locked(guard.token()) {
+                // SAFETY: `thread` is valid and `guard` holds the state lock.
+                unsafe {
+                    cpp_thread_dispatcher_reset_core_thread(
+                        core::ptr::from_ref(&**thread).cast_mut(),
+                    );
+                }
+                // SAFETY: `core_thread` was initialized but never started, so forgetting it cleans
+                // up.
+                unsafe { core_thread.forget() };
+            }
+        }
     }
 
     /// Tests mapping thread lifecycle and blocked reason to user-facing thread state.
@@ -1756,13 +2450,12 @@ mod tests {
                 size: core::mem::size_of::<zx_types::zx_exception_report_t>() as u32,
                 type_: zx_types::ZX_EXCP_GENERAL,
             },
-            // SAFETY: `zx_exception_context_t` is a C ABI struct of integer fields where all-zeroes
-            // is a valid bit pattern.
-            context: unsafe { core::mem::zeroed() },
+            context: zx_types::zx_exception_context_t::new_zeroed(),
         };
-        let dummy_arch_context: u64 = 0;
-        // SAFETY: `report` and `dummy_arch_context` remain valid on this stack frame until
-        // `exception.clear()` is called below.
+        let dummy_arch_context = DummyArchExceptionContext([0; 4]);
+        // SAFETY: `report` and `dummy_arch_context` match the size and alignment of C++
+        // `arch_exception_context_t` and remain valid on this stack frame until `exception.clear()`
+        // is called below.
         let exception = unsafe {
             ExceptionDispatcher::create(
                 thread.clone(),
@@ -1900,5 +2593,102 @@ mod tests {
                 unsafe { core_thread.forget() };
             }
         }
+    }
+
+    /// Tests linking `ThreadDispatcher` nodes in Rust and C++ `ProcessDispatcher` thread lists.
+    #[test]
+    fn test_thread_process_list_node() {
+        let root_job = JobDispatcher::create_root_job();
+        let (observer_proc, _obs_rights, _obs_vmar, _obs_vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root_job.clone(), b"k-ut-obs", 0));
+        let (proc_handle, proc_rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root_job.clone(), b"k-ut-plist", 0));
+        let process = proc_handle.dispatcher().clone();
+
+        let (thread1_handle, _rights1) =
+            unwrap_ok!(ThreadDispatcher::create(process.clone(), 0, b"k-ut-tl1"));
+        let (thread2_handle, _rights2) =
+            unwrap_ok!(ThreadDispatcher::create(process.clone(), 0, b"k-ut-tl2"));
+        let thread1 = thread1_handle.dispatcher().clone();
+        let thread2 = thread2_handle.dispatcher().clone();
+        assert_ok!(thread1.initialize(), "thread1 init");
+        assert_ok!(thread2.initialize(), "thread2 init");
+
+        let koid1 = thread1.get_koid();
+        let koid2 = thread2.get_koid();
+        expect_true!(!thread1.get_node().in_container());
+        expect_true!(!thread2.get_node().in_container());
+
+        // Exercise the `DoublyLinkedListContainable` implementation on a Rust list first.
+        pin_init::stack_pin_init!(let list = DoublyLinkedList::<RefPtr<ThreadDispatcher>>::new());
+        list.as_mut().push_back(thread1.clone());
+        list.as_mut().push_back(thread2.clone());
+        expect_true!(thread1.get_node().in_container());
+        expect_true!(thread2.get_node().in_container());
+        let mut iter = list.iter();
+        expect_eq!(iter.next().expect("iter thread1").get_koid(), koid1);
+        expect_eq!(iter.next().expect("iter thread2").get_koid(), koid2);
+        expect_true!(iter.next().is_none());
+
+        let popped1 = list.as_mut().pop_front().expect("pop thread1");
+        expect_eq!(popped1.get_koid(), koid1);
+        expect_true!(!thread1.get_node().in_container());
+        expect_true!(thread2.get_node().in_container());
+        let popped2 = list.as_mut().pop_front().expect("pop thread2");
+        expect_eq!(popped2.get_koid(), koid2);
+        expect_true!(!thread2.get_node().in_container());
+        expect_true!(list.is_empty());
+
+        // Pre-suspend both threads and start them on `process`, linking their Rust nodes into C++
+        // `ProcessDispatcher::thread_list_` via `rust_thread_dispatcher_get_dll_node`.
+        assert_ok!(thread1.suspend(), "thread1 suspend");
+        assert_ok!(thread2.suspend(), "thread2 suspend");
+        let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
+        assert_ok!(thread1.start(entry, true), "thread1 start");
+        assert_ok!(thread2.start(entry, false), "thread2 start");
+
+        expect_true!(thread1.get_node().in_container());
+        expect_true!(thread2.get_node().in_container());
+        expect_eq!(process.lookup_thread_by_id(koid1).expect("lookup thread1").get_koid(), koid1);
+        expect_eq!(process.lookup_thread_by_id(koid2).expect("lookup thread2").get_koid(), koid2);
+        let koids = unwrap_ok!(process.get_threads(), "process get_threads");
+        expect_eq!(koids.len(), 2usize);
+        expect_true!(koids.contains(&koid1));
+        expect_true!(koids.contains(&koid2));
+
+        // Watch `ZX_TASK_TERMINATED` from a separate handle table (`process` tears down its own
+        // handle table before asserting `ZX_TASK_TERMINATED`) and kill `process` so both threads
+        // unlink from `ProcessDispatcher::thread_list_`.
+        let proc_hv = unwrap_ok!(
+            observer_proc.dispatcher().make_and_add_handle_from_ref(process.clone(), proc_rights)
+        );
+        pin_init::stack_pin_init!(let terminated = Event::init_unsignaled());
+        let mut wait_observer = WaitSignalObserver::new();
+        {
+            let handle_table = observer_proc.dispatcher().handle_table();
+            ksync::lock!(let guard = handle_table.read_lock());
+            let handle = handle_table
+                .get_handle_locked(guard.token(), observer_proc.dispatcher(), proc_hv)
+                .expect("process handle in observer table");
+            unwrap_ok!(wait_observer.begin(
+                guard.token(),
+                terminated.as_ref().get_ref(),
+                &handle,
+                zx_types::ZX_TASK_TERMINATED,
+            ));
+        }
+
+        process.kill(0);
+        expect_ok!(terminated.wait_infinite());
+        let observed = wait_observer.end();
+        expect_true!((observed & zx_types::ZX_TASK_TERMINATED) != 0);
+        let _ = observer_proc.dispatcher().remove_handle(proc_hv);
+
+        expect_true!(!thread1.get_node().in_container());
+        expect_true!(!thread2.get_node().in_container());
+        expect_true!(process.lookup_thread_by_id(koid1).is_none());
+        expect_true!(process.lookup_thread_by_id(koid2).is_none());
+
+        root_job.kill(0);
     }
 }

@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/object-constants.h>
-#include <lib/user_copy/user_ptr.h>
 
 #include <fbl/alloc_checker.h>
 #include <kernel/ffi.h>
@@ -14,6 +13,12 @@
 
 static_assert(sizeof(ThreadDispatcher::CoreThreadObservation) == 2 * sizeof(uintptr_t));
 static_assert(alignof(ThreadDispatcher::CoreThreadObservation) == alignof(uintptr_t));
+
+// Keep in sync with `DummyArchExceptionContext` in `thread_dispatcher.rs` tests.
+// LINT.IfChange(arch_exception_context)
+static_assert(sizeof(arch_exception_context_t) == 32);
+static_assert(alignof(arch_exception_context_t) == 8);
+// LINT.ThenChange(//zircon/kernel/object/thread_dispatcher.rs:arch_exception_context)
 
 // The blocked reason crosses the FFI as a raw uint32_t in both directions (SetBlockedReason and
 // rust_thread_dispatcher_set_blocked_reason), and the mapping to zx_thread_state_t lives on the
@@ -134,18 +139,6 @@ FFI_ALWAYS_INLINE int cpp_thread_start_routine_entry(void* thread) {
   return ThreadDispatcher::StartRoutine(thread);
 }
 
-zx_status_t cpp_thread_dispatcher_read_state(ThreadDispatcher* thread, uint32_t state_kind,
-                                             void* buffer, size_t buffer_size) {
-  return thread->ReadState(static_cast<zx_thread_state_topic_t>(state_kind),
-                           make_user_out_ptr(buffer), buffer_size);
-}
-
-zx_status_t cpp_thread_dispatcher_write_state(ThreadDispatcher* thread, uint32_t state_kind,
-                                              const void* buffer, size_t buffer_size) {
-  return thread->WriteState(static_cast<zx_thread_state_topic_t>(state_kind),
-                            make_user_in_ptr(buffer), buffer_size);
-}
-
 zx_status_t cpp_sys_thread_raise_exception(uint32_t options, zx_excp_type_t type,
                                            const zx_exception_context_t* user_context) {
   if (options != ZX_EXCEPTION_TARGET_JOB_DEBUGGER || type != ZX_EXCP_USER || !user_context) {
@@ -180,4 +173,5 @@ FFI_ALWAYS_INLINE void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher*
   Guard<SpinLock, IrqSave> core_thread_guard{core_thread_lock};
   thread->core_thread_ = nullptr;
 }
+
 }  // extern "C"

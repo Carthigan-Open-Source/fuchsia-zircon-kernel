@@ -42,7 +42,6 @@ class ThreadDispatcher;
 // already be visible.
 extern "C" {
 void* rust_thread_dispatcher_get_exceptionate(const ThreadDispatcher* thread);
-bool rust_thread_dispatcher_suspended_or_in_exception_locked(const ThreadDispatcher* thread);
 void* rust_thread_dispatcher_get_core_thread_lock(const ThreadDispatcher* thread);
 
 // Allocates and constructs a ThreadDispatcher. The Rust ThreadDispatcher::create() calls this
@@ -82,10 +81,23 @@ void* rust_thread_dispatcher_get_runtime_stats(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
 
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
+void* rust_thread_dispatcher_get_dll_node(ThreadDispatcher* thread);
 }
 
-class ThreadDispatcher final : public Dispatcher,
-                               public fbl::DoublyLinkedListable<ThreadDispatcher*> {
+struct ThreadDispatcherListTraits {
+  using NodeState = fbl::DoublyLinkedListNodeState<ThreadDispatcher*, fbl::NodeOptions::None>;
+  static_assert(sizeof(NodeState) == 2 * sizeof(uintptr_t));
+  static_assert(alignof(NodeState) == alignof(uintptr_t));
+
+  using PtrType = ThreadDispatcher*;
+  using TagType = fbl::DefaultObjectTag;
+  using PtrTraits = fbl::internal::ContainerPtrTraits<PtrType>;
+  static NodeState& node_state(ThreadDispatcher& obj) {
+    return *reinterpret_cast<NodeState*>(rust_thread_dispatcher_get_dll_node(&obj));
+  }
+};
+
+class ThreadDispatcher final : public Dispatcher {
  public:
   // When in a blocking syscall, or blocked in an exception, the blocking reason.
   // There is one of these for each syscall marked "blocking".
@@ -207,12 +219,6 @@ class ThreadDispatcher final : public Dispatcher,
   TaskRuntimeStats GetCompensatedTaskRuntimeStats() const {
     return runtime_stats().GetCompensatedTaskRuntimeStats();
   }
-
-  // For debugger usage.
-  zx_status_t ReadState(zx_thread_state_topic_t state_kind, user_out_ptr<void> buffer,
-                        size_t buffer_size) TA_EXCL(get_lock());
-  zx_status_t WriteState(zx_thread_state_topic_t state_kind, user_in_ptr<const void> buffer,
-                         size_t buffer_size) TA_EXCL(get_lock());
 
   // Blocking syscalls, once they commit to a path that will likely block the
   // thread, use this helper class to properly set/restore |blocked_reason_|.
@@ -368,18 +374,6 @@ class ThreadDispatcher final : public Dispatcher,
   // kernel level entry point
   static int StartRoutine(void* arg);
 
-  // Returns true if the thread is suspended or processing an exception.
-  bool SuspendedOrInExceptionLocked() TA_REQ(get_lock()) {
-    return rust_thread_dispatcher_suspended_or_in_exception_locked(this);
-  }
-
-  template <typename T, typename F>
-  zx_status_t ReadStateGeneric(F get_state_func, user_out_ptr<void> buffer, size_t buffer_size)
-      TA_EXCL(get_lock());
-  template <typename T, typename F>
-  zx_status_t WriteStateGeneric(F set_state_func, user_in_ptr<const void> buffer,
-                                size_t buffer_size) TA_EXCL(get_lock());
-
   // Sets the lower level kernel thread backing this dispatcher.
   //
   // Thread safety analysis is disabled here because this runs before the dispatcher has been
@@ -418,8 +412,9 @@ class ThreadDispatcher final : public Dispatcher,
 
   // Stores the Rust ThreadDispatcherState instance. It currently holds the canary, parent
   // process reference, state machine, runtime stats, blocked reason, exceptionate, exception
-  // dispatcher, exceptionate type, suspend count, channel waiter, core thread lock, and state
-  // lock; the remaining fields above migrate into it as the methods that use them move to Rust.
+  // dispatcher, exceptionate type, suspend count, channel waiter, core thread lock, process
+  // thread list node, and state lock; the remaining fields above migrate into it as the methods
+  // that use them move to Rust.
   OpaqueStorage<kThreadDispatcherStateSize, kThreadDispatcherStateAlign> opaque_storage_;
 };
 
@@ -434,10 +429,6 @@ void cpp_thread_dispatcher_observe_core_thread(
     ThreadDispatcher* thread, ffi::Uninitialized<ThreadDispatcher::CoreThreadObservation>* out_obs);
 void cpp_thread_dispatcher_release_core_thread_observation(
     ThreadDispatcher::CoreThreadObservation* obs);
-zx_status_t cpp_thread_dispatcher_read_state(ThreadDispatcher* thread, uint32_t state_kind,
-                                             void* buffer, size_t buffer_size);
-zx_status_t cpp_thread_dispatcher_write_state(ThreadDispatcher* thread, uint32_t state_kind,
-                                              const void* buffer, size_t buffer_size);
 zx_status_t cpp_sys_thread_raise_exception(uint32_t options, zx_excp_type_t type,
                                            const zx_exception_context_t* user_context);
 }

@@ -423,7 +423,9 @@ class ProcessDispatcher final
   const JobPolicy policy_;
 
   // list of threads in this process
-  fbl::DoublyLinkedList<ThreadDispatcher*> thread_list_ TA_GUARDED(get_lock());
+  fbl::DoublyLinkedList<ThreadDispatcher*, fbl::DefaultObjectTag, fbl::SizeOrder::N,
+                        ThreadDispatcherListTraits>
+      thread_list_ TA_GUARDED(get_lock());
 
   // The address space used when a thread of this process is executing in restricted mode.  This
   // field is only non-null if this process is a "shared process".

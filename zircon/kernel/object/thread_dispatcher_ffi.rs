@@ -12,8 +12,9 @@ use super::thread_dispatcher::{
 };
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
 use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::thread::Thread;
 use core::mem::MaybeUninit;
-use fbl::RefPtr;
+use fbl::{DoublyLinkedListContainable, RefPtr};
 use zx_status::Status;
 use zx_types::{
     zx_exception_context_t, zx_excp_type_t, zx_info_task_runtime_t, zx_koid_t, zx_status_t,
@@ -81,7 +82,7 @@ unsafe extern "C" {
     /// valid kernel `Thread`.
     pub(crate) fn cpp_thread_dispatcher_set_core_thread(
         thread: *mut ThreadDispatcher,
-        core_thread: *mut crate::kernel::thread::Thread,
+        core_thread: *mut Thread,
     );
 
     /// Loads the lower level kernel thread from a ThreadDispatcher, which is null once
@@ -93,7 +94,7 @@ unsafe extern "C" {
     /// dispatcher's state lock: `core_thread_` is `TA_GUARDED(get_lock())` on the C++ side.
     pub(crate) fn cpp_thread_dispatcher_get_core_thread(
         thread: *const ThreadDispatcher,
-    ) -> *mut crate::kernel::thread::Thread;
+    ) -> *mut Thread;
 
     /// Stores the register values userspace will start executing with.
     ///
@@ -115,7 +116,7 @@ unsafe extern "C" {
     /// dispatcher's live kernel thread.
     pub(crate) fn cpp_thread_dispatcher_attach_to_core_thread(
         thread: *mut ThreadDispatcher,
-        core_thread: *mut crate::kernel::thread::Thread,
+        core_thread: *mut Thread,
     );
 
     /// Enters userspace on a newly created thread. Does not return.
@@ -189,32 +190,6 @@ unsafe extern "C" {
         storage: *mut core::ffi::c_void,
         out_stats: *mut core::mem::MaybeUninit<zx_info_task_runtime_t>,
     );
-
-    /// Reads thread architectural state.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher`.
-    /// `buffer` must point to at least `buffer_size` writable bytes.
-    pub(crate) fn cpp_thread_dispatcher_read_state(
-        thread: *mut ThreadDispatcher,
-        state_kind: u32,
-        buffer: *mut core::ffi::c_void,
-        buffer_size: usize,
-    ) -> zx_status_t;
-
-    /// Writes thread architectural state.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher`.
-    /// `buffer` must point to at least `buffer_size` readable bytes.
-    pub(crate) fn cpp_thread_dispatcher_write_state(
-        thread: *mut ThreadDispatcher,
-        state_kind: u32,
-        buffer: *const core::ffi::c_void,
-        buffer_size: usize,
-    ) -> zx_status_t;
 
     /// Raises an exception for job debugger.
     ///
@@ -362,20 +337,12 @@ pub unsafe extern "C" fn rust_thread_dispatcher_set_blocked_reason(reason: u32) 
     ThreadDispatcher::set_blocked_reason(reason).0
 }
 
-/// Returns true if suspended or in exception.
-///
-/// # Safety
-///
-/// The caller must hold `thread`'s state lock (`get_lock()`).
+/// Returns a pointer to the thread's doubly linked list node in the process thread list.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_suspended_or_in_exception_locked(
+pub extern "C" fn rust_thread_dispatcher_get_dll_node(
     thread: &ThreadDispatcher,
-) -> bool {
-    // SAFETY: The caller holds `thread`'s state lock.
-    unsafe {
-        let token = ksync::LockToken::new();
-        thread.suspended_or_in_exception_locked(&token)
-    }
+) -> *mut core::ffi::c_void {
+    core::ptr::from_ref(thread.get_node()).cast_mut().cast()
 }
 
 /// Returns a pointer to the thread's core thread spinlock, as a C++ `Lock<SpinLock>`.

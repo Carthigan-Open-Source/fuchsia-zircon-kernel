@@ -124,7 +124,7 @@ pub fn sys_thread_read_state(
     let thread = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<ThreadDispatcher>(up, handle, ZX_RIGHT_READ)
     })?;
-    thread.read_state(kind, buffer.reinterpret::<core::ffi::c_void>().as_ptr(), buffer_size)?;
+    thread.read_state(kind, buffer, buffer_size)?;
     Ok(())
 }
 
@@ -145,7 +145,7 @@ pub fn sys_thread_write_state(
     let thread = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<ThreadDispatcher>(up, handle, ZX_RIGHT_WRITE)
     })?;
-    thread.write_state(kind, buffer.reinterpret::<core::ffi::c_void>().as_ptr(), buffer_size)?;
+    thread.write_state(kind, buffer, buffer_size)?;
     Ok(())
 }
 

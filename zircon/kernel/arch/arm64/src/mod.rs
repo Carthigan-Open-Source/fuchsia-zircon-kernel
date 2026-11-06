@@ -8,7 +8,7 @@ mod arch;
 mod asid_allocator;
 pub mod cache;
 pub mod crashlog;
-mod debugger;
+pub mod debugger;
 mod exceptions;
 mod feature;
 mod fpu;

@@ -14,10 +14,8 @@
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
-#include <zircon/syscalls/debug.h>
 #include <zircon/types.h>
 
-#include <arch/debugger.h>
 #include <arch/exception.h>
 #include <arch/regs.h>
 #include <arch/vm.h>
@@ -119,128 +117,4 @@ int ThreadDispatcher::StartRoutine(void* arg) {
   // switch to user mode and start the process
   arch_enter_uspace(&iframe);
   __UNREACHABLE;
-}
-
-// T is the state type to read.
-// F is a function that gets state T and has signature |zx_status_t (F)(Thread*, T*)|.
-template <typename T, typename F>
-zx_status_t ThreadDispatcher::ReadStateGeneric(F get_state_func, user_out_ptr<void> buffer,
-                                               size_t buffer_size) {
-  if (buffer_size < sizeof(T)) {
-    return ZX_ERR_BUFFER_TOO_SMALL;
-  }
-
-  T state{};
-
-  {
-    Guard<CriticalMutex> guard{get_lock()};
-    // We can't be reading regs while the thread transitions from SUSPENDED to RUNNING.
-    if (!SuspendedOrInExceptionLocked()) {
-      return ZX_ERR_BAD_STATE;
-    }
-    zx_status_t status = get_state_func(core_thread_, &state);
-    if (status != ZX_OK) {
-      return status;
-    }
-  }
-
-  // Since copy may fault, copy only after releasing the lock.
-  return buffer.reinterpret<T>().copy_to_user(state);
-}
-
-zx_status_t ThreadDispatcher::ReadState(zx_thread_state_topic_t state_kind,
-                                        user_out_ptr<void> buffer, size_t buffer_size) {
-  AssertCanary();
-
-  LTRACE_ENTRY_OBJ;
-
-  switch (state_kind) {
-    case ZX_THREAD_STATE_GENERAL_REGS:
-      return ReadStateGeneric<zx_thread_state_general_regs_t>(arch_get_general_regs, buffer,
-                                                              buffer_size);
-    case ZX_THREAD_STATE_FP_REGS:
-      return ReadStateGeneric<zx_thread_state_fp_regs_t>(arch_get_fp_regs, buffer, buffer_size);
-    case ZX_THREAD_STATE_VECTOR_REGS:
-      return ReadStateGeneric<zx_thread_state_vector_regs_t>(arch_get_vector_regs, buffer,
-                                                             buffer_size);
-    case ZX_THREAD_STATE_DEBUG_REGS:
-      return ReadStateGeneric<zx_thread_state_debug_regs_t>(arch_get_debug_regs, buffer,
-                                                            buffer_size);
-    case ZX_THREAD_STATE_SINGLE_STEP:
-      return ReadStateGeneric<zx_thread_state_single_step_t>(arch_get_single_step, buffer,
-                                                             buffer_size);
-    case ZX_THREAD_STATE_ARM64_SVE:
-#ifdef __aarch64__
-      if (!arch_arm64_sve_supported()) {
-        return ZX_ERR_NOT_SUPPORTED;
-      }
-      return ReadStateGeneric<zx_arm64_thread_state_sve_regs_t>(arch_get_arm64_sve, buffer,
-                                                                buffer_size);
-#else
-      return ZX_ERR_NOT_SUPPORTED;
-#endif
-    default:
-      return ZX_ERR_INVALID_ARGS;
-  }
-}
-
-// T is the state type to write.
-// F is a function that sets state T and has signature |zx_status_t (F)(Thread*, const T*)|.
-template <typename T, typename F>
-zx_status_t ThreadDispatcher::WriteStateGeneric(F set_state_func, user_in_ptr<const void> buffer,
-                                                size_t buffer_size) {
-  if (buffer_size < sizeof(T)) {
-    return ZX_ERR_BUFFER_TOO_SMALL;
-  }
-
-  T state{};
-  zx_status_t status = buffer.reinterpret<const T>().copy_from_user(&state);
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  Guard<CriticalMutex> guard{get_lock()};
-
-  // We can't be writing regs while the thread transitions from SUSPENDED to RUNNING.
-  if (!SuspendedOrInExceptionLocked()) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  return set_state_func(core_thread_, &state);
-}
-
-zx_status_t ThreadDispatcher::WriteState(zx_thread_state_topic_t state_kind,
-                                         user_in_ptr<const void> buffer, size_t buffer_size) {
-  AssertCanary();
-
-  LTRACE_ENTRY_OBJ;
-
-  switch (state_kind) {
-    case ZX_THREAD_STATE_GENERAL_REGS:
-      return WriteStateGeneric<zx_thread_state_general_regs_t>(arch_set_general_regs, buffer,
-                                                               buffer_size);
-    case ZX_THREAD_STATE_FP_REGS:
-      return WriteStateGeneric<zx_thread_state_fp_regs_t>(arch_set_fp_regs, buffer, buffer_size);
-    case ZX_THREAD_STATE_VECTOR_REGS:
-      return WriteStateGeneric<zx_thread_state_vector_regs_t>(arch_set_vector_regs, buffer,
-                                                              buffer_size);
-    case ZX_THREAD_STATE_DEBUG_REGS:
-      return WriteStateGeneric<zx_thread_state_debug_regs_t>(arch_set_debug_regs, buffer,
-                                                             buffer_size);
-    case ZX_THREAD_STATE_SINGLE_STEP:
-      return WriteStateGeneric<zx_thread_state_single_step_t>(arch_set_single_step, buffer,
-                                                              buffer_size);
-    case ZX_THREAD_STATE_ARM64_SVE:
-#ifdef __aarch64__
-      if (!arch_arm64_sve_supported()) {
-        return ZX_ERR_NOT_SUPPORTED;
-      }
-      return WriteStateGeneric<zx_arm64_thread_state_sve_regs_t>(arch_set_arm64_sve, buffer,
-                                                                 buffer_size);
-#else
-      return ZX_ERR_NOT_SUPPORTED;
-#endif
-    default:
-      return ZX_ERR_INVALID_ARGS;
-  }
 }
