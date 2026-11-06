@@ -16,11 +16,12 @@ use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::ffi::{CStr, c_void};
 use core::pin::Pin;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 use fbl::RefPtr;
 use ksync::{KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use vm_aspace_bindings as bindings;
+use zr::Opaque;
 use zx_status::Status;
 
 /// For region creation routines
@@ -99,9 +100,9 @@ pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
 
 pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, TrackedCriticalMutex>;
 
-#[repr(C)]
+#[repr(transparent)]
 pub struct VmAspace {
-    _facade: fbl::OpaqueRefCountedFacade,
+    raw: Opaque<bindings::VmAspace>,
 }
 
 impl fbl::HasRefCount for VmAspace {
@@ -127,6 +128,12 @@ unsafe impl fbl::Recyclable for VmAspace {
     }
 }
 
+// SAFETY: `VmAspace` is not tied to the thread that created it.
+unsafe impl Send for VmAspace {}
+// SAFETY: Mutable state of `VmAspace` is only accessed with the aspace lock, the region lock or
+// the aspace list lock held, atomically, or through internally synchronized members.
+unsafe impl Sync for VmAspace {}
+
 impl VmAspace {
     /// Creates an address space of the type specified in `type_` with name `name`.
     ///
@@ -146,7 +153,7 @@ impl VmAspace {
     }
 
     pub(super) fn as_ffi_ptr(&self) -> *mut bindings::VmAspace {
-        ptr::from_ref(self).cast_mut().cast()
+        self.raw.get()
     }
 
     /// # Safety
@@ -160,17 +167,14 @@ impl VmAspace {
     }
 
     pub fn lock(&self) -> &VmAspaceMutex {
-        // SAFETY: `core::ptr::from_ref(self)` points to a live `VmAspace`.
-        unsafe {
-            &*bindings::cpp_vm_aspace_lock(core::ptr::from_ref(self).cast()).cast::<VmAspaceMutex>()
-        }
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
+        unsafe { &*bindings::cpp_vm_aspace_lock(self.as_ffi_ptr()).cast::<VmAspaceMutex>() }
     }
 
     pub fn region_lock(&self) -> &VmAspaceRegionMutex {
-        // SAFETY: `core::ptr::from_ref(self)` points to a live `VmAspace`.
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
         unsafe {
-            &*bindings::cpp_vm_aspace_region_lock(core::ptr::from_ref(self).cast())
-                .cast::<VmAspaceRegionMutex>()
+            &*bindings::cpp_vm_aspace_region_lock(self.as_ffi_ptr()).cast::<VmAspaceRegionMutex>()
         }
     }
 

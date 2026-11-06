@@ -6,7 +6,6 @@
 
 use crate::vm::vm_aspace::VmAspace;
 use vmm_bindings as bindings;
-use zr::ToMutPtr;
 
 /// set the current user aspace as active on the current thread.
 /// [`None`] is a valid argument, which unmaps the current user address space
@@ -16,8 +15,7 @@ use zr::ToMutPtr;
 /// `aspace` remains valid while active and the previous active aspace is restored before `aspace`
 /// is destroyed.
 pub unsafe fn set_active_aspace(aspace: Option<&VmAspace>) {
-    let aspace_ptr: *mut vm_aspace_bindings::VmAspace =
-        aspace.map_or(core::ptr::null_mut(), |a| a.to_mut_ptr().cast());
+    let aspace_ptr = aspace.map_or(core::ptr::null_mut(), VmAspace::as_ffi_ptr);
     // SAFETY: Caller attests to the preconditions.
     unsafe { bindings::cpp_vmm_set_active_aspace(aspace_ptr) };
 }
@@ -92,7 +90,7 @@ mod console {
     /// `VmAspace` that remains valid for the duration of the call.
     unsafe fn aspace_from_addr(addr: u64) -> Option<RefPtr<VmAspace>> {
         let raw_ptr = core::ptr::with_exposed_provenance::<VmAspace>(addr as usize);
-        if raw_ptr.is_null() || !raw_ptr.cast::<vm_aspace_bindings::VmAspace>().is_aligned() {
+        if raw_ptr.is_null() || !raw_ptr.is_aligned() {
             None
         } else {
             // SAFETY: Caller guarantees `raw_ptr` points to a valid `VmAspace`.
