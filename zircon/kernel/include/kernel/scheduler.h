@@ -255,6 +255,27 @@ class Scheduler {
   // Ensure that the min fair utilization is in the range (0, 1].
   static_assert(0 < kMinimumFairCapacity && kMinimumFairCapacity <= kDefaultFairPeriod);
 
+  // The threshold for cross-cluster work stealing. Queues with an estimated
+  // runtime below this value are not stolen from if the target and destination
+  // CPUs are in different logical clusters. In a performance-balanced system,
+  // this tunable value approximates the cost of cross-cluster migration due to
+  // cache misses, assuming a task has high cache affinity in its current
+  // cluster. This tunable may be increased to limit cross-cluster spill over.
+  //
+  // 250us is a few times the cost of refilling a core's private caches on
+  // current heterogeneous SoCs. The previous 2ms let a thread that had just
+  // been woken in a small cluster wait for most of a frame before an idle
+  // larger core would take it.
+  static constexpr SchedDuration kInterClusterThreshold = SchedUs(250);
+
+  // The threshold for early termination when searching for a CPU to place a
+  // task. Queues with an estimated runtime below this value are sufficiently
+  // unloaded. In a performance-balanced system, this tunable value approximates
+  // the cost of intra-cluster migration due to cache misses, assuming a task
+  // has high cache affinity with the last CPU it ran on. This tunable may be
+  // increased to limit intra-cluster spill over.
+  static constexpr SchedDuration kIntraClusterThreshold = SchedUs(25);
+
   // The per-CPU deadline utilization limit to attempt to honor when selecting a
   // CPU to place a task. It is up to userspace to ensure that the total set of
   // deadline tasks can honor this limit. Even if userspace ensures the total
@@ -302,6 +323,11 @@ class Scheduler {
   // is associated with.
   size_t cluster() const TA_NO_THREAD_SAFETY_ANALYSIS { return rust_state_.cluster; }
 
+  // Returns the lock-free value of the estimated queue time for the CPU this
+  // scheduler is associated with.
+  SchedDuration exported_queue_time_ns() const TA_NO_THREAD_SAFETY_ANALYSIS {
+    return rust_state_.exported_queue_time_ns.load();
+  }
   SchedDuration fair_period() const TA_REQ(queue_lock_) { return rust_state_.fair_period; }
   SchedUtilization reciprocal_fair_period() const TA_REQ(queue_lock_) {
     return rust_state_.reciprocal_fair_period;
@@ -707,6 +733,8 @@ class Scheduler {
     static_assert(kDefaultFairPeriod.raw_value() == 10'000'000);
     static_assert(kMinFairUtilization.raw_value() == 214'748'364);
     static_assert(kReciprocalDefaultFairPeriod.raw_value() == 214);
+    static_assert(kInterClusterThreshold.raw_value() == 250'000);
+    static_assert(kIntraClusterThreshold.raw_value() == 25'000);
     static_assert(kCpuUtilizationLimit.raw_value() == (1LL << 31));
     static_assert(kThreadUtilizationMax.raw_value() == (1LL << 31));
     static_assert(sizeof(Affine) == 24);
@@ -750,7 +778,7 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerState, this_cpu) == 176);
     static_assert(offsetof(RustSchedulerState, cluster) == 184);
     static_assert(offsetof(RustSchedulerState, cpu_deactivating) == 192);
-    static_assert(offsetof(RustSchedulerState, exported_fair_weight_total) == 200);
+    static_assert(offsetof(RustSchedulerState, exported_queue_time_ns) == 200);
     static_assert(offsetof(RustSchedulerState, exported_deadline_utilization) == 208);
     static_assert(offsetof(RustSchedulerState, exported_clamped_deadline_utilization) == 216);
     static_assert(offsetof(RustSchedulerState, exported_fair_utilization) == 224);
@@ -968,10 +996,7 @@ class Scheduler {
     cpu_num_t this_cpu;
     size_t cluster{0};
     ktl::atomic<bool> cpu_deactivating{false};
-    // Total weight of the fair threads runnable on this CPU. Owned and
-    // documented by the Rust scheduler; mirrored here only to keep the layout
-    // in sync.
-    RelaxedAtomic<SchedWeight> exported_fair_weight_total{SchedWeight{0}};
+    RelaxedAtomic<SchedDuration> exported_queue_time_ns{SchedNs(0)};
     RelaxedAtomic<SchedUtilization> exported_deadline_utilization{SchedUtilization{0}};
     RelaxedAtomic<SchedUtilization> exported_clamped_deadline_utilization{SchedUtilization{0}};
     RelaxedAtomic<SchedUtilization> exported_fair_utilization{SchedUtilization{0}};
