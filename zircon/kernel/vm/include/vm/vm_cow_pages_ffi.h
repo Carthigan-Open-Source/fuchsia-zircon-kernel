@@ -62,9 +62,11 @@ void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
 zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset, paddr_t pa);
 zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t range_offset,
                                                  uint64_t range_len, bool range_is_zero);
-void cpp_vm_cow_pages_deferred_ops_construct(ffi::Uninitialized<VmCowPages::DeferredOps>* ops,
-                                             VmCowPages* cow);
-void cpp_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
+void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
+    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
+void cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock(DeferredPageSourceLock* lock_storage);
+void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
+                                                       uint64_t len, VmObject::RangeChangeOp op);
 void cpp_vm_cow_pages_lookup_cursor_destroy(VmCowPagesLookupCursorResult* cursor);
 VmCowPages::LookupCursor* cpp_vm_cow_pages_lookup_cursor_result_value(
     VmCowPagesLookupCursorResult* cursor);
@@ -97,10 +99,6 @@ zx_status_t cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange ran
                                                  VmPageSpliceList* pages, SupplyOptions options,
                                                  VmCowPages::DeferredOps* deferred,
                                                  MultiPageRequest* page_request);
-// TODO(https://fxbug.dev/531878739): Remove once RangeChangeUpdateLocked is ported to Rust.
-void cpp_vm_cow_pages_range_change_update_locked(VmCowPages* cow, VmCowRange range,
-                                                 VmObject::RangeChangeOp op,
-                                                 VmCowPages::DeferredOps* deferred);
 bool cpp_vm_cow_pages_can_borrow(const VmCowPages* cow);
 bool cpp_vm_cow_pages_can_evict(const VmCowPages* cow);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);

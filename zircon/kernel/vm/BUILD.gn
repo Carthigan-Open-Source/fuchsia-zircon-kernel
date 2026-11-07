@@ -1376,8 +1376,9 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_get_lock",
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
-    "cpp_vm_cow_pages_deferred_ops_construct",
-    "cpp_vm_cow_pages_deferred_ops_destroy",
+    "cpp_vm_cow_pages_deferred_ops_init_page_source_lock",
+    "cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock",
+    "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_lookup_cursor_destroy",
     "cpp_vm_cow_pages_lookup_cursor_result_value",
     "cpp_vm_cow_pages_lookup_cursor_lock_is_held",
@@ -1390,7 +1391,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_add_new_pages_locked",
     "cpp_vm_cow_pages_zero_pages_locked",
     "cpp_vm_cow_pages_supply_pages_locked",
-    "cpp_vm_cow_pages_range_change_update_locked",
     "cpp_vm_cow_pages_can_borrow",
     "cpp_vm_cow_pages_can_evict",
     "cpp_vm_cow_pages_upgrade_from_raw",
@@ -1406,10 +1406,12 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_priority_changer_lock",
   ]
   type_allowlist = [
+    "DeferredPageSourceLock",
     "DirtyState",
     "EvictionAction",
     "PageSourceType",
     "PriorityChanger",
+    "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
@@ -1429,6 +1431,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "AnonymousPageRequest",
     "MultiPageRequest",
     "PageSource",
+    "ScopedPageFreedList_.*",
     "SupplyOptions",
     "VmCompressor",
     "VmCompressor_.*",
@@ -1441,7 +1444,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_AddPageTransaction",
     "VmCowPages_AttributionCounts",
     "VmCowPages_DirtyRangeEnumerateFunction",
-    "VmCowPages_DeferredOps_DeferredRangeOp",
+    "VmCowPages_DeferredOps_.*",
     "VmCowPages_LockedPtr",
     "VmCowPages_LockedRefPtr",
     "VmCowPages_LookupCursor_RequireResult",
@@ -1453,8 +1456,10 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   ]
   var_allowlist = [ "VmCowPagesOptions_.*" ]
   opaque_types = [
+    "DeferredPageSourceLock",
     "DiscardableVmoTracker",
     "PriorityChanger",
+    "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_DeferredOps",
     "VmCowPages_LookupCursor",
@@ -1469,7 +1474,9 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowReclaimSuccess_Type",
   ]
   function_blocklist = [
+    "DeferredPageSourceLock_.*",
     "PriorityChanger_.*",
+    "ScopedPageFreedList_.*",
     "VmCompressor_.*",
     "VmCowPages_.*",
     "VmCowRange_.*",

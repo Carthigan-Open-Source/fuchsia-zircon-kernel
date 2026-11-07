@@ -25,7 +25,7 @@ use crate::page_cache::{PageCache, PageList};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::page_source::MultiPageRequest;
-use crate::vm::pmm_node::PmmOptDelayReuse;
+use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
 use boot_options::BootOptions;
 use core::convert::Infallible;
@@ -44,7 +44,7 @@ use fbl::{
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;
-use pin_init::{PinInit, pin_data, pin_init_from_closure, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init};
 use vm_constants_rs as constants;
 use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
@@ -449,6 +449,167 @@ impl LockClass for VmCowPagesLockClass {
 
 pub type VmCowPagesLock = KMutex<VmCowPagesLockClass, TrackedCriticalMutex>;
 
+/// Scoped container for pages and loaned-page holders to be freed after releasing locks or
+/// updating mappings.
+#[pin_data(PinnedDrop)]
+#[repr(C)]
+struct ScopedPageFreedList {
+    // Safety invariant: every page linked into `list` is an allocated `OBJECT`-state page that has
+    // been removed from its page list and from the page queues by a `VmCowPages` in the same
+    // hierarchy as the one passed to `free_pages` (so it shares that VMO's page source freeing
+    // policy).
+    #[pin]
+    list: VmPageDoublyLinkedList,
+    /// The FLPH is a moderately large object and is kept uninitialized (tracked by
+    /// `flph_has_value`) to defer its construction unless it is actually needed.
+    // Safety invariant: `flph` holds an initialized, pinned `FreeLoanedPagesHolder` iff
+    // `flph_has_value` is true. `Opaque` is `!Unpin`, so the holder can only be reached through
+    // `flph.get()` and is never moved once initialized.
+    #[pin]
+    flph: Opaque<FreeLoanedPagesHolder>,
+    flph_has_value: bool,
+}
+
+::zr::static_assert!(
+    core::mem::size_of::<ScopedPageFreedList>()
+        == core::mem::size_of::<bindings::ScopedPageFreedList>()
+);
+::zr::static_assert!(
+    core::mem::align_of::<ScopedPageFreedList>()
+        == core::mem::align_of::<bindings::ScopedPageFreedList>()
+);
+
+impl ScopedPageFreedList {
+    /// Creates a new pinned initializer for `ScopedPageFreedList`.
+    #[inline]
+    fn new() -> impl PinInit<Self> {
+        pin_init!(&_this in Self {
+            list <- VmPageDoublyLinkedList::new(),
+            flph: Opaque::uninit(),
+            flph_has_value: false,
+        })
+    }
+
+    /// Frees all pages and loaned pages held in this list.
+    ///
+    /// # Safety
+    ///
+    /// Every page in `list` must be an allocated `OBJECT`-state page that has been removed from
+    /// its page list and from the page queues by `cow_pages` or by another `VmCowPages` in the
+    /// same hierarchy (see the safety invariant on `list`).
+    #[inline]
+    unsafe fn free_pages(self: Pin<&mut Self>, cow_pages: &VmCowPages) {
+        let mut this = self.project();
+        if !this.list.is_empty() {
+            // SAFETY: Contract of `VmCowPages::free_pages`: valid allocated pages removed from a
+            // `VmCowPages` in `cow_pages`' hierarchy and not in any page queue. This is the safety
+            // invariant on `list` plus this function's `# Safety`.
+            unsafe {
+                cow_pages.free_pages(this.list.as_mut());
+            }
+        }
+        if *this.flph_has_value {
+            // SAFETY: Field invariant: `flph_has_value` implies `flph` is initialized and pinned,
+            // and `this` is an exclusive borrow of the enclosing list.
+            let flph = unsafe { Pin::new_unchecked(&mut *this.flph.get()) };
+            pmm::node().finish_free_loaned_pages(flph);
+        }
+    }
+
+    /// Returns a pinned mutable reference to the non-loaned freed page list.
+    ///
+    /// # Safety
+    ///
+    /// Any pages added to the returned list must uphold `list`'s safety invariant (allocated
+    /// `OBJECT`-state pages removed from their page list and from the page queues by a
+    /// `VmCowPages` in the same hierarchy as the one later passed to `free_pages`).
+    #[inline]
+    unsafe fn list(self: Pin<&mut Self>) -> Pin<&mut VmPageDoublyLinkedList> {
+        self.project().list
+    }
+
+    /// Lazily initializes the `FreeLoanedPagesHolder` in place and returns a raw pointer to it
+    /// without minting a `&mut FreeLoanedPagesHolder` when already initialized.
+    #[inline]
+    fn flph_raw(self: Pin<&mut Self>) -> *mut FreeLoanedPagesHolder {
+        let this = self.project();
+        let flph: *mut FreeLoanedPagesHolder = this.flph.get();
+        if !*this.flph_has_value {
+            // SAFETY: Contract of `PinInit::__pinned_init`: valid, aligned, pinned storage for a
+            // `FreeLoanedPagesHolder` that holds no value. `flph_has_value == false` gives the
+            // latter by the field invariant; the initializer is infallible.
+            unsafe {
+                let Ok(()) = FreeLoanedPagesHolder::init().__pinned_init(flph);
+            }
+            *this.flph_has_value = true;
+        }
+        flph
+    }
+
+    /// Lazily initializes and returns a pinned mutable reference to the `FreeLoanedPagesHolder`.
+    #[inline]
+    fn flph(self: Pin<&mut Self>) -> Pin<&mut FreeLoanedPagesHolder> {
+        let flph = self.flph_raw();
+        // SAFETY: `flph_raw` initialized `flph` in place at a pinned address (`flph_has_value ==
+        // true`), and `self` is an exclusive borrow of the enclosing list.
+        unsafe { Pin::new_unchecked(&mut *flph) }
+    }
+}
+
+#[pin_init::pinned_drop]
+impl PinnedDrop for ScopedPageFreedList {
+    fn drop(self: Pin<&mut Self>) {
+        assert!(self.list.is_empty());
+        if self.flph_has_value {
+            // SAFETY: By the field invariant, `flph_has_value` means `flph` holds an initialized,
+            // pinned holder, and `drop` has exclusive access to `self`.
+            unsafe {
+                ptr::drop_in_place(self.flph.get());
+            }
+        }
+    }
+}
+
+/// Track any potential range change update that should be run over the cow children.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeferredRangeOp {
+    op: RangeChangeOp,
+    range: VmCowRange,
+}
+
+/// C++-owned holder of the page source lock (`Guard<Mutex>` + `RefPtr<PageSource>`) acquired for
+/// the lifetime of a [`DeferredOps`]; see the `page_source_lock` field for why it is held.
+///
+/// TODO(https://fxbug.dev/531878739): Port the lock walk and replace this with a Rust guard.
+#[pin_data(PinnedDrop)]
+#[repr(transparent)]
+struct DeferredPageSourceLock {
+    #[pin]
+    opaque: Opaque<bindings::DeferredPageSourceLock>,
+}
+
+// SAFETY: `DeferredPageSourceLock` is `#[repr(transparent)]` over `opaque`, which
+// `cpp_vm_cow_pages_deferred_ops_init_page_source_lock` always initializes (even on the dead-VMO
+// early return), so the destroy shim always sees a constructed C++ object.
+unsafe_pinned_drop_ffi!(
+    DeferredPageSourceLock,
+    bindings::cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock
+);
+
+impl DeferredPageSourceLock {
+    /// Acquires the page source lock for `cow`'s hierarchy (if any) in place. `cow`'s lock must
+    /// not be held.
+    #[inline]
+    fn new(cow: &VmCowPages) -> impl PinInit<Self> + '_ {
+        // SAFETY: `cow.as_raw()` is a valid `VmCowPages` for the duration of the initializer, and
+        // `cpp_vm_cow_pages_deferred_ops_init_page_source_lock` always initializes the
+        // `DeferredPageSourceLock` in place (it takes `cow`'s lock itself, which the caller does
+        // not hold).
+        pin_init_ffi!(bindings::cpp_vm_cow_pages_deferred_ops_init_page_source_lock, cow.as_raw())
+    }
+}
+
 /// Helper object for finishing VmCowPages operations that must occur after the lock is dropped.
 /// This is necessary due to some operations being externally locked. Consider this sequence:
 ///
@@ -463,26 +624,139 @@ pub type VmCowPagesLock = KMutex<VmCowPagesLockClass, TrackedCriticalMutex>;
 ///
 /// This struct is not thread safe.
 #[pin_data(PinnedDrop)]
-#[repr(transparent)]
+#[repr(C)]
 pub struct DeferredOps<'a> {
+    /// A reference to the VmCowPages for any deferred operations to be run against.
+    cow: &'a VmCowPages,
+    /// Track any potential range change update that should be run over the cow children.
+    range_op: Option<DeferredRangeOp>,
+    /// Track any resources that need to be freed after the range change update.
+    // Safety invariant: every page linked into `freed_list.list` is an allocated `OBJECT`-state
+    // page that was removed from its page list and from the page queues by `cow` or another
+    // `VmCowPages` in `cow`'s hierarchy.
     #[pin]
-    opaque: Opaque<bindings::VmCowPages_DeferredOps>,
-    phantom: PhantomData<(&'a VmCowPages, *const ())>,
+    freed_list: ScopedPageFreedList,
+    /// When operating on a VMO from a hierarchy that has a page source the page source lock is
+    /// held over both the operation and our deferred operations. This serves to serialize
+    /// operations against all VMOs in the hierarchy. This serialization is necessary since a
+    /// hierarchy with a page source has parent VMOs whose contents is able to change, and if we
+    /// had parallelism between multiple mutating operations with range change updates user space
+    /// would be able to see inconsistent views of memory.
+    /// In addition to the lock itself, held via its Guard, we also hold a RefPtr to the PageSource
+    /// itself. During the lifetime of the DeferredOps it is possible for the self vmo to become
+    /// detached from the rest of the vmo tree, and for the remainder of the tree, including the
+    /// root node with the page source to be destroyed. Holding a RefPtr to the page source of the
+    /// mutex we are holding therefore prevents a use-after-free of the guard.
+    ///
+    /// Declared last so that the lock is released only after every other field has been dropped;
+    /// the freed pages themselves are returned in `drop`, before any field is dropped.
+    #[pin]
+    page_source_lock: DeferredPageSourceLock,
+    phantom: PhantomData<*const ()>,
 }
 
-unsafe_pinned_drop_ffi!(DeferredOps<'_>, bindings::cpp_vm_cow_pages_deferred_ops_destroy);
+::zr::static_assert!(
+    core::mem::size_of::<DeferredOps<'_>>()
+        == core::mem::size_of::<bindings::VmCowPages_DeferredOps>()
+);
+::zr::static_assert!(
+    core::mem::align_of::<DeferredOps<'_>>()
+        == core::mem::align_of::<bindings::VmCowPages_DeferredOps>()
+);
 
 impl<'a> DeferredOps<'a> {
     /// Construct a `DeferredOps` for the given `VmCowPages`. Must be constructed, and
     /// deconstructed, without the lock held. It is the caller's responsibility to ensure the
     /// pointer remains valid over the lifetime of the object.
     pub fn new(cow: &'a VmCowPages) -> impl PinInit<Self> {
-        pin_init_ffi!(bindings::cpp_vm_cow_pages_deferred_ops_construct, cow.as_raw())
+        pin_init!(&_this in Self {
+            cow,
+            range_op: None,
+            freed_list <- ScopedPageFreedList::new(),
+            page_source_lock <- DeferredPageSourceLock::new(cow),
+            phantom: PhantomData,
+        })
     }
+
+    // Methods below are private as they are only intended for use by the `VmCowPages` and not the
+    // external caller holding this object on their stack.
 
     #[inline]
     fn as_raw(self: Pin<&mut Self>) -> *mut bindings::VmCowPages_DeferredOps {
-        self.project().opaque.get()
+        // SAFETY: Obtaining a raw pointer does not move the pinned `DeferredOps`.
+        ptr::from_mut(unsafe { self.get_unchecked_mut() }).cast()
+    }
+
+    /// Indicate that the given range change operation should be performed later. Multiple ranges
+    /// can be specified, although only a single range that covers all of them will actually be
+    /// invalidated later, and the requested ops must all be the same (a mix of `Unmap` and
+    /// `UnmapZeroPage` can be given, with the entire operation upgraded to `Unmap`).
+    fn add_range(
+        self: Pin<&mut Self>,
+        self_cow: &VmCowPages,
+        range: VmCowRange,
+        op: RangeChangeOp,
+    ) {
+        debug_assert!(ptr::eq(self_cow, self.cow));
+        let this = self.project();
+        match this.range_op {
+            Some(range_op) => {
+                if range_op.op != op {
+                    // Permit an UnmapZeroPage to be upgraded to an Unmap. If already an Unmap,
+                    // then ignore any UnmapZeroPage.
+                    if range_op.op == RangeChangeOp::UnmapZeroPage && op == RangeChangeOp::Unmap {
+                        range_op.op = op;
+                    } else {
+                        debug_assert!(
+                            range_op.op == RangeChangeOp::Unmap
+                                && op == RangeChangeOp::UnmapZeroPage
+                        );
+                    }
+                }
+                range_op.range = range_op.range.cover(range);
+            }
+            None => {
+                *this.range_op = Some(DeferredRangeOp { op, range });
+            }
+        }
+    }
+
+    /// Retrieves the underlying resource containers. Any pages (loaned or otherwise) that are
+    /// added will be freed *after* any range change operations are first performed.
+    #[inline]
+    fn freed_list(self: Pin<&mut Self>, self_cow: &VmCowPages) -> Pin<&mut ScopedPageFreedList> {
+        debug_assert!(ptr::eq(self_cow, self.cow));
+        self.project().freed_list
+    }
+}
+
+#[pin_init::pinned_drop]
+impl PinnedDrop for DeferredOps<'_> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        let self_cow: &VmCowPages = this.cow;
+        if let Some(range_op) = *this.range_op {
+            // SAFETY: `self_cow` is a live `VmCowPages` for the lifetime `'a` of this
+            // `DeferredOps`, and per `new` it is dropped without `self_cow`'s lock held, which the
+            // shim acquires itself. The range is passed as `(offset, len)` rather than a
+            // `VmCowRange` by value so ThinLTO can inline the shim on x86_64.
+            unsafe {
+                bindings::cpp_vm_cow_pages_range_change_update_cow_children(
+                    self_cow.as_raw(),
+                    range_op.range.offset,
+                    range_op.range.len,
+                    range_op.op,
+                );
+            }
+        }
+        // The pages must be freed *after* any range update is performed, but *before* dropping the
+        // `page_source_lock`. In the case where the page source is handling free this is still a
+        // logical operation involving the cow pages and must remain serialized, as demonstrated by
+        // `free_pages` itself taking a reference to the `VmCowPages`.
+        // SAFETY: Pages only enter `freed_list` through `freed_list(self_cow)` /
+        // `remove_page_locked`, whose contracts require the pages to have been removed from their
+        // page list and the page queues by `self_cow` or another `VmCowPages` in its hierarchy.
+        unsafe { this.freed_list.free_pages(self_cow) };
     }
 }
 
@@ -1739,7 +2013,7 @@ impl VmCowPages {
         let list: &mut VmPageDoublyLinkedList = unsafe { list.get_unchecked_mut() };
         let list: *mut VmPageDoublyLinkedList = list;
         let list: *mut bindings::VmPageDoublyLinkedList = list.cast();
-        let deferred: *mut bindings::VmCowPages_DeferredOps = deferred.as_raw();
+        let deferred = deferred.as_raw();
         // SAFETY: `self.as_raw()` is a live VmCowPages.
         let status = unsafe {
             bindings::cpp_vm_cow_pages_add_new_pages_locked(
@@ -1783,7 +2057,7 @@ impl VmCowPages {
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Pin<&mut MultiPageRequest>,
     ) -> (Result<(), Status>, u64) {
-        let deferred: *mut bindings::VmCowPages_DeferredOps = deferred.as_raw();
+        let deferred = deferred.as_raw();
         let page_request = page_request.as_raw();
         let mut zeroed_bytes = 0;
         // SAFETY: `self.as_raw()` is a live VmCowPages, `deferred` and `page_request` point to the
@@ -1814,7 +2088,7 @@ impl VmCowPages {
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Option<Pin<&mut MultiPageRequest>>,
     ) -> Result<(), Status> {
-        let deferred: *mut bindings::VmCowPages_DeferredOps = deferred.as_raw();
+        let deferred = deferred.as_raw();
         let page_request_ptr = match page_request {
             Some(page_request) => page_request.as_raw(),
             None => ptr::null_mut(),
@@ -1839,28 +2113,98 @@ impl VmCowPages {
     /// current object are operated on immediately, with any children being operated on using
     /// `deferred`. If the caller knows that no `DeferredOps` is needed (e.g. the VMO has no
     /// children and is not pager backed) then `None` can be provided.
-    ///
-    /// The caller must hold *this* object's lock. `token` proves only that some lock of the
-    /// `VmCowPagesLockClass` class is held, and the C++ side runs with thread safety analysis
-    /// disabled, so neither side can check this.
-    #[inline]
     pub fn range_change_update_locked(
         &self,
-        _token: &LockToken<'_, VmCowPagesLockClass>,
-        range: VmCowRange,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        mut range: VmCowRange,
         op: RangeChangeOp,
         deferred: Option<Pin<&mut DeferredOps<'_>>>,
     ) {
-        let deferred_ptr = deferred.map_or(ptr::null_mut(), DeferredOps::as_raw);
-        // SAFETY: `self.as_raw()` is a live `VmCowPages` and the caller holds its lock (see the doc
-        // comment above); `deferred_ptr` is either null or points to a live, pinned `DeferredOps`.
-        unsafe {
-            bindings::cpp_vm_cow_pages_range_change_update_locked(
-                self.as_raw(),
-                range.into(),
-                op,
-                deferred_ptr,
+        self.assert_canary();
+        // If we have children (or this is a pager backed hierarchy) then potentially need to
+        // perform deferred operations.
+        if self.children_list_len_locked(token) != 0 || self.root_has_page_source() {
+            if let Some(deferred) = deferred {
+                deferred.add_range(self, range, op);
+            } else {
+                // If the operation was RemoveWrite then, since children are copy-on-write and
+                // cannot have writable mappings, they do not require a deferred operation. This is
+                // still true for pager hierarchies as, since no content is actually changing, there
+                // is no need for serialization.
+                debug_assert_eq!(op, RangeChangeOp::RemoveWrite);
+            }
+        }
+        if !range.is_empty()
+            && let Some(paged_ref) = self.get_paged_backlink_locked(token)
+        {
+            range = range.expand_till_page_aligned();
+            self.range_change_update_mappings_locked(token, paged_ref, range, op);
+        }
+    }
+
+    /// Apply the specified operation to all mappings of `paged` in the given range.
+    ///
+    /// `paged` is assumed to be one of the aliases for this `VmCowPages` node. `range` must be
+    /// page-aligned.
+    ///
+    /// Differs from `range_change_update_locked` in that this method does not apply the
+    /// operation to copy-on-write children.
+    pub fn range_change_update_mappings_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        paged: &VmObjectPaged,
+        range: VmCowRange,
+        op: RangeChangeOp,
+    ) {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        debug_assert!(paged.lock_is_held());
+        debug_assert!(range.is_page_aligned());
+
+        if self.pinned_page_count_locked(token) == 0 {
+            paged.range_change_update_locked(range, op, token);
+        } else {
+            core::hint::cold_path();
+            // The operation is permitted for any page unless it is mapped within the kernel address
+            // space without the VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING flag. Since being mapped in
+            // the kernel requires a page to be pinned, we can avoid illegal operations by simply
+            // skipping all pinned pages.
+            let mut maybe_unpinned_start = range.offset;
+            let status = self.page_list_locked(token).for_every_page_in_range(
+                range.offset,
+                range.end(),
+                |slot, offset| {
+                    // SAFETY: Pages in `self`'s page list are in the `OBJECT` state (active union
+                    // variant), and `pin_count` is only written under `self`'s lock, which `token`
+                    // proves is held.
+                    if !slot.is_page() || unsafe { slot.page().get_pin_count() } == 0 {
+                        return Status::NEXT; // we are looking for pinned pages
+                    }
+                    // `offset` is never below `maybe_unpinned_start`, which only ever trails the
+                    // iteration offset.
+                    let unpinned_portion_len = offset - maybe_unpinned_start;
+                    if unpinned_portion_len > 0 {
+                        paged.range_change_update_locked(
+                            VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
+                            op,
+                            token,
+                        );
+                    }
+                    maybe_unpinned_start = offset + (::page::SIZE as u64);
+                    Status::NEXT
+                },
             );
+            debug_assert!(status.is_ok());
+
+            // `maybe_unpinned_start` is at most `range.end()`.
+            let unpinned_portion_len = range.end() - maybe_unpinned_start;
+            if unpinned_portion_len > 0 {
+                paged.range_change_update_locked(
+                    VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
+                    op,
+                    token,
+                );
+            }
         }
     }
 
@@ -3232,6 +3576,51 @@ impl VmCowPages {
 
         Ok(p_clone)
     }
+
+    /// Helper for removing a page from the `PageQueues` and adding to a `DeferredOps` for later
+    /// freeing.
+    ///
+    /// # Safety
+    ///
+    /// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and currently in
+    ///   the page queues.
+    /// * `ops` must be the `DeferredOps` that was constructed for `self` (its pages are freed
+    ///   against the `VmCowPages` recorded in `ops`).
+    unsafe fn remove_page_locked(
+        &self,
+        _token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        ops: Pin<&mut DeferredOps<'_>>,
+    ) {
+        // SAFETY: Contract of `VmPagePtr::is_loaned`: the caller conceptually owns the page or
+        // knows its loaned state cannot change concurrently. By `# Safety`, `page` is owned by
+        // `self` and `self`'s lock is held (`_token`).
+        if unsafe { page.is_loaned() } {
+            core::hint::cold_path();
+            let flph = ops.freed_list(self).flph();
+            // SAFETY: Contract of `PmmNode::begin_free_loaned_page`: `page` is valid, loaned
+            // (checked above) and owned by the caller with a valid `OBJECT` backlink — all given
+            // by this function's `# Safety`. The `release_page` callback is required to remove
+            // the backlink; it calls `PageQueues::remove`, whose contract (page owned by a VMO
+            // and assigned to this `PageQueues`) is also this function's `# Safety`.
+            unsafe {
+                pmm::node().begin_free_loaned_page(
+                    page,
+                    |page| pmm_page_queues().remove(page),
+                    flph,
+                );
+            }
+        } else {
+            // SAFETY: Contract of `PageQueues::remove`: `page` is owned by a VMO (`self`) and in
+            // the page queues — this function's `# Safety`.
+            unsafe { pmm_page_queues().remove(page) };
+            // SAFETY: Contract of `push_back_raw`: `page` is valid and in no list — it was just
+            // unlinked from the page queues above and no code in between can re-link it (lock
+            // held). Postcondition: `page` now satisfies the `ScopedPageFreedList::list` safety
+            // invariant (owned by `self`, not queued).
+            unsafe { ops.freed_list(self).list().push_back_raw(page.as_non_null()) };
+        }
+    }
 }
 
 /// Transitions a newly allocated `VmPage` from `ALLOC` to `OBJECT` and initializes its `object`
@@ -4205,6 +4594,189 @@ unsafe extern "C" fn rust_vm_cow_pages_replace_reference_with_page_locked(
     // SAFETY: The caller upholds `replace_reference_with_page_locked`'s slot precondition (see
     // above).
     unsafe { this.replace_reference_with_page_locked(&token, &mut page_or_mark, offset, req) }
+}
+
+/// # Safety
+///
+/// * `list` must point to valid, aligned, uninitialized storage for `ScopedPageFreedList`.
+/// * The storage must not be moved, copied, or reused until `rust_scoped_page_freed_list_destroy`
+///   has returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_init(list: &mut MaybeUninit<ScopedPageFreedList>) {
+    // SAFETY: Caller guarantees `list` is valid uninitialized storage at a pinned address.
+    unsafe {
+        let Ok(()) = ScopedPageFreedList::new().__pinned_init(list.as_mut_ptr());
+    }
+}
+
+/// # Safety
+///
+/// * `list` must point to an initialized `ScopedPageFreedList` that will not be accessed again.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_destroy(list: *mut ScopedPageFreedList) {
+    // SAFETY: Caller guarantees `list` is initialized and not used afterwards.
+    unsafe {
+        ptr::drop_in_place(list);
+    }
+}
+
+/// # Safety
+///
+/// * `list` must point to a valid pinned `ScopedPageFreedList`.
+/// * `cow_pages` must be the `VmCowPages` that owns every page in `list` and its loaned-page
+///   holder, and every page in `list` must already have been removed from the page queues.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_free_pages(
+    list: *mut ScopedPageFreedList,
+    cow_pages: &VmCowPages,
+) {
+    // SAFETY: Caller guarantees `list` is a valid pinned `ScopedPageFreedList`.
+    let list = unsafe { Pin::new_unchecked(&mut *list) };
+    // SAFETY: Caller upholds `free_pages` preconditions.
+    unsafe { list.free_pages(cow_pages) };
+}
+
+/// # Safety
+///
+/// * `list` must point to a valid pinned `ScopedPageFreedList`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_list(
+    list: *mut ScopedPageFreedList,
+) -> *mut VmPageDoublyLinkedList {
+    // SAFETY: In-bounds raw field projection of a live `ScopedPageFreedList` (caller); the result
+    // keeps `list`'s provenance. `list` is `#[pin]`, so taking its address does not move it.
+    unsafe { &raw mut (*list).list }
+}
+
+/// # Safety
+///
+/// * `list` must point to a valid pinned `ScopedPageFreedList`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_flph(
+    list: *mut ScopedPageFreedList,
+) -> *mut FreeLoanedPagesHolder {
+    // SAFETY: Caller guarantees `list` is a live pinned `ScopedPageFreedList`.
+    unsafe { Pin::new_unchecked(&mut *list) }.flph_raw()
+}
+
+/// # Safety
+///
+/// * `ops` must point to valid, aligned, uninitialized storage for `DeferredOps`.
+/// * The storage must not be moved, copied, or reused until
+///   `rust_vm_cow_pages_deferred_ops_destroy` has returned, and `ops` must only be used from the
+///   constructing thread.
+/// * `cow` must point to a valid `VmCowPages` that outlives `ops`, and `cow.lock()` must not be
+///   held.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_init<'a>(
+    ops: &mut MaybeUninit<DeferredOps<'a>>,
+    cow: &'a VmCowPages,
+) {
+    // SAFETY: Caller guarantees `ops` is valid uninitialized storage at a pinned address.
+    unsafe {
+        let Ok(()) = DeferredOps::new(cow).__pinned_init(ops.as_mut_ptr());
+    }
+}
+
+/// # Safety
+///
+/// * `ops` must point to an initialized `DeferredOps` that will not be accessed again, and the
+///   lock of the `VmCowPages` it was constructed with must not be held (the destructor acquires
+///   it).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_destroy(ops: *mut DeferredOps<'_>) {
+    // SAFETY: Caller guarantees `ops` is initialized and not used afterwards.
+    unsafe {
+        ptr::drop_in_place(ops);
+    }
+}
+
+/// # Safety
+///
+/// * `ops` must point to a live, initialized `DeferredOps` that is not being accessed by any other
+///   thread for the duration of the call.
+/// * `cow` must be the `VmCowPages` `ops` was initialized with.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_freed_list(
+    ops: *mut DeferredOps<'_>,
+    cow: &VmCowPages,
+) -> *mut ScopedPageFreedList {
+    // SAFETY: `ops` is a live `DeferredOps` (caller); `cow` is read through a raw place so no
+    // reference to `*ops` is minted.
+    debug_assert!(ptr::eq(unsafe { (*ops).cow }, cow));
+    // SAFETY: In-bounds raw field projection of a live `DeferredOps`. The result carries the
+    // provenance of `ops` itself (not of a transient `&mut`), so C++ may legitimately keep it
+    // across later `rust_vm_cow_pages_deferred_ops_*` calls on the same object (e.g.
+    // `BatchPQRemove`). `freed_list` is `#[pin]`, so exposing its address does not move it.
+    unsafe { &raw mut (*ops).freed_list }
+}
+
+/// # Safety
+///
+/// * `ops` must point to a live, initialized `DeferredOps`.
+/// * No mutable reference to `*ops` may be live or created concurrently for the duration of the
+///   call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_self(
+    ops: &DeferredOps<'_>,
+) -> *const VmCowPages {
+    ptr::from_ref(ops.cow)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `this` and in the page
+///   queues.
+/// * `ops` must point to a valid pinned `DeferredOps` for `this`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_remove_page_locked(
+    this: &VmCowPages,
+    page: VmPagePtr,
+    ops: *mut DeferredOps<'_>,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    // SAFETY: Caller guarantees `ops` is a valid pinned `DeferredOps`.
+    let ops = unsafe { Pin::new_unchecked(&mut *ops) };
+    // SAFETY: Caller upholds `remove_page_locked` safety preconditions.
+    unsafe { this.remove_page_locked(&token, page, ops) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `deferred` must be null or point to a valid pinned `DeferredOps` for `this` with exclusive
+///   access for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_range_change_update_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    op: RangeChangeOp,
+    deferred: *mut DeferredOps<'_>,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    // SAFETY: `deferred` is either null or a valid pinned `DeferredOps` exclusively accessed by
+    // the caller for this call, so `as_mut()` minting `&mut DeferredOps` is sound.
+    let deferred = unsafe { deferred.as_mut().map(|d| Pin::new_unchecked(d)) };
+    this.range_change_update_locked(&token, range, op, deferred);
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `paged` must point to a valid `VmObjectPaged` sharing `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_range_change_update_mappings_locked(
+    this: &VmCowPages,
+    paged: &VmObjectPaged,
+    range: VmCowRange,
+    op: RangeChangeOp,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.range_change_update_mappings_locked(&token, paged, range, op);
 }
 
 #[cfg(ktest)]

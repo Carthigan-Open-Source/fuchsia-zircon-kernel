@@ -95,13 +95,23 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_r
       range_offset, range_len, range_is_zero);
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_construct(
-    ffi::Uninitialized<VmCowPages::DeferredOps>* ops, VmCowPages* cow) {
-  ops->Initialize(cow);
+FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
+    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow) {
+  cow->InitDeferredPageSourceLock(lock_storage);
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops) {
-  ktl::destroy_at(ops);
+FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock(
+    DeferredPageSourceLock* lock_storage) {
+  ktl::destroy_at(lock_storage);
+}
+
+// The range is passed as (offset, len) rather than a VmCowRange by value: Clang lowers the 2-field
+// struct to {i64, i64} while rustc emits [2 x i64], and the mismatch stops ThinLTO from inlining
+// this shim on x86_64.
+FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_cow_children(
+    VmCowPages* cow, uint64_t offset, uint64_t len,
+    VmObject::RangeChangeOp op) TA_NO_THREAD_SAFETY_ANALYSIS {
+  VmCowPages::RangeChangeUpdateCowChildren(VmCowPages::LockedPtr(cow), VmCowRange(offset, len), op);
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_lookup_cursor_destroy(
@@ -195,12 +205,6 @@ cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range, VmPageSp
                                      SupplyOptions options, VmCowPages::DeferredOps* deferred,
                                      MultiPageRequest* page_request) TA_NO_THREAD_SAFETY_ANALYSIS {
   return cow->SupplyPagesLocked(range, pages, options, *deferred, page_request);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_locked(
-    VmCowPages* cow, VmCowRange range, VmObject::RangeChangeOp op,
-    VmCowPages::DeferredOps* deferred) TA_NO_THREAD_SAFETY_ANALYSIS {
-  cow->RangeChangeUpdateLocked(range, op, deferred);
 }
 
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_can_borrow(const VmCowPages* cow) {

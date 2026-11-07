@@ -806,16 +806,6 @@ zx::result<vm_page_t*> VmCowPages::AllocLoanedPage(F allocated) {
   });
 }
 
-void VmCowPages::RemovePageLocked(vm_page_t* page, DeferredOps& ops) {
-  if (page->is_loaned()) {
-    Pmm::Node().BeginFreeLoanedPage(
-        page, [](vm_page_t* page) { pmm_page_queues()->Remove(page); }, ops.FreedList(this).Flph());
-  } else {
-    pmm_page_queues()->Remove(page);
-    ops.FreedList(this).List()->push_back(page);
-  }
-}
-
 VmCowPages::VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
                        fbl::RefPtr<PageSource> page_source,
                        ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker,
@@ -1664,7 +1654,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
   // When creating a clone the DeferredOps is not used beyond acting to serialize operations on
   // pager backed hierarchies via the page_source_lock that it holds. For why this is important see
   // the comments in ::Resize.
-  DEBUG_ASSERT(ops.self_ == this);
+  DEBUG_ASSERT(ops.self() == this);
 
   LTRACEF("vmo %p offset %#" PRIx64 " size %#" PRIx64 "\n", this, range.offset, range.len);
 
@@ -6520,65 +6510,6 @@ void VmCowPages::DetachSource() {
   }
 }
 
-void VmCowPages::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op,
-                                         DeferredOps* deferred) {
-  AssertCanary();
-  // If we have children (or this is a pager backed hierarchy) then potentially need to perform
-  // deferred operations.
-  if (children_list_len_locked() != 0 || root_has_page_source()) {
-    if (deferred) {
-      deferred->AddRange(this, range, op);
-    } else {
-      // If the operation was RemoveWrite then, since children are copy-on-write and cannot have
-      // writable mappings, they do not require a deferred operation. This is still true for pager
-      // hierarchies as, since no content is actually changing, there is no need for serialization.
-      DEBUG_ASSERT(op == RangeChangeOp::RemoveWrite);
-    }
-  }
-  if (paged_ref_ && !range.is_empty()) {
-    range = range.ExpandTillPageAligned();
-    RangeChangeUpdateMappingsLocked(*paged_ref_, range, op);
-  }
-}
-
-void VmCowPages::RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range,
-                                                 RangeChangeOp op) {
-  AssertCanary();
-  DEBUG_ASSERT(range.is_page_aligned());
-  AssertHeld(paged.lock_ref());
-
-  if (pinned_page_count_locked() == 0) {
-    paged.RangeChangeUpdateLocked(range, op);
-  } else {
-    // The operation is permitted for any page unless it is mapped within the kernel address space
-    // without the VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING flag. Since being mapped in the kernel
-    // requires a page to be pinned, we can avoid illegal operations by simply skipping all pinned
-    // pages.
-    uint64_t maybe_unpinned_start = range.offset;
-    zx_status_t status = page_list_locked().ForEveryPageInRange(
-        [&](const VmPageOrMarker* slot, uint64_t offset) {
-          if (!slot->IsPage() || slot->Page()->object.pin_count == 0) {
-            return ZX_ERR_NEXT;  // we are looking for pinned pages
-          }
-          if (const uint64_t unpinned_portion_len = offset - maybe_unpinned_start;
-              unpinned_portion_len > 0) {
-            AssertHeld(paged.lock_ref());
-            paged.RangeChangeUpdateLocked(VmCowRange(maybe_unpinned_start, unpinned_portion_len),
-                                          op);
-          }
-          maybe_unpinned_start = offset + kPageSize;
-          return ZX_ERR_NEXT;
-        },
-        range.offset, range.end());
-    DEBUG_ASSERT(ZX_OK == status);
-
-    if (const uint64_t unpinned_portion_len = range.end() - maybe_unpinned_start;
-        unpinned_portion_len > 0) {
-      paged.RangeChangeUpdateLocked(VmCowRange(maybe_unpinned_start, unpinned_portion_len), op);
-    }
-  }
-}
-
 // static
 void VmCowPages::RangeChangeUpdateCowChildren(LockedPtr self, VmCowRange range, RangeChangeOp op) {
   self->AssertCanary();
@@ -7483,17 +7414,16 @@ void VmCowPages::CopyPageMetadataForReplacementLocked(vm_page_t* dst_page, vm_pa
   dst_page->object.dirty_state = src_page->object.dirty_state;
 }
 
-VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) : self_(self) {
-  DEBUG_ASSERT(self_);
-  DEBUG_ASSERT(!page_source_lock_.has_value());
-
+void VmCowPages::InitDeferredPageSourceLock(
+    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage) {
+  DeferredPageSourceLock* lock = &lock_storage->Initialize();
   // If we are referencing a pager backed object then we must acquire the pager hierarchy lock,
   // which requires walking up to the root to find the page_source_.
-  if (self_->root_has_page_source()) {
+  if (root_has_page_source()) {
     fbl::RefPtr<PageSource> source;
     {
-      Guard<CriticalMutex> guard{AssertOrderedLock, self_->lock(), self_->lock_order()};
-      if (self_->life_cycle_locked() != LifeCycle::Alive) {
+      Guard<CriticalMutex> guard{AssertOrderedLock, this->lock(), lock_order()};
+      if (life_cycle_locked() != LifeCycle::Alive) {
         // Although the C++ object is guaranteed to be valid by the caller, it's possible that VMO
         // has transitioned into a dead state. This race can occur typically due to reclamation
         // having to first acquire a RefPtr, then check acquire the lock, then check if the page is
@@ -7509,50 +7439,23 @@ VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) : self_(self) {
         return;
       }
       LockedPtr current;
-      while (current.locked_or(self_).parent_) {
-        current = LockedPtr(current.locked_or(self_).parent_.get());
+      while (current.locked_or(this).parent_) {
+        current = LockedPtr(current.locked_or(this).parent_.get());
       }
-      source = current.locked_or(self_).page_source_;
+      source = current.locked_or(this).page_source_;
     }
     DEBUG_ASSERT(source);
-    page_source_lock_.emplace(source->paged_vmo_lock(), ktl::move(source));
+    lock->lock.emplace(source->paged_vmo_lock(), ktl::move(source));
   }
 }
 
-VmCowPages::DeferredOps::~DeferredOps() {
-  if (range_op_.has_value()) {
-    LockedPtr self(self_);
-    VmCowPages::RangeChangeUpdateCowChildren(ktl::move(self), range_op_->range, range_op_->op);
-  }
-  // The pages must be freed *after* any range update is performed, but *before* dropping the
-  // |page_source_lock_|. In the case where the page source is handling free this is still a logical
-  // operation involving the cow pages and must remain serialized, as demonstrated by FreePages
-  // itself taking a reference to the VmCowPages.
-  freed_list_.FreePages(self_);
-  if (page_source_lock_.has_value()) {
+DeferredPageSourceLock::~DeferredPageSourceLock() {
+  if (lock.has_value()) {
     // When dropping the page_source_lock as we could be holding the last references to the object
     // the mutex must be released first, prior to potentially destroying the object by releasing the
     // refptr.
-    page_source_lock_->first.Release();
-    page_source_lock_->second.reset();
-    page_source_lock_.reset();
-  }
-}
-
-void VmCowPages::DeferredOps::AddRange(VmCowPages* self, VmCowRange range, RangeChangeOp op) {
-  DEBUG_ASSERT(self == self_);
-  if (range_op_.has_value()) {
-    if (range_op_->op != op) {
-      // Permit an UnmapZeroPage to to be upgraded to an Unmap. If already an Unmap, then ignore any
-      // UnmapZeroPage.
-      if (range_op_->op == RangeChangeOp::UnmapZeroPage && op == RangeChangeOp::Unmap) {
-        range_op_->op = op;
-      } else {
-        DEBUG_ASSERT(range_op_->op == RangeChangeOp::Unmap && op == RangeChangeOp::UnmapZeroPage);
-      }
-    }
-    range_op_->range = range_op_->range.Cover(range);
-  } else {
-    range_op_ = DeferredRangeOp{.op = op, .range = range};
+    lock->first.Release();
+    lock->second.reset();
+    lock.reset();
   }
 }

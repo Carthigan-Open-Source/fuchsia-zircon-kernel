@@ -145,6 +145,15 @@ using AttributionTracker = StubContinuousAttributionTracker;
 #endif  // EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
 
 class ScopedPageFreedList;
+// Holds the page source lock (and a RefPtr keeping the PageSource alive) on behalf of the Rust
+// VmCowPages::DeferredOps. See the |page_source_lock| field comment on DeferredOps in
+// vm_cow_pages.rs.
+// TODO(https://fxbug.dev/531878739): Remove once the page source lock walk is ported to Rust.
+struct DeferredPageSourceLock {
+  DeferredPageSourceLock() = default;
+  ~DeferredPageSourceLock();
+  ktl::optional<ktl::pair<Guard<Mutex>, fbl::RefPtr<PageSource>>> lock;
+};
 
 extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
 extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
@@ -152,6 +161,17 @@ extern "C" __PURE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPa
 extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
     const VmCowPages* cow);
 extern "C" __PURE PageSource* cpp_vm_cow_pages_page_source(const VmCowPages* cow);
+extern "C" void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
+    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
+extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
+                                                                  uint64_t len,
+                                                                  VmObject::RangeChangeOp op);
+extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
+extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
+extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
+                                                       const VmCowPages* cow_pages);
+extern "C" VmPageDoublyLinkedList* rust_scoped_page_freed_list_list(ScopedPageFreedList* list);
+extern "C" FreeLoanedPagesHolder* rust_scoped_page_freed_list_flph(ScopedPageFreedList* list);
 
 // Implements a copy-on-write hierarchy of pages in a VmPageList.
 // VmCowPages have a life cycle where they start in an Init state to allow them to have
@@ -898,6 +918,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   friend auto ::cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) -> PageSourceType;
   friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
   friend PageSource* ::cpp_vm_cow_pages_page_source(const VmCowPages* cow);
+  friend void ::cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
+      ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
+  friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
+                                                                  uint64_t len,
+                                                                  VmObject::RangeChangeOp op);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -1670,6 +1695,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   bool ever_pinned() const;
   bool ever_pinned_locked() const TA_REQ(lock());
   void set_ever_pinned_locked(bool v) TA_REQ(lock());
+  // Constructs |lock_storage|, acquiring the page source lock of the root of this hierarchy if it
+  // has a page source. Called from the Rust DeferredOps constructor.
+  // TODO(https://fxbug.dev/531878739): Remove once the page source lock walk is ported to Rust.
+  void InitDeferredPageSourceLock(ffi::Uninitialized<DeferredPageSourceLock>* lock_storage)
+      TA_EXCL(lock());
 };
 
 // Implements a cursor that allows for retrieving successive pages over a range in a VMO. The
@@ -2030,31 +2060,21 @@ class VmCowPages::LookupCursor {
 
 class ScopedPageFreedList {
  public:
-  explicit ScopedPageFreedList() = default;
+  explicit ScopedPageFreedList() { rust_scoped_page_freed_list_init(this); }
 
-  ~ScopedPageFreedList() { ASSERT(list_.is_empty()); }
+  ~ScopedPageFreedList() { rust_scoped_page_freed_list_destroy(this); }
 
-  void FreePages(VmCowPages* cow_pages) {
-    if (!list_.is_empty()) {
-      cow_pages->FreePages(&list_);
-    }
-    if (flph_.has_value()) {
-      Pmm::Node().FinishFreeLoanedPages(*flph_);
-    }
-  }
-  VmPageDoublyLinkedList* List() { return &list_; }
-  FreeLoanedPagesHolder& Flph() {
-    if (!flph_.has_value()) {
-      flph_.emplace();
-    }
-    return *flph_;
-  }
+  ScopedPageFreedList(const ScopedPageFreedList&) = delete;
+  ScopedPageFreedList(ScopedPageFreedList&&) = delete;
+  ScopedPageFreedList& operator=(const ScopedPageFreedList&) = delete;
+  ScopedPageFreedList& operator=(ScopedPageFreedList&&) = delete;
+
+  void FreePages(VmCowPages* cow_pages) { rust_scoped_page_freed_list_free_pages(this, cow_pages); }
+  VmPageDoublyLinkedList* List() { return rust_scoped_page_freed_list_list(this); }
+  FreeLoanedPagesHolder& Flph() { return *rust_scoped_page_freed_list_flph(this); }
 
  private:
-  VmPageDoublyLinkedList list_;
-  // The FLPH is a moderately large object and is wrapped in an optional to defer its construction
-  // unless it is actually needed.
-  ktl::optional<FreeLoanedPagesHolder> flph_;
+  [[maybe_unused]] OpaqueStorage<40, 8> storage_{};
 };
 
 // Helper object for finishing VmCowPages operations that must occur after the lock is dropped. This
@@ -2087,44 +2107,17 @@ class VmCowPages::DeferredOps {
   friend VmCowPages;
   friend PriorityChanger;
 
-  // Indicate that the given range change operation should be performed later. Multiple ranges can
-  // be specified, although only a single range that covers all of them will actually be invalidated
-  // later, and the requested ops must all be the same (a mix of Unmap and UnmapZeroPage can be
-  // given, with the entire operation upgraded to Unmap).
-  void AddRange(VmCowPages* self, VmCowRange range, RangeChangeOp op);
-
   // Retrieves the underlying resource containers. Any pages (loaned or otherwise) that are added
   // will be freed *after* any range change operations are first performed.
-  ScopedPageFreedList& FreedList(VmCowPages* self) {
-    DEBUG_ASSERT(self == self_);
-    return freed_list_;
-  }
+  ScopedPageFreedList& FreedList(VmCowPages* self);
 
-  // A reference to the VmCowPages for any deferred operations to be run against.
-  VmCowPages* const self_;
+  const VmCowPages* self() const;
 
-  // Track any potential range change update that should be run over the cow children.
-  struct DeferredRangeOp {
-    RangeChangeOp op;
-    VmCowRange range;
-  };
-  ktl::optional<DeferredRangeOp> range_op_;
-
-  // Track any resources that need to be freed after the range change update.
-  ScopedPageFreedList freed_list_;
-
-  // When operating on a VMO from a hierarchy that has a page source the page source lock is held
-  // over both the operation and our deferred operations. This serves to serialize operations
-  // against all VMOs in the hierarchy. This serialization is necessary since a hierarchy with a
-  // page source has parent VMOs whose contents is able to change, and if we had parallelism
-  // between multiple mutating operations with range change updates user space would be able to see
-  // inconsistent views of memory.
-  // In addition to the lock itself, held via its Guard, we also hold a RefPtr to the PageSource
-  // itself. During the lifetime of the DeferredOps it is possible for the self vmo to become
-  // detached from the rest of the vmo tree, and for the remainder of the tree, including the root
-  // node with the page source to be destroyed. Holding a RefPtr to the page source of the mutex we
-  // are holding therefore prevents a use-after-free of the guard.
-  ktl::optional<ktl::pair<Guard<Mutex>, fbl::RefPtr<PageSource>>> page_source_lock_;
+#if defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 2
+  [[maybe_unused]] OpaqueStorage<136, 8> storage_{};
+#else
+  [[maybe_unused]] OpaqueStorage<104, 8> storage_{};
+#endif
 };
 
 // PriorityChanger is a transaction object for changing the high priority count of VmCowPages
@@ -2328,6 +2321,19 @@ zx_status_t rust_vm_cow_pages_make_page_from_reference(VmCowPages* cow,
 zx_status_t rust_vm_cow_pages_replace_reference_with_page_locked(
     VmCowPages* cow, VmPageOrMarkerRef page_or_mark, uint64_t offset,
     AnonymousPageRequest* page_request);
+void rust_vm_cow_pages_deferred_ops_init(VmCowPages::DeferredOps* ops, VmCowPages* cow);
+void rust_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
+ScopedPageFreedList* rust_vm_cow_pages_deferred_ops_freed_list(VmCowPages::DeferredOps* ops,
+                                                               const VmCowPages* cow);
+__PURE const VmCowPages* rust_vm_cow_pages_deferred_ops_self(const VmCowPages::DeferredOps* ops);
+void rust_vm_cow_pages_remove_page_locked(const VmCowPages* cow, vm_page_t* page,
+                                          VmCowPages::DeferredOps* ops);
+void rust_vm_cow_pages_range_change_update_locked(const VmCowPages* cow, VmCowRange range,
+                                                  VmObject::RangeChangeOp op,
+                                                  VmCowPages::DeferredOps* deferred);
+void rust_vm_cow_pages_range_change_update_mappings_locked(const VmCowPages* cow,
+                                                           VmObjectPaged* paged, VmCowRange range,
+                                                           VmObject::RangeChangeOp op);
 }
 
 // VmPageOrMarkerRef is passed by value to Rust (`rust_vm_cow_pages_make_page_from_reference`,
@@ -2532,6 +2538,28 @@ inline zx_status_t VmCowPages::ReplaceReferenceWithPageLocked(VmPageOrMarkerRef 
                                                               AnonymousPageRequest* page_request) {
   return rust_vm_cow_pages_replace_reference_with_page_locked(this, page_or_mark, offset,
                                                               page_request);
+}
+inline VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) {
+  DEBUG_ASSERT(self);
+  rust_vm_cow_pages_deferred_ops_init(this, self);
+}
+inline VmCowPages::DeferredOps::~DeferredOps() { rust_vm_cow_pages_deferred_ops_destroy(this); }
+inline ScopedPageFreedList& VmCowPages::DeferredOps::FreedList(VmCowPages* self) {
+  return *rust_vm_cow_pages_deferred_ops_freed_list(this, self);
+}
+inline const VmCowPages* VmCowPages::DeferredOps::self() const {
+  return rust_vm_cow_pages_deferred_ops_self(this);
+}
+inline void VmCowPages::RemovePageLocked(vm_page_t* page, DeferredOps& ops) {
+  rust_vm_cow_pages_remove_page_locked(this, page, &ops);
+}
+inline void VmCowPages::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op,
+                                                DeferredOps* deferred) {
+  rust_vm_cow_pages_range_change_update_locked(this, range, op, deferred);
+}
+inline void VmCowPages::RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range,
+                                                        RangeChangeOp op) {
+  rust_vm_cow_pages_range_change_update_mappings_locked(this, &paged, range, op);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
