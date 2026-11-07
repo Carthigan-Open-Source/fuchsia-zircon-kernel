@@ -31,17 +31,9 @@ group("tests") {
   testonly = true
 }
 
-source_set("kernel-tests") {
+group("kernel-tests") {
   testonly = true
-
-  sources = [ "user_copy_tests.cc" ]
-  deps = [
-    ":headers",
-    ":user_copy_rs_kernel_tests",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zircon-internal",
-  ]
+  deps = [ ":user_copy_rs_kernel_tests" ]
 }
 
 group("phys-tests") {

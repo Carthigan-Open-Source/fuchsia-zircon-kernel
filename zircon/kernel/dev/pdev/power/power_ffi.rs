@@ -35,20 +35,6 @@ pub unsafe extern "C" fn rust_pdev_register_power(ops: *const PdevPowerOps) {
     }
 }
 
-/// Swaps the current power operations table with a new one for testing, returning the previous
-/// table.
-///
-/// # Safety
-///
-/// If non-null, `ops` must point to a valid `PdevPowerOps` table for the duration of the test.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_pdev_swap_power_for_test(
-    ops: *const PdevPowerOps,
-) -> *const PdevPowerOps {
-    // SAFETY: Caller upholds the safety invariants of `pdev_swap_power_for_test`.
-    unsafe { pdev_swap_power_for_test(ops) }
-}
-
 /// Reboots the system using the registered power operations.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_power_reboot(flags: PowerRebootFlags) {

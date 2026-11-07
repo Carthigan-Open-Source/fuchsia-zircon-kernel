@@ -14,12 +14,6 @@ use super::energy_model::CppPowerLevelController;
 use super::pdev_power_level_controller::PDevPowerLevelController;
 use super::power_level_controller::{PowerLevelController, PowerLevelUpdateRequest};
 
-/// Resets the singleton `PDevPowerLevelController` instance for tests.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pdev_power_level_controller_reset_for_test() {
-    PDevPowerLevelController::reset_for_test();
-}
-
 /// Acquires a strong reference to the singleton `PDevPowerLevelController` for `domain_id`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_pdev_power_level_controller_get(
@@ -75,20 +69,6 @@ pub extern "C" fn rust_pdev_power_level_controller_get_current_power_level(
 ) -> Result<(), Status> {
     *out_level = controller.get_current_power_level(domain_id)?;
     Ok(())
-}
-
-/// Returns the number of power domains supported by `controller`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pdev_power_level_controller_domain_count(
-    controller: &PDevPowerLevelController,
-) -> usize {
-    controller.domain_count()
-}
-
-/// Returns whether `PDevPowerLevelController` is supported on the current platform.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pdev_power_level_controller_is_supported() -> bool {
-    PDevPowerLevelController::is_supported()
 }
 
 unsafe extern "C" {
