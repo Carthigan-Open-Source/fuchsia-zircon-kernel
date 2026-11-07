@@ -11,6 +11,7 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
+#include <ktl/type_traits.h>
 #include <object/channel_dispatcher.h>
 #include <object/handle.h>
 
@@ -79,5 +80,14 @@ class Exceptionate {
  private:
   OpaqueStorage<kExceptionateStorageSize, kExceptionateStorageAlign> storage_;
 };
+
+// Verify that `Exceptionate` is standard-layout and has the exact size and alignment of its Rust
+// `OpaqueStorage`, so `Exceptionate*` pointers (including `JobDispatcher::DebugExceptionate` base
+// subobjects) directly address the initialized Rust `Exceptionate` instance at offset 0.
+static_assert(ktl::is_standard_layout_v<Exceptionate>);
+static_assert(sizeof(Exceptionate) == kExceptionateStorageSize);
+static_assert(alignof(Exceptionate) == kExceptionateStorageAlign);
+static_assert(sizeof(KernelHandle<ChannelDispatcher>) == sizeof(void*));
+static_assert(alignof(KernelHandle<ChannelDispatcher>) == alignof(void*));
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_EXCEPTIONATE_H_

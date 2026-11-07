@@ -79,4 +79,10 @@ class FutexContext {
   OpaqueStorage<kFutexContextStorageSize, kFutexContextStorageAlign> storage_;
 };
 
+static_assert(sizeof(FutexContext) == kFutexContextStorageSize);
+static_assert(alignof(FutexContext) == kFutexContextStorageAlign);
+static_assert(static_cast<uint32_t>(FutexContext::ProcessType::Regular) == 0);
+static_assert(static_cast<uint32_t>(FutexContext::ProcessType::Shared) == 1);
+static_assert(sizeof(FutexContext::ProcessType) == sizeof(uint32_t));
+
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_FUTEX_CONTEXT_H_
