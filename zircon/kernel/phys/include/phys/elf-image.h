@@ -51,6 +51,10 @@ class ElfImage {
 
   using PrintPatchFunction = fit::inline_function<void(ktl::initializer_list<ktl::string_view>)>;
 
+  // Called at the end of Load() once the load address is final, to emit
+  // symbolizer markup context for the newly loaded module.
+  using EmitMarkupFunction = fit::inline_function<void(const ElfImage& image)>;
+
   using MapSegmentFunction = fit::inline_function<fit::result<arch::MapError>(
       uintptr_t vaddr, size_type offset, size_type filesz, size_type memsz,
       arch::AccessPermissions)>;
@@ -165,13 +169,14 @@ class ElfImage {
   // Load in place if possible, or else copy into a new Allocation
   // A virtual load address at which relocation is expected to occur may be
   // provided; if not, the image will be loaded within the current address
-  // space.
+  // space.  Once the load address is final, `emit_markup` is called with this
+  // image so the caller can emit symbolizer context for it.
   // The Allocation returned is null if LoadInPlace was used; otherwise, it
   // owns the memory backing the new load image and should be kept alive for
   // the lifetime of the ElfImage. In general, the returned allocation should
   // not be consulted for addresses within the load image; that is what
   // memory_image() is for.
-  Allocation Load(memalloc::Type type, unsigned int module_id,
+  Allocation Load(memalloc::Type type, EmitMarkupFunction emit_markup,
                   ktl::optional<uint64_t> relocation_address = {}, bool in_place_ok = true);
 
   size_t vaddr_size() const { return load_info_.vaddr_size(); }

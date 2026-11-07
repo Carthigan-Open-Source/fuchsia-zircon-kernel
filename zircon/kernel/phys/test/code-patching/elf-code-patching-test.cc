@@ -66,6 +66,12 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
 
   symbolize.Context();
 
+  auto emit_markup = [&symbolize](ModuleId module_id) {
+    return [&symbolize, module_id](const ElfImage& image) {
+      symbolize.ModuleContext(image, module_id);
+    };
+  };
+
   constexpr uint64_t kValue = 42;
 
   // Test that unpatched add-one loads and behaves as expected.
@@ -82,7 +88,8 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
     }
 
     add_one->AssertInterpMatchesBuildId(kAddOne, symbolize.build_id());
-    unpatched = add_one->Load(memalloc::Type::kPhysElf, ModuleId::kUnpatchedAddOne, {}, false);
+    unpatched =
+        add_one->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kUnpatchedAddOne), {}, false);
     add_one->Relocate();
 
     printf("%s: Calling %p...", symbolize.name(), add_one->ImageEntry<TestFn>());
@@ -103,7 +110,8 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
     }
 
     add_one->AssertInterpMatchesBuildId(kAddOne, symbolize.build_id());
-    patched = add_one->Load(memalloc::Type::kPhysElf, ModuleId::kPatchedAddOne, {}, false);
+    patched =
+        add_one->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kPatchedAddOne), {}, false);
     add_one->Relocate();
 
     enum class ExpectedCase : uint32_t { kAddOne = kAddOneCaseId };
@@ -140,7 +148,8 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
     }
 
     multiply->AssertInterpMatchesBuildId(kMultiply, symbolize.build_id());
-    patched_stub2 = multiply->Load(memalloc::Type::kPhysElf, ModuleId::kMultiplyBy2, {}, false);
+    patched_stub2 =
+        multiply->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kMultiplyBy2), {}, false);
     multiply->Relocate();
 
     enum class ExpectedCase : uint32_t { kMultiply = kMultiplyByFactorCaseId };
@@ -178,7 +187,8 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
     }
 
     multiply->AssertInterpMatchesBuildId(kMultiply, symbolize.build_id());
-    patched_stub10 = multiply->Load(memalloc::Type::kPhysElf, ModuleId::kMultiplyBy10, {}, false);
+    patched_stub10 =
+        multiply->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kMultiplyBy10), {}, false);
     multiply->Relocate();
 
     enum class ExpectedCase : uint32_t { kMultiply = kMultiplyByFactorCaseId };

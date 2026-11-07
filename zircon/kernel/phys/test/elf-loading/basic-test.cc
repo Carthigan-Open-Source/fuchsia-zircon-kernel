@@ -74,10 +74,13 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   elf.AssertInterpMatchesBuildId(kGetInt, symbolize.build_id());
 
   // If the file can't be loaded in place, this Allocation owns its image.
-  Allocation loaded = elf.Load(memalloc::Type::kPhysElf, kGetIntModuleId);
+  auto emit_markup = [&symbolize](const ElfImage& image) {
+    symbolize.ModuleContext(image, kGetIntModuleId);
+  };
+  Allocation loaded = elf.Load(memalloc::Type::kPhysElf, emit_markup);
   elf.Relocate();
 
-  // Since Context() was called above ContextOnLoad() should have printed
+  // Since Context() was called above, ModuleContext() should have printed
   // inside elf.Load() above.  Now that the new module list is in place,
   // printing again should show the same two modules already printed piecemeal.
   printf("Symbolizer context for both modules expected, repeating:\n");

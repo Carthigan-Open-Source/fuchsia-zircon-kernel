@@ -113,8 +113,11 @@ void RelocateElfKernel(ElfImage& kernel) {
   }
 
   // Use the putative eventual virtual address to relocate the kernel.
+  auto emit_markup = [](const ElfImage& image) {
+    gSymbolize->ModuleContext(image, ModuleId::kKernel);
+  };
   Allocation loaded_kernel =
-      kernel.Load(memalloc::Type::kKernel, ModuleId::kKernel, kHandoffVirtualAddress);
+      kernel.Load(memalloc::Type::kKernel, emit_markup, kHandoffVirtualAddress);
 
   const ArchPatchInfo patch_info = ArchPreparePatchInfo();
   PatchElfKernel(kernel, patch_info);

@@ -86,7 +86,10 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   printf("Verifying PT_INTERP matches test build ID...\n");
   elf.AssertInterpMatchesBuildId(kGetInt, symbolize.build_id());
 
-  Allocation loaded = elf.Load(memalloc::Type::kPhysElf, kGetIntModuleId, kLoadAddress);
+  auto emit_markup = [&symbolize](const ElfImage& image) {
+    symbolize.ModuleContext(image, kGetIntModuleId);
+  };
+  Allocation loaded = elf.Load(memalloc::Type::kPhysElf, emit_markup, kLoadAddress);
   elf.Relocate();
 
   // TODO(https://fxbug.dev/42172722): Set up C++ ABI support and map and jump into a

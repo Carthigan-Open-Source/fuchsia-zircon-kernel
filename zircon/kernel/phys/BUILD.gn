@@ -138,7 +138,6 @@ if (toolchain_environment == "kernel.phys" ||
       "symbolize.cc",
     ]
 
-    allow_circular_includes_from = [ ":elf-image" ]
     deps = [
       ":boot-options",
       ":elf-image",
@@ -464,11 +463,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":allocation",
       "handoff",
-
-      # These are what <phys/symbolize.h> needs; elf-image.cc includes it, but
-      # :symbolize depends on this target, so they cannot be inherited from it.
-      "runtime:headers",
-      "//src/lib/symbolizer-markup",
     ]
   }
 
