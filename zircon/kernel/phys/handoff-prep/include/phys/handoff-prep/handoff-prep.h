@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_HANDOFF_PREP_H_
-#define ZIRCON_KERNEL_PHYS_HANDOFF_PREP_H_
+#ifndef ZIRCON_KERNEL_PHYS_HANDOFF_PREP_INCLUDE_PHYS_HANDOFF_PREP_HANDOFF_PREP_H_
+#define ZIRCON_KERNEL_PHYS_HANDOFF_PREP_INCLUDE_PHYS_HANDOFF_PREP_HANDOFF_PREP_H_
 
 #include <lib/fit/function.h>
 #include <lib/trivial-allocator/basic-leaky-allocator.h>
@@ -525,4 +525,4 @@ class HandoffPrep {
   ktl::optional<HandoffVmoList> extra_vmos_{ktl::in_place};
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_HANDOFF_PREP_H_
+#endif  // ZIRCON_KERNEL_PHYS_HANDOFF_PREP_INCLUDE_PHYS_HANDOFF_PREP_HANDOFF_PREP_H_

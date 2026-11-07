@@ -204,6 +204,7 @@ if (toolchain_environment == "kernel.phys" ||
     visibility = [
       ":*",
       "$arch_phys:address-space",
+      "handoff-prep:*",
       "log:*",
     ]
     public_configs = [
@@ -437,73 +438,6 @@ if (toolchain_environment == "kernel.phys" ||
 
       # allocation.h has #include <fbl/alloc_checker.h>.
       "//zircon/system/ulib/fbl",
-    ]
-  }
-
-  source_set("handoff-entropy") {
-    sources = [ "handoff-entropy.cc" ]
-    public = [ "handoff-entropy.h" ]
-    public_deps = [
-      ":stdio",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/crypto:crypto-entropy-src",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-    deps = [ "//zircon/system/ulib/explicit-memory" ]
-  }
-
-  # Split out so that the definition of arch-specific methods can include
-  # handoff-prep.h without introducing a dependency cycle.
-  source_set("handoff-prep.h") {
-    public = [ "handoff-prep.h" ]
-
-    public_deps = [
-      ":address-space.header",
-      ":elf-image",
-      ":new",
-      ":uart",
-      ":zbitl-allocation",
-      "handoff",
-      "kernel-package",
-      "//sdk/lib/fit",
-      "//sdk/lib/zbi-format",
-      "//src/lib/trivial-allocator",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-  }
-
-  source_set("handoff-prep") {
-    sources = [
-      "handoff-prep-version.cc",
-      "handoff-prep-vm.cc",
-      "handoff-prep-zbi.cc",
-      "handoff-prep.cc",
-    ]
-    public_deps = [ ":handoff-prep.h" ]
-    deps = [
-      ":address-space-map",
-      ":allocation",
-      ":boot-options",
-      ":elf-image",
-      ":handoff-entropy",
-      ":new",
-      ":symbolize",
-      ":zbitl-allocation",
-      "$arch_phys:arch-handoff-prep",
-      "handoff",
-      "log",
-      "//src/lib/elfldltl",
-      "//src/lib/llvm-profdata",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/instrumentation",
-      "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/region-alloc:headers",
     ]
   }
 

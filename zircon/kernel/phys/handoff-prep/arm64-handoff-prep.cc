@@ -15,13 +15,12 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/variant.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/arm64/info.h>
 #include <phys/runtime/arm64/smccc.h>
 #include <phys/runtime/main.h>
 #include <phys/stdio.h>
-
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 

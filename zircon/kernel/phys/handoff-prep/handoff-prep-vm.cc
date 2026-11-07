@@ -20,10 +20,9 @@
 #include <phys/address-space.h>
 #include <phys/allocation.h>
 #include <phys/elf-image.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/heap.h>
 #include <region-alloc/region.h>
-
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 

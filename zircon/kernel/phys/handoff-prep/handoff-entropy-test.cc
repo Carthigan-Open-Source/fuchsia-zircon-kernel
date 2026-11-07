@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "../handoff-entropy.h"
+#include "handoff-entropy.h"
 
 #include <lib/unittest/unittest.h>
 #include <lib/zbi-format/zbi.h>
@@ -13,10 +13,10 @@
 #include <ktl/array.h>
 #include <ktl/span.h>
 #include <ktl/utility.h>
+#include <phys/symbolize.h>
 
-#include "phys-unittest.h"
-#include "phys/symbolize.h"
-#include "test-main.h"
+#include "../test/phys-unittest.h"
+#include "../test/test-main.h"
 
 #include <ktl/enforce.h>
 

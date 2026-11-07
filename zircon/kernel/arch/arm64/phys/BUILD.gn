@@ -44,20 +44,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [ "//zircon/kernel/lib/arch" ]
     libs = [ "//zircon/kernel/phys/linuxboot-pic.ld" ]
   }
-
-  source_set("arch-handoff-prep") {
-    sources = [ "arch-handoff-prep.cc" ]
-    deps = [
-      "//sdk/lib/zbi-format",
-      "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/phys:handoff-prep.h",
-      "//zircon/kernel/phys:stdio",
-      "//zircon/kernel/phys/handoff",
-      "//zircon/kernel/phys/runtime:headers",
-    ]
-    include_dirs = [ "//zircon/kernel/phys" ]
-  }
 }
 
 config("includes") {

@@ -25,6 +25,7 @@
 #include <phys/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/elf-image.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/log/log.h>
@@ -34,7 +35,6 @@
 #include <phys/uart-console.h>
 
 #include "before-init-memory.h"
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 

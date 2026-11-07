@@ -8,11 +8,10 @@
 #include <lib/code-patching/code-patches.h>
 #include <zircon/assert.h>
 
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/riscv64/info.h>
-
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 

@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_HANDOFF_ENTROPY_H_
-#define ZIRCON_KERNEL_PHYS_HANDOFF_ENTROPY_H_
+#ifndef ZIRCON_KERNEL_PHYS_HANDOFF_PREP_HANDOFF_ENTROPY_H_
+#define ZIRCON_KERNEL_PHYS_HANDOFF_PREP_HANDOFF_ENTROPY_H_
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/crypto/entropy_pool.h>
@@ -53,4 +53,4 @@ class EntropyHandoff {
   bool has_valid_item_ = false;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_HANDOFF_ENTROPY_H_
+#endif  // ZIRCON_KERNEL_PHYS_HANDOFF_PREP_HANDOFF_ENTROPY_H_

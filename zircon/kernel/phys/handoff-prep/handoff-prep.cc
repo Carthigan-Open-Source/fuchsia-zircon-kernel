@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "handoff-prep.h"
+#include "phys/handoff-prep/handoff-prep.h"
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/instrumentation/debugdata.h>

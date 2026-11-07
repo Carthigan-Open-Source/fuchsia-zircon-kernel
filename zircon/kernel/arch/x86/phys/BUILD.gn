@@ -113,18 +113,6 @@ if (current_cpu == "x64") {
     ]
     include_dirs = [ "//." ]
   }
-
-  source_set("arch-handoff-prep") {
-    sources = [ "arch-handoff-prep.cc" ]
-    deps = [
-      "//sdk/lib/zbi-format",
-      "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/phys:handoff-prep.h",
-      "//zircon/kernel/phys/handoff",
-    ]
-    include_dirs = [ "//zircon/kernel/phys" ]
-  }
 }
 
 source_set("linuxboot.h") {

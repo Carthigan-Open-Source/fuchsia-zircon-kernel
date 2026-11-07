@@ -24,12 +24,12 @@
 #include <ktl/span.h>
 #include <phys/address-space.h>
 #include <phys/allocation.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/main.h>
 
 #include "handoff-entropy.h"
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 

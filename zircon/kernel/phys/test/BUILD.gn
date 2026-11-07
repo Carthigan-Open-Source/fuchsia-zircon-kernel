@@ -206,21 +206,6 @@ common_test("phys-unittests") {
   ]
 }
 
-phys_zbi_test("zbi-handoff-entropy-test") {
-  sources = [ "handoff-entropy-test.cc" ]
-
-  deps = [
-    ":phys-unittest",
-    ":test-main",
-    "..:handoff-entropy",
-    "//src/lib/zbitl",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/libc",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 # The qemu_kernel_test only works on x86, but it's nowhere in deps.
 common_test("memory-test") {
   sources = [ "phys-memory-test.cc" ]
@@ -520,9 +505,9 @@ group("phys-test") {
     ":zbi-chain-load-core-tests",
     ":zbi-chain-load-hello-world-test",
     ":zbi-decompress-test",
-    ":zbi-handoff-entropy-test",
     ":zbi-memory-test",
     ":zbi-phys-exception-test",
+    "../handoff-prep:tests",
     "../physboot:tests",
     "code-patching",
     "elf-loading",

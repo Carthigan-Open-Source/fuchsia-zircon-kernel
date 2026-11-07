@@ -12,9 +12,8 @@
 
 #include <ktl/byte.h>
 #include <ktl/span.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
-
-#include "handoff-prep.h"
 
 #include <ktl/enforce.h>
 
