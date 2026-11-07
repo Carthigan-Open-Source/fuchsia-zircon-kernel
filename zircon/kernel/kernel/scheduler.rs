@@ -697,6 +697,14 @@ pub fn variable_demand_placement_enabled() -> bool {
     boot_options::BootOptions::get().scheduler_variable_demand_placement
 }
 
+/// Returns true if a waking deadline thread stays on its last CPU when that CPU can admit it
+/// and has no other runnable deadline work, even if another CPU is idle. See
+/// `kernel.scheduler.deadline-wake-affinity`.
+#[inline]
+pub fn deadline_wake_affinity_enabled() -> bool {
+    boot_options::BootOptions::get().scheduler_deadline_wake_affinity
+}
+
 /// Returns true if the variable demand of a fair thread stays reserved on the CPU it blocked
 /// on for one fair period after it blocks.
 #[inline]
@@ -11064,6 +11072,10 @@ struct ThreadDemand {
     /// Whether variable demand participates in this placement. Latched once per placement
     /// from the boot option so that every candidate is evaluated consistently.
     variable_demand_enabled: bool,
+    /// Whether a waking deadline thread treats a CPU with no other deadline utilization as
+    /// running it immediately, on par with an idle CPU. Latched once per placement from the
+    /// boot option so that every candidate is evaluated consistently.
+    deadline_wake_affinity: bool,
     /// The CPU to start the search from instead of the last CPU, if any: the target a pending
     /// demand-driven migration was aiming for.
     preferred_cpu: CpuNum,
@@ -11115,6 +11127,7 @@ impl ThreadDemand {
         let woken_state = unsafe { &*cpp_thread_get_scheduler_state(woken_thread.cast_mut()) };
         let woken_thread_finish_time = woken_state.finish_time;
         let variable_demand_enabled = variable_demand_placement_enabled();
+        let deadline_wake_affinity = deadline_wake_affinity_enabled();
         let mut preferred_cpu = INVALID_CPU;
         let woken_thread_weight = if woken_state.effective_profile.is_fair() {
             woken_state.effective_profile.weight
@@ -11197,6 +11210,7 @@ impl ThreadDemand {
                 current_thread_cpu: INVALID_CPU,
                 is_fair: woken_state.effective_profile.is_fair(),
                 variable_demand_enabled,
+                deadline_wake_affinity,
                 preferred_cpu,
                 woken_thread_variable_reserved_until,
             };
@@ -11280,6 +11294,7 @@ impl ThreadDemand {
             current_thread_cpu,
             is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
             variable_demand_enabled,
+            deadline_wake_affinity,
             preferred_cpu,
             woken_thread_variable_reserved_until,
         };
@@ -11312,6 +11327,21 @@ impl ThreadDemand {
             && self.woken_thread_variable_reserved_until > now
     }
 
+    /// Returns true if the woken deadline thread's own demand is likely still cached on
+    /// `cpu_num` at `now` (see `Scheduler::remove`): under power level control a blocking
+    /// deadline thread's utilization stays in its last CPU's total until its finish time, so
+    /// that CPU's exported deadline utilization includes it until then.
+    fn deadline_demand_cached_on(
+        &self,
+        cpu_num: CpuNum,
+        power_level_control_enabled: bool,
+        now: SchedTime,
+    ) -> bool {
+        power_level_control_enabled
+            && cpu_num == self.woken_thread_last_cpu
+            && self.woken_thread_finish_time > now
+    }
+
     /// Returns the effective demand the thread would place on the given CPU,
     /// accounting for cached demand by the woken thread.
     fn get_effective_utilization(
@@ -11327,9 +11357,8 @@ impl ThreadDemand {
         // (`now`, sampled once per candidate by the caller) to maximize the accuracy
         // of the prediction of the cached state, which could change in parallel
         // with the overall CPU placement operation.
-        let woken_thread_demand_likely_cached = power_level_control_enabled
-            && cpu_num == self.woken_thread_last_cpu
-            && self.woken_thread_finish_time > now;
+        let woken_thread_demand_likely_cached =
+            self.deadline_demand_cached_on(cpu_num, power_level_control_enabled, now);
         let woken_thread_variable_demand_likely_reserved =
             self.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now);
 
@@ -11577,7 +11606,21 @@ impl CandidatePlacement {
             processing_rate: load.processing_rate,
             max_processing_rate: load.max_processing_rate,
             required_processing_rate: new_required_processing_rate,
-            deadline_utilization: cpu_deadline_utilization,
+            // The competing deadline load on the candidate: where the woken thread's own
+            // demand is still cached on its last CPU it is part of `cpu_deadline_utilization`
+            // and is taken out, so `runs_at_once` and the tie-break see the other threads only.
+            deadline_utilization: if demand.deadline_demand_cached_on(
+                cpu_num,
+                power_level_control_enabled,
+                now,
+            ) {
+                core::cmp::max(
+                    cpu_deadline_utilization - demand.woken_thread_utilization,
+                    SchedUtilization::from_raw(0),
+                )
+            } else {
+                cpu_deadline_utilization
+            },
             fair_deficit,
             fair_headroom,
             fair_entitlement,
@@ -11745,6 +11788,24 @@ impl CandidatePlacement {
         }
     }
 
+    /// Returns true if an admissible deadline thread placed on this candidate runs immediately,
+    /// without waiting behind competing deadline work.
+    ///
+    /// When `demand.deadline_wake_affinity` is enabled, the thread's last CPU also qualifies
+    /// while busy with fair work only (`deadline_utilization == 0` after `candidate_load`, net
+    /// of the thread's own cached demand), because a deadline thread preempts fair work
+    /// immediately and the last CPU is the cache-warm choice. Other busy CPUs do not qualify, so
+    /// that when the last CPU is unavailable or has competing deadline work the search still
+    /// reaches an idle CPU. `deadline_utilization == 0` is a conservative proxy for "no runnable
+    /// deadline thread": under power level control another blocked deadline thread's cached
+    /// demand keeps the candidate from being treated as running at once.
+    fn runs_at_once(&self, demand: &ThreadDemand) -> bool {
+        self.is_idle
+            || (demand.deadline_wake_affinity
+                && self.cpu == demand.woken_thread_last_cpu
+                && self.deadline_utilization == SchedUtilization::from_raw(0))
+    }
+
     /// Returns true if the load balancing objectives and constraints are
     /// sufficiently met that candidate selection can stop on this candidate.
     fn is_sufficient(&self, demand: &ThreadDemand) -> bool {
@@ -11768,12 +11829,11 @@ impl CandidatePlacement {
         // TODO(https://fxbug.dev/448196664): Consider adding a configurable
         // threshold to terminate the search if the estimated power cost is
         // acceptably low.
-        fits && self.is_idle
-            && if demand.is_fair {
-                self.is_last_cluster
-            } else {
-                self.estimated_power_delta_nw == 0
-            }
+        if demand.is_fair {
+            fits && self.is_idle && self.is_last_cluster
+        } else {
+            fits && self.runs_at_once(demand) && self.estimated_power_delta_nw == 0
+        }
     }
 
     /// Returns the leading tie-break keys for a fair thread under `policy` (lower is better):
@@ -11885,13 +11945,16 @@ impl CandidatePlacement {
         }
 
         // Deadline threads are placed for power once they fit; the declared demand is exact,
-        // so there is no projected share to compare.
+        // so there is no projected share to compare. Because candidates are evaluated in
+        // affinity order starting from the thread's last CPU and a candidate replaces the
+        // target only when strictly better, an idle CPU elsewhere does not displace a last CPU
+        // that `runs_at_once` when `deadline_wake_affinity` is enabled.
         let candidate_criteria =
-            (self.estimated_power_delta_nw, self.deadline_utilization, !self.is_idle);
+            (self.estimated_power_delta_nw, self.deadline_utilization, !self.runs_at_once(demand));
         let current_criteria = (
             current_target.estimated_power_delta_nw,
             current_target.deadline_utilization,
-            !current_target.is_idle,
+            !current_target.runs_at_once(demand),
         );
 
         candidate_criteria < current_criteria
@@ -15522,6 +15585,7 @@ mod tests {
             current_thread_cpu: INVALID_CPU,
             is_fair: true,
             variable_demand_enabled,
+            deadline_wake_affinity: false,
             preferred_cpu: INVALID_CPU,
             woken_thread_variable_reserved_until: SchedTime::min(),
         }
@@ -16178,34 +16242,52 @@ mod tests {
     fn test_candidate_placement_sync_deadline_callee_stays_local() {
         let none = SchedWeight::from_raw(0);
         for variable_demand_enabled in [true, false] {
-            // A 5/8 deadline caller wakes a 5/8 deadline callee; CPU 0 has no other load. The
-            // callee will run with both utilizations, capped at one CPU, which fits CPU 0
-            // exactly once the caller leaves, so the search stops there instead of moving the
-            // callee to an idle CPU. (Summing without the cap, 5/4, fit nowhere.)
-            let mut demand = sync_demand(0, ONE * 5 / 8, 0, none, false);
-            demand.variable_demand_enabled = variable_demand_enabled;
-            demand.woken_thread_utilization = SchedUtilization::from_raw(ONE * 5 / 8);
-            demand.woken_thread_weight = none;
-            let home = candidate(&demand, 0, 0, false, ONE, ONE * 5 / 8, 0, none);
-            unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
-            unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
-            unittest::expect_true!(home.is_sufficient(&demand));
+            for deadline_wake_affinity in [false, true] {
+                // A 5/8 deadline caller wakes a 5/8 deadline callee; CPU 0 has no other load. The
+                // callee will run with both utilizations, capped at one CPU, which fits CPU 0
+                // exactly once the caller leaves, so the search stops there instead of moving the
+                // callee to an idle CPU. (Summing without the cap, 5/4, fit nowhere.)
+                let mut demand = sync_demand(0, ONE * 5 / 8, 0, none, false);
+                demand.variable_demand_enabled = variable_demand_enabled;
+                demand.deadline_wake_affinity = deadline_wake_affinity;
+                demand.woken_thread_utilization = SchedUtilization::from_raw(ONE * 5 / 8);
+                demand.woken_thread_weight = none;
+                let home = candidate(&demand, 0, 0, false, ONE, ONE * 5 / 8, 0, none);
+                unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
+                unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
+                unittest::expect_true!(home.is_sufficient(&demand));
 
-            // With another 3/8 deadline thread on CPU 0, a 3/8 caller and a 3/4 callee: the
-            // callee will run at 9/8, capped to 1.0, so CPU 0 is short by 3/8 once the caller
-            // leaves, while a CPU with 1/4 of deadline load is short by 1/4 and wins on the
-            // smaller shortfall. Neither admits the thread outright.
-            let mut tight = sync_demand(0, ONE * 3 / 8, 0, none, false);
-            tight.variable_demand_enabled = variable_demand_enabled;
-            tight.woken_thread_utilization = SchedUtilization::from_raw(ONE * 3 / 4);
-            tight.woken_thread_weight = none;
-            let over = candidate(&tight, 0, 0, false, ONE, ONE * 3 / 4, 0, none);
-            unittest::expect_eq!(over.deficit(&tight).raw_value(), ONE * 3 / 8);
-            unittest::expect_false!(over.is_sufficient(&tight));
-            let remote = candidate(&tight, 1, 0, false, ONE, ONE / 4, 0, none);
-            unittest::expect_eq!(remote.required_processing_rate.raw_value(), ONE * 5 / 4);
-            unittest::expect_eq!(remote.deficit(&tight).raw_value(), ONE / 4);
-            unittest::expect_true!(remote.is_better_than(&over, &tight));
+                // With 1/8 of residual deadline load on CPU 0 after the 5/8 caller leaves, a 1/4
+                // callee carrying the caller's 5/8 fills CPU 0 exactly and stops there: the
+                // synchronous caller early exit in `is_sufficient` precedes `runs_at_once`.
+                let mut shared_dl = sync_demand(0, ONE * 5 / 8, 0, none, false);
+                shared_dl.variable_demand_enabled = variable_demand_enabled;
+                shared_dl.deadline_wake_affinity = deadline_wake_affinity;
+                shared_dl.woken_thread_utilization = SchedUtilization::from_raw(ONE / 4);
+                shared_dl.woken_thread_weight = none;
+                let home_shared = candidate(&shared_dl, 0, 0, false, ONE, ONE * 3 / 4, 0, none);
+                unittest::expect_eq!(home_shared.deadline_utilization.raw_value(), ONE / 8);
+                unittest::expect_eq!(home_shared.required_processing_rate.raw_value(), ONE);
+                unittest::expect_eq!(home_shared.deficit(&shared_dl).raw_value(), 0);
+                unittest::expect_true!(home_shared.is_sufficient(&shared_dl));
+
+                // With another 3/8 deadline thread on CPU 0, a 3/8 caller and a 3/4 callee: the
+                // callee will run at 9/8, capped to 1.0, so CPU 0 is short by 3/8 once the caller
+                // leaves, while a CPU with 1/4 of deadline load is short by 1/4 and wins on the
+                // smaller shortfall. Neither admits the thread outright.
+                let mut tight = sync_demand(0, ONE * 3 / 8, 0, none, false);
+                tight.variable_demand_enabled = variable_demand_enabled;
+                tight.deadline_wake_affinity = deadline_wake_affinity;
+                tight.woken_thread_utilization = SchedUtilization::from_raw(ONE * 3 / 4);
+                tight.woken_thread_weight = none;
+                let over = candidate(&tight, 0, 0, false, ONE, ONE * 3 / 4, 0, none);
+                unittest::expect_eq!(over.deficit(&tight).raw_value(), ONE * 3 / 8);
+                unittest::expect_false!(over.is_sufficient(&tight));
+                let remote = candidate(&tight, 1, 0, false, ONE, ONE / 4, 0, none);
+                unittest::expect_eq!(remote.required_processing_rate.raw_value(), ONE * 5 / 4);
+                unittest::expect_eq!(remote.deficit(&tight).raw_value(), ONE / 4);
+                unittest::expect_true!(remote.is_better_than(&over, &tight));
+            }
         }
     }
 
@@ -16287,6 +16369,76 @@ mod tests {
         let off_lighter = candidate(&off, 2, 0, false, ONE, 0, 0, w);
         unittest::expect_true!(off_lighter.is_better_than(&off_last, &off));
         unittest::expect_false!(off_last.is_better_than(&off_lighter, &off));
+    }
+
+    /// Verifies `deadline-wake-affinity` keeps a waking deadline thread on a fair-busy CPU with no deadline load.
+    #[test]
+    fn test_candidate_placement_deadline_wake_affinity() {
+        let w = unit_weight();
+        let none = SchedWeight::from_raw(0);
+
+        let mut demand = fair_demand(0, true);
+        demand.is_fair = false;
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE / 4);
+        demand.woken_thread_weight = none;
+        demand.woken_thread_last_cpu = 1;
+        demand.deadline_wake_affinity = true;
+
+        // Candidate A is CPU 1 busy with fair work only; candidate B is CPU 2 idle; candidate C
+        // is CPU 3 busy with deadline work.
+        let cand_a = candidate(&demand, 1, 0, false, ONE, 0, ONE / 2, w);
+        let cand_b = candidate(&demand, 2, 0, true, ONE, 0, 0, none);
+        let cand_c = candidate(&demand, 3, 0, false, ONE, ONE / 2, 0, none);
+
+        // With `deadline-wake-affinity` enabled, A runs at once: A is sufficient and ties with
+        // idle B so B does not displace it, while C is neither sufficient nor competitive with A
+        // or B.
+        unittest::expect_true!(cand_a.is_sufficient(&demand));
+        unittest::expect_false!(cand_b.is_better_than(&cand_a, &demand));
+        unittest::expect_false!(cand_a.is_better_than(&cand_b, &demand));
+        unittest::expect_false!(cand_c.is_sufficient(&demand));
+        unittest::expect_true!(cand_a.is_better_than(&cand_c, &demand));
+        unittest::expect_false!(cand_c.is_better_than(&cand_a, &demand));
+        unittest::expect_true!(cand_b.is_better_than(&cand_c, &demand));
+        unittest::expect_false!(cand_c.is_better_than(&cand_b, &demand));
+
+        // Candidate D is CPU 4, busy with fair work only but not the last CPU: it does not run
+        // at once, so it is not sufficient and idle B displaces it.
+        let cand_d = candidate(&demand, 4, 0, false, ONE, 0, ONE / 2, w);
+        unittest::expect_false!(cand_d.is_sufficient(&demand));
+        unittest::expect_true!(cand_b.is_better_than(&cand_d, &demand));
+        unittest::expect_false!(cand_d.is_better_than(&cand_b, &demand));
+
+        // Under power level control, the thread's own demand cached on its last CPU (its finish
+        // time is still ahead) is not competing deadline work: A still runs at once. Once the
+        // finish time has passed the cached demand is not attributed to the thread.
+        let load_a = CandidateLoad {
+            processing_rate: SchedProcessingRate::from_raw(ONE),
+            max_processing_rate: SchedProcessingRate::from_raw(ONE),
+            deadline_utilization: SchedUtilization::from_raw(ONE / 4),
+            fair_utilization: SchedUtilization::from_raw(ONE / 2),
+            fair_weight_total: w,
+        };
+        demand.woken_thread_finish_time = TEST_NOW + sched_ms(1);
+        let cand_a_cached =
+            CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
+        unittest::expect_eq!(cand_a_cached.deadline_utilization.raw_value(), 0);
+        unittest::expect_true!(cand_a_cached.is_sufficient(&demand));
+        demand.woken_thread_finish_time = TEST_NOW - sched_ms(1);
+        let cand_a_expired =
+            CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
+        unittest::expect_eq!(cand_a_expired.deadline_utilization.raw_value(), ONE / 4);
+        unittest::expect_false!(cand_a_expired.is_sufficient(&demand));
+        demand.woken_thread_finish_time = SchedTime::from_raw(0);
+
+        // With `deadline-wake-affinity` disabled, A is not sufficient and idle B displaces it.
+        demand.deadline_wake_affinity = false;
+        let cand_a_off = candidate(&demand, 1, 0, false, ONE, 0, ONE / 2, w);
+        let cand_b_off = candidate(&demand, 2, 0, true, ONE, 0, 0, none);
+        unittest::expect_false!(cand_a_off.is_sufficient(&demand));
+        unittest::expect_true!(cand_b_off.is_sufficient(&demand));
+        unittest::expect_true!(cand_b_off.is_better_than(&cand_a_off, &demand));
+        unittest::expect_false!(cand_a_off.is_better_than(&cand_b_off, &demand));
     }
 
     /// Verifies `should_steal_fair` same-cluster, cross-cluster, crowding, and migration-floor rules.

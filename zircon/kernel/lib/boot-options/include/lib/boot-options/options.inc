@@ -1071,6 +1071,19 @@ are the same under every policy. Deadline threads are not affected.
 TODO(https://fxbug.dev/448195120): Remove once a policy is chosen.
 )""")
 
+DEFINE_OPTION("kernel.scheduler.deadline-wake-affinity", bool,
+              scheduler_deadline_wake_affinity, {false}, R"""(
+When enabled, a waking deadline thread stays on its last CPU when that CPU can
+admit it and has no other runnable deadline work, even if another CPU is idle.
+A deadline thread preempts fair work immediately, so moving it from a CPU
+running only fair threads to an idle CPU trades cache affinity and an IPI for
+no earlier execution.
+
+When disabled, an idle CPU is preferred.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+)""")
+
 DEFINE_OPTION("kernel.ubsan.action", CheckFailAction, ubsan_action, {CheckFailAction::kPanic}, R"""(
 When the kernel is instrumented with UndefinedBehaviorSanitizer, problems
 it detects are reported on the serial console.  These can be fatal or not.
