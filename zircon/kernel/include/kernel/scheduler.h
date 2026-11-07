@@ -39,6 +39,7 @@
 #include <kernel/thread.h>
 #include <kernel/wait.h>
 #include <ktl/algorithm.h>
+#include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
@@ -732,7 +733,7 @@ class Scheduler {
     // The overall size of Scheduler depends on build configuration (e.g. lockdep
     // changes sizeof(MonitoredSpinLock)); the Rust side derives it from the
     // bindgen-generated percpu bindings instead of a fixed constant.
-    static_assert(sizeof(RustSchedulerState) == 728);
+    static_assert(sizeof(RustSchedulerState) == 792);
     static_assert(alignof(RustSchedulerState) == 8);
     static_assert(offsetof(RustSchedulerState, fair_run_queue) == 0);
     static_assert(offsetof(RustSchedulerState, deadline_run_queue) == 32);
@@ -766,6 +767,7 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerState, bandwidth_reservation_cache) == 320);
     static_assert(offsetof(RustSchedulerState, power_level_control) == 520);
     static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 624);
+    static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 728);
   }
 
  public:
@@ -991,6 +993,11 @@ class Scheduler {
     // here only to keep the layout in sync.
     power_management::BandwidthReservationCache<kMaxVariableReservations>
         variable_reservation_cache;
+    // The tid held by each slot of bandwidth_reservation_cache, exported for
+    // cross-CPU readers. Owned and documented by the Rust scheduler
+    // (RustSchedulerState::exported_reservation_tids); mirrored here only to
+    // keep the layout in sync.
+    ktl::array<RelaxedAtomic<zx_koid_t>, kMaxBandwidthReservations> exported_reservation_tids{};
   };
 
  private:

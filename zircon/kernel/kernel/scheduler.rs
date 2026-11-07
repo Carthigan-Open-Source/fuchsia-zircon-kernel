@@ -7,7 +7,7 @@
 use super::idle_power_thread::State as IdlePowerThreadState;
 use super::owned_wait_queue::{OwnedWaitQueue, ThreadUnblockList};
 use super::percpu::PerCpu;
-use super::relaxed_atomic::RelaxedAtomicI64;
+use super::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
 use super::scheduler_state::{
     HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
 };
@@ -1636,6 +1636,20 @@ pub struct SchedulerState {
     /// Guarded by the thread's lock together with the owning scheduler's `queue_lock_`.
     pub variable_reservation_cpu: u8,
 
+    /// CPU holding this thread's deadline bandwidth reservation (see `Scheduler::remove` and
+    /// `BandwidthReservationCache`), or `NO_RESERVATION_CPU` if none was added the last time
+    /// it blocked, together with the cache slot it occupies. CPU selection checks the slot's
+    /// exported tid to learn whether the reservation is still present, rather than inferring
+    /// it from the finish time: the cache is cleared when its CPU idles and entries are
+    /// evicted under pressure. Guarded by the thread's lock together with the owning
+    /// scheduler's `queue_lock_`. Cleared whenever the thread is inserted or removed without
+    /// adding a reservation, so a thread that changed discipline while blocked carries no
+    /// stale record.
+    pub deadline_reservation_cpu: u8,
+    /// Slot of `deadline_reservation_cpu`'s `bandwidth_reservation_cache` holding the
+    /// reservation; meaningful only when `deadline_reservation_cpu != NO_RESERVATION_CPU`.
+    pub deadline_reservation_slot: u8,
+
     pub base_profile: BaseProfile,
     pub inherited_profile_values: InheritedProfileValues,
     pub effective_profile: EffectiveProfile,
@@ -1699,9 +1713,18 @@ pub struct SchedulerState {
     /// over-count that CPU by this thread's demand for the remainder of the period, which is
     /// the conservative direction.
     pub variable_reservation_until: SchedTime,
+
+    /// Utilization recorded in the reservation at `deadline_reservation_cpu/slot` when the
+    /// thread blocked. The thread's effective utilization can change while it is blocked
+    /// (bandwidth inheritance, a profile change), but the reservation, and what `insert` will
+    /// withdraw, is this amount; CPU selection takes this amount, not the current utilization,
+    /// out of the last CPU's competing load. Meaningful only when `deadline_reservation_cpu !=
+    /// NO_RESERVATION_CPU`. Guarded like `deadline_reservation_cpu`.
+    pub deadline_reservation_utilization: SchedUtilization,
 }
 
-/// Marker for `SchedulerState::variable_reservation_cpu` when no reservation is recorded.
+/// Marker for `SchedulerState::variable_reservation_cpu` and
+/// `SchedulerState::deadline_reservation_cpu` when no reservation is recorded.
 pub const NO_RESERVATION_CPU: u8 = u8::MAX;
 
 /// Internal weight values greater than or equal to zero indicate a fair
@@ -1907,6 +1930,9 @@ impl SchedulerState {
             soft_affinity: CPU_MASK_ALL,
             demand_migration_next_eval_time: SchedTime::from_raw(0),
             variable_reservation_until: SchedTime::from_raw(0),
+            deadline_reservation_cpu: NO_RESERVATION_CPU,
+            deadline_reservation_slot: 0,
+            deadline_reservation_utilization: SchedUtilization::from_raw(0),
         }
     }
 
@@ -2398,7 +2424,7 @@ zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 24);
 zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 28);
 
 // SchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerState>() == 240);
+zr::static_assert!(core::mem::size_of::<SchedulerState>() == 248);
 zr::static_assert!(core::mem::align_of::<SchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, start_time) == 0);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, finish_time) == 8);
@@ -2408,6 +2434,8 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, state) == 40);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_pending) == 41);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_target) == 42);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_cpu) == 43);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_cpu) == 44);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_slot) == 45);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, base_profile) == 48);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, inherited_profile_values) == 80);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, effective_profile) == 112);
@@ -2425,6 +2453,7 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 216);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 220);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 224);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_until) == 232);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_utilization) == 240);
 
 // SchedulerQueueState layout assertions
 zr::static_assert!(core::mem::size_of::<SchedulerQueueState>() == 40);
@@ -2941,6 +2970,17 @@ impl<const N: usize> BandwidthReservationCache<N> {
         finish_time: SchedTime,
         utilization: SchedUtilization,
     ) -> SchedUtilization {
+        self.add_with_slot(tid, finish_time, utilization).0
+    }
+
+    /// Like `add`, also returning the slot the reservation occupies, or `None` if the cache
+    /// was full of reservations with earlier finish times and the new one was not added.
+    pub fn add_with_slot(
+        &mut self,
+        tid: zx_types::zx_koid_t,
+        finish_time: SchedTime,
+        utilization: SchedUtilization,
+    ) -> (SchedUtilization, Option<usize>) {
         const { assert!(N > 0) };
         debug_assert!(tid != zx_types::ZX_KOID_INVALID);
         debug_assert!(utilization >= SchedUtilization::from_raw(0));
@@ -2956,7 +2996,7 @@ impl<const N: usize> BandwidthReservationCache<N> {
 
                 entry.finish_time = finish_time;
                 entry.utilization = utilization;
-                return utilization_to_remove;
+                return (utilization_to_remove, Some(i));
             }
             if empty_index.is_none() && !entry.is_valid() {
                 empty_index = Some(i);
@@ -2968,7 +3008,7 @@ impl<const N: usize> BandwidthReservationCache<N> {
             self.entries[idx] = BandwidthReservationEntry { finish_time, utilization, tid };
             self.total_deferred_utilization += utilization;
             debug_assert!(self.total_deferred_utilization >= SchedUtilization::from_raw(0));
-            return SchedUtilization::from_raw(0);
+            return (SchedUtilization::from_raw(0), Some(idx));
         }
 
         // Replace the max finish time when the cache is full. Since N > 0 there will
@@ -2986,10 +3026,10 @@ impl<const N: usize> BandwidthReservationCache<N> {
             debug_assert!(self.total_deferred_utilization >= SchedUtilization::from_raw(0));
 
             self.entries[max_idx] = BandwidthReservationEntry { finish_time, utilization, tid };
-            return utilization_to_remove;
+            return (utilization_to_remove, Some(max_idx));
         }
 
-        utilization
+        (utilization, None)
     }
 
     /// Like `add`, for reservations that all share the same horizon (variable demand: one fair
@@ -3221,8 +3261,9 @@ pub struct RustSchedulerState {
     /// Accumulates the time spent in an idle state since the last reschedule.
     pub processor_idle_time_ns: RelaxedAtomicI64,
 
-    /// Track bandwidth reservations for up to 8 recently blocked threads.
-    pub bandwidth_reservation_cache: BandwidthReservationCache<8>,
+    /// Track bandwidth reservations for up to `MAX_BANDWIDTH_RESERVATIONS` recently blocked
+    /// threads.
+    pub bandwidth_reservation_cache: BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>,
 
     /// Encapsulates the CPU energy model and power level control interface state
     /// for energy aware scheduling.
@@ -3234,7 +3275,19 @@ pub struct RustSchedulerState {
     /// never cleared when the CPU idles: the point is to carry the demand across the idle gap.
     /// Only used when `variable_demand_reservation_enabled()`.
     pub variable_reservation_cache: BandwidthReservationCache<4>,
+
+    /// The tid held by each slot of `bandwidth_reservation_cache` (`ZX_KOID_INVALID` when
+    /// empty), exported for CPU selection on other CPUs: a waking deadline thread that
+    /// recorded a reservation here (`SchedulerState::deadline_reservation_cpu/slot`) checks its
+    /// slot to learn whether the reservation is still present, since the cache is cleared when
+    /// this CPU idles and entries are evicted under pressure. Written under `queue_lock_`
+    /// whenever the cache changes (`Scheduler::export_reservation_tids`).
+    pub exported_reservation_tids: [RelaxedAtomicU64; MAX_BANDWIDTH_RESERVATIONS],
 }
+
+/// Capacity of `RustSchedulerState::bandwidth_reservation_cache`, shared with
+/// `exported_reservation_tids` so the two cannot disagree (C++: `kMaxBandwidthReservations`).
+pub const MAX_BANDWIDTH_RESERVATIONS: usize = 8;
 
 const CPP_SCHEDULER_TAIL_BYTES: usize =
     core::mem::size_of::<percpu_bindings::Scheduler>() - core::mem::size_of::<RustSchedulerState>();
@@ -3282,11 +3335,15 @@ zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, has_pending_upd
 // BandwidthReservationCache layout assertions
 zr::static_assert!(core::mem::size_of::<BandwidthReservationEntry>() == 24);
 zr::static_assert!(core::mem::align_of::<BandwidthReservationEntry>() == 8);
-zr::static_assert!(core::mem::size_of::<BandwidthReservationCache<8>>() == 200);
-zr::static_assert!(core::mem::align_of::<BandwidthReservationCache<8>>() == 8);
+zr::static_assert!(
+    core::mem::size_of::<BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>>() == 200
+);
+zr::static_assert!(
+    core::mem::align_of::<BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>>() == 8
+);
 
 // RustSchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 728);
+zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 792);
 zr::static_assert!(core::mem::align_of::<RustSchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_run_queue) == 0);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, deadline_run_queue) == 32);
@@ -3328,6 +3385,7 @@ zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 320);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 520);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 624);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 728);
 
 zr::static_assert!(core::mem::offset_of!(Scheduler, state) == 0);
 zr::static_assert!(
@@ -4299,6 +4357,9 @@ impl Scheduler {
                     let thread_state = (*state_ptr).state;
                     if thread_state != ThreadState::Ready {
                         (*state_ptr).variable_reservation_cpu = NO_RESERVATION_CPU;
+                        // Likewise for the deadline record: set again below only if a
+                        // reservation is added on this block.
+                        (*state_ptr).deadline_reservation_cpu = NO_RESERVATION_CPU;
                         if discipline == SchedDiscipline::Fair
                             && thread_state != ThreadState::Death
                             && expected_runtime_ns >= K_MINIMUM_FAIR_CAPACITY
@@ -4344,11 +4405,19 @@ impl Scheduler {
                     let deadline = EffectiveProfile::deadline_raw(ep_ptr);
                     let mut utilization_to_remove = deadline.utilization;
                     if self.power_level_control_is_enabled() && stolen_by == INVALID_CPU {
-                        utilization_to_remove = self.bandwidth_reservation_cache_add(
+                        // The thread's lock is held (see `# Safety`): record where the
+                        // reservation lives so CPU selection can check it is still present.
+                        let (withdraw, slot) = self.bandwidth_reservation_cache_add(
                             Thread::tid_ptr(thread),
                             (*state_ptr).finish_time,
                             utilization_to_remove,
                         );
+                        utilization_to_remove = withdraw;
+                        if let Some(slot) = slot {
+                            (*state_ptr).deadline_reservation_cpu = self.this_cpu() as u8;
+                            (*state_ptr).deadline_reservation_slot = slot as u8;
+                            (*state_ptr).deadline_reservation_utilization = deadline.utilization;
+                        }
                     }
 
                     if self.is_critical_deadline_thread(thread) {
@@ -4423,6 +4492,10 @@ impl Scheduler {
                 if (*state_ptr).variable_reservation_cpu == self.this_cpu() as u8 {
                     (*state_ptr).variable_reservation_cpu = NO_RESERVATION_CPU;
                 }
+                // Placement is done: drop the record of any deadline reservation, whatever the
+                // thread's discipline is now (it may have changed while blocked). One left on
+                // another CPU expires or is cleared there on its own.
+                (*state_ptr).deadline_reservation_cpu = NO_RESERVATION_CPU;
                 // Any pending demand-driven migration is resolved by this placement. The thread
                 // saturated its previous CPU, so its demand is known to be at least that CPU's
                 // maximum rate even though its estimate (bounded by what that CPU supplied)
@@ -4867,10 +4940,17 @@ impl Scheduler {
     unsafe fn bandwidth_reservation_cache_remove(&self, tid: u64) -> SchedUtilization {
         // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
         // to `bandwidth_reservation_cache`.
-        unsafe { (*self.state.get()).bandwidth_reservation_cache.remove(tid) }
+        let removed = unsafe { (*self.state.get()).bandwidth_reservation_cache.remove(tid) };
+        if removed > SchedUtilization::from_raw(0) {
+            // SAFETY: As above.
+            unsafe { self.export_reservation_tids() };
+        }
+        removed
     }
 
-    /// Adds or updates `tid` in this scheduler's bandwidth reservation cache.
+    /// Adds or updates `tid` in this scheduler's bandwidth reservation cache. Returns the
+    /// utilization to withdraw from the total and the slot the reservation occupies, or
+    /// `None` if it was not added.
     ///
     /// # Safety
     ///
@@ -4880,12 +4960,47 @@ impl Scheduler {
         tid: u64,
         finish_time: SchedTime,
         utilization: SchedUtilization,
-    ) -> SchedUtilization {
+    ) -> (SchedUtilization, Option<usize>) {
         // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
         // to `bandwidth_reservation_cache`.
+        let result = unsafe {
+            (*self.state.get()).bandwidth_reservation_cache.add_with_slot(
+                tid,
+                finish_time,
+                utilization,
+            )
+        };
+        // SAFETY: As above.
+        unsafe { self.export_reservation_tids() };
+        result
+    }
+
+    /// Publishes the tid held by each slot of `bandwidth_reservation_cache` for cross-CPU
+    /// readers (see `RustSchedulerState::exported_reservation_tids`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold this scheduler's `queue_lock_`.
+    unsafe fn export_reservation_tids(&self) {
+        // SAFETY: `queue_lock_` is held by the caller; the exported slots are relaxed atomics.
         unsafe {
-            (*self.state.get()).bandwidth_reservation_cache.add(tid, finish_time, utilization)
+            let state = self.state.get();
+            for (slot, entry) in (*state).bandwidth_reservation_cache.entries.iter().enumerate() {
+                (*state).exported_reservation_tids[slot].store(entry.tid);
+            }
         }
+    }
+
+    /// Returns true if `tid` currently holds `slot` of this scheduler's bandwidth reservation
+    /// cache, as published by `export_reservation_tids`. May be called from any CPU without
+    /// `queue_lock_`; the answer may be stale by one update, in which case the caller counts
+    /// the reservation's demand twice, which is the conservative direction.
+    fn reservation_slot_holds(&self, slot: u8, tid: u64) -> bool {
+        // SAFETY: `exported_reservation_tids` are relaxed atomics readable without the lock.
+        let tids = unsafe { &(*self.state.get()).exported_reservation_tids };
+        tid != zx_types::ZX_KOID_INVALID
+            && (slot as usize) < tids.len()
+            && tids[slot as usize].load() == tid
     }
 
     /// Returns true if power control is enabled.
@@ -9898,7 +10013,11 @@ impl Scheduler {
             // to `bandwidth_reservation_cache`.
             let utilization_to_remove = unsafe {
                 let cache = &mut (*self.state.get()).bandwidth_reservation_cache;
-                if clear_cache { cache.clear() } else { cache.prune(now) }
+                let removed = if clear_cache { cache.clear() } else { cache.prune(now) };
+                if removed > SchedUtilization::from_raw(0) {
+                    self.export_reservation_tids();
+                }
+                removed
             };
             if utilization_to_remove > SchedUtilization::from_raw(0) {
                 local_ktrace_instant!(
@@ -11061,6 +11180,20 @@ struct ThreadDemand {
     current_thread_weight: SchedWeight,
     woken_thread_finish_time: SchedTime,
     woken_thread_last_cpu: CpuNum,
+    /// The woken thread's tid, used with `woken_thread_reservation_slot`'s exported tid to tell
+    /// whether its deadline reservation is still present on `woken_thread_reservation_cpu`.
+    woken_thread_tid: u64,
+    /// CPU holding the woken thread's deadline bandwidth reservation
+    /// (`SchedulerState::deadline_reservation_cpu`), or `NO_RESERVATION_CPU`; set only for a
+    /// thread that is still deadline scheduled.
+    woken_thread_reservation_cpu: u8,
+    /// Cache slot of that reservation (`SchedulerState::deadline_reservation_slot`).
+    woken_thread_reservation_slot: u8,
+    /// Utilization held by that reservation (`SchedulerState::deadline_reservation_utilization`):
+    /// what the last CPU's exported deadline utilization still includes for this thread and
+    /// what `insert` will withdraw, which can differ from `woken_thread_utilization` if the
+    /// thread's profile changed while it was blocked.
+    woken_thread_reserved_utilization: SchedUtilization,
     /// Logical cluster of `woken_thread_last_cpu`, or `usize::MAX` if it has none.
     woken_thread_last_cluster: usize,
     current_thread_cpu: CpuNum,
@@ -11126,6 +11259,17 @@ impl ThreadDemand {
         // SAFETY: `woken_thread` is valid and its lock is held by the caller.
         let woken_state = unsafe { &*cpp_thread_get_scheduler_state(woken_thread.cast_mut()) };
         let woken_thread_finish_time = woken_state.finish_time;
+        // SAFETY: `woken_thread` is valid.
+        let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
+        // A reservation is only consulted for a thread that is still deadline scheduled; a
+        // thread that became fair while blocked has its record cleared on insertion anyway.
+        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() {
+            woken_state.deadline_reservation_cpu
+        } else {
+            NO_RESERVATION_CPU
+        };
+        let woken_thread_reservation_slot = woken_state.deadline_reservation_slot;
+        let woken_thread_reserved_utilization = woken_state.deadline_reservation_utilization;
         let variable_demand_enabled = variable_demand_placement_enabled();
         let deadline_wake_affinity = deadline_wake_affinity_enabled();
         let mut preferred_cpu = INVALID_CPU;
@@ -11206,6 +11350,10 @@ impl ThreadDemand {
                 current_thread_weight: SchedWeight::from_raw(0),
                 woken_thread_finish_time,
                 woken_thread_last_cpu: woken_state.last_cpu,
+                woken_thread_tid,
+                woken_thread_reservation_cpu,
+                woken_thread_reservation_slot,
+                woken_thread_reserved_utilization,
                 woken_thread_last_cluster,
                 current_thread_cpu: INVALID_CPU,
                 is_fair: woken_state.effective_profile.is_fair(),
@@ -11290,6 +11438,10 @@ impl ThreadDemand {
             current_thread_weight: current_weight,
             woken_thread_finish_time,
             woken_thread_last_cpu: woken_state.last_cpu,
+            woken_thread_tid,
+            woken_thread_reservation_cpu,
+            woken_thread_reservation_slot,
+            woken_thread_reserved_utilization,
             woken_thread_last_cluster,
             current_thread_cpu,
             is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
@@ -11327,19 +11479,33 @@ impl ThreadDemand {
             && self.woken_thread_variable_reserved_until > now
     }
 
-    /// Returns true if the woken deadline thread's own demand is likely still cached on
-    /// `cpu_num` at `now` (see `Scheduler::remove`): under power level control a blocking
-    /// deadline thread's utilization stays in its last CPU's total until its finish time, so
-    /// that CPU's exported deadline utilization includes it until then.
+    /// Returns true if the woken deadline thread recorded a reservation on `cpu_num`, its last
+    /// CPU, under power level control (see `Scheduler::remove`). Whether the reservation is
+    /// still present is decided by the CPU's exported slot (`deadline_demand_reserved_on`),
+    /// not by the finish time: a reservation past its finish time stays in the CPU's exported
+    /// deadline utilization until that CPU next prunes, and `insert` withdraws it regardless.
     fn deadline_demand_cached_on(
         &self,
         cpu_num: CpuNum,
         power_level_control_enabled: bool,
-        now: SchedTime,
     ) -> bool {
         power_level_control_enabled
             && cpu_num == self.woken_thread_last_cpu
-            && self.woken_thread_finish_time > now
+            && self.woken_thread_reservation_cpu as CpuNum == cpu_num
+    }
+
+    /// Returns true if the woken thread's deadline reservation may still be in `cpu_num`'s
+    /// cache (`deadline_demand_cached_on`) and the cache's exported slot confirms it is
+    /// (`reservation_present`, read by the caller from that CPU's scheduler). The cache is
+    /// cleared when its CPU idles with no deadline work queued and entries are evicted under
+    /// pressure, so the finish time alone over-reports the reservation.
+    fn deadline_demand_reserved_on(
+        &self,
+        cpu_num: CpuNum,
+        power_level_control_enabled: bool,
+        reservation_present: bool,
+    ) -> bool {
+        reservation_present && self.deadline_demand_cached_on(cpu_num, power_level_control_enabled)
     }
 
     /// Returns the effective demand the thread would place on the given CPU,
@@ -11350,29 +11516,20 @@ impl ThreadDemand {
         power_level_control_enabled: bool,
         now: SchedTime,
     ) -> SchedUtilization {
-        // If power level control is enabled, and thus demand caching is being
-        // performed, the expiration of the woken thread's finish time is considered
-        // to avoid double counting demand cached on the last CPU it ran on. Note
-        // that the expiration of the finish time is compared with the current time
-        // (`now`, sampled once per candidate by the caller) to maximize the accuracy
-        // of the prediction of the cached state, which could change in parallel
-        // with the overall CPU placement operation.
-        let woken_thread_demand_likely_cached =
-            self.deadline_demand_cached_on(cpu_num, power_level_control_enabled, now);
+        // The woken thread's deadline demand is added on every candidate, including its last
+        // CPU: where its reservation is still present there, `CandidatePlacement::project`
+        // takes it out of that CPU's baseline instead, so the required-rate (and therefore
+        // energy) delta of placing the thread is the same on every candidate and the last CPU
+        // is not favored merely because the demand was already counted there. Variable (fair)
+        // demand still reserved on the last CPU (`now` is sampled once per candidate by the
+        // caller) is not added again. For a synchronous wakeup the current thread's own demand
+        // is not added anywhere: it is about to block, and `candidate_load` removes it from the
+        // CPU it is running on; what a deadline caller hands to its callee through inheritance
+        // does follow the callee to every candidate (`inherited_utilization`).
         let woken_thread_variable_demand_likely_reserved =
             self.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now);
-
-        // Return the additional demand that the woken thread would contribute to
-        // the given CPU, accounting for demand caching. For a synchronous wakeup the
-        // current thread's own demand is not added anywhere: it is about to block, and
-        // `candidate_load` removes it from the CPU it is running on. What a deadline
-        // caller hands to its callee through inheritance does follow the callee, to every
-        // candidate, and is not subject to the callee's own cache check.
-        let total_utilization = (if !woken_thread_demand_likely_cached {
-            self.woken_thread_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        }) + self.inherited_utilization
+        let total_utilization = self.woken_thread_utilization
+            + self.inherited_utilization
             + (if !woken_thread_variable_demand_likely_reserved {
                 self.woken_thread_variable_utilization
             } else {
@@ -11441,6 +11598,9 @@ struct CandidateLoad {
     /// the default fair period, plus reserved demand (see `Scheduler::fair_demand`).
     fair_utilization: SchedUtilization,
     fair_weight_total: SchedWeight,
+    /// True if the woken thread's deadline reservation is present in this CPU's cache (its
+    /// recorded slot still exports its tid); see `ThreadDemand::deadline_demand_reserved_on`.
+    woken_reservation_present: bool,
 }
 
 /// Latches a potential candidate placement for the thread and essential values
@@ -11550,12 +11710,32 @@ impl CandidatePlacement {
                 cpu_fair_utilization,
                 load.fair_weight_total,
             );
-        let current_required_processing_rate = cpu_deadline_utilization + cpu_fair_utilization;
+        // The competing deadline load on the candidate: where the woken thread's own
+        // reservation is still present on its last CPU it is part of
+        // `cpu_deadline_utilization` and is taken out, so that the thread's demand is then
+        // added on the same footing as on every other candidate (see
+        // `get_effective_utilization`), and `runs_at_once` and the tie-break see the other
+        // threads only. The amount taken out is what was reserved, which is what `insert`
+        // withdraws; the thread's utilization now may differ if its profile changed while it
+        // was blocked.
+        let other_deadline_utilization = if demand.deadline_demand_reserved_on(
+            cpu_num,
+            power_level_control_enabled,
+            load.woken_reservation_present,
+        ) {
+            core::cmp::max(
+                cpu_deadline_utilization - demand.woken_thread_reserved_utilization,
+                SchedUtilization::from_raw(0),
+            )
+        } else {
+            cpu_deadline_utilization
+        };
+        let current_required_processing_rate = other_deadline_utilization + cpu_fair_utilization;
 
         // Add the bandwidth demand for the thread.
         let thread_utilization =
             demand.get_effective_utilization(cpu_num, power_level_control_enabled, now);
-        let deadline_required_processing_rate = cpu_deadline_utilization + thread_utilization;
+        let deadline_required_processing_rate = other_deadline_utilization + thread_utilization;
         let new_required_processing_rate = current_required_processing_rate + thread_utilization;
 
         // For a fair thread, project its share of the candidate under weighted fair sharing.
@@ -11620,21 +11800,7 @@ impl CandidatePlacement {
             max_processing_rate: load.max_processing_rate,
             required_processing_rate: new_required_processing_rate,
             deadline_required_processing_rate,
-            // The competing deadline load on the candidate: where the woken thread's own
-            // demand is still cached on its last CPU it is part of `cpu_deadline_utilization`
-            // and is taken out, so `runs_at_once` and the tie-break see the other threads only.
-            deadline_utilization: if demand.deadline_demand_cached_on(
-                cpu_num,
-                power_level_control_enabled,
-                now,
-            ) {
-                core::cmp::max(
-                    cpu_deadline_utilization - demand.woken_thread_utilization,
-                    SchedUtilization::from_raw(0),
-                )
-            } else {
-                cpu_deadline_utilization
-            },
+            deadline_utilization: other_deadline_utilization,
             fair_utilization: cpu_fair_utilization,
             fair_deficit,
             fair_headroom,
@@ -11678,6 +11844,12 @@ impl CandidatePlacement {
                     fair_weight_total: SchedWeight::from_raw(
                         (*sched_state).exported_fair_weight_total.load(),
                     ),
+                    woken_reservation_present: demand.woken_thread_reservation_cpu as CpuNum
+                        == cpu_num
+                        && (*scheduler).reservation_slot_holds(
+                            demand.woken_thread_reservation_slot,
+                            demand.woken_thread_tid,
+                        ),
                 },
                 (*sched_state).cluster,
             )
@@ -15046,14 +15218,14 @@ pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
 #[unittest::suite(name = "scheduler_rust")]
 mod tests {
     use super::{
-        Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidatePlacement,
-        EffectiveProfile, INVALID_CPU, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
-        K_THREAD_UTILIZATION_MAX, PiNodeState, PiTargetContext, SchedDeadlineParams, SchedDuration,
-        SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerState,
-        Slope, ThreadDemand, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
-        pi_target_eligibility_enabled, projected_fair_share, sched_ms, sched_ns, sched_us,
-        should_steal_fair, split_node_from_pi_graph_impl,
-        update_base_profile_changed_dynamic_params,
+        Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidateLoad,
+        CandidatePlacement, EffectiveProfile, INVALID_CPU, K_MINIMUM_FAIR_CAPACITY,
+        K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, NO_RESERVATION_CPU,
+        PiNodeState, PiTargetContext, SchedDeadlineParams, SchedDuration, SchedProcessingRate,
+        SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand,
+        join_deadline_pi_nodes, join_node_to_pi_graph_impl, pi_target_eligibility_enabled,
+        projected_fair_share, sched_ms, sched_ns, sched_us, should_steal_fair,
+        split_node_from_pi_graph_impl, update_base_profile_changed_dynamic_params,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -15615,6 +15787,10 @@ mod tests {
             current_thread_weight: SchedWeight::from_raw(0),
             woken_thread_finish_time: SchedTime::from_raw(0),
             woken_thread_last_cpu: 1,
+            woken_thread_tid: 1,
+            woken_thread_reservation_cpu: NO_RESERVATION_CPU,
+            woken_thread_reservation_slot: 0,
+            woken_thread_reserved_utilization: SchedUtilization::from_raw(0),
             woken_thread_last_cluster: 0,
             current_thread_cpu: INVALID_CPU,
             is_fair: true,
@@ -15645,6 +15821,7 @@ mod tests {
             deadline_utilization: SchedUtilization::from_raw(deadline_util_raw),
             fair_utilization: SchedUtilization::from_raw(fair_util_raw),
             fair_weight_total,
+            woken_reservation_present: false,
         };
         CandidatePlacement::project(cpu, cluster, is_idle, load, demand, false, TEST_NOW).0
     }
@@ -16443,16 +16620,22 @@ mod tests {
         unittest::expect_true!(cand_b.is_better_than(&cand_d, &demand));
         unittest::expect_false!(cand_d.is_better_than(&cand_b, &demand));
 
-        // Under power level control, the thread's own demand cached on its last CPU (its finish
-        // time is still ahead) is not competing deadline work: A still runs at once. Once the
-        // finish time has passed the cached demand is not attributed to the thread.
+        // Under power level control, the thread's own reservation still present on its last
+        // CPU (the cache slot confirms it) is not competing deadline work: A still runs at
+        // once. That holds past the reservation's finish time too: a periodic thread waking at
+        // its period boundary finds its reservation unpruned until its last CPU next
+        // reschedules, and `insert` withdraws it regardless. Once the slot no longer holds the
+        // thread (the cache was cleared when the CPU idled), the demand is attributed to others.
         let load_a = CandidateLoad {
             processing_rate: SchedProcessingRate::from_raw(ONE),
             max_processing_rate: SchedProcessingRate::from_raw(ONE),
             deadline_utilization: SchedUtilization::from_raw(ONE / 4),
             fair_utilization: SchedUtilization::from_raw(ONE / 2),
             fair_weight_total: w,
+            woken_reservation_present: true,
         };
+        demand.woken_thread_reservation_cpu = 1;
+        demand.woken_thread_reserved_utilization = demand.woken_thread_utilization;
         demand.woken_thread_finish_time = TEST_NOW + sched_ms(1);
         let cand_a_cached =
             CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
@@ -16461,9 +16644,17 @@ mod tests {
         demand.woken_thread_finish_time = TEST_NOW - sched_ms(1);
         let cand_a_expired =
             CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
-        unittest::expect_eq!(cand_a_expired.deadline_utilization.raw_value(), ONE / 4);
-        unittest::expect_false!(cand_a_expired.is_sufficient(&demand));
+        unittest::expect_eq!(cand_a_expired.deadline_utilization.raw_value(), 0);
+        unittest::expect_true!(cand_a_expired.is_sufficient(&demand));
+        demand.woken_thread_finish_time = TEST_NOW + sched_ms(1);
+        let load_a_cleared = CandidateLoad { woken_reservation_present: false, ..load_a };
+        let cand_a_cleared =
+            CandidatePlacement::project(1, 0, false, load_a_cleared, &demand, true, TEST_NOW).0;
+        unittest::expect_eq!(cand_a_cleared.deadline_utilization.raw_value(), ONE / 4);
+        unittest::expect_false!(cand_a_cleared.is_sufficient(&demand));
         demand.woken_thread_finish_time = SchedTime::from_raw(0);
+        demand.woken_thread_reservation_cpu = NO_RESERVATION_CPU;
+        demand.woken_thread_reserved_utilization = SchedUtilization::from_raw(0);
 
         // With `deadline-wake-affinity` disabled, A is not sufficient and idle B displaces it.
         demand.deadline_wake_affinity = false;
@@ -16571,6 +16762,126 @@ mod tests {
         unittest::expect_eq!(sync_alone_home.deficit(&sync_alone).raw_value(), 0);
         unittest::expect_true!(sync_alone_home.is_admissible());
         unittest::expect_true!(sync_alone_home.is_sufficient(&sync_alone));
+    }
+
+    /// A present reservation on the last CPU costs the same required-rate delta as an idle sibling.
+    #[test]
+    fn test_candidate_placement_reservation_symmetric_delta() {
+        let none = SchedWeight::from_raw(0);
+        let mut demand = fair_demand(0, true);
+        demand.is_fair = false;
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE / 4);
+        demand.woken_thread_weight = none;
+        demand.woken_thread_last_cpu = 1;
+        demand.woken_thread_reservation_cpu = 1;
+        demand.woken_thread_reservation_slot = 3;
+        demand.woken_thread_reserved_utilization = SchedUtilization::from_raw(ONE / 4);
+        demand.woken_thread_finish_time = TEST_NOW + sched_ms(1);
+
+        // CPU 1 (last CPU) exports the thread's own 1/4 as its only deadline load and holds its
+        // reservation; CPU 2 is an idle sibling.
+        let last = CandidateLoad {
+            processing_rate: SchedProcessingRate::from_raw(ONE),
+            max_processing_rate: SchedProcessingRate::from_raw(ONE),
+            deadline_utilization: SchedUtilization::from_raw(ONE / 4),
+            fair_utilization: SchedUtilization::from_raw(0),
+            fair_weight_total: none,
+            woken_reservation_present: true,
+        };
+        let sibling = CandidateLoad {
+            deadline_utilization: SchedUtilization::from_raw(0),
+            woken_reservation_present: false,
+            ..last
+        };
+        let (c_last, before_last) =
+            CandidatePlacement::project(1, 0, false, last, &demand, true, TEST_NOW);
+        let (c_sib, before_sib) =
+            CandidatePlacement::project(2, 0, true, sibling, &demand, true, TEST_NOW);
+        // Same baseline (the reservation is the thread's own), same requirement after placing
+        // it, so the same delta: the last CPU is not favored on energy for already holding
+        // the demand.
+        unittest::expect_eq!(before_last.raw_value(), 0);
+        unittest::expect_eq!(before_sib.raw_value(), 0);
+        unittest::expect_eq!(c_last.required_processing_rate.raw_value(), ONE / 4);
+        unittest::expect_eq!(c_sib.required_processing_rate.raw_value(), ONE / 4);
+        unittest::expect_eq!(c_last.deadline_utilization.raw_value(), 0);
+        unittest::expect_eq!(c_sib.deadline_utilization.raw_value(), 0);
+
+        // Without the reservation present (cleared when CPU 1 idled), CPU 1's exported load
+        // belongs to someone else: the thread adds its demand on top.
+        let last_cleared = CandidateLoad { woken_reservation_present: false, ..last };
+        let (c_cleared, before_cleared) =
+            CandidatePlacement::project(1, 0, false, last_cleared, &demand, true, TEST_NOW);
+        unittest::expect_eq!(before_cleared.raw_value(), ONE / 4);
+        unittest::expect_eq!(c_cleared.required_processing_rate.raw_value(), ONE / 2);
+        unittest::expect_eq!(c_cleared.deadline_utilization.raw_value(), ONE / 4);
+
+        // A reservation recorded on another CPU is never attributed to CPU 1.
+        demand.woken_thread_reservation_cpu = 5;
+        let (c_other, _) = CandidatePlacement::project(1, 0, false, last, &demand, true, TEST_NOW);
+        unittest::expect_eq!(c_other.deadline_utilization.raw_value(), ONE / 4);
+        demand.woken_thread_reservation_cpu = 1;
+
+        // The amount taken out of the last CPU is what was reserved, not the thread's current
+        // utilization. The thread blocked at 1/4 beside 1/2 of other deadline work and
+        // inherited a waiter while blocked, waking at 3/4: CPU 1 still carries the 1/4
+        // reservation, so its competing load is 1/2 and the thread needs 1/2 + 3/4 there, which
+        // does not fit, instead of the 0 + 3/4 that subtracting its current utilization would
+        // claim. Losing a boost while blocked (reserved 3/4, waking at 1/4) likewise leaves the
+        // other work at 1/2 rather than counting the thread's own stale 1/2 against it.
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE * 3 / 4);
+        let shared = CandidateLoad {
+            deadline_utilization: SchedUtilization::from_raw(ONE * 3 / 4),
+            woken_reservation_present: true,
+            ..last
+        };
+        let (c_grown, before_grown) =
+            CandidatePlacement::project(1, 0, false, shared, &demand, true, TEST_NOW);
+        unittest::expect_eq!(before_grown.raw_value(), ONE / 2);
+        unittest::expect_eq!(c_grown.deadline_utilization.raw_value(), ONE / 2);
+        unittest::expect_eq!(c_grown.required_processing_rate.raw_value(), ONE * 5 / 4);
+        unittest::expect_false!(c_grown.is_admissible());
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE / 4);
+        demand.woken_thread_reserved_utilization = SchedUtilization::from_raw(ONE * 3 / 4);
+        let shrunk = CandidateLoad {
+            deadline_utilization: SchedUtilization::from_raw(ONE * 5 / 4),
+            woken_reservation_present: true,
+            ..last
+        };
+        let (c_shrunk, before_shrunk) =
+            CandidatePlacement::project(1, 0, false, shrunk, &demand, true, TEST_NOW);
+        unittest::expect_eq!(before_shrunk.raw_value(), ONE / 2);
+        unittest::expect_eq!(c_shrunk.deadline_utilization.raw_value(), ONE / 2);
+        unittest::expect_eq!(c_shrunk.required_processing_rate.raw_value(), ONE * 3 / 4);
+        unittest::expect_true!(c_shrunk.is_admissible());
+    }
+
+    /// `add_with_slot` reports the slot taken, and `None` when a full cache drops the entry.
+    #[test]
+    fn test_bandwidth_reservation_cache_add_with_slot() {
+        let mut cache = BandwidthReservationCache::<2>::new();
+        let (u, s0) =
+            cache.add_with_slot(1, SchedTime::from_raw(100), SchedUtilization::from_raw(10));
+        unittest::expect_eq!(u.raw_value(), 0);
+        unittest::expect_eq!(s0.unwrap_or(9), 0);
+        let (_, s1) =
+            cache.add_with_slot(2, SchedTime::from_raw(200), SchedUtilization::from_raw(20));
+        unittest::expect_eq!(s1.unwrap_or(9), 1);
+        // Updating an existing tid keeps its slot.
+        let (_, s0b) =
+            cache.add_with_slot(1, SchedTime::from_raw(150), SchedUtilization::from_raw(10));
+        unittest::expect_eq!(s0b.unwrap_or(9), 0);
+        // Full: a later finish time than every entry is dropped (its own utilization returned).
+        let (u3, s3) =
+            cache.add_with_slot(3, SchedTime::from_raw(300), SchedUtilization::from_raw(5));
+        unittest::expect_eq!(u3.raw_value(), 5);
+        unittest::expect_true!(s3.is_none());
+        // Full: an earlier finish time evicts the latest-expiring entry (tid 2 in slot 1).
+        let (u4, s4) =
+            cache.add_with_slot(4, SchedTime::from_raw(50), SchedUtilization::from_raw(7));
+        unittest::expect_eq!(u4.raw_value(), 20);
+        unittest::expect_eq!(s4.unwrap_or(9), 1);
+        unittest::expect_eq!(cache.entries[1].tid, 4);
     }
 
     /// Verifies `should_steal_fair` same-cluster, cross-cluster, crowding, and migration-floor rules.
