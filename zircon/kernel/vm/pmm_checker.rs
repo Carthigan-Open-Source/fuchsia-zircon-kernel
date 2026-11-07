@@ -378,32 +378,6 @@ impl PmmChecker {
     }
 }
 
-// The `checker` parameters of the functions below are references, so C++ callers must pass a
-// non-null pointer to a valid `PmmChecker` that is not mutated by another CPU for the duration of
-// the call (other than `armed`, see below). Functions that access `armed` carry the requirements of
-// the `PmmChecker` method they call; see `PmmChecker`'s documentation.
-
-/// # Safety
-///
-/// The caller must uphold the requirements of [`PmmChecker::is_armed`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_checker_is_armed(checker: &PmmChecker) -> bool {
-    // SAFETY: The caller upholds the requirements of `is_armed`.
-    unsafe { checker.is_armed() }
-}
-
-/// # Safety
-///
-/// The caller must uphold the requirements of [`PmmChecker::print_status`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_checker_print_status(
-    checker: &PmmChecker,
-    f: &mut libc::stdio::FILE,
-) {
-    // SAFETY: The caller upholds the requirements of `print_status`.
-    unsafe { checker.print_status(f) };
-}
-
 /// Unit tests for PmmChecker.
 #[cfg(ktest)]
 #[unittest::suite(name = "pmm_checker_rust")]

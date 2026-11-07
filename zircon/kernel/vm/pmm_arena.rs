@@ -523,35 +523,6 @@ pub fn print_page_state_counts(state_count: &PmmStateCount) {
     }
 }
 
-// -------------------------------------------------------------------------------------------------
-// C++ FFI Export Functions
-// -------------------------------------------------------------------------------------------------
-
-/// # Safety
-///
-/// The caller must ensure `arena` points to an allocated `PmmArena` and `node` is a valid
-/// `PmmNode`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_pmm_arena_init(
-    arena: *mut PmmArena,
-    selected_arena_base: u64,
-    selected_arena_size: u64,
-    selected_bookkeeping_base: u64,
-    selected_bookkeeping_size: u64,
-    node: *mut PmmNode,
-) {
-    // SAFETY: The caller ensures `arena` and `node` are valid pointers.
-    let arena = unsafe { &mut *arena };
-    let node = unsafe { &*node };
-    arena.init(
-        selected_arena_base,
-        selected_arena_size,
-        selected_bookkeeping_base,
-        selected_bookkeeping_size,
-        node,
-    );
-}
-
 /// Unit tests for PmmArena.
 #[cfg(ktest)]
 #[unittest::suite(name = "pmm_arena_rust")]

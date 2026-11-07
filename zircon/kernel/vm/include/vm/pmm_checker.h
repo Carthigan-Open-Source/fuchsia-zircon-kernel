@@ -10,11 +10,6 @@
 #include <lib/boot-options/boot-options.h>
 #include <lib/page/size.h>
 #include <stdint.h>
-#include <stdio.h>
-
-#include <ktl/atomic.h>
-#include <ktl/optional.h>
-#include <vm/page.h>
 
 // |PmmChecker| is used to detect memory corruption.  It is logically part of |PmmNode|.
 //
@@ -42,11 +37,6 @@ class PmmChecker {
   static constexpr CheckFailAction kDefaultAction = BootOptions{}.pmm_checker_action;
   // kDefaultAction as an integer, which bindgen can turn into a Rust constant.
   static constexpr uint8_t kDefaultActionRaw = static_cast<uint8_t>(kDefaultAction);
-
-  // Returns true if armed.
-  bool IsArmed() const;
-
-  void PrintStatus(FILE* f) const;
 
  private:
   // Only accessed by Rust after construction.
