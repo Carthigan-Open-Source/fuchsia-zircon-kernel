@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_LOG_H_
-#define ZIRCON_KERNEL_PHYS_LOG_H_
+#ifndef ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_
+#define ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_
 
 #include <stdio.h>
 
@@ -83,4 +83,4 @@ class Log {
 
 extern Log* gLog;
 
-#endif  // ZIRCON_KERNEL_PHYS_LOG_H_
+#endif  // ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_

@@ -11,10 +11,10 @@
 #include <ktl/ref.h>
 #include <ktl/string_view.h>
 #include <phys/handoff/boot-constants.h>
+#include <phys/log/log.h>
 #include <phys/symbolize.h>
 
 #include "handoff-prep.h"
-#include "log.h"
 
 #include <ktl/enforce.h>
 

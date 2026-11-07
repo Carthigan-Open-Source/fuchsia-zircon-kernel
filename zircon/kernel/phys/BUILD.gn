@@ -142,7 +142,7 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":boot-options",
       ":elf-image",
-      ":log",
+      "log",
       "runtime",
       "//src/lib/elfldltl",
       "//src/lib/symbolizer-markup",
@@ -204,6 +204,7 @@ if (toolchain_environment == "kernel.phys" ||
     visibility = [
       ":*",
       "$arch_phys:address-space",
+      "log:*",
     ]
     public_configs = [
       "//zircon/kernel/lib/page:configuration",
@@ -489,12 +490,12 @@ if (toolchain_environment == "kernel.phys" ||
       ":boot-options",
       ":elf-image",
       ":handoff-entropy",
-      ":log",
       ":new",
       ":symbolize",
       ":zbitl-allocation",
       "$arch_phys:arch-handoff-prep",
       "handoff",
+      "log",
       "//src/lib/elfldltl",
       "//src/lib/llvm-profdata",
       "//src/lib/zbitl",
@@ -536,22 +537,6 @@ if (toolchain_environment == "kernel.phys" ||
       # :symbolize depends on this target, so they cannot be inherited from it.
       "runtime:headers",
       "//src/lib/symbolizer-markup",
-    ]
-  }
-
-  source_set("log") {
-    public = [ "log.h" ]
-    public_configs = [ ":includes" ]
-    public_deps = [
-      ":address-space.header",
-      ":allocation",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-    sources = [ "log.cc" ]
-    deps = [
-      ":stdio",
-      "//zircon/kernel/lib/boot-options",
     ]
   }
 
