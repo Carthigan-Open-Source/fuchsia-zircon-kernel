@@ -156,11 +156,6 @@ class VmPageOrMarker {
     return raw_ >> kMarkerShareCountShift;
   }
 
-  void SetMarkerShareCount(uint32_t share_count) {
-    DEBUG_ASSERT(IsMarker());
-    raw_ = kZeroMarkerType | (share_count << (kMarkerShareCountShift));
-  }
-
   void IncrementMarkerShareCount() {
     DEBUG_ASSERT(IsMarker());
     raw_ += (1 << (kMarkerShareCountShift));
@@ -845,13 +840,6 @@ class VmPageList final {
   template <typename F>
   zx_status_t ForEveryPage(F per_page_func) const {
     return ForEveryPage<const VmPageOrMarker*>(this, per_page_func);
-  }
-
-  // similar to ForEveryPage, but the per_page_func gets called with a VmPageOrMarkerRef instead of
-  // a const VmPageOrMarker*, allowing for limited mutation.
-  template <typename F>
-  zx_status_t ForEveryPageMutable(F per_page_func) {
-    return ForEveryPage<VmPageOrMarkerRef>(this, per_page_func);
   }
 
   // walk the page tree, calling the passed in function on every tree node.

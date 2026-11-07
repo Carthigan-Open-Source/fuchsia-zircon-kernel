@@ -1701,12 +1701,8 @@ source_set("tests") {
   testonly = true
   sources = [
     "unittests/aspace_unittest.cc",
-    "unittests/continuous_attribution_unittest.cc",
-    "unittests/slab_unittest.cc",
     "unittests/test_helper.cc",
     "unittests/test_helper_ffi.cc",
-    "unittests/vmo_unittest.cc",
-    "unittests/vmpl_unittest.cc",
   ]
   deps = [
     ":vm-rs-unittests",

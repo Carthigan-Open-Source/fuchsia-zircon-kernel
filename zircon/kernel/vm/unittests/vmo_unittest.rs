@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-/// VMO tests duplicated from vmo_unittest.cc.
+/// VMO unit tests.
 #[cfg(ktest)]
 #[unittest::suite]
 mod vmo_rs {
