@@ -10834,6 +10834,16 @@ const PLACEMENT_DEFICIT_MARGIN: SchedUtilization = SchedUtilization::from_raw(1 
 /// clusters; same-cluster steals are not subject to it.
 const STEAL_SHARE_MARGIN: SchedUtilization = SchedUtilization::from_raw(1 << 27);
 
+/// Margin within which two candidates' projected fair headroom is treated as equal when
+/// ordering them for a fair thread with variable demand placement enabled, as a fraction of one
+/// CPU (2^-4, about 6%). Headroom includes the capacity the candidate's other fair threads leave
+/// unused, which is the complement of a sum of runtime estimates; for threads that run in brief
+/// bursts between blocking (IPC servers and clients) those estimates are tiny and change on
+/// every activation, so busy CPUs differ in headroom by noise. Without the margin the strictly
+/// best candidate wins and the thread lands on a different busy CPU almost every wakeup, losing
+/// the cache affinity that an exact tie would have preserved (the last CPU is evaluated first).
+const PLACEMENT_HEADROOM_MARGIN: SchedUtilization = SchedUtilization::from_raw(1 << 27);
+
 /// Returns true if a candidate is available to a fair thread: it is idle, or its projected fair
 /// `headroom` for the thread covers the thread's demand. A thread whose demand is not yet known
 /// (zero estimate, or variable demand placement disabled) is taken as needing
@@ -11839,17 +11849,35 @@ impl CandidatePlacement {
             // placement affinity policy (see `fair_affinity_criteria`), then prefer the lowest
             // power cost, then the largest projected fair headroom and weight entitlement, then
             // the least deadline-loaded.
-            let candidate_criteria = (
-                self.fair_affinity_criteria(policy),
-                self.estimated_power_delta_nw,
-                core::cmp::Reverse(self.fair_headroom),
-                core::cmp::Reverse(self.fair_entitlement),
-                self.deadline_utilization,
-            );
-            let current_criteria = (
+            let candidate_lead =
+                (self.fair_affinity_criteria(policy), self.estimated_power_delta_nw);
+            let current_lead = (
                 current_target.fair_affinity_criteria(policy),
                 current_target.estimated_power_delta_nw,
-                core::cmp::Reverse(current_target.fair_headroom),
+            );
+            if candidate_lead != current_lead {
+                return candidate_lead < current_lead;
+            }
+
+            // With variable demand, headroom carries the unused capacity of the candidate's other
+            // fair threads, which is noisy for threads that run in brief bursts; differences
+            // within `PLACEMENT_HEADROOM_MARGIN` are a tie so that the earlier candidate (the
+            // thread's last CPU first) keeps its affinity. Without it, headroom is the discrete
+            // weight entitlement and compares exactly.
+            if demand.variable_demand_enabled {
+                if self.fair_headroom > current_target.fair_headroom + PLACEMENT_HEADROOM_MARGIN {
+                    return true;
+                }
+                if current_target.fair_headroom > self.fair_headroom + PLACEMENT_HEADROOM_MARGIN {
+                    return false;
+                }
+            } else if self.fair_headroom != current_target.fair_headroom {
+                return self.fair_headroom > current_target.fair_headroom;
+            }
+
+            let candidate_criteria =
+                (core::cmp::Reverse(self.fair_entitlement), self.deadline_utilization);
+            let current_criteria = (
                 core::cmp::Reverse(current_target.fair_entitlement),
                 current_target.deadline_utilization,
             );
@@ -16214,6 +16242,51 @@ mod tests {
         unittest::expect_false!(shared.is_sufficient(&shared_demand));
         let idle = candidate(&shared_demand, 1, 0, true, ONE, 0, 0, SchedWeight::from_raw(0));
         unittest::expect_true!(idle.is_better_than(&shared, &shared_demand));
+    }
+
+    /// Verifies busy CPUs whose projected headroom differs by noise tie, so the earlier one keeps a fair thread.
+    #[test]
+    fn test_candidate_placement_headroom_margin() {
+        let w = unit_weight();
+        // A thread that runs in brief bursts: tiny estimated demand, last CPU 1.
+        let demand = fair_demand(ONE / 64, true);
+
+        // Three busy CPUs, each running one equal-weight thread whose estimate is small; none
+        // is idle, all fit the thread (deficit 0) and all are available.
+        let last = candidate(&demand, 1, 0, false, ONE, 0, ONE / 32, w);
+        let slightly_roomier = candidate(&demand, 2, 0, false, ONE, 0, ONE / 64, w);
+        let much_busier = candidate(&demand, 3, 0, false, ONE, 0, ONE / 4, w);
+        for c in [&last, &slightly_roomier, &much_busier] {
+            unittest::expect_eq!(c.deficit(&demand).raw_value(), 0);
+            unittest::expect_true!(c.is_available);
+            unittest::expect_false!(c.is_sufficient(&demand));
+        }
+
+        // Headroom differs by 1/64 of a CPU: a tie, so neither displaces the other and the
+        // thread's last CPU, evaluated first, keeps it.
+        unittest::expect_true!(
+            slightly_roomier.fair_headroom.raw_value() > last.fair_headroom.raw_value()
+        );
+        unittest::expect_false!(slightly_roomier.is_better_than(&last, &demand));
+        unittest::expect_false!(last.is_better_than(&slightly_roomier, &demand));
+
+        // Headroom differing by more than the margin still orders candidates.
+        unittest::expect_true!(last.is_better_than(&much_busier, &demand));
+        unittest::expect_false!(much_busier.is_better_than(&last, &demand));
+
+        // Within the margin, weight entitlement and deadline load still break the tie.
+        let w2 = SchedWeight::from_raw(2 * w.raw_value());
+        let crowded = candidate(&demand, 4, 0, false, ONE, 0, ONE / 64, w2);
+        unittest::expect_true!(last.is_better_than(&crowded, &demand));
+        unittest::expect_false!(crowded.is_better_than(&last, &demand));
+
+        // With variable demand placement disabled headroom is the weight entitlement and
+        // compares exactly: a CPU with a lighter runnable weight wins outright.
+        let off = fair_demand(0, false);
+        let off_last = candidate(&off, 1, 0, false, ONE, 0, 0, w2);
+        let off_lighter = candidate(&off, 2, 0, false, ONE, 0, 0, w);
+        unittest::expect_true!(off_lighter.is_better_than(&off_last, &off));
+        unittest::expect_false!(off_last.is_better_than(&off_lighter, &off));
     }
 
     /// Verifies `should_steal_fair` same-cluster, cross-cluster, crowding, and migration-floor rules.
