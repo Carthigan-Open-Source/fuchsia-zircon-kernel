@@ -305,10 +305,6 @@ pub mod test_mod;
 #[path = "tests/tests.rs"]
 pub mod kernel_tests;
 
-#[cfg(ktest)]
-#[path = "tests/unused_rust.rs"]
-pub mod unused_rust;
-
 // Force linking of extern crates that provide C entry points:
 // Only arch/arm64 depends on coresight today.
 #[cfg(target_arch = "aarch64")]
