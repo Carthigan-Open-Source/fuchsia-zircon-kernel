@@ -11013,21 +11013,43 @@ zr::static_assert!(PLACEMENT_DEFICIT_MARGIN.raw_value() < DEMAND_MIGRATION_EPSIL
 struct ThreadDemand {
     /// Constant (declared) bandwidth demand of the woken thread. Zero for fair threads.
     woken_thread_utilization: SchedUtilization,
-    /// Constant (declared) bandwidth demand of the current thread, for synchronous wakeups.
+    /// Constant (declared) bandwidth demand of the current thread, for synchronous wakeups:
+    /// its contribution to its own CPU's deadline utilization, which `candidate_load` removes
+    /// from that CPU because the current thread is about to block. Zero for a fair current
+    /// thread and for normal wakeups.
     current_thread_utilization: SchedUtilization,
-    /// Variable (estimated) bandwidth demand of the woken thread. Zero for deadline threads
+    /// Constant bandwidth demand the woken thread is about to inherit, for a synchronous wakeup
+    /// by a deadline current thread: a channel call's caller blocks on its callee as soon as it
+    /// has woken it, and the callee then runs with the caller's deadline utilization added to
+    /// its own (capped at one CPU in `get_effective_utilization`). This follows the callee to
+    /// whichever CPU it is placed on, including the caller's own CPU after `candidate_load`
+    /// has removed the caller from it. Zero for a fair current thread and for normal wakeups.
+    inherited_utilization: SchedUtilization,
+    /// Variable (estimated) bandwidth demand of the woken thread. Zero for deadline threads,
+    /// for a fair thread placed as the deadline thread it is about to become (see `is_fair`),
     /// and when variable demand placement is disabled.
     woken_thread_variable_utilization: SchedUtilization,
-    /// Variable (estimated) bandwidth demand of the current thread, for synchronous wakeups.
+    /// The current thread's contribution to its own CPU's variable (fair) utilization, for
+    /// synchronous wakeups, removed from that CPU by `candidate_load`. A CPU's variable
+    /// utilization totals the runtime estimates of all its threads, so this is set for a
+    /// deadline current thread as well. Zero for normal wakeups and when variable demand
+    /// placement is disabled.
     current_thread_variable_utilization: SchedUtilization,
     /// Weight of the woken thread if fair, used to project its share of a candidate's surplus
     /// capacity against the fair threads already runnable there. Zero for deadline threads.
     woken_thread_weight: SchedWeight,
+    /// Weight of the current thread if fair, for synchronous wakeups. Zero for a deadline
+    /// current thread and for normal wakeups. See `candidate_load`.
+    current_thread_weight: SchedWeight,
     woken_thread_finish_time: SchedTime,
     woken_thread_last_cpu: CpuNum,
     /// Logical cluster of `woken_thread_last_cpu`, or `usize::MAX` if it has none.
     woken_thread_last_cluster: usize,
     current_thread_cpu: CpuNum,
+    /// True if the thread is placed as a fair thread. For a synchronous wakeup this also
+    /// requires the current thread to be fair: a synchronous wakeup is a channel call, whose
+    /// callee inherits the caller's profile as soon as the caller blocks on it, so a fair
+    /// callee of a deadline caller is placed as the deadline thread it is about to become.
     is_fair: bool,
     /// Whether variable demand participates in this placement. Latched once per placement
     /// from the boot option so that every candidate is evaluated consistently.
@@ -11154,9 +11176,11 @@ impl ThreadDemand {
             let demand = Self {
                 woken_thread_utilization: woken_utilization,
                 current_thread_utilization: SchedUtilization::from_raw(0),
+                inherited_utilization: SchedUtilization::from_raw(0),
                 woken_thread_variable_utilization: woken_variable_utilization,
                 current_thread_variable_utilization: SchedUtilization::from_raw(0),
                 woken_thread_weight,
+                current_thread_weight: SchedWeight::from_raw(0),
                 woken_thread_finish_time,
                 woken_thread_last_cpu: woken_state.last_cpu,
                 woken_thread_last_cluster,
@@ -11196,6 +11220,7 @@ impl ThreadDemand {
             current_variable_utilization,
             current_thread_cpu,
             current_is_fair,
+            current_weight,
         ) = unsafe {
             let _guard = QueueLockGuard::acquire(scheduler);
             (*scheduler).assert_in_scheduler(current_thread);
@@ -11204,31 +11229,41 @@ impl ThreadDemand {
             debug_assert_eq!((*current_state_ptr).curr_cpu, (*scheduler).this_cpu());
 
             let curr_discipline = EffectiveProfile::discipline_raw(current_ep_ptr);
-            let (util, variable_util) = if curr_discipline == SchedDiscipline::Deadline {
-                (
-                    EffectiveProfile::deadline_raw(current_ep_ptr).utilization,
-                    SchedUtilization::from_raw(0),
-                )
+            // The current thread's runtime estimate is part of its CPU's variable utilization
+            // whatever its discipline (see `fair_demand`), so it is latched for both so that
+            // `candidate_load` can remove it.
+            let variable_util = Self::variable_utilization(
+                (*current_state_ptr).expected_runtime_ns,
+                variable_demand_enabled,
+            );
+            let util = if curr_discipline == SchedDiscipline::Deadline {
+                EffectiveProfile::deadline_raw(current_ep_ptr).utilization
             } else {
-                (
-                    SchedUtilization::from_raw(0),
-                    Self::variable_utilization(
-                        (*current_state_ptr).expected_runtime_ns,
-                        variable_demand_enabled,
-                    ),
-                )
+                SchedUtilization::from_raw(0)
             };
+            let weight = EffectiveProfile::weight_or_raw(current_ep_ptr, SchedWeight::from_raw(0));
             let cpu = (*current_state_ptr).curr_cpu;
             let is_fair = curr_discipline == SchedDiscipline::Fair;
-            (util, variable_util, cpu, is_fair)
+            (util, variable_util, cpu, is_fair, weight)
         };
 
+        // A callee of a deadline caller inherits the caller's deadline as soon as the caller
+        // blocks on it, so it is placed as a deadline thread carrying the caller's utilization
+        // on top of its own, and its runtime estimate is not counted as variable demand (a
+        // deadline thread's demand is its declared utilization).
+        let (inherited_utilization, woken_variable_utilization) = if current_is_fair {
+            (SchedUtilization::from_raw(0), woken_variable_utilization)
+        } else {
+            (current_utilization, SchedUtilization::from_raw(0))
+        };
         let demand = Self {
             woken_thread_utilization: woken_utilization,
             current_thread_utilization: current_utilization,
+            inherited_utilization,
             woken_thread_variable_utilization: woken_variable_utilization,
             current_thread_variable_utilization: current_variable_utilization,
             woken_thread_weight,
+            current_thread_weight: current_weight,
             woken_thread_finish_time,
             woken_thread_last_cpu: woken_state.last_cpu,
             woken_thread_last_cluster,
@@ -11289,24 +11324,61 @@ impl ThreadDemand {
             self.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now);
 
         // Return the additional demand that the woken thread would contribute to
-        // the given CPU, accounting for demand caching. The demand of the current
-        // thread, if contributing to the total demand, is already accounted for on
-        // the CPU it is running on.
+        // the given CPU, accounting for demand caching. For a synchronous wakeup the
+        // current thread's own demand is not added anywhere: it is about to block, and
+        // `candidate_load` removes it from the CPU it is running on. What a deadline
+        // caller hands to its callee through inheritance does follow the callee, to every
+        // candidate, and is not subject to the callee's own cache check.
         let total_utilization = (if !woken_thread_demand_likely_cached {
             self.woken_thread_utilization
         } else {
             SchedUtilization::from_raw(0)
-        }) + (if !woken_thread_variable_demand_likely_reserved {
-            self.woken_thread_variable_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        }) + (if cpu_num != self.current_thread_cpu {
-            self.current_thread_utilization + self.current_thread_variable_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        });
+        }) + self.inherited_utilization
+            + (if !woken_thread_variable_demand_likely_reserved {
+                self.woken_thread_variable_utilization
+            } else {
+                SchedUtilization::from_raw(0)
+            });
 
         core::cmp::min(total_utilization, K_THREAD_UTILIZATION_MAX)
+    }
+
+    /// Returns the load of candidate `cpu_num` to evaluate the thread against, given the
+    /// CPU's exported constant (deadline) utilization, variable (fair) utilization, and
+    /// runnable fair weight.
+    ///
+    /// Every synchronous wakeup comes from a channel call, whose caller blocks as soon as it
+    /// has woken the callee, so the current thread's own demand and weight are about to leave
+    /// its CPU. They are removed from that CPU's load here so the callee is placed on the CPU
+    /// as it will be once the caller blocks; otherwise a caller that fills its CPU (a saturated
+    /// deadline thread, or a busy fair thread) pushes its callee to another CPU, costing an IPI
+    /// per call. Other CPUs are not adjusted and, since the caller is leaving, are not charged
+    /// with its demand either (see `get_effective_utilization`). For normal wakeups
+    /// `current_thread_cpu` is `INVALID_CPU` and no candidate is adjusted.
+    ///
+    /// The results are clamped at zero: the current thread's values are latched under its CPU's
+    /// queue lock before the candidate search and the exported totals are read after it is
+    /// reacquired, so a profile change by another CPU in between can make them inconsistent,
+    /// and the exported variable utilization is truncated fixed point.
+    fn candidate_load(
+        &self,
+        cpu_num: CpuNum,
+        deadline_utilization: SchedUtilization,
+        fair_utilization: SchedUtilization,
+        fair_weight_total: SchedWeight,
+    ) -> (SchedUtilization, SchedUtilization, SchedWeight) {
+        if self.current_thread_cpu == INVALID_CPU || cpu_num != self.current_thread_cpu {
+            return (deadline_utilization, fair_utilization, fair_weight_total);
+        }
+        let zero = SchedUtilization::from_raw(0);
+        (
+            core::cmp::max(deadline_utilization - self.current_thread_utilization, zero),
+            core::cmp::max(fair_utilization - self.current_thread_variable_utilization, zero),
+            core::cmp::max(
+                fair_weight_total - self.current_thread_weight,
+                SchedWeight::from_raw(0),
+            ),
+        )
     }
 
     fn initial_cpu(&self) -> CpuNum {
@@ -11318,6 +11390,18 @@ impl ThreadDemand {
             self.woken_thread_last_cpu
         }
     }
+}
+
+/// Load of a candidate CPU as read from the shadows its `Scheduler` exports.
+#[derive(Clone, Copy)]
+struct CandidateLoad {
+    processing_rate: SchedProcessingRate,
+    max_processing_rate: SchedProcessingRate,
+    deadline_utilization: SchedUtilization,
+    /// Variable (fair) utilization: the runtime estimates of all of the CPU's threads over
+    /// the default fair period, plus reserved demand (see `Scheduler::fair_demand`).
+    fair_utilization: SchedUtilization,
+    fair_weight_total: SchedWeight,
 }
 
 /// Latches a potential candidate placement for the thread and essential values
@@ -11384,6 +11468,114 @@ impl CandidatePlacement {
         }
     }
 
+    /// Projects the thread's placement on a candidate CPU from the candidate's load, without
+    /// the energy estimate (see `evaluate`). Returns the candidate and the processing rate it
+    /// requires before the thread is added. Pure, so that unit tests exercise the same
+    /// arithmetic as placement. `now` is sampled once per candidate by the caller so the
+    /// deadline and variable reservation checks agree.
+    fn project(
+        cpu_num: CpuNum,
+        cluster: usize,
+        is_idle: bool,
+        load: CandidateLoad,
+        demand: &ThreadDemand,
+        power_level_control_enabled: bool,
+        now: SchedTime,
+    ) -> (Self, SchedProcessingRate) {
+        // The processing rate currently required by the candidate is the constant/deadline
+        // bandwidth demand of its threads plus, when variable demand placement is enabled,
+        // the estimated variable/fair bandwidth demand of its threads. For a synchronous
+        // wakeup the current thread's share of its own CPU's load is excluded, since it is
+        // about to block (see `ThreadDemand::candidate_load`).
+        let cpu_fair_utilization = if demand.variable_demand_enabled {
+            load.fair_utilization
+        } else {
+            SchedUtilization::from_raw(0)
+        };
+        let (cpu_deadline_utilization, cpu_fair_utilization, cpu_fair_weight_total) = demand
+            .candidate_load(
+                cpu_num,
+                load.deadline_utilization,
+                cpu_fair_utilization,
+                load.fair_weight_total,
+            );
+        let current_required_processing_rate = cpu_deadline_utilization + cpu_fair_utilization;
+
+        // Add the bandwidth demand for the thread.
+        let thread_utilization =
+            demand.get_effective_utilization(cpu_num, power_level_control_enabled, now);
+        let new_required_processing_rate = current_required_processing_rate + thread_utilization;
+
+        // For a fair thread, project its share of the candidate under weighted fair sharing.
+        // Where the thread's own demand is still reserved on the candidate (its last CPU, see
+        // `variable_demand_reserved_on`), that reserved amount is part of `cpu_fair_utilization`
+        // and is taken out so the projection is against the other threads' consumption only.
+        let (fair_deficit, fair_headroom, fair_entitlement) = if demand.is_fair {
+            let thread_demand = demand.woken_thread_variable_utilization;
+            let other_fair_utilization = if demand.variable_demand_enabled {
+                Some(
+                    if demand.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now)
+                    {
+                        core::cmp::max(
+                            cpu_fair_utilization - thread_demand,
+                            SchedUtilization::from_raw(0),
+                        )
+                    } else {
+                        cpu_fair_utilization
+                    },
+                )
+            } else {
+                None
+            };
+            let share = projected_fair_share(
+                thread_demand,
+                demand.woken_thread_weight,
+                load.max_processing_rate,
+                cpu_deadline_utilization,
+                other_fair_utilization,
+                cpu_fair_weight_total,
+            );
+            let headroom = projected_fair_share(
+                K_THREAD_UTILIZATION_MAX,
+                demand.woken_thread_weight,
+                load.max_processing_rate,
+                cpu_deadline_utilization,
+                other_fair_utilization,
+                cpu_fair_weight_total,
+            );
+            let entitlement = projected_fair_share(
+                K_THREAD_UTILIZATION_MAX,
+                demand.woken_thread_weight,
+                load.max_processing_rate,
+                cpu_deadline_utilization,
+                None,
+                cpu_fair_weight_total,
+            );
+            (thread_demand - share, headroom, entitlement)
+        } else {
+            let zero = SchedUtilization::from_raw(0);
+            (zero, zero, zero)
+        };
+
+        let candidate = Self {
+            is_valid: true,
+            cpu: cpu_num,
+            cluster,
+            is_idle,
+            is_last_cluster: cluster == demand.woken_thread_last_cluster,
+            is_available: fair_candidate_available(is_idle, fair_headroom, demand),
+            processing_rate: load.processing_rate,
+            max_processing_rate: load.max_processing_rate,
+            required_processing_rate: new_required_processing_rate,
+            deadline_utilization: cpu_deadline_utilization,
+            fair_deficit,
+            fair_headroom,
+            fair_entitlement,
+            estimated_power_delta_nw: 0,
+        };
+        (candidate, current_required_processing_rate)
+    }
+
     /// Latches key values from the given CPU, demand, and power domain set.
     ///
     /// # Safety
@@ -11400,101 +11592,41 @@ impl CandidatePlacement {
         let sched_state = unsafe { (*scheduler).state.get() };
         // SAFETY: `cluster` is immutable after init, and `exported_*` fields are
         // `RelaxedAtomicI64` safe for concurrent cross-CPU reads without `scheduler`'s lock.
-        let (
-            cpu_processing_rate,
-            cpu_max_processing_rate,
-            cpu_deadline_utilization,
-            cpu_fair_utilization,
-            cpu_fair_weight_total,
-            cluster,
-        ) = unsafe {
+        let (load, cluster) = unsafe {
             (
-                SchedProcessingRate::from_raw((*sched_state).exported_processing_rate.load()),
-                SchedProcessingRate::from_raw((*sched_state).exported_max_processing_rate.load()),
-                SchedUtilization::from_raw((*sched_state).exported_deadline_utilization.load()),
-                SchedUtilization::from_raw((*sched_state).exported_fair_utilization.load()),
-                SchedWeight::from_raw((*sched_state).exported_fair_weight_total.load()),
+                CandidateLoad {
+                    processing_rate: SchedProcessingRate::from_raw(
+                        (*sched_state).exported_processing_rate.load(),
+                    ),
+                    max_processing_rate: SchedProcessingRate::from_raw(
+                        (*sched_state).exported_max_processing_rate.load(),
+                    ),
+                    deadline_utilization: SchedUtilization::from_raw(
+                        (*sched_state).exported_deadline_utilization.load(),
+                    ),
+                    fair_utilization: SchedUtilization::from_raw(
+                        (*sched_state).exported_fair_utilization.load(),
+                    ),
+                    fair_weight_total: SchedWeight::from_raw(
+                        (*sched_state).exported_fair_weight_total.load(),
+                    ),
+                },
                 (*sched_state).cluster,
             )
         };
         let is_idle = peek_is_idle(cpu_num);
 
-        // The processing rate currently required by the candidate is the constant/deadline
-        // bandwidth demand of its threads plus, when variable demand placement is enabled,
-        // the estimated variable/fair bandwidth demand of its threads.
-        let cpu_fair_utilization = if demand.variable_demand_enabled {
-            cpu_fair_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        };
-        let current_required_processing_rate = cpu_deadline_utilization + cpu_fair_utilization;
-
-        // Start with the basic requirements common to all threads.
-        let mut new_required_processing_rate = current_required_processing_rate;
-        let mut estimated_power_delta_nw = 0;
-
-        // Add the bandwidth demand for the thread. Sample the time once per candidate so the
-        // deadline and variable reservation checks below agree.
-        let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-        let thread_utilization =
-            demand.get_effective_utilization(cpu_num, power_level_control_enabled, now);
-        new_required_processing_rate += thread_utilization;
-
-        // For a fair thread, project its share of the candidate under weighted fair sharing.
-        // Where the thread's own demand is still reserved on the candidate (its last CPU, see
-        // `variable_demand_reserved_on`), that reserved amount is part of `cpu_fair_utilization`
-        // and is taken out so the projection is against the other threads' consumption only.
-        let (fair_deficit, fair_headroom, fair_entitlement) = if demand.is_fair {
-            let thread_demand = demand.woken_thread_variable_utilization
-                + if cpu_num != demand.current_thread_cpu {
-                    demand.current_thread_variable_utilization
-                } else {
-                    SchedUtilization::from_raw(0)
-                };
-            let other_fair_utilization = if demand.variable_demand_enabled {
-                Some(
-                    if demand.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now)
-                    {
-                        core::cmp::max(
-                            cpu_fair_utilization - demand.woken_thread_variable_utilization,
-                            SchedUtilization::from_raw(0),
-                        )
-                    } else {
-                        cpu_fair_utilization
-                    },
-                )
-            } else {
-                None
-            };
-            let share = projected_fair_share(
-                thread_demand,
-                demand.woken_thread_weight,
-                cpu_max_processing_rate,
-                cpu_deadline_utilization,
-                other_fair_utilization,
-                cpu_fair_weight_total,
-            );
-            let headroom = projected_fair_share(
-                K_THREAD_UTILIZATION_MAX,
-                demand.woken_thread_weight,
-                cpu_max_processing_rate,
-                cpu_deadline_utilization,
-                other_fair_utilization,
-                cpu_fair_weight_total,
-            );
-            let entitlement = projected_fair_share(
-                K_THREAD_UTILIZATION_MAX,
-                demand.woken_thread_weight,
-                cpu_max_processing_rate,
-                cpu_deadline_utilization,
-                None,
-                cpu_fair_weight_total,
-            );
-            (thread_demand - share, headroom, entitlement)
-        } else {
-            let zero = SchedUtilization::from_raw(0);
-            (zero, zero, zero)
-        };
+        let (mut candidate, current_required_processing_rate) = Self::project(
+            cpu_num,
+            cluster,
+            is_idle,
+            load,
+            demand,
+            power_level_control_enabled,
+            SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0),
+        );
+        let new_required_processing_rate = candidate.required_processing_rate;
+        let cpu_processing_rate = load.processing_rate;
 
         // Estimated energy cost comparisons are only necessary in heterogeneous /
         // multi-domain systems. In strict SMP systems, where all CPUs have the same
@@ -11530,7 +11662,7 @@ impl CandidatePlacement {
                 // delta must include the effect on the entire domain.
                 if new_required_processing_rate <= cpu_processing_rate {
                     let power_cost = FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
-                    estimated_power_delta_nw =
+                    candidate.estimated_power_delta_nw =
                         FastFixed::<i64, 0>::from(required_processing_rate_delta * power_cost)
                             .raw_value() as u64;
                 } else {
@@ -11550,7 +11682,7 @@ impl CandidatePlacement {
                     let new_power_cost = FastFixed::<i64, 0>::from_raw(new_power_cost as i64);
                     let current_power_cost =
                         FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
-                    estimated_power_delta_nw = FastFixed::<i64, 0>::from(
+                    candidate.estimated_power_delta_nw = FastFixed::<i64, 0>::from(
                         (domain_utilization + required_processing_rate_delta) * new_power_cost
                             - domain_utilization * current_power_cost,
                     )
@@ -11565,33 +11697,18 @@ impl CandidatePlacement {
             "cpu" => cpu_num,
             "idle" => is_idle,
             "actual rate" => cpu_processing_rate,
-            "max rate" => cpu_max_processing_rate,
-            "deadline utilization" => cpu_deadline_utilization,
-            "fair utilization" => cpu_fair_utilization,
-            "fair weight total" => cpu_fair_weight_total.raw_value(),
+            "max rate" => load.max_processing_rate,
+            "deadline utilization" => load.deadline_utilization,
+            "fair utilization" => load.fair_utilization,
+            "fair weight total" => load.fair_weight_total.raw_value(),
             "current required rate" => current_required_processing_rate,
             "new required rate" => new_required_processing_rate,
-            "fair deficit" => fair_deficit,
-            "fair headroom" => fair_headroom,
-            "estimated power delta nw" => estimated_power_delta_nw,
+            "fair deficit" => candidate.fair_deficit,
+            "fair headroom" => candidate.fair_headroom,
+            "estimated power delta nw" => candidate.estimated_power_delta_nw,
         );
 
-        Self {
-            is_valid: true,
-            cpu: cpu_num,
-            cluster,
-            is_idle,
-            is_last_cluster: cluster == demand.woken_thread_last_cluster,
-            is_available: fair_candidate_available(is_idle, fair_headroom, demand),
-            processing_rate: cpu_processing_rate,
-            max_processing_rate: cpu_max_processing_rate,
-            required_processing_rate: new_required_processing_rate,
-            deadline_utilization: cpu_deadline_utilization,
-            fair_deficit,
-            fair_headroom,
-            fair_entitlement,
-            estimated_power_delta_nw,
-        }
+        candidate
     }
 
     fn is_admissible(&self) -> bool {
@@ -15352,6 +15469,9 @@ mod tests {
     // Utilization and processing rate share the same fixed point scale: 1.0 == 1 << 31.
     const ONE: i64 = 1 << 31;
 
+    /// The time at which placement tests project candidates.
+    const TEST_NOW: SchedTime = SchedTime::from_raw(100_000_000);
+
     /// Weight of a default-priority fair thread, for the placement tests.
     fn unit_weight() -> SchedWeight {
         SchedWeight::from_raw(1 << 10)
@@ -15363,9 +15483,11 @@ mod tests {
         ThreadDemand {
             woken_thread_utilization: SchedUtilization::from_raw(0),
             current_thread_utilization: SchedUtilization::from_raw(0),
+            inherited_utilization: SchedUtilization::from_raw(0),
             woken_thread_variable_utilization: SchedUtilization::from_raw(variable_utilization_raw),
             current_thread_variable_utilization: SchedUtilization::from_raw(0),
             woken_thread_weight: unit_weight(),
+            current_thread_weight: SchedWeight::from_raw(0),
             woken_thread_finish_time: SchedTime::from_raw(0),
             woken_thread_last_cpu: 1,
             woken_thread_last_cluster: 0,
@@ -15378,8 +15500,8 @@ mod tests {
     }
 
     /// Builds a `CandidatePlacement` as `evaluate` would for `demand` on a CPU with the given
-    /// cluster, idle state, maximum rate, deadline utilization, fair utilization, and runnable
-    /// fair weight; the thread's variable demand is added to the required rate.
+    /// cluster, idle state, maximum rate, exported deadline utilization, fair utilization, and
+    /// runnable fair weight, without power level control, through the production projection.
     #[allow(clippy::too_many_arguments)]
     fn candidate(
         demand: &ThreadDemand,
@@ -15391,63 +15513,14 @@ mod tests {
         fair_util_raw: i64,
         fair_weight_total: SchedWeight,
     ) -> CandidatePlacement {
-        let max_rate = SchedProcessingRate::from_raw(max_rate_raw);
-        let deadline_util = SchedUtilization::from_raw(deadline_util_raw);
-        let fair_util = if demand.variable_demand_enabled {
-            SchedUtilization::from_raw(fair_util_raw)
-        } else {
-            SchedUtilization::from_raw(0)
+        let load = CandidateLoad {
+            processing_rate: SchedProcessingRate::from_raw(max_rate_raw),
+            max_processing_rate: SchedProcessingRate::from_raw(max_rate_raw),
+            deadline_utilization: SchedUtilization::from_raw(deadline_util_raw),
+            fair_utilization: SchedUtilization::from_raw(fair_util_raw),
+            fair_weight_total,
         };
-        let thread_demand = demand.woken_thread_variable_utilization;
-        let required = deadline_util + fair_util + thread_demand + demand.woken_thread_utilization;
-        let (fair_deficit, fair_headroom, fair_entitlement) = if demand.is_fair {
-            let other_fair_util =
-                if demand.variable_demand_enabled { Some(fair_util) } else { None };
-            let share = projected_fair_share(
-                thread_demand,
-                demand.woken_thread_weight,
-                max_rate,
-                deadline_util,
-                other_fair_util,
-                fair_weight_total,
-            );
-            let headroom = projected_fair_share(
-                K_THREAD_UTILIZATION_MAX,
-                demand.woken_thread_weight,
-                max_rate,
-                deadline_util,
-                other_fair_util,
-                fair_weight_total,
-            );
-            let entitlement = projected_fair_share(
-                K_THREAD_UTILIZATION_MAX,
-                demand.woken_thread_weight,
-                max_rate,
-                deadline_util,
-                None,
-                fair_weight_total,
-            );
-            (thread_demand - share, headroom, entitlement)
-        } else {
-            let zero = SchedUtilization::from_raw(0);
-            (zero, zero, zero)
-        };
-        CandidatePlacement {
-            is_valid: true,
-            cpu,
-            cluster,
-            is_idle,
-            is_last_cluster: cluster == demand.woken_thread_last_cluster,
-            is_available: fair_candidate_available(is_idle, fair_headroom, demand),
-            processing_rate: max_rate,
-            max_processing_rate: max_rate,
-            required_processing_rate: SchedProcessingRate::from_raw(required.raw_value()),
-            deadline_utilization: deadline_util,
-            fair_deficit,
-            fair_headroom,
-            fair_entitlement,
-            estimated_power_delta_nw: 0,
-        }
+        CandidatePlacement::project(cpu, cluster, is_idle, load, demand, false, TEST_NOW).0
     }
 
     /// Verifies `projected_fair_share` under the cases that drive placement.
@@ -15605,7 +15678,7 @@ mod tests {
         );
     }
 
-    /// Verifies `get_effective_utilization` accounts for woken and current thread variable demand.
+    /// Verifies `get_effective_utilization` adds only the woken thread's variable demand.
     #[test]
     fn test_thread_demand_effective_utilization_includes_variable() {
         let now = SchedTime::from_raw(sched_ms(100).raw_value());
@@ -15613,18 +15686,13 @@ mod tests {
         demand.current_thread_cpu = 2;
         demand.current_thread_variable_utilization = SchedUtilization::from_raw(ONE / 8);
 
-        // On the current thread's CPU only the woken thread's demand is new.
+        // Only the woken thread's demand is new, on the current thread's CPU and elsewhere:
+        // the current thread is about to block, and its own CPU's load is adjusted for that
+        // by `candidate_load` rather than here.
         unittest::expect_eq!(demand.get_effective_utilization(2, false, now).raw_value(), ONE / 4);
-        // Elsewhere both contribute.
-        unittest::expect_eq!(
-            demand.get_effective_utilization(3, false, now).raw_value(),
-            ONE / 4 + ONE / 8
-        );
+        unittest::expect_eq!(demand.get_effective_utilization(3, false, now).raw_value(), ONE / 4);
         // Power level control does not cause fair demand to be treated as cached on the last CPU.
-        unittest::expect_eq!(
-            demand.get_effective_utilization(0, true, now).raw_value(),
-            ONE / 4 + ONE / 8
-        );
+        unittest::expect_eq!(demand.get_effective_utilization(0, true, now).raw_value(), ONE / 4);
     }
 
     /// Verifies a fair thread is placed where its projected deficit is smallest, across clusters.
@@ -15944,6 +16012,208 @@ mod tests {
         unittest::expect_true!(busy_mid.is_better_than(&busy_mid_dl, &outside));
         unittest::expect_true!(busy_mid_dl.is_better_than(&busy_little, &outside));
         unittest::expect_false!(busy_little.is_better_than(&busy_mid_dl, &outside));
+    }
+
+    /// Builds a `ThreadDemand` for a synchronous wakeup of a unit-weight fair thread by the
+    /// current thread on CPU 0, which has the given constant and variable demand and weight.
+    fn sync_demand(
+        woken_variable_raw: i64,
+        current_utilization_raw: i64,
+        current_variable_raw: i64,
+        current_weight: SchedWeight,
+        current_is_fair: bool,
+    ) -> ThreadDemand {
+        let mut demand = fair_demand(woken_variable_raw, true);
+        demand.woken_thread_last_cpu = 0;
+        demand.current_thread_cpu = 0;
+        demand.current_thread_utilization = SchedUtilization::from_raw(current_utilization_raw);
+        demand.current_thread_variable_utilization =
+            SchedUtilization::from_raw(current_variable_raw);
+        demand.current_thread_weight = current_weight;
+        demand.is_fair = current_is_fair;
+        // As `ThreadDemand::get` does for a deadline caller: the callee inherits the caller's
+        // utilization and is placed as a deadline thread without variable demand.
+        if !current_is_fair {
+            demand.inherited_utilization = demand.current_thread_utilization;
+            demand.woken_thread_variable_utilization = SchedUtilization::from_raw(0);
+        }
+        demand
+    }
+
+    /// Verifies `candidate_load` removes the current thread's load only from its own CPU on a synchronous wakeup.
+    #[test]
+    fn test_thread_demand_candidate_load_sync_waker() {
+        let w = unit_weight();
+        let w2 = SchedWeight::from_raw(2 * w.raw_value());
+        let load = |demand: &ThreadDemand, cpu: u32| {
+            let (dl, fair, weight) = demand.candidate_load(
+                cpu,
+                SchedUtilization::from_raw(ONE / 2),
+                SchedUtilization::from_raw(ONE / 4),
+                w2,
+            );
+            [dl.raw_value(), fair.raw_value(), weight.raw_value()]
+        };
+        let unchanged = [ONE / 2, ONE / 4, w2.raw_value()];
+        macro_rules! expect_load {
+            ($actual:expr, $expected:expr) => {
+                let (actual, expected): ([i64; 3], [i64; 3]) = ($actual, $expected);
+                for i in 0..3 {
+                    unittest::expect_eq!(actual[i], expected[i]);
+                }
+            };
+        }
+
+        // Normal wakeup: no current thread, nothing is adjusted.
+        let normal = fair_demand(ONE / 8, true);
+        expect_load!(load(&normal, 0), unchanged);
+
+        // Synchronous wakeup by a fair thread: its demand and weight leave its own CPU only.
+        let sync = sync_demand(ONE / 8, 0, ONE / 8, w, true);
+        expect_load!(load(&sync, 0), [ONE / 2, ONE / 8, w.raw_value()]);
+        expect_load!(load(&sync, 1), unchanged);
+
+        // Synchronous wakeup by a deadline thread: its constant demand and its runtime
+        // estimate (which its CPU's variable utilization includes) leave its own CPU.
+        let sync_dl = sync_demand(ONE / 8, ONE / 4, ONE / 8, SchedWeight::from_raw(0), false);
+        expect_load!(load(&sync_dl, 0), [ONE / 4, ONE / 8, w2.raw_value()]);
+
+        // Latched values may be inconsistent with the exported totals: clamp at zero.
+        let stale = sync_demand(ONE / 8, ONE, ONE, SchedWeight::from_raw(4 * w.raw_value()), true);
+        expect_load!(load(&stale, 0), [0, 0, 0]);
+
+        // The adjustment does not depend on variable demand placement: a deadline caller's
+        // constant demand leaves its CPU either way.
+        let mut off = sync_demand(0, ONE / 4, 0, SchedWeight::from_raw(0), false);
+        off.variable_demand_enabled = false;
+        expect_load!(load(&off, 0), [ONE / 4, ONE / 4, w2.raw_value()]);
+    }
+
+    /// Verifies a fair callee of a deadline caller is placed as the deadline thread it is about to become.
+    #[test]
+    fn test_candidate_placement_sync_deadline_waker_stays_local() {
+        let none = SchedWeight::from_raw(0);
+        // A deadline caller using the whole of CPU 0 wakes a fair callee with a small estimate.
+        // CPU 0's variable utilization carries the caller's runtime estimate (15/16 of a CPU)
+        // as well, which the demand latches as the current thread's variable utilization.
+        let demand = sync_demand(ONE / 16, ONE, ONE * 15 / 16, none, false);
+        unittest::expect_false!(demand.is_fair);
+        unittest::expect_eq!(demand.inherited_utilization.raw_value(), ONE);
+        unittest::expect_eq!(demand.woken_thread_variable_utilization.raw_value(), 0);
+
+        // The caller's CPU is evaluated as it will be once the caller blocks and the callee
+        // inherits its deadline: the caller's whole CPU moves from the caller to the callee,
+        // which fits exactly, and fitting on the current CPU is sufficient to stop the search.
+        let home = candidate(&demand, 0, 0, false, ONE, ONE, ONE * 15 / 16, none);
+        unittest::expect_eq!(home.deadline_utilization.raw_value(), 0);
+        unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
+        unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
+        unittest::expect_true!(home.is_admissible());
+        unittest::expect_true!(home.is_sufficient(&demand));
+
+        // Other CPUs are charged with what the callee will inherit, not with the departing
+        // caller: an idle CPU of half the capacity cannot take it.
+        let idle = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
+        unittest::expect_eq!(idle.required_processing_rate.raw_value(), ONE);
+        unittest::expect_eq!(idle.deficit(&demand).raw_value(), 0);
+        let little = candidate(&demand, 2, 1, true, ONE / 2, 0, 0, none);
+        unittest::expect_eq!(little.deficit(&demand).raw_value(), ONE / 2);
+        unittest::expect_true!(home.is_better_than(&little, &demand));
+
+        // Control: the same thread woken normally (no current thread) is a fair thread that
+        // does not fit on CPU 0, whose deadline load leaves no surplus.
+        let mut normal = fair_demand(ONE / 16, true);
+        normal.woken_thread_last_cpu = 0;
+        let busy = candidate(&normal, 0, 0, false, ONE, ONE, ONE * 15 / 16, none);
+        unittest::expect_eq!(busy.deficit(&normal).raw_value(), ONE / 16);
+        unittest::expect_false!(busy.is_sufficient(&normal));
+
+        // A 1/2 caller sharing CPU 0 with another 1/2 deadline thread: once the caller leaves
+        // and its half moves to the callee, CPU 0 is exactly full and the callee stays. With a
+        // 5/8 deadline thread beside the caller instead, CPU 0 is short by 1/8 once the callee
+        // carries the caller's half, and an idle CPU, charged with that half only, wins.
+        let shared = sync_demand(ONE * 5 / 8, ONE / 2, ONE / 2, none, false);
+        let full = candidate(&shared, 0, 0, false, ONE, ONE, ONE / 2, none);
+        unittest::expect_eq!(full.required_processing_rate.raw_value(), ONE);
+        unittest::expect_true!(full.is_sufficient(&shared));
+        let crowded = candidate(&shared, 0, 0, false, ONE, ONE * 9 / 8, ONE / 2, none);
+        unittest::expect_eq!(crowded.deficit(&shared).raw_value(), ONE / 8);
+        unittest::expect_false!(crowded.is_sufficient(&shared));
+        let idle = candidate(&shared, 1, 0, true, ONE, 0, 0, none);
+        unittest::expect_eq!(idle.required_processing_rate.raw_value(), ONE / 2);
+        unittest::expect_eq!(idle.deficit(&shared).raw_value(), 0);
+        unittest::expect_true!(idle.is_better_than(&crowded, &shared));
+    }
+
+    /// Verifies a deadline callee carries its deadline caller's utilization, capped at one CPU.
+    #[test]
+    fn test_candidate_placement_sync_deadline_callee_stays_local() {
+        let none = SchedWeight::from_raw(0);
+        for variable_demand_enabled in [true, false] {
+            // A 5/8 deadline caller wakes a 5/8 deadline callee; CPU 0 has no other load. The
+            // callee will run with both utilizations, capped at one CPU, which fits CPU 0
+            // exactly once the caller leaves, so the search stops there instead of moving the
+            // callee to an idle CPU. (Summing without the cap, 5/4, fit nowhere.)
+            let mut demand = sync_demand(0, ONE * 5 / 8, 0, none, false);
+            demand.variable_demand_enabled = variable_demand_enabled;
+            demand.woken_thread_utilization = SchedUtilization::from_raw(ONE * 5 / 8);
+            demand.woken_thread_weight = none;
+            let home = candidate(&demand, 0, 0, false, ONE, ONE * 5 / 8, 0, none);
+            unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
+            unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
+            unittest::expect_true!(home.is_sufficient(&demand));
+
+            // With another 3/8 deadline thread on CPU 0, a 3/8 caller and a 3/4 callee: the
+            // callee will run at 9/8, capped to 1.0, so CPU 0 is short by 3/8 once the caller
+            // leaves, while a CPU with 1/4 of deadline load is short by 1/4 and wins on the
+            // smaller shortfall. Neither admits the thread outright.
+            let mut tight = sync_demand(0, ONE * 3 / 8, 0, none, false);
+            tight.variable_demand_enabled = variable_demand_enabled;
+            tight.woken_thread_utilization = SchedUtilization::from_raw(ONE * 3 / 4);
+            tight.woken_thread_weight = none;
+            let over = candidate(&tight, 0, 0, false, ONE, ONE * 3 / 4, 0, none);
+            unittest::expect_eq!(over.deficit(&tight).raw_value(), ONE * 3 / 8);
+            unittest::expect_false!(over.is_sufficient(&tight));
+            let remote = candidate(&tight, 1, 0, false, ONE, ONE / 4, 0, none);
+            unittest::expect_eq!(remote.required_processing_rate.raw_value(), ONE * 5 / 4);
+            unittest::expect_eq!(remote.deficit(&tight).raw_value(), ONE / 4);
+            unittest::expect_true!(remote.is_better_than(&over, &tight));
+        }
+    }
+
+    /// Verifies a busy fair caller's CPU is projected without the caller for its synchronous callee.
+    #[test]
+    fn test_candidate_placement_sync_fair_waker_shares_cpu() {
+        let w = unit_weight();
+        // A fair caller consuming 3/4 of CPU 0 wakes a callee that also needs 3/4 of a CPU.
+        let demand = sync_demand(ONE * 3 / 4, 0, ONE * 3 / 4, w, true);
+        let home = candidate(&demand, 0, 0, false, ONE, 0, ONE * 3 / 4, w);
+        unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
+        unittest::expect_eq!(home.fair_headroom.raw_value(), ONE);
+        unittest::expect_true!(home.is_available);
+        unittest::expect_true!(home.is_sufficient(&demand));
+
+        // Had the caller's consumption and weight stayed in the projection, the callee would
+        // have been entitled to only half of CPU 0 (deficit 1/4, not available), and an idle
+        // CPU, evaluated with the same demand, would have won.
+        let unadjusted_demand = sync_demand(ONE * 3 / 4, 0, 0, SchedWeight::from_raw(0), true);
+        let unadjusted = candidate(&unadjusted_demand, 0, 0, false, ONE, 0, ONE * 3 / 4, w);
+        unittest::expect_eq!(unadjusted.deficit(&unadjusted_demand).raw_value(), ONE / 4);
+        unittest::expect_false!(unadjusted.is_available);
+        unittest::expect_false!(unadjusted.is_sufficient(&unadjusted_demand));
+        let idle = candidate(&demand, 1, 0, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_eq!(idle.deficit(&demand).raw_value(), 0);
+        unittest::expect_true!(idle.is_better_than(&unadjusted, &demand));
+
+        // Negative: a second fair thread on CPU 0 consuming 1/2 leaves the callee only its
+        // half-share, short of the 3/4 it needs, so the search moves on and the idle CPU wins.
+        let shared_demand = sync_demand(ONE * 3 / 4, 0, ONE / 4, w, true);
+        let w2 = SchedWeight::from_raw(2 * w.raw_value());
+        let shared = candidate(&shared_demand, 0, 0, false, ONE, 0, ONE * 3 / 4, w2);
+        unittest::expect_eq!(shared.deficit(&shared_demand).raw_value(), ONE / 4);
+        unittest::expect_false!(shared.is_sufficient(&shared_demand));
+        let idle = candidate(&shared_demand, 1, 0, true, ONE, 0, 0, SchedWeight::from_raw(0));
+        unittest::expect_true!(idle.is_better_than(&shared, &shared_demand));
     }
 
     /// Verifies `should_steal_fair` same-cluster, cross-cluster, crowding, and migration-floor rules.
