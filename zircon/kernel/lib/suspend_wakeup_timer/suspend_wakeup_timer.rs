@@ -29,9 +29,8 @@ use crate::platform_rs::timer::{DurationBoot, current_boot_time};
 #[cfg(target_arch = "aarch64")]
 use zx_status::Status;
 
-/// Inline storage capacity in bytes for [`Callback`], sufficient to hold a single Rust
-/// context pointer or a C++ `SuspendWakeupTimer::Callback` (`fit::inline_function`).
-pub const CALLBACK_INLINE_SIZE: usize = 2 * core::mem::size_of::<usize>();
+/// Inline storage capacity in bytes for [`Callback`], sufficient to hold a single context pointer.
+pub const CALLBACK_INLINE_SIZE: usize = core::mem::size_of::<usize>();
 
 /// Callback invoked when a [`SuspendWakeupTimer`] fires.
 ///
@@ -219,21 +218,6 @@ pub struct SuspendWakeupTimer {
     #[pin]
     generic_timer: Timer,
 }
-
-const EXPECTED_SPINLOCK_SIZE: usize = if cfg!(scheduler_lock_spin_tracing_enabled) {
-    24
-} else if cfg!(with_lock_dep) {
-    16
-} else {
-    8
-};
-/// [`Backend`] is zero-sized unless the [`Backend::Armv7Mmio`] variant exists.
-const EXPECTED_BACKEND_SIZE: usize = if cfg!(target_arch = "aarch64") { 8 } else { 0 };
-const EXPECTED_SUSPEND_WAKEUP_TIMER_SIZE: usize =
-    EXPECTED_SPINLOCK_SIZE + EXPECTED_BACKEND_SIZE + 128;
-
-zr::static_assert!(core::mem::size_of::<Backend>() == EXPECTED_BACKEND_SIZE);
-zr::static_assert_size_and_align!(SuspendWakeupTimer, EXPECTED_SUSPEND_WAKEUP_TIMER_SIZE, 8);
 
 #[pinned_drop]
 impl PinnedDrop for SuspendWakeupTimer {
