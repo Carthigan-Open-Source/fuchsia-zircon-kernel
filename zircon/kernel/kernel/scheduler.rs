@@ -11471,8 +11471,18 @@ struct CandidatePlacement {
     is_available: bool,
     processing_rate: SchedProcessingRate,
     max_processing_rate: SchedProcessingRate,
+    /// Total processing rate required including fair demand (`deadline + fair + thread`), used
+    /// for energy estimation and operating-point selection in `evaluate`.
     required_processing_rate: SchedProcessingRate,
+    /// Processing rate required by constant demand and the woken thread alone
+    /// (`cpu_deadline_utilization + thread_utilization`), used for deadline admission
+    /// (`is_admissible` / `capacity_shortfall`) because fair demand is compressible.
+    deadline_required_processing_rate: SchedProcessingRate,
     deadline_utilization: SchedUtilization,
+    /// Candidate fair utilization after `candidate_load` (zero when variable demand placement
+    /// is disabled). Breaks ties among deadline candidates so CPUs with less fair work to
+    /// squeeze are preferred.
+    fair_utilization: SchedUtilization,
     /// For a fair thread, how much of its demand the candidate cannot supply under weighted
     /// fair sharing of the capacity left after constant demand (see `projected_fair_share`).
     /// Zero for deadline threads, whose feasibility is `capacity_shortfall`.
@@ -11499,7 +11509,9 @@ impl CandidatePlacement {
             processing_rate: SchedProcessingRate::from_raw(0),
             max_processing_rate: SchedProcessingRate::from_raw(0),
             required_processing_rate: SchedProcessingRate::from_raw(0),
+            deadline_required_processing_rate: SchedProcessingRate::from_raw(0),
             deadline_utilization: SchedUtilization::from_raw(0),
+            fair_utilization: SchedUtilization::from_raw(0),
             fair_deficit: SchedUtilization::from_raw(0),
             fair_headroom: SchedUtilization::from_raw(0),
             fair_entitlement: SchedUtilization::from_raw(0),
@@ -11543,6 +11555,7 @@ impl CandidatePlacement {
         // Add the bandwidth demand for the thread.
         let thread_utilization =
             demand.get_effective_utilization(cpu_num, power_level_control_enabled, now);
+        let deadline_required_processing_rate = cpu_deadline_utilization + thread_utilization;
         let new_required_processing_rate = current_required_processing_rate + thread_utilization;
 
         // For a fair thread, project its share of the candidate under weighted fair sharing.
@@ -11606,6 +11619,7 @@ impl CandidatePlacement {
             processing_rate: load.processing_rate,
             max_processing_rate: load.max_processing_rate,
             required_processing_rate: new_required_processing_rate,
+            deadline_required_processing_rate,
             // The competing deadline load on the candidate: where the woken thread's own
             // demand is still cached on its last CPU it is part of `cpu_deadline_utilization`
             // and is taken out, so `runs_at_once` and the tie-break see the other threads only.
@@ -11621,6 +11635,7 @@ impl CandidatePlacement {
             } else {
                 cpu_deadline_utilization
             },
+            fair_utilization: cpu_fair_utilization,
             fair_deficit,
             fair_headroom,
             fair_entitlement,
@@ -11765,14 +11780,14 @@ impl CandidatePlacement {
     }
 
     fn is_admissible(&self) -> bool {
-        self.required_processing_rate <= self.max_processing_rate
+        self.deadline_required_processing_rate <= self.max_processing_rate
     }
 
     fn capacity_shortfall(&self) -> SchedProcessingRate {
         if self.is_admissible() {
             SchedProcessingRate::from_raw(0)
         } else {
-            self.required_processing_rate - self.max_processing_rate
+            self.deadline_required_processing_rate - self.max_processing_rate
         }
     }
 
@@ -11948,13 +11963,32 @@ impl CandidatePlacement {
         // so there is no projected share to compare. Because candidates are evaluated in
         // affinity order starting from the thread's last CPU and a candidate replaces the
         // target only when strictly better, an idle CPU elsewhere does not displace a last CPU
-        // that `runs_at_once` when `deadline_wake_affinity` is enabled.
-        let candidate_criteria =
-            (self.estimated_power_delta_nw, self.deadline_utilization, !self.runs_at_once(demand));
+        // that `runs_at_once` when `deadline_wake_affinity` is enabled; suppress the
+        // `fair_utilization` tie-breaker in that case to preserve that tie across power domains,
+        // and otherwise prefer squeezing less fair work.
+        let candidate_runs_at_once = self.runs_at_once(demand);
+        let current_runs_at_once = current_target.runs_at_once(demand);
+        let candidate_fair_tiebreak = if demand.deadline_wake_affinity && candidate_runs_at_once {
+            SchedUtilization::from_raw(0)
+        } else {
+            self.fair_utilization
+        };
+        let current_fair_tiebreak = if demand.deadline_wake_affinity && current_runs_at_once {
+            SchedUtilization::from_raw(0)
+        } else {
+            current_target.fair_utilization
+        };
+        let candidate_criteria = (
+            self.estimated_power_delta_nw,
+            self.deadline_utilization,
+            !candidate_runs_at_once,
+            candidate_fair_tiebreak,
+        );
         let current_criteria = (
             current_target.estimated_power_delta_nw,
             current_target.deadline_utilization,
-            !current_target.runs_at_once(demand),
+            !current_runs_at_once,
+            current_fair_tiebreak,
         );
 
         candidate_criteria < current_criteria
@@ -16439,6 +16473,104 @@ mod tests {
         unittest::expect_true!(cand_b_off.is_sufficient(&demand));
         unittest::expect_true!(cand_b_off.is_better_than(&cand_a_off, &demand));
         unittest::expect_false!(cand_a_off.is_better_than(&cand_b_off, &demand));
+    }
+
+    /// Verifies deadline admission ignores compressible fair load while power and tie-breaks retain it.
+    #[test]
+    fn test_candidate_placement_deadline_admission_ignores_fair_load() {
+        let w = unit_weight();
+        let none = SchedWeight::from_raw(0);
+
+        let mut demand = fair_demand(0, true);
+        demand.is_fair = false;
+        demand.woken_thread_utilization = SchedUtilization::from_raw(ONE * 3 / 8);
+        demand.woken_thread_weight = none;
+        demand.woken_thread_last_cpu = 0;
+        demand.deadline_wake_affinity = false;
+
+        // CPU 0 has 1/4 deadline + 3/4 fair load: constant demand admits the 3/8 deadline thread
+        // (`5/8 <= 1`), while `required_processing_rate` retains the fair load (`11/8`) for power.
+        let cpu0 = candidate(&demand, 0, 0, false, ONE, ONE / 4, ONE * 3 / 4, w);
+        unittest::expect_eq!(cpu0.deficit(&demand).raw_value(), 0);
+        unittest::expect_true!(cpu0.is_admissible());
+        unittest::expect_eq!(cpu0.deadline_required_processing_rate.raw_value(), ONE * 5 / 8);
+        unittest::expect_eq!(cpu0.required_processing_rate.raw_value(), ONE * 11 / 8);
+        unittest::expect_eq!(cpu0.fair_utilization.raw_value(), ONE * 3 / 4);
+
+        // CPU 1 with equal deadline load (1/4) and lighter fair load (1/4) beats CPU 0 on
+        // `fair_utilization`; an idle CPU 2 beats both on `!runs_at_once`/`!is_idle` (whether
+        // empty or carrying equal cached deadline and fair utilization).
+        let cpu1 = candidate(&demand, 1, 0, false, ONE, ONE / 4, ONE / 4, w);
+        let cpu2 = candidate(&demand, 2, 0, true, ONE, 0, 0, none);
+        let cpu2_cached_idle = candidate(&demand, 2, 0, true, ONE, ONE / 4, ONE / 4, w);
+        unittest::expect_true!(cpu1.is_better_than(&cpu0, &demand));
+        unittest::expect_false!(cpu0.is_better_than(&cpu1, &demand));
+        unittest::expect_true!(cpu2.is_better_than(&cpu1, &demand));
+        unittest::expect_true!(cpu2.is_better_than(&cpu0, &demand));
+        unittest::expect_true!(cpu2_cached_idle.is_better_than(&cpu1, &demand));
+        unittest::expect_true!(cpu2_cached_idle.is_better_than(&cpu0, &demand));
+
+        // Negative control: constant demand exceeding `max_processing_rate` still reports a
+        // capacity shortfall (`3/4 + 3/8 - 1 = 1/8`).
+        let over_dl = candidate(&demand, 3, 0, false, ONE, ONE * 3 / 4, 0, none);
+        unittest::expect_false!(over_dl.is_admissible());
+        unittest::expect_eq!(over_dl.deficit(&demand).raw_value(), ONE / 8);
+
+        // With `deadline_wake_affinity` also enabled, `fair_utilization` still orders busy CPUs
+        // that have competing deadline load (`!runs_at_once`), while a fair-busy last CPU with no
+        // deadline load (`runs_at_once`) continues to tie with an idle CPU.
+        demand.deadline_wake_affinity = true;
+        unittest::expect_true!(cpu1.is_better_than(&cpu0, &demand));
+        let last_fair_only = candidate(&demand, 0, 0, false, ONE, 0, ONE / 2, w);
+        unittest::expect_false!(cpu2.is_better_than(&last_fair_only, &demand));
+        unittest::expect_false!(last_fair_only.is_better_than(&cpu2, &demand));
+
+        // With `variable_demand_enabled == false`, `fair_utilization` is zero and
+        // `required_processing_rate` equals `deadline_required_processing_rate`, identical to
+        // option-off placement.
+        demand.deadline_wake_affinity = false;
+        demand.variable_demand_enabled = false;
+        let cpu0_off = candidate(&demand, 0, 0, false, ONE, ONE / 4, ONE * 3 / 4, w);
+        let cpu1_off = candidate(&demand, 1, 0, false, ONE, ONE / 4, ONE / 4, w);
+        unittest::expect_eq!(cpu0_off.deficit(&demand).raw_value(), 0);
+        unittest::expect_true!(cpu0_off.is_admissible());
+        unittest::expect_eq!(cpu0_off.deadline_required_processing_rate.raw_value(), ONE * 5 / 8);
+        unittest::expect_eq!(cpu0_off.required_processing_rate.raw_value(), ONE * 5 / 8);
+        unittest::expect_eq!(cpu0_off.fair_utilization.raw_value(), 0);
+        unittest::expect_false!(cpu1_off.is_better_than(&cpu0_off, &demand));
+        unittest::expect_false!(cpu0_off.is_better_than(&cpu1_off, &demand));
+
+        // Synchronous deadline-caller -> fair-callee: CPU 0 carries a background fair thread
+        // (`fair = 3/4`, weight `w`), the caller's own `U = 1/4`, and a co-resident `1/4`
+        // deadline thread (`load.deadline_utilization = 1/2`, so post-`candidate_load`
+        // `cpu_deadline_utilization` is `1/4`). The callee is placed as the `1/4` deadline
+        // thread it inherits, without variable demand. Before this change the shortfall was
+        // `ONE/4 + ONE*3/4 + ONE/4 - ONE = ONE/4`; now the callee fits on constant demand
+        // (`1/4 + 1/4 <= 1`, `deficit == 0`) and stops on CPU 0 (`is_sufficient`), while
+        // `required_processing_rate` retains the fair load (`5/4`) for power.
+        let sync = sync_demand(ONE / 4, ONE / 4, 0, none, false);
+        let sync_home = candidate(&sync, 0, 0, false, ONE, ONE / 2, ONE * 3 / 4, w);
+        unittest::expect_eq!(sync_home.deadline_required_processing_rate.raw_value(), ONE / 2);
+        unittest::expect_eq!(sync_home.required_processing_rate.raw_value(), ONE * 5 / 4);
+        unittest::expect_eq!(sync_home.deficit(&sync).raw_value(), 0);
+        unittest::expect_true!(sync_home.is_admissible());
+        unittest::expect_true!(sync_home.is_sufficient(&sync));
+
+        // Likewise when the `1/4` caller is the only deadline thread on CPU 0
+        // (`cpu_deadline_utilization == 0` once it leaves) and wakes a fair callee alongside
+        // the `3/4` background fair thread: the callee carries the caller's `1/4` and nothing
+        // else (pre-change shortfall `0 + ONE*3/4 + ONE/2 - ONE = ONE/4` with its `1/2`
+        // estimate counted).
+        let sync_alone = sync_demand(ONE / 2, ONE / 4, 0, none, false);
+        let sync_alone_home = candidate(&sync_alone, 0, 0, false, ONE, ONE / 4, ONE * 3 / 4, w);
+        unittest::expect_eq!(
+            sync_alone_home.deadline_required_processing_rate.raw_value(),
+            ONE / 4
+        );
+        unittest::expect_eq!(sync_alone_home.required_processing_rate.raw_value(), ONE);
+        unittest::expect_eq!(sync_alone_home.deficit(&sync_alone).raw_value(), 0);
+        unittest::expect_true!(sync_alone_home.is_admissible());
+        unittest::expect_true!(sync_alone_home.is_sufficient(&sync_alone));
     }
 
     /// Verifies `should_steal_fair` same-cluster, cross-cluster, crowding, and migration-floor rules.
