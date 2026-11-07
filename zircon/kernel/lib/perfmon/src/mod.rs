@@ -19,7 +19,7 @@
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use fbl::RefPtr;
 pub use perfmon_bindings::{
@@ -42,7 +42,6 @@ unsafe extern "C" {
 /// event.
 pub const MAX_EVENT_RECORD_SIZE: usize = size_of::<PcRecord>();
 
-zr::static_assert!(MAX_EVENT_RECORD_SIZE == perfmon_bindings::kMaxEventRecordSize);
 zr::static_assert!(size_of::<BufferHeader>() == 24);
 zr::static_assert!(size_of::<RecordHeader>() == 4);
 zr::static_assert!(align_of::<RecordHeader>() == 4);
@@ -90,37 +89,7 @@ pub struct PerfmonCpuData {
     _opaque: zr::Opaque<()>,
 }
 
-zr::static_assert!(size_of::<PerfmonCpuData>() == size_of::<perfmon_bindings::PerfmonCpuData>());
-zr::static_assert!(align_of::<PerfmonCpuData>() == align_of::<perfmon_bindings::PerfmonCpuData>());
 zr::static_assert!(align_of::<PerfmonCpuData>() == crate::arch_rs::MAX_CACHE_LINE);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_vmo)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_vmo)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_size)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_size)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_mapping)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_mapping)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, pinned_buffer)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, pinned_buffer)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_start)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_start)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_end)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_end)
-);
-zr::static_assert!(
-    offset_of!(PerfmonCpuData, buffer_next)
-        == offset_of!(perfmon_bindings::PerfmonCpuData, buffer_next)
-);
 
 impl PerfmonCpuData {
     /// Creates an empty `PerfmonCpuData`.
@@ -169,21 +138,6 @@ pub struct PerfmonStateBase {
     _opaque: zr::Opaque<()>,
 }
 
-zr::static_assert!(
-    size_of::<PerfmonStateBase>() == size_of::<perfmon_bindings::PerfmonStateBase>()
-);
-zr::static_assert!(
-    align_of::<PerfmonStateBase>() == align_of::<perfmon_bindings::PerfmonStateBase>()
-);
-zr::static_assert!(
-    offset_of!(PerfmonStateBase, num_cpus)
-        == offset_of!(perfmon_bindings::PerfmonStateBase, num_cpus)
-);
-zr::static_assert!(
-    offset_of!(PerfmonStateBase, cpu_data)
-        == offset_of!(perfmon_bindings::PerfmonStateBase, cpu_data)
-);
-
 impl PerfmonStateBase {
     /// Creates a new `PerfmonStateBase` for `n_cpus` CPUs.
     pub const fn new(n_cpus: u32) -> Self {
@@ -219,7 +173,7 @@ impl PerfmonStateBase {
 
 impl Drop for PerfmonStateBase {
     fn drop(&mut self) {
-        debug_assert!(perfmon_active.load(Ordering::SeqCst) == 0);
+        debug_assert!(PERFMON_ACTIVE.load(Ordering::SeqCst) == 0);
 
         if !self.cpu_data.is_null() {
             for cpu in 0..self.num_cpus as usize {
@@ -240,12 +194,10 @@ impl Drop for PerfmonStateBase {
 }
 
 /// True if the chip supports perfmon at the version we require.
-#[unsafe(no_mangle)]
-pub static mut perfmon_supported: bool = false;
+pub static PERFMON_SUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// This is accessed atomically as it is also accessed by the PMI handler.
-#[unsafe(no_mangle)]
-pub static perfmon_active: AtomicI32 = AtomicI32::new(0);
+pub static PERFMON_ACTIVE: AtomicI32 = AtomicI32::new(0);
 
 // This section contains helper routines to write perfmon records.
 
@@ -254,8 +206,7 @@ pub static perfmon_active: AtomicI32 = AtomicI32::new(0);
 /// # Safety
 ///
 /// `hdr` must be properly aligned for `RecordHeader` and point to writable `RecordHeader` memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_header(
+pub unsafe fn arch_perfmon_write_header(
     hdr: *mut RecordHeader,
     record_type: RecordType,
     event: PmuEventId,
@@ -274,8 +225,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_header(
 ///
 /// `hdr` must be properly aligned for `TimeRecord` and point to writable buffer memory with at
 /// least `size_of::<TimeRecord>()` bytes available.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_time_record(
+pub unsafe fn arch_perfmon_write_time_record(
     hdr: *mut RecordHeader,
     event: PmuEventId,
     time: zx_instant_mono_ticks_t,
@@ -283,7 +233,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_time_record(
     let rec = hdr.cast::<TimeRecord>();
     // SAFETY: Caller guarantees `hdr` is aligned for `TimeRecord` and has space for a `TimeRecord`.
     unsafe {
-        rust_arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeTime, event);
+        arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeTime, event);
         (*rec).time = time;
         rec.add(1).cast::<RecordHeader>()
     }
@@ -295,15 +245,14 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_time_record(
 ///
 /// `hdr` must be properly aligned for `TickRecord` and point to writable buffer memory with at
 /// least `size_of::<TickRecord>()` bytes available.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_tick_record(
+pub unsafe fn arch_perfmon_write_tick_record(
     hdr: *mut RecordHeader,
     event: PmuEventId,
 ) -> *mut RecordHeader {
     let rec = hdr.cast::<TickRecord>();
     // SAFETY: Caller guarantees `hdr` is aligned for `TickRecord` and has space for a `TickRecord`.
     unsafe {
-        rust_arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeTick, event);
+        arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeTick, event);
         rec.add(1).cast::<RecordHeader>()
     }
 }
@@ -314,8 +263,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_tick_record(
 ///
 /// `hdr` must be properly aligned for `CountRecord` and point to writable buffer memory with at
 /// least `size_of::<CountRecord>()` bytes available.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_count_record(
+pub unsafe fn arch_perfmon_write_count_record(
     hdr: *mut RecordHeader,
     event: PmuEventId,
     count: u64,
@@ -324,7 +272,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_count_record(
     // SAFETY: Caller guarantees `hdr` is aligned for `CountRecord` and has space for a
     // `CountRecord`.
     unsafe {
-        rust_arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeCount, event);
+        arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeCount, event);
         (*rec).count = count;
         rec.add(1).cast::<RecordHeader>()
     }
@@ -336,8 +284,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_count_record(
 ///
 /// `hdr` must be properly aligned for `ValueRecord` and point to writable buffer memory with at
 /// least `size_of::<ValueRecord>()` bytes available.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_value_record(
+pub unsafe fn arch_perfmon_write_value_record(
     hdr: *mut RecordHeader,
     event: PmuEventId,
     value: u64,
@@ -346,7 +293,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_value_record(
     // SAFETY: Caller guarantees `hdr` is aligned for `ValueRecord` and has space for a
     // `ValueRecord`.
     unsafe {
-        rust_arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeValue, event);
+        arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypeValue, event);
         (*rec).value = value;
         rec.add(1).cast::<RecordHeader>()
     }
@@ -358,8 +305,7 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_value_record(
 ///
 /// `hdr` must be properly aligned for `PcRecord` and point to writable buffer memory with at
 /// least `size_of::<PcRecord>()` bytes available.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_perfmon_write_pc_record(
+pub unsafe fn arch_perfmon_write_pc_record(
     hdr: *mut RecordHeader,
     event: PmuEventId,
     aspace: u64,
@@ -368,52 +314,11 @@ pub unsafe extern "C" fn rust_arch_perfmon_write_pc_record(
     let rec = hdr.cast::<PcRecord>();
     // SAFETY: Caller guarantees `hdr` is aligned for `PcRecord` and has space for a `PcRecord`.
     unsafe {
-        rust_arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypePc, event);
+        arch_perfmon_write_header(&raw mut (*rec).header, kRecordTypePc, event);
         (*rec).aspace = aspace;
         (*rec).pc = pc;
         rec.add(1).cast::<RecordHeader>()
     }
-}
-
-/// Initializes a `PerfmonStateBase` in place at `state` for `n_cpus` CPUs.
-///
-/// # Safety
-///
-/// `state` must be a valid, aligned pointer to uninitialized `PerfmonStateBase` storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_perfmon_state_base_init(state: *mut PerfmonStateBase, n_cpus: u32) {
-    // SAFETY: Caller guarantees `state` is valid for writes.
-    unsafe {
-        state.write(PerfmonStateBase::new(n_cpus));
-    }
-}
-
-/// Drops a `PerfmonStateBase` in place at `state`.
-///
-/// # Safety
-///
-/// `state` must point to a valid, initialized `PerfmonStateBase` that will not be used again after
-/// this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_perfmon_state_base_destroy(state: *mut PerfmonStateBase) {
-    // SAFETY: Caller guarantees `state` points to a valid initialized `PerfmonStateBase`.
-    unsafe {
-        ptr::drop_in_place(state);
-    }
-}
-
-/// Allocates per-CPU data for `state`.
-///
-/// # Safety
-///
-/// `state` must point to a valid, initialized `PerfmonStateBase`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_perfmon_state_base_allocate_per_cpu_data(
-    state: *mut PerfmonStateBase,
-) -> bool {
-    // SAFETY: Caller guarantees `state` points to a valid initialized `PerfmonStateBase`.
-    let state = unsafe { &mut *state };
-    state.allocate_per_cpu_data()
 }
 
 #[cfg(ktest)]
@@ -454,7 +359,7 @@ mod tests {
         // SAFETY: `buf` is 128 bytes (4-byte aligned), which is more than enough for one of each
         // record type (12 + 4 + 12 + 12 + 20 = 60 bytes).
         unsafe {
-            let next = rust_arch_perfmon_write_time_record(base, 0x101, 0x1122_3344_5566_7788);
+            let next = arch_perfmon_write_time_record(base, 0x101, 0x1122_3344_5566_7788);
             assert_eq!(next as usize - base as usize, size_of::<TimeRecord>());
             let time_rec = ptr::read_unaligned(base.cast::<TimeRecord>());
             assert_eq!(time_rec.header.type_, kRecordTypeTime);
@@ -463,7 +368,7 @@ mod tests {
             assert_eq!(time_rec.time, 0x1122_3344_5566_7788);
 
             let prev = next;
-            let next = rust_arch_perfmon_write_tick_record(prev, 0x102);
+            let next = arch_perfmon_write_tick_record(prev, 0x102);
             assert_eq!(next as usize - prev as usize, size_of::<TickRecord>());
             let tick_rec = ptr::read_unaligned(prev.cast::<TickRecord>());
             assert_eq!(tick_rec.header.type_, kRecordTypeTick);
@@ -471,7 +376,7 @@ mod tests {
             assert_eq!(tick_rec.header.event, 0x102);
 
             let prev = next;
-            let next = rust_arch_perfmon_write_count_record(prev, 0x103, 0xdead_beef_cafe_babe);
+            let next = arch_perfmon_write_count_record(prev, 0x103, 0xdead_beef_cafe_babe);
             assert_eq!(next as usize - prev as usize, size_of::<CountRecord>());
             let count_rec = ptr::read_unaligned(prev.cast::<CountRecord>());
             assert_eq!(count_rec.header.type_, kRecordTypeCount);
@@ -480,7 +385,7 @@ mod tests {
             assert_eq!(count_rec.count, 0xdead_beef_cafe_babe);
 
             let prev = next;
-            let next = rust_arch_perfmon_write_value_record(prev, 0x104, 0x0102_0304_0506_0708);
+            let next = arch_perfmon_write_value_record(prev, 0x104, 0x0102_0304_0506_0708);
             assert_eq!(next as usize - prev as usize, size_of::<ValueRecord>());
             let value_rec = ptr::read_unaligned(prev.cast::<ValueRecord>());
             assert_eq!(value_rec.header.type_, kRecordTypeValue);
@@ -489,7 +394,7 @@ mod tests {
             assert_eq!(value_rec.value, 0x0102_0304_0506_0708);
 
             let prev = next;
-            let next = rust_arch_perfmon_write_pc_record(prev, 0x105, 0x42, 0xffff_0000_1234_5678);
+            let next = arch_perfmon_write_pc_record(prev, 0x105, 0x42, 0xffff_0000_1234_5678);
             assert_eq!(next as usize - prev as usize, size_of::<PcRecord>());
             let pc_rec = ptr::read_unaligned(prev.cast::<PcRecord>());
             assert_eq!(pc_rec.header.type_, kRecordTypePc);
