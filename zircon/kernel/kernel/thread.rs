@@ -6879,7 +6879,7 @@ mod tests {
     }
 }
 
-/// Preemption disable and timeslice extension unit tests (`preempt_disable_tests.cc`).
+/// Preemption disable and timeslice extension unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "preempt_disable_tests_rust")]
 mod preempt_disable_tests {

@@ -26,7 +26,6 @@ zx_status_t rust_owned_wait_queue_pool_grow(OwnedWaitQueuePool* pool);
 void rust_owned_wait_queue_pool_shrink(OwnedWaitQueuePool* pool);
 void rust_owned_wait_queue_pool_recycle_locked(OwnedWaitQueuePool* pool, OwnedWaitQueue* queue);
 OwnedWaitQueue* rust_owned_wait_queue_pool_borrow_locked(OwnedWaitQueuePool* pool);
-int64_t rust_owned_wait_queue_pool_get_excess_capacity_for_test(const OwnedWaitQueuePool* pool);
 }  // extern "C"
 
 // Global pool for OwnedWaitQueue objects.
@@ -73,11 +72,6 @@ class OwnedWaitQueuePool {
   // Borrow a queue from the pool.
   OwnedWaitQueue* BorrowLocked() TA_REQ(OwnedWaitQueuePoolLock::Get()) {
     return rust_owned_wait_queue_pool_borrow_locked(this);
-  }
-
-  // Returns the value of the excess capacity OWQ kcounter.
-  int64_t GetExcessCapacityForTest() const {
-    return rust_owned_wait_queue_pool_get_excess_capacity_for_test(this);
   }
 
  private:

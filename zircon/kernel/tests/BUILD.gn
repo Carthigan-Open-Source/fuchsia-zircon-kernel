@@ -40,7 +40,6 @@ source_set("common") {
     "popcount.cc",
     "printf_tests.cc",
     "relocation_tests.cc",
-    "string_file_tests.cc",
     "string_view_tests.cc",
     "unittest_tests.cc",
   ]
@@ -54,6 +53,8 @@ source_set("common") {
 
   if (toolchain_environment == "kernel") {
     deps += [ "//zircon/kernel/lib/console" ]
+  } else {
+    sources += [ "string_file_tests.cc" ]
   }
 }
 
@@ -85,25 +86,20 @@ if (toolchain_environment == "kernel") {
       "benchmarks.cc",
       "brwlock_tests.cc",
       "cpu_search_tests.cc",
-      "cpu_tests.cc",
-      "dpc_tests.cc",
       "event_tests.cc",
       "heap_tests.cc",
       "interrupt_disable_tests.cc",
       "kstack_tests.cc",
       "ksync_tests.cc",
-      "lazy_owned_wait_queue_tests.cc",
       "lock_dep_tests.cc",
       "loop_limiter_tests.cc",
       "mp_hotplug_tests.cc",
       "mp_tests.cc",
       "pow2_tests.cc",
-      "preempt_disable_tests.cc",
       "range_check_tests.cc",
       "relaxed_atomic_tests.cc",
       "relocation_tests.cc",
       "scheduler_run_queue_tests.cc",
-      "scheduler_state_tests.cc",
       "string_tests.cc",
       "timer_tests.cc",
       "variant_tests.cc",

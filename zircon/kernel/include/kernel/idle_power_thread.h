@@ -32,9 +32,6 @@ IdlePowerThreadTransitionResult rust_idle_power_thread_transition_active_to_offl
     IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
 IdlePowerThreadTransitionResult rust_idle_power_thread_transition_offline_to_active(
     IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
-// TODO(https://fxbug.dev/576429446): Remove once C++ idle_power_thread_tests.cc is removed.
-zx_instant_boot_t rust_idle_power_thread_suspend_all_active_system_mode_for_test(
-    zx_instant_boot_t resume_at);
 int rust_idle_power_thread_run(void* arg);
 void rust_idle_power_thread_flush_and_halt(IdlePowerThread& ipt) __NO_RETURN;
 void rust_resume_timer_wake_vector_get_diagnostics(

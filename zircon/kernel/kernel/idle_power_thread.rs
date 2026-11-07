@@ -1709,25 +1709,6 @@ pub unsafe extern "C" fn rust_idle_power_thread_transition_offline_to_active(
     ipt.transition_offline_to_active(timeout_at).into()
 }
 
-/// Test-only FFI trampoline invoking [`IdlePowerThread::suspend_all_active`] in
-/// [`SuspendMode::System`].
-///
-/// TODO(https://fxbug.dev/576429446): Remove once C++ `idle_power_thread_tests.cc` is removed.
-///
-/// # Safety
-///
-/// Must be called from kernel test thread context after `LK_INIT_LEVEL_PLATFORM` with no
-/// spinlocks, `TransitionLock`, or active `ChainLockTransaction` held, and with no concurrent CPU
-/// hotplug or unplug operations occurring for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_suspend_all_active_system_mode_for_test(
-    resume_at: zx_instant_boot_t,
-) -> zx_instant_boot_t {
-    // SAFETY: Caller upholds the post-`LK_INIT_LEVEL_PLATFORM`, normal-thread, lock-free, and
-    // serialized hotplug/unplug preconditions.
-    unsafe { IdlePowerThread::suspend_all_active(resume_at, SuspendMode::System) }
-}
-
 /// FFI trampoline for [`IdlePowerThread::run`].
 ///
 /// # Safety

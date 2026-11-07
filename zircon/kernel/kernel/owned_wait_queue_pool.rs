@@ -363,16 +363,6 @@ pub unsafe extern "C" fn rust_owned_wait_queue_pool_borrow_locked(
     pool.borrow_locked(&mut token).as_ptr()
 }
 
-/// C++ FFI entry point for `OwnedWaitQueuePool::GetExcessCapacityForTest()`.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue_pool.h`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_owned_wait_queue_pool_get_excess_capacity_for_test(
-    pool: &OwnedWaitQueuePool,
-) -> i64 {
-    pool.get_excess_capacity_for_test()
-}
-
 /// Tests for [`OwnedWaitQueuePool`].
 #[cfg(ktest)]
 #[unittest::suite(name = "owned_wait_queue_pool_rust")]
