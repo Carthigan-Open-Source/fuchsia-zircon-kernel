@@ -34,7 +34,7 @@
 #include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
 #include <phys/symbolize.h>
-#include <phys/uart-console.h>
+#include <phys/uart/driver.h>
 
 // Bootstrapping data from the devicetree blob.
 struct DevicetreeBoot {

@@ -1,15 +1,16 @@
-// Copyright 2025 The Fuchsia Authors
+// Copyright 2021 The Fuchsia Authors
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_UART_CONSOLE_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_UART_CONSOLE_H_
+#ifndef ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_
+#define ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_
 
 #include <lib/uart/all.h>
 
-#include "uart.h"
+using UartDriver = uart::all::KernelDriver<uart::BasicIoProvider, uart::UnsynchronizedPolicy,
+                                           uart::NullIrqProvider>;
 
 // Wires up the associated UART to stdout.
 void SetUartConsole(const uart::all::Config<>& uart_config);
@@ -18,4 +19,4 @@ void SetUartConsole(const uart::all::Config<>& uart_config);
 // returned is always the same and can be kept across SetUartConsole calls.
 UartDriver& GetUartDriver();
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_UART_CONSOLE_H_
+#endif  // ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_

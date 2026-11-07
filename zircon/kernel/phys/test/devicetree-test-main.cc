@@ -26,7 +26,7 @@
 #include <phys/boot-options.h>
 #include <phys/boot-shim/devicetree.h>
 #include <phys/runtime/main.h>
-#include <phys/uart-console.h>
+#include <phys/uart/driver.h>
 
 #include "test-main.h"
 

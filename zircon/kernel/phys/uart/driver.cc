@@ -4,9 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <stdio.h>
+#include "phys/uart/driver.h"
 
-#include <phys/uart-console.h>
+#include <stdio.h>
 
 #include <ktl/enforce.h>
 

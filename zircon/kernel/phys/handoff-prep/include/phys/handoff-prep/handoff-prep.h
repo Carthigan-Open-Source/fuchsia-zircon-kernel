@@ -31,7 +31,7 @@
 #include <phys/handoff/zircon-abi-spec.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/new.h>
-#include <phys/uart.h>
+#include <phys/uart/driver.h>
 #include <phys/zbitl-allocation.h>
 
 struct ArchPatchInfo;

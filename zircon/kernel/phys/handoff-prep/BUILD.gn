@@ -40,8 +40,8 @@ library_headers("headers") {
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/new.h>
     "//zircon/kernel/phys:new",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/uart.h>
-    "//zircon/kernel/phys:uart",
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/uart/driver.h>
+    "//zircon/kernel/phys/uart:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/zbitl-allocation.h>
     "//zircon/kernel/phys:zbitl-allocation",

@@ -29,7 +29,7 @@
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed.h>
 #include <phys/runtime/main.h>
-#include <phys/uart.h>
+#include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
 

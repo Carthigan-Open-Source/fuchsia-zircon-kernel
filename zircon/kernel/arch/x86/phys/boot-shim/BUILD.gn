@@ -46,13 +46,12 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:symbolize",
-      "//zircon/kernel/phys:uart-console",
       "//zircon/kernel/phys/boot-zbi",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/runtime",
+      "//zircon/kernel/phys/uart",
       "//zircon/system/ulib/hwreg",
     ]
-    deps = [ "//zircon/kernel/phys:uart" ]
     friend = [ ":legacy-boot-shim-tests" ]
   }
 
@@ -64,8 +63,8 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys:stdio",
-      "//zircon/kernel/phys:uart",
       "//zircon/kernel/phys/lib/boot-shim",
+      "//zircon/kernel/phys/uart",
     ]
   }
 

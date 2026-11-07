@@ -24,6 +24,7 @@
 #include <phys/allocation.h>
 #include <phys/boot-options.h>
 #include <phys/elf-image.h>
+#include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
@@ -32,7 +33,7 @@
 #include <phys/runtime/main.h>
 #include <phys/stdio.h>
 #include <phys/symbolize.h>
-#include <phys/uart.h>
+#include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
 

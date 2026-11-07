@@ -189,9 +189,9 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":boot-options",
       ":stdio",
-      ":uart-console",
       ":zbi-memory",
       "runtime",
+      "uart",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/crypto:crypto-entropy-src",
@@ -247,8 +247,8 @@ if (toolchain_environment == "kernel.phys" ||
       ":address-space-map",
       ":allocation",
       ":stdio",
-      ":uart-console",
       "$arch_phys:address-space",
+      "uart",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/system/ulib/uart",
     ]
@@ -280,28 +280,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [ "//zircon/kernel/lib/boot-options" ]
 
     sources = [ "stdio.cc" ]
-  }
-
-  source_set("uart") {
-    public = [ "include/phys/uart.h" ]
-    public_deps = [ "//zircon/system/ulib/uart" ]
-    public_configs = [ ":includes" ]
-  }
-
-  source_set("uart-console") {
-    public = [ "include/phys/uart-console.h" ]
-    public_deps = [
-      ":uart",
-      "//zircon/system/ulib/uart",
-    ]
-    public_configs = [ ":includes" ]
-
-    sources = [ "uart-console.cc" ]
-    deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-      "//zircon/system/ulib/uart",
-    ]
   }
 
   source_set("boot-options") {

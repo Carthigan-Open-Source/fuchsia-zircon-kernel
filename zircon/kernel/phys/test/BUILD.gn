@@ -48,8 +48,8 @@ source_set("qemu-test-main") {
   deps = [
     "..:boot-options",
     "..:stdio",
-    "..:uart-console",
     "../runtime",
+    "../uart",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
@@ -71,16 +71,16 @@ source_set("devicetree-test-main") {
   deps = [
     "..:address-space",
     "..:stdio",
-    "..:uart",
     "../boot-shim:devicetree",
     "../runtime",
+    "../uart",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys:allocation",
     "//zircon/kernel/phys:allocation-init",
-    "//zircon/kernel/phys:uart-console",
     "//zircon/kernel/phys/lib/boot-shim",
+    "//zircon/kernel/phys/uart",
     "//zircon/system/ulib/uart",
   ]
   public_deps = [
@@ -214,7 +214,7 @@ common_test("memory-test") {
     "..:address-space",
     "..:allocation",
     "..:new",
-    "..:uart",
+    "../uart",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]

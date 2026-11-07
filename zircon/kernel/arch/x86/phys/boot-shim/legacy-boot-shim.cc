@@ -21,7 +21,7 @@
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/main.h>
 #include <phys/symbolize.h>
-#include <phys/uart-console.h>
+#include <phys/uart/driver.h>
 
 #include "stdout.h"
 

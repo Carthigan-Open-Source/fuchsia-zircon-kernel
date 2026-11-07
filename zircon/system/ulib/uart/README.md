@@ -145,7 +145,7 @@ your particular configuration, e.g.
 #include <stdio.h>
 #include <stdlib.h>
 #include <phys/runtime/main.h>
-#include <phys/uart-console.h>
+#include <phys/uart/driver.h>
 
 void PhysMain(void* ptr, arch::EarlyTicks ticks) {
   ApplyRelocations();
