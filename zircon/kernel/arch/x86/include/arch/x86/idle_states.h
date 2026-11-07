@@ -60,10 +60,6 @@ typedef struct x86_idle_states {  // NOLINT(modernize-use-using)
       .flushes_tlb = false,                   \
   }
 
-static inline bool x86_is_base_idle_state(const x86_idle_state_t* state) {
-  return state->mwait_hint == X86_CSTATE_C1_MWAIT_HINT;
-}
-
 // Returns a read-only pointer to the list of idle states supported by the
 // system.
 inline const x86_idle_states_t* x86_get_idle_states() { return rust_x86_get_idle_states(); }
@@ -77,8 +73,6 @@ class X86IdleState {
   X86IdleState& operator=(const X86IdleState&) = delete;
   X86IdleState(X86IdleState&&) = delete;
   X86IdleState& operator=(X86IdleState&&) = delete;
-
-  const char* Name() const { return rust_x86_idle_state_name(this); }
 
   // Returns the hint to provide to MWAIT to enter this state.
   uint32_t MwaitHint() const { return rust_x86_idle_state_mwait_hint(this); }
@@ -110,12 +104,6 @@ class X86IdleStates {
   X86IdleStates(X86IdleStates&&) = delete;
   X86IdleStates& operator=(X86IdleStates&&) = delete;
 
-  // Returns the list of states supported by the CPU, with the same
-  // ordering constraints as documented for x86_idle_states_t.
-  const X86IdleState* States() const { return rust_x86_idle_states_states(this); }
-
-  size_t NumStates() const { return rust_x86_idle_states_num_states(this); }
-
   // Picks an idle state to enter.
   X86IdleState* PickIdleState() {
     return const_cast<X86IdleState*>(rust_x86_idle_states_pick_idle_state(this));
@@ -126,9 +114,6 @@ class X86IdleStates {
   void RecordDuration(zx_duration_t duration) const {
     rust_x86_idle_states_record_duration(this, duration);
   }
-
-  // Updates the mask of valid C-states.
-  void SetStateMask(uint32_t mask) const { rust_x86_idle_states_set_state_mask(this, mask); }
 
  private:
   [[maybe_unused]] OpaqueStorage<312, 8> storage_{};

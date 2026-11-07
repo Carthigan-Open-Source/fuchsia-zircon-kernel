@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::c_char;
-
 use zx_types::zx_duration_t;
 
 use super::feature::x86_idle_states_t;
@@ -16,17 +14,6 @@ use super::idle_states::{X86IdleState, X86IdleStates, x86_get_idle_states};
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_x86_get_idle_states() -> *const x86_idle_states_t {
     x86_get_idle_states()
-}
-
-/// Returns the NUL-terminated C string name of `idle_state`.
-///
-/// # Safety
-///
-/// `idle_state` must be a valid, aligned reference to an initialized `X86IdleState` for the
-/// duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_x86_idle_state_name(idle_state: &X86IdleState) -> *const c_char {
-    idle_state.raw_state().name
 }
 
 /// Returns the MWAIT hint for `idle_state`.
@@ -87,30 +74,6 @@ pub unsafe extern "C" fn rust_x86_idle_states_init(
     }
 }
 
-/// Returns a const pointer to the array of `X86IdleState` entries in `idle_states`.
-///
-/// # Safety
-///
-/// `idle_states` must be a valid, aligned reference to an initialized `X86IdleStates` for the
-/// duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_x86_idle_states_states(
-    idle_states: &X86IdleStates,
-) -> *const X86IdleState {
-    idle_states.states().as_ptr()
-}
-
-/// Returns the number of populated states in `idle_states`.
-///
-/// # Safety
-///
-/// `idle_states` must be a valid, aligned reference to an initialized `X86IdleStates` for the
-/// duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_x86_idle_states_num_states(idle_states: &X86IdleStates) -> usize {
-    idle_states.num_states()
-}
-
 /// Picks an idle state to enter from `idle_states`.
 ///
 /// # Safety
@@ -136,18 +99,4 @@ pub unsafe extern "C" fn rust_x86_idle_states_record_duration(
     duration: zx_duration_t,
 ) {
     idle_states.record_duration(duration);
-}
-
-/// Updates the bitmask of allowed C-states in `idle_states`.
-///
-/// # Safety
-///
-/// `idle_states` must be a valid, aligned reference to an initialized `X86IdleStates` for the
-/// duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_x86_idle_states_set_state_mask(
-    idle_states: &X86IdleStates,
-    mask: u32,
-) {
-    idle_states.set_state_mask(mask);
 }

@@ -479,7 +479,6 @@ kernel_rust_mod("arch-x86-rs") {
 source_set("tests") {
   testonly = true
   sources = [
-    "idle_states_test.cc",
     "mmu_tests.cc",
     "platform_tests.cc",
   ]
