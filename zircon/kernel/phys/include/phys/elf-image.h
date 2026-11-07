@@ -49,10 +49,6 @@ class ElfImage {
   using BootfsDir = zbitl::BootfsView<ktl::span<ktl::byte>>;
   using Error = BootfsDir::Error;
 
-  using PublishDebugdataFunction = fit::inline_function<ktl::span<ktl::byte>(
-      ktl::string_view sink_name, ktl::string_view vmo_name, ktl::string_view suffix,
-      size_t stream_size)>;
-
   using PrintPatchFunction = fit::inline_function<void(ktl::initializer_list<ktl::string_view>)>;
 
   using MapSegmentFunction = fit::inline_function<fit::result<arch::MapError>(
@@ -233,14 +229,6 @@ class ElfImage {
     uintptr_t address = physical ? physical_load_address() : load_address();
     return load_info_.SymbolizerContext(writer, id, name(), build_id_->desc, address, prefix);
   }
-
-  // Publish this image's llvm-profdata (if any) as an instrumentation VMO.
-  // This is only meaningful for the running phys executable's own image, i.e.
-  // the one set up by InitSelf.  The argument is similar called like
-  // HandoffPrep::PublishExtraVmo, which see; PublishDebugdataFunction takes
-  // different arguments to name the data, so it can be used to compose either
-  // a ZBI_TYPE_DEBUGDATA payload or a named VMO.
-  void PublishDebugdata(PublishDebugdataFunction publish_debugdata) const;
 
   // Call the image's entry point as a function type F.
   template <typename F, typename... Args>

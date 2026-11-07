@@ -238,24 +238,41 @@ PhysVmo HandoffPrep::MakePhysVmo(ktl::span<const ktl::byte> data, ktl::string_vi
 }
 
 void HandoffPrep::SetInstrumentation() {
-  auto publish_debugdata = [this](ktl::string_view sink_name, ktl::string_view vmo_name,
-                                  ktl::string_view vmo_name_suffix, size_t stream_size) {
-    PhysVmo::Name phys_vmo_name =
-        instrumentation::DebugdataVmoName(sink_name, vmo_name, vmo_name_suffix, /*is_static=*/true);
+  // Only LLVM profdata is handled today. If other kinds of instrumentation
+  // data are published in the future, each should get its own private helper
+  // rather than growing this function.
 
-    size_t aligned_size = (stream_size + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize;
-    fbl::AllocChecker ac;
-    ktl::span contents =
-        Allocation::New(ac, memalloc::Type::kPhysDebugdata, aligned_size, AddressSpace::kPageSize)
-            .release();
-    ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for instrumentation phys VMO",
-                  aligned_size);
-    PublishExtraVmo(MakePhysVmo(contents, VmoNameString(phys_vmo_name), stream_size));
-    return contents;
-  };
-  // Only physboot's own instrumentation data is published here; the kernel
-  // proper publishes its own once it's running.
-  gSymbolize->self().PublishDebugdata(publish_debugdata);
+  // LlvmProfdata reads the running executable's own instrumentation
+  // sections.
+  const ElfImage& self = gSymbolize->self();
+  LlvmProfdata profdata;
+  ZX_DEBUG_ASSERT(self.build_id());
+  profdata.Init(self.build_id()->desc);
+  const size_t stream_size = profdata.size_bytes();
+  if (stream_size == 0) {
+    return;
+  }
+
+  constexpr ktl::string_view kSinkName = LlvmProfdata::kDataSinkName;
+  constexpr ktl::string_view kSuffix = LlvmProfdata::kFileSuffix;
+  gSymbolize->DumpFile(LlvmProfdata::kAnnounce, stream_size, kSinkName, self.name(), kSuffix);
+
+  PhysVmo::Name phys_vmo_name =
+      instrumentation::DebugdataVmoName(kSinkName, self.name(), kSuffix, /*is_static=*/true);
+  const size_t aligned_size =
+      (stream_size + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize;
+  fbl::AllocChecker ac;
+  ktl::span contents =
+      Allocation::New(ac, memalloc::Type::kPhysDebugdata, aligned_size, AddressSpace::kPageSize)
+          .release();
+  ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for instrumentation phys VMO", aligned_size);
+  PublishExtraVmo(MakePhysVmo(contents, VmoNameString(phys_vmo_name), stream_size));
+
+  // Copy the fixed data and live data values and then start updating the
+  // handoff data in place.
+  auto live_data = profdata.WriteFixedData(contents);
+  profdata.CopyLiveData(live_data);
+  LlvmProfdata::UseLiveData(live_data);
 }
 
 void HandoffPrep::PublishExtraVmo(PhysVmo&& vmo) {
