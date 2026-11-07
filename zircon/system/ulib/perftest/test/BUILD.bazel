@@ -9,14 +9,12 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":perftest-pkg"],
     visibility = ["//zircon/system/ulib:__pkg__"],
 )
 
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,

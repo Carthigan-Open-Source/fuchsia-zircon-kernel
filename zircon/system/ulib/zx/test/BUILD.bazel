@@ -17,7 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":zx-test-package"],

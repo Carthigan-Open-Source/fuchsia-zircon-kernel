@@ -7,7 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":refcount-test-pkg"],
