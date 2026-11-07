@@ -558,12 +558,16 @@ impl ProcessDispatcher {
         unsafe { cpp_process_dispatcher_restricted_aspace(self.as_ffi()).as_ref() }
     }
 
-    /// Returns the job associated with this process.
-    pub fn job(&self) -> Option<fbl::RefPtr<JobDispatcher>> {
+    /// Returns the enclosing job of this process.
+    ///
+    /// Every process is created inside a job and holds a reference to it for its whole lifetime,
+    /// so this never fails.
+    pub fn job(&self) -> fbl::RefPtr<JobDispatcher> {
         // SAFETY: `self` is a valid `ProcessDispatcher` reference.
         let ptr = unsafe { cpp_process_dispatcher_job(self.as_ffi_mut()) };
-        // SAFETY: `ptr` is exported via `fbl::ExportToRawPtr` with an acquired refcount.
-        unsafe { fbl::RefPtr::try_from_raw(ptr) }
+        // SAFETY: `ptr` is the process' non-null parent job, exported via `fbl::ExportToRawPtr`
+        // with an acquired refcount.
+        unsafe { fbl::RefPtr::from_raw(ptr) }
     }
 
     /// Returns the debug address of the dynamic loader (`_dl_debug_addr`) for this process.

@@ -197,6 +197,7 @@ impl PinnedDrop for ThreadDispatcherState {
         let disp_ptr = core::ptr::from_ref(self.as_ref().get_ref())
             .wrapping_byte_sub(object_constants::kThreadDispatcherStateOffset)
             .cast::<ThreadDispatcher>();
+        ltracef!("entry obj {:p}\n", disp_ptr);
         let this = self.project();
         DISPATCHER_THREAD_DESTROY_COUNT.add(1);
 
@@ -488,12 +489,18 @@ impl ThreadDispatcher {
     }
 
     /// Returns the current lifecycle while the state lock is held.
-    fn lifecycle_locked(
+    ///
+    /// Callers have already asserted the canary before taking the state lock.
+    ///
+    /// # Safety
+    ///
+    /// `token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    unsafe fn lifecycle_locked(
         &self,
         token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> Lifecycle {
-        self.state().canary.assert();
-        // SAFETY: The caller holds the state lock, proven by `token`.
+        // SAFETY: The caller guarantees `token` was obtained by locking `self.state().lock`.
         unsafe { self.state().state.get(token) }.lifecycle()
     }
 
@@ -504,15 +511,22 @@ impl ThreadDispatcher {
     pub fn is_dying_or_dead(&self) -> bool {
         self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
-        self.is_dying_or_dead_locked(guard.token())
+        // SAFETY: `guard` holds `self`'s state lock.
+        unsafe { self.is_dying_or_dead_locked(guard.token()) }
     }
 
     /// Returns true if the thread is dying or dead, with the state lock already held.
-    pub(crate) fn is_dying_or_dead_locked(
+    ///
+    /// # Safety
+    ///
+    /// `token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    pub(crate) unsafe fn is_dying_or_dead_locked(
         &self,
         token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> bool {
-        let lifecycle = self.lifecycle_locked(token);
+        // SAFETY: The caller guarantees `token` was obtained by locking `self.state().lock`.
+        let lifecycle = unsafe { self.lifecycle_locked(token) };
         lifecycle == Lifecycle::Dying || lifecycle == Lifecycle::Dead
     }
 
@@ -524,31 +538,43 @@ impl ThreadDispatcher {
     pub fn has_started(&self) -> bool {
         self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
-        self.has_started_locked(guard.token())
+        // SAFETY: `guard` holds `self`'s state lock.
+        unsafe { self.has_started_locked(guard.token()) }
     }
 
     /// Returns true if the thread was ever started, with the state lock already held.
-    pub(crate) fn has_started_locked(
+    ///
+    /// # Safety
+    ///
+    /// `token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    unsafe fn has_started_locked(
         &self,
         token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> bool {
-        let lifecycle = self.lifecycle_locked(token);
+        // SAFETY: The caller guarantees `token` was obtained by locking `self.state().lock`.
+        let lifecycle = unsafe { self.lifecycle_locked(token) };
         lifecycle != Lifecycle::Initial && lifecycle != Lifecycle::Initialized
     }
 
     /// Returns the lower level kernel thread backing this dispatcher, or `None` if
     /// `core_thread_` has been cleared.
     ///
-    /// `core_thread_` is still a C++ field, guarded by this object's state lock, so `token`
+    /// `core_thread_` is still a C++ field, guarded by this object's state lock, so `_token`
     /// stands in for the `TA_GUARDED(get_lock())` on the C++ side.
     ///
     /// Callers have already asserted the canary before taking the state lock.
-    fn try_core_thread_locked(
+    ///
+    /// # Safety
+    ///
+    /// `_token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    unsafe fn try_core_thread_locked(
         &self,
         _token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> Option<ThreadPtr> {
-        // SAFETY: `self` is a valid `ThreadDispatcher`, and the caller holds the state lock that
-        // guards `core_thread_`, proven by `_token`.
+        // SAFETY: `self` is a valid `ThreadDispatcher`, and the caller guarantees `_token` was
+        // obtained by locking `self.state().lock`, which guards `core_thread_`.
         let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self as *const _) };
         // SAFETY: A non-null `core_thread_` names the live kernel thread created for this
         // dispatcher, which outlives it.
@@ -560,11 +586,17 @@ impl ThreadDispatcher {
     /// # Panics
     ///
     /// Panics if the core thread has already been cleared.
-    pub(crate) fn core_thread_locked(
+    ///
+    /// # Safety
+    ///
+    /// `token` must have been obtained from locking **this particular instance's** state lock
+    /// (`self.state().lock`).
+    pub(crate) unsafe fn core_thread_locked(
         &self,
         token: &ksync::LockToken<'_, ThreadDispatcherStateLockClass>,
     ) -> ThreadPtr {
-        self.try_core_thread_locked(token)
+        // SAFETY: The caller guarantees `token` was obtained by locking `self.state().lock`.
+        unsafe { self.try_core_thread_locked(token) }
             .expect("core thread was cleared before the thread reached the Dead lifecycle")
     }
 
@@ -582,7 +614,8 @@ impl ThreadDispatcher {
         ksync::lock!(let mut guard = self.state().lock_lock());
         // Associate the proc's address space with this thread. All threads start off with the
         // normal address space as their active aspace.
-        let core_thread = self.core_thread_locked(guard.token());
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread = unsafe { self.core_thread_locked(guard.token()) };
         self.process().attach_normal_aspace_to_thread(core_thread);
         // we've entered the initialized state
         // SAFETY: `guard` holds `self`'s state lock.
@@ -622,7 +655,8 @@ impl ThreadDispatcher {
 
         ksync::lock!(let mut guard = self.state().lock_lock());
 
-        if self.lifecycle_locked(guard.token()) != Lifecycle::Initialized {
+        // SAFETY: `guard` holds `self`'s state lock.
+        if unsafe { self.lifecycle_locked(guard.token()) } != Lifecycle::Initialized {
             return Err(Status::BAD_STATE);
         }
 
@@ -635,7 +669,8 @@ impl ThreadDispatcher {
             *guard.as_mut().fields_mut().suspend_count += 1;
         }
 
-        let core_thread = self.core_thread_locked(guard.token());
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread = unsafe { self.core_thread_locked(guard.token()) };
 
         // Attach the ThreadDispatcher to the core thread. This takes out an additional
         // reference on the ThreadDispatcher.
@@ -775,13 +810,15 @@ impl ThreadDispatcher {
 
         ksync::lock!(let mut guard = self.state().lock_lock());
 
-        match self.lifecycle_locked(guard.token()) {
+        // SAFETY: `guard` holds `self`'s state lock.
+        match unsafe { self.lifecycle_locked(guard.token()) } {
             Lifecycle::Initial | Lifecycle::Initialized => {
                 // thread was never started, leave in this state
             }
             Lifecycle::Running | Lifecycle::Suspended => {
                 // deliver a kernel kill signal to the thread
-                // SAFETY: `core_thread` is live; the lifecycle is not yet `Dead`.
+                // SAFETY: `guard` holds `self`'s state lock and `core_thread` is live while the
+                // lifecycle is not yet `Dead`.
                 unsafe { self.core_thread_locked(guard.token()).kill() };
 
                 // enter the dying state
@@ -812,18 +849,16 @@ impl ThreadDispatcher {
 
         ksync::lock!(let mut guard = self.state().lock_lock());
 
-        ltracef!(
-            "{:p}: state {}\n",
-            self,
-            lifecycle_to_string(self.lifecycle_locked(guard.token()))
-        );
+        // SAFETY: `guard` holds `self`'s state lock.
+        let lifecycle = unsafe { self.lifecycle_locked(guard.token()) };
+        ltracef!("{:p}: state {}\n", self, lifecycle_to_string(lifecycle));
 
         // Update `suspend_count` in all cases so that we can always verify a sane value - it's
         // possible both suspend() and resume() get called while the thread is Dying.
         debug_assert!(*guard.fields().suspend_count >= 0);
         *guard.as_mut().fields_mut().suspend_count += 1;
 
-        match self.lifecycle_locked(guard.token()) {
+        match lifecycle {
             Lifecycle::Initial => {
                 // Unreachable, thread leaves Initial state before create() returns.
                 debug_assert!(false);
@@ -837,7 +872,8 @@ impl ThreadDispatcher {
             }
             Lifecycle::Running | Lifecycle::Suspended => {
                 if *guard.fields().suspend_count == 1 {
-                    // SAFETY: `core_thread` is live; the lifecycle is not yet `Dead`.
+                    // SAFETY: `guard` holds `self`'s state lock and `core_thread` is live while
+                    // the lifecycle is not yet `Dead`.
                     return unsafe { self.core_thread_locked(guard.token()).suspend() };
                 }
                 Ok(())
@@ -856,7 +892,8 @@ impl ThreadDispatcher {
         debug_assert!(*guard.fields().suspend_count > 0);
         *guard.as_mut().fields_mut().suspend_count -= 1;
 
-        match self.lifecycle_locked(guard.token()) {
+        // SAFETY: `guard` holds `self`'s state lock.
+        match unsafe { self.lifecycle_locked(guard.token()) } {
             Lifecycle::Initial => {
                 // Unreachable, thread leaves Initial state before create() returns.
                 debug_assert!(false);
@@ -865,7 +902,8 @@ impl ThreadDispatcher {
             Lifecycle::Running | Lifecycle::Suspended => {
                 // It's possible the thread never transitioned from Running -> Suspended.
                 if *guard.fields().suspend_count == 0 {
-                    // SAFETY: `core_thread` is live; the lifecycle is not yet `Dead`.
+                    // SAFETY: `guard` holds `self`'s state lock and `core_thread` is live while
+                    // the lifecycle is not yet `Dead`.
                     unsafe { self.core_thread_locked(guard.token()).resume() };
                 }
             }
@@ -886,14 +924,16 @@ impl ThreadDispatcher {
 
         ksync::lock!(let guard = self.state().lock_lock());
 
-        match self.lifecycle_locked(guard.token()) {
+        // SAFETY: `guard` holds `self`'s state lock.
+        match unsafe { self.lifecycle_locked(guard.token()) } {
             Lifecycle::Initial => {
                 // Unreachable, thread leaves Initial state before create() returns.
                 debug_assert!(false);
                 Err(Status::BAD_STATE)
             }
             Lifecycle::Initialized | Lifecycle::Running | Lifecycle::Suspended => {
-                // SAFETY: `core_thread` is live; the lifecycle is not yet `Dead`.
+                // SAFETY: `guard` holds `self`'s state lock and `core_thread` is live while the
+                // lifecycle is not yet `Dead`.
                 unsafe { self.core_thread_locked(guard.token()).restricted_kick() }
             }
             Lifecycle::Dying | Lifecycle::Dead => Err(Status::BAD_STATE),
@@ -911,7 +951,8 @@ impl ThreadDispatcher {
             ksync::lock!(let mut guard = self.state().lock_lock());
 
             // Don't suspend if we are racing with our own death.
-            if self.lifecycle_locked(guard.token()) != Lifecycle::Dying {
+            // SAFETY: `guard` holds `self`'s state lock.
+            if unsafe { self.lifecycle_locked(guard.token()) } != Lifecycle::Dying {
                 // SAFETY: `guard` holds `self`'s state lock.
                 unsafe {
                     self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Suspended);
@@ -933,7 +974,8 @@ impl ThreadDispatcher {
             ksync::lock!(let mut guard = self.state().lock_lock());
 
             // Don't resume if we are racing with our own death.
-            if self.lifecycle_locked(guard.token()) != Lifecycle::Dying {
+            // SAFETY: `guard` holds `self`'s state lock.
+            if unsafe { self.lifecycle_locked(guard.token()) } != Lifecycle::Dying {
                 // SAFETY: `guard` holds `self`'s state lock.
                 unsafe {
                     self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running);
@@ -969,7 +1011,8 @@ impl ThreadDispatcher {
             if !unsafe { self.suspended_or_in_exception_locked(guard.token()) } {
                 return Err(Status::BAD_STATE);
             }
-            let core_thread = self.core_thread_locked(guard.token());
+            // SAFETY: `guard` holds `self`'s state lock.
+            let core_thread = unsafe { self.core_thread_locked(guard.token()) };
             get_state_func(core_thread.as_raw(), &mut state.0)?;
         }
 
@@ -1093,7 +1136,8 @@ impl ThreadDispatcher {
             return Err(Status::BAD_STATE);
         }
 
-        let core_thread = self.core_thread_locked(guard.token());
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread = unsafe { self.core_thread_locked(guard.token()) };
         set_state_func(core_thread.as_raw(), state_slice)
     }
 
@@ -1194,7 +1238,8 @@ impl ThreadDispatcher {
         match guard.fields().state.lifecycle() {
             Lifecycle::Initial | Lifecycle::Dying | Lifecycle::Dead => Err(Status::BAD_STATE),
             _ => {
-                let core_thread = self.core_thread_locked(guard.token());
+                // SAFETY: `guard` holds `self`'s state lock.
+                let core_thread = unsafe { self.core_thread_locked(guard.token()) };
                 // The profile was already validated by the Profile dispatcher.
                 // SAFETY: `core_thread` is a live kernel `Thread` while the state lock is held and
                 // the lifecycle is not `Dead`, and this is normal thread context with no spinlock
@@ -1212,7 +1257,8 @@ impl ThreadDispatcher {
         match guard.fields().state.lifecycle() {
             Lifecycle::Initial | Lifecycle::Dying | Lifecycle::Dead => Err(Status::BAD_STATE),
             _ => {
-                let core_thread = self.core_thread_locked(guard.token());
+                // SAFETY: `guard` holds `self`'s state lock.
+                let core_thread = unsafe { self.core_thread_locked(guard.token()) };
                 // The mask was already validated by the Profile dispatcher.
                 // SAFETY: `core_thread` is a live kernel `Thread` while the state lock is held and
                 // the lifecycle is not `Dead`.
@@ -1263,7 +1309,8 @@ impl ThreadDispatcher {
         info.wait_exception_channel_type = *fields.exceptionate_type;
         // If we've exited then return with the lifecycle and exception type, and keep the
         // cpu_affinity_mask at 0.
-        if let Some(core_thread) = self.try_core_thread_locked(guard.token()) {
+        // SAFETY: `guard` holds `self`'s state lock.
+        if let Some(core_thread) = unsafe { self.try_core_thread_locked(guard.token()) } {
             // Get CPU affinity. We assume that we can fit the entire mask in the first word
             // of cpu_affinity_mask.
             zr::static_assert!(
@@ -1281,7 +1328,9 @@ impl ThreadDispatcher {
         self.state().canary.assert();
         ltrace_entry_obj!(self);
         ksync::lock!(let guard = self.state().lock_lock());
-        let core_thread = self.try_core_thread_locked(guard.token()).ok_or(Status::BAD_STATE)?;
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread =
+            unsafe { self.try_core_thread_locked(guard.token()) }.ok_or(Status::BAD_STATE)?;
         // SAFETY: `core_thread` is non-null and points to a valid kernel Thread.
         let total_runtime = unsafe { core_thread.runtime() }.0;
         // SAFETY: `core_thread` is non-null and points to a valid kernel Thread.
@@ -1375,6 +1424,49 @@ impl ThreadDispatcher {
         // thread is removed from that list, which it reaches exactly once as it exits.
         unsafe { self.process().remove_thread(self) };
         ltrace_exit_obj!(self);
+    }
+
+    /// Sets the thread's name.
+    ///
+    /// Returns `ZX_ERR_BAD_STATE` if the core thread has already been cleared.
+    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+        self.state().canary.assert();
+        ksync::lock!(let guard = self.state().lock_lock());
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread =
+            unsafe { self.try_core_thread_locked(guard.token()) }.ok_or(Status::BAD_STATE)?;
+        // SAFETY: `core_thread` is the live kernel thread backing this dispatcher.
+        unsafe { core_thread.set_name(name) };
+        let process = &self.state().process;
+        crate::ktrace_rs::kernel_object!(
+            "kernel:meta",
+            self.get_koid(),
+            ZX_OBJ_TYPE_THREAD,
+            // SAFETY: `core_thread` is the live kernel thread backing this dispatcher.
+            unsafe { core_thread.name() }.as_bytes(),
+            "process" => crate::ktrace_rs::Koid(process.get_koid()),
+            "job" => crate::ktrace_rs::Koid(process.job().get_koid()),
+        );
+        Ok(())
+    }
+
+    /// Gets the thread's debug name into `out_name`.
+    ///
+    /// Copies the thread's NUL-terminated debug name into `out_name`, which is first zeroed up
+    /// to `ZX_MAX_NAME_LEN`. Returns `ZX_ERR_BAD_STATE` if the core thread has already been
+    /// cleared.
+    pub fn get_name(&self, out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        self.state().canary.assert();
+        *out_name = [0; zx_types::ZX_MAX_NAME_LEN];
+        ksync::lock!(let guard = self.state().lock_lock());
+        // SAFETY: `guard` holds `self`'s state lock.
+        let core_thread =
+            unsafe { self.try_core_thread_locked(guard.token()) }.ok_or(Status::BAD_STATE)?;
+        // SAFETY: `core_thread` is the live kernel thread backing this dispatcher.
+        let name = unsafe { core_thread.name() };
+        let bytes = name.as_bytes();
+        out_name[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
     }
 
     /// Updates the runtime stats for this thread/process.
@@ -2181,12 +2273,12 @@ mod tests {
 
         let expected_core_thread = {
             ksync::lock!(let mut guard = thread.state().lock_lock());
-            let raw = thread.core_thread_locked(guard.token()).as_raw();
             // SAFETY: `guard` holds `thread`'s state lock.
             unsafe {
+                let raw = thread.core_thread_locked(guard.token()).as_raw();
                 thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running);
+                raw
             }
-            raw
         };
 
         // Short caller buffers must be rejected before checking thread state or touching memory.
@@ -2353,7 +2445,8 @@ mod tests {
                 thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dying);
                 thread.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
             }
-            if let Some(core_thread) = thread.try_core_thread_locked(guard.token()) {
+            // SAFETY: `guard` holds `thread`'s state lock.
+            if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
                 // SAFETY: `thread` is valid and `guard` holds the state lock.
                 unsafe {
                     cpp_thread_dispatcher_reset_core_thread(
@@ -2479,6 +2572,7 @@ mod tests {
                 // Initially not in exception or suspended.
                 expect_eq!(thread.in_exception_locked(token), false);
                 expect_eq!(thread.suspended_or_in_exception_locked(token), false);
+                expect_true!(thread.state().exception.get(token).is_none());
 
                 thread.set_exception_dispatcher_locked(
                     token,
@@ -2488,6 +2582,15 @@ mod tests {
 
                 expect_eq!(thread.in_exception_locked(token), true);
                 expect_eq!(thread.suspended_or_in_exception_locked(token), true);
+                // The installed dispatcher is the one handed to set_exception_dispatcher_locked.
+                expect_true!(
+                    thread
+                        .state()
+                        .exception
+                        .get(token)
+                        .as_deref()
+                        .is_some_and(|e| core::ptr::eq(e, &*exception))
+                );
             }
         }
 
@@ -2507,6 +2610,7 @@ mod tests {
             unsafe {
                 expect_eq!(thread.clear_exception_locked(token), false);
                 expect_eq!(thread.in_exception_locked(token), false);
+                expect_true!(thread.state().exception.get(token).is_none());
             }
         }
 
@@ -2540,7 +2644,8 @@ mod tests {
         // Clean up the allocated core thread since it was never started.
         {
             ksync::lock!(let guard = thread.state().lock_lock());
-            if let Some(core_thread) = thread.try_core_thread_locked(guard.token()) {
+            // SAFETY: `guard` holds `thread`'s state lock.
+            if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
                 // SAFETY: `thread` is valid and `guard` holds the state lock.
                 unsafe {
                     cpp_thread_dispatcher_reset_core_thread(
@@ -2568,7 +2673,8 @@ mod tests {
         {
             ksync::lock!(let guard = thread.state().lock_lock());
             let token = guard.token();
-            let core_thread = thread.try_core_thread_locked(token);
+            // SAFETY: `token` was obtained by locking `thread`'s state lock.
+            let core_thread = unsafe { thread.try_core_thread_locked(token) };
             expect_true!(core_thread.is_some());
 
             {
@@ -2585,7 +2691,8 @@ mod tests {
             unsafe {
                 cpp_thread_dispatcher_reset_core_thread(core::ptr::from_ref(&**thread).cast_mut());
             }
-            expect_true!(thread.try_core_thread_locked(token).is_none());
+            // SAFETY: `token` was obtained by locking `thread`'s state lock.
+            expect_true!(unsafe { thread.try_core_thread_locked(token) }.is_none());
 
             if let Some(core_thread) = core_thread {
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it cleans
@@ -2690,5 +2797,159 @@ mod tests {
         expect_true!(process.lookup_thread_by_id(koid2).is_none());
 
         root_job.kill(0);
+    }
+
+    /// Returns the NUL-terminated prefix of a `ZX_MAX_NAME_LEN` name buffer.
+    fn name_str(name_buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &[u8] {
+        let nul_pos = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+        &name_buf[..nul_pos]
+    }
+
+    /// Tests get/set of the thread name, truncation, and BAD_STATE once the core thread is gone.
+    #[test]
+    fn test_set_get_name() {
+        let root_job = JobDispatcher::create_root_job();
+        let (proc_handle, _proc_rights, _vmar, _vmar_rights) =
+            ProcessDispatcher::create(root_job, b"k-ut-p-name", 0).expect("process created");
+        let (thread_handle, _thread_rights) =
+            ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-orig")
+                .expect("thread created");
+        let disp = thread_handle.dispatcher();
+        expect_ok!(disp.initialize());
+
+        // The name passed to create() is visible through get_name().
+        let mut name_buf = [0xffu8; zx_types::ZX_MAX_NAME_LEN];
+        expect_ok!(disp.get_name(&mut name_buf));
+        expect_true!(name_str(&name_buf) == b"k-ut-orig");
+
+        // set_name() replaces the name and get_name() reflects it.
+        expect_ok!(disp.set_name(b"new-name"));
+        expect_ok!(disp.get_name(&mut name_buf));
+        expect_true!(name_str(&name_buf) == b"new-name");
+
+        // Embedded NUL bytes stop get_name() at the first NUL while leaving trailing bytes zeroed.
+        expect_ok!(disp.set_name(b"ab\0cd"));
+        name_buf = [0xffu8; zx_types::ZX_MAX_NAME_LEN];
+        expect_ok!(disp.get_name(&mut name_buf));
+        expect_true!(&name_buf[..2] == b"ab");
+        expect_true!(name_buf[2..].iter().all(|&b| b == 0));
+
+        // Names longer than ZX_MAX_NAME_LEN - 1 are truncated and still NUL-terminated.
+        let long_name = [b'x'; zx_types::ZX_MAX_NAME_LEN + 8];
+        expect_ok!(disp.set_name(&long_name));
+        expect_ok!(disp.get_name(&mut name_buf));
+        expect_eq!(name_str(&name_buf).len(), zx_types::ZX_MAX_NAME_LEN - 1);
+        expect_eq!(name_buf[zx_types::ZX_MAX_NAME_LEN - 1], 0);
+
+        // An empty name is accepted and read back as an empty string.
+        expect_ok!(disp.set_name(b""));
+        expect_ok!(disp.get_name(&mut name_buf));
+        expect_true!(name_str(&name_buf).is_empty());
+
+        // Release the core thread under the state lock; both accessors must now fail with
+        // BAD_STATE, and get_name() must still zero the caller's buffer.
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            // SAFETY: `guard` holds `disp`'s state lock.
+            let core_thread = unsafe { disp.try_core_thread_locked(guard.token()) };
+            expect_true!(core_thread.is_some());
+            // SAFETY: `disp` is valid and `guard` holds the state lock.
+            unsafe {
+                cpp_thread_dispatcher_reset_core_thread(core::ptr::from_ref(&**disp).cast_mut());
+            }
+            if let Some(core_thread) = core_thread {
+                // SAFETY: `core_thread` was initialized but never started, so forgetting it
+                // cleans up.
+                unsafe { core_thread.forget() };
+            }
+        }
+        expect_true!(disp.set_name(b"after-reset") == Err(Status::BAD_STATE));
+        name_buf = [0xffu8; zx_types::ZX_MAX_NAME_LEN];
+        expect_true!(disp.get_name(&mut name_buf) == Err(Status::BAD_STATE));
+        expect_true!(name_buf.iter().all(|&b| b == 0));
+    }
+
+    /// Tests suspending/resuming transitions on a running thread and suspend rejection when dying.
+    #[test]
+    fn test_suspend_resume_and_dying() {
+        let root_job = JobDispatcher::create_root_job();
+        let (proc_handle, _proc_rights, _vmar, _vmar_rights) =
+            ProcessDispatcher::create(root_job, b"k-ut-p-susp", 0).expect("process created");
+        let (thread_handle, _thread_rights) =
+            ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-t-susp")
+                .expect("thread created");
+        let disp = thread_handle.dispatcher();
+        expect_ok!(disp.initialize());
+
+        // Move the thread to Running so suspending() and resuming() drive real state transitions.
+        {
+            ksync::lock!(let mut guard = disp.state().lock_lock());
+            // SAFETY: `guard` holds `disp`'s state lock.
+            unsafe { disp.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running) };
+        }
+        expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_RUNNING);
+
+        disp.suspending();
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.lifecycle_locked(guard.token()) }, Lifecycle::Suspended);
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.suspended_or_in_exception_locked(guard.token()) }, true);
+        }
+        expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_SUSPENDED);
+
+        disp.resuming();
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.lifecycle_locked(guard.token()) }, Lifecycle::Running);
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.suspended_or_in_exception_locked(guard.token()) }, false);
+        }
+        expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_RUNNING);
+
+        // Once the thread is dying, suspending() is ignored and suspend() fails with BAD_STATE
+        // while still recording the request so a matching resume() stays balanced.
+        {
+            ksync::lock!(let mut guard = disp.state().lock_lock());
+            expect_eq!(*guard.fields().suspend_count, 0);
+            // SAFETY: `guard` holds `disp`'s state lock.
+            unsafe { disp.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dying) };
+        }
+        disp.suspending();
+        expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_DYING);
+
+        expect_true!(disp.suspend() == Err(Status::BAD_STATE));
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            expect_eq!(*guard.fields().suspend_count, 1);
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.lifecycle_locked(guard.token()) }, Lifecycle::Dying);
+            // SAFETY: `guard` holds `disp`'s state lock.
+            expect_eq!(unsafe { disp.suspended_or_in_exception_locked(guard.token()) }, false);
+        }
+        disp.resume();
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            expect_eq!(*guard.fields().suspend_count, 0);
+        }
+
+        // Clean up the allocated core thread since it was never started.
+        {
+            ksync::lock!(let guard = disp.state().lock_lock());
+            // SAFETY: `guard` holds `disp`'s state lock.
+            if let Some(core_thread) = unsafe { disp.try_core_thread_locked(guard.token()) } {
+                // SAFETY: `disp` is valid and `guard` holds the state lock.
+                unsafe {
+                    cpp_thread_dispatcher_reset_core_thread(
+                        core::ptr::from_ref(&**disp).cast_mut(),
+                    );
+                }
+                // SAFETY: `core_thread` was initialized but never started, so forgetting it is
+                // safe.
+                unsafe { core_thread.forget() };
+            }
+        }
     }
 }

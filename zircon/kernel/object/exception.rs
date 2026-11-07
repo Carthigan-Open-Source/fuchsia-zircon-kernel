@@ -116,7 +116,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         &self.exception,
                     );
                     self.next_method = ExceptionDeliveryMethod::JobChannel;
-                    self.next_job = self.thread.process().job();
+                    self.next_job = Some(self.thread.process().job());
                 }
                 ExceptionDeliveryMethod::RestrictedModeVectoredException => {
                     let rs_ptr = crate::kernel::thread::current_restricted_state();
@@ -161,7 +161,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.next_method = ExceptionDeliveryMethod::SecondChanceDebugChannel;
                     } else {
                         self.next_method = ExceptionDeliveryMethod::JobChannel;
-                        self.next_job = self.thread.process().job();
+                        self.next_job = Some(self.thread.process().job());
                     }
                 }
                 ExceptionDeliveryMethod::JobChannel => {

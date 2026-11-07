@@ -10,7 +10,6 @@
 #include <inttypes.h>
 #include <lib/counters.h>
 #include <platform.h>
-#include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
@@ -23,7 +22,6 @@
 #include <fbl/alloc_checker.h>
 #include <kernel/thread.h>
 #include <object/handle.h>
-#include <object/job_dispatcher.h>
 #include <object/process_dispatcher.h>
 #include <vm/kstack.h>
 #include <vm/vm.h>
@@ -33,46 +31,12 @@
 
 #define LOCAL_TRACE 0
 
+IMPLEMENT_DISPATCHER_RUST_STATE(ThreadDispatcher, rust_thread_dispatcher_state_get_lock,
+                                rust_thread_dispatcher_state_destroy)
+
 ThreadDispatcher::ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process) : Dispatcher(0u) {
   DISPATCHER_VERIFY_OFFSET(ThreadDispatcher, kThreadDispatcherStateOffset);
   rust_thread_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&process));
-}
-
-Lock<CriticalMutex>* ThreadDispatcher::get_lock() const {
-  return rust_thread_dispatcher_state_get_lock(&opaque_storage_);
-}
-
-ThreadDispatcher::~ThreadDispatcher() {
-  LTRACE_ENTRY_OBJ;
-
-  rust_thread_dispatcher_state_destroy(&opaque_storage_);
-}
-
-zx_status_t ThreadDispatcher::set_name(const char* name, size_t len) {
-  AssertCanary();
-
-  Guard<CriticalMutex> thread_guard{get_lock()};
-  if (core_thread_ == nullptr) {
-    return ZX_ERR_BAD_STATE;
-  }
-  core_thread_->set_name({name, len});
-  KTRACE_KERNEL_OBJECT("kernel:meta", get_koid(), ZX_OBJ_TYPE_THREAD, (fxt::StringRef{name, len}),
-                       ("process", ktrace::Koid(process()->get_koid())),
-                       ("job", ktrace::Koid(process()->job()->get_koid())));
-  return ZX_OK;
-}
-
-zx_status_t ThreadDispatcher::get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const {
-  AssertCanary();
-
-  memset(out_name, 0, ZX_MAX_NAME_LEN);
-
-  Guard<CriticalMutex> thread_guard{get_lock()};
-  if (core_thread_ == nullptr) {
-    return ZX_ERR_BAD_STATE;
-  }
-  strlcpy(out_name, core_thread_->name(), ZX_MAX_NAME_LEN);
-  return ZX_OK;
 }
 
 // low level LK entry point for the thread

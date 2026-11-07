@@ -249,7 +249,7 @@ unsafe extern "C" {
         process: *const ProcessDispatcher,
     ) -> *mut crate::vm::vm_aspace::VmAspace;
 
-    /// Returns the job of `process`.
+    /// Returns the job of `process` as a non-null pointer with an acquired refcount.
     ///
     /// # Safety
     ///

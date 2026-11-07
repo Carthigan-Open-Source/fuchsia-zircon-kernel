@@ -63,6 +63,10 @@ zx_koid_t rust_thread_dispatcher_get_related_koid(const ThreadDispatcher* thread
 ProcessDispatcher* rust_thread_dispatcher_get_process(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_assert_canary(const ThreadDispatcher* thread);
 bool rust_thread_dispatcher_is_dying_or_dead(const ThreadDispatcher* thread);
+zx_status_t rust_thread_dispatcher_set_name(const ThreadDispatcher* thread, const char* name,
+                                            size_t len);
+zx_status_t rust_thread_dispatcher_get_name(const ThreadDispatcher* thread,
+                                            char (*out_name)[ZX_MAX_NAME_LEN]);
 zx_status_t rust_thread_dispatcher_make_runnable(const ThreadDispatcher* thread,
                                                  const UserEntryState* entry, bool suspended);
 void rust_thread_dispatcher_kill(const ThreadDispatcher* thread);
@@ -192,9 +196,14 @@ class ThreadDispatcher final : public Dispatcher {
   }
 
   [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final __NONNULL((2))
-      TA_EXCL(get_lock());
+      TA_EXCL(get_lock()) {
+    return rust_thread_dispatcher_set_name(this, name, len);
+  }
+
   [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final
-      TA_EXCL(get_lock());
+      TA_EXCL(get_lock()) {
+    return rust_thread_dispatcher_get_name(this, &out_name);
+  }
 
   Exceptionate* exceptionate() {
     AssertCanary();

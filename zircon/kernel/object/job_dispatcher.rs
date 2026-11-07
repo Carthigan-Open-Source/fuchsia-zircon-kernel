@@ -411,11 +411,7 @@ mod job_dispatcher_tests {
         }
 
         fn on_process(&mut self, proc: &ProcessDispatcher) -> bool {
-            let Some(job) = proc.job() else {
-                self.badness = true;
-                return false;
-            };
-            self.add_entry(proc.get_koid(), job.get_koid())
+            self.add_entry(proc.get_koid(), proc.job().get_koid())
         }
     }
 

@@ -13,11 +13,13 @@ use super::thread_dispatcher::{
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
 use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::Thread;
+use core::ffi::c_char;
 use core::mem::MaybeUninit;
 use fbl::{DoublyLinkedListContainable, RefPtr};
 use zx_status::Status;
 use zx_types::{
-    zx_exception_context_t, zx_excp_type_t, zx_info_task_runtime_t, zx_koid_t, zx_status_t,
+    ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_info_task_runtime_t, zx_koid_t,
+    zx_status_t,
 };
 
 unsafe extern "C" {
@@ -381,4 +383,29 @@ pub unsafe extern "C" fn rust_thread_dispatcher_handle_single_shot_exception(
 ) -> bool {
     // SAFETY: Caller upholds all preconditions of `handle_single_shot_exception`.
     unsafe { thread.handle_single_shot_exception(exceptionate, exception_type, arch_context) }
+}
+
+/// Sets the thread's name from C++.
+///
+/// # Safety
+///
+/// `name` must point to `len` initialized bytes whenever `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_dispatcher_set_name(
+    thread: &ThreadDispatcher,
+    name: *const c_char,
+    len: usize,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `name` points to `len` initialized bytes whenever `len > 0`.
+    let name_bytes = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
+    thread.set_name(name_bytes)
+}
+
+/// Gets the thread's name for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_dispatcher_get_name(
+    thread: &ThreadDispatcher,
+    out_name: &mut [u8; ZX_MAX_NAME_LEN],
+) -> Result<(), Status> {
+    thread.get_name(out_name)
 }

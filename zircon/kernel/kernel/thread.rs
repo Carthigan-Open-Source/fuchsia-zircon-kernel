@@ -3080,6 +3080,32 @@ impl ThreadPtr {
         unsafe { cpp_thread_is_blocked(self.as_raw()) }
     }
 
+    /// Returns a snapshot of the thread's name (`Thread::name`), which is at most
+    /// `ZX_MAX_NAME_LEN - 1` bytes long.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live [`Thread`].
+    #[inline]
+    pub unsafe fn name(self) -> ThreadName {
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+        unsafe { Thread::name_copy_ptr(self.as_ptr()) }
+    }
+
+    /// Sets the thread's name (`Thread::set_name`).
+    ///
+    /// This may truncate `name`, so that it (including a trailing NUL byte) fits in
+    /// `ZX_MAX_NAME_LEN` bytes.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live [`Thread`].
+    #[inline]
+    pub unsafe fn set_name(self, name: &[u8]) {
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+        unsafe { Thread::set_name_in_place(self.as_raw(), name) }
+    }
+
     /// Returns a `ThreadPtr` representing the currently executing thread.
     ///
     /// # Safety
@@ -5355,6 +5381,15 @@ mod tests {
         unsafe { super::rust_thread_set_name(current_ptr, core::ptr::null(), 0) };
         current.name_bytes(&mut buf);
         expect_true!(buf == [0u8; ZX_MAX_NAME_LEN]);
+
+        // `ThreadPtr::{set_name, name}` delegates to the underlying `Thread` buffer.
+        // SAFETY: Threading is initialized during ktests and `thread_ptr` is the live current
+        // thread.
+        unsafe {
+            let thread_ptr = super::ThreadPtr::current();
+            thread_ptr.set_name(b"via-ptr");
+            expect_true!(thread_ptr.name().as_bytes() == b"via-ptr");
+        }
     }
 
     /// Verifies that a kernel thread has a nonzero tid and no pid.
