@@ -666,6 +666,9 @@ class AfbcFormats : public ImageFormatSet {
       CheckedNumeric<uint32_t> width) const override {
     ZX_ASSERT(IsSupported(PixelFormatAndModifier(constraints.pixel_format().value(),
                                                  constraints.pixel_format_modifier().value())));
+    if (constraints.size_alignment().has_value()) {
+      width = CheckRoundUp(width, CheckedNumeric(constraints.size_alignment()->width()));
+    }
     if (!width.IsValid()) {
       return kInvalidCheckedNumeric32;
     }
@@ -702,10 +705,36 @@ class AfbcFormats : public ImageFormatSet {
         return kInvalidCheckedNumeric32;
     }
 
-    CheckedNumeric<uint32_t> width_in_pixels = CheckRoundUp(width, width_alignment);
     constexpr CheckedNumeric<uint32_t> kBytesPerPixel = 4;
-    auto width_in_bytes = CheckMul(width_in_pixels, kBytesPerPixel);
-    return width_in_bytes;
+    const uint32_t block_row_bytes_divisor =
+        CheckMul(width_alignment, kBytesPerPixel).ValueOrDie<uint32_t>();
+    CheckedNumeric<uint32_t> width_in_pixels = CheckRoundUp(width, width_alignment);
+    CheckedNumeric<uint32_t> width_in_bytes = CheckMul(width_in_pixels, kBytesPerPixel);
+
+    // Apply the row constraints, as for other tiled formats: the row bytes must be a multiple of
+    // both the constraints' divisor and the block/tiled-header width in bytes, so use their least
+    // common multiple.
+    CheckedNumeric<uint32_t> constraints_min_bytes_per_row =
+        constraints.min_bytes_per_row().has_value() ? constraints.min_bytes_per_row().value() : 0;
+    uint32_t bytes_per_row_divisor = constraints.bytes_per_row_divisor().has_value()
+                                         ? constraints.bytes_per_row_divisor().value()
+                                         : 1;
+    if (bytes_per_row_divisor == 0) {
+      return kInvalidCheckedNumeric32;
+    }
+    CheckedNumeric<uint32_t> effective_divisor =
+        CheckMul(bytes_per_row_divisor / std::gcd(bytes_per_row_divisor, block_row_bytes_divisor),
+                 block_row_bytes_divisor);
+    CheckedNumeric<uint32_t> minimum_row_bytes = CheckRoundUp(
+        safemath::CheckMax(width_in_bytes, constraints_min_bytes_per_row), effective_divisor);
+    if (!minimum_row_bytes.IsValid()) {
+      return kInvalidCheckedNumeric32;
+    }
+    if (constraints.max_bytes_per_row().has_value() &&
+        minimum_row_bytes.ValueOrDie() > constraints.max_bytes_per_row().value()) {
+      return kInvalidCheckedNumeric32;
+    }
+    return minimum_row_bytes;
   }
 };
 

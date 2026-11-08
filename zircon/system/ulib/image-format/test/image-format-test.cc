@@ -2751,3 +2751,46 @@ TEST(ImageFormat, AfbcMinimumRowBytesCoversAlignedWidth) {
   EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 0x3FFFFF01u, &row_bytes));
   EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 0xFFFFFFFFu, &row_bytes));
 }
+
+TEST(ImageFormat, AfbcMinimumRowBytesAppliesRowConstraints) {
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
+  uint32_t row_bytes;
+
+  // 17 pixels is 32 pixels (2 blocks), so 128 bytes.
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(128u, row_bytes);
+
+  constraints.size_alignment() = {64u, 1u};
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(64u * 4, row_bytes);
+  constraints.size_alignment().reset();
+
+  // min_bytes_per_row is rounded up to the 64-byte block width.
+  constraints.min_bytes_per_row() = 1000u;
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(1024u, row_bytes);
+  constraints.min_bytes_per_row().reset();
+
+  // bytes_per_row_divisor is combined with the 64-byte block width via lcm(100, 64) = 1600.
+  constraints.bytes_per_row_divisor() = 100u;
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(1600u, row_bytes);
+  constraints.bytes_per_row_divisor() = 0xFFFFFFFFu;
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  constraints.bytes_per_row_divisor() = 0u;
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  constraints.bytes_per_row_divisor().reset();
+
+  constraints.max_bytes_per_row() = 127u;
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  constraints.max_bytes_per_row() = 128u;
+  EXPECT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  constraints.max_bytes_per_row().reset();
+
+  // The size alignment is applied before the width range check.
+  constraints.size_alignment() = {64u, 1u};
+  constraints.max_size() = {40u, 40u};
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+}
