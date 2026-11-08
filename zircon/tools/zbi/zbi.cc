@@ -501,8 +501,6 @@ class Compressor final {
         *this = {};
       } else if (!strcasecmp(arg, "none")) {
         *this = None();
-      } else if (!strcasecmp(arg, "lz4f.max")) {
-        SetMax<Lz4f>();
       } else if (!strcasecmp(arg, "lz4f")) {
         Set<Lz4f>();
       } else if (!strcasecmp(arg, "lz4f.max")) {
