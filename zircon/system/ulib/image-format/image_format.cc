@@ -719,6 +719,14 @@ class AfbcFormats : public ImageFormatSet {
   }
 };
 
+// In 4:2:0 YUV formats, each row of chroma samples covers 2 rows of luma samples. An odd last luma
+// row still needs a chroma row, so the chroma row count is rounded up.
+constexpr CheckedNumeric<uint64_t> kYuv420LumaRowsPerChromaRow = 2;
+
+CheckedNumeric<uint64_t> yuv420_chroma_rows(CheckedNumeric<uint64_t> luma_rows) {
+  return CheckRoundUp(luma_rows, kYuv420LumaRowsPerChromaRow) / kYuv420LumaRowsPerChromaRow;
+}
+
 CheckedNumeric<uint64_t> linear_size(CheckedNumeric<uint32_t> surface_height_param,
                                      CheckedNumeric<uint32_t> bytes_per_row, PixelFormat type) {
   CheckedNumeric<uint64_t> surface_height = surface_height_param;
@@ -743,8 +751,12 @@ CheckedNumeric<uint64_t> linear_size(CheckedNumeric<uint32_t> surface_height_par
     case PixelFormat::kM420:
     case PixelFormat::kNv12:
     case PixelFormat::kYv12:
-    case PixelFormat::kP010:
-      return surface_height * bytes_per_row * 3 / 2;
+    case PixelFormat::kP010: {
+      // 4:2:0: each chroma row takes bytes_per_row bytes (for I420 and YV12, two planes of
+      // bytes_per_row / 2 bytes). For an even height, the size is 1.5 times the luma size.
+      CheckedNumeric<uint64_t> chroma_rows = yuv420_chroma_rows(surface_height);
+      return (surface_height + chroma_rows) * bytes_per_row;
+    }
     default:
       return 0u;
   }
@@ -907,11 +919,10 @@ class LinearFormats : public ImageFormatSet {
       switch (image_format.pixel_format().value()) {
         case PixelFormat::kI420:
         case PixelFormat::kYv12: {
-          CheckedNumeric<uint64_t> luma_bytes =
-              CheckedNumeric<uint64_t>(image_format.size().value().height()) *
-              image_format.bytes_per_row().value();
+          CheckedNumeric<uint64_t> height = image_format.size().value().height();
+          CheckedNumeric<uint64_t> luma_bytes = height * image_format.bytes_per_row().value();
           CheckedNumeric<uint64_t> one_chroma_plane_bytes =
-              (CheckedNumeric<uint64_t>(image_format.size().value().height()) / 2) *
+              yuv420_chroma_rows(height) *
               (CheckedNumeric<uint64_t>(image_format.bytes_per_row().value()) / 2);
           CheckedNumeric<uint64_t> offset_just_past_luma_and_one_chroma =
               luma_bytes + one_chroma_plane_bytes;

@@ -2669,3 +2669,37 @@ TEST(ImageFormat, V1ConversionFailure) {
 #endif
   ASSERT_DEATH([&] { ImageFormatImageSize(image_format); });
 }
+
+TEST(ImageFormat, Linear420OddHeight) {
+  fuchsia_images2::ImageFormat image_format;
+  image_format.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  image_format.size() = {2u, 3u};
+  image_format.bytes_per_row() = 4u;
+
+  // 3 luma rows and 2 chroma rows.
+  for (auto pixel_format :
+       {fuchsia_images2::PixelFormat::kNv12, fuchsia_images2::PixelFormat::kP010,
+        fuchsia_images2::PixelFormat::kM420, fuchsia_images2::PixelFormat::kI420,
+        fuchsia_images2::PixelFormat::kYv12}) {
+    SCOPED_TRACE(std::to_string(fidl::ToUnderlying(pixel_format)));
+    image_format.pixel_format() = pixel_format;
+    EXPECT_EQ(20u, ImageFormatImageSize(image_format));
+  }
+
+  // The second chroma plane of I420 and YV12 starts after 2 chroma rows of 2 bytes.
+  for (auto pixel_format :
+       {fuchsia_images2::PixelFormat::kI420, fuchsia_images2::PixelFormat::kYv12}) {
+    SCOPED_TRACE(std::to_string(fidl::ToUnderlying(pixel_format)));
+    image_format.pixel_format() = pixel_format;
+    uint64_t offset;
+    ASSERT_TRUE(ImageFormatPlaneByteOffset(image_format, 1, &offset));
+    EXPECT_EQ(12u, offset);
+    ASSERT_TRUE(ImageFormatPlaneByteOffset(image_format, 2, &offset));
+    EXPECT_EQ(12u + 2 * (4 / 2), offset);
+  }
+
+  // An even height gives 1.5 times the luma size.
+  image_format.size() = {2u, 4u};
+  image_format.pixel_format() = fuchsia_images2::PixelFormat::kNv12;
+  EXPECT_EQ(4u * 4 * 3 / 2, ImageFormatImageSize(image_format));
+}
