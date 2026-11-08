@@ -32,8 +32,18 @@ source_set("common") {
   ]
 }
 
+# Selects the vim3 node list for the board driver in use (DML or devicetree).
+config("use_vim3_dml") {
+  if (use_vim3_dml) {
+    defines = [ "USE_VIM3_DML=1" ]
+  } else {
+    defines = [ "USE_VIM3_DML=0" ]
+  }
+}
+
 test("device-enumeration") {
   output_name = "device-enumeration-test"
+  configs += [ ":use_vim3_dml" ]
   sources = [
     "aemu.cc",
     "aemu.h",
@@ -155,11 +165,7 @@ foreach(board_info, _boards) {
 
     deps = [ ":common" ]
     if (board == "vim3") {
-      if (use_vim3_dml) {
-        defines = [ "USE_VIM3_DML=1" ]
-      } else {
-        defines = [ "USE_VIM3_DML=0" ]
-      }
+      configs += [ ":use_vim3_dml" ]
     }
   }
 
