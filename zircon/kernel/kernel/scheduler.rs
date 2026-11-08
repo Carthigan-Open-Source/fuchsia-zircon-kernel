@@ -12028,10 +12028,11 @@ impl CandidatePlacement {
     /// - `cluster`: last cluster, then idle. A busy CPU in the last cluster beats an idle CPU
     ///   elsewhere, which keeps cache affinity but leaves a thread whose demand is not yet
     ///   known behind other work in a small cluster.
-    /// - `idle`: idle, then last cluster. Any idle CPU beats a busy CPU in the last cluster.
-    /// - `headroom` (default): available (idle, or projected headroom covers the demand), then
-    ///   last cluster, then idle. Light threads stay in their cluster while threads that need more
-    ///   than the cluster can give them go to free capacity immediately.
+    /// - `idle` (default): idle, then last cluster. Any idle CPU beats a busy CPU in the last
+    ///   cluster, including an idle CPU of a slower class.
+    /// - `headroom`: available (idle, or projected headroom covers the demand), then last
+    ///   cluster, then idle. Keeps light threads in their cluster, but on a heterogeneous device
+    ///   it kept too many waking threads behind busy CPUs (see the boot option).
     fn fair_affinity_criteria(
         &self,
         policy: boot_options::FairPlacementAffinity,
@@ -16036,9 +16037,20 @@ mod tests {
         unittest::expect_true!(mid_idle.is_better_than(&big_with_deadline, &demand));
         unittest::expect_true!(mid_idle.is_better_than(&mid_shared, &demand));
 
-        // Between two candidates that fit equally, the thread's own cluster wins, then idle.
+        // Between two candidates that fit equally, the affinity policy decides: under
+        // `headroom` the thread's own (busy but available) cluster wins; under the default
+        // `idle` the idle mid core wins. An idle home CPU beats a busy one under every policy.
         let home_busy = candidate(&demand, 1, 0, false, ONE, 0, ONE / 10, w);
-        unittest::expect_true!(home_busy.is_better_than(&mid_idle, &demand));
+        unittest::expect_true!(home_busy.is_better_than_with_policy(
+            &mid_idle,
+            &demand,
+            boot_options::FairPlacementAffinity::Headroom
+        ));
+        unittest::expect_true!(mid_idle.is_better_than_with_policy(
+            &home_busy,
+            &demand,
+            boot_options::FairPlacementAffinity::Idle
+        ));
         unittest::expect_true!(home.is_better_than(&home_busy, &demand));
 
         // For a light thread whose deficit is zero everywhere, power delta precedes headroom so an

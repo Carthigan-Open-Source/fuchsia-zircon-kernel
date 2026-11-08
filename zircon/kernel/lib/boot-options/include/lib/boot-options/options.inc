@@ -1045,7 +1045,7 @@ baked.
 )""")
 
 DEFINE_OPTION("kernel.scheduler.fair-placement-affinity", FairPlacementAffinity,
-              scheduler_fair_placement_affinity, {FairPlacementAffinity::kHeadroom}, R"""(
+              scheduler_fair_placement_affinity, {FairPlacementAffinity::kIdle}, R"""(
 When a fair thread wakes or migrates, candidate CPUs that can supply its
 estimated demand about equally well are ordered by a secondary policy. This
 option selects how the thread's last cluster (cache affinity) is weighed against
@@ -1056,14 +1056,22 @@ CPUs that are available right now:
    which keeps cache affinity but leaves a thread whose demand is not yet
    known waiting behind other work in a small cluster (measured as a ~20 ms
    cold-start regression on a heterogeneous device).
- * `idle`: prefer an idle CPU, then the last cluster, then the lowest power cost.
-   Any idle CPU is preferred over a busy CPU in the last cluster.
- * `headroom` (default): prefer an available CPU, then the last cluster, then an idle CPU,
+ * `idle` (default): prefer an idle CPU, then the last cluster, then the
+   lowest power cost. Any idle CPU is preferred over a busy CPU in the last
+   cluster, including an idle CPU of a slower class. On a device whose big
+   cores greatly outnumber its little cores this spreads waking threads to
+   free capacity at the cost of occasionally running a thread on a little
+   core; refusing the slower class instead was measured to be far worse on a
+   device with a single top-class core, because it keeps work queued on that
+   core.
+ * `headroom`: prefer an available CPU, then the last cluster, then an idle CPU,
    then the lowest power cost. A CPU is available if it is idle or if its
    projected fair headroom for the thread covers the thread's estimated demand
-   (at least a tenth of a CPU when the demand is not yet known), so light
-   threads stay in their cluster while threads that need more go to free
-   capacity immediately.
+   (at least a tenth of a CPU when the demand is not yet known). Measured on a
+   heterogeneous device, this keeps too many waking threads on busy CPUs in
+   their cluster (about 20% fewer migrations to idle CPUs) and costs about
+   17 ms on cold app launches against `idle`, whether or not the thread's
+   demand is known.
 
 The remaining tie-breaks (projected headroom, weight entitlement, deadline load)
 are the same under every policy. Deadline threads are not affected.
