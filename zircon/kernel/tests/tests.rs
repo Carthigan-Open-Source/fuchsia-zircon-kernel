@@ -7,6 +7,7 @@
 
 //! Interactive kernel test and benchmark console commands.
 
+mod brwlock_tests;
 mod cache_tests;
 mod clock_tests;
 mod fibo;

@@ -84,7 +84,6 @@ if (toolchain_environment == "kernel") {
       "alloc_checker_tests.cc",
       "arch_rs_tests.cc",
       "benchmarks.cc",
-      "brwlock_tests.cc",
       "cpu_search_tests.cc",
       "event_tests.cc",
       "heap_tests.cc",
@@ -142,6 +141,7 @@ if (toolchain_environment == "kernel") {
   kernel_rust_mod("tests_rs") {
     testonly = true
     sources = [
+      "brwlock_tests.rs",
       "cache_tests.rs",
       "clock_tests.rs",
       "fibo.rs",
