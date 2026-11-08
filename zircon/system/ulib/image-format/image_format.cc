@@ -1900,10 +1900,10 @@ fpromise::result<ImageFormat> ImageConstraintsToFormat(const ImageFormatConstrai
   ImageFormat result;
   CheckedNumeric<uint32_t> minimum_row_bytes =
       ImageFormatMinimumRowBytesChecked(constraints, width);
-  if (!minimum_row_bytes.IsValid()) {
+  // A width of 0 can have a valid minimum row bytes of 0, but isn't a valid image.
+  if (!minimum_row_bytes.IsValid() || minimum_row_bytes.ValueOrDie() == 0) {
     return fpromise::error();
   }
-  ZX_ASSERT(minimum_row_bytes.ValueOrDie() != 0);
   result.bytes_per_row() = minimum_row_bytes.ValueOrDie();
   // An unset pixel_format_modifier means LINEAR, as in ImageFormatMinimumRowBytesChecked() above.
   auto pixel_format_and_modifier = PixelFormatAndModifierFromConstraints(constraints);

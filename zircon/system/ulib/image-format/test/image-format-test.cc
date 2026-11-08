@@ -2623,3 +2623,16 @@ TEST(ImageFormat, LinearMinimumRowBytesChecksAlignedWidth) {
   constraints.size_alignment() = {0u, 1u};
   EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
 }
+
+TEST(ImageFormat, ImageConstraintsToFormatZeroWidthFails) {
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+
+  // The minimum row bytes for width 0 is 0.
+  auto row_bytes = ImageFormatMinimumRowBytesChecked(constraints, 0u);
+  ASSERT_TRUE(row_bytes.IsValid());
+  EXPECT_EQ(0u, row_bytes.ValueOrDie());
+
+  EXPECT_FALSE(ImageConstraintsToFormat(constraints, 0u, 32u).is_ok());
+}
