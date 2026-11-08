@@ -97,6 +97,23 @@ void resume_thread_synchronous(zx_handle_t thread, zx_handle_t suspend_token) {
   ASSERT_EQ(zx_object_wait_one(thread, ZX_THREAD_RUNNING, ZX_TIME_INFINITE, &observed), ZX_OK);
 }
 
+// Joins |thread| and waits for its kernel thread object to reach ZX_THREAD_TERMINATED.
+//
+// libc's std::thread::join() returns once the exiting thread wakes its userspace lifecycle futex
+// in _zx_futex_wake_handle_close_thread_exit, before the thread finishes zx_thread_exit() in the
+// kernel. Waiting for ZX_THREAD_TERMINATED ensures the kernel thread has fully exited so that
+// subsequent tests which attach a process-wide ZX_EXCEPTION_CHANNEL_DEBUGGER do not receive a
+// trailing ZX_EXCP_THREAD_EXITING exception from a previous test's std::thread.
+void JoinThreadAndWaitForTermination(std::thread& thread) {
+  ASSERT_TRUE(thread.joinable());
+  zx::thread zx_thread;
+  const zx_status_t status = zx::unowned_thread(native_thread_get_zx_handle(thread.native_handle()))
+                                 ->duplicate(ZX_RIGHT_SAME_RIGHTS, &zx_thread);
+  thread.join();
+  ASSERT_OK(status);
+  ASSERT_OK(zx_thread.wait_one(ZX_THREAD_TERMINATED, zx::time::infinite(), nullptr));
+}
+
 // Updates the thread state to advance over a software breakpoint instruction, assuming the
 // breakpoint was just hit. This does not resume the thread, only updates its state.
 void advance_over_breakpoint(zx_handle_t thread) {
@@ -425,7 +442,7 @@ TEST(Threads, GetInfoRuntimeAfterRescheduleContinue) {
     std::atomic_ref<zx_futex_t>(futex_word).store(1, std::memory_order_relaxed);
     zx_futex_wake(&futex_word, 1);
     if (waiter.joinable()) {
-      waiter.join();
+      JoinThreadAndWaitForTermination(waiter);
     }
   });
 
@@ -1079,7 +1096,7 @@ void RunSuspendedChannelCallExitRace(ChannelCallPeerAction action) {
     // Resume the thread so that it exits concurrently with the peer's action.
     go.store(true);
     suspend_token.reset();
-    peer.join();
+    JoinThreadAndWaitForTermination(peer);
     ASSERT_NO_FATAL_FAILURE(test_thread.Wait());
     // zx_channel_call never returned to the thread.
     EXPECT_EQ(thread_arg.call_status, ZX_ERR_BAD_STATE);
@@ -2758,7 +2775,10 @@ TEST(Threads, DebugRegistersWatchpointSyscallPanicRepro) {
   ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)));
   exception.reset();
 
-  t.join();
+  // Close the exception channel before waiting for the thread to terminate so it does not keep the
+  // exiting thread in the DYING state on ZX_EXCP_THREAD_EXITING.
+  exception_channel.reset();
+  JoinThreadAndWaitForTermination(t);
 }
 
 TEST(Threads, WatchpointSyscallPanic) {
