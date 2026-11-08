@@ -2703,3 +2703,51 @@ TEST(ImageFormat, Linear420OddHeight) {
   image_format.pixel_format() = fuchsia_images2::PixelFormat::kNv12;
   EXPECT_EQ(4u * 4 * 3 / 2, ImageFormatImageSize(image_format));
 }
+
+TEST(ImageFormat, AfbcMinimumRowBytesCoversAlignedWidth) {
+  constexpr auto kAfbc32X8TiledHeader = static_cast<fuchsia_images2::PixelFormatModifier>(
+      fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kArmAfbc32X8) |
+      fuchsia_images2::kFormatModifierArmTiledHeaderBit);
+  struct TestCase {
+    fuchsia_images2::PixelFormatModifier modifier;
+    const char* name;
+    uint32_t width_alignment;
+  };
+  constexpr TestCase kTestCases[] = {
+      // Without a tiled header, the width is aligned to the block width.
+      {fuchsia_images2::PixelFormatModifier::kArmAfbc16X16, "kArmAfbc16X16", 16u},
+      {fuchsia_images2::PixelFormatModifier::kArmAfbc32X8, "kArmAfbc32X8", 32u},
+      // With a tiled header (8x8 blocks), the width is aligned to 128 pixels (16x16) or 256 pixels
+      // (32x8).
+      {fuchsia_images2::PixelFormatModifier::kArmAfbc16X16YuvTiledHeader,
+       "kArmAfbc16X16YuvTiledHeader", 128u},
+      {kAfbc32X8TiledHeader, "kArmAfbc32X8|kFormatModifierArmTiledHeaderBit", 256u},
+  };
+
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  uint32_t row_bytes = 0;
+
+  for (const auto& tc : kTestCases) {
+    SCOPED_TRACE(tc.name);
+    constraints.pixel_format_modifier() = tc.modifier;
+
+    ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 1u, &row_bytes));
+    EXPECT_EQ(tc.width_alignment * 4u, row_bytes);
+
+    ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, tc.width_alignment, &row_bytes));
+    EXPECT_EQ(tc.width_alignment * 4u, row_bytes);
+
+    ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, tc.width_alignment + 1u, &row_bytes));
+    EXPECT_EQ(2u * tc.width_alignment * 4u, row_bytes);
+  }
+
+  // Check the uint32_t upper bound for a 256-pixel-aligned tiled-header modifier:
+  // 0x3FFFFF00 * 4 = 0xFFFFFC00 fits in uint32_t, whereas 0x3FFFFF01 rounds up to 0x40000000
+  // pixels (0x100000000 bytes) and overflows uint32_t.
+  constraints.pixel_format_modifier() = kAfbc32X8TiledHeader;
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 0x3FFFFF00u, &row_bytes));
+  EXPECT_EQ(0xFFFFFC00u, row_bytes);
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 0x3FFFFF01u, &row_bytes));
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 0xFFFFFFFFu, &row_bytes));
+}

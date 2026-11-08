@@ -679,42 +679,32 @@ class AfbcFormats : public ImageFormatSet {
       return kInvalidCheckedNumeric32;
     }
 
-    CheckedNumeric<uint64_t> block_width;
-    CheckedNumeric<uint64_t> width_alignment;
+    // The image is laid out in whole blocks, and with a tiled header each header tile spans 8x8
+    // blocks, aligning the width further to a whole number of header tiles. These match
+    // NonTESize().
+    constexpr uint32_t kTiledHeaderWidthInBlocks = 8;
+    CheckedNumeric<uint32_t> width_alignment;
     bool tiled_header = fidl::ToUnderlying(constraints.pixel_format_modifier().value()) &
                         fuchsia_images2::kFormatModifierArmTiledHeaderBit;
+    uint32_t header_tile_blocks = tiled_header ? kTiledHeaderWidthInBlocks : 1u;
 
     auto modifier_without_afbc = static_cast<fuchsia_images2::PixelFormatModifier>(
         fidl::ToUnderlying(constraints.pixel_format_modifier().value()) & ~kAfbcModifierMask);
     switch (modifier_without_afbc) {
       case fuchsia_images2::PixelFormatModifier::kArmAfbc16X16:
-        block_width = 16;
-        if (!tiled_header) {
-          width_alignment = block_width;
-        } else {
-          width_alignment = 128;
-        }
+        width_alignment = 16u * header_tile_blocks;
         break;
 
       case fuchsia_images2::PixelFormatModifier::kArmAfbc32X8:
-        block_width = 32;
-        if (!tiled_header) {
-          width_alignment = block_width;
-        } else {
-          width_alignment = 256;
-        }
+        width_alignment = 32u * header_tile_blocks;
         break;
       default:
         return kInvalidCheckedNumeric32;
     }
 
-    // Divide with round up instead of down: (width + (width_alignment - 1)) / width_alignment
-    auto width_in_blocks =
-        (static_cast<CheckedNumeric<uint64_t>>(width) + width_alignment - 1) / width_alignment;
-    auto width_in_pixels = CheckMul(width_in_blocks, block_width);
-    constexpr CheckedNumeric<uint64_t> kBytesPerPixel = 4;
+    CheckedNumeric<uint32_t> width_in_pixels = CheckRoundUp(width, width_alignment);
+    constexpr CheckedNumeric<uint32_t> kBytesPerPixel = 4;
     auto width_in_bytes = CheckMul(width_in_pixels, kBytesPerPixel);
-    // minimum row bytes
     return width_in_bytes;
   }
 };
