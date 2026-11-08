@@ -865,6 +865,8 @@ bool linear_is_single_plane(fuchsia_images2::PixelFormat pixel_format) {
     case fuchsia_images2::PixelFormat::kInvalid:
     case fuchsia_images2::PixelFormat::kDoNotCare:
     case fuchsia_images2::PixelFormat::kI420:
+    // M420 has only plane 0 (its chroma rows are interleaved with its luma rows), but its rows
+    // aren't all the same kind, so it isn't treated as a simple single-plane format.
     case fuchsia_images2::PixelFormat::kM420:
     case fuchsia_images2::PixelFormat::kNv12:
     case fuchsia_images2::PixelFormat::kP010:
