@@ -25,8 +25,6 @@ using zbi_pixel_format_t = uint32_t;
 // Iff this returns true, the two pixel formats are equal.
 bool ImageFormatIsPixelFormatEqual(const PixelFormatAndModifier& a,
                                    const PixelFormatAndModifier& b);
-bool ImageFormatIsPixelFormatEqual(const PixelFormatAndModifier& a,
-                                   const PixelFormatAndModifier& b);
 bool ImageFormatIsPixelFormatEqual(const fuchsia_sysmem::wire::PixelFormat& a,
                                    const fuchsia_sysmem::wire::PixelFormat& b);
 
