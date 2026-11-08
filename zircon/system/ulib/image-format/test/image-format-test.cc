@@ -2588,3 +2588,38 @@ TEST(ImageFormat, TenBitRgbColorSpaces) {
         fuchsia_images2::ColorSpace::kRec2020, format));
   }
 }
+
+TEST(ImageFormat, LinearMinimumRowBytesChecksAlignedWidth) {
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  constraints.size_alignment() = {32u, 1u};
+  uint32_t row_bytes;
+
+  // 17 aligns up to 32, which is more than max_size.width.
+  constraints.max_size() = {20u, 20u};
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+
+  constraints.max_size() = {32u, 32u};
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(32u * 4, row_bytes);
+
+  // 17 is less than min_size.width, but aligns up to 32, which isn't.
+  constraints.min_size() = {20u, 1u};
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(32u * 4, row_bytes);
+
+  constraints.min_size() = {32u, 1u};
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+  EXPECT_EQ(32u * 4, row_bytes);
+
+  // 17 aligns up to 32, which is still less than min_size.width.
+  constraints.max_size() = {64u, 64u};
+  constraints.min_size() = {33u, 1u};
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+
+  // Overflowing or zero size_alignment.width fails cleanly before checking min_size/max_size.
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 0xFFFFFFE1u, &row_bytes));
+  constraints.size_alignment() = {0u, 1u};
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
+}

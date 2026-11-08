@@ -754,6 +754,17 @@ CheckedNumeric<uint32_t> linear_minimum_row_bytes(
     const fuchsia_sysmem2::ImageFormatConstraints& constraints, CheckedNumeric<uint32_t> width) {
   // Caller must set pixel_format.
   ZX_ASSERT(constraints.pixel_format().has_value());
+
+  // We don't enforce that width is already aligned up by the caller by the time of this call, but
+  // if the caller is a producer, the caller is nonetheless expected to conform to the
+  // size_alignment.width divisibility requirement for any fuchsia.sysmem.ImageFormat2.coded_width
+  // or fuchsia.images2.ImageFormat.size.width values the caller generates.
+  //
+  // The aligned width is what the row bytes are computed for, so it's the aligned width that must
+  // be within min_size and max_size.
+  if (constraints.size_alignment().has_value()) {
+    width = CheckRoundUp(width, CheckedNumeric(constraints.size_alignment()->width()));
+  }
   if (!width.IsValid()) {
     return kInvalidCheckedNumeric32;
   }
@@ -763,14 +774,6 @@ CheckedNumeric<uint32_t> linear_minimum_row_bytes(
       (constraints.max_size().has_value() &&
        width.ValueOrDie() > constraints.max_size()->width())) {
     return kInvalidCheckedNumeric32;
-  }
-
-  // We don't enforce that width is already aligned up by the caller by the time of this call, but
-  // if the caller is a producer, the caller is nonetheless expected to conform to the
-  // size_alignment.width divisibility requirement for any fuchsia.sysmem.ImageFormat2.coded_width
-  // or fuchsia.images2.ImageFormat.size.width values the caller generates.
-  if (constraints.size_alignment().has_value()) {
-    width = CheckRoundUp(width, CheckedNumeric(constraints.size_alignment()->width()));
   }
 
   CheckedNumeric<uint32_t> constraints_min_bytes_per_row =
