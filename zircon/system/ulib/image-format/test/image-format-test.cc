@@ -2636,3 +2636,36 @@ TEST(ImageFormat, ImageConstraintsToFormatZeroWidthFails) {
 
   EXPECT_FALSE(ImageConstraintsToFormat(constraints, 0u, 32u).is_ok());
 }
+
+TEST(ImageFormat, V1ConversionFailure) {
+  sysmem_v1::wire::ImageFormatConstraints constraints = {
+      .pixel_format =
+          {
+              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+              .has_format_modifier = true,
+              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+          },
+      .layers = 2,
+  };
+  uint32_t row_bytes;
+  EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 64u, &row_bytes));
+#if FUCHSIA_API_LEVEL_AT_LEAST(32)
+  EXPECT_FALSE(ImageFormatMinimumRowBytesChecked(constraints, 64u).IsValid());
+#endif
+  EXPECT_FALSE(ImageConstraintsToFormat(constraints, 64u, 32u).is_ok());
+
+  sysmem_v1::wire::ImageFormat2 image_format = {
+      .pixel_format = constraints.pixel_format,
+      .coded_width = 64,
+      .coded_height = 32,
+      .bytes_per_row = 256,
+      .layers = 2,
+  };
+  uint64_t offset;
+  EXPECT_FALSE(ImageFormatPlaneByteOffset(image_format, 0, &offset));
+  EXPECT_FALSE(ImageFormatPlaneRowBytes(image_format, 0, &row_bytes));
+#if FUCHSIA_API_LEVEL_AT_LEAST(32)
+  EXPECT_FALSE(ImageFormatImageSizeChecked(image_format).IsValid());
+#endif
+  ASSERT_DEATH([&] { ImageFormatImageSize(image_format); });
+}

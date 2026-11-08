@@ -1581,7 +1581,12 @@ uint64_t ImageFormatImageSize(const fuchsia_images2::wire::ImageFormat& image_fo
 
 uint64_t ImageFormatImageSize(const fuchsia_sysmem::wire::ImageFormat2& wire_image_format_v1) {
   auto image_format_v1 = fidl::ToNatural(wire_image_format_v1);
-  auto image_format_v2 = sysmem::V2CopyFromV1ImageFormat(image_format_v1).take_value();
+  auto image_format_v2_result = sysmem::V2CopyFromV1ImageFormat(image_format_v1);
+  if (!image_format_v2_result.is_ok()) {
+    // Like an invalid size in the V2 overload; switch to ImageFormatImageSizeChecked instead.
+    ZX_PANIC("V2CopyFromV1ImageFormat() failed");
+  }
+  auto image_format_v2 = image_format_v2_result.take_value();
   return ImageFormatImageSize(image_format_v2);
 }
 
@@ -1833,8 +1838,12 @@ bool ImageFormatMinimumRowBytes(
     const fuchsia_sysmem::wire::ImageFormatConstraints& wire_image_format_constraints_v1,
     uint32_t width, uint32_t* minimum_row_bytes_out) {
   auto image_format_constraints_v1 = fidl::ToNatural(wire_image_format_constraints_v1);
-  auto image_format_constraints_v2 =
-      sysmem::V2CopyFromV1ImageFormatConstraints(image_format_constraints_v1).take_value();
+  auto image_format_constraints_v2_result =
+      sysmem::V2CopyFromV1ImageFormatConstraints(image_format_constraints_v1);
+  if (!image_format_constraints_v2_result.is_ok()) {
+    return false;
+  }
+  auto image_format_constraints_v2 = image_format_constraints_v2_result.take_value();
   return ImageFormatMinimumRowBytes(image_format_constraints_v2, width, minimum_row_bytes_out);
 }
 
