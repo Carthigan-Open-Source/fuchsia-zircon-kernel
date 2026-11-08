@@ -2794,3 +2794,19 @@ TEST(ImageFormat, AfbcMinimumRowBytesAppliesRowConstraints) {
   constraints.max_size() = {40u, 40u};
   EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
 }
+
+TEST(ImageFormat, PlaneLayoutRequiresSizeWhenUsed) {
+  fuchsia_images2::ImageFormat te_no_size;
+  te_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  te_no_size.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmLinearTe;
+  uint32_t row_bytes;
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(te_no_size, 3, &row_bytes); });
+
+  fuchsia_images2::ImageFormat intel_no_size;
+  intel_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  intel_no_size.pixel_format_modifier() =
+      fuchsia_images2::PixelFormatModifier::kIntelI915YfTiledCcs;
+  intel_no_size.bytes_per_row() = 256u;
+  uint64_t offset;
+  ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(intel_no_size, 3, &offset); });
+}

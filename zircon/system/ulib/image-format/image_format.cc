@@ -422,6 +422,7 @@ class IntelTiledFormats : public ImageFormatSet {
     auto pixel_format_and_modifier = PixelFormatAndModifierFromImageFormat(image_format);
     const auto& tiling_data = GetTilingData(GetTilingTypeForPixelFormat(pixel_format_and_modifier));
     ZX_ASSERT(image_format.bytes_per_row().has_value());
+    ZX_ASSERT(image_format.size().has_value());
     CheckedNumeric<uint32_t> bytes_per_row = image_format.bytes_per_row().value();
 
     const auto& bytes_per_row_per_tile = tiling_data.bytes_per_row_per_tile;
@@ -1101,9 +1102,7 @@ class ArmTELinearFormats : public ImageFormatSet {
       return kLinearFormats.ImageFormatPlaneRowBytes(image_format, plane);
     }
     if (plane == kTransactionEliminationPlane) {
-      if (!image_format.size().has_value()) {
-        return kInvalidCheckedNumeric32;
-      }
+      ZX_ASSERT(image_format.size().has_value());
       return arm_transaction_elimination_row_size(image_format.size()->width());
     }
     return kInvalidCheckedNumeric32;
