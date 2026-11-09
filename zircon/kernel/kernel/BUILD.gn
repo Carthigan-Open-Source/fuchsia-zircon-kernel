@@ -35,7 +35,6 @@ source_set("kernel") {
     "scheduler_state.cc",
     "scheduler_state_ffi.cc",
     "stats_ffi.cc",
-    "task_runtime_stats.cc",
     "thread.cc",
     "thread_ffi.cc",
     "timer.cc",

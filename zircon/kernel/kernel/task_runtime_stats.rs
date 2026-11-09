@@ -1,4 +1,6 @@
 // Copyright 2020 The Fuchsia Authors
+// Copyright 2021 The Fuchsia Authors
+// Copyright (c) 2008-2015 Travis Geiselbrecht
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
@@ -16,18 +18,22 @@
 //! locked snapshot of the runtime stats with an affordance to compensate for unaccounted
 //! run-time/queue-time when a thread is in a runnable state (i.e. ready or running).
 
-use super::scheduler_state::ThreadStateKind;
-use crate::platform_rs::timer::timer_get_ticks_to_time_ratio;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::ops;
+
+use affine::{Ratio, Round};
 use object_constants_rs as object_constants;
 use zx_types::{zx_duration_mono_ticks_t, zx_info_task_runtime_t, zx_instant_mono_ticks_t};
+
+use super::scheduler_state::ThreadStateKind;
+use crate::platform_rs::timer::timer_get_ticks_to_time_ratio;
 
 /// Runtime stats of a thread, process, or job.
 ///
 /// Not safe for concurrent use by multiple threads.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TaskRuntimeStats {
     /// The total duration (in ticks) spent running on a CPU.
     pub cpu_ticks: zx_duration_mono_ticks_t,
@@ -42,14 +48,13 @@ pub struct TaskRuntimeStats {
     pub lock_contention_ticks: zx_duration_mono_ticks_t,
 }
 
-zr::static_assert!(size_of::<TaskRuntimeStats>() == 32);
-zr::static_assert!(align_of::<TaskRuntimeStats>() == 8);
+zr::static_assert_size_and_align!(TaskRuntimeStats, 32, 8);
 zr::static_assert!(offset_of!(TaskRuntimeStats, cpu_ticks) == 0);
 zr::static_assert!(offset_of!(TaskRuntimeStats, queue_ticks) == 8);
 zr::static_assert!(offset_of!(TaskRuntimeStats, page_fault_ticks) == 16);
 zr::static_assert!(offset_of!(TaskRuntimeStats, lock_contention_ticks) == 24);
 
-impl core::ops::AddAssign<&TaskRuntimeStats> for TaskRuntimeStats {
+impl ops::AddAssign<&TaskRuntimeStats> for TaskRuntimeStats {
     /// Adds another `TaskRuntimeStats` to this one, saturating each tick count at
     /// `ZX_TIME_INFINITE` / `ZX_TIME_INFINITE_PAST` on overflow (`zx_ticks_add_ticks`).
     fn add_assign(&mut self, other: &TaskRuntimeStats) {
@@ -61,22 +66,43 @@ impl core::ops::AddAssign<&TaskRuntimeStats> for TaskRuntimeStats {
     }
 }
 
-impl core::ops::AddAssign<TaskRuntimeStats> for TaskRuntimeStats {
+impl ops::AddAssign<TaskRuntimeStats> for TaskRuntimeStats {
     fn add_assign(&mut self, other: TaskRuntimeStats) {
         *self += &other;
     }
 }
 
-/// Conversion to `zx_info_task_runtime_t`, scaling each tick count to nanoseconds.
+/// Conversion to [`zx_info_task_runtime_t`], scaling each tick count to nanoseconds.
 impl From<TaskRuntimeStats> for zx_info_task_runtime_t {
+    #[inline]
     fn from(stats: TaskRuntimeStats) -> Self {
-        let ticks_to_time = timer_get_ticks_to_time_ratio();
-        zx_info_task_runtime_t {
-            cpu_time: ticks_to_time * stats.cpu_ticks,
-            queue_time: ticks_to_time * stats.queue_ticks,
-            page_fault_time: ticks_to_time * stats.page_fault_ticks,
-            lock_contention_time: ticks_to_time * stats.lock_contention_ticks,
+        let ticks_to_time: Ratio = timer_get_ticks_to_time_ratio();
+        Self {
+            cpu_time: ticks_to_time.scale::<{ Round::DOWN }>(stats.cpu_ticks),
+            queue_time: ticks_to_time.scale::<{ Round::DOWN }>(stats.queue_ticks),
+            page_fault_time: ticks_to_time.scale::<{ Round::DOWN }>(stats.page_fault_ticks),
+            lock_contention_time: ticks_to_time
+                .scale::<{ Round::DOWN }>(stats.lock_contention_ticks),
         }
+    }
+}
+
+/// Converts `stats` into a `zx_info_task_runtime_t` written to `out`.
+///
+/// # Safety
+///
+/// `stats` must be a valid reference, and `out` must point to valid writable storage for a
+/// `zx_info_task_runtime_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_task_runtime_stats_to_info(
+    stats: &TaskRuntimeStats,
+    out: *mut zx_info_task_runtime_t,
+) {
+    let info = zx_info_task_runtime_t::from(*stats);
+    // SAFETY: Caller guarantees `out` points to valid writable storage for a
+    // `zx_info_task_runtime_t`.
+    unsafe {
+        out.write(info);
     }
 }
 

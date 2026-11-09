@@ -11,6 +11,7 @@
 #include <lib/kconcurrent/copy.h>
 #include <lib/kconcurrent/seqlock.h>
 #include <lib/relaxed_atomic.h>
+#include <stddef.h>
 #include <zircon/syscalls/object.h>
 #include <zircon/time.h>
 
@@ -34,6 +35,12 @@
 // compensate for unaccounted run-time/queue-time when a thread is in a runnable
 // state (i.e. ready or running).
 //
+
+struct TaskRuntimeStats;
+
+extern "C" {
+void rust_task_runtime_stats_to_info(const TaskRuntimeStats* stats, zx_info_task_runtime_t* out);
+}
 
 // Runtime stats of a thread, process, or job.
 //
@@ -61,8 +68,17 @@ struct TaskRuntimeStats {
   }
 
   // Conversion to zx_info_task_runtime_t.
-  operator zx_info_task_runtime_t() const;
+  operator zx_info_task_runtime_t() const {
+    zx_info_task_runtime_t info;
+    rust_task_runtime_stats_to_info(this, &info);
+    return info;
+  }
 };
+static_assert(sizeof(TaskRuntimeStats) == 32 && alignof(TaskRuntimeStats) == 8);
+static_assert(offsetof(TaskRuntimeStats, cpu_ticks) == 0);
+static_assert(offsetof(TaskRuntimeStats, queue_ticks) == 8);
+static_assert(offsetof(TaskRuntimeStats, page_fault_ticks) == 16);
+static_assert(offsetof(TaskRuntimeStats, lock_contention_ticks) == 24);
 
 namespace task_runtime_stats::internal {
 
