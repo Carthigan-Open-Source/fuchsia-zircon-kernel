@@ -19,9 +19,6 @@
 #include <ktl/enforce.h>
 
 void PhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
-  // Apply any relocations required to ourself.
-  ApplyRelocations();
-
   ArchSetUpCpu();
 
   UartDriver& uart = SetUartDriver(uart::qemu::kConfig);

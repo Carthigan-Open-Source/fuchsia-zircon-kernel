@@ -59,13 +59,6 @@ extern "C" [[noreturn]] void PhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD
 // image, i.e. the load image plus the reserve_memory_size (bss).
 extern "C" __LOCAL ktl::byte PHYS_LOAD_ADDRESS[], _end[];
 
-// Apply any relocations to our binary.
-//
-// Phys binaries are position-independent, so this is required to ensure
-// pointers in data sections, vtables, etc. are updated to their correct
-// locations when loaded somewhere other than the link-time address.
-void ApplyRelocations();
-
 // Read the boot loader data to initialize memory for "allocation.h" APIs.
 // The argument is the pointer to the ZBI, Multiboot info, Device Tree, etc.
 // depending on the particular phys environment.  This panics if no memory is

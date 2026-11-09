@@ -22,7 +22,6 @@
 #include <lib/zbitl/view.h>
 
 #include <ktl/bit.h>
-#include <ktl/concepts.h>
 #include <ktl/memory.h>
 #include <ktl/new.h>
 #include <ktl/optional.h>
@@ -188,15 +187,7 @@ class BootShimHelper {
   // After calling the constructor, memory is fully initialized and `gDevicetreeBoot` is
   // initialized.
   explicit BootShimHelper(const char* shim_name, void* boot_payload)
-      : BootShimHelper(shim_name, boot_payload, [] {}) {}
-
-  // Same as above, but allows injecting custom code to execute before `InitMemory` or `ArchSetup`.
-  explicit BootShimHelper(const char* shim_name, void* boot_payload,
-                          ktl::invocable<> auto&& after_relocs_cb)
-      : symbolize_((
-            // Must happen before initializing the symbolize object.
-            ApplyRelocations(), after_relocs_cb(), shim_name)),
-        shim_(shim_name, [this, boot_payload]() {
+      : symbolize_(shim_name), shim_(shim_name, [this, boot_payload]() {
           ArchSetUpCpu();
           // Will initialize `gDevicetreeBoot`.
           InitMemory(boot_payload, {}, maybe_aspace_.Get());

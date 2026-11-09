@@ -33,7 +33,6 @@
 
 void PhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   ArchSetUpCpu();
-  ApplyRelocations();
 
   // For testing purposes, we explicitly initialize the uart from the
   // devicetree before anything. There is no harm in reinitializing the

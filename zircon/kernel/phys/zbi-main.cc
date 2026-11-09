@@ -18,9 +18,6 @@
 #include <ktl/enforce.h>
 
 void PhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
-  // Apply any relocations required to ourself.
-  ApplyRelocations();
-
   // Perform any architecture-specific set-up dependent on machine state.
   ArchSetUpCpu();
 

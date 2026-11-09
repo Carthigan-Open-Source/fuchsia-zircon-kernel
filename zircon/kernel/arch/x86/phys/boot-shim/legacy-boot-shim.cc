@@ -59,8 +59,6 @@ uart::all::Config<> UartFromZbi(LegacyBootShim::InputZbi zbi,
 }  // namespace
 
 void PhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
-  ApplyRelocations();
-
   Symbolize symbolize(kLegacyShimName);
 
   // This also fills in gLegacyBoot.
