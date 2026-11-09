@@ -98,7 +98,7 @@ kernel_bindgen_crate("handoff-rs") {
     "ZirconAbiSpec::Stack",
   ]
   type_blocklist = [
-    "stdbind::optional",  # Ready-made bindings swapped in instead
+    "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
   ]
 
   # This is a ktl::string_view that only physboot uses.
