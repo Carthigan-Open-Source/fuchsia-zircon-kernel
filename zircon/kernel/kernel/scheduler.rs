@@ -3300,6 +3300,15 @@ pub struct Scheduler {
     _cpp_fields: core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; CPP_SCHEDULER_TAIL_BYTES]>>,
 }
 
+impl Scheduler {
+    /// Offset of the C++ `Scheduler::queue_lock_` within [`Scheduler`].
+    ///
+    /// `queue_lock_` is the first C++ field after `rust_state_` (asserted by C++
+    /// `Scheduler::AssertLayout`).
+    // TODO(https://fxbug.dev/581980797): goes away with the cross-language layout asserts.
+    pub const QUEUE_LOCK_OFFSET: usize = core::mem::size_of::<RustSchedulerState>();
+}
+
 // Affine layout assertions
 zr::static_assert!(core::mem::size_of::<Affine>() == 24);
 zr::static_assert!(core::mem::align_of::<Affine>() == 8);

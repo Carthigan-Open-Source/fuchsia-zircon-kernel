@@ -84,6 +84,14 @@ pub struct PerCpu {
     /// state for runtime lock validation when in irq context
     #[pin]
     pub lock_state: ThreadLockState,
+    /// ZST that starts a new cache line for the chain-lock fields below, mirroring
+    /// `__CPU_ALIGN` on C++ `percpu::active_cl_transaction`.
+    ///
+    /// `active_cl_transaction` and `chain_lock_conflict_id` are written by this CPU on every
+    /// chain-lock transaction, while other CPUs take `scheduler.queue_lock_` and touch the rest
+    /// of `scheduler` under it. Keep none of `scheduler` on a line with them.
+    // TODO(https://fxbug.dev/581980797): replace with a padded type once PerCpu is Rust-owned.
+    _cl_align: crate::arch_rs::CpuAlignMarker,
     /// The state of the currently active chain-lock transaction if any, null
     /// otherwise.
     // Safety invariant: Either null or points to a live, stack-pinned `ChainLockTransaction`
@@ -230,6 +238,16 @@ zr::static_assert!(
     offset_of!(PerCpu, chain_lock_conflict_id)
         == offset_of!(bindings::percpu, chain_lock_conflict_id)
 );
+// Other CPUs take `scheduler.queue_lock_` to wake threads onto this CPU and to steal work from it,
+// while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
+// transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
+// CPU. A change that moved `queue_lock_` onto that line cost FutexWakeOne 15% on x64. C++
+// `percpu::AssertLayout` checks the same thing, including the full extent of `queue_lock_`.
+const QUEUE_LOCK_LINE: usize =
+    (offset_of!(PerCpu, scheduler) + Scheduler::QUEUE_LOCK_OFFSET) / MAX_CACHE_LINE;
+zr::static_assert!(offset_of!(PerCpu, active_cl_transaction) % MAX_CACHE_LINE == 0);
+zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE);
+zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE);
 zr::static_assert!(offset_of!(PerCpu, gstats) == offset_of!(bindings::percpu, gstats));
 zr::static_assert!(offset_of!(PerCpu, stats) == offset_of!(bindings::percpu, stats));
 zr::static_assert!(
@@ -313,6 +331,7 @@ impl PerCpu {
             scheduler <- Scheduler::init(),
             #[cfg(with_lock_dep)]
             lock_state <- ThreadLockState::init(),
+            _cl_align: crate::arch_rs::CpuAlignMarker,
             active_cl_transaction: AtomicPtr::new(core::ptr::null_mut()),
             chain_lock_conflict_id: AtomicU64::new(1),
             gstats: GuestStats::new(),

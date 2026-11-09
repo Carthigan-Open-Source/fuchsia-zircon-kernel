@@ -21,6 +21,8 @@
 #include <kernel/timer.h>
 #include <ktl/atomic.h>
 #include <ktl/forward.h>
+#include <ktl/type_traits.h>
+#include <ktl/utility.h>
 #include <lockdep/thread_lock_state.h>
 #include <vm/page_state.h>
 
@@ -64,7 +66,12 @@ struct percpu {
 
   // The state of the currently active chain-lock transaction if any, nullptr
   // otherwise.
-  ChainLockTransaction* active_cl_transaction{nullptr};
+  //
+  // This field and chain_lock_conflict_id are written by this CPU on every
+  // chain-lock transaction, while other CPUs take scheduler.queue_lock_ and
+  // touch the rest of |scheduler| under it.  Start a new cache line here so
+  // that none of |scheduler| shares a line with them.  See AssertLayout.
+  __CPU_ALIGN ChainLockTransaction* active_cl_transaction{nullptr};
 
   // The chainlock conflict ID generator for this CPU.  This field is used by
   // threads to know when to retry a ChainLockTransaction when a conflict is
@@ -159,6 +166,29 @@ struct percpu {
     for (cpu_num_t cpu_num = 0; cpu_num < processor_count(); ++cpu_num) {
       ktl::forward<Func>(func)(cpu_num, &Get(cpu_num));
     }
+  }
+
+ private:
+  // Other CPUs take scheduler.queue_lock_ to wake threads onto this CPU and to
+  // steal work from it, while this CPU writes active_cl_transaction and
+  // chain_lock_conflict_id on every chain-lock transaction.  If they share a
+  // cache line, every cross-CPU wake bounces that line away from this CPU.  A
+  // change that moved queue_lock_ onto that line cost FutexWakeOne 15% on x64.
+  //
+  // queue_lock_ is the first field after rust_state_ (asserted by
+  // Scheduler::AssertLayout), so its offset is sizeof(RustSchedulerState), as
+  // for Rust's Scheduler::QUEUE_LOCK_OFFSET.
+  static void AssertLayout() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    using QueueLock = ktl::decay_t<decltype(ktl::declval<const Scheduler&>().queue_lock_cap())>;
+    constexpr size_t kQueueLockOffset =
+        offsetof(percpu, scheduler) + sizeof(Scheduler::RustSchedulerState);
+    constexpr size_t kQueueLockLastLine =
+        (kQueueLockOffset + sizeof(QueueLock) - 1) / MAX_CACHE_LINE;
+    static_assert(kQueueLockLastLine < offsetof(percpu, active_cl_transaction) / MAX_CACHE_LINE);
+    static_assert(kQueueLockLastLine < offsetof(percpu, chain_lock_conflict_id) / MAX_CACHE_LINE);
+#pragma clang diagnostic pop
   }
 } __CPU_ALIGN;
 
