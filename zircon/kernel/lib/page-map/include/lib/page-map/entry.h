@@ -9,7 +9,6 @@
 
 #include <lib/fit/defer.h>
 #include <lib/object_cache.h>
-#include <lib/user_copy/internal.h>
 #include <lib/zx/result.h>
 #include <stdio.h>
 #include <trace.h>
