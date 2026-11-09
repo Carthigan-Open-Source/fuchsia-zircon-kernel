@@ -17,8 +17,8 @@ if (current_toolchain != default_toolchain) {
       "..:turducken",
       "//sdk/lib/zbi-format:internal",
       "//src/lib/zbitl",
-      "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys/lib/boot-shim",
+      "//zircon/kernel/phys/runtime",
     ]
   }
 

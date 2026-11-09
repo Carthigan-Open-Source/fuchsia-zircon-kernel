@@ -13,7 +13,7 @@
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/log/log.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>
 

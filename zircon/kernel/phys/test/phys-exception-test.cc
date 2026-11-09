@@ -8,7 +8,7 @@
 #include <zircon/assert.h>
 
 #include <phys/runtime/exception.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #ifdef __aarch64__
 #include <lib/arch/arm64/system.h>

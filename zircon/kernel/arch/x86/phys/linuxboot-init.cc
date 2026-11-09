@@ -13,7 +13,7 @@
 #include <ktl/span.h>
 #include <phys/address-space.h>
 #include <phys/runtime/main.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #include "legacy-boot.h"
 #include "linuxboot.h"

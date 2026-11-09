@@ -12,8 +12,8 @@
 
 #include <phys/runtime/main.h>
 #include <phys/runtime/stack.h>
+#include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
-#include <phys/symbolize.h>
 
 namespace {
 

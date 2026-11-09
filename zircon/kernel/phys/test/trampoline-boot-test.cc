@@ -31,7 +31,7 @@
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/new.h>
 #include <phys/runtime/main.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 #include <pretty/cpp/sizes.h>
 
 #include "turducken.h"

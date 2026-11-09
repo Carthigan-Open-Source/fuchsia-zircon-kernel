@@ -13,7 +13,7 @@
 
 #include <ktl/iterator.h>
 #include <ktl/string_view.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #include "turducken.h"
 

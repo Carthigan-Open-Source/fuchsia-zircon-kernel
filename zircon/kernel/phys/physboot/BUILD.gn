@@ -31,7 +31,6 @@ zbi_executable("physboot") {
     "..:allocation",
     "..:elf-image",
     "..:stdout",
-    "..:symbolize",
     "../boot-zbi",
     "../handoff",
     "../handoff-prep",

@@ -9,7 +9,7 @@
 
 #include <phys/address-space.h>
 #include <phys/allocation.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #include "legacy-boot.h"
 #include "test-main.h"

@@ -26,8 +26,8 @@
 #include <phys/address-space.h>
 #include <phys/allocation.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
-#include <phys/symbolize.h>
 #include <phys/uart/driver.h>
 #include <pretty/sizes.h>
 

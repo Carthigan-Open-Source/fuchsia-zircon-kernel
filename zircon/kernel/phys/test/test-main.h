@@ -11,7 +11,7 @@
 
 #include <ktl/variant.h>
 #include <phys/runtime/main.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 class AddressSpace;
 

@@ -33,9 +33,8 @@ static_library("kernel-package") {
 
   sources = [ "kernel-package.cc" ]
   deps = [
-    "..:symbolize",
     "..:zbitl-allocation",
-    "../runtime:headers",
+    "../runtime",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
     "//zircon/system/ulib/pretty",

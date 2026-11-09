@@ -13,7 +13,7 @@
 #include <phys/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/main.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 // This is a trivial "no-op" ZBI-to-ZBI boot shim.  It simply treats the data
 // ZBI as a whole bootable ZBI and boots it using the modern ZBI booting

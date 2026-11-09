@@ -12,7 +12,7 @@
 #include <arch/code-patches/case-id.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/arm64/info.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 
 #include "../smccc.h"
 

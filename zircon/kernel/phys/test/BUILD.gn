@@ -103,8 +103,7 @@ source_set("test-main") {
   public = [ "test-main.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
-    "..:symbolize",
-    "../runtime:headers",
+    "../runtime",
     "//zircon/kernel/lib/arch:headers",
   ]
 }
@@ -297,8 +296,8 @@ source_set("turducken") {
   public_configs = [ ":includes" ]
   public_deps = [
     "..:allocation",
-    "..:symbolize",
     "../boot-zbi",
+    "../runtime",
     "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/arch",

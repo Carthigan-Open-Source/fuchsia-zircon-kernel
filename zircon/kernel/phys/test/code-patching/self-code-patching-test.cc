@@ -17,7 +17,7 @@
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
 #include <phys/address-space.h>
-#include <phys/symbolize.h>
+#include <phys/runtime/symbolize.h>
 #include <phys/zbitl-allocation.h>
 
 #include "../test-main.h"

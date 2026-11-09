@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_SYMBOLIZE_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_SYMBOLIZE_H_
+#ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_
+#define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_
 
 #include <lib/arch/backtrace.h>
 #include <lib/elfldltl/note.h>
@@ -160,4 +160,4 @@ class Symbolize {
   bool context_done_ = false;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_SYMBOLIZE_H_
+#endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_

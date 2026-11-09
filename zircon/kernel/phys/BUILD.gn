@@ -128,53 +128,10 @@ if (toolchain_environment == "kernel.phys" ||
     linker_flags = [ "-defsym=PHYS_LOAD_ADDRESS=0" ]
   }
 
-  static_library("symbolize") {
-    public = [ "include/phys/symbolize.h" ]
-
-    complete_static_lib = true
-
-    sources = [
-      "panic.cc",
-      "symbolize.cc",
-    ]
-
-    deps = [
-      ":boot-options",
-      ":elf-image",
-      ":stdout",
-      "runtime",
-      "//src/lib/elfldltl",
-      "//src/lib/symbolizer-markup",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-      "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/pretty",
-    ]
-
-    public_deps = [
-      # "symbolize.h" has #include <phys/runtime/main.h>.
-      # "symbolize.h" has #include <phys/runtime/stack.h>.
-      "runtime:headers",
-
-      # <phys/symbolize.h> has #include <lib/symbolizer-markup/writer.h>.
-      "//src/lib/symbolizer-markup",
-
-      # <phys/symbolize.h> has #include <lib/elfldltl/note.h>
-      "//src/lib/elfldltl",
-    ]
-
-    public_configs = [ ":includes" ]
-  }
-
   # This is used implicitly by phys_executable() targets,
   # including zbi_executable() targets.
   group("phys_executable.deps") {
-    deps = [
-      ":symbolize",
-      "//zircon/kernel/phys/runtime",
-    ]
+    deps = [ "//zircon/kernel/phys/runtime" ]
   }
 
   # This is used implicitly by zbi_executable() targets.
@@ -394,8 +351,7 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":address-space",
       ":allocation-init",
-      ":symbolize",
-      "runtime:headers",
+      "runtime",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",

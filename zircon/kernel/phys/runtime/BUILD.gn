@@ -18,6 +18,7 @@ library_headers("headers") {
     "phys/runtime/info.h",
     "phys/runtime/main.h",
     "phys/runtime/stack.h",
+    "phys/runtime/symbolize.h",
   ]
   if (zircon_cpu == "arm64") {
     headers += [ "phys/runtime/arm64/smccc.h" ]
@@ -29,6 +30,7 @@ library_headers("headers") {
     # <phys/runtime/main.h> has #include <lib/arch/ticks.h>
     # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>
     # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>
+    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>
     "//zircon/kernel/lib/arch:headers",
 
     # <phys/runtime/early-boot.h> has #include <lib/zbitl/view.h>
@@ -36,6 +38,12 @@ library_headers("headers") {
 
     # <phys/runtime/main.h> has #include <lib/memalloc/range.h>
     "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <phys/runtime/symbolize.h> has #include <lib/elfldltl/note.h>
+    "//src/lib/elfldltl",
+
+    # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>
+    "//src/lib/symbolizer-markup:headers",
   ]
 
   if (is_kernel) {
@@ -43,7 +51,11 @@ library_headers("headers") {
       # <phys/runtime/early-boot.h> has #include <ktl/*.h>
       # <phys/runtime/main.h> has #include <ktl/*.h>
       # <phys/runtime/stack.h> has #include <ktl/*.h>
+      # <phys/runtime/symbolize.h> has #include <ktl/*.h>
       "//zircon/kernel/lib/ktl:headers",
+
+      # <phys/runtime/symbolize.h> has #include <stdio.h>
+      "//zircon/kernel/lib/libc:headers",
     ]
   }
 }
@@ -58,8 +70,10 @@ if (toolchain_environment == "kernel.phys") {
       "$zircon_cpu/reset.cc",
       "$zircon_cpu/start.S",
       "exception.cc",
+      "panic.cc",
       "self-relocation.cc",
       "stack.cc",
+      "symbolize.cc",
     ]
 
     deps = [
@@ -67,8 +81,14 @@ if (toolchain_environment == "kernel.phys") {
       "//src/lib/elfldltl",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
+      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys:boot-options",
+      "//zircon/kernel/phys:elf-image",
+      "//zircon/kernel/phys:stdout",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/pretty",
     ]
 
     if (zircon_cpu == "arm64") {
@@ -82,7 +102,6 @@ if (toolchain_environment == "kernel.phys") {
       ]
       deps += [
         ":arm64-info-asm",
-        "//zircon/kernel/lib/boot-options",
         "//zircon/system/ulib/zircon-internal",
       ]
     } else if (zircon_cpu == "riscv64") {
