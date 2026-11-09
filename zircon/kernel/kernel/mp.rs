@@ -311,9 +311,9 @@ fn initialize_mp_state(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(mp_early_init, initialize_mp_state, init::LK_INIT_LEVEL_EARLIEST);
 
-/// Converts a CPU ID to a CPU bitmask.
+/// Converts a CPU ID to a CPU bitmask, or 0 if `cpu` is not a valid CPU number.
 pub const fn cpu_num_to_mask(cpu: cpu_num_t) -> cpu_mask_t {
-    if cpu < cpu_mask_t::BITS { 1 << cpu } else { 0 }
+    super::types::cpu_num_to_mask(cpu)
 }
 
 /// Tracks if a CPU is online and initialized.
@@ -428,6 +428,9 @@ pub fn init() {}
 
 /// Trigger reschedules on other CPUs. Used mostly by inner threading
 /// and scheduler logic.
+// Out of line: inlining into `Scheduler::reschedule_common` and `Scheduler::reschedule_mask`
+// causes register spills on x64.
+#[inline(never)]
 pub fn reschedule(mut mask: cpu_mask_t, _flags: u32) {
     debug_assert!(ints_disabled());
 
@@ -950,7 +953,9 @@ pub unsafe fn mbx_reschedule_irq() {
     stats::inc_reschedule_ipis();
 
     if scheduler::peek_is_active(cpu) {
-        thread::preempt_set_pending();
+        // Reusing `cpu` instead of reloading the current CPU number lets the compiler share
+        // `1 << cpu` with `peek_is_active`.
+        thread::preempt_set_pending_mask(cpu_num_to_mask(cpu));
     }
 }
 
