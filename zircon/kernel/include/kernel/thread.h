@@ -1246,6 +1246,19 @@ struct Thread : public ChainLockable {
   // Common implementation of Suspend and Kill.
   zx_status_t SuspendOrKillInternal(SuspendOrKillOp op) TA_EXCL(chainlock_transaction_token);
 
+  // The outcome of a successful call to DetachInternal.
+  enum class DetachResult : bool {
+    // The thread has been flagged as detached, and will release its memory
+    // once execution is done.
+    Detached,
+    // The thread had already exited, so it has been joined and its memory has
+    // been released.  The caller must not touch the thread again.
+    Joined,
+  };
+
+  // Common implementation of Detach and DetachAndResume.
+  zx::result<DetachResult> DetachInternal() TA_EXCL(chainlock_transaction_token);
+
   // Returns true if it decides to kill the thread, which must be the
   // current thread. The thread_lock must be held when calling this
   // function.

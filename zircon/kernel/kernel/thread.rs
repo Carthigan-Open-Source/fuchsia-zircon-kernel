@@ -2987,6 +2987,9 @@ impl ThreadPtr {
 
     /// Detaches and resumes a newly created thread (`Thread::DetachAndResume`).
     ///
+    /// If the thread has already exited, it is joined and freed by the detach and is not
+    /// resumed.
+    ///
     /// # Safety
     ///
     /// The caller must ensure that the thread has not been joined, detached, or destroyed, and
@@ -5460,6 +5463,56 @@ mod tests {
         // SAFETY: The thread is joined exactly once.
         let retcode = unsafe { thread.join(InstantMono::INFINITE) };
         expect_eq!(retcode.unwrap_or(ZX_ERR_BAD_STATE), 42);
+    }
+
+    /// Creates and resumes a thread running `double_entry`, then waits until it has exited.
+    ///
+    /// The thread is neither joined nor detached, so it stays in `THREAD_DEATH` and keeps its
+    /// memory until the caller joins or detaches it.
+    fn create_exited_thread() -> Option<super::ThreadPtr> {
+        // SAFETY: `double_entry` only uses the value of `arg`.
+        let thread = unsafe {
+            super::create(
+                c"thread_rust_exited".as_ptr(),
+                double_entry,
+                core::ptr::without_provenance_mut(21),
+            )
+        }
+        .ok()?;
+        // SAFETY: The thread has not been joined or destroyed.
+        unsafe { thread.resume() };
+        wait_for_cond(|| {
+            // SAFETY: The thread has been neither joined nor detached, so its `Thread` is alive.
+            let t: &super::Thread = unsafe { &*thread.as_ptr() };
+            single_chain_lock_guard_owned!(
+                scope,
+                t,
+                IRQ_SAVE_OPTION,
+                clt_tag!("create_exited_thread")
+            );
+            scope.proof().state() == ThreadStateKind::Death
+        });
+        Some(thread)
+    }
+
+    /// Verifies that `Thread::Detach` joins and frees a thread that has already exited.
+    #[test]
+    fn test_thread_detach_exited() {
+        let thread = create_exited_thread();
+        assert_true!(thread.is_some(), "failed to create the thread");
+        let thread = thread.expect("checked above");
+        // SAFETY: The thread has been neither joined nor detached, and `thread` is not used again.
+        expect_true!(unsafe { thread.detach() }.is_ok());
+    }
+
+    /// Verifies that `Thread::DetachAndResume` frees an exited thread without resuming it.
+    #[test]
+    fn test_thread_detach_and_resume_exited() {
+        let thread = create_exited_thread();
+        assert_true!(thread.is_some(), "failed to create the thread");
+        let thread = thread.expect("checked above");
+        // SAFETY: The thread has been neither joined nor detached, and `thread` is not used again.
+        expect_true!(unsafe { thread.detach_and_resume() }.is_ok());
     }
 
     /// Verifies that a joiner blocked in `TaskState::join` is woken with the target's retcode.

@@ -352,6 +352,11 @@ Thread* Thread::CreateEtc(Thread* t, ktl::string_view name, thread_start_routine
     }
   }
 
+  // save whether or not we need to free the thread struct and/or stack. This
+  // must happen before anything below can fail, so that free_thread_resources
+  // frees a heap-allocated thread struct on the error path.
+  t->flags_.store(flags, ktl::memory_order_relaxed);
+
   {
     // Do not hold the thread's lock while we initialize it.  We are going to
     // perform some operations (like dynamic memory allocation) which will
@@ -389,9 +394,6 @@ Thread* Thread::CreateEtc(Thread* t, ktl::string_view name, thread_start_routine
       free_thread_resources(t);
       return nullptr;
     }
-
-    // save whether or not we need to free the thread struct and/or stack
-    t->flags_.store(flags, ktl::memory_order_relaxed);
 
     if (likely(alt_trampoline == nullptr)) {
       alt_trampoline = &rust_thread_trampoline;
@@ -493,11 +495,16 @@ void Thread::Resume() {
 }
 
 zx_status_t Thread::DetachAndResume() {
-  zx_status_t status = Detach();
-  if (status != ZX_OK) {
-    return status;
+  zx::result<DetachResult> result = DetachInternal();
+  if (result.is_error()) {
+    return result.status_value();
   }
-  Resume();
+  // If the thread had already exited, then DetachInternal has joined it and
+  // released its memory.  Resuming a dead thread is a no-op anyway, so skip the
+  // Resume rather than touch the freed thread.
+  if (*result == DetachResult::Detached) {
+    Resume();
+  }
   return ZX_OK;
 }
 
@@ -809,7 +816,9 @@ zx_status_t Thread::Join(int* out_retcode, zx_instant_mono_t deadline) {
   return ZX_OK;
 }
 
-zx_status_t Thread::Detach() {
+zx_status_t Thread::Detach() { return DetachInternal().status_value(); }
+
+zx::result<Thread::DetachResult> Thread::DetachInternal() {
   canary_.Assert();
 
   enum class JoinThread : bool {
@@ -853,9 +862,12 @@ zx_status_t Thread::Detach() {
     //
     // This Thread::Join cannot be moved inside do_transaction, as it creates its own
     // ChainLockTransaction, and nested transactions are not allowed.
-    return Join(nullptr, 0);
+    if (zx_status_t status = Join(nullptr, 0); status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(DetachResult::Joined);
   }
-  return ZX_OK;
+  return zx::ok(DetachResult::Detached);
 }
 
 // called back in the DPC worker thread to free the stack and/or the thread structure
