@@ -13,9 +13,8 @@
 
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
-    CONTROL_INTERFACE_ARM_WFI, CONTROL_INTERFACE_CPU_DRIVER,
-    K_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState, PowerDomainConfigFfi,
-    PowerRebootFlags, ProcessorPowerLevelFfi, pdev_register_power,
+    ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState,
+    PowerDomainConfig, PowerLevelConfig, PowerRebootFlags, pdev_register_power,
     power_management_boot_boost_enabled, power_management_register_domains,
     power_management_rppm_enabled, power_management_set_rate_limits,
 };
@@ -346,9 +345,7 @@ pub extern "C" fn iris_power_init_early() {
 fn allocate_and_populate_from_domain_opps(
     domain_index: usize,
     domain: &zbi::CpuEnergyModelDomain,
-    wfi_name: *const core::ffi::c_char,
-    opp_name: *const core::ffi::c_char,
-) -> Option<Box<[ProcessorPowerLevelFfi]>> {
+) -> Option<Box<[PowerLevelConfig<'static>]>> {
     let floor_opp = DOMAIN_INFOS.get(domain_index).map(|info| info.floor_opp).unwrap_or(u64::MAX);
 
     let num_opps = (domain.opp_count as usize)
@@ -385,16 +382,16 @@ fn allocate_and_populate_from_domain_opps(
     // Allocate directly on the kernel heap rather than maintaining a transient stack array.
     let total_level_count = 1 + valid_opp_count;
     let mut uninit =
-        Box::<[ProcessorPowerLevelFfi]>::try_new_uninit_slice(total_level_count).ok()?;
+        Box::<[PowerLevelConfig<'static>]>::try_new_uninit_slice(total_level_count).ok()?;
 
     // Populate WFI idle level at index 0.
-    uninit[0].write(ProcessorPowerLevelFfi {
-        options: K_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+    uninit[0].write(PowerLevelConfig {
+        options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
         processing_rate: 0,
         power_coefficient_nw: 100_000,
-        control_interface: CONTROL_INTERFACE_ARM_WFI,
+        control_interface: ControlInterface::ArmWfi,
         control_argument: 0,
-        diagnostic_name: wfi_name,
+        diagnostic_name: "WFI",
     });
 
     if !sorted_opps_slice.is_empty() {
@@ -422,13 +419,13 @@ fn allocate_and_populate_from_domain_opps(
                 (rate * 200_000) + 10_000_000
             };
 
-            uninit[write_idx].write(ProcessorPowerLevelFfi {
+            uninit[write_idx].write(PowerLevelConfig {
                 options: 0,
                 processing_rate: rate,
                 power_coefficient_nw: power_nw,
-                control_interface: CONTROL_INTERFACE_CPU_DRIVER,
+                control_interface: ControlInterface::CpuDriver,
                 control_argument: control_arg,
-                diagnostic_name: opp_name,
+                diagnostic_name: "OPP",
             });
             write_idx += 1;
         }
@@ -475,72 +472,38 @@ pub unsafe extern "C" fn iris_power_init(
 
     dprintf!(INFO, "POWER: initializing iris power domains from ZBI energy model payload\n");
 
-    let wfi_name = c"WFI".as_ptr();
-    let opp_name = c"OPP".as_ptr();
-
     // Allocate power level descriptors on the kernel heap using `kalloc::Box` rather than on the
     // kernel stack. The combined 4 domains have ~97 total levels (~4.6 KB), which would consume a
     // significant portion of the limited kernel stack (8-16 KB).
-    let Some(levels_d0) =
-        allocate_and_populate_from_domain_opps(0, &domain_slice[0], wfi_name, opp_name)
-    else {
+    let Some(levels_d0) = allocate_and_populate_from_domain_opps(0, &domain_slice[0]) else {
         dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 0 power levels\n");
         return;
     };
-    let Some(levels_d1) =
-        allocate_and_populate_from_domain_opps(1, &domain_slice[1], wfi_name, opp_name)
-    else {
+    let Some(levels_d1) = allocate_and_populate_from_domain_opps(1, &domain_slice[1]) else {
         dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 1 power levels\n");
         return;
     };
-    let Some(levels_d2) =
-        allocate_and_populate_from_domain_opps(2, &domain_slice[2], wfi_name, opp_name)
-    else {
+    let Some(levels_d2) = allocate_and_populate_from_domain_opps(2, &domain_slice[2]) else {
         dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 2 power levels\n");
         return;
     };
-    let Some(levels_d3) =
-        allocate_and_populate_from_domain_opps(3, &domain_slice[3], wfi_name, opp_name)
-    else {
+    let Some(levels_d3) = allocate_and_populate_from_domain_opps(3, &domain_slice[3]) else {
         dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 3 power levels\n");
         return;
     };
 
     let domain_configs = [
         // Domain 0: Little (CPUs 0-1)
-        PowerDomainConfigFfi {
-            domain_id: 0,
-            cpu_mask: 0x03,
-            levels: levels_d0.as_ptr(),
-            level_count: levels_d0.len(),
-        },
+        PowerDomainConfig { domain_id: 0, cpu_mask: 0x03, levels: &levels_d0, transitions: &[] },
         // Domain 1: Medium 1 (CPUs 2-4)
-        PowerDomainConfigFfi {
-            domain_id: 1,
-            cpu_mask: 0x1c,
-            levels: levels_d1.as_ptr(),
-            level_count: levels_d1.len(),
-        },
+        PowerDomainConfig { domain_id: 1, cpu_mask: 0x1c, levels: &levels_d1, transitions: &[] },
         // Domain 2: Medium 2 (CPUs 5-6)
-        PowerDomainConfigFfi {
-            domain_id: 2,
-            cpu_mask: 0x60,
-            levels: levels_d2.as_ptr(),
-            level_count: levels_d2.len(),
-        },
+        PowerDomainConfig { domain_id: 2, cpu_mask: 0x60, levels: &levels_d2, transitions: &[] },
         // Domain 3: Big (CPU 7)
-        PowerDomainConfigFfi {
-            domain_id: 3,
-            cpu_mask: 0x80,
-            levels: levels_d3.as_ptr(),
-            level_count: levels_d3.len(),
-        },
+        PowerDomainConfig { domain_id: 3, cpu_mask: 0x80, levels: &levels_d3, transitions: &[] },
     ];
 
-    // SAFETY: Each `PowerDomainConfigFfi` in `domain_configs` points to a valid local slice of
-    // `ProcessorPowerLevelFfi` entries whose `diagnostic_name` pointers come from NUL-terminated
-    // string literals.
-    if let Err(status) = unsafe { power_management_register_domains(&domain_configs) } {
+    if let Err(status) = power_management_register_domains(&domain_configs) {
         dprintf!(CRITICAL, "POWER: Failed to register iris power domains: {}\n", status.into_raw());
         return;
     }
@@ -742,9 +705,6 @@ mod tests {
     /// Tests that allocate_and_populate_from_domain_opps sorts OPPs ascending.
     #[test]
     fn test_allocate_and_populate_opp_sorting() {
-        let wfi_name = c"WFI".as_ptr();
-        let opp_name = c"OPP".as_ptr();
-
         // Ascending OPPs (500MHz, 1000MHz, 2000MHz).
         let mut asc_domain = zbi::CpuEnergyModelDomain {
             cpu_mask: 0x03,
@@ -809,12 +769,8 @@ mod tests {
             voltage_mv: 700,
         };
 
-        let asc_levels =
-            super::allocate_and_populate_from_domain_opps(0, &asc_domain, wfi_name, opp_name)
-                .unwrap();
-        let desc_levels =
-            super::allocate_and_populate_from_domain_opps(0, &desc_domain, wfi_name, opp_name)
-                .unwrap();
+        let asc_levels = super::allocate_and_populate_from_domain_opps(0, &asc_domain).unwrap();
+        let desc_levels = super::allocate_and_populate_from_domain_opps(0, &desc_domain).unwrap();
 
         assert_eq!(asc_levels.len(), 4);
         assert_eq!(desc_levels.len(), 4);
@@ -830,7 +786,7 @@ mod tests {
         // Verify ordering: Level 0 = WFI (rate 0), Level 1 = 50 (ctrl arg 2), Level 2 = 100 (ctrl
         // arg 1), Level 3 = 150 (ctrl arg 0).
         assert_eq!(asc_levels[0].processing_rate, 0);
-        assert_eq!(asc_levels[0].control_interface, CONTROL_INTERFACE_ARM_WFI);
+        assert_eq!(asc_levels[0].control_interface, ControlInterface::ArmWfi);
 
         assert_eq!(asc_levels[1].processing_rate, 50);
         assert_eq!(asc_levels[1].control_argument, 2);
@@ -845,9 +801,6 @@ mod tests {
     /// Tests that allocate_and_populate_from_domain_opps filters out power levels below floor_opp.
     #[test]
     fn test_allocate_and_populate_opp_filtering_below_floor() {
-        let wfi_name = c"WFI".as_ptr();
-        let opp_name = c"OPP".as_ptr();
-
         // Create a domain with 24 OPPs (frequencies 100MHz to 2400MHz, ctrl args 0..23).
         let mut domain = zbi::CpuEnergyModelDomain {
             cpu_mask: 0x60,
@@ -871,13 +824,12 @@ mod tests {
         }
 
         // Domain 2 has floor_opp = 20. Control args > 20 (i.e. 21..23) must be filtered out.
-        let levels =
-            super::allocate_and_populate_from_domain_opps(2, &domain, wfi_name, opp_name).unwrap();
+        let levels = super::allocate_and_populate_from_domain_opps(2, &domain).unwrap();
 
         // 1 WFI level + 21 OPP levels (ctrl args 0..20) = 22 total levels.
         assert_eq!(levels.len(), 22);
         assert_eq!(levels[0].processing_rate, 0);
-        assert_eq!(levels[0].control_interface, CONTROL_INTERFACE_ARM_WFI);
+        assert_eq!(levels[0].control_interface, ControlInterface::ArmWfi);
 
         // Slowest active level (Level 1) should correspond to floor_opp (ctrl arg 20).
         assert_eq!(levels[1].control_argument, 20);

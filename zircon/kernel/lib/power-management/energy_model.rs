@@ -69,55 +69,6 @@ impl TryFrom<u64> for ControlInterface {
     }
 }
 
-/// FFI representation of a processor power level for energy model registration.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ProcessorPowerLevelFfi {
-    /// Power level options (e.g. [`POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`]).
-    pub options: u32,
-    /// Processing rate associated with this power level.
-    pub processing_rate: u64,
-    /// Power consumption coefficient in nanowatts.
-    pub power_coefficient_nw: u64,
-    /// Power control interface (0 for [`ControlInterface::ArmWfi`], 1 for
-    /// [`ControlInterface::CpuDriver`]).
-    pub control_interface: u32,
-    /// Control argument passed to the power control interface.
-    pub control_argument: u64,
-    /// Optional diagnostic name string pointer for debugging/inspect.
-    pub diagnostic_name: *const c_char,
-}
-
-zr::static_assert!(size_of::<ProcessorPowerLevelFfi>() == 48);
-zr::static_assert!(align_of::<ProcessorPowerLevelFfi>() == 8);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, options) == 0);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, processing_rate) == 8);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, power_coefficient_nw) == 16);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, control_interface) == 24);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, control_argument) == 32);
-zr::static_assert!(offset_of!(ProcessorPowerLevelFfi, diagnostic_name) == 40);
-
-/// FFI representation of a power domain configuration for energy model registration.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PowerDomainConfigFfi {
-    /// Domain identifier.
-    pub domain_id: u32,
-    /// Bitmask of CPU core IDs belonging to this power domain.
-    pub cpu_mask: u64,
-    /// Pointer to the array of supported power levels.
-    pub levels: *const ProcessorPowerLevelFfi,
-    /// Number of power levels in the `levels` array.
-    pub level_count: usize,
-}
-
-zr::static_assert!(size_of::<PowerDomainConfigFfi>() == 32);
-zr::static_assert!(align_of::<PowerDomainConfigFfi>() == 8);
-zr::static_assert!(offset_of!(PowerDomainConfigFfi, domain_id) == 0);
-zr::static_assert!(offset_of!(PowerDomainConfigFfi, cpu_mask) == 8);
-zr::static_assert!(offset_of!(PowerDomainConfigFfi, levels) == 16);
-zr::static_assert!(offset_of!(PowerDomainConfigFfi, level_count) == 24);
-
 /// Input descriptor for constructing a [`PowerLevel`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -179,6 +130,38 @@ zr::static_assert!(offset_of!(ProcessorPowerLevelTransition, latency) == 0);
 zr::static_assert!(offset_of!(ProcessorPowerLevelTransition, energy_nj) == 8);
 zr::static_assert!(offset_of!(ProcessorPowerLevelTransition, from) == 16);
 zr::static_assert!(offset_of!(ProcessorPowerLevelTransition, to) == 17);
+
+/// Configuration descriptor for a processor power level when registering a [`PowerDomain`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PowerLevelConfig<'a> {
+    /// Power level options (e.g. [`POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`]).
+    pub options: u64,
+    /// Processing rate associated with this power level.
+    pub processing_rate: u64,
+    /// Power consumption coefficient in nanowatts.
+    pub power_coefficient_nw: u64,
+    /// Control interface handling transitions to this power level.
+    pub control_interface: ControlInterface,
+    /// Control argument passed to the control interface.
+    pub control_argument: u64,
+    /// Diagnostic name string for debugging/inspect (truncated to `ZX_MAX_NAME_LEN - 1` bytes).
+    pub diagnostic_name: &'a str,
+}
+
+/// Configuration descriptor for registering a processor [`PowerDomain`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PowerDomainConfig<'a> {
+    /// Domain identifier.
+    pub domain_id: u32,
+    /// Bitmask of CPU core IDs belonging to this power domain.
+    pub cpu_mask: u64,
+    /// Supported power levels for this domain.
+    pub levels: &'a [PowerLevelConfig<'a>],
+    /// Power level transitions for this domain, indexed by positions in `levels`. When empty, all
+    /// transitions default to zero cost. When non-empty, any `(from, to)` pair not listed is
+    /// treated as an invalid transition.
+    pub transitions: &'a [ProcessorPowerLevelTransition],
+}
 
 /// Power level classification.
 #[repr(u8)]
@@ -266,6 +249,39 @@ impl PowerLevel {
         level: &ProcessorPowerLevel,
         max_processing_rate: u64,
     ) -> Self {
+        let mut out = Self::from_config(
+            level_index,
+            &PowerLevelConfig {
+                options: level.options,
+                processing_rate: level.processing_rate,
+                power_coefficient_nw: level.power_coefficient_nw,
+                control_interface: level.control_interface,
+                control_argument: level.control_argument,
+                diagnostic_name: "",
+            },
+            max_processing_rate,
+        );
+        if !level.diagnostic_name.is_null() {
+            while out.name_len < out.name.len() - 1 {
+                // SAFETY: The caller guarantees that diagnostic_name points to a valid
+                // NUL-terminated C string or at least ZX_MAX_NAME_LEN - 1 readable bytes.
+                let b = unsafe { *level.diagnostic_name.add(out.name_len).cast::<u8>() };
+                if b == 0 {
+                    break;
+                }
+                out.name[out.name_len] = b;
+                out.name_len += 1;
+            }
+        }
+        out
+    }
+
+    /// Constructs a `PowerLevel` from a safe [`PowerLevelConfig`] descriptor.
+    fn from_config(
+        level_index: u8,
+        level: &PowerLevelConfig<'_>,
+        max_processing_rate: u64,
+    ) -> Self {
         let rate_scale =
             if max_processing_rate > 0 { max_processing_rate } else { level.processing_rate };
         let processing_rate = Self::to_processing_rate(level.processing_rate, rate_scale);
@@ -275,20 +291,11 @@ impl PowerLevel {
         } else {
             0
         };
+        let bytes = level.diagnostic_name.as_bytes();
+        let max_len = bytes.len().min(ZX_MAX_NAME_LEN - 1);
+        let name_len = bytes[..max_len].iter().position(|&b| b == 0).unwrap_or(max_len);
         let mut name = [0u8; ZX_MAX_NAME_LEN];
-        let mut name_len = 0;
-        if !level.diagnostic_name.is_null() {
-            while name_len < name.len() - 1 {
-                // SAFETY: The caller guarantees that diagnostic_name points to a valid
-                // NUL-terminated C string or at least ZX_MAX_NAME_LEN - 1 readable bytes.
-                let b = unsafe { *level.diagnostic_name.add(name_len).cast::<u8>() };
-                if b == 0 {
-                    break;
-                }
-                name[name_len] = b;
-                name_len += 1;
-            }
-        }
+        name[..name_len].copy_from_slice(&bytes[..name_len]);
         Self {
             options: level.options,
             control: level.control_interface,
@@ -605,16 +612,12 @@ impl EnergyModel {
         }
     }
 
-    /// Creates an `EnergyModel` from `levels`, `transitions`, and `max_processing_rate`.
-    ///
-    /// # Safety
-    ///
-    /// For every element in `levels`, if `diagnostic_name` is non-null, it must point to a valid
-    /// NUL-terminated C string or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
-    pub unsafe fn create(
-        levels: &[ProcessorPowerLevel],
+    fn create_internal<T>(
+        levels: &[T],
         transitions: &[ProcessorPowerLevelTransition],
         mut max_processing_rate: u64,
+        processing_rate_of: impl Fn(&T) -> u64,
+        make_level: impl Fn(u8, &T, u64) -> PowerLevel,
     ) -> Result<Self, Status> {
         // Allocations below would be UB.
         if levels.is_empty() {
@@ -643,7 +646,7 @@ impl EnergyModel {
 
         if max_processing_rate == 0 {
             for level in levels {
-                max_processing_rate = max_processing_rate.max(level.processing_rate);
+                max_processing_rate = max_processing_rate.max(processing_rate_of(level));
             }
             if max_processing_rate == 0 {
                 max_processing_rate = 1;
@@ -674,10 +677,7 @@ impl EnergyModel {
         // We assert below, because all the space required for these operation has been
         // preallocated.
         for (i, level_desc) in levels.iter().enumerate() {
-            // SAFETY: Caller guarantees `level_desc.diagnostic_name` is either null, a valid
-            // NUL-terminated C string, or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
-            let res = power_levels
-                .push_back(unsafe { PowerLevel::new(i as u8, level_desc, max_processing_rate) });
+            let res = power_levels.push_back(make_level(i as u8, level_desc, max_processing_rate));
             // These were preallocated above.
             assert!(res.is_ok());
             let res = power_levels_lookup.push_back(i);
@@ -740,6 +740,42 @@ impl EnergyModel {
             idle_power_levels: idle_levels,
             max_processing_rate_scale: max_processing_rate,
         })
+    }
+
+    /// Creates an `EnergyModel` from `levels`, `transitions`, and `max_processing_rate`.
+    ///
+    /// # Safety
+    ///
+    /// For every element in `levels`, if `diagnostic_name` is non-null, it must point to a valid
+    /// NUL-terminated C string or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
+    pub unsafe fn create(
+        levels: &[ProcessorPowerLevel],
+        transitions: &[ProcessorPowerLevelTransition],
+        max_processing_rate: u64,
+    ) -> Result<Self, Status> {
+        Self::create_internal(
+            levels,
+            transitions,
+            max_processing_rate,
+            |level| level.processing_rate,
+            // SAFETY: Caller guarantees `level.diagnostic_name` is either null, a valid
+            // NUL-terminated C string, or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
+            |i, level, max_rate| unsafe { PowerLevel::new(i, level, max_rate) },
+        )
+    }
+
+    /// Creates an [`EnergyModel`] from the safe Rust levels and transitions in a [`PowerDomainConfig`].
+    pub fn create_from_config(
+        config: &PowerDomainConfig<'_>,
+        max_processing_rate: u64,
+    ) -> Result<Self, Status> {
+        Self::create_internal(
+            config.levels,
+            config.transitions,
+            max_processing_rate,
+            |level| level.processing_rate,
+            PowerLevel::from_config,
+        )
     }
 
     /// Scale used to normalize raw integer rates into fixed-point `ProcessingRate`.
@@ -1079,20 +1115,12 @@ impl PowerDomainSet {
         Ok(Self { domains: core::array::from_fn(|i| domains.get(i).and_then(Option::clone)) })
     }
 
-    /// Creates a PowerDomainSet from a span of FFI domain configurations.
-    /// Validates domain configs, determines system-wide peak rate normalization,
-    /// creates an EnergyModel for each domain, binds to the corresponding
-    /// PDevPowerLevelController, and constructs the PowerDomain instances.
+    /// Creates a `PowerDomainSet` from a slice of domain configurations.
     ///
-    /// # Safety
-    ///
-    /// For every element `config` in `domain_configs`, if `config.level_count > 0` and
-    /// `config.levels` is non-null, `config.levels` must point to a valid array of
-    /// `config.level_count` `ProcessorPowerLevelFfi` structs, and each non-null
-    /// `diagnostic_name` must point to a valid NUL-terminated C string.
-    pub unsafe fn create_from_configs(
-        domain_configs: &[PowerDomainConfigFfi],
-    ) -> Result<Self, Status> {
+    /// Validates domain configs, determines system-wide peak rate normalization, creates an
+    /// `EnergyModel` for each domain, binds to the corresponding `PDevPowerLevelController`, and
+    /// constructs the `PowerDomain` instances.
+    pub fn create_from_configs(domain_configs: &[PowerDomainConfig<'_>]) -> Result<Self, Status> {
         #[cfg(not(feature = "userspace"))]
         {
             if domain_configs.is_empty() {
@@ -1105,18 +1133,12 @@ impl PowerDomainSet {
             // Validate configs and find system-wide max processing rate across all domains.
             let mut max_system_processing_rate = 0u64;
             for config in domain_configs {
-                if config.levels.is_null() && config.level_count > 0 {
-                    return Err(Status::INVALID_ARGS);
-                }
                 if config.cpu_mask == 0 {
                     return Err(Status::INVALID_ARGS);
                 }
-                for j in 0..config.level_count {
-                    // SAFETY: `config.levels` was checked non-null for `config.level_count > 0`,
-                    // and caller provides a valid array of `config.level_count` elements.
-                    let ffi_level = unsafe { &*config.levels.add(j) };
+                for level in config.levels {
                     max_system_processing_rate =
-                        max_system_processing_rate.max(ffi_level.processing_rate);
+                        max_system_processing_rate.max(level.processing_rate);
                 }
             }
             if max_system_processing_rate == 0 {
@@ -1126,53 +1148,19 @@ impl PowerDomainSet {
             let mut domain_array: ArrayType = [const { None }; MAX_POWER_DOMAINS];
 
             for (i, config) in domain_configs.iter().enumerate() {
-                let Ok(mut levels) = Array::<ProcessorPowerLevel>::try_new(config.level_count)
-                else {
-                    dprintf!(
-                        CRITICAL,
-                        "POWER: Failed to allocate power levels array for domain {}\n",
-                        config.domain_id
-                    );
-                    return Err(Status::NO_MEMORY);
-                };
-
-                for j in 0..config.level_count {
-                    // SAFETY: `config.levels` is valid for `config.level_count` elements.
-                    let ffi_level = unsafe { &*config.levels.add(j) };
-                    levels[j] = ProcessorPowerLevel {
-                        options: ffi_level.options as u64,
-                        processing_rate: ffi_level.processing_rate,
-                        power_coefficient_nw: ffi_level.power_coefficient_nw,
-                        control_interface: if ffi_level.control_interface == 0 {
-                            ControlInterface::ArmWfi
-                        } else {
-                            ControlInterface::CpuDriver
-                        },
-                        control_argument: ffi_level.control_argument,
-                        diagnostic_name: if ffi_level.diagnostic_name.is_null() {
-                            c"".as_ptr()
-                        } else {
-                            ffi_level.diagnostic_name
-                        },
+                let mut energy_model =
+                    match EnergyModel::create_from_config(config, max_system_processing_rate) {
+                        Ok(model) => model,
+                        Err(status) => {
+                            dprintf!(
+                                CRITICAL,
+                                "POWER: Failed to create energy model for domain {}: {}\n",
+                                config.domain_id,
+                                status.into_raw()
+                            );
+                            return Err(status);
+                        }
                     };
-                }
-
-                // SAFETY: Caller guarantees each `diagnostic_name` in `levels` is a valid
-                // NUL-terminated C string.
-                let energy_model_res =
-                    unsafe { EnergyModel::create(&levels, &[], max_system_processing_rate) };
-                let mut energy_model = match energy_model_res {
-                    Ok(model) => model,
-                    Err(status) => {
-                        dprintf!(
-                            CRITICAL,
-                            "POWER: Failed to create energy model for domain {}: {}\n",
-                            config.domain_id,
-                            status.into_raw()
-                        );
-                        return Err(status);
-                    }
-                };
 
                 let mut controller: *mut CppPowerLevelController = core::ptr::null_mut();
                 // SAFETY: `&mut controller` is a valid writable pointer that receives a raw
@@ -1354,19 +1342,10 @@ impl PowerDomainSet {
 }
 
 /// Registers the provided power domain configurations and energy models with the kernel scheduler.
-///
-/// # Safety
-///
-/// For every element `config` in `domains`, if `config.level_count > 0` and `config.levels` is
-/// non-null, `config.levels` must point to a valid array of `config.level_count`
-/// `ProcessorPowerLevelFfi` structs, and each non-null `diagnostic_name` must point to a valid
-/// NUL-terminated C string or at least `ZX_MAX_NAME_LEN - 1` readable bytes.
-pub unsafe fn register_domains(domains: &[PowerDomainConfigFfi]) -> Result<(), Status> {
+pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status> {
     #[cfg(not(feature = "userspace"))]
     {
-        // SAFETY: Caller upholds the pointer validity requirements on `domains`.
-        let domain_set_res = unsafe { PowerDomainSet::create_from_configs(domains) };
-        let mut domain_set = match domain_set_res {
+        let mut domain_set = match PowerDomainSet::create_from_configs(domains) {
             Ok(set) => set,
             Err(status) => {
                 dprintf!(
@@ -1469,8 +1448,9 @@ mod tests {
 
     use super::{
         ControlInterface, EnergyModel, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PerCpu, PowerDomain,
-        PowerDomainSet, PowerLevel, PowerLevelTransition, PowerLevelType, ProcessingRate,
-        ProcessorPowerLevel, ProcessorPowerLevelTransition, SMP_MAX_CPUS, Status, set_rate_limits,
+        PowerDomainConfig, PowerDomainSet, PowerLevel, PowerLevelConfig, PowerLevelTransition,
+        PowerLevelType, ProcessingRate, ProcessorPowerLevel, ProcessorPowerLevelTransition,
+        SMP_MAX_CPUS, Status, ZX_MAX_NAME_LEN, set_rate_limits,
     };
     use crate::power_management::energy_model_ffi::rust_energy_model_find_power_level;
 
@@ -2224,5 +2204,258 @@ mod tests {
             Some(make_domain(4, &[4])),
         ];
         expect_err!(PowerDomainSet::create(&too_many_domains), Status::OUT_OF_RANGE);
+    }
+
+    /// Verifies `EnergyModel::create_from_config` builds levels, transitions, names, and rate scaling.
+    #[test]
+    fn create_from_config() {
+        const LONG_NAME: &str = "0123456789abcdef0123456789abcdef_overflow";
+        let levels = [
+            PowerLevelConfig {
+                options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+                processing_rate: 0,
+                power_coefficient_nw: 20,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: "",
+            },
+            PowerLevelConfig {
+                options: 0,
+                processing_rate: 0,
+                power_coefficient_nw: 10,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x4001_0033,
+                diagnostic_name: "C3\0ignored",
+            },
+            PowerLevelConfig {
+                options: 0,
+                processing_rate: 100,
+                power_coefficient_nw: 1000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 7,
+                diagnostic_name: LONG_NAME,
+            },
+        ];
+        let transitions =
+            [ProcessorPowerLevelTransition { from: 1, to: 2, latency: 553_000, energy_nj: 42 }];
+        let config = PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: 0x3,
+            levels: &levels,
+            transitions: &transitions,
+        };
+
+        let model_result = EnergyModel::create_from_config(&config, 0);
+        assert_true!(model_result.is_ok());
+        let model = model_result.unwrap();
+        assert_eq!(model.levels().len(), 3);
+        expect_eq!(model.idle_levels().len(), 2);
+
+        let c3 = &model.levels()[0];
+        expect_eq!(c3.control(), ControlInterface::ArmPsci);
+        expect_eq!(c3.control_argument(), 0x4001_0033);
+        expect_true!(c3.targets_power_domain());
+        expect_true!(c3.name() == b"C3");
+
+        let wfi = &model.levels()[1];
+        expect_eq!(wfi.control(), ControlInterface::ArmWfi);
+        expect_true!(wfi.targets_cpus());
+        expect_true!(wfi.name().is_empty());
+
+        let opp = &model.levels()[2];
+        expect_eq!(opp.control(), ControlInterface::CpuDriver);
+        expect_true!(opp.name() == &LONG_NAME.as_bytes()[..ZX_MAX_NAME_LEN - 1]);
+
+        let transition = model.transitions()[0][2];
+        assert_true!(transition.is_valid());
+        expect_eq!(transition.latency(), 553_000);
+        expect_eq!(transition.energy_cost_nj(), 42);
+        // Unspecified transitions are invalid when a transition table is provided.
+        expect_false!(model.transitions()[1][2].is_valid());
+
+        const SYSTEM_MAX_RATE: u64 = 200;
+        let scaled = EnergyModel::create_from_config(&config, SYSTEM_MAX_RATE);
+        assert_true!(scaled.is_ok());
+        let scaled = scaled.unwrap();
+        expect_eq!(scaled.max_processing_rate_scale(), SYSTEM_MAX_RATE);
+        expect_eq!(scaled.levels()[2].processing_rate().raw_value(), 1i64 << 30);
+        expect_eq!(scaled.levels()[2].power_cost_nw_per_rate(), 2000);
+    }
+
+    /// Verifies `EnergyModel::create_from_config` defaults empty transitions to zero cost.
+    #[test]
+    fn create_from_config_without_transitions_is_zero_cost() {
+        let levels = [
+            PowerLevelConfig {
+                options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+                processing_rate: 0,
+                power_coefficient_nw: 20,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: "",
+            },
+            PowerLevelConfig {
+                options: 0,
+                processing_rate: 100,
+                power_coefficient_nw: 1000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "OPP",
+            },
+        ];
+        let config =
+            PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &levels, transitions: &[] };
+        let model = EnergyModel::create_from_config(&config, 0);
+        assert_true!(model.is_ok());
+        let model = model.unwrap();
+        let wake = model.transitions()[0][1];
+        assert_true!(wake.is_valid());
+        expect_eq!(wake.latency(), 0);
+        expect_eq!(wake.energy_cost_nj(), 0);
+    }
+
+    /// Verifies `EnergyModel::create_from_config` accepts and applies a full `N^2` transition table.
+    #[test]
+    fn create_from_config_accepts_full_transition_table() {
+        let levels = [
+            PowerLevelConfig {
+                options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+                processing_rate: 0,
+                power_coefficient_nw: 20,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: "",
+            },
+            PowerLevelConfig {
+                options: 0,
+                processing_rate: 100,
+                power_coefficient_nw: 1000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "OPP",
+            },
+        ];
+        let full_transitions = [
+            ProcessorPowerLevelTransition { from: 0, to: 0, latency: 0, energy_nj: 0 },
+            ProcessorPowerLevelTransition { from: 0, to: 1, latency: 10, energy_nj: 20 },
+            ProcessorPowerLevelTransition { from: 1, to: 0, latency: 0, energy_nj: 0 },
+            ProcessorPowerLevelTransition { from: 1, to: 1, latency: 0, energy_nj: 0 },
+        ];
+        let config = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            levels: &levels,
+            transitions: &full_transitions,
+        };
+        let model = EnergyModel::create_from_config(&config, 0);
+        assert_true!(model.is_ok());
+        let model = model.unwrap();
+        expect_eq!(model.transitions()[0][1].latency(), 10);
+        expect_eq!(model.transitions()[0][1].energy_cost_nj(), 20);
+    }
+
+    /// Verifies `EnergyModel::create_from_config` rejects invalid level counts and transition indices.
+    #[test]
+    fn create_from_config_errors() {
+        let valid_level = [PowerLevelConfig {
+            options: 0,
+            processing_rate: 100,
+            power_coefficient_nw: 1000,
+            control_interface: ControlInterface::CpuDriver,
+            control_argument: 0,
+            diagnostic_name: "OPP",
+        }];
+        let mut too_many_levels = Vector::new();
+        assert_true!(too_many_levels.reserve(257).is_ok());
+        for _ in 0..257usize {
+            assert_true!(too_many_levels.push_back(valid_level[0]).is_ok());
+        }
+
+        let too_many_transitions = [
+            ProcessorPowerLevelTransition { from: 0, to: 0, latency: 1, energy_nj: 1 },
+            ProcessorPowerLevelTransition { from: 0, to: 0, latency: 1, energy_nj: 1 },
+        ];
+        let from_out_of_range =
+            [ProcessorPowerLevelTransition { from: 1, to: 0, latency: 1, energy_nj: 1 }];
+        let to_out_of_range =
+            [ProcessorPowerLevelTransition { from: 0, to: 1, latency: 1, energy_nj: 1 }];
+
+        let cases = [
+            (
+                "empty levels",
+                PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &[], transitions: &[] },
+            ),
+            (
+                "257 levels",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    levels: &too_many_levels,
+                    transitions: &[],
+                },
+            ),
+            (
+                "too many transitions",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    levels: &valid_level,
+                    transitions: &too_many_transitions,
+                },
+            ),
+            (
+                "from index out of range",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    levels: &valid_level,
+                    transitions: &from_out_of_range,
+                },
+            ),
+            (
+                "to index out of range",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    levels: &valid_level,
+                    transitions: &to_out_of_range,
+                },
+            ),
+        ];
+
+        for (name, config) in &cases {
+            expect_err!(EnergyModel::create_from_config(config, 0), Status::INVALID_ARGS, *name);
+        }
+    }
+
+    /// Verifies `PowerDomainSet::create_from_configs` input validation branches.
+    #[test]
+    fn power_domain_set_create_from_configs_validation() {
+        let empty = PowerDomainSet::create_from_configs(&[]);
+        assert_true!(empty.is_ok());
+        expect_true!(empty.unwrap().is_empty());
+
+        let valid_level = [PowerLevelConfig {
+            options: 0,
+            processing_rate: 100,
+            power_coefficient_nw: 1000,
+            control_interface: ControlInterface::CpuDriver,
+            control_argument: 0,
+            diagnostic_name: "OPP",
+        }];
+        let zero_mask = [PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 0,
+            levels: &valid_level,
+            transitions: &[],
+        }];
+        expect_err!(PowerDomainSet::create_from_configs(&zero_mask), Status::INVALID_ARGS);
+
+        let empty_levels =
+            [PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &[], transitions: &[] }];
+        expect_err!(PowerDomainSet::create_from_configs(&empty_levels), Status::INVALID_ARGS);
+
+        let too_many = [empty_levels[0]; PowerDomainSet::MAX_POWER_DOMAINS + 1];
+        expect_err!(PowerDomainSet::create_from_configs(&too_many), Status::OUT_OF_RANGE);
     }
 }

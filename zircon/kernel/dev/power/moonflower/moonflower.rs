@@ -13,9 +13,8 @@
 
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
-    CONTROL_INTERFACE_ARM_WFI, CONTROL_INTERFACE_CPU_DRIVER,
-    K_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState, PowerDomainConfigFfi,
-    PowerRebootFlags, ProcessorPowerLevelFfi, pdev_register_power,
+    ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState,
+    PowerDomainConfig, PowerLevelConfig, PowerRebootFlags, pdev_register_power,
     power_management_boot_boost_enabled, power_management_register_domains,
     power_management_rppm_enabled, power_management_set_rate_limits,
 };
@@ -228,65 +227,53 @@ pub extern "C" fn moonflower_power_init() {
 
     dprintf!(INFO, "POWER: initializing moonflower power domain\n");
 
-    let wfi_name = c"WFI".as_ptr();
-    let lowsvs_name = c"LowSVS".as_ptr();
-    let svs_name = c"SVS".as_ptr();
-    let nominal_name = c"Nominal".as_ptr();
-    let turbo_name = c"Turbo".as_ptr();
-
     let levels = [
-        ProcessorPowerLevelFfi {
-            options: K_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
+        PowerLevelConfig {
+            options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
             processing_rate: 0,
             power_coefficient_nw: 100_000,
-            control_interface: CONTROL_INTERFACE_ARM_WFI,
+            control_interface: ControlInterface::ArmWfi,
             control_argument: 0,
-            diagnostic_name: wfi_name,
+            diagnostic_name: "WFI",
         },
-        ProcessorPowerLevelFfi {
+        PowerLevelConfig {
             options: 0,
             processing_rate: 360,
             power_coefficient_nw: 20_000_000,
-            control_interface: CONTROL_INTERFACE_CPU_DRIVER,
+            control_interface: ControlInterface::CpuDriver,
             control_argument: 3,
-            diagnostic_name: lowsvs_name,
+            diagnostic_name: "LowSVS",
         },
-        ProcessorPowerLevelFfi {
+        PowerLevelConfig {
             options: 0,
             processing_rate: 506,
             power_coefficient_nw: 31_000_000,
-            control_interface: CONTROL_INTERFACE_CPU_DRIVER,
+            control_interface: ControlInterface::CpuDriver,
             control_argument: 2,
-            diagnostic_name: svs_name,
+            diagnostic_name: "SVS",
         },
-        ProcessorPowerLevelFfi {
+        PowerLevelConfig {
             options: 0,
             processing_rate: 798,
             power_coefficient_nw: 66_000_000,
-            control_interface: CONTROL_INTERFACE_CPU_DRIVER,
+            control_interface: ControlInterface::CpuDriver,
             control_argument: 1,
-            diagnostic_name: nominal_name,
+            diagnostic_name: "Nominal",
         },
-        ProcessorPowerLevelFfi {
+        PowerLevelConfig {
             options: 0,
             processing_rate: 1000,
             power_coefficient_nw: 102_000_000,
-            control_interface: CONTROL_INTERFACE_CPU_DRIVER,
+            control_interface: ControlInterface::CpuDriver,
             control_argument: 0,
-            diagnostic_name: turbo_name,
+            diagnostic_name: "Turbo",
         },
     ];
 
-    let domain_config = [PowerDomainConfigFfi {
-        domain_id: 0,
-        cpu_mask: 0xf,
-        levels: levels.as_ptr(),
-        level_count: levels.len(),
-    }];
+    let domain_config =
+        [PowerDomainConfig { domain_id: 0, cpu_mask: 0xf, levels: &levels, transitions: &[] }];
 
-    // SAFETY: `domain_config` points to the valid local `levels` array whose `diagnostic_name`
-    // pointers come from NUL-terminated string literals.
-    if let Err(status) = unsafe { power_management_register_domains(&domain_config) } {
+    if let Err(status) = power_management_register_domains(&domain_config) {
         dprintf!(
             CRITICAL,
             "POWER: Failed to register moonflower power domain: {}\n",
