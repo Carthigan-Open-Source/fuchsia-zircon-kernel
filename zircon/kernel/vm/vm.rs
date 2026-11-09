@@ -123,6 +123,28 @@ macro_rules! vm_ktrace_duration_end {
 }
 pub use vm_ktrace_duration_end;
 
+/// Emits a VM ktrace flow begin event if tracing is enabled at `$level`.
+#[macro_export]
+macro_rules! vm_ktrace_flow_begin {
+    ($level:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
+        if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
+            $crate::ktrace_rs::flow_begin!("kernel:vm", $label, $flow_id $(, $key => $val)*);
+        }
+    };
+}
+pub use vm_ktrace_flow_begin;
+
+/// Emits a VM ktrace flow end event if tracing is enabled at `$level`.
+#[macro_export]
+macro_rules! vm_ktrace_flow_end {
+    ($level:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
+        if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
+            $crate::ktrace_rs::flow_end!("kernel:vm", $label, $flow_id $(, $key => $val)*);
+        }
+    };
+}
+pub use vm_ktrace_flow_end;
+
 // In builds with verbose VM tracing enabled (VM_TRACING_LEVEL >= 1), we emit these events under the
 // "kernel:vm" category at the specified VM tracing level. In standard/production builds
 // (VM_TRACING_LEVEL = 0), we fallback to emitting under the lightweight "kernel:oom" category
