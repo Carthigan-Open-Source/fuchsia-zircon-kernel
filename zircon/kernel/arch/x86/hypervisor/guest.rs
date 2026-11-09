@@ -4,24 +4,21 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Layout-compatible Rust definitions of the C++ `Guest` and `VmxPage` classes declared in
-//! `<arch/hypervisor.h>`.
+//! Layout-compatible Rust definition of the C++ `Guest` class declared in `<arch/hypervisor.h>`.
 //!
 //! The layouts are asserted at compile time against the definitions bindgen generates from the C++
 //! header (the `guest_bindings` crate).
 
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
-use core::ptr::NonNull;
 use guest_bindings as bindings;
 use id_allocator::IdAllocator;
 use zr::static_assert;
 
+use super::vmx_cpu_state::VmxPage;
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::trap_map::TrapMap;
-use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedMutex;
-use crate::vm::page::VmPage;
 
 /// Evaluates to `$f::<F>()`, where `F` is the type of the field `$field` of the struct `$ty`.
 macro_rules! field_type_property {
@@ -75,26 +72,6 @@ static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
 // The C++ `VpidAllocator` facade stores the Rust `VpidAllocator` in place.
 static_assert!(size_of::<VpidAllocator>() == size_of::<bindings::VpidAllocator>());
 static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator>());
-
-/// A page of memory used by VMX, such as an MSR bitmap or a VMCS.
-///
-/// This mirrors the layout of the C++ `VmxPage` (and its `hypervisor::Page` base) in
-/// `<arch/hypervisor.h>`.
-// TODO(https://fxbug.dev/576430432): Compose a Rust `hypervisor::Page` once `hypervisor/page.cc` is
-// ported, rather than duplicating its fields here.
-#[repr(C)]
-pub struct VmxPage {
-    /// The allocated page, or `None` if no page has been allocated.
-    page: Option<NonNull<VmPage>>,
-    /// The physical address of `page`, or 0 if no page has been allocated.
-    pa: PAddr,
-}
-
-static_assert!(size_of::<VmxPage>() == size_of::<bindings::VmxPage>());
-static_assert!(align_of::<VmxPage>() == align_of::<bindings::VmxPage>());
-static_assert!(offset_of!(bindings::VmxPage, _base) == 0);
-static_assert_field_layout!(VmxPage, page, bindings::hypervisor_Page, page_);
-static_assert_field_layout!(VmxPage, pa, bindings::hypervisor_Page, pa_);
 
 /// Represents a guest within the hypervisor.
 ///

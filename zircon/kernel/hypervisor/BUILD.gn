@@ -37,6 +37,7 @@ kernel_rust_mod("hypervisor-rs") {
     "ktrace.rs",
     "ktrace_ffi.rs",
     "mod.rs",
+    "page.rs",
     "state_invalidator.rs",
     "state_invalidator_ffi.rs",
     "trap_map.rs",
@@ -50,7 +51,7 @@ kernel_rust_mod("hypervisor-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/lib/object-constants:object-constants-rs",
-    "//zircon/kernel/lib/page",
+    "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/range_check:range_check_rs",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]

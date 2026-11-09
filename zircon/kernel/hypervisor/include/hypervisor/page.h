@@ -15,6 +15,7 @@
 
 namespace hypervisor {
 
+// This is layout-compatible with the Rust `Page` in hypervisor/page.rs, which is used on x86.
 class Page {
  public:
   Page() = default;

@@ -30,19 +30,25 @@
 #include <ktl/unique_ptr.h>
 
 class AutoVmcs;
+class VmxPage;
 struct VmxInfo;
 class VpidAllocator;
 
 extern "C" {
+// TODO(https://fxbug.dev/576430432): Remove once guest.cc and vcpu.cc are ported to Rust.
+zx_status_t rust_vmx_page_alloc(VmxPage* page, const VmxInfo* vmx_info, uint8_t fill);
 void rust_vpid_allocator_init(VpidAllocator* allocator);
 void rust_vpid_allocator_destroy(VpidAllocator* allocator);
 zx_status_t rust_vpid_allocator_try_alloc(VpidAllocator* allocator, uint16_t* out);
 zx_status_t rust_vpid_allocator_free(VpidAllocator* allocator, uint16_t vpid);
 }  // extern "C"
 
+// This is layout-compatible with the Rust `VmxPage` in arch/x86/hypervisor/vmx_cpu_state.rs.
 class VmxPage : public hypervisor::Page {
  public:
-  zx::result<> Alloc(const VmxInfo& info, uint8_t fill);
+  zx::result<> Alloc(const VmxInfo& info, uint8_t fill) {
+    return zx::make_result(rust_vmx_page_alloc(this, &info, fill));
+  }
 
  private:
   using hypervisor::Page::Alloc;

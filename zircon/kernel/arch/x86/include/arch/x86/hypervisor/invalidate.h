@@ -9,22 +9,6 @@
 
 #include <zircon/types.h>
 
-enum class InvVpid : uint64_t;
-enum class InvEpt : uint64_t;
-
-// Implemented in Rust in arch/x86/hypervisor/invalidate.rs; exported from invalidate_ffi.rs.
-//
-// `invalidation` must be one of the named enumerators, as any other value is undefined behavior
-// in Rust.
-//
-// TODO(https://fxbug.dev/576430432): Remove rust_invvpid and rust_invept once their C++ callers
-// are ported to Rust.
-extern "C" {
-void rust_invvpid(InvVpid invalidation, uint16_t vpid, zx_vaddr_t address);
-void rust_invept(InvEpt invalidation, uint64_t eptp);
-uint64_t rust_ept_pointer_from_pml4(zx_paddr_t ept_pml4);
-}  // extern "C"
-
 // INVVPID invalidation types.
 //
 // From Volume 3, Section 30.3: There are four INVVPID types currently defined:
@@ -53,27 +37,25 @@ enum class InvVpid : uint64_t {
   SINGLE_CONTEXT_RETAIN_GLOBALS = 3,
 };
 
+// Implemented in Rust in arch/x86/hypervisor/invalidate.rs; exported from invalidate_ffi.rs.
+//
+// `invalidation` must be one of the named enumerators, as any other value is undefined behavior
+// in Rust.
+//
+// TODO(https://fxbug.dev/576430432): Remove rust_invvpid once its C++ callers are ported to Rust.
+extern "C" {
+void rust_invvpid(InvVpid invalidation, uint16_t vpid, zx_vaddr_t address);
+uint64_t rust_ept_pointer_from_pml4(zx_paddr_t ept_pml4);
+}  // extern "C"
+
+// Implemented in Rust in arch/x86/hypervisor/vmx_cpu_state.rs; exported from vmx_cpu_state_ffi.rs.
+extern "C" {
+void rust_broadcast_invept(uint64_t eptp);
+}  // extern "C"
+
 inline void invvpid(InvVpid invalidation, uint16_t vpid, zx_vaddr_t address) {
   rust_invvpid(invalidation, vpid, address);
 }
-
-// INVEPT invalidation types.
-//
-// From Volume 3, Section 30.3: There are two INVEPT types currently defined:
-// * Single-context invalidation. If the INVEPT type is 1, the logical
-//   processor invalidates all mappings associated with bits 51:12 of the EPT
-//   pointer (EPTP) specified in the INVEPT descriptor. It may invalidate other
-//   mappings as well.
-// * Global invalidation. If the INVEPT type is 2, the logical processor
-//   invalidates mappings associated with all EPTPs.
-//
-// Must match the Rust `InvEpt` in arch/x86/hypervisor/invalidate.rs, as it is passed across FFI.
-enum class InvEpt : uint64_t {
-  SINGLE_CONTEXT = 1,
-  GLOBAL = 2,
-};
-
-inline void invept(InvEpt invalidation, uint64_t eptp) { rust_invept(invalidation, eptp); }
 
 // Returns an EPT pointer based on an EPT PML4 address.
 inline uint64_t ept_pointer_from_pml4(zx_paddr_t ept_pml4) {
@@ -82,6 +64,6 @@ inline uint64_t ept_pointer_from_pml4(zx_paddr_t ept_pml4) {
 
 // Performs CPU invalidations of the EPT TLB state using the given EPT pointer.
 // This invalidates on all necessary CPUs and will perform IPIs.
-void broadcast_invept(uint64_t eptp);
+inline void broadcast_invept(uint64_t eptp) { rust_broadcast_invept(eptp); }
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_INVALIDATE_H_

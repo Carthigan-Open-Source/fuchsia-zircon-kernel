@@ -123,7 +123,10 @@ static_assert(__offsetof(VmxState, guest_state.cr2) == GS_CR2);
 // exited again. Otherwise, we failed to launch the guest.
 zx::result<> vmx_enter(VmxState* vmx_state);
 
-bool vmx_ept_supports_large_pages();
+// Implemented in Rust in arch/x86/hypervisor/vmx_cpu_state.rs; exported from vmx_cpu_state_ffi.rs.
+extern "C" bool rust_vmx_ept_supports_large_pages();
+
+inline bool vmx_ept_supports_large_pages() { return rust_vmx_ept_supports_large_pages(); }
 
 // Implemented in assembly.
 extern "C" {
