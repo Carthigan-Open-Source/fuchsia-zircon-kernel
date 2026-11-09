@@ -325,8 +325,17 @@ void BrwLock<PI>::ContendedReadAcquire() {
 
     // Before blocking, remove our optimistic reader from the count,
     // and put a waiter on there instead.
+    //
+    // This must be an acquire. If |prev| shows no writer after our fast path saw one, this RMW read
+    // from the writer's release fetch_sub in WriteRelease (or a later RMW in its release sequence),
+    // and the !StateHasWaiters(prev) path below keeps the lock for read without any other acquire
+    // operation, so this is what synchronizes-with the writer, as the acquire load in the spin
+    // loop and the acquire conversion after TryWake do on the other paths. It also orders the
+    // relaxed load of writer_ in LockForBlock after the state observed here (and synchronizes with
+    // any prior WriteRelease when |prev| has no writer), so the PI owner we see is either the
+    // writer whose bit |prev| showed or nullptr, and never an older (possibly exited) writer.
     const uint64_t prev =
-        ktl::atomic_ref(state_.state_).fetch_add(kReaderToWaiter, ktl::memory_order_relaxed);
+        ktl::atomic_ref(state_.state_).fetch_add(kReaderToWaiter, ktl::memory_order_acquire);
 
     if (StateHasWriter(prev)) {
       // Try to grab all of our needed locks and block.  If we succeed, return, otherwise loop
@@ -463,8 +472,14 @@ void BrwLock<PI>::ContendedWriteAcquire() {
     // acquire the lock.  Now that we are on the slow path and have obtained the
     // queue lock, mark ourselves as a speculative waiter, then re-examine what
     // the state of the BRW lock was as we did so.
+    //
+    // This must be an acquire. It orders the relaxed load of writer_ in LockForBlock after the
+    // state observed here (and synchronizes with any prior WriteRelease when |prev| has no
+    // writer), so the PI owner we see is either the writer whose bit |prev| showed or nullptr,
+    // and never an older (possibly exited) writer, as the acquire conversion to a waiter does on
+    // the read path.
     const uint64_t prev =
-        ktl::atomic_ref(state_.state_).fetch_add(kBrwLockWaiter, ktl::memory_order_relaxed);
+        ktl::atomic_ref(state_.state_).fetch_add(kBrwLockWaiter, ktl::memory_order_acquire);
 
     // If there were still readers or writers when we marked ourselves as
     // waiting, we need to try to block.  If we fail to block (because of a
