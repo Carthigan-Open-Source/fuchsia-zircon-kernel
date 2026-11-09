@@ -7,8 +7,7 @@
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/variant.gni")
 
-if (toolchain_environment == "kernel.phys" ||
-    toolchain_environment == "kernel.efi") {
+if (toolchain_environment == "kernel.phys") {
   assert(current_cpu == "riscv64")
 
   # riscv64-specific definitions for things in <phys/address-space.h>.

@@ -48,61 +48,54 @@ library_headers("headers") {
   }
 }
 
-if (toolchain_environment == "kernel.phys" ||
-    toolchain_environment == "kernel.efi") {
+if (toolchain_environment == "kernel.phys") {
   static_library("runtime") {
     complete_static_lib = true
 
     public_deps = [ ":headers" ]
 
-    sources = [ "stack.cc" ]
+    sources = [
+      "$zircon_cpu/reset.cc",
+      "$zircon_cpu/start.S",
+      "exception.cc",
+      "self-relocation.cc",
+      "stack.cc",
+    ]
+
     deps = [
+      "//sdk/lib/zbi-format",
+      "//src/lib/elfldltl",
+      "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
     ]
 
-    # EFI programs are loaded by the firmware and have their own entry point,
-    # set-up, and exception/reset handling.
-    if (toolchain_environment != "kernel.efi") {
+    if (zircon_cpu == "arm64") {
       sources += [
-        "$zircon_cpu/reset.cc",
-        "$zircon_cpu/start.S",
-        "exception.cc",
-        "self-relocation.cc",
+        "arm64/exception.S",
+        "arm64/psci.S",
+        "arm64/psci.cc",
+        "arm64/psci.h",
+        "arm64/regs.h",
+        "arm64/setup.cc",
       ]
       deps += [
-        "//sdk/lib/zbi-format",
-        "//src/lib/elfldltl",
-        "//src/lib/zbitl",
+        ":arm64-info-asm",
+        "//zircon/kernel/lib/boot-options",
+        "//zircon/system/ulib/zircon-internal",
       ]
-
-      if (zircon_cpu == "arm64") {
-        sources += [
-          "arm64/exception.S",
-          "arm64/psci.S",
-          "arm64/psci.cc",
-          "arm64/psci.h",
-          "arm64/regs.h",
-          "arm64/setup.cc",
-        ]
-        deps += [
-          ":arm64-info-asm",
-          "//zircon/kernel/lib/boot-options",
-          "//zircon/system/ulib/zircon-internal",
-        ]
-      } else if (zircon_cpu == "riscv64") {
-        sources += [
-          "riscv64/exception.S",
-          "riscv64/exception.cc",
-          "riscv64/riscv64.h",
-          "riscv64/setup.cc",
-        ]
-        deps += [ ":riscv64-info-asm" ]
-      } else if (zircon_cpu == "x86") {
-        sources += [ "x86/gdt.cc" ]
-        deps += [ "//sdk/lib/fit" ]
-      }
+    } else if (zircon_cpu == "riscv64") {
+      sources += [
+        "riscv64/exception.S",
+        "riscv64/exception.cc",
+        "riscv64/riscv64.h",
+        "riscv64/setup.cc",
+      ]
+      deps += [ ":riscv64-info-asm" ]
+    } else if (zircon_cpu == "x86") {
+      sources += [ "x86/gdt.cc" ]
+      deps += [ "//sdk/lib/fit" ]
     }
   }
 }

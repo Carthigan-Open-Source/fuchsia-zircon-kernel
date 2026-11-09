@@ -28,12 +28,10 @@
 
 #include <ktl/enforce.h>
 
-#ifdef __ELF__
 // These are defined by the phys.ld linker script.
 extern "C" ktl::byte __executable_start[], _edata[], _end[];
 extern "C" const ktl::byte __start_note_gnu_build_id[];
 extern "C" const ktl::byte __stop_note_gnu_build_id[];
-#endif  // __ELF__
 
 namespace {
 
@@ -79,8 +77,6 @@ Symbolize::Symbolize(const char* name, FILE* f) : name_{name}, output_{f}, write
   Context();
 }
 
-#ifdef __ELF__
-
 void Symbolize::InitSelf() {
   using Phdr = ElfImage::Elf::Phdr;
 
@@ -117,12 +113,6 @@ void Symbolize::InitSelf() {
 #endif  // __has_feature(shadow_call_stack)
 }
 
-#else  // !__ELF__
-
-void Symbolize::InitSelf() {}
-
-#endif  // __ELF__
-
 const char* ProgramName() {
   if (gSymbolize) {
     return gSymbolize->name();
@@ -144,10 +134,6 @@ void Symbolize::Printf(const char* fmt, ...) {
 }
 
 void Symbolize::ContextAlways(FILE* log) {
-  // Non-ELF (i.e., EFI) builds carry no self image and no context to emit.
-#ifndef __ELF__
-  return;
-#endif
   ZX_DEBUG_ASSERT(self_);
   decltype(writer_) log_writer{{log}};
   auto& writer = log ? log_writer : writer_;
