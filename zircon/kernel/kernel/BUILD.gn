@@ -567,6 +567,7 @@ kernel_rust_mod("kernel-rs") {
     "spin_tracing.rs",
     "spinlock.rs",
     "stats.rs",
+    "task_runtime_stats.rs",
     "task_runtime_timers.rs",
     "thread.rs",
     "timer.rs",

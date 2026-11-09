@@ -94,8 +94,6 @@ FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_page_fault_ticks(
     void* storage, zx_duration_mono_ticks_t ticks);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
     void* storage, zx_duration_mono_ticks_t ticks);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated(
-    void* storage, ffi::Uninitialized<zx_info_task_runtime_t>* out_stats);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_read(
     const void* storage, ffi::Uninitialized<ThreadRuntimeStats::ReadResult>* out_result);
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated_ticks(
@@ -113,6 +111,9 @@ FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_destroy(
 FFI_ALWAYS_INLINE Thread* cpp_thread_create_empty();
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
 void cpp_thread_secondary_cpu_init_early(Thread* thread);
+
+// Signals a policy-kill of the current thread; used by ProcessDispatcher::enforce_basic_policy.
+FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_kill();
 
 __END_CDECLS
 

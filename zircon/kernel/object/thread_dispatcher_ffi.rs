@@ -11,16 +11,12 @@ use super::thread_dispatcher::{
     Blocked, CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState,
 };
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
-use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::Thread;
 use core::ffi::c_char;
 use core::mem::MaybeUninit;
 use fbl::{DoublyLinkedListContainable, RefPtr};
 use zx_status::Status;
-use zx_types::{
-    ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_info_task_runtime_t, zx_koid_t,
-    zx_status_t,
-};
+use zx_types::{ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_koid_t, zx_status_t};
 
 unsafe extern "C" {
     /// Returns a raw pointer to the current thread dispatcher.
@@ -148,50 +144,6 @@ unsafe extern "C" {
     /// `thread` must be a valid `ThreadDispatcher` pointer, and the caller must hold the
     /// dispatcher's state lock (`ThreadDispatcherState::lock`).
     pub(crate) fn cpp_thread_dispatcher_reset_core_thread(thread: *mut ThreadDispatcher);
-    /// Initializes the given opaque runtime stats storage.
-    ///
-    /// # Safety
-    ///
-    /// `storage` must be suitably aligned and sized.
-    pub(crate) fn cpp_thread_runtime_stats_init(storage: *mut core::ffi::c_void);
-
-    /// Updates the thread runtime stats.
-    ///
-    /// # Safety
-    ///
-    /// `storage` must point to initialized ThreadRuntimeStats, and interrupts must be disabled.
-    pub(crate) fn cpp_thread_runtime_stats_update(
-        storage: *mut core::ffi::c_void,
-        new_state: ThreadStateKind,
-    );
-    /// Adds page fault ticks to runtime stats.
-    ///
-    /// # Safety
-    ///
-    /// `storage` must point to initialized ThreadRuntimeStats.
-    pub(crate) fn cpp_thread_runtime_stats_add_page_fault_ticks(
-        storage: *mut core::ffi::c_void,
-        ticks: i64,
-    );
-    /// Adds lock contention ticks to runtime stats.
-    ///
-    /// # Safety
-    ///
-    /// `storage` must point to initialized ThreadRuntimeStats.
-    pub(crate) fn cpp_thread_runtime_stats_add_lock_contention_ticks(
-        storage: *mut core::ffi::c_void,
-        ticks: i64,
-    );
-    /// Gets compensated runtime stats.
-    ///
-    /// # Safety
-    ///
-    /// `storage` must point to initialized ThreadRuntimeStats. `out_stats` must point to
-    /// valid uninitialized memory for `zx_info_task_runtime_t`.
-    pub(crate) fn cpp_thread_runtime_stats_get_compensated(
-        storage: *mut core::ffi::c_void,
-        out_stats: *mut core::mem::MaybeUninit<zx_info_task_runtime_t>,
-    );
 
     /// Raises an exception for job debugger.
     ///

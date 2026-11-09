@@ -137,6 +137,7 @@ unsafe extern "C" {
         policy_exception_code: u32,
         policy_exception_data: u32,
     );
+    fn cpp_thread_current_signal_policy_kill();
     fn cpp_thread_memory_stall_state(thread: *const Thread) -> ThreadStallState;
     fn cpp_thread_set_memory_stall_state(thread: *mut Thread, value: ThreadStallState);
     fn cpp_thread_get_cpu_affinity(thread: *const Thread) -> cpu_mask_t;
@@ -164,18 +165,6 @@ unsafe extern "C" {
     fn cpp_thread_clear_migrate_fn(thread: *mut Thread);
     fn cpp_thread_set_context_switch_fn(thread: *mut Thread, ctx: *mut c_void);
     fn cpp_thread_clear_context_switch_fn(thread: *mut Thread);
-    fn cpp_thread_runtime_stats_init(storage: *mut c_void);
-    fn cpp_thread_runtime_stats_update_irq_save(storage: *mut c_void, new_state: ThreadStateKind);
-    fn cpp_thread_runtime_stats_add_page_fault_ticks(storage: *mut c_void, ticks: i64);
-    fn cpp_thread_runtime_stats_add_lock_contention_ticks(storage: *mut c_void, ticks: i64);
-    fn cpp_thread_runtime_stats_read(
-        storage: *const c_void,
-        out_result: *mut core::mem::MaybeUninit<ReadResult>,
-    );
-    fn cpp_thread_runtime_stats_get_compensated_ticks(
-        storage: *const c_void,
-        out_stats: *mut core::mem::MaybeUninit<TaskRuntimeStats>,
-    );
     fn cpp_scoped_memory_stall_init(storage: *mut core::mem::MaybeUninit<CppScopedMemoryStall>);
     fn cpp_scoped_memory_stall_destroy(stall: *mut CppScopedMemoryStall);
     fn cpp_scoped_thread_exception_context_init(
@@ -348,115 +337,6 @@ impl<F: FnMut() + Send> IntoContextSwitchFn for Option<&mut ContextSwitchFn<F>> 
     #[inline]
     fn into_context_switch_ctx(self) -> Option<*mut c_void> {
         self.map(|c| core::ptr::from_mut(c).cast())
-    }
-}
-
-/// Aggregate runtime statistics (in ticks) for a task (`TaskRuntimeStats`).
-///
-/// Not safe for concurrent use by multiple threads.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TaskRuntimeStats {
-    /// The total duration (in ticks) spent running on a CPU.
-    pub cpu_ticks: i64,
-    /// The total duration (in ticks) spent ready to run (queued).
-    pub queue_ticks: i64,
-    /// The total duration (in ticks) spent handling page faults.
-    pub page_fault_ticks: i64,
-    /// The total duration (in ticks) spent contended on kernel locks.
-    pub lock_contention_ticks: i64,
-}
-
-zr::static_assert_size_and_align!(TaskRuntimeStats, 32, 8);
-
-/// Sequence-locked per-thread scheduling state snapshot (`ThreadRuntimeStats::ThreadStats`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThreadStats {
-    /// Accumulated ticks spent in `ThreadStateKind::Running`.
-    pub total_running_ticks: i64,
-    /// Accumulated ticks spent in `ThreadStateKind::Ready`.
-    pub total_ready_ticks: i64,
-    /// Timestamp (in ticks) when the thread entered `current_state`.
-    pub state_change_ticks: i64,
-    /// Current scheduling state of the thread.
-    pub current_state: ThreadStateKind,
-}
-
-zr::static_assert_size_and_align!(ThreadStats, 32, 8);
-
-/// Coherent snapshot returned by [`ThreadRuntimeStats::read`] (`ThreadRuntimeStats::ReadResult`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadResult {
-    /// Snapshot of the thread's runtime state.
-    pub stats: ThreadStats,
-    /// Synchronized monotonic ticks sampled inside the seqlock read transaction.
-    pub now: i64,
-}
-
-zr::static_assert_size_and_align!(ReadResult, 40, 8);
-
-zr::define_opaque_storage_ffi! {
-    /// Per-thread runtime stats wrapper (`ThreadRuntimeStats`).
-    pub struct ThreadRuntimeStats(
-        object_constants_rs::kThreadRuntimeStatsStorageSize,
-        object_constants_rs::kThreadRuntimeStatsStorageAlign,
-        8,
-        cpp_thread_runtime_stats_init,
-    );
-}
-
-impl ThreadRuntimeStats {
-    /// Returns an in-place pin-initializer for a default `ThreadRuntimeStats`.
-    pub fn new() -> impl pin_init::PinInit<Self> {
-        // SAFETY: `PinInit` guarantees the destination slot is valid and properly aligned for
-        // `ThreadRuntimeStats`.
-        unsafe { Self::init() }
-    }
-
-    /// Updates the thread state with `IrqSave` seqlock synchronization.
-    pub fn update_irq_save(&self, new_state: ThreadStateKind) {
-        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
-        unsafe { cpp_thread_runtime_stats_update_irq_save(self.as_void_ptr(), new_state) };
-    }
-
-    /// Adds `delta` page fault ticks.
-    pub fn add_page_fault_ticks(&self, delta: i64) {
-        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
-        unsafe { cpp_thread_runtime_stats_add_page_fault_ticks(self.as_void_ptr(), delta) };
-    }
-
-    /// Adds `delta` lock contention ticks.
-    pub fn add_lock_contention_ticks(&self, delta: i64) {
-        // SAFETY: `self` is an initialized `ThreadRuntimeStats`.
-        unsafe { cpp_thread_runtime_stats_add_lock_contention_ticks(self.as_void_ptr(), delta) };
-    }
-
-    /// Returns a coherent snapshot of the `ThreadStats` state.
-    pub fn read(&self) -> ReadResult {
-        let mut out = core::mem::MaybeUninit::<ReadResult>::uninit();
-        // SAFETY: `self` is an initialized `ThreadRuntimeStats` and `out` is valid uninitialized
-        // storage initialized by `cpp_thread_runtime_stats_read`.
-        unsafe {
-            cpp_thread_runtime_stats_read(self.as_void_ptr().cast_const(), &raw mut out);
-            out.assume_init()
-        }
-    }
-
-    /// Returns the instantaneous runtime stats for the thread, including the time spent in its
-    /// current state (if `Ready` or `Running`).
-    pub fn get_compensated_task_runtime_stats(&self) -> TaskRuntimeStats {
-        let mut out = core::mem::MaybeUninit::<TaskRuntimeStats>::uninit();
-        // SAFETY: `self` is an initialized `ThreadRuntimeStats` and `out` is valid uninitialized
-        // storage initialized by `cpp_thread_runtime_stats_get_compensated_ticks`.
-        unsafe {
-            cpp_thread_runtime_stats_get_compensated_ticks(
-                self.as_void_ptr().cast_const(),
-                &raw mut out,
-            );
-            out.assume_init()
-        }
     }
 }
 
@@ -4363,6 +4243,16 @@ pub fn signal_policy_exception(policy_exception_code: u32, policy_exception_data
     }
 }
 
+/// Signals that the current process should be killed when the current syscall exits, because a
+/// policy with `ZX_POL_ACTION_KILL` was violated.
+///
+/// Like [`signal_policy_exception`], this is synchronous: the thread signals itself.
+pub fn signal_policy_kill() {
+    // SAFETY: Foreign function wrapper for Thread::Current::SignalPolicyKill, which only raises a
+    // signal on the calling thread.
+    unsafe { cpp_thread_current_signal_policy_kill() }
+}
+
 /// Migrates the current thread to the CPU identified by `target_cpu`, and hard-pins it there.
 ///
 /// # Safety
@@ -4783,9 +4673,9 @@ mod tests {
         AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
         ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY, MigrateFn,
         MigrateStage, SchedulerStateBaseProfile, ScopedMemoryAllocationDisabled, ScopedMemoryStall,
-        TaskRuntimeStats, Thread, ThreadLockGuard, ThreadPtr, ThreadRuntimeStats, ThreadStallState,
-        ThreadStateKind, create_etc, create_with_priority, current_exit, current_get,
-        current_get_backtrace, current_get_backtrace_with_fp, current_memory_allocation_state,
+        Thread, ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, create_etc,
+        create_with_priority, current_exit, current_get, current_get_backtrace,
+        current_get_backtrace_with_fp, current_memory_allocation_state,
         eager_resched_disable_count, layout, sleep_relative, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
@@ -4798,6 +4688,7 @@ mod tests {
     use crate::kernel::event::Event;
     use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
+    use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStatsStorage};
     use crate::kernel::types::{cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set};
     use crate::kernel::wait_queue::{
         BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
@@ -6830,7 +6721,7 @@ mod tests {
     fn thread_runtime_test() {
         const CPU_TICKS: zx_duration_mono_ticks_t = 10;
         const QUEUE_TICKS: zx_duration_mono_ticks_t = 20;
-        pin_init::stack_pin_init!(let stats = ThreadRuntimeStats::new());
+        pin_init::stack_pin_init!(let stats = ThreadRuntimeStatsStorage::new());
         let mut read_res = stats.read();
         let sched_stats = &read_res.stats;
 

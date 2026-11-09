@@ -44,6 +44,7 @@ void cpp_vm_aspace_dump(VmAspace* aspace, bool verbose);
 void cpp_vm_aspace_attach_to_thread(VmAspace* aspace, Thread* thread);
 uintptr_t cpp_vm_aspace_vdso_base_address(VmAspace* aspace);
 uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace);
+zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace, VmAspace::vm_usage_t* usage);
 bool cpp_vm_aspace_is_high_memory_priority(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
 zx_status_t cpp_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);

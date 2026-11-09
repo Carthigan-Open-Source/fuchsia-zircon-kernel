@@ -31,6 +31,7 @@ mod aspace_rs {
         ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
         NonTerminalAction, TerminalAction,
     };
+    use crate::vm::attribution::FractionalBytes;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm::vaddr_to_paddr;
     use crate::vm::vm_address_region::{
@@ -40,7 +41,7 @@ mod aspace_rs {
         VmAddressRegionEnumerator, VmAddressRegionEnumeratorType,
     };
     use crate::vm::vm_aspace::{
-        ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, vmm_flag,
+        ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, VmUsage, vmm_flag,
     };
     use crate::vm::vm_mapping::VmMapping;
     use crate::vm::vm_object::{Resizability, SnapshotType, VmObject, VmObjectReadWriteOptions};
@@ -48,7 +49,7 @@ mod aspace_rs {
     use crate::vm::{pmm, vmm};
     use crate::vm_unittests::test_helper::{
         ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, alloc_user, fill_and_test, fill_and_test_user,
-        make_committed_pager_vmo,
+        make_committed_pager_vmo, make_private_attribution_counts,
     };
     use core::ffi::c_void;
     use core::mem::{MaybeUninit, size_of, size_of_val};
@@ -1385,6 +1386,119 @@ mod aspace_rs {
         expect_true!(refp.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
 
         expect_ok!(aspace.destroy());
+    }
+
+    /// Tests that memory attribution and usage reporting work in a nested aspace hierarchy.
+    #[test]
+    fn vmaspace_nested_attribution_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let aspace =
+            unwrap_some!(VmAspace::create(Type::User, b"test-aspace"), "VmAspace::Create pointer");
+        let root_vmar = unwrap_some!(aspace.root_vmar(), "RootVmar pointer");
+
+        // 8 page vmar.
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 8,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            b"test vmar",
+        ));
+
+        // Child vmar that covers the first 4 pages of the previous vmar.
+        let subvmar1 = unwrap_ok!(vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 4,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            b"test vmar",
+        ));
+
+        // Grandchild vmar that covers the first 2 pages of the child.
+        let subvmar2 = unwrap_ok!(subvmar1.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 2,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            b"test vmar",
+        ));
+
+        // Make 2 page vmo.
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            2 * PAGE_SIZE,
+        ));
+
+        // Map VMO to grandchild.
+        expect_true!(aspace.is_user());
+        let mapping_result = unwrap_ok!(subvmar2.create_vm_mapping(
+            0,
+            2 * PAGE_SIZE_USIZE,
+            0,
+            0,
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            ARCH_RW_USER_FLAGS,
+            b"test-mapping",
+        ));
+
+        // Before committing pages, only mapped_bytes is non-zero.
+        expect_true!(
+            unwrap_ok!(aspace.get_memory_usage())
+                == VmUsage {
+                    mapped_bytes: 2 * PAGE_SIZE_USIZE,
+                    private_bytes: 0,
+                    shared_bytes: 0,
+                    scaled_shared_bytes: FractionalBytes::default(),
+                }
+        );
+
+        // Commit 2 pages into mapping.
+        assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+
+        // Verify that the two pages are counted for the parent vmar chain.
+        let expected_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
+        assert_true!(expected_counts == mapping_result.mapping.get_attributed_memory());
+        assert_true!(expected_counts == subvmar2.get_attributed_memory());
+        assert_true!(expected_counts == subvmar1.get_attributed_memory());
+        assert_true!(expected_counts == vmar.get_attributed_memory());
+        assert_true!(expected_counts == root_vmar.get_attributed_memory());
+
+        // Verify VmAspace::get_memory_usage reports the 2 private pages.
+        expect_true!(
+            unwrap_ok!(aspace.get_memory_usage())
+                == VmUsage {
+                    mapped_bytes: 2 * PAGE_SIZE_USIZE,
+                    private_bytes: 2 * PAGE_SIZE_USIZE,
+                    shared_bytes: 0,
+                    scaled_shared_bytes: FractionalBytes::default(),
+                }
+        );
+
+        // Share the first page via a copy-on-write clone so all four VmUsage fields are distinct.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        expect_true!(
+            unwrap_ok!(aspace.get_memory_usage())
+                == VmUsage {
+                    mapped_bytes: 2 * PAGE_SIZE_USIZE,
+                    private_bytes: PAGE_SIZE_USIZE,
+                    shared_bytes: PAGE_SIZE_USIZE,
+                    scaled_shared_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+                }
+        );
+        drop(clone);
+
+        // Destroy the aspace and verify get_memory_usage fails with INTERNAL.
+        assert_ok!(aspace.destroy());
+        expect_err!(aspace.get_memory_usage(), Status::INTERNAL);
     }
 
     /// Tests memory priority propagation through hierarchies.

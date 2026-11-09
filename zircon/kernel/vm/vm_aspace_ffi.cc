@@ -108,6 +108,11 @@ FFI_ALWAYS_INLINE uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace) {
   return aspace->vdso_code_address();
 }
 
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace,
+                                                             VmAspace::vm_usage_t* usage) {
+  return aspace->GetMemoryUsage(usage);
+}
+
 FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_high_memory_priority(VmAspace* aspace) {
   return aspace->IsHighMemoryPriority();
 }

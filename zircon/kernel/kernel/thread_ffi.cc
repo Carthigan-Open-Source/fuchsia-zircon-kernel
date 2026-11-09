@@ -376,6 +376,11 @@ FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_exception(uint32_t polic
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_kill() {
+  Thread::Current::SignalPolicyKill();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_cpu_affinity(const Thread* thread) {
   DEBUG_ASSERT(thread != nullptr);
   return thread->GetCpuAffinity();
@@ -580,14 +585,6 @@ FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_page_fault_ticks(
 FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
     void* storage, zx_duration_mono_ticks_t ticks) {
   static_cast<ThreadRuntimeStats*>(storage)->AddLockContentionTicks(ticks);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated(
-    void* storage, ffi::Uninitialized<zx_info_task_runtime_t>* out_stats) {
-  TaskRuntimeStats stats =
-      static_cast<ThreadRuntimeStats*>(storage)->GetCompensatedTaskRuntimeStats();
-  out_stats->Initialize(stats);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

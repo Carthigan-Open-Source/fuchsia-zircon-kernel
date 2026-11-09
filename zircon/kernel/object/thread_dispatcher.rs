@@ -17,9 +17,7 @@ use super::thread_dispatcher_ffi::{
     cpp_thread_dispatcher_lock_acquire, cpp_thread_dispatcher_lock_release,
     cpp_thread_dispatcher_release_core_thread_observation, cpp_thread_dispatcher_reset_core_thread,
     cpp_thread_dispatcher_set_core_thread, cpp_thread_dispatcher_set_user_entry,
-    cpp_thread_handle_single_shot_exiting, cpp_thread_runtime_stats_add_lock_contention_ticks,
-    cpp_thread_runtime_stats_add_page_fault_ticks, cpp_thread_runtime_stats_get_compensated,
-    cpp_thread_runtime_stats_init, cpp_thread_runtime_stats_update, cpp_thread_start_routine_entry,
+    cpp_thread_handle_single_shot_exiting, cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
@@ -34,6 +32,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::scheduler_state::{
     DEFAULT_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
 };
+use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStatsStorage};
 use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use crate::user_copy::{UserInPtr, UserOutPtr};
@@ -58,16 +57,6 @@ const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(DISPATCHER_THREAD_CREATE_COUNT, "dispatcher.thread.create", Sum);
 define_kcounter!(DISPATCHER_THREAD_DESTROY_COUNT, "dispatcher.thread.destroy", Sum);
-
-zr::define_opaque_storage_ffi! {
-    /// Opaque storage wrapper for `ThreadRuntimeStats`.
-    pub(crate) struct ThreadRuntimeStatsStorage(
-        object_constants::kThreadRuntimeStatsStorageSize,
-        object_constants::kThreadRuntimeStatsStorageAlign,
-        8,
-        cpp_thread_runtime_stats_init,
-    );
-}
 
 /// Internal state storage for `ThreadDispatcher`.
 ///
@@ -175,9 +164,7 @@ impl ThreadDispatcherState {
             },
             process,
             state: ThreadState::new().into(),
-            // SAFETY: `ThreadRuntimeStatsStorage::init()` initializes the opaque storage via
-            // placement new.
-            runtime_stats <- unsafe { ThreadRuntimeStatsStorage::init() },
+            runtime_stats <- ThreadRuntimeStatsStorage::new(),
             blocked_reason: core::sync::atomic::AtomicU32::new(Blocked::NONE.0),
             exceptionate <- Exceptionate::new(zx_types::ZX_EXCEPTION_CHANNEL_TYPE_THREAD),
             exception: None.into(),
@@ -1403,7 +1390,10 @@ impl ThreadDispatcher {
             // consider the process to be dead.
             {
                 let _interrupt_disable = crate::arch_rs::InterruptDisableGuard::new();
-                self.update_runtime_stats(ThreadStateKind::Death);
+                // SAFETY: `_interrupt_disable` disables interrupts for the duration of this scope.
+                unsafe {
+                    self.update_runtime_stats(ThreadStateKind::Death);
+                }
             }
             ksync::lock!(let mut guard = self.state().lock_lock());
             // put ourselves into the dead state
@@ -1475,13 +1465,14 @@ impl ThreadDispatcher {
     /// thread state (e.g. on context switches or scheduling state changes to account for time
     /// spent in each state).
     ///
-    /// Must be called with interrupts disabled.
-    pub fn update_runtime_stats(&self, new_state: ThreadStateKind) {
+    /// # Safety
+    ///
+    /// Interrupts must be disabled.
+    pub unsafe fn update_runtime_stats(&self, new_state: ThreadStateKind) {
         self.state().canary.assert();
-        // SAFETY: Storage pointer is valid and points to initialized ThreadRuntimeStats; the
-        // caller ensures interrupts are disabled, which the shim asserts.
+        // SAFETY: The caller guarantees interrupts are disabled.
         unsafe {
-            cpp_thread_runtime_stats_update(self.state().runtime_stats.as_void_ptr(), new_state);
+            self.state().runtime_stats.update(new_state);
         }
     }
 
@@ -1489,23 +1480,13 @@ impl ThreadDispatcher {
     /// handling.
     pub fn add_page_fault_ticks(&self, ticks: zx_types::zx_duration_mono_ticks_t) {
         self.state().canary.assert();
-        // SAFETY: Storage pointer is valid and points to initialized ThreadRuntimeStats.
-        unsafe {
-            cpp_thread_runtime_stats_add_page_fault_ticks(
-                self.state().runtime_stats.as_void_ptr(),
-                ticks,
-            );
-        }
+        self.state().runtime_stats.add_page_fault_ticks(ticks);
     }
 
     /// Updates time spent contended on locks. This is called by lock implementations.
     pub fn add_lock_contention_ticks(&self, ticks: zx_types::zx_duration_mono_ticks_t) {
         self.state().canary.assert();
-        // SAFETY: Storage pointer is valid and points to initialized ThreadRuntimeStats.
-        unsafe {
-            let stats = self.state().runtime_stats.as_void_ptr();
-            cpp_thread_runtime_stats_add_lock_contention_ticks(stats, ticks);
-        }
+        self.state().runtime_stats.add_lock_contention_ticks(ticks);
     }
 
     /// Executes a closure with a reference to the current user thread's `ThreadDispatcher`.
@@ -1544,17 +1525,7 @@ impl ThreadDispatcher {
 
     /// Returns thread task runtime stats.
     pub fn get_runtime_stats(&self) -> zx_info_task_runtime_t {
-        self.state().canary.assert();
-        let mut info = MaybeUninit::<zx_info_task_runtime_t>::uninit();
-        // SAFETY: `info` is a valid uninitialized out-pointer and the runtime stats pointer
-        // is valid.
-        unsafe {
-            cpp_thread_runtime_stats_get_compensated(
-                self.state().runtime_stats.as_void_ptr(),
-                &raw mut info,
-            );
-            info.assume_init()
-        }
+        self.get_compensated_task_runtime_stats().into()
     }
 
     /// Assuming the thread is stopped waiting for an exception response, returns the exception
@@ -1747,6 +1718,13 @@ impl ThreadDispatcher {
     pub fn exceptionate(&self) -> &Exceptionate {
         self.assert_canary();
         &self.state().exceptionate
+    }
+
+    /// Fetches a consistent snapshot of the runtime stats, compensated for unaccumulated runtime
+    /// in the ready or running state.
+    pub fn get_compensated_task_runtime_stats(&self) -> TaskRuntimeStats {
+        self.state().canary.assert();
+        self.state().runtime_stats.get_compensated_task_runtime_stats()
     }
 }
 
@@ -1941,6 +1919,7 @@ mod tests {
     use crate::arch_rs::{ArchExceptionContext, InterruptDisableGuard, UserEntryState};
     use crate::kernel::event::Event;
     use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, SchedulerStateBaseProfile};
+    use crate::kernel::task_runtime_stats::TaskRuntimeStats;
     use crate::kernel::thread::Thread;
     use crate::user_copy::{UserInPtr, UserOutPtr};
     use crate::user_memory::UserMemory;
@@ -2039,9 +2018,16 @@ mod tests {
         expect_eq!(info_with_affinity.cpu_affinity_mask.mask[0], 1);
 
         // Verify that page fault and lock contention ticks are accumulated into the runtime
-        // stats; the thread has never run, so its cpu time stays at zero.
+        // stats; the thread has never run, so its cpu and queue ticks stay at zero.
+        let initial_ticks = thread.dispatcher().get_compensated_task_runtime_stats();
+        expect_true!(initial_ticks == TaskRuntimeStats::default());
         thread.dispatcher().add_page_fault_ticks(1000);
         thread.dispatcher().add_lock_contention_ticks(2000);
+        let tick_stats = thread.dispatcher().get_compensated_task_runtime_stats();
+        expect_eq!(tick_stats.cpu_ticks, 0);
+        expect_eq!(tick_stats.queue_ticks, 0);
+        expect_eq!(tick_stats.page_fault_ticks, 1000);
+        expect_eq!(tick_stats.lock_contention_ticks, 2000);
         let runtime_stats = thread.dispatcher().get_runtime_stats();
         expect_eq!(runtime_stats.cpu_time, 0);
         expect_true!(runtime_stats.page_fault_time > 0);

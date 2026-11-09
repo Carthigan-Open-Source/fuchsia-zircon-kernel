@@ -7,6 +7,7 @@
 use super::arch_vm_aspace::{
     ArchMmuFlags, ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
 };
+use super::attribution::FractionalBytes;
 use super::name::name_to_c_buf;
 use super::vm_address_region::VmAddressRegion;
 use super::vm_mapping::VmMapping;
@@ -99,6 +100,60 @@ impl LockClass for VmAspaceRegionLockClass {
 pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
 
 pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, TrackedCriticalMutex>;
+
+/// A collection of memory usage counts (`VmAspace::vm_usage_t`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmUsage {
+    /// A count of bytes covered by VmMapping ranges.
+    pub mapped_bytes: usize,
+
+    // For the fields below, a byte is considered committed if a VmMapping covers a range of a
+    // VmObject that contains that byte's page, and the page has physical memory allocated to it.
+    /// A count of committed bytes that are only mapped into this address space and are not shared
+    /// between VMOs via copy-on-write.
+    pub private_bytes: usize,
+
+    /// A count of committed bytes that are mapped into this and at least one other address space,
+    /// or are shared between VMOs via copy-on-write (even if the VMOs are both mapped into this
+    /// address space).
+    pub shared_bytes: usize,
+
+    /// A number that estimates the fraction of shared_bytes that this address space is responsible
+    /// for keeping alive.
+    ///
+    /// An estimate of:
+    ///   For each shared, committed page:
+    ///   share_factor = (number of VMOs sharing this page) *
+    ///                  (number of address spaces mapping this page)
+    ///   scaled_shared_bytes += kPageSize / share_factor
+    ///
+    /// This number is strictly smaller than shared_bytes.
+    pub scaled_shared_bytes: FractionalBytes,
+}
+
+zr::static_assert!(
+    core::mem::size_of::<VmUsage>() == core::mem::size_of::<bindings::VmAspace_vm_usage_t>()
+);
+zr::static_assert!(
+    core::mem::align_of::<VmUsage>() == core::mem::align_of::<bindings::VmAspace_vm_usage_t>()
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmUsage, mapped_bytes)
+        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, mapped_bytes)
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmUsage, private_bytes)
+        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, private_bytes)
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmUsage, shared_bytes)
+        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, shared_bytes)
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmUsage, scaled_shared_bytes)
+        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, scaled_shared_bytes)
+);
 
 #[repr(transparent)]
 pub struct VmAspace {
@@ -628,6 +683,21 @@ impl VmAspace {
     pub fn vdso_code_address(&self) -> usize {
         // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
         unsafe { bindings::cpp_vm_aspace_vdso_code_address(self.as_ffi_ptr()) }
+    }
+
+    /// Counts memory usage under the VmAspace.
+    pub fn get_memory_usage(&self) -> Result<VmUsage, Status> {
+        let mut usage = VmUsage::default();
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, and `usage` is
+        // layout-compatible with `VmAspace::vm_usage_t` and valid for writing.
+        let status = unsafe {
+            bindings::cpp_vm_aspace_get_memory_usage(
+                self.as_ffi_ptr(),
+                core::ptr::from_mut(&mut usage).cast(),
+            )
+        };
+        Status::ok(status)?;
+        Ok(usage)
     }
 
     /// Returns whether this address space is currently set to be a high memory priority.

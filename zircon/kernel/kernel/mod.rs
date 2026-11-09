@@ -37,6 +37,7 @@ pub mod semaphore;
 pub mod spin_tracing;
 pub mod spinlock;
 pub mod stats;
+pub mod task_runtime_stats;
 pub mod task_runtime_timers;
 pub mod thread;
 pub mod timer;
