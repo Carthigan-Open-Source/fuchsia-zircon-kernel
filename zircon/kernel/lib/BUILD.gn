@@ -64,7 +64,6 @@ all_libs = [
   "page-map",
   "page_cache",
   "percpu_writer",
-  "perfmon",
   "persistent-debuglog",
   "pow2_range_allocator",
   "power-management",
