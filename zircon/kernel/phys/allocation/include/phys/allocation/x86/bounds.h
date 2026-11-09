@@ -1,11 +1,11 @@
-// Copyright 2022 The Fuchsia Authors
+// Copyright 2026 The Fuchsia Authors
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ARCH_ALLOCATION_H_
-#define ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ARCH_ALLOCATION_H_
+#ifndef ZIRCON_KERNEL_PHYS_ALLOCATION_INCLUDE_PHYS_ALLOCATION_X86_BOUNDS_H_
+#define ZIRCON_KERNEL_PHYS_ALLOCATION_INCLUDE_PHYS_ALLOCATION_X86_BOUNDS_H_
 
 #include <stdint.h>
 
@@ -16,4 +16,4 @@ constexpr ktl::optional<uint64_t> kArchAllocationMinAddr = uint64_t{1} << 20;
 
 constexpr ktl::optional<uint64_t> kArchAllocationMaxAddr = ktl::nullopt;
 
-#endif  // ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ARCH_ALLOCATION_H_
+#endif  // ZIRCON_KERNEL_PHYS_ALLOCATION_INCLUDE_PHYS_ALLOCATION_X86_BOUNDS_H_

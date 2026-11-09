@@ -157,6 +157,7 @@ if (toolchain_environment == "kernel.phys" ||
     visibility = [
       ":*",
       "$arch_phys:address-space",
+      "allocation:*",
       "handoff-prep:*",
       "log:*",
     ]
@@ -199,8 +200,8 @@ if (toolchain_environment == "kernel.phys" ||
     sources = [ "address-space.cc" ]
     deps = [
       ":address-space-map",
-      ":allocation",
       "$arch_phys:address-space",
+      "allocation",
       "uart",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/system/ulib/uart",
@@ -211,7 +212,7 @@ if (toolchain_environment == "kernel.phys" ||
     public_deps = [ ":address-space.header" ]
 
     sources = [ "address-space-map.cc" ]
-    deps = [ ":allocation" ]
+    deps = [ "allocation" ]
   }
 
   library_headers("stdout.headers") {
@@ -265,79 +266,6 @@ if (toolchain_environment == "kernel.phys" ||
     sources = [ "raw-header.S" ]
   }
 
-  static_library("allocation") {
-    complete_static_lib = true
-
-    public = [ "include/phys/allocation.h" ]
-    if (toolchain_environment != "kernel.efi") {
-      sources = [ "allocation.cc" ]
-      deps = [
-        ":address-space.header",
-        "runtime:headers",
-        "//zircon/kernel/phys/lib/memalloc",
-      ]
-    }
-    public_deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-
-      # allocation.h has #include <lib/memalloc/pool.h>.
-      # allocation.h has #include <lib/memalloc/range.h>.
-      "//zircon/kernel/phys/lib/memalloc:headers",
-
-      # allocation.h has #include <fbl/alloc_checker.h>.
-      "//zircon/system/ulib/fbl",
-
-      # allocation.h has #include <lib/fit/result.h>.
-      "//zircon/system/ulib/zx",
-    ]
-    public_configs = [ ":includes" ]
-  }
-
-  # This is only linked into a main phys executable and not into secondary
-  # modules, which only get the pool set up here handed off.
-  source_set("allocation-init") {
-    sources = [
-      "$arch_phys/include/phys/arch/arch-allocation.h",
-      "allocation-init.cc",
-    ]
-    public_deps = [ ":allocation" ]
-  }
-
-  source_set("new") {
-    public = [ "include/phys/new.h" ]
-    public_deps = [
-      # <phys/new.h> has #include <phys/allocation.h>.
-      ":allocation",
-
-      # <phys/new.h> has #include <lib/trivial-allocator/new.h>
-      "//src/lib/trivial-allocator",
-    ]
-  }
-
-  source_set("zbitl-allocation") {
-    public = [ "include/phys/zbitl-allocation.h" ]
-    sources = [ "zbitl-allocation.cc" ]
-    deps = [
-      ":allocation",
-      "//zircon/system/ulib/fbl",
-    ]
-    public_deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-
-      # zbitl-allocation.h has #include "allocation.h".
-      ":allocation",
-
-      # zbitl-allocation.h has #include <lib/zbitl/storage-traits.h>.
-      "//src/lib/zbitl",
-
-      # zbitl-allocation.h has #include <lib/fit/result.h>.
-      "//zircon/system/ulib/zx",
-    ]
-    public_configs = [ ":includes" ]
-  }
-
   # This is a little library instead of a source_set() so it can be included
   # implicitly by zbi_executable() without adding bloat to the tiny tests that
   # don't use it.
@@ -350,7 +278,7 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       ":address-space",
-      ":allocation-init",
+      "allocation",
       "runtime",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
@@ -378,6 +306,7 @@ if (toolchain_environment == "kernel.phys" ||
     public_configs = [ ":includes" ]
     public_deps = [
       ":address-space.header",
+      "allocation",
       "//sdk/lib/fit",
       "//src/lib/elfldltl",
       "//src/lib/zbitl",
@@ -387,10 +316,7 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/libc",
       "//zircon/system/ulib/zx",
     ]
-    deps = [
-      ":allocation",
-      "handoff",
-    ]
+    deps = [ "handoff" ]
   }
 
   # This is always in phys_config_deps, but it only does anything in a

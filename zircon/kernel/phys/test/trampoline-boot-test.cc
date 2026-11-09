@@ -27,9 +27,9 @@
 #include <ktl/limits.h>
 #include <ktl/string_view.h>
 #include <ktl/unique_ptr.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
+#include <phys/allocation/new.h>
 #include <phys/boot-zbi/boot-zbi.h>
-#include <phys/new.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 #include <pretty/cpp/sizes.h>

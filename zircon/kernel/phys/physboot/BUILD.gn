@@ -28,9 +28,9 @@ zbi_executable("physboot") {
   deps = [
     "..:address-space",
     "..:address-space-map",
-    "..:allocation",
     "..:elf-image",
     "..:stdout",
+    "../allocation",
     "../boot-zbi",
     "../handoff",
     "../handoff-prep",

@@ -30,8 +30,7 @@
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <phys/address-space.h>
-
-#include "allocation.h"
+#include <phys/allocation/allocation.h>
 
 class ElfImage {
  public:

@@ -24,7 +24,7 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>

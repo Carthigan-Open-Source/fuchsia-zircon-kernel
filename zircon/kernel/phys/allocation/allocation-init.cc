@@ -8,8 +8,8 @@
 
 #include <fbl/no_destructor.h>
 #include <ktl/array.h>
-#include <phys/allocation.h>
-#include <phys/arch/arch-allocation.h>
+#include <phys/allocation/allocation.h>
+#include <phys/allocation/bounds.h>
 
 #include <ktl/enforce.h>
 

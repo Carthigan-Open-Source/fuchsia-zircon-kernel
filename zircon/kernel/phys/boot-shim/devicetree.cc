@@ -25,7 +25,7 @@
 #include <ktl/limits.h>
 #include <ktl/type_traits.h>
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed.h>
 #include <phys/runtime/main.h>

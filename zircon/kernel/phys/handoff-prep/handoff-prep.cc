@@ -21,7 +21,8 @@
 #include <ktl/tuple.h>
 #include <ktl/utility.h>
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
+#include <phys/allocation/new.h>
 #include <phys/boot-options.h>
 #include <phys/elf-image.h>
 #include <phys/handoff-prep/handoff-prep.h>
@@ -29,7 +30,6 @@
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/log/log.h>
-#include <phys/new.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>

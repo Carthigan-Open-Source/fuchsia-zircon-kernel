@@ -11,7 +11,7 @@
 
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 
 // The Log is a FILE-compatible object that accumulates output in a contiguous
 // buffer of whole pages suitable for later handoff.  It knows nothing about

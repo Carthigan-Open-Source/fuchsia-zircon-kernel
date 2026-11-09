@@ -4,12 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/zbitl-allocation.h"
-
 #include <lib/memalloc/range.h>
 
 #include <fbl/alloc_checker.h>
 #include <ktl/utility.h>
+#include <phys/allocation/zbitl.h>
 
 #include <ktl/enforce.h>
 

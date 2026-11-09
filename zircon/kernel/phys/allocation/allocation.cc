@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/allocation.h"
+#include "phys/allocation/allocation.h"
 
 #include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>

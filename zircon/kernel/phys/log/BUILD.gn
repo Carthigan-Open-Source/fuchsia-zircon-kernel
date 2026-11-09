@@ -12,8 +12,8 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/log/log.h> has #include <phys/allocation.h>
-    "//zircon/kernel/phys:allocation",
+    # <phys/log/log.h> has #include <phys/allocation/allocation.h>
+    "//zircon/kernel/phys/allocation",
   ]
 }
 

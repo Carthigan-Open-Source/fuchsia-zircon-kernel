@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 
 // This method is in a separate file and separate GN phys:address-space-map
 // static_library() so that its users don't need to link in the bootstrapping

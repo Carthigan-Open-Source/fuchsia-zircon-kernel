@@ -23,7 +23,7 @@
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/elf-image.h>
 #include <phys/handoff-prep/handoff-prep.h>

@@ -37,14 +37,13 @@ library_headers("headers") {
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/elf-image.h>
     "//zircon/kernel/phys:elf-image",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/new.h>
-    "//zircon/kernel/phys:new",
-
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/uart/driver.h>
     "//zircon/kernel/phys/uart:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/zbitl-allocation.h>
-    "//zircon/kernel/phys:zbitl-allocation",
+    # <phys/handoff-prep/handoff-prep.h> has #include
+    # <phys/allocation/zbitl-allocation.h> <phys/handoff-prep/handoff-prep.h>
+    # has #include <phys/allocation/new.h>
+    "//zircon/kernel/phys/allocation",
 
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/handoff.h>
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/ptr.h>
@@ -86,12 +85,10 @@ source_set("handoff-prep") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys:address-space-map",
-    "//zircon/kernel/phys:allocation",
     "//zircon/kernel/phys:boot-options",
     "//zircon/kernel/phys:elf-image",
-    "//zircon/kernel/phys:new",
     "//zircon/kernel/phys:stdout",
-    "//zircon/kernel/phys:zbitl-allocation",
+    "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/handoff",
     "//zircon/kernel/phys/lib/memalloc",
     "//zircon/kernel/phys/log",

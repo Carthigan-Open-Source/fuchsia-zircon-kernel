@@ -18,7 +18,7 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <phys/address-space.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>

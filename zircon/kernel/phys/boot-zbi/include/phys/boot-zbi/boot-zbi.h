@@ -16,7 +16,7 @@
 
 #include <ktl/optional.h>
 #include <ktl/span.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 
 // BootZbi represents a bootable ZBI and manages the memory allocation and ZBI
 // protocol details for getting its kernel image and data ZBI in place and

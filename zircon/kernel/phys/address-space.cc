@@ -20,7 +20,7 @@
 #include <ktl/ref.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>

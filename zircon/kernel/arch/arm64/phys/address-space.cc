@@ -20,7 +20,7 @@
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <phys/arch/address-space.h>
 
 #include <ktl/enforce.h>

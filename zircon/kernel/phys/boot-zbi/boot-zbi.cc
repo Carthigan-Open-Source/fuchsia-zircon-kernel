@@ -19,7 +19,7 @@
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
-#include <phys/allocation.h>
+#include <phys/allocation/allocation.h>
 #include <pretty/cpp/sizes.h>
 
 #include <ktl/enforce.h>

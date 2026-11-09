@@ -25,8 +25,8 @@ if (current_cpu == "x64") {
       "//src/lib/zbitl",
       "//zircon/kernel/lib/acpi_lite",
       "//zircon/kernel/phys:address-space",
-      "//zircon/kernel/phys:allocation-init",
       "//zircon/kernel/phys:stdout",
+      "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/runtime",
@@ -77,7 +77,7 @@ if (current_cpu == "x64") {
       ":linuxboot.h",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys:address-space",
-      "//zircon/kernel/phys:allocation",
+      "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/zircon-internal",
@@ -105,7 +105,7 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/phys:address-space.header",
-      "//zircon/kernel/phys:allocation",
+      "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/runtime",
     ]
@@ -134,7 +134,7 @@ if (current_cpu == "x64") {
     deps = [
       ":legacy-boot",
       "//zircon/kernel/phys:address-space",
-      "//zircon/kernel/phys:allocation",
+      "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/runtime",
       "//zircon/kernel/phys/test:test-main",
     ]

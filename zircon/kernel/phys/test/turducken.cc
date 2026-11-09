@@ -21,9 +21,9 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/address-space.h>
+#include <phys/allocation/zbitl.h>
 #include <phys/boot-zbi/fixed-address-boot-zbi.h>
 #include <phys/runtime/symbolize.h>
-#include <phys/zbitl-allocation.h>
 
 #include "ktl/iterator.h"
 #include "test-main.h"

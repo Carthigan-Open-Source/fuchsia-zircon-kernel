@@ -77,8 +77,7 @@ source_set("devicetree-test-main") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:allocation",
-    "//zircon/kernel/phys:allocation-init",
+    "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/lib/boot-shim",
     "//zircon/kernel/phys/uart",
     "//zircon/system/ulib/uart",
@@ -211,8 +210,7 @@ common_test("memory-test") {
   deps = [
     ":test-main",
     "..:address-space",
-    "..:allocation",
-    "..:new",
+    "../allocation",
     "../uart",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -244,9 +242,8 @@ phys_zbi_test("zbi-decompress-test") {
   deps = [
     ":test-main",
     "..:address-space",
-    "..:allocation",
     "..:zbi-memory",
-    "..:zbitl-allocation",
+    "../allocation",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -265,10 +262,8 @@ zbi_executable("boot-zbi-load-test") {
     ":test-main",
     ":turducken",
     "..:address-space",
-    "..:allocation",
-    "..:new",
     "..:zbi-memory",
-    "..:zbitl-allocation",
+    "../allocation",
     "../boot-zbi",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
@@ -295,7 +290,7 @@ source_set("turducken") {
   public = [ "turducken.h" ]
   public_configs = [ ":includes" ]
   public_deps = [
-    "..:allocation",
+    "../allocation",
     "../boot-zbi",
     "../runtime",
     "//sdk/lib/zbi-format",
@@ -309,7 +304,6 @@ source_set("turducken") {
     ":zbi-test-main",
     "..:address-space",
     "..:zbi-memory",
-    "..:zbitl-allocation",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -454,7 +448,7 @@ zbi_executable("trampoline-boot-test") {
   sources = [ "trampoline-boot-test.cc" ]
   deps = [
     ":turducken",
-    "..:new",
+    "../allocation",
     "../boot-zbi",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/boot-options",

@@ -18,9 +18,9 @@
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
+#include <phys/allocation/zbitl.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
-#include <phys/zbitl-allocation.h>
 #include <pretty/cpp/sizes.h>
 
 #include <ktl/enforce.h>
