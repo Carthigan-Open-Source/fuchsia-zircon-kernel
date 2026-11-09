@@ -38,10 +38,29 @@ pub enum ThreadStateKind {
     Death = 7,
 }
 
-// LINT.ThenChange(//zircon/kernel/kernel/thread_ffi.cc:thread_state)
-
 zr::static_assert!(core::mem::size_of::<ThreadStateKind>() == 1);
 zr::static_assert!(core::mem::align_of::<ThreadStateKind>() == 1);
+
+impl TryFrom<u8> for ThreadStateKind {
+    type Error = u8;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Initial),
+            1 => Ok(Self::Ready),
+            2 => Ok(Self::Running),
+            3 => Ok(Self::Blocked),
+            4 => Ok(Self::BlockedReadLock),
+            5 => Ok(Self::Sleeping),
+            6 => Ok(Self::Suspended),
+            7 => Ok(Self::Death),
+            other => Err(other),
+        }
+    }
+}
+
+// LINT.ThenChange(//zircon/kernel/kernel/thread_ffi.cc:thread_state)
 
 /// Facade for the C++ `SchedulerState` class.
 ///

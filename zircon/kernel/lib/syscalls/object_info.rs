@@ -409,7 +409,7 @@ pub fn sys_object_get_info(
                 } else if let Some(process) = dispatcher.downcast::<ProcessDispatcher>() {
                     process.get_runtime_stats()
                 } else if let Some(thread) = dispatcher.downcast::<ThreadDispatcher>() {
-                    thread.get_runtime_stats()
+                    thread.get_compensated_task_runtime_stats().into()
                 } else {
                     return Err(Status::WRONG_TYPE);
                 };

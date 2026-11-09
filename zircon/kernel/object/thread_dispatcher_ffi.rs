@@ -4,6 +4,16 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::ffi::c_char;
+use core::mem::MaybeUninit;
+
+use fbl::{DoublyLinkedListContainable, RefPtr};
+use zx_status::Status;
+use zx_types::{
+    ZX_MAX_NAME_LEN, zx_duration_mono_ticks_t, zx_exception_context_t, zx_excp_type_t, zx_koid_t,
+    zx_status_t,
+};
+
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
@@ -11,12 +21,9 @@ use super::thread_dispatcher::{
     Blocked, CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState,
 };
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::kernel::thread::Thread;
-use core::ffi::c_char;
-use core::mem::MaybeUninit;
-use fbl::{DoublyLinkedListContainable, RefPtr};
-use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_koid_t, zx_status_t};
 
 unsafe extern "C" {
     /// Returns a raw pointer to the current thread dispatcher.
@@ -245,22 +252,53 @@ pub extern "C" fn rust_thread_dispatcher_is_dying_or_dead(thread: &ThreadDispatc
     thread.is_dying_or_dead()
 }
 
-/// Returns a pointer to the thread's runtime stats storage.
-///
-/// TRANSITIONAL: while `ThreadRuntimeStats` remains a C++ type, the `ThreadDispatcher` C++
-/// inlines (`UpdateRuntimeStats`, `AddPageFaultTicks`, `AddLockContentionTicks`,
-/// `GetCompensatedTaskRuntimeStats`) resolve the object through this entry and call its methods
-/// directly. The canary check the C++ methods performed lives here.
+/// Fetches a consistent snapshot of the runtime stats, compensated for unaccumulated runtime in the
+/// ready or running state.
 ///
 /// # Safety
 ///
-/// `thread` must be a valid reference.
+/// `out_stats` must point to valid writable storage for a `TaskRuntimeStats`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_get_runtime_stats(
+pub unsafe extern "C" fn rust_thread_dispatcher_get_compensated_task_runtime_stats(
     thread: &ThreadDispatcher,
-) -> *mut core::ffi::c_void {
-    thread.assert_canary();
-    thread.state().runtime_stats.as_void_ptr()
+    out_stats: *mut TaskRuntimeStats,
+) {
+    let stats = thread.get_compensated_task_runtime_stats();
+    // SAFETY: Caller guarantees `out_stats` points to valid writable storage for a
+    // `TaskRuntimeStats`.
+    unsafe {
+        out_stats.write(stats);
+    }
+}
+
+/// Updates the runtime stats for this thread/process when changing thread state.
+///
+/// Must be called with interrupts disabled.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_dispatcher_update_runtime_stats(
+    thread: &ThreadDispatcher,
+    new_state: u8,
+) {
+    let new_state = ThreadStateKind::try_from(new_state).expect("invalid thread_state");
+    thread.update_runtime_stats(new_state);
+}
+
+/// Updates time spent handling page faults.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_dispatcher_add_page_fault_ticks(
+    thread: &ThreadDispatcher,
+    ticks: zx_duration_mono_ticks_t,
+) {
+    thread.add_page_fault_ticks(ticks);
+}
+
+/// Updates time spent contended on locks.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_dispatcher_add_lock_contention_ticks(
+    thread: &ThreadDispatcher,
+    ticks: zx_duration_mono_ticks_t,
+) {
+    thread.add_lock_contention_ticks(ticks);
 }
 
 /// Called when the current thread is exiting.

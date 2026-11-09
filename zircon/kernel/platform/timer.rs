@@ -308,6 +308,7 @@ pub const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES: u8 = 1 << 3;
 
 unsafe extern "C" {
     fn cpp_timer_current_mono_ticks() -> InstantMonoTicks;
+    fn cpp_timer_current_mono_ticks_synchronized_after_and_before_stores() -> InstantMonoTicks;
     fn cpp_timer_current_boot_ticks() -> InstantBootTicks;
     fn cpp_current_mono_time() -> InstantMono;
     fn cpp_current_boot_time() -> InstantBoot;
@@ -387,6 +388,34 @@ pub fn timer_current_mono_ticks() -> InstantMonoTicks {
     // SAFETY: Calling this FFI function has no preconditions and safely returns the platform timer
     // ticks.
     unsafe { cpp_timer_current_mono_ticks() }
+}
+
+/// Access the platform specific monotonic ticks counter, carrying the platform-required barriers
+/// to ensure that the timer cannot be re-ordered conceptually with operations specified via the
+/// `GET_TICKS_SYNC_FLAG_*` constants.
+#[inline]
+pub fn timer_current_mono_ticks_synchronized<const FLAGS: u8>() -> InstantMonoTicks {
+    const {
+        assert!(
+            FLAGS
+                == (GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS
+                    | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS)
+                || FLAGS
+                    == (GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES
+                        | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES)
+        );
+    }
+    if FLAGS
+        == (GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS)
+    {
+        // SAFETY: Calling this FFI function has no preconditions and safely returns the platform
+        // timer ticks synchronized with loads.
+        unsafe { cpp_timer_current_mono_ticks() }
+    } else {
+        // SAFETY: Calling this FFI function has no preconditions and safely returns the platform
+        // timer ticks synchronized with stores.
+        unsafe { cpp_timer_current_mono_ticks_synchronized_after_and_before_stores() }
+    }
 }
 
 /// High-precision timer ticks per second.

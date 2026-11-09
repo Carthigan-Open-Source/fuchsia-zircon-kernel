@@ -27,12 +27,12 @@ use crate::arch_rs::debugger::{
     arch_get_vector_regs, arch_set_debug_regs, arch_set_fp_regs, arch_set_general_regs,
     arch_set_single_step, arch_set_vector_regs,
 };
-use crate::arch_rs::{ArchExceptionContext, UserEntryState};
+use crate::arch_rs::{ArchExceptionContext, UserEntryState, ints_disabled};
 use crate::counters::define_kcounter;
 use crate::kernel::scheduler_state::{
     DEFAULT_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
 };
-use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStatsStorage};
+use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStats};
 use crate::kernel::thread::{Thread, ThreadPtr, with_exception_context};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedSpinlock};
 use crate::user_copy::{UserInPtr, UserOutPtr};
@@ -47,8 +47,8 @@ use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
     ZX_ERR_INTERNAL_INTR_KILLED, ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED,
-    ZX_THREAD_TERMINATED, zx_exception_context_t, zx_exception_report_t, zx_excp_type_t,
-    zx_info_task_runtime_t, zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
+    ZX_THREAD_TERMINATED, zx_duration_mono_ticks_t, zx_exception_context_t, zx_exception_report_t,
+    zx_excp_type_t, zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
 };
 
 use crate::kernel::types::cpu_mask_t;
@@ -77,8 +77,7 @@ pub struct ThreadDispatcherState {
     state: ThreadState,
 
     /// The runtime stats for this thread.
-    #[pin]
-    pub(crate) runtime_stats: ThreadRuntimeStatsStorage,
+    runtime_stats: ThreadRuntimeStats,
     /// This is only valid while `lifecycle_locked()` is `Running`.
     ///
     /// This field is an atomic because it may be accessed concurrently by multiple
@@ -164,7 +163,7 @@ impl ThreadDispatcherState {
             },
             process,
             state: ThreadState::new().into(),
-            runtime_stats <- ThreadRuntimeStatsStorage::new(),
+            runtime_stats: ThreadRuntimeStats::new(),
             blocked_reason: core::sync::atomic::AtomicU32::new(Blocked::NONE.0),
             exceptionate <- Exceptionate::new(zx_types::ZX_EXCEPTION_CHANNEL_TYPE_THREAD),
             exception: None.into(),
@@ -1390,10 +1389,7 @@ impl ThreadDispatcher {
             // consider the process to be dead.
             {
                 let _interrupt_disable = crate::arch_rs::InterruptDisableGuard::new();
-                // SAFETY: `_interrupt_disable` disables interrupts for the duration of this scope.
-                unsafe {
-                    self.update_runtime_stats(ThreadStateKind::Death);
-                }
+                self.update_runtime_stats(ThreadStateKind::Death);
             }
             ksync::lock!(let mut guard = self.state().lock_lock());
             // put ourselves into the dead state
@@ -1465,26 +1461,22 @@ impl ThreadDispatcher {
     /// thread state (e.g. on context switches or scheduling state changes to account for time
     /// spent in each state).
     ///
-    /// # Safety
-    ///
-    /// Interrupts must be disabled.
-    pub unsafe fn update_runtime_stats(&self, new_state: ThreadStateKind) {
+    /// Must be called with interrupts disabled.
+    pub fn update_runtime_stats(&self, new_state: ThreadStateKind) {
         self.state().canary.assert();
-        // SAFETY: The caller guarantees interrupts are disabled.
-        unsafe {
-            self.state().runtime_stats.update(new_state);
-        }
+        debug_assert!(ints_disabled());
+        self.state().runtime_stats.update(new_state, ThreadRuntimeStats::NO_IRQ_SAVE);
     }
 
     /// Updates time spent handling page faults. This is called by the VM during page fault
     /// handling.
-    pub fn add_page_fault_ticks(&self, ticks: zx_types::zx_duration_mono_ticks_t) {
+    pub fn add_page_fault_ticks(&self, ticks: zx_duration_mono_ticks_t) {
         self.state().canary.assert();
         self.state().runtime_stats.add_page_fault_ticks(ticks);
     }
 
     /// Updates time spent contended on locks. This is called by lock implementations.
-    pub fn add_lock_contention_ticks(&self, ticks: zx_types::zx_duration_mono_ticks_t) {
+    pub fn add_lock_contention_ticks(&self, ticks: zx_duration_mono_ticks_t) {
         self.state().canary.assert();
         self.state().runtime_stats.add_lock_contention_ticks(ticks);
     }
@@ -1521,11 +1513,6 @@ impl ThreadDispatcher {
             blocked_reason.store(reason.0, core::sync::atomic::Ordering::Release);
             prev
         })
-    }
-
-    /// Returns thread task runtime stats.
-    pub fn get_runtime_stats(&self) -> zx_info_task_runtime_t {
-        self.get_compensated_task_runtime_stats().into()
     }
 
     /// Assuming the thread is stopped waiting for an exception response, returns the exception
@@ -1929,6 +1916,7 @@ mod tests {
     use unittest::{assert_ok, expect_eq, expect_ok, expect_true, unwrap_ok};
     use zerocopy::FromZeros;
     use zx_status::Status;
+    use zx_types::zx_info_task_runtime_t;
 
     /// Sized, aligned stack storage matching C++ `arch_exception_context_t` for tests.
     ///
@@ -2028,7 +2016,8 @@ mod tests {
         expect_eq!(tick_stats.queue_ticks, 0);
         expect_eq!(tick_stats.page_fault_ticks, 1000);
         expect_eq!(tick_stats.lock_contention_ticks, 2000);
-        let runtime_stats = thread.dispatcher().get_runtime_stats();
+        let runtime_stats: zx_info_task_runtime_t =
+            thread.dispatcher().get_compensated_task_runtime_stats().into();
         expect_eq!(runtime_stats.cpu_time, 0);
         expect_true!(runtime_stats.page_fault_time > 0);
         expect_true!(runtime_stats.lock_contention_time > 0);

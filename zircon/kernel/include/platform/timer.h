@@ -371,6 +371,7 @@ struct CppRatio {
   uint32_t denominator;
 };
 zx_instant_mono_ticks_t cpp_timer_current_mono_ticks();
+zx_instant_mono_ticks_t cpp_timer_current_mono_ticks_synchronized_after_and_before_stores();
 zx_instant_boot_ticks_t cpp_timer_current_boot_ticks();
 zx_ticks_t cpp_timer_get_mono_ticks_offset();
 zx_ticks_t cpp_timer_get_boot_ticks_offset();

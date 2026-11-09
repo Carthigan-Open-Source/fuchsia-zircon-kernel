@@ -23,7 +23,6 @@
 #include <kernel/restricted.h>
 #include <kernel/restricted_state.h>
 #include <kernel/scheduler.h>
-#include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 #include <kernel/thread_ffi.h>
 #include <ktl/memory.h>
@@ -557,60 +556,6 @@ FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ct
 FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread) {
   thread->SetContextSwitchFn(nullptr);
 }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_init(void* storage) {
-  new (storage) ThreadRuntimeStats();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update(void* storage, thread_state new_state) {
-  DEBUG_ASSERT(arch_ints_disabled());
-  static_cast<ThreadRuntimeStats*>(storage)->Update(new_state, ThreadRuntimeStats::NoIrqSave);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update_irq_save(void* storage,
-                                                                thread_state new_state) {
-  static_cast<ThreadRuntimeStats*>(storage)->Update(new_state, ThreadRuntimeStats::IrqSave);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_page_fault_ticks(
-    void* storage, zx_duration_mono_ticks_t ticks) {
-  static_cast<ThreadRuntimeStats*>(storage)->AddPageFaultTicks(ticks);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
-    void* storage, zx_duration_mono_ticks_t ticks) {
-  static_cast<ThreadRuntimeStats*>(storage)->AddLockContentionTicks(ticks);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_read(
-    const void* storage, ffi::Uninitialized<ThreadRuntimeStats::ReadResult>* out_result) {
-  out_result->Initialize(static_cast<const ThreadRuntimeStats*>(storage)->Read());
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated_ticks(
-    const void* storage, ffi::Uninitialized<TaskRuntimeStats>* out_stats) {
-  out_stats->Initialize(
-      static_cast<const ThreadRuntimeStats*>(storage)->GetCompensatedTaskRuntimeStats());
-}
-
-static_assert(sizeof(ThreadRuntimeStats) == kThreadRuntimeStatsStorageSize);
-static_assert(alignof(ThreadRuntimeStats) == kThreadRuntimeStatsStorageAlign);
-static_assert(sizeof(TaskRuntimeStats) == 32);
-static_assert(alignof(TaskRuntimeStats) == 8);
-static_assert(sizeof(ThreadRuntimeStats::ThreadStats) == 32);
-static_assert(alignof(ThreadRuntimeStats::ThreadStats) == 8);
-static_assert(sizeof(ThreadRuntimeStats::ReadResult) == 40);
-static_assert(alignof(ThreadRuntimeStats::ReadResult) == 8);
-// The Rust ThreadRuntimeStatsStorage that holds this object has no drop hook, so nothing ever
-// runs a destructor on it.
-static_assert(ktl::is_trivially_destructible_v<ThreadRuntimeStats>);
 
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);

@@ -598,6 +598,7 @@ kernel_rust_mod("kernel-rs") {
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:paste",
     "//third_party/rust_crates:pin-init",
+    "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/backtrace:backtrace-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",

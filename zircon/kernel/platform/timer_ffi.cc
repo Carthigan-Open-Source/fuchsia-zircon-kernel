@@ -17,6 +17,13 @@ FFI_ALWAYS_INLINE zx_instant_mono_ticks_t cpp_timer_current_mono_ticks() {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_instant_mono_ticks_t
+cpp_timer_current_mono_ticks_synchronized_after_and_before_stores() {
+  return timer_current_mono_ticks_synchronized<GetTicksSyncFlag::kAfterPreviousStores |
+                                               GetTicksSyncFlag::kBeforeSubsequentStores>();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_instant_boot_ticks_t cpp_timer_current_boot_ticks() {
   return timer_current_boot_ticks();
 }

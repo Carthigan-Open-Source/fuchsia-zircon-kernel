@@ -43,7 +43,6 @@
 #include <kernel/restricted_state.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
-#include <kernel/task_runtime_stats.h>
 #include <kernel/timer.h>
 #include <kernel/wait.h>
 #include <ktl/array.h>

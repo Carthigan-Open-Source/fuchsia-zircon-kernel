@@ -24,6 +24,7 @@
 #include <kernel/event.h>
 #include <kernel/ffi.h>
 #include <kernel/owned_wait_queue.h>
+#include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 #include <ktl/atomic.h>
 #include <ktl/string_view.h>
@@ -80,7 +81,13 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
 void cpp_thread_handle_single_shot_exiting(ProcessDispatcher* process, ThreadDispatcher* thread);
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 
-void* rust_thread_dispatcher_get_runtime_stats(const ThreadDispatcher* thread);
+void rust_thread_dispatcher_get_compensated_task_runtime_stats(const ThreadDispatcher* thread,
+                                                               TaskRuntimeStats* out_stats);
+void rust_thread_dispatcher_update_runtime_stats(const ThreadDispatcher* thread, uint8_t new_state);
+void rust_thread_dispatcher_add_page_fault_ticks(const ThreadDispatcher* thread,
+                                                 zx_duration_mono_ticks_t ticks);
+void rust_thread_dispatcher_add_lock_contention_ticks(const ThreadDispatcher* thread,
+                                                      zx_duration_mono_ticks_t ticks);
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
 
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
@@ -216,7 +223,9 @@ class ThreadDispatcher final : public Dispatcher {
   // Fetch a consistent snapshot of the runtime stats, compensated for unaccumulated runtime in the
   // ready or running state.
   TaskRuntimeStats GetCompensatedTaskRuntimeStats() const {
-    return runtime_stats().GetCompensatedTaskRuntimeStats();
+    TaskRuntimeStats stats;
+    rust_thread_dispatcher_get_compensated_task_runtime_stats(this, &stats);
+    return stats;
   }
 
   // Blocking syscalls, once they commit to a path that will likely block the
@@ -253,18 +262,17 @@ class ThreadDispatcher final : public Dispatcher {
   //
   // Must be called with interrupts disabled.
   void UpdateRuntimeStats(thread_state new_state) {
-    DEBUG_ASSERT(arch_ints_disabled());
-    runtime_stats().Update(new_state, ThreadRuntimeStats::NoIrqSave);
+    rust_thread_dispatcher_update_runtime_stats(this, static_cast<uint8_t>(new_state));
   }
 
   // Update time spent handling page faults. This is called by the VM during page fault handling.
   void AddPageFaultTicks(zx_duration_mono_ticks_t ticks) {
-    runtime_stats().AddPageFaultTicks(ticks);
+    rust_thread_dispatcher_add_page_fault_ticks(this, ticks);
   }
 
   // Update time spent contended on locks. This is called by lock implementations.
   void AddLockContentionTicks(zx_duration_mono_ticks_t ticks) {
-    runtime_stats().AddLockContentionTicks(ticks);
+    rust_thread_dispatcher_add_lock_contention_ticks(this, ticks);
   }
 
   class CoreThreadObservation {
@@ -379,13 +387,6 @@ class ThreadDispatcher final : public Dispatcher {
   // published anywhere, so there is nothing to race with and no need to take the lock.
   void set_core_thread(Thread* core_thread) TA_NO_THREAD_SAFETY_ANALYSIS {
     core_thread_ = core_thread;
-  }
-
-  // TRANSITIONAL: the runtime stats are held as opaque storage in the Rust ThreadDispatcherState
-  // while ThreadRuntimeStats remains a C++ type. This resolves that storage back to the object;
-  // the Rust side checks the canary.
-  ThreadRuntimeStats& runtime_stats() const {
-    return *static_cast<ThreadRuntimeStats*>(rust_thread_dispatcher_get_runtime_stats(this));
   }
 
   // The thread as understood by the lower kernel. This is set to nullptr when

@@ -4665,7 +4665,7 @@ pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &Preempti
     unsafe { preemption_state.reset() };
 }
 
-/// Unit tests for Thread and TaskRuntimeStats.
+/// Unit tests for Thread.
 #[cfg(ktest)]
 #[unittest::suite(name = "thread")]
 mod tests {
@@ -4688,14 +4688,11 @@ mod tests {
     use crate::kernel::event::Event;
     use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
-    use crate::kernel::task_runtime_stats::{TaskRuntimeStats, ThreadRuntimeStatsStorage};
     use crate::kernel::types::{cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set};
     use crate::kernel::wait_queue::{
         BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
     };
-    use crate::platform_rs::timer::{
-        DurationMono, InstantMono, current_mono_time, timer_current_mono_ticks,
-    };
+    use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use core::cell::Cell;
     use core::ffi::{CStr, c_int, c_void};
     use core::marker::{PhantomData, PhantomPinned};
@@ -4706,13 +4703,10 @@ mod tests {
     use pin_init::{PinInit, pin_data, pinned_drop};
     use unittest::{
         assert_eq, assert_gt, assert_ne, assert_true, expect_eq, expect_err, expect_false,
-        expect_ge, expect_le, expect_ne, expect_ok, expect_true, unwrap_ok,
+        expect_ge, expect_ok, expect_true, unwrap_ok,
     };
     use zx_status::Status;
-    use zx_types::{
-        ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK,
-        zx_duration_mono_ticks_t, zx_instant_mono_ticks_t,
-    };
+    use zx_types::{ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK};
 
     /// Verifies AnnotatedAutoEagerReschedDisabler and ThreadPtr accessors on the current thread.
     #[test]
@@ -6714,112 +6708,6 @@ mod tests {
             let state = unsafe { super::memory_stall_state(current_thread) };
             assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
         }
-    }
-
-    /// Tests `ThreadRuntimeStats` state transitions and compensated runtime calculations.
-    #[test]
-    fn thread_runtime_test() {
-        const CPU_TICKS: zx_duration_mono_ticks_t = 10;
-        const QUEUE_TICKS: zx_duration_mono_ticks_t = 20;
-        pin_init::stack_pin_init!(let stats = ThreadRuntimeStatsStorage::new());
-        let mut read_res = stats.read();
-        let sched_stats = &read_res.stats;
-
-        expect_eq!(ThreadStateKind::Initial, sched_stats.current_state);
-        expect_eq!(0, sched_stats.state_change_ticks);
-        expect_eq!(0, sched_stats.total_running_ticks);
-        expect_eq!(0, sched_stats.total_ready_ticks);
-
-        let mut trs: TaskRuntimeStats = stats.get_compensated_task_runtime_stats();
-        expect_eq!(0, trs.cpu_ticks);
-        expect_eq!(0, trs.queue_ticks);
-        expect_eq!(0, trs.page_fault_ticks);
-        expect_eq!(0, trs.lock_contention_ticks);
-
-        let delay_ticks = |ticks: zx_duration_mono_ticks_t| {
-            let deadline: zx_instant_mono_ticks_t = timer_current_mono_ticks().0 + ticks;
-            loop {
-                libarch::r#yield();
-                if timer_current_mono_ticks().0 >= deadline {
-                    break;
-                }
-            }
-        };
-
-        // Test that runtime is calculated as a function of the stats and the current time spent
-        // queued.
-        // When the state is set to THREAD_READY, TotalRuntime calculates queue_ticks as:
-        //   runtime.queue_ticks + (current_mono_ticks() - state_change_ticks)
-        //
-        stats.update_irq_save(ThreadStateKind::Ready);
-
-        // Spin for at least QUEUE_TICKS, so we know that the projected amount of
-        // time has to be >= QUEUE_TICKS.
-        delay_ticks(QUEUE_TICKS);
-
-        read_res = stats.read();
-        let sched_stats = &read_res.stats;
-        expect_eq!(ThreadStateKind::Ready, sched_stats.current_state);
-        expect_ne!(0, sched_stats.state_change_ticks);
-        expect_eq!(0, sched_stats.total_running_ticks);
-        expect_eq!(0, sched_stats.total_ready_ticks); // Nothing accumulates into queue ticks until
-        // we leave the READY state.
-
-        trs = stats.get_compensated_task_runtime_stats();
-        expect_le!(QUEUE_TICKS, trs.queue_ticks);
-        expect_eq!(0, trs.cpu_ticks);
-        expect_eq!(0, trs.page_fault_ticks);
-        expect_eq!(0, trs.lock_contention_ticks);
-
-        // Test that runtime is calculated as a function of the stats and the
-        // current time spent running. When the state is set to THREAD_RUNNING,
-        // TotalRuntime calculates cpu_ticks as:
-        //
-        // runtime.cpu_ticks + (current_mono_ticks() - state_change_ticks)
-        //
-        // Start by changing state to running.
-        stats.update_irq_save(ThreadStateKind::Running);
-
-        // When we read the non-compensated stats, the total accumulated queue time
-        // has to be at least the compensated queue time before we switched to
-        // running.  The accumulated CPU time should still be zero, since we have
-        // never been in the running state, then switched out.
-        let queue_ticks_lower_bound: zx_duration_mono_ticks_t = trs.queue_ticks;
-
-        read_res = stats.read();
-        let sched_stats = &read_res.stats;
-        expect_eq!(ThreadStateKind::Running, sched_stats.current_state);
-        expect_ne!(0, sched_stats.state_change_ticks);
-        expect_eq!(0, sched_stats.total_running_ticks);
-        expect_le!(queue_ticks_lower_bound, sched_stats.total_ready_ticks);
-
-        // Spend some time in this state and make sure that only the compensated
-        // stat for the state we are in is advancing.
-        delay_ticks(CPU_TICKS);
-        trs = stats.get_compensated_task_runtime_stats();
-        expect_le!(CPU_TICKS, trs.cpu_ticks);
-        expect_eq!(sched_stats.total_ready_ticks, trs.queue_ticks);
-        expect_eq!(0, trs.page_fault_ticks);
-        expect_eq!(0, trs.lock_contention_ticks);
-
-        // Add other times.
-        const PAGE_FAULT_TICKS: zx_duration_mono_ticks_t = 30;
-        const LOCK_CONTENTION_TICKS: zx_duration_mono_ticks_t = 40;
-        let prev_trs: TaskRuntimeStats = trs;
-
-        stats.add_page_fault_ticks(PAGE_FAULT_TICKS);
-        trs = stats.get_compensated_task_runtime_stats();
-        expect_le!(prev_trs.cpu_ticks, trs.cpu_ticks);
-        expect_eq!(prev_trs.queue_ticks, trs.queue_ticks);
-        expect_eq!(PAGE_FAULT_TICKS, trs.page_fault_ticks);
-        expect_eq!(0, trs.lock_contention_ticks);
-
-        stats.add_lock_contention_ticks(LOCK_CONTENTION_TICKS);
-        trs = stats.get_compensated_task_runtime_stats();
-        expect_le!(prev_trs.cpu_ticks, trs.cpu_ticks);
-        expect_eq!(prev_trs.queue_ticks, trs.queue_ticks);
-        expect_eq!(PAGE_FAULT_TICKS, trs.page_fault_ticks);
-        expect_eq!(LOCK_CONTENTION_TICKS, trs.lock_contention_ticks);
     }
 }
 

@@ -17,7 +17,6 @@
 #include <arch/exception.h>
 #include <fbl/macros.h>
 #include <kernel/ffi.h>
-#include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 
 // A thread's lock, held with interrupts disabled for the life of the object: the
@@ -84,20 +83,6 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr,
                                                 thread_start_routine entry, void* arg,
                                                 const SchedulerState::BaseProfile* profile,
                                                 thread_trampoline_routine alt_trampoline);
-
-// Accessors for a ThreadRuntimeStats held in Rust-owned opaque storage (ThreadDispatcherState).
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_init(void* storage);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update(void* storage, thread_state new_state);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_update_irq_save(void* storage,
-                                                                thread_state new_state);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_page_fault_ticks(
-    void* storage, zx_duration_mono_ticks_t ticks);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_add_lock_contention_ticks(
-    void* storage, zx_duration_mono_ticks_t ticks);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_read(
-    const void* storage, ffi::Uninitialized<ThreadRuntimeStats::ReadResult>* out_result);
-FFI_ALWAYS_INLINE void cpp_thread_runtime_stats_get_compensated_ticks(
-    const void* storage, ffi::Uninitialized<TaskRuntimeStats>* out_stats);
 
 FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_init(ffi::Uninitialized<ScopedMemoryStall>* storage);
 FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_destroy(ScopedMemoryStall* stall);

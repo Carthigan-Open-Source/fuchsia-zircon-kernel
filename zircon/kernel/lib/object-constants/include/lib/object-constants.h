@@ -245,10 +245,6 @@ constexpr size_t kThreadDispatcherStateSize = 344 + (4 * kLockClassIdSize);
 constexpr size_t kThreadDispatcherStateAlign = 8;
 constexpr size_t kThreadDispatcherStateOffset = 120;
 
-// Size and alignment for ThreadRuntimeStatsStorage (ThreadRuntimeStats).
-constexpr size_t kThreadRuntimeStatsStorageSize = 56 + kLockClassIdSize;
-constexpr size_t kThreadRuntimeStatsStorageAlign = 8;
-
 // Size and alignment for Backtrace.
 constexpr size_t kBacktraceSize = 272;
 constexpr size_t kBacktraceAlign = 8;
