@@ -26,8 +26,14 @@
 // protocol with an old-style fixed entry point address.  The kernel it loads
 // must be in the new uniform format.
 
+namespace {
+
+constexpr const char* kShimName = "zbi-boot-shim";
+
+}  // namespace
+
 void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks boot_ticks) {
-  Symbolize symbolize("zbi-boot-shim");
+  Symbolize symbolize(kShimName);
 
   AddressSpace aspace;
   InitMemory(zbi_ptr, ktl::move(zbi), &aspace);
@@ -48,6 +54,6 @@ void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks boot_ticks) {
     abort();
   }
 
-  boot.Log();
+  boot.Log(kShimName);
   boot.Boot();
 }

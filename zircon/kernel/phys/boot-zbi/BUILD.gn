@@ -38,7 +38,6 @@ source_set("boot-zbi") {
     "boot-zbi.cc",
   ]
   deps = [
-    "../runtime:headers",
     "//sdk/lib/fit",
     "//sdk/lib/zbi-format",
     "//src/lib/zbitl",

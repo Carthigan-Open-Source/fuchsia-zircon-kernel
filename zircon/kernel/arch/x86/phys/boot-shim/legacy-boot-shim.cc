@@ -84,7 +84,7 @@ void PhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
   BootZbi boot;
   if (shim.Load(boot)) {
     memory.PrintMemoryRanges(symbolize.name());
-    boot.Log();
+    boot.Log(kLegacyShimName);
     boot.Boot();
   }
 

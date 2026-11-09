@@ -254,7 +254,7 @@ class BootShimHelper {
       if (shim_.Check("Failed to load ZBI", boot.Load(static_cast<uint32_t>(shim_.size_bytes()))) &&
           shim_.Check("Failed to append boot loader items to data ZBI",
                       shim_.AppendItems(boot.DataZbi()))) {
-        boot.Log();
+        boot.Log(shim_.shim_name());
         boot.Boot();
       }
     }
