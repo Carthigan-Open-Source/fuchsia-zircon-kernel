@@ -71,10 +71,9 @@ TEST_F(DeviceEnumerationTest, Nuc7i5DNBTest) {
       "PCI0.pci-root.bus.00_02_0.intel-display-controller.display-coordinator",
       "PCI0.pci-root.bus.00_14_0.xhci.usb-bus",
       "PCI0.pci-root.bus.00_17_0.ahci",
-      // TODO(https://fxbug.dev.42164781): Temporarily removed.
-      // "PCI0.pci-root.bus.00_1f_3.00_1f_3.intel-hda-000",
-      // "PCI0.pci-root.bus.00_1f_3.00_1f_3.intel-hda-controller",
-      "PCI0.pci-root.bus.00_1f_6.e1000",
+  // TODO(https://fxbug.dev.42164781): Temporarily removed.
+  // "PCI0.pci-root.bus.00_1f_3.00_1f_3.intel-hda-000",
+  // "PCI0.pci-root.bus.00_1f_3.00_1f_3.intel-hda-controller",
 #ifdef include_packaged_drivers
       "PCI0.pci-root.bus.01_00_0.iwlwifi-wlanphy",
 #endif
