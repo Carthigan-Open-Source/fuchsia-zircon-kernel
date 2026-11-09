@@ -117,18 +117,18 @@ struct CanaryTag;
     static constexpr zx_obj_type_t ID = E; \
   };
 
-#define DECLARE_SOLO_DISPTAG(T, E, M)                \
-  DECLARE_DISPTAG(T, E)                              \
+#define DECLARE_SOLO_DISPTAG(T, M)                   \
+  class T;                                           \
   template <>                                        \
   struct CanaryTag<T> {                              \
     static constexpr uint32_t magic = fbl::magic(M); \
   };
 
-DECLARE_SOLO_DISPTAG(ProcessDispatcher, ZX_OBJ_TYPE_PROCESS, "PROC")
+DECLARE_SOLO_DISPTAG(ProcessDispatcher, "PROC")
 DECLARE_DISPTAG(VmObjectDispatcher, ZX_OBJ_TYPE_VMO)
 DECLARE_DISPTAG(ChannelDispatcher, ZX_OBJ_TYPE_CHANNEL)
 DECLARE_DISPTAG(SocketDispatcher, ZX_OBJ_TYPE_SOCKET)
-DECLARE_SOLO_DISPTAG(JobDispatcher, ZX_OBJ_TYPE_JOB, "JOBD")
+DECLARE_SOLO_DISPTAG(JobDispatcher, "JOBD")
 DECLARE_DISPTAG(IoBufferDispatcher, ZX_OBJ_TYPE_IOB)
 
 #undef DECLARE_SOLO_DISPTAG

@@ -136,8 +136,8 @@ class JobDispatcher final
 
   JobPolicy GetPolicy() const TA_EXCL(get_lock());
 
-  // Kills its lowest child job that has get_kill_on_oom() set.
-  // Returns false if no alive child job had get_kill_on_oom() set.
+  // Kills its lowest child job that has `kill_on_oom_` set.
+  // Returns false if no alive child job had `kill_on_oom_` set.
   bool KillJobWithKillOnOOM();
 
   // Enumerates the direct (non recursive) children and invokes |je| methods on
@@ -172,8 +172,7 @@ class JobDispatcher final
   zx_status_t CreateDebugExceptionate(KernelHandle<ChannelDispatcher> channel_handle,
                                       zx_rights_t thread_rights, zx_rights_t process_rights);
 
-  void set_kill_on_oom(bool kill);
-  bool get_kill_on_oom() const;
+  void set_kill_on_oom(bool value);
 
   zx_info_job_t GetInfo() const;
 
@@ -256,7 +255,7 @@ class JobDispatcher final
 
   using OOMBitJobArray = ktl::array<fbl::RefPtr<JobDispatcher>, 8>;
 
-  // Collects all jobs with get_kill_on_oom() up to the maxiumum fixed size of a
+  // Collects all jobs with `kill_on_oom_` set up to the maximum fixed size of a
   // OOMBitJobArray array. RefPtrs stored in |into| must be released once the
   // corresponding job lock has been released. |count| is an in/out parameter
   // that must start at 0, and will indicate the number of elements in |into| on

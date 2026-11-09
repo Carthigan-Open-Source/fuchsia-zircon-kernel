@@ -1083,12 +1083,10 @@ impl PortDispatcher {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `cpp_port_dispatcher_create` initializes both out parameters on `ZX_OK`.
-        let (handle, rights) = unsafe {
-            KernelHandle::create_with_rights(|h, r| cpp_port_dispatcher_create(options, h, r))
-        }?;
+        // SAFETY: `cpp_port_dispatcher_create` initializes the out parameter on `ZX_OK`.
+        let handle = unsafe { KernelHandle::create(|h| cpp_port_dispatcher_create(options, h)) }?;
 
-        Ok((handle, rights))
+        Ok((handle, Self::default_rights()))
     }
 
     /// Returns `true` if this port was created with `ZX_PORT_BIND_TO_INTERRUPT`.

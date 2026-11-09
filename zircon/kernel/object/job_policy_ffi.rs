@@ -45,14 +45,6 @@ pub extern "C" fn rust_job_policy_query_basic_policy(policy: &JobPolicy, conditi
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_job_policy_query_basic_policy_override(
-    policy: &JobPolicy,
-    condition: u32,
-) -> u32 {
-    policy.query_basic_policy_override(condition)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_job_policy_set_timer_slack(policy: &mut JobPolicy, slack: &TimerSlack) {
     policy.set_timer_slack(*slack);
 }

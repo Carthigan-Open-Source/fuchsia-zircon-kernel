@@ -750,11 +750,6 @@ void JobDispatcher::set_kill_on_oom(bool value) {
   kill_on_oom_ = value;
 }
 
-bool JobDispatcher::get_kill_on_oom() const {
-  Guard<CriticalMutex> guard{AssertOrderedLock, get_lock(), LockOrder()};
-  return kill_on_oom_;
-}
-
 zx_info_job_t JobDispatcher::GetInfo() const {
   canary_.Assert();
 

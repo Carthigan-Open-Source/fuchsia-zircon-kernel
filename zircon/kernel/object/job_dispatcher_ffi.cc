@@ -109,7 +109,7 @@ class SimpleJobEnumerator final : public JobEnumerator {
     // constructed since any additional on_zero_handles invocations will be idempotent.
     // TODO(https://fxbug.dev/42175105): Consider whether long term needing to allow multiple
     // on_zero_handles transitions is the correct strategy.
-    if (proc->state() == ProcessDispatcher::State::INITIAL && Handle::Count(*proc) == 0) {
+    if (proc->state() == ProcessDispatcher::State::INITIAL && proc->current_handle_count() == 0) {
       return true;
     }
     return RecordKoid(proc->get_koid());

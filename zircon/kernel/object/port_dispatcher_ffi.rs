@@ -21,10 +21,9 @@ crate::object::dispatcher::impl_dispatcher_state_init!(
 
 // C++ FFI declarations
 unsafe extern "C" {
-    pub fn cpp_port_dispatcher_create(
+    pub(super) fn cpp_port_dispatcher_create(
         options: u32,
         handle_out: *mut MaybeUninit<KernelHandle<PortDispatcher>>,
-        rights_out: *mut MaybeUninit<zx_types::zx_rights_t>,
     ) -> zx_status_t;
 
     pub(super) fn cpp_port_signal_observer_init(

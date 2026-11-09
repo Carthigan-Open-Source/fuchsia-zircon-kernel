@@ -92,21 +92,6 @@ PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(0u) {
 IMPLEMENT_DISPATCHER_RUST_STATE(PortDispatcher, rust_port_dispatcher_state_get_lock,
                                 rust_port_dispatcher_state_destroy)
 
-zx_status_t PortDispatcher::Create(uint32_t options, KernelHandle<PortDispatcher>* handle,
-                                   zx_rights_t* rights) {
-  if (options && options != ZX_PORT_BIND_TO_INTERRUPT) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  fbl::AllocChecker ac;
-  KernelHandle new_handle(fbl::AdoptRef(new (&ac) PortDispatcher(options)));
-  if (!ac.check())
-    return ZX_ERR_NO_MEMORY;
-
-  *rights = default_rights();
-  *handle = ktl::move(new_handle);
-  return ZX_OK;
-}
-
 zx::result<SignalObserver*> PortDispatcher::MakeObserver(uint32_t options, const Handle* handle,
                                                          uint64_t key, zx_signals_t signals) const {
   PortSignalObserver* observer = nullptr;
@@ -120,17 +105,15 @@ zx::result<SignalObserver*> PortDispatcher::MakeObserver(uint32_t options, const
 
 extern "C" {
 
-zx_status_t cpp_port_dispatcher_create(uint32_t options,
-                                       ffi::Uninitialized<KernelHandle<PortDispatcher>>* handle_out,
-                                       ffi::Uninitialized<zx_rights_t>* rights_out) {
-  KernelHandle<PortDispatcher> handle;
-  zx_rights_t rights;
-  zx_status_t status = PortDispatcher::Create(options, &handle, &rights);
-  if (status == ZX_OK) {
-    handle_out->Initialize(ktl::move(handle));
-    rights_out->Initialize(rights);
+zx_status_t cpp_port_dispatcher_create(
+    uint32_t options, ffi::Uninitialized<KernelHandle<PortDispatcher>>* handle_out) {
+  fbl::AllocChecker ac;
+  KernelHandle new_handle(fbl::AdoptRef(new (&ac) PortDispatcher(options)));
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
   }
-  return status;
+  handle_out->Initialize(ktl::move(new_handle));
+  return ZX_OK;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

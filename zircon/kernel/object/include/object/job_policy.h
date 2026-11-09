@@ -27,7 +27,6 @@ zx_status_t rust_job_policy_add_basic_policy(JobPolicy* policy, uint32_t mode,
                                              const zx_policy_basic_v2_t* policy_input,
                                              size_t policy_count);
 uint32_t rust_job_policy_query_basic_policy(const JobPolicy* policy, uint32_t condition);
-uint32_t rust_job_policy_query_basic_policy_override(const JobPolicy* policy, uint32_t condition);
 void rust_job_policy_set_timer_slack(JobPolicy* policy, const TimerSlack* slack);
 void rust_job_policy_get_timer_slack(const JobPolicy* policy, TimerSlack* out_slack);
 void rust_job_policy_increment_counter(uint32_t action, uint32_t condition);
@@ -79,12 +78,6 @@ class JobPolicy {
   // failure modes.
   uint32_t QueryBasicPolicy(uint32_t condition) const {
     return rust_job_policy_query_basic_policy(this, condition);
-  }
-
-  // Returns if the action for the specified condition can be overriden, so it returns
-  // ZX_POL_OVERRIDE_ALLOW or ZX_POL_OVERRIDE_DENY.
-  uint32_t QueryBasicPolicyOverride(uint32_t condition) const {
-    return rust_job_policy_query_basic_policy_override(this, condition);
   }
 
   // Sets the timer slack policy.

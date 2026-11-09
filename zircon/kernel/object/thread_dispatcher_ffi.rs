@@ -355,14 +355,6 @@ pub extern "C" fn rust_thread_dispatcher_get_core_thread_lock(
     core::ptr::from_ref(thread.state().core_thread_lock.raw_mutex()).cast_mut().cast()
 }
 
-/// Returns a pointer to the thread's `Exceptionate`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_get_exceptionate(
-    thread: &ThreadDispatcher,
-) -> *mut core::ffi::c_void {
-    core::ptr::from_ref(&thread.state().exceptionate).cast_mut().cast()
-}
-
 /// Sends a single-shot exception over `exceptionate` and waits for the handler response.
 ///
 /// # Safety

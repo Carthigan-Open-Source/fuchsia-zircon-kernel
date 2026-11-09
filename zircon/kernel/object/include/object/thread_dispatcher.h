@@ -41,7 +41,6 @@ class ThreadDispatcher;
 // cpp_thread_dispatcher_alloc, and a friend declaration requires the declaration it names to
 // already be visible.
 extern "C" {
-void* rust_thread_dispatcher_get_exceptionate(const ThreadDispatcher* thread);
 void* rust_thread_dispatcher_get_core_thread_lock(const ThreadDispatcher* thread);
 
 // Allocates and constructs a ThreadDispatcher. The Rust ThreadDispatcher::create() calls this
@@ -137,9 +136,6 @@ class ThreadDispatcher final : public Dispatcher {
 
   // Terminates the current thread. Does not return.
   static void ExitCurrent() __NO_RETURN { Thread::Current::Exit(0); }
-  // Marks the current thread for termination. The thread will actually termiante when
-  // the kernel stack unwinds.
-  static void KillCurrent() { Thread::Current::Kill(); }
 
   // Asserts that the Rust ThreadDispatcherState's canary is valid.
   void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
@@ -151,7 +147,6 @@ class ThreadDispatcher final : public Dispatcher {
     return rust_thread_dispatcher_get_related_koid(this);
   }
 
-  static constexpr zx_rights_t default_rights() { return ZX_DEFAULT_THREAD_RIGHTS; }
   bool is_waitable() const final { return ZX_DEFAULT_THREAD_RIGHTS & ZX_RIGHT_WAIT; }
 
   zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
@@ -203,11 +198,6 @@ class ThreadDispatcher final : public Dispatcher {
   [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final
       TA_EXCL(get_lock()) {
     return rust_thread_dispatcher_get_name(this, &out_name);
-  }
-
-  Exceptionate* exceptionate() {
-    AssertCanary();
-    return static_cast<Exceptionate*>(rust_thread_dispatcher_get_exceptionate(this));
   }
 
   // Sends a single-shot exception (which is sent to at most one handler, e.g.
