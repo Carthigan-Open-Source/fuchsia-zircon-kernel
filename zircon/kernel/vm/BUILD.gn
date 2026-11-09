@@ -20,7 +20,6 @@ source_set("vm") {
     "compression.cc",
     "compressor.cc",
     "evictor.cc",
-    "page_queues.cc",
     "page_source.cc",
     "page_source_ffi.cc",
     "physical_page_provider.cc",
@@ -166,7 +165,6 @@ kernel_bindgen_crate("vm-constants-rs") {
 
   notice_year = 2026
   var_allowlist = [
-    "kPageQueuesStorage.*",
     "kVmObjectPhysicalState.*",
     "kVmAddressRegionOrMappingState.*",
     "kRefCountedAdoptionValidator",
@@ -319,50 +317,6 @@ kernel_bindgen_crate("pmm-arena-bindings") {
     "pub use zx_types::{zx_paddr_t, zx_paddr_t as paddr_t};",
   ]
   expect_lints = [ "non_camel_case_types" ]
-}
-
-kernel_bindgen_crate("page-queues-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/page_queues.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "page_queues_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-  type_allowlist = [
-    "Counts",
-    "PageQueues",
-    "PageQueues_Counts",
-  ]
-  type_blocklist = [
-    "VmPageDoublyLinkedList",
-    "fbl_RefPtr",
-    "vm_page_t",
-    "zx_duration_mono_t",
-    "zx_instant_mono_t",
-    "zx_paddr_t",
-    "zx_status_t",
-  ]
-  var_allowlist = [ "PageQueues_k.*" ]
-  opaque_types = [
-    "RelaxedAtomic",
-    "ktl::atomic",
-    "ktl::unique_ptr",
-    "std::atomic",
-    "std::unique_ptr",
-  ]
-  function_blocklist = [ "PageQueues_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t};",
-    "pub use zx_types::zx_paddr_t;",
-    "pub type VmCowPages = *const core::ffi::c_void;",
-    "pub type VmPageDoublyLinkedList = usize;",
-  ]
-  expect_lints = [ "non_upper_case_globals" ]
 }
 
 kernel_bindgen_crate("page-bindings") {
@@ -1569,7 +1523,6 @@ kernel_rust_mod("vm-rs") {
     ":compressor-bindings",
     ":evictor-bindings",
     ":page-bindings",
-    ":page-queues-bindings",
     ":page-source-bindings",
     ":physmap-bindings",
     ":pmm-arena-bindings",
