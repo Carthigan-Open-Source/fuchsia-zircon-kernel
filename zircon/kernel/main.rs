@@ -76,6 +76,9 @@ pub mod counters;
 #[path = "lib/crashlog/src/crashlog.rs"]
 pub mod crashlog;
 
+#[path = "lib/crypto/mod.rs"]
+pub mod crypto;
+
 #[path = "lib/debuglog/debuglog.rs"]
 pub mod debuglog_rs;
 

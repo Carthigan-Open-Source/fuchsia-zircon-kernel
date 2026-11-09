@@ -16,11 +16,13 @@ namespace entropy {
 
 #if ENABLE_ENTROPY_COLLECTOR_TEST
 
-// These fields are read in kernel/lib/userabi/userboot.cc, in order to pass
-// the VmObject on to bootsvc (where it's added to the filesystem).
-extern fbl::RefPtr<VmObjectPaged> entropy_vmo;
-extern size_t entropy_vmo_stream_size;
-extern bool entropy_was_lost;
+// These fields are read in kernel/lib/userabi/userabi_ffi.cc, in order to pass
+// the VmObject on to userboot (where it's added to the filesystem). They are
+// defined in Rust (lib/crypto/entropy/quality_test.rs); the __asm__ labels bind
+// these C++ names to the symbols exported there.
+extern fbl::RefPtr<VmObjectPaged> entropy_vmo __asm__("rust_crypto_entropy_vmo");
+extern size_t entropy_vmo_stream_size __asm__("rust_crypto_entropy_vmo_stream_size");
+extern bool entropy_was_lost __asm__("rust_crypto_entropy_was_lost");
 #endif
 
 // This function is always defined. If ENABLE_ENTROPY_COLLECTOR_TEST is set,
