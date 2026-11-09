@@ -20,9 +20,5 @@ library_headers("headers") {
 source_set("log") {
   public_deps = [ ":headers" ]
   sources = [ "log.cc" ]
-  deps = [
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/phys:address-space.header",
-    "//zircon/kernel/phys:stdio",
-  ]
+  deps = [ "//zircon/kernel/phys:address-space.header" ]
 }

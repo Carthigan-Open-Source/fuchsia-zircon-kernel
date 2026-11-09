@@ -21,7 +21,6 @@
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <phys/allocation.h>
-#include <phys/stdio.h>
 #include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>

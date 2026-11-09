@@ -30,7 +30,7 @@ zbi_executable("physboot") {
     "..:address-space-map",
     "..:allocation",
     "..:elf-image",
-    "..:stdio",
+    "..:stdout",
     "..:symbolize",
     "../boot-zbi",
     "../handoff",

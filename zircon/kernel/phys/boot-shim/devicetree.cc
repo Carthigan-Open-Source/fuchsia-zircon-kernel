@@ -29,6 +29,7 @@
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed.h>
 #include <phys/runtime/main.h>
+#include <phys/stdout.h>
 #include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
@@ -187,7 +188,7 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, AddressSpace* 
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   SetBootOptionsWithoutEntropy(boot_options, EarlyBootZbi{&early_zbi_bytes},
                                chosen.cmdline().value_or(""));
-  SetUartConsole(boot_options.serial);
+  gPhysStdout.set_console(FILE{&SetUartDriver(boot_options.serial)});
 
   Allocation::Init(ranges, special_ranges);
   if (aspace) {

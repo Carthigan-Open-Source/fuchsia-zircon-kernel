@@ -119,7 +119,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys:allocation-init",
       "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys:new",
-      "//zircon/kernel/phys:stdio",
+      "//zircon/kernel/phys:stdout",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys:zbitl-allocation",
       "//zircon/kernel/phys/boot-zbi",

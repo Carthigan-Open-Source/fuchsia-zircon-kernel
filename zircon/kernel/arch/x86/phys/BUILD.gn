@@ -26,6 +26,7 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/acpi_lite",
       "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:allocation-init",
+      "//zircon/kernel/phys:stdout",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/memalloc",

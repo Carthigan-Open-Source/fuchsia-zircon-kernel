@@ -33,7 +33,6 @@ static_library("kernel-package") {
 
   sources = [ "kernel-package.cc" ]
   deps = [
-    "..:stdio",
     "..:symbolize",
     "..:zbitl-allocation",
     "../runtime:headers",

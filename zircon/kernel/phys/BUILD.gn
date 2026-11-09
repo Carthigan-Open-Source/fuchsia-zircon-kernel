@@ -141,7 +141,7 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":boot-options",
       ":elf-image",
-      "log",
+      ":stdout",
       "runtime",
       "//src/lib/elfldltl",
       "//src/lib/symbolizer-markup",
@@ -157,9 +157,6 @@ if (toolchain_environment == "kernel.phys" ||
       # "symbolize.h" has #include <phys/runtime/main.h>.
       # "symbolize.h" has #include <phys/runtime/stack.h>.
       "runtime:headers",
-
-      # "symbolize.h" has #include <phys/stdio.h>.
-      ":stdio",
 
       # <phys/symbolize.h> has #include <lib/symbolizer-markup/writer.h>.
       "//src/lib/symbolizer-markup",
@@ -188,7 +185,7 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       ":boot-options",
-      ":stdio",
+      ":stdout",
       ":zbi-memory",
       "runtime",
       "uart",
@@ -246,7 +243,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":address-space-map",
       ":allocation",
-      ":stdio",
       "$arch_phys:address-space",
       "uart",
       "//zircon/kernel/phys/lib/memalloc",
@@ -261,8 +257,8 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [ ":allocation" ]
   }
 
-  library_headers("stdio.headers") {
-    headers = [ "phys/stdio.h" ]
+  library_headers("stdout.headers") {
+    headers = [ "phys/stdout.h" ]
     include_dir = "./include/"
     public_deps = [
       "//zircon/kernel/lib/ktl",
@@ -270,16 +266,14 @@ if (toolchain_environment == "kernel.phys" ||
     ]
   }
 
-  source_set("stdio") {
-    public = [ "include/phys/stdio.h" ]
+  source_set("stdout") {
+    public = [ "include/phys/stdout.h" ]
 
     public_configs = [ ":includes" ]
 
-    public_deps = [ ":stdio.headers" ]
+    public_deps = [ ":stdout.headers" ]
 
-    deps = [ "//zircon/kernel/lib/boot-options" ]
-
-    sources = [ "stdio.cc" ]
+    sources = [ "stdout.cc" ]
   }
 
   source_set("boot-options") {
@@ -327,7 +321,6 @@ if (toolchain_environment == "kernel.phys" ||
       ]
     }
     public_deps = [
-      ":stdio.headers",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
 

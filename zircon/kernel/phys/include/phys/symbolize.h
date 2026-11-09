@@ -22,7 +22,13 @@
 #include <ktl/string_view.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/stack.h>
-#include <phys/stdio.h>
+
+// Adapts a FILE* to the callable interface symbolizer_markup::Writer expects.
+struct CallableFile {
+  FILE* f = nullptr;
+
+  int operator()(ktl::string_view str) const { return f->Write(str); }
+};
 
 // FileMarkupWriter{{stdout}} et al can be used with SymbolizerContext et al.
 using FileMarkupWriter = symbolizer_markup::Writer<CallableFile>;

@@ -9,43 +9,19 @@
 
 #include <stdio.h>
 
-#include <ktl/initializer_list.h>
+#include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/allocation.h>
 
 // The Log is a FILE-compatible object that accumulates output in a contiguous
-// buffer of whole pages suitable for later handoff.  It can optionally take
-// over as stdout, mirroring everything to the previous stdout before writing
-// it to the log.  Page allocation failures cause a panic, which always resets
-// to the original stdout first when the Log is currently stdout.
+// buffer of whole pages suitable for later handoff.  It knows nothing about
+// stdout; to capture stdout, install FILE{&log} with gPhysStdout.set_log()
+// (see <phys/stdout.h>).  Page allocation failures cause a panic; the panic
+// path detaches the log from stdout before printing anything.
 class Log {
  public:
-  // This mirrors to the console (first) if SetStdout() has been used,
-  // then appends to the log.
+  // Appends to the log.  This is what FILE{&log} calls.
   int Write(ktl::string_view str);
-
-  // This only appends to the log without mirroring to the console.
-  void AppendToLog(ktl::string_view str);
-
-  // Returns a FILE that calls AppendToLog instead of Write.
-  [[nodiscard]] FILE LogOnlyFile();
-
-  // Returns a FILE that acts either like Write or like LogOnlyFile,
-  // depending on the kernel.phys.verbose boot option.
-  [[nodiscard]] FILE VerboseOnlyFile();
-
-  // Replace the *stdout object with this one, storing the previous
-  // stdout object and mirroring the output to that one.  This also
-  // installs the log as the non-verbose output (see SetNonVerboseOutput()).
-  void SetStdout();
-
-  // If this object was previously installed with SetStdout(), then restore the
-  // original stdout that it replaced and clear the non-verbose output.  If
-  // not, this is a harmless no-op.
-  void RestoreStdout();
-
-  // When the object dies, it always detaches from stdout.
-  ~Log() { RestoreStdout(); }
 
   // This can be used to track the current total size of the accumulated log.
   size_t size_bytes() const { return size_; }
@@ -54,9 +30,9 @@ class Log {
 
   // This takes ownership of the log's contiguous pages.  After this, no other
   // methods can be used.  In particular, size_bytes() should be taken first to
-  // get the exact content size rather than the page-rounded buffer size.
+  // get the exact content size rather than the page-rounded buffer size.  The
+  // log should be detached from stdout before this is called.
   Allocation TakeBuffer() && {
-    RestoreStdout();
     size_ = 0;
     return ktl::move(buffer_);
   }
@@ -77,10 +53,9 @@ class Log {
 
   Allocation buffer_;
   size_t size_ = 0;
-  FILE mirror_;
-  FILE log_only_;
 };
 
+// The log being accumulated for handoff, if any.
 extern Log* gLog;
 
 #endif  // ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_

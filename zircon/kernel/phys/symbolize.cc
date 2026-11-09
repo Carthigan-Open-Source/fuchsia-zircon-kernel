@@ -76,9 +76,7 @@ Symbolize::Symbolize(const char* name, FILE* f) : name_{name}, output_{f}, write
 
   InitSelf();
 
-  if (!BootOptions::Get() || BootOptions::Get()->phys_verbose) {
-    Context();
-  }
+  Context();
 }
 
 #ifdef __ELF__
@@ -276,10 +274,9 @@ void Symbolize::PruneFromSelf(uint64_t start, uint64_t end) {
   ktl::visit(adjust_memsz, segment);
   auto diag = PanicDiagnostics(name_);
   load_info.AddSegment(diag, segment);
-  if (!BootOptions::Get() || BootOptions::Get()->phys_verbose) {
-    // Reset the symbolizer markup for the new bounds.
-    ContextAlways();
-  }
+
+  // Reset the symbolizer markup for the new bounds.
+  ContextAlways();
 }
 
 void Symbolize::PrintRegisters(const PhysExceptionState& exc) {

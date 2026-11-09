@@ -60,7 +60,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys:stdio",
     ]
 
     # EFI programs are loaded by the firmware and have their own entry point,

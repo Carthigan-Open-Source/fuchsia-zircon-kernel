@@ -13,6 +13,7 @@
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/kernel.h>
+#include <stdio.h>
 
 #include <ktl/byte.h>
 #include <ktl/optional.h>
@@ -20,7 +21,6 @@
 #include <ktl/utility.h>
 #include <phys/allocation.h>
 #include <phys/runtime/main.h>
-#include <phys/stdio.h>
 #include <pretty/cpp/sizes.h>
 
 #include <ktl/enforce.h>
@@ -486,18 +486,18 @@ void BootZbi::Log() {
 #define ADDR "0x%016" PRIx64
 
 void BootZbi::LogAddresses() const {
-  debugf("%s:    Kernel @ [" ADDR ", " ADDR ")  %s\n", ProgramName(), KernelLoadAddress(),
+  printf("%s:    Kernel @ [" ADDR ", " ADDR ")  %s\n", ProgramName(), KernelLoadAddress(),
          KernelLoadAddress() + KernelLoadSize(), pretty::FormattedBytes(KernelLoadSize()).c_str());
-  debugf("%s:       BSS @ [" ADDR ", " ADDR ")  %s\n", ProgramName(),
+  printf("%s:       BSS @ [" ADDR ", " ADDR ")  %s\n", ProgramName(),
          KernelLoadAddress() + KernelLoadSize(), KernelLoadAddress() + KernelMemorySize(),
          pretty::FormattedBytes(static_cast<size_t>(KernelHeader()->reserve_memory_size)).c_str());
-  debugf("%s:       ZBI @ [" ADDR ", " ADDR ")  %s\n", ProgramName(), DataLoadAddress(),
+  printf("%s:       ZBI @ [" ADDR ", " ADDR ")  %s\n", ProgramName(), DataLoadAddress(),
          DataLoadAddress() + DataLoadSize(),
          pretty::FormattedBytes(static_cast<size_t>(DataLoadSize())).c_str());
 }
 
 void BootZbi::LogBoot(uint64_t entry) {
-  debugf("%s:     Entry @  " ADDR "  Booting...\n", ProgramName(), entry);
+  printf("%s:     Entry @  " ADDR "  Booting...\n", ProgramName(), entry);
 }
 
 void BootZbi::InitZbi(BootZbi::InputZbi input_zbi) {

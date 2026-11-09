@@ -7,6 +7,7 @@
 #include "phys/boot-zbi/fixed-address-boot-zbi.h"
 
 #include <lib/memalloc/pool.h>
+#include <stdio.h>
 #include <zircon/assert.h>
 
 #include <cstddef>
@@ -17,7 +18,6 @@
 #include <ktl/byte.h>
 #include <phys/address-space.h>
 #include <phys/runtime/main.h>
-#include <phys/stdio.h>
 
 #include <ktl/enforce.h>
 
@@ -276,11 +276,11 @@ void FixedAddressBootZbi::LogFixedAddresses() const {
   const uint64_t kernel = kernel_load_address_.value();
   const uint64_t bss = kernel + KernelLoadSize();
   const uint64_t end = kernel + KernelMemorySize();
-  debugf("%s: Relocated\n", ProgramName());
-  debugf("%s:    Kernel @ [" ADDR ", " ADDR ")\n", ProgramName(), kernel, bss);
-  debugf("%s:       BSS @ [" ADDR ", " ADDR ")\n", ProgramName(), bss, end);
+  printf("%s: Relocated\n", ProgramName());
+  printf("%s:    Kernel @ [" ADDR ", " ADDR ")\n", ProgramName(), kernel, bss);
+  printf("%s:       BSS @ [" ADDR ", " ADDR ")\n", ProgramName(), bss, end);
   if (data_load_address_) {
-    debugf("%s:       ZBI @ [" ADDR ", " ADDR ")\n", ProgramName(), *data_load_address_,
+    printf("%s:       ZBI @ [" ADDR ", " ADDR ")\n", ProgramName(), *data_load_address_,
            *data_load_address_ + DataLoadSize());
   }
 }

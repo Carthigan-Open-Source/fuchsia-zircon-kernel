@@ -12,6 +12,7 @@
 #include <phys/boot-options.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
+#include <phys/stdout.h>
 #include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
@@ -41,12 +42,14 @@ void PhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Obtain proper UART configuration from ZBI, both cmdline items and uart driver items.
   SetBootOptions(boot_options, early_zbi);
 
-  // Configure the selected UART.
+  // Configure the selected UART as the console.
   //
   // Note we don't do this after parsing ZBI items and before parsing command
   // line options, because if kernel.serial overrode what the ZBI items said,
   // we shouldn't be sending output to the wrong UART in between.
-  SetUartConsole(boot_options.serial);
+  UartDriver& uart = SetUartDriver(boot_options.serial);
+  gPhysStdout.set_console(FILE{&uart});
+  gPhysStdout.set_verbosity(boot_options.phys_verbose);
 
   // Perform any architecture-specific set-up dependent on ZBI state.
   ArchSetUpZbi(early_zbi);

@@ -11,6 +11,7 @@
 #include <ktl/utility.h>
 #include <phys/boot-options.h>
 #include <phys/runtime/main.h>
+#include <phys/stdout.h>
 #include <phys/uart/driver.h>
 
 #include "test-main.h"
@@ -23,7 +24,8 @@ void PhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
 
   ArchSetUpCpu();
 
-  SetUartConsole(uart::qemu::kConfig);
+  UartDriver& uart = SetUartDriver(uart::qemu::kConfig);
+  gPhysStdout.set_console(FILE{&uart});
 
   static BootOptions boot_opts;
   boot_opts.serial = uart::qemu::kConfig;

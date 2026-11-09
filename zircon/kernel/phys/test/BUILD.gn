@@ -47,7 +47,7 @@ source_set("qemu-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:boot-options",
-    "..:stdio",
+    "..:stdout",
     "../runtime",
     "../uart",
     "//zircon/kernel/lib/arch",
@@ -70,7 +70,7 @@ source_set("devicetree-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:address-space",
-    "..:stdio",
+    "..:stdout",
     "../boot-shim:devicetree",
     "../runtime",
     "../uart",

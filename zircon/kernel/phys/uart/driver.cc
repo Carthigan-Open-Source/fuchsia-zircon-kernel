@@ -6,8 +6,6 @@
 
 #include "phys/uart/driver.h"
 
-#include <stdio.h>
-
 #include <ktl/enforce.h>
 
 UartDriver& GetUartDriver() {
@@ -16,12 +14,9 @@ UartDriver& GetUartDriver() {
   return uart;
 }
 
-void SetUartConsole(const uart::all::Config<>& uart_config) {
-  GetUartDriver() = uart::all::MakeDriver(uart_config);
-  GetUartDriver().Visit([](auto& driver) {
-    driver.Init();
-
-    // Update stdout global to write to the configured driver.
-    *stdout = FILE{&driver};
-  });
+UartDriver& SetUartDriver(const uart::all::Config<>& uart_config) {
+  UartDriver& uart = GetUartDriver();
+  uart = uart::all::MakeDriver(uart_config);
+  uart.Visit([](auto& driver) { driver.Init(); });
+  return uart;
 }

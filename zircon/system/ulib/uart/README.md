@@ -151,7 +151,8 @@ void PhysMain(void* ptr, arch::EarlyTicks ticks) {
   ApplyRelocations();
 
   constexpr dcfg_simple_t kXyzConfig = {.mmio_phys=0x1234000};
-  SetUartConsole(uart::Config<MyDriver>{kXyzConfig});
+  UartDriver& uart = SetUartDriver(uart::Config<MyDriver>{kXyzConfig});
+  gPhysStdout.set_console(FILE{&uart});
 
   printf("hello world!\n");
 

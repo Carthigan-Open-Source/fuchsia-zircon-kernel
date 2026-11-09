@@ -20,6 +20,7 @@
 #include <phys/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/main.h>
+#include <phys/stdout.h>
 #include <phys/symbolize.h>
 #include <phys/uart/driver.h>
 
@@ -69,11 +70,12 @@ void PhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
   const ktl::span ramdisk = ktl::as_bytes(gLegacyBoot.ramdisk);
   gLegacyBoot.uart_config = UartFromZbi(LegacyBootShim::InputZbi(ramdisk), gLegacyBoot.uart_config);
   UartFromCmdLine(gLegacyBoot.cmdline, gLegacyBoot.uart_config);
-  SetUartConsole(gLegacyBoot.uart_config);
+  UartDriver& uart = SetUartDriver(gLegacyBoot.uart_config);
+  gPhysStdout.set_console(FILE{&uart});
 
   LegacyBootShim shim(symbolize.name(), gLegacyBoot);
   shim.set_build_id(symbolize.build_id());
-  shim.Get<boot_shim::UartItem<>>().Init(GetUartDriver().config());
+  shim.Get<boot_shim::UartItem<>>().Init(uart.config());
 
   // The pool knows all the memory details, so populate the ZBI item that way.
   memalloc::Pool& memory = Allocation::GetPool();

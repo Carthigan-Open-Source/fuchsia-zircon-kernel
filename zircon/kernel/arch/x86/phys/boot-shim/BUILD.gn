@@ -45,6 +45,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:address-space",
+      "//zircon/kernel/phys:stdout",
       "//zircon/kernel/phys:symbolize",
       "//zircon/kernel/phys/boot-zbi",
       "//zircon/kernel/phys/lib/boot-shim",
@@ -62,7 +63,6 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/arch/x86/phys:legacy-boot",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/phys:boot-options",
-      "//zircon/kernel/phys:stdio",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/uart",
     ]

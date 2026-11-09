@@ -9,6 +9,7 @@
 #include <lib/code-patching/code-patches.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/zbi.h>
+#include <stdio.h>
 #include <zircon/assert.h>
 
 #include <ktl/byte.h>
@@ -20,7 +21,6 @@
 #include <phys/runtime/arm64/info.h>
 #include <phys/runtime/arm64/smccc.h>
 #include <phys/runtime/main.h>
-#include <phys/stdio.h>
 
 #include <ktl/enforce.h>
 
@@ -63,11 +63,11 @@ bool SmcccAvailable(arch::ArmSmcccFunction function) {
 
 Arm64AlternateVbar AutoAlternateVbar() {
   if (gArchPhysInfo->smccc_disabled) {
-    debugf("%s: SMCCC disabled, cannot query for SMCCC_ARCH_WORKAROUND functions\n", ProgramName());
+    printf("%s: SMCCC disabled, cannot query for SMCCC_ARCH_WORKAROUND functions\n", ProgramName());
     return kNoSmccc;
   }
   if (!gArchPhysInfo->have_psci_features) {
-    debugf(
+    printf(
         "%s: SMCCC 1.1 not available,"
         " cannot query for SMCCC_ARCH_WORKAROUND functions\n",
         ProgramName());
@@ -79,7 +79,7 @@ Arm64AlternateVbar AutoAlternateVbar() {
           ArmSmcccCall(arch::ArmSmcccFunction::kPsciPsciFeatures,
                        static_cast<uint32_t>(arch::ArmSmcccFunction::kSmcccVersion))) !=
       arch::kArmSmcccSuccess) {
-    debugf(
+    printf(
         "%s: SMCCC_VERSION not available from PSCI_FEATURES,"
         " cannot query for SMCCC_ARCH_WORKAROUND functions\n",
         ProgramName());
@@ -90,7 +90,7 @@ Arm64AlternateVbar AutoAlternateVbar() {
   arch::ArmSmcccVersion version =
       arch::ArmSmcccVersionResult(ArmSmcccCall(arch::ArmSmcccFunction::kSmcccVersion));
   if (version < arch::ArmSmcccVersion{1, 1}) {
-    debugf("%s: SMCCC %" PRIu16 ".%" PRIu16
+    printf("%s: SMCCC %" PRIu16 ".%" PRIu16
            " < 1.1 does not support SMCCC_ARCH_FEATURES,"
            " cannot query for SMCCC_ARCH_WORKAROUND functions\n",
            ProgramName(), version.major, version.minor);
@@ -99,21 +99,21 @@ Arm64AlternateVbar AutoAlternateVbar() {
 
   // SMCCC_ARCH_FEATURES is available.  Use it to check for workarounds.
   if (SmcccAvailable(arch::ArmSmcccFunction::kSmcccArchWorkaround3)) {
-    debugf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_3 (%#" PRIx32
+    printf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_3 (%#" PRIx32
            ") available\n",
            ProgramName(), version.major, version.minor,
            static_cast<uint32_t>(arch::ArmSmcccFunction::kSmcccArchWorkaround3));
     return Arm64AlternateVbar::kArchWorkaround3;
   }
   if (SmcccAvailable(arch::ArmSmcccFunction::kSmcccArchWorkaround1)) {
-    debugf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_1 (%#" PRIx32
+    printf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_1 (%#" PRIx32
            ") available\n",
            ProgramName(), version.major, version.minor,
            static_cast<uint32_t>(arch::ArmSmcccFunction::kSmcccArchWorkaround1));
     return Arm64AlternateVbar::kArchWorkaround1;
   }
 
-  debugf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports no SMCCC_ARCH_WORKAROUND functions available\n",
+  printf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports no SMCCC_ARCH_WORKAROUND functions available\n",
          ProgramName(), version.major, version.minor);
   return kNoSmcccFunction;
 }

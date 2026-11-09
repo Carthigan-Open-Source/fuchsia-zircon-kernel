@@ -10,9 +10,9 @@
 
 #include <__verbose_abort>
 
-#include <phys/log/log.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/stack.h>
+#include <phys/stdout.h>
 #include <phys/symbolize.h>
 
 namespace {
@@ -65,8 +65,8 @@ PHYS_SINGLETHREAD void __zx_panic(const char* format, ...) {
 }
 
 void PreparePanic() {
-  if (gLog) {
-    // Disable logging into phys/log and just use serial.
-    gLog->RestoreStdout();
-  }
+  // Panic output goes only to the console, in full, whatever the state of
+  // stdout was before.
+  gPhysStdout.set_verbosity(true);
+  gPhysStdout.clear_log();
 }

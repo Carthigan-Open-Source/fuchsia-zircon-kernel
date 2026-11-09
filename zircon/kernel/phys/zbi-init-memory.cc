@@ -78,7 +78,5 @@ void ZbiInitMemory(const void* zbi_ptr, EarlyBootZbi zbi, ktl::span<zbi_mem_rang
     Allocation::GetPool().set_access_callback([](uint64_t addr, uint64_t size) {});
   }
 
-  if (BootOptions::Get()->phys_verbose) {
-    pool.PrintMemoryRanges(ProgramName());
-  }
+  pool.PrintMemoryRanges(ProgramName());
 }

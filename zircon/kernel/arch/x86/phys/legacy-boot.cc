@@ -26,6 +26,7 @@
 #include <phys/address-space.h>
 #include <phys/allocation.h>
 #include <phys/runtime/main.h>
+#include <phys/stdout.h>
 #include <phys/symbolize.h>
 #include <phys/uart/driver.h>
 #include <pretty/sizes.h>
@@ -83,7 +84,7 @@ void InitAcpi(LegacyBoot& boot_info) {
   if (auto debug_port = acpi_lite::GetDebugPort(*acpi_parser); debug_port.is_ok()) {
     if (ktl::optional config = uart::all::Config<>::Match(*debug_port)) {
       boot_info.uart_config = *config;
-      SetUartConsole(boot_info.uart_config);
+      gPhysStdout.set_console(FILE{&SetUartDriver(boot_info.uart_config)});
     }
   }
 }

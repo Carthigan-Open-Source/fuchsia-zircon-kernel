@@ -10,6 +10,7 @@
 #include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
+#include <stdio.h>
 
 #include <fbl/alloc_checker.h>
 #include <ktl/byte.h>
@@ -17,7 +18,6 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
-#include <phys/stdio.h>
 
 // This object represents one memory allocation, and owns that allocation so
 // destroying this object frees the allocation.  It acts as a smart pointer
@@ -73,7 +73,7 @@ class Allocation {
 
       // Adopted ranges should NOT be sharing pages with other payloads.
       if (!ac.check()) {
-        debugf("Warning: Adopted allocation cannot be extended to page boundary.\n");
+        printf("Warning: Adopted allocation cannot be extended to page boundary.\n");
       }
     }
 
