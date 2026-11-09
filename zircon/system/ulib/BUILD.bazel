@@ -13,6 +13,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//zircon/system/ulib/affine/test:tests",
+        "//zircon/system/ulib/concurrent/tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
         "//zircon/system/ulib/perftest/test:tests",
@@ -30,6 +31,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//zircon/system/ulib/concurrent/tests:host_tests",
         "//zircon/system/ulib/perftest/test:host_tests",
         "//zircon/system/ulib/zxtest/test/integration:host_tests",
     ],
