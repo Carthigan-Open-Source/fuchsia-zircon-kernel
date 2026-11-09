@@ -916,7 +916,7 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
   .balign 16
   .Lsyscall_table:
 
-// One of these macros is invoked by kernel.inc for each syscall.
+// One of these macros is invoked by syscalls.inc for each syscall.
 
 // These don't have kernel entry points.
 #define VDSO_SYSCALL(...)
@@ -927,7 +927,7 @@ iframe.smccc10_workaround.el0 serror_lower_a32, 0
 #define INTERNAL_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
 #define BLOCKING_SYSCALL(...) KERNEL_SYSCALL(__VA_ARGS__)
 
-#include <lib/syscalls/kernel.inc>
+#include <lib/syscalls/syscalls.inc>
 
 #undef VDSO_SYSCALL
 #undef KERNEL_SYSCALL
