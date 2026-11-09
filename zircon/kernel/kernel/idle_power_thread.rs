@@ -1680,22 +1680,6 @@ fn init_hook(level: init::LkInitLevel) {
 init::lk_init_hook!(idle_power_thread_earliest, init_hook, init::LK_INIT_LEVEL_EARLIEST);
 init::lk_init_hook!(idle_power_thread_platform, init_hook, init::LK_INIT_LEVEL_PLATFORM);
 
-/// FFI trampoline for [`IdlePowerThread::transition_active_to_offline`].
-///
-/// # Safety
-///
-/// `ipt` must reference a valid initialized per-CPU [`IdlePowerThread`] for a non-boot CPU, and
-/// the caller must execute in a normal thread context where blocking is permitted with no
-/// spinlocks, `TransitionLock`, or active `ChainLockTransaction` held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_transition_active_to_offline(
-    ipt: &IdlePowerThread,
-    timeout_at: zx_instant_mono_t,
-) -> IdlePowerThreadTransitionResult {
-    // SAFETY: Caller upholds all preconditions of `IdlePowerThread::transition_active_to_offline`.
-    unsafe { ipt.transition_active_to_offline(timeout_at) }.into()
-}
-
 /// FFI trampoline for [`IdlePowerThread::transition_offline_to_active`].
 ///
 /// # Safety
@@ -1718,17 +1702,6 @@ pub unsafe extern "C" fn rust_idle_power_thread_transition_offline_to_active(
 pub unsafe extern "C" fn rust_idle_power_thread_run(arg: *mut c_void) -> c_int {
     // SAFETY: Caller guarantees this is the per-CPU idle/power thread entry point.
     unsafe { IdlePowerThread::run(arg) }
-}
-
-/// FFI trampoline for [`IdlePowerThread::flush_and_halt`].
-///
-/// # Safety
-///
-/// Must be called on the unplugging CPU owning `ipt` with interrupts disabled.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_flush_and_halt(ipt: &IdlePowerThread) -> ! {
-    // SAFETY: Caller guarantees execution on `ipt`'s unplugging CPU with interrupts disabled.
-    unsafe { ipt.flush_and_halt() }
 }
 
 /// FFI trampoline populating diagnostics for `IdlePowerThread::ResumeTimerWakeVector`.

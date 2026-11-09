@@ -28,12 +28,9 @@ struct IdlePowerThreadTransitionResult {
   uint8_t starting_state;
 };
 
-IdlePowerThreadTransitionResult rust_idle_power_thread_transition_active_to_offline(
-    IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
 IdlePowerThreadTransitionResult rust_idle_power_thread_transition_offline_to_active(
     IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
 int rust_idle_power_thread_run(void* arg);
-void rust_idle_power_thread_flush_and_halt(IdlePowerThread& ipt) __NO_RETURN;
 void rust_resume_timer_wake_vector_get_diagnostics(
     wake_vector::WakeVector::Diagnostics& diagnostics_out);
 
@@ -114,34 +111,6 @@ class IdlePowerThread final {
     const State starting_state;
   };
 
-  // Requests to transition from Active to Offline.
-  //
-  // After the transition completes, waits until the platform reports (via platform_get_cpu_state)
-  // that the CPU is powered off or stopped.  If the platform does not support querying CPU power
-  // state, this wait is skipped.  If the platform never reports that the CPU is powered off, this
-  // waits until |timeout_at| (i.e. indefinitely, if |timeout_at| is ZX_TIME_INFINITE), logging a
-  // message periodically.
-  //
-  // Returns:
-  //   - {ZX_OK, State::Active} if the transition was successful.
-  //   - {ZX_OK, State::Offline} if the current state was already Offline.
-  //   - {ZX_ERR_BAD_STATE, current state} if the current state was not Active or Offline.
-  //   - {ZX_ERR_TIMED_OUT, State::Active} if the current state was Active and transition timeout
-  //     expired.  Note that in this case the request is not withdrawn (once the CPU's idle/power
-  //     thread has begun to take it offline, it cannot be stopped), so the CPU may still go Offline
-  //     later.
-  //   - {ZX_ERR_TIMED_OUT, starting state} if the transition completed, but the timeout expired
-  //     before the platform reported that the CPU was powered off.  Note that in this case, the
-  //     CPU's state is Offline.
-  //   - {error, starting state} if the transition completed, but querying the CPU's power state
-  //     failed with |error|.  Note that in this case, the CPU's state is Offline.
-  TransitionResult TransitionActiveToOffline(zx_instant_mono_t timeout_at = ZX_TIME_INFINITE)
-      TA_EXCL(chainlock_transaction_token) {
-    const IdlePowerThreadTransitionResult res =
-        rust_idle_power_thread_transition_active_to_offline(*this, timeout_at);
-    return {.status = res.status, .starting_state = static_cast<State>(res.starting_state)};
-  }
-
   // Requests to transition from Offline to Active.
   //
   // Returns:
@@ -159,9 +128,6 @@ class IdlePowerThread final {
 
   // Implements the run loop executed by the CPU's idle/power thread.
   static constexpr thread_start_routine Run = rust_idle_power_thread_run;
-
-  // Called by mp_unplug_current_cpu() to complete last steps of taking the CPU offline.
-  void FlushAndHalt() __NO_RETURN { rust_idle_power_thread_flush_and_halt(*this); }
 
   // Accessors to the underlying Thread instance.
   Thread& thread() { return thread_; }

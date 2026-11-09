@@ -1126,11 +1126,6 @@ pub extern "C" fn rust_mp_init() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_reschedule(mask: cpu_mask_t, flags: u32) {
-    reschedule(mask, flags);
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_reschedule_self() {
     reschedule_self();
 }
@@ -1157,15 +1152,6 @@ pub unsafe extern "C" fn rust_mp_sync_exec(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_hotplug_cpu_mask(mask: cpu_mask_t) -> zx_status_t {
     Status::result_into_raw(hotplug_cpu_mask(mask))
-}
-
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`unplug_current_cpu`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_unplug_current_cpu() -> ! {
-    // SAFETY: Caller upholds the safety requirements of `unplug_current_cpu`.
-    unsafe { unplug_current_cpu() }
 }
 
 #[unsafe(no_mangle)]
@@ -1221,24 +1207,6 @@ pub extern "C" fn rust_mp_is_cpu_online(cpu: cpu_num_t) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_signal_curr_cpu_ready() {
     signal_curr_cpu_ready();
-}
-
-/// # Safety
-///
-/// `deadline` must point to a valid [`Deadline`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_wait_for_all_cpus_ready(deadline: *const Deadline) -> zx_status_t {
-    // SAFETY: The caller guarantees `deadline` points to a valid `Deadline`.
-    Status::result_into_raw(wait_for_all_cpus_ready(unsafe { *deadline }))
-}
-
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`platform_mp_cpu_hotplug`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_mp_cpu_hotplug(cpu_id: cpu_num_t) -> zx_status_t {
-    // SAFETY: Caller upholds the safety preconditions of `platform_mp_cpu_hotplug`.
-    Status::result_into_raw(unsafe { platform_mp_cpu_hotplug(cpu_id) })
 }
 
 /// # Safety

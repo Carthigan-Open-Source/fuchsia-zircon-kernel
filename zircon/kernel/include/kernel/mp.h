@@ -32,10 +32,6 @@ enum class mp_ipi_target : uint8_t { MASK, ALL, ALL_BUT_LOCAL };
 
 void mp_init();
 
-// Trigger reschedules on other CPUs. Used mostly by inner threading
-// and scheduler logic.
-void mp_reschedule(cpu_mask_t mask, uint flags);
-
 // Trigger a reschedule on the calling CPU using an IPI.
 void mp_reschedule_self();
 
@@ -48,8 +44,6 @@ void mp_interrupt(mp_ipi_target, cpu_mask_t mask);
 void mp_sync_exec(mp_ipi_target, cpu_mask_t mask, mp_sync_task_t task, void* context);
 
 zx_status_t mp_hotplug_cpu_mask(cpu_mask_t mask);
-
-void mp_unplug_current_cpu() __NO_RETURN;
 
 // Unplug the cpu specified by |mask|, waiting, up to |deadline| for its "shutdown" thread to
 // complete.
@@ -90,17 +84,5 @@ bool mp_is_cpu_online(cpu_num_t cpu);
 // This function is expected to be called once - and only once - within each
 // CPU's start-up, after it has been set as active.
 void mp_signal_curr_cpu_ready();
-
-// Wait until all of the CPUs in the system are ready (i.e., once all CPUs have
-// called `mp_signal_curr_cpu_ready()`).
-//
-// Note: Do not call this until at least LK_INIT_LEVEL_PLATFORM + 1, or later.
-// PLATFORM is the point at which CPUs check in.  If a call it made to wait
-// before this, there is a chance that we are on the primary CPU and before the
-// point that CPUs have been told to start, or that we are on a secondary CPU
-// during early start-up, and we have not reached our check-in point yet.
-// Calling this function at a point in a situation like that is a guaranteed
-// timeout.
-zx_status_t mp_wait_for_all_cpus_ready(Deadline deadline);
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_MP_H_

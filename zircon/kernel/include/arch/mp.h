@@ -22,9 +22,6 @@ void arch_mp_send_ipi(mp_ipi_target target, cpu_mask_t mask, mp_ipi ipi);
  */
 void arch_mp_reschedule(cpu_mask_t mask);
 
-/* Bring a CPU up and enter it into the scheduler */
-zx_status_t platform_mp_cpu_hotplug(cpu_num_t cpu_id);
-
 /* Prepare for CPU unplug.  The platform may want to shift
  * around external interrupts at this time. */
 zx_status_t platform_mp_prep_cpu_unplug(cpu_num_t cpu_id);
