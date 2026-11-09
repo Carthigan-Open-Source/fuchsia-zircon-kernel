@@ -19,7 +19,6 @@ source_set("vm") {
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
     "compressor.cc",
-    "evictor.cc",
     "page_source.cc",
     "page_source_ffi.cc",
     "physical_page_provider.cc",
@@ -72,45 +71,6 @@ source_set("vm") {
     "//zircon/system/ulib/ffl",
     "//zircon/system/ulib/pretty",
   ]
-}
-
-kernel_bindgen_crate("evictor-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/evictor.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "evictor_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  type_allowlist = [
-    "Evictor",
-    "Evictor_EvictionLevel",
-    "Evictor_EvictionTarget",
-    "Evictor_EvictedPageCounts",
-    "ktl::atomic",
-    "std::atomic",
-  ]
-  type_blocklist = [
-    "AutounsignalEvent",
-    "Thread",
-  ]
-  opaque_types = [
-    "ktl::atomic",
-    "std::atomic",
-  ]
-  rustified_enum = [ "Evictor_EvictionLevel" ]
-  function_blocklist = [ "Evictor_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//zircon/kernel/kernel:event-bindings" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "pub use event_bindings::AutounsignalEvent;",
-    "pub type Thread = core::ffi::c_void;",
-  ]
-  expect_lints = [ "non_camel_case_types" ]
 }
 
 library_headers("headers") {
@@ -1521,7 +1481,6 @@ kernel_rust_mod("vm-rs") {
     ":attribution-bindings",
     ":compression-bindings",
     ":compressor-bindings",
-    ":evictor-bindings",
     ":page-bindings",
     ":page-source-bindings",
     ":physmap-bindings",

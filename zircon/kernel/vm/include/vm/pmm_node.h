@@ -14,7 +14,6 @@
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <ktl/span.h>
-#include <vm/evictor.h>
 #include <vm/page_queues.h>
 #include <vm/pmm_arena.h>
 #include <vm/pmm_checker.h>
