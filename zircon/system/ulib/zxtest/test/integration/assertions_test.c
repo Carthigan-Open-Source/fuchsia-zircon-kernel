@@ -938,3 +938,19 @@ TEST(ZxTestCAssertionTest, ScopedTrace) {
   SCOPED_TRACE("This is a trace.");
   FAIL();
 }
+
+TEST(ZxTestCAssertionTest, CompareInCommonType) {
+  TEST_EXPECTATION(CHECKPOINT_REACHED, NO_ERRORS, "Values were not compared in their common type.");
+  const uint64_t big = (uint64_t)1 << 32;
+  EXPECT_NE(0, big);
+  EXPECT_NE(big, 0);
+  EXPECT_LT(0, big);
+  EXPECT_GT(big, 0);
+  EXPECT_TRUE(0.5);
+  EXPECT_FALSE(0.0);
+  char str[] = "abc";
+  EXPECT_STREQ("abc", str);
+  EXPECT_STREQ(str, "abc");
+  EXPECT_SUBSTR(str, "b");
+  TEST_CHECKPOINT();
+}
