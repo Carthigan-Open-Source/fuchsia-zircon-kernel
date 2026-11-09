@@ -16,13 +16,15 @@
 __BEGIN_CDECLS
 
 console_cmd port_tests;
-console_cmd timer_diag, timer_stress, benchmarks;
+console_cmd timer_diag, timer_stress;
 console_cmd ref_counted_tests, ref_ptr_tests;
 console_cmd unique_ptr_tests, forward_tests, list_tests;
 console_cmd hash_tests, vm_tests, auto_call_tests;
 console_cmd arena_tests, fifo_tests, alloc_checker_tests;
 console_cmd cpu_resume_tests;
 void unittests(void);
+void cpp_bench_rwlock_pi(void);
+void cpp_bench_rwlock_no_pi(void);
 
 __END_CDECLS
 

@@ -7,6 +7,7 @@
 
 //! Interactive kernel test and benchmark console commands.
 
+mod benchmarks;
 mod brwlock_tests;
 mod cache_tests;
 mod clock_tests;
@@ -23,6 +24,7 @@ mod uart_tests;
 use core::ffi::c_int;
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
+use crate::kernel_tests::benchmarks::benchmarks;
 use crate::kernel_tests::clock_tests::clock_tests;
 use crate::kernel_tests::fibo::fibo;
 use crate::kernel_tests::sleep_tests::sleep_tests;
@@ -30,14 +32,6 @@ use crate::kernel_tests::spinner::spinner;
 use crate::kernel_tests::uart_tests::uart_tests;
 
 unsafe extern "C" {
-    /// Runs miscellaneous kernel benchmarks.
-    ///
-    /// # Safety
-    ///
-    /// `argv` must be valid for reads of `argc` initialized `CmdArgs` entries for the duration of
-    /// the call.
-    fn benchmarks(argc: c_int, argv: *const CmdArgs, flags: u32) -> c_int;
-
     /// Runs kernel timer diagnostics.
     ///
     /// # Safety

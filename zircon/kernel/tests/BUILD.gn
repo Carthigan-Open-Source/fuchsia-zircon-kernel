@@ -127,7 +127,6 @@ if (toolchain_environment == "kernel") {
       "//zircon/kernel/lib/unittest",
       "//zircon/kernel/platform:kernel-tests",
       "//zircon/kernel/vm:kernel-tests",
-      "//zircon/system/ulib/affine",
       "//zircon/system/ulib/pretty",
     ]
     public_deps = [ "//zircon/system/ulib/zx:headers" ]
@@ -141,6 +140,7 @@ if (toolchain_environment == "kernel") {
   kernel_rust_mod("tests_rs") {
     testonly = true
     sources = [
+      "benchmarks.rs",
       "brwlock_tests.rs",
       "cache_tests.rs",
       "clock_tests.rs",
