@@ -23,9 +23,6 @@ static_assert(alignof(IntelHwpPolicy) == 1);
 // If HWP is not supported on the current CPU, no action will be taken.
 inline void IntelHwpInit(IntelHwpPolicy policy) { rust_x86_intel_hwp_init(policy); }
 
-// Determine if Intel HWP is supported on the current CPU.
-inline bool IntelHwpSupported() { return rust_x86_intel_hwp_supported(); }
-
 }  // namespace x86
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HWP_H_

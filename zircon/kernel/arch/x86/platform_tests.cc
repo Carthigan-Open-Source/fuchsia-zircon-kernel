@@ -6,33 +6,21 @@
 
 #include <lib/arch/asm.h>
 #include <lib/arch/nop.h>
-#include <lib/arch/x86/boot-cpuid.h>
-#include <lib/arch/x86/bug.h>
 #include <lib/arch/x86/descriptor.h>
 #include <lib/boot-options/boot-options.h>
-#include <lib/console.h>
 #include <lib/page/size.h>
 #include <lib/unittest/unittest.h>
-#include <platform.h>
-#include <zircon/syscalls/system.h>
 #include <zircon/time.h>
 
-#include <arch/arch_ops.h>
 #include <arch/mp.h>
 #include <arch/x86.h>
-#include <arch/x86/apic.h>
 #include <arch/x86/cpuid.h>
 #include <arch/x86/cpuid_test_data.h>
 #include <arch/x86/feature.h>
-#include <arch/x86/hwp.h>
-#include <arch/x86/interrupts.h>
-#include <hwreg/x86msr.h>
+#include <arch/x86/mp.h>
 #include <kernel/cpu.h>
-#include <kernel/deadline.h>
-#include <kernel/scheduler.h>
-#include <ktl/array.h>
-#include <ktl/unique_ptr.h>
 #include <platform/pc/timer.h>
+#include <platform/timer.h>
 
 #include <ktl/enforce.h>
 
@@ -43,125 +31,6 @@ extern "C" arch::AsmLabel interrupt_nmi_maybe_mds_buff_overwrite;
 extern "C" arch::AsmLabel syscall_maybe_mds_buff_overwrite;
 
 namespace {
-
-static void rdtscp_aux(void* context) {
-  uint32_t* const aux = reinterpret_cast<uint32_t*>(context);
-  uint32_t tsc_lo, tsc_hi, aux_msr;
-  __asm__ volatile("rdtscp" : "=a"(tsc_lo), "=d"(tsc_hi), "=c"(aux_msr));
-  *aux = aux_msr;
-}
-
-static bool test_x64_msrs() {
-  BEGIN_TEST;
-
-  interrupt_saved_state_t int_state = arch_interrupt_save();
-  // Test read_msr for an MSR that is known to always exist on x64.
-  uint64_t val = read_msr(X86_MSR_IA32_LSTAR);
-  EXPECT_NE(val, 0ull);
-
-  // Test write_msr to write that value back.
-  write_msr(X86_MSR_IA32_LSTAR, val);
-  arch_interrupt_restore(int_state);
-
-  // Test read_msr_safe for an MSR that is known to not exist.
-  // If read_msr_safe is busted, then this will #GP (panic).
-  // TODO: Enable when the QEMU TCG issue is sorted (TCG never
-  // generates a #GP on MSR access).
-#ifdef DISABLED
-  uint64_t bad_val;
-  // AMD MSRC001_2xxx are only readable via Processor Debug.
-  auto bad_status = read_msr_safe(0xC0012000, &bad_val);
-  EXPECT_NE(bad_status, ZX_OK);
-#endif
-
-  // Test read_msr_on_cpu.
-  uint64_t initial_fmask = read_msr(X86_MSR_IA32_FMASK);
-  for (cpu_num_t i = 0; i < arch_max_num_cpus(); i++) {
-    if (!mp_is_cpu_online(i)) {
-      continue;
-    }
-    uint64_t fmask = read_msr_on_cpu(/*cpu=*/i, X86_MSR_IA32_FMASK);
-    EXPECT_EQ(initial_fmask, fmask);
-  }
-
-  // Test write_msr_on_cpu
-  for (cpu_num_t i = 0; i < arch_max_num_cpus(); i++) {
-    if (!mp_is_cpu_online(i)) {
-      continue;
-    }
-    write_msr_on_cpu(/*cpu=*/i, X86_MSR_IA32_FMASK, /*val=*/initial_fmask);
-  }
-
-  // If RDTSCP is supported, check that the TSC_AUX MSR is correctly programmed.
-  if (x86_feature_test(X86_FEATURE_RDTSCP)) {
-    for (cpu_num_t i = 0; i < arch_max_num_cpus(); i++) {
-      if (!mp_is_cpu_online(i)) {
-        continue;
-      }
-      uint64_t cpuid = read_msr_on_cpu(/*cpu=*/i, X86_MSR_IA32_TSC_AUX);
-      EXPECT_EQ(cpuid, i);
-
-      uint32_t aux;
-      cpu_mask_t mask = {};
-      mask |= cpu_num_to_mask(i);
-      mp_sync_exec(mp_ipi_target::MASK, mask, rdtscp_aux, reinterpret_cast<void*>(&aux));
-      EXPECT_EQ(cpuid, aux);
-    }
-  }
-
-  END_TEST;
-}
-
-static bool test_x64_msrs_k_commands() {
-  BEGIN_TEST;
-
-  console_run_script_locked("cpu rdmsr 0 0x10");
-
-  END_TEST;
-}
-
-static bool test_x64_hwp_k_commands() {
-  BEGIN_TEST;
-
-  // Don't test at all if HWP disabled on the command line.
-  if (!BootOptions::Get()->x86_hwp) {
-    return true;
-  }
-
-  // If we don't support HWP, expect every command to just return "not supported".
-  if (!x86::IntelHwpSupported()) {
-    EXPECT_EQ(ZX_ERR_NOT_SUPPORTED, console_run_script_locked("hwp"));
-    return all_ok;
-  }
-
-  // Test top-level parsing.
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp invalid"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp 3"));
-
-  // Set policy.
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-policy"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-policy invalid-policy"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-policy 3"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-policy performance 42"));
-  EXPECT_EQ(ZX_OK, console_run_script_locked("hwp set-policy performance"));
-  EXPECT_EQ(ZX_OK, console_run_script_locked("hwp set-policy power-save"));
-
-  // Set Freq
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-freq"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-freq 0"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-freq 256"));
-  EXPECT_EQ(ZX_ERR_INVALID_ARGS, console_run_script_locked("hwp set-freq 10 10"));
-  EXPECT_EQ(ZX_OK, console_run_script_locked("hwp set-freq 100"));
-  EXPECT_EQ(ZX_OK, console_run_script_locked("hwp set-freq 255"));
-
-  // Restore the policy to default across all CPUs.
-  mp_sync_exec(
-      mp_ipi_target::ALL, 0, [](void*) { x86::IntelHwpInit(BootOptions::Get()->x86_hwp_policy); },
-      nullptr);
-
-  END_TEST;
-}
 
 static bool test_x64_cpu_uarch_config_selection() {
   BEGIN_TEST;
@@ -265,27 +134,6 @@ static bool test_gdt_mapping() {
   END_TEST;
 }
 
-// TODO(https://fxbug.dev/42169592): Unconditionally re-enable this test when
-// https://fxbug.dev/42169592 has been resolved.
-//
-// Spam all the CPUs with NMIs, see that nothing bad happens.
-bool test_nmi_spam() {
-  BEGIN_TEST;
-
-  if (x86_hypervisor == X86_HYPERVISOR_KVM) {
-    printf("skipping test, see https://fxbug.dev/42169592\n");
-    END_TEST;
-  }
-
-  constexpr zx_duration_mono_t kDuration = ZX_MSEC(100);
-  const Deadline deadline = Deadline::after_mono(kDuration);
-  do {
-    apic_send_mask_ipi(X86_INT_NMI, Scheduler::PeekActiveMask(), DELIVERY_MODE_NMI);
-  } while (current_mono_time() < deadline.when());
-
-  END_TEST;
-}
-
 static bool test_x64_tss_io_bitmap() {
   BEGIN_TEST;
 
@@ -342,14 +190,10 @@ static bool test_convert_raw_tsc_timestamp_to_clock_monotonic() {
 }  // anonymous namespace
 
 UNITTEST_START_TESTCASE(x64_platform_tests)
-UNITTEST("basic test of read/write MSR variants", test_x64_msrs)
-UNITTEST("test k cpu rdmsr commands", test_x64_msrs_k_commands)
-UNITTEST("test k hwp commands", test_x64_hwp_k_commands)
 UNITTEST("test uarch_config is correctly selected", test_x64_cpu_uarch_config_selection)
 UNITTEST("test spectre v2 mitigation building blocks", test_spectre_v2_mitigations)
 UNITTEST("test mds mitigation building blocks", test_mds_taa_mitigation)
 UNITTEST("test gdt is mapped", test_gdt_mapping)
-UNITTEST("test nmi spam", test_nmi_spam)
 UNITTEST("test tss io bitmap", test_x64_tss_io_bitmap)
 UNITTEST("test convert_raw_tsc_timestamp_to_clock_monotonic",
          test_convert_raw_tsc_timestamp_to_clock_monotonic)

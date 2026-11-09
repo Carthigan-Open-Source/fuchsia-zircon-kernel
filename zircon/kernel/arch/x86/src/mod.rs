@@ -40,10 +40,10 @@ mod mmu_mem_types;
 mod mmu_mem_types_ffi;
 pub mod mp;
 mod mp_ffi;
+#[cfg(any(console_enabled, ktest))]
 mod msr;
 #[cfg(console_enabled)]
 mod msr_bench;
-mod msr_ffi;
 pub mod platform_access;
 pub mod pv;
 pub mod registers;

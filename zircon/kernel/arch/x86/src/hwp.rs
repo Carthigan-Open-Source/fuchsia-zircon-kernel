@@ -180,6 +180,7 @@ pub(super) fn intel_hwp_init(cpuid: &impl CpuId, msr: &mut impl MsrAccess, polic
 }
 
 /// Determine if Intel HWP is supported on given CPU.
+#[cfg(any(console_enabled, ktest))]
 pub(super) fn intel_hwp_supported(cpuid: &impl CpuId) -> bool {
     intel_hwp_features_supported(&cpuid.read_features())
 }

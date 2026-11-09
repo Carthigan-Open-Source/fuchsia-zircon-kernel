@@ -13,7 +13,6 @@
 __BEGIN_CDECLS
 
 void rust_x86_intel_hwp_init(IntelHwpPolicy policy);
-bool rust_x86_intel_hwp_supported();
 
 __END_CDECLS
 
