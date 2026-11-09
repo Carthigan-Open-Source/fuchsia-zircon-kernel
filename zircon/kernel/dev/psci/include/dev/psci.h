@@ -208,6 +208,23 @@ zx_status_t psci_system_reset2_raw(uint32_t reset_type, uint32_t cookie);
 __END_CDECLS
 
 enum psci_suspend_mode : uint32_t { platform_coordinated = 0, os_initiated = 1 };
+
+// Sets the PSCI CPU_SUSPEND coordination mode (see PSCI_SET_SUSPEND_MODE in DEN0022F.b).
+//
+// Returns ZX_OK if the mode was set.
+//
+// Returns ZX_ERR_NOT_SUPPORTED if PSCI_SET_SUSPEND_MODE or the requested |mode|
+// is not supported.
+//
+// Returns ZX_ERR_INVALID_ARGS if |mode| is invalid.
+//
+// Returns ZX_ERR_ACCESS_DENIED if the mode cannot be switched in the current
+// system state.  Switching modes requires every core to be either running or
+// OFF (through CPU_OFF or never booted), with no power domain in a low-power
+// state.
+//
+// Other PSCI results are converted by psci_status_to_zx_status() (e.g.
+// PSCI_DISABLED -> ZX_ERR_NOT_SUPPORTED, unrecognized values -> ZX_ERR_BAD_STATE).
 zx_status_t psci_set_suspend_mode(psci_suspend_mode mode);
 
 // Returns true iff PSCI version is 1.0 or better and SET_SUSPEND_MODE is supported.

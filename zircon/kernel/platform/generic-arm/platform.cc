@@ -52,6 +52,7 @@
 #include <lk/init.h>
 #include <platform/crashlog.h>
 #include <platform/debug.h>
+#include <platform/timer.h>
 #include <vm/handoff-end.h>
 #include <vm/kstack.h>
 #include <vm/physmap.h>
@@ -80,6 +81,9 @@ static ktl::atomic<int> halted;
 
 // Whether this platform implementation supports CPU suspend.
 static bool cpu_suspend_supported = false;
+
+// Whether PSCI OS-initiated suspend mode was enabled.
+static bool osi_suspend_enabled = false;
 
 // Whether this platform implementation supports system suspend.
 static bool system_suspend_supported = false;
@@ -174,7 +178,10 @@ zx_status_t platform_suspend_cpu(PlatformAllowDomainPowerDown allow_domain) {
 
   const bool cpu_might_power_down = psci_might_powerdown();
 
-  const PsciCpuSuspendMaxScope max_scope = static_cast<bool>(allow_domain)
+  // Power-domain idle states use OS-initiated coordination (gControlRegion only passes
+  // last_to_enter = true on the last CPU), so only request them when OSI mode was enabled; see
+  // platform_init().
+  const PsciCpuSuspendMaxScope max_scope = (osi_suspend_enabled && static_cast<bool>(allow_domain))
                                                ? PsciCpuSuspendMaxScope::CpuAndMore
                                                : PsciCpuSuspendMaxScope::CpuOnly;
 
@@ -522,11 +529,35 @@ void platform_init(void) {
   if (psci_is_cpu_suspend_supported()) {
     // If this PSCI implementation supports OSI mode, use it.
     if (psci_is_set_suspend_mode_supported()) {
+      // Secondary CPUs used by the bootloader may still be finishing CPU_OFF in EL3 when the boot
+      // CPU reaches platform_init, causing PSCI_SET_SUSPEND_MODE to return PSCI_DENIED
+      // (ZX_ERR_ACCESS_DENIED).  Retry briefly before falling back to platform-coordinated mode.
+      constexpr zx_duration_mono_t kSetSuspendModeRetryTimeout = ZX_MSEC(100);
+      constexpr zx_duration_mono_t kSetSuspendModeRetryInterval = ZX_USEC(200);
+      const zx_instant_mono_t start = current_mono_time();
+      const zx_instant_mono_t deadline = zx_time_add_duration(start, kSetSuspendModeRetryTimeout);
       zx_status_t status = psci_set_suspend_mode(psci_suspend_mode::os_initiated);
+      zx_instant_mono_t now = current_mono_time();
+      while (status == ZX_ERR_ACCESS_DENIED && now < deadline) {
+        Thread::Current::Sleep(
+            ktl::min(zx_time_add_duration(now, kSetSuspendModeRetryInterval), deadline));
+        status = psci_set_suspend_mode(psci_suspend_mode::os_initiated);
+        now = current_mono_time();
+      }
       if (status == ZX_OK) {
-        dprintf(INFO, "PSCI: using OS initiated suspend mode\n");
+        osi_suspend_enabled = true;
+        dprintf(INFO, "PSCI: using OS initiated suspend mode (after %" PRId64 " us)\n",
+                zx_time_sub_time(now, start) / ZX_USEC(1));
       } else if (status == ZX_ERR_NOT_SUPPORTED) {
         dprintf(INFO, "PSCI: OS initiated suspend mode not supported\n");
+      } else if (status == ZX_ERR_ACCESS_DENIED) {
+        // Leave osi_suspend_enabled false so platform_suspend_cpu clamps requests to CPU-level
+        // idle states, since firmware in platform-coordinated mode may reject OS-initiated
+        // power-domain state IDs.  Log unconditionally so any power regression can be traced back
+        // here.
+        printf("PSCI: OS initiated suspend mode denied after %" PRId64
+               " us, using platform coordinated mode (power domain idle states unavailable)\n",
+               zx_time_sub_time(now, start) / ZX_USEC(1));
       } else {
         panic("psci_set_suspend_mode failed with unexpected value %d", status);
       }
