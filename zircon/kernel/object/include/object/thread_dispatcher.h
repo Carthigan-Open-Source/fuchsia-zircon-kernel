@@ -84,10 +84,6 @@ void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 void rust_thread_dispatcher_get_compensated_task_runtime_stats(const ThreadDispatcher* thread,
                                                                TaskRuntimeStats* out_stats);
 void rust_thread_dispatcher_update_runtime_stats(const ThreadDispatcher* thread, uint8_t new_state);
-void rust_thread_dispatcher_add_page_fault_ticks(const ThreadDispatcher* thread,
-                                                 zx_duration_mono_ticks_t ticks);
-void rust_thread_dispatcher_add_lock_contention_ticks(const ThreadDispatcher* thread,
-                                                      zx_duration_mono_ticks_t ticks);
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
 
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
@@ -263,16 +259,6 @@ class ThreadDispatcher final : public Dispatcher {
   // Must be called with interrupts disabled.
   void UpdateRuntimeStats(thread_state new_state) {
     rust_thread_dispatcher_update_runtime_stats(this, static_cast<uint8_t>(new_state));
-  }
-
-  // Update time spent handling page faults. This is called by the VM during page fault handling.
-  void AddPageFaultTicks(zx_duration_mono_ticks_t ticks) {
-    rust_thread_dispatcher_add_page_fault_ticks(this, ticks);
-  }
-
-  // Update time spent contended on locks. This is called by lock implementations.
-  void AddLockContentionTicks(zx_duration_mono_ticks_t ticks) {
-    rust_thread_dispatcher_add_lock_contention_ticks(this, ticks);
   }
 
   class CoreThreadObservation {

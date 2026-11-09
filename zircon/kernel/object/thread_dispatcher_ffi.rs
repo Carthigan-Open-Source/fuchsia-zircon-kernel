@@ -9,10 +9,7 @@ use core::mem::MaybeUninit;
 
 use fbl::{DoublyLinkedListContainable, RefPtr};
 use zx_status::Status;
-use zx_types::{
-    ZX_MAX_NAME_LEN, zx_duration_mono_ticks_t, zx_exception_context_t, zx_excp_type_t, zx_koid_t,
-    zx_status_t,
-};
+use zx_types::{ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_koid_t, zx_status_t};
 
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
@@ -281,24 +278,6 @@ pub extern "C" fn rust_thread_dispatcher_update_runtime_stats(
 ) {
     let new_state = ThreadStateKind::try_from(new_state).expect("invalid thread_state");
     thread.update_runtime_stats(new_state);
-}
-
-/// Updates time spent handling page faults.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_add_page_fault_ticks(
-    thread: &ThreadDispatcher,
-    ticks: zx_duration_mono_ticks_t,
-) {
-    thread.add_page_fault_ticks(ticks);
-}
-
-/// Updates time spent contended on locks.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_add_lock_contention_ticks(
-    thread: &ThreadDispatcher,
-    ticks: zx_duration_mono_ticks_t,
-) {
-    thread.add_lock_contention_ticks(ticks);
 }
 
 /// Called when the current thread is exiting.

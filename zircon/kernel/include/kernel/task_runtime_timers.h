@@ -10,7 +10,14 @@
 #include <platform.h>
 
 #include <kernel/thread.h>
-#include <object/thread_dispatcher.h>
+
+class ContentionTimer;
+class PageFaultTimer;
+
+extern "C" {
+void rust_contention_timer_destroy(ContentionTimer* timer);
+void rust_page_fault_timer_destroy(PageFaultTimer* timer);
+}
 
 class ContentionTimer {
  public:
@@ -22,17 +29,16 @@ class ContentionTimer {
   ContentionTimer& operator=(const ContentionTimer&) = delete;
   ContentionTimer& operator=(ContentionTimer&&) = delete;
 
-  ~ContentionTimer() {
-    ThreadDispatcher* user_thread = current_thread_->user_thread();
-    if (likely(user_thread)) {
-      user_thread->AddLockContentionTicks(current_mono_ticks() - start_ticks_);
-    }
-  }
+  ~ContentionTimer() { rust_contention_timer_destroy(this); }
 
  private:
-  Thread* const current_thread_;
-  const zx_instant_mono_ticks_t start_ticks_;
+  // Rust reads these members in place through `rust_contention_timer_destroy`, so their order and
+  // types must match the `#[repr(C)]` `ContentionTimer` in
+  // `zircon/kernel/kernel/task_runtime_timers.rs`.
+  [[maybe_unused]] Thread* const current_thread_;
+  [[maybe_unused]] const zx_instant_mono_ticks_t start_ticks_;
 };
+static_assert(sizeof(ContentionTimer) == 16 && alignof(ContentionTimer) == 8);
 
 class PageFaultTimer {
  public:
@@ -44,16 +50,15 @@ class PageFaultTimer {
   PageFaultTimer& operator=(const PageFaultTimer&) = delete;
   PageFaultTimer& operator=(PageFaultTimer&&) = delete;
 
-  ~PageFaultTimer() {
-    ThreadDispatcher* user_thread = current_thread_->user_thread();
-    if (likely(user_thread)) {
-      user_thread->AddPageFaultTicks(current_mono_ticks() - start_ticks_);
-    }
-  }
+  ~PageFaultTimer() { rust_page_fault_timer_destroy(this); }
 
  private:
-  Thread* const current_thread_;
-  const zx_instant_mono_ticks_t start_ticks_;
+  // Rust reads these members in place through `rust_page_fault_timer_destroy`, so their order and
+  // types must match the `#[repr(C)]` `PageFaultTimer` in
+  // `zircon/kernel/kernel/task_runtime_timers.rs`.
+  [[maybe_unused]] Thread* const current_thread_;
+  [[maybe_unused]] const zx_instant_mono_ticks_t start_ticks_;
 };
+static_assert(sizeof(PageFaultTimer) == 16 && alignof(PageFaultTimer) == 8);
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_TASK_RUNTIME_TIMERS_H_
