@@ -806,10 +806,25 @@ kernel_bindgen_crate("page-source-bindings") {
     "cpp_page_source_on_pages_supplied",
     "cpp_page_source_on_pages_dirtied",
     "cpp_page_source_free_pages",
+    "cpp_page_provider_get_ref_counted",
+    "cpp_page_provider_free",
+    "cpp_page_provider_properties",
+    "cpp_page_provider_send_async_request",
+    "cpp_page_provider_clear_async_request",
+    "cpp_page_provider_swap_async_request",
+    "cpp_page_provider_free_pages",
+    "cpp_page_provider_debug_is_page_ok",
+    "cpp_page_provider_on_detach",
+    "cpp_page_provider_on_close",
+    "cpp_page_provider_wait_on_event",
+    "cpp_page_provider_dump",
+    "cpp_page_provider_get_koid",
+    "cpp_page_provider_get_debug_name",
   ]
   type_allowlist = [
     "LazyPageRequest",
     "MultiPageRequest",
+    "PageProvider",
     "PageRequest",
     "PageSource",
     "PageSourceProperties",
@@ -818,12 +833,16 @@ kernel_bindgen_crate("page-source-bindings") {
   ]
   type_blocklist = [
     "AnonymousPageRequest",
+    "Event",
     "VmPageDoublyLinkedList",
+    "vm_page_t",
+    "zx_koid_t",
     "zx_status_t",
   ]
   opaque_types = [
     "LazyPageRequest",
     "MultiPageRequest",
+    "PageProvider",
     "PageRequest",
     "PageSource",
   ]
@@ -831,18 +850,24 @@ kernel_bindgen_crate("page-source-bindings") {
   function_blocklist = [
     "LazyPageRequest_.*",
     "MultiPageRequest_.*",
+    "PageProvider_.*",
     "PageRequest_.*",
     "PageSource_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   deps = [
     ":anonymous-page-request-bindings",
+    ":page-bindings",
     "//sdk/rust/zx-types",
+    "//zircon/kernel/kernel:event-bindings",
   ]
   raw_lines = [
     "#![no_std]",
     "pub use anonymous_page_request_bindings::AnonymousPageRequest;",
+    "pub use event_bindings::Event;",
+    "use page_bindings::vm_page_t;",
     "pub use zx_types::zx_status_t;",
+    "use zx_types::zx_koid_t;",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
   ]
   expect_lints = [

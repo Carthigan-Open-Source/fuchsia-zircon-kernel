@@ -178,6 +178,9 @@ class PageProvider : public fbl::RefCounted<PageProvider> {
   virtual void GetDebugName(char (&name)[ZX_MAX_NAME_LEN]) const { name[0] = '\0'; }
 
   friend PageSource;
+  // Rust reaches the private virtual interface above through the cpp_page_provider_* shims in
+  // page_source_ffi.cc, which PageProviderFfi forwards on their behalf.
+  friend struct PageProviderFfi;
 };
 
 // Interface used by the page requests to communicate with the PageSource. Due to the nature of

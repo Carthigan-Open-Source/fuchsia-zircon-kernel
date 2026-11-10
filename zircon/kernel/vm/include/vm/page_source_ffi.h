@@ -58,6 +58,23 @@ zx_status_t cpp_page_source_request_dirty_transition(PageSource* page_source, Pa
 void cpp_page_source_on_pages_supplied(PageSource* page_source, uint64_t offset, uint64_t len);
 void cpp_page_source_on_pages_dirtied(PageSource* page_source, uint64_t offset, uint64_t len);
 void cpp_page_source_free_pages(PageSource* page_source, VmPageDoublyLinkedList* pages);
+
+// PageProvider virtual interface, reached through `PageProviderFfi` in page_source_ffi.cc.
+void* cpp_page_provider_get_ref_counted(PageProvider* provider);
+void cpp_page_provider_free(PageProvider* provider);
+PageSourceProperties cpp_page_provider_properties(const PageProvider* provider);
+void cpp_page_provider_send_async_request(PageProvider* provider, PageRequest* request);
+void cpp_page_provider_clear_async_request(PageProvider* provider, PageRequest* request);
+void cpp_page_provider_swap_async_request(PageProvider* provider, PageRequest* old,
+                                          PageRequest* new_req);
+void cpp_page_provider_free_pages(PageProvider* provider, VmPageDoublyLinkedList* pages);
+bool cpp_page_provider_debug_is_page_ok(PageProvider* provider, vm_page_t* page, uint64_t offset);
+void cpp_page_provider_on_detach(PageProvider* provider);
+void cpp_page_provider_on_close(PageProvider* provider);
+zx_status_t cpp_page_provider_wait_on_event(PageProvider* provider, Event* event, bool suspendable);
+void cpp_page_provider_dump(PageProvider* provider, uint32_t depth, uint32_t max_items);
+zx_koid_t cpp_page_provider_get_koid(const PageProvider* provider);
+void cpp_page_provider_get_debug_name(const PageProvider* provider, char (*name)[ZX_MAX_NAME_LEN]);
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_FFI_H_
