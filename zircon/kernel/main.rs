@@ -192,6 +192,10 @@ pub mod generic_riscv64;
 pub mod pdev_interrupt;
 
 #[cfg(target_arch = "aarch64")]
+#[path = "dev/hdcp/amlogic_s912/hdcp.rs"]
+pub mod amlogic_s912_hdcp;
+
+#[cfg(target_arch = "aarch64")]
 #[path = "dev/hw_rng/amlogic_rng/amlogic_rng.rs"]
 pub mod amlogic_rng;
 
