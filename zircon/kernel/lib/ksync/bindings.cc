@@ -42,13 +42,12 @@ using SystemSpinlockType = SpinLock;
 #endif
 
 constexpr size_t kExpectedSpinlockSize = kWithLockDep ? (kSchedulerLockSpinTracingEnabled ? 24 : 16)
-                                                      : (kSchedulerLockSpinTracingEnabled ? 16 : 4);
+                                                      : (kSchedulerLockSpinTracingEnabled ? 16 : 8);
 
 static_assert(sizeof(SystemSpinlockType) == kExpectedSpinlockSize,
               "Rust TrackedSpinlock size mismatch with C++ size");
 
-constexpr size_t kExpectedSpinlockAlign =
-    (kWithLockDep || kSchedulerLockSpinTracingEnabled) ? 8 : 4;
+constexpr size_t kExpectedSpinlockAlign = 8;
 static_assert(alignof(SystemSpinlockType) == kExpectedSpinlockAlign,
               "Rust TrackedSpinlock alignment mismatch with C++ alignment");
 

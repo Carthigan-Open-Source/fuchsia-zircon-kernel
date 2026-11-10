@@ -46,9 +46,11 @@ FFI_ALWAYS_INLINE void cpp_thread_current_migrate_to_cpu(cpu_num_t target_cpu);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
 FFI_ALWAYS_INLINE void cpp_thread_set_base_profile(Thread* thread,
                                                    const SchedulerState::BaseProfile* profile);
-FFI_ALWAYS_INLINE void cpp_thread_forget(Thread* thread);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock();
+// The global thread list (Thread::List), which stays a C++ object, for the Rust lifecycle methods.
+// It is guarded by Thread::get_list_lock().
+FFI_ALWAYS_INLINE void* cpp_thread_get_thread_list();
 FFI_ALWAYS_INLINE Thread* cpp_thread_id_to_thread_slow(zx_koid_t tid);
 FFI_ALWAYS_INLINE void cpp_thread_dump_tid(zx_koid_t tid, bool full);
 FFI_ALWAYS_INLINE void cpp_thread_dump_tid_during_panic(zx_koid_t tid, bool full);
@@ -68,8 +70,6 @@ FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Back
 FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full);
 FFI_ALWAYS_INLINE zx_duration_mono_t cpp_thread_runtime(const Thread* thread);
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach(Thread* thread);
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach_and_resume(Thread* thread);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_soft_cpu_affinity(const Thread* thread);
 FFI_ALWAYS_INLINE cpu_num_t cpp_thread_last_cpu(const Thread* thread);
@@ -79,10 +79,6 @@ FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread);
 void rust_thread_invoke_context_switch_fn(void* ctx);
 FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx);
 FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread);
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr, size_t name_len,
-                                                thread_start_routine entry, void* arg,
-                                                const SchedulerState::BaseProfile* profile,
-                                                thread_trampoline_routine alt_trampoline);
 
 // Rust implementation of ScopedMemoryStall's constructor and destructor.
 void rust_scoped_memory_stall_enter();
@@ -94,7 +90,10 @@ FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
 FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_destroy(
     ScopedThreadExceptionContext* context);
 
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_empty();
+FFI_ALWAYS_INLINE Thread* cpp_thread_new(const char* name, size_t name_len);
+FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage, const char* name,
+                                            size_t name_len);
+FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
 void cpp_thread_secondary_cpu_init_early(Thread* thread);
 

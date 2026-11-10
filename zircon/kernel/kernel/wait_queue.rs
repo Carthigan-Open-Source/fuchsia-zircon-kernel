@@ -345,6 +345,15 @@ impl ThreadState {
         self.blocking_wait_queue(token).is_some()
     }
 
+    /// Debug-asserts that the thread is not blocked in any wait queue.
+    ///
+    /// Checking `blocking_wait_queue(token).is_none()` also establishes `!self.in_wait_queue(token)`
+    /// (see [`Self::in_wait_queue`]).
+    #[inline]
+    pub fn assert_not_blocked(&self, token: &LockToken<'_, ThreadLockClass>) {
+        debug_assert!(self.blocking_wait_queue(token).is_none());
+    }
+
     /// Returns the return code if woken up abnormally from suspend, sleep, or block.
     #[inline]
     pub fn blocked_status(&self, token: &LockToken<'_, ThreadLockClass>) -> Result<(), Status> {

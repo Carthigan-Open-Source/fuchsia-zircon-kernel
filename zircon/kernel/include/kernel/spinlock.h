@@ -33,12 +33,11 @@ enum class SpinLockOptions : uint32_t {
 FBL_ENABLE_ENUM_BITS(SpinLockOptions)
 
 // Rust code uses its own implementation of SpinLockBase, in
-// //zircon/kernel/kernel/spinlock.rs, which places its fields at the same
-// offsets as this one (though it may be over-aligned, and so larger), so that a
-// lock may be acquired and released from either language, and must be kept in
-// sync with it.
+// //zircon/kernel/kernel/spinlock.rs, which has the same size, alignment, and
+// field offsets as this one so that a lock may be acquired and released from
+// either language, and must be kept in sync with it.
 template <SpinLockOptions Options>
-class TA_CAP("mutex") SpinLockBase
+class TA_CAP("mutex") alignas(8) SpinLockBase
     : public spin_tracing::LockNameStorage<spin_tracing::LockType::kSpinlock,
                                            kSchedulerLockSpinTracingEnabled> {
  public:

@@ -66,16 +66,16 @@ impl TryAcquireResult {
 /// `//zircon/kernel/lib/lockup_detector/README.md`), so it is acquired with the name of the
 /// critical section.
 ///
-/// Note: When spin lock tracing is disabled, the C++ `SpinLock` has size 4 and alignment 4,
-/// whereas this type intentionally over-aligns to 8 bytes (`#[repr(C, align(8))]`, resulting in
-/// size 8 and alignment 8) so that [`TrackedSpinlock`] and `#[repr(C)]` FFI structs embedding it
-/// (such as `ControlRegion` and `TrapMap`, which pad `sizeof(LockType)` to 8 bytes in C++)
-/// maintain uniform 8-byte alignment across all lockdep and spin lock tracing configurations.
+/// Note: When spin lock tracing is disabled, the underlying `arch_spin_lock_t` is 4 bytes, and
+/// both the C++ `SpinLockBase` (`alignas(8)`) and this type (`#[repr(C, align(8))]`) align to 8
+/// bytes (resulting in size 8 and alignment 8) so that `SpinLockBase`, [`TrackedSpinlock`], and
+/// `#[repr(C)]` FFI structs embedding them maintain uniform 8-byte alignment across all lockdep
+/// and spin lock tracing configurations.
 ///
 /// Every field is interior-mutable, so a `&SpinLockBase` makes no assertion that its lock word is
-/// unchanged once a release through it has unlocked the lock. However, the over-alignment padding
-/// is not interior-mutable, so the lock must remain live until a release through it returns (see
-/// [`Self::release`]).
+/// unchanged once a release through it has unlocked the lock. However, the 8-byte alignment
+/// padding is not interior-mutable, so the lock must remain live until a release through it
+/// returns (see [`Self::release`]).
 #[repr(C, align(8))]
 pub struct SpinLockBase<const MONITORED: bool> {
     /// Storage for the lock name and encoded lock ID used by spin tracing. Corresponds to the C++
@@ -674,7 +674,7 @@ pub type TrackedMonitoredSpinlock =
     LockdepTracked<MonitoredSpinLock, IrqSavePolicy, { lockdep::LOCK_FLAGS_IRQ_SAFE }>;
 
 // Must match `kExpectedSpinlockSize` and `kExpectedSpinlockAlign` in
-// `zircon/kernel/lib/ksync/bindings.cc`, other than for the over-alignment of `SpinLockBase`.
+// `zircon/kernel/lib/ksync/bindings.cc`.
 const _: () = {
     #[cfg(with_lock_dep)]
     const BASE_SIZE: usize = 8;

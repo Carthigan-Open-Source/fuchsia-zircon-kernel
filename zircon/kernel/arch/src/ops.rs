@@ -31,6 +31,9 @@ unsafe extern "C" {
     fn cpp_arch_enter_idle_state();
     /// Flushes architectural CPU state and halts the calling CPU, signaling `flush_done`.
     fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> !;
+    /// Initializes the architectural state of `thread` so that its first context switch enters
+    /// `entry_point` at the top of its stack.
+    fn arch_thread_initialize(thread: *mut core::ffi::c_void, entry_point: usize);
 }
 
 /// Arch optimized version of a page zero routine against a page aligned buffer.
@@ -233,5 +236,34 @@ pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
         // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
         // `flush_done` event invariants.
         unsafe { super::riscv64::arch_flush_state_and_halt(flush_done) }
+    }
+}
+
+/// Initializes the architectural state of `thread` so that its first context switch enters
+/// `entry_point` at the top of its stack (`arch_thread_initialize`).
+///
+/// # Safety
+///
+/// `thread` must point to a [`Thread`](crate::kernel::thread::Thread) whose stack is allocated and
+/// to which the caller has exclusive access (holding the thread's lock, or owning the unpublished
+/// thread while constructing it), and `entry_point` must be a valid thread trampoline that never
+/// returns. The thread must not be running.
+#[inline(always)]
+pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entry_point: usize) {
+    let thread = thread.cast::<core::ffi::c_void>();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Forwarded from the caller.
+        unsafe { arch_thread_initialize(thread, entry_point) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Forwarded from the caller.
+        unsafe { super::arm64::arch_thread_initialize(thread, entry_point) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Forwarded from the caller.
+        unsafe { super::riscv64::arch_thread_initialize(thread, entry_point) }
     }
 }

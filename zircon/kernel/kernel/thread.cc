@@ -22,8 +22,6 @@
 #include <lib/arch/intrin.h>
 #include <lib/counters.h>
 #include <lib/fit/defer.h>
-#include <lib/fxt/interned_string.h>
-#include <lib/heap.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
@@ -47,11 +45,11 @@
 #include <kernel/auto_preempt_disabler.h>
 #include <kernel/cpu.h>
 #include <kernel/dpc.h>
+#include <kernel/ffi.h>
 #include <kernel/idle_power_thread.h>
 #include <kernel/lazy_owned_wait_queue.h>
 #include <kernel/lockdep.h>
 #include <kernel/mp.h>
-#include <kernel/owned_wait_queue_pool.h>
 #include <kernel/percpu.h>
 #include <kernel/restricted.h>
 #include <kernel/scheduler.h>
@@ -78,16 +76,10 @@
 // kernel counters.
 // The counters below never decrease.
 //
-// counts the number of Threads successfully created.
-KCOUNTER(thread_create_count, "thread.create")
 // counts the number of detached Threads that exited. Never decreases.
 KCOUNTER(thread_detached_exit_count, "thread.detached_exit")
-// counts the number of Threads joined. Never decreases.
-KCOUNTER(thread_join_count, "thread.join")
 // counts the number of calls to suspend() that succeeded.
 KCOUNTER(thread_suspend_count, "thread.suspend")
-// counts the number of calls to resume() that succeeded.
-KCOUNTER(thread_resume_count, "thread.resume")
 // counts the number of calls to restricted_kick() that succeeded.
 KCOUNTER(thread_restricted_kick_count, "thread.restricted_kick")
 // counts the number of failed samples
@@ -183,6 +175,23 @@ void ConstructFirstThread(Thread* t, ktl::string_view name) {
 
 Thread::MigrateList Thread::migrate_list_;
 
+// The Rust mirrors of Thread::List and Thread::MigrateList (ThreadList and MigrateList in
+// kernel/thread.rs) are a single head pointer, like these.
+static_assert(sizeof(Thread::List) == sizeof(void*));
+static_assert(alignof(Thread::List) == alignof(void*));
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void* cpp_thread_get_thread_list() TA_NO_THREAD_SAFETY_ANALYSIS {
+  return &thread_list.Get();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void* cpp_thread_get_migrate_list() TA_NO_THREAD_SAFETY_ANALYSIS {
+  static_assert(sizeof(Thread::MigrateList) == sizeof(void*));
+  static_assert(alignof(Thread::MigrateList) == alignof(void*));
+  return &Thread::migrate_list_;
+}
+
 const char* ToString(enum thread_state state) {
   switch (state) {
     case THREAD_INITIAL:
@@ -243,18 +252,6 @@ Thread::Thread(ktl::string_view name) {
 #endif
 }
 
-static void free_thread_resources(Thread* t) {
-  // Free the thread structure itself unless marked otherwise.  If not freeing
-  // it, manually trigger the Thread destructor so that DEBUG_ASSERTs present
-  // in the owned_wait_queues member get triggered in all cases.
-  OwnedWaitQueuePool::Get().Shrink();
-  if (t->free_struct()) {
-    delete t;
-  } else {
-    t->~Thread();
-  }
-}
-
 template <typename F>
 zx_status_t Thread::Current::Fault(vaddr_t va, F resolve_fault) {
   if (is_kernel_address(va)) {
@@ -297,216 +294,6 @@ zx_status_t Thread::Current::SoftFaultInRange(vaddr_t va, uint flags, size_t len
 
 zx_status_t Thread::Current::AccessedFault(vaddr_t va) {
   return Fault(va, [va](VmAspace* aspace) { return aspace->AccessedFault(va); });
-}
-
-/**
- * @brief  Create a new thread
- *
- * This function creates a new thread.  The thread is initially suspended, so you
- * need to call thread_resume() to execute it.
- *
- * @param  t               If not nullptr, use the supplied Thread
- * @param  name            Name of thread
- * @param  entry           Entry point of thread
- * @param  arg             Arbitrary argument passed to entry(). It can be null.
- *                         in which case |user_thread| will be used.
- * @param  priority        Execution priority for the thread.
- * @param  alt_trampoline  If not nullptr, an alternate trampoline for the thread
- *                         to start on.
- *
- * Thread priority is an integer from 0 (lowest) to 31 (highest).  Some standard
- * priorities are defined in <kernel/thread.h>:
- *
- *  HIGHEST_PRIORITY
- *  DPC_PRIORITY
- *  HIGH_PRIORITY
- *  DEFAULT_PRIORITY
- *  LOW_PRIORITY
- *  IDLE_PRIORITY
- *  LOWEST_PRIORITY
- *
- * @return  Pointer to thread object, or nullptr on failure.
- */
-Thread* Thread::CreateEtc(Thread* t, ktl::string_view name, thread_start_routine entry, void* arg,
-                          const SchedulerState::BaseProfile& profile,
-                          thread_trampoline_routine alt_trampoline) {
-  // Ensure pool capacity for this thread. Do this before allocating
-  // the thread itself to avoid complex unwinding.
-  zx_status_t pool_status = OwnedWaitQueuePool::Get().Grow();
-  if (pool_status != ZX_OK) {
-    return nullptr;
-  }
-
-  unsigned int flags = 0;
-
-  if (t) {
-    // assert that t is at least as aligned as the Thread is supposed to be
-    DEBUG_ASSERT(IS_ROUNDED(t, alignof(Thread)));
-    new (t) Thread(name);
-  } else {
-    flags |= THREAD_FLAG_FREE_STRUCT;
-    fbl::AllocChecker ac;
-    t = new (ac) Thread(name);
-    if (!ac.check()) {
-      OwnedWaitQueuePool::Get().Shrink();
-      return nullptr;
-    }
-  }
-
-  // save whether or not we need to free the thread struct and/or stack. This
-  // must happen before anything below can fail, so that free_thread_resources
-  // frees a heap-allocated thread struct on the error path.
-  t->flags_.store(flags, ktl::memory_order_relaxed);
-
-  {
-    // Do not hold the thread's lock while we initialize it.  We are going to
-    // perform some operations (like dynamic memory allocation) which will
-    // require us to obtain potentially contested mutexes, something we cannot
-    // safely do while holding any spinlocks, or chainlocks.
-    //
-    // Not holding the thread's lock here _should_ be OK.  We are basically in
-    // the process of constructing the thread, no one else knows about this
-    // memory just yet.  There are a limited number of ways that other CPUs in
-    // the system could find out about this thread, and they should all involve
-    // synchronizing via a lock which should establish proper memory ordering
-    // semantics.
-    //
-    // 1) After we add the thread to the global thread list, debug code could
-    //    find the thread, but only after synchronizing via the global thread
-    //    list lock.
-    // 2) After we add the thread to the scheduler (after CreateEtc), other CPUs
-    //    can find out about it, but only after synchronizing via the
-    //    scheduler's queue lock.
-    //
-    struct FakeChainLockTransaction {
-      // Lie to the analyzer about the fact that we are in a CLT, so we can lie
-      // to the analyzer about holding the thread's lock.
-      FakeChainLockTransaction() TA_ACQ(chainlock_transaction_token) {}
-      ~FakeChainLockTransaction() TA_REL(chainlock_transaction_token) {}
-    } fake_clt{};
-    t->get_lock().MarkNeedsRelease();  // This is a lie, we don't hold the lock.  See above.
-
-    t->task_state_.Init(entry, arg);
-    Scheduler::InitializeThread(t, profile);
-
-    zx_status_t status = t->stack_.Init();
-    if (status != ZX_OK) {
-      t->get_lock().MarkReleased();
-      free_thread_resources(t);
-      return nullptr;
-    }
-
-    if (likely(alt_trampoline == nullptr)) {
-      alt_trampoline = &rust_thread_trampoline;
-    }
-
-    // set up the initial stack frame
-    arch_thread_initialize(t, (vaddr_t)alt_trampoline);
-
-    t->get_lock().MarkReleased();
-  }
-
-  // Add it to the global thread list.  Be sure to grab the locks in the proper
-  // order; global thread list lock first, then the thread's lock second.
-  {
-    Guard<SpinLock, IrqSave> list_guard{&list_lock_};
-    SingleChainLockGuard thread_guard{NoIrqSaveOption, t->get_lock(), CLT_TAG("Thread::CreateEtc")};
-    thread_list->push_front(t);
-  }
-
-  kcounter_add(thread_create_count, 1);
-  return t;
-}
-
-Thread* Thread::Create(ktl::string_view name, thread_start_routine entry, void* arg, int priority) {
-  return Thread::CreateEtc(nullptr, name, entry, arg, SchedulerState::BaseProfile{priority},
-                           nullptr);
-}
-
-Thread* Thread::Create(ktl::string_view name, thread_start_routine entry, void* arg,
-                       const SchedulerState::BaseProfile& profile) {
-  return Thread::CreateEtc(nullptr, name, entry, arg, profile, nullptr);
-}
-
-/**
- * @brief  Make a suspended thread executable.
- *
- * This function is called to start a thread which has just been
- * created with thread_create() or which has been suspended with
- * thread_suspend(). It can not fail.
- */
-void Thread::Resume() {
-  canary_.Assert();
-
-  // We cannot allow a resume to happen if we are holding any spinlocks, unless
-  // local preemption has been disabled.  If we have local preemption enabled,
-  // and a spinlock held, then it is theoretically possible for our current CPU
-  // to be chosen as the target for the thread being resumed, triggering a local
-  // preemption event.  This is illegal; being preempted while holding a
-  // spinlock means that we might lose our CPU while holding a spinlock.
-  //
-  // So, assert this here.  Either we have no spinlocks, or preemption has
-  // already been disabled (presumably to the point where we have dropped all of
-  // our spinlocks)
-  DEBUG_ASSERT_MSG((arch_num_spinlocks_held() == 0) ||
-                       (Thread::Current::Get()->preemption_state().PreemptIsEnabled() == false),
-                   "It is illegal to Resume a thread when any spinlocks are held unless local "
-                   "preemption is disabled.  (spinlocks held %u, preemption enabled %d)",
-                   arch_num_spinlocks_held(),
-                   Thread::Current::Get()->preemption_state().PreemptIsEnabled());
-
-  // Disable preemption before grabbing the target thread's lock.  This will
-  // ensure that we have dropped the target thread's lock before any local
-  // reschedule takes place, helping to avoid lock thrash as the target thread
-  // becomes scheduled for the first time.
-  const auto do_transaction = [&]()
-                                  TA_REQ(chainlock_transaction_token,
-                                         preempt_disabled_token) -> ChainLockTransaction::Result<> {
-    get_lock().AcquireFirstInChain();
-    ChainLockTransaction::Finalize();
-
-    if (state() == THREAD_DEATH) {
-      // The thread is dead, resuming it is a no-op.
-      get_lock().Release();
-      return ChainLockTransaction::Done;
-    }
-
-    // Emit the thread metadata the first time the thread is resumed so that trace
-    // events written by this thread have the correct name and process association.
-    if (state() == THREAD_INITIAL) {
-      const zx_koid_t job_koid = user_thread() ? user_thread()->process()->job()->get_koid() : 0u;
-      KTRACE_KERNEL_OBJECT("kernel:meta", tid(), ZX_OBJ_TYPE_THREAD, name(),
-                           ("process", ktrace::Koid(pid())), ("job", ktrace::Koid(job_koid)));
-    }
-
-    // Clear the suspend signal in case there is a pending suspend
-    clear_signals(THREAD_SIGNAL_SUSPEND);
-    if (state() == THREAD_INITIAL || state() == THREAD_SUSPENDED) {
-      // Wake up the new thread, putting it in a run queue on a cpu.
-      Scheduler::Unblock(this);
-    } else {
-      get_lock().Release();
-    }
-
-    kcounter_add(thread_resume_count, 1);
-    return ChainLockTransaction::Done;
-  };
-  ChainLockTransaction::UntilDone(PreemptDisableAndIrqSaveOption, CLT_TAG("Thread::Resume"),
-                                  do_transaction);
-}
-
-zx_status_t Thread::DetachAndResume() {
-  zx::result<DetachResult> result = DetachInternal();
-  if (result.is_error()) {
-    return result.status_value();
-  }
-  // If the thread had already exited, then DetachInternal has joined it and
-  // released its memory.  Resuming a dead thread is a no-op anyway, so skip the
-  // Resume rather than touch the freed thread.
-  if (*result == DetachResult::Detached) {
-    Resume();
-  }
-  return ZX_OK;
 }
 
 /**
@@ -724,195 +511,6 @@ void Thread::Current::SignalPolicyKill() {
   SingleChainLockGuard guard{IrqSaveOption, t->get_lock(),
                              CLT_TAG("Thread::Current::SignalPolicyKill")};
   t->set_signals(THREAD_SIGNAL_POLICY_KILL);
-}
-
-void Thread::EraseFromListsLocked() {
-  thread_list->erase(*this);
-  if (migrate_list_node_.InContainer()) {
-    migrate_list_.erase(*this);
-  }
-}
-
-zx_status_t Thread::Join(int* out_retcode, zx_instant_mono_t deadline) {
-  canary_.Assert();
-
-  // No thread should be attempting to join itself.
-  Thread* const current_thread = Thread::Current::Get();
-  DEBUG_ASSERT(this != current_thread);
-
-  for (bool finished = false; !finished;) {
-    const auto do_transaction =
-        [&]() TA_REQ(chainlock_transaction_token) -> ChainLockTransaction::Result<zx_status_t> {
-      // Start by locking the global thread list lock, and the target thread's lock.
-      Guard<SpinLock, NoIrqSave> list_guard{&list_lock_};
-      ChainLockGuard guard{get_lock()};
-
-      if (flags_.load(ktl::memory_order_relaxed) & THREAD_FLAG_DETACHED) {
-        // the thread is detached, go ahead and exit
-        return ZX_ERR_BAD_STATE;
-      }
-
-      // If we need to wait for our thread to die, we need exchange our current
-      // locks (the target thread's lock and the list lock) for the current thread
-      // and the wait_queue's lock.  If this operation fails with a back-off
-      // error, we need to drop all of our locks and try again.
-      if (state() != THREAD_DEATH) {
-        if (!AcquireBothOrBackoff(current_thread->get_lock(), task_state_.get_lock())) {
-          return ChainLockTransaction::Action::Backoff;
-        }
-
-        // We now have all of the locks we need for this operation.
-        ChainLockTransaction::Finalize();
-
-        // Now go ahead and drop our other locks, and block in the wait queue.
-        // This will release the wait queue's lock for us, and will release and
-        // re-acquire our thread's lock (as we block and eventually become
-        // rescheduled).  Once we are done waiting, drop the current thread's
-        // lock, then either start again, or propagate any wait error we encounter
-        // up the stack.
-        guard.Release();
-        list_guard.Release();
-        const zx_status_t status = task_state_.Join(current_thread, deadline);
-        current_thread->get_lock().Release();
-        if (status != ZX_OK) {
-          return status;
-        }
-
-        // break out of the lock-acquisition loop, but do not set the finished
-        // flag.  This way, we will start a ChainLockTransaction on the new
-        // check of the thread's state instead of attempting to use our already
-        // finalized transaction.
-        return ZX_ERR_SHOULD_WAIT;
-      }
-
-      canary_.Assert();
-      DEBUG_ASSERT(state() == THREAD_DEATH);
-      wait_queue_state_.AssertNotBlocked();
-
-      // save the return code
-      if (out_retcode) {
-        *out_retcode = task_state_.retcode();
-      }
-
-      // remove it from global lists
-      EraseFromListsLocked();
-
-      // Our canary_ will be cleared out in free_thread_resources, which
-      // explicitly invokes ~Thread.  Set the finished flag and break out of our
-      // retry loop, dropping our locks in the process.
-      finished = true;
-      return ZX_ERR_SHOULD_WAIT;
-    };
-    const zx_status_t result =
-        ChainLockTransaction::UntilDone(IrqSaveOption, CLT_TAG("Thread::Join"), do_transaction);
-    if (result != ZX_ERR_SHOULD_WAIT) {
-      return result;
-    }
-  }
-
-  free_thread_resources(this);
-
-  kcounter_add(thread_join_count, 1);
-
-  return ZX_OK;
-}
-
-zx_status_t Thread::Detach() { return DetachInternal().status_value(); }
-
-zx::result<Thread::DetachResult> Thread::DetachInternal() {
-  canary_.Assert();
-
-  enum class JoinThread : bool {
-    No,
-    Yes,
-  };
-
-  const auto do_transaction =
-      [&]() TA_REQ(chainlock_transaction_token,
-                   preempt_disabled_token) -> ChainLockTransaction::Result<JoinThread> {
-    // Lock the target thread's state before proceeding.
-    ChainLockGuard guard{get_lock()};
-
-    // Try to wake our joiners with the error "BAD_STATE" (the thread is now
-    // detached and can no longer be joined).  If we fail, we need to drop our
-    // locks and try again.  If we succeed, our transaction will be finalized
-    // and we can finish updating all of our state.
-    if (task_state_.TryWakeJoiners(ZX_ERR_BAD_STATE) == false) {
-      return ChainLockTransaction::Action::Backoff;
-    }
-
-    // If the target thread is not yet dead, flag it as detached and get out.
-    if (state() != THREAD_DEATH) {
-      flags_.fetch_or(THREAD_FLAG_DETACHED, ktl::memory_order_relaxed);
-      return JoinThread::No;
-    }
-
-    // Looks like the thread has already died.  Make sure the DETACHED flag has
-    // been cleared (so that Join continues).
-    flags_.fetch_and(~THREAD_FLAG_DETACHED,
-                     ktl::memory_order_relaxed);  // makes sure Join continues
-    // Drop our lock and Join to finish the cleanup.
-    return JoinThread::Yes;
-  };
-
-  JoinThread result = ChainLockTransaction::UntilDone(PreemptDisableAndIrqSaveOption,
-                                                      CLT_TAG("Thread::Detach"), do_transaction);
-
-  if (result == JoinThread::Yes) {
-    // The thread was already dead, meaning we are the only ones positioned to do the cleanup.
-    //
-    // This Thread::Join cannot be moved inside do_transaction, as it creates its own
-    // ChainLockTransaction, and nested transactions are not allowed.
-    if (zx_status_t status = Join(nullptr, 0); status != ZX_OK) {
-      return zx::error(status);
-    }
-    return zx::ok(DetachResult::Joined);
-  }
-  return zx::ok(DetachResult::Detached);
-}
-
-// called back in the DPC worker thread to free the stack and/or the thread structure
-// itself for a thread that is exiting on its own.
-void Thread::FreeDpc(Dpc* dpc) {
-  Thread* t = dpc->arg<Thread>();
-
-  t->canary_.Assert();
-
-  // grab and release the thread's lock, which effectively serializes us with
-  // the thread that is queuing itself for destruction.  It ensures that:
-  //
-  // 1) The thread is no longer on any lists or referenced in any way.
-  // 2) The thread is no longer assigned to any scheduler, and it has already
-  //    entered the scheduler for the final time.
-  {
-    SingleChainLockGuard guard{IrqSaveOption, t->get_lock(), CLT_TAG("Thread::FreeDpc")};
-    DEBUG_ASSERT(t->state() == THREAD_DEATH);
-    ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-  }
-
-  free_thread_resources(t);
-}
-
-/**
- * @brief Remove this thread from the scheduler, discarding
- * its execution state.
- *
- * This is almost certainly not the function you want.  In the general case,
- * this is incredibly unsafe.
- *
- * This will free any resources allocated by thread_create.
- */
-void Thread::Forget() {
-  DEBUG_ASSERT(Thread::Current::Get() != this);
-
-  {
-    Guard<SpinLock, IrqSave> list_guard{&list_lock_};
-    SingleChainLockGuard guard{NoIrqSaveOption, get_lock(), CLT_TAG("Thread::Forget")};
-    DEBUG_ASSERT(!wait_queue_state_.InWaitQueue());
-    EraseFromListsLocked();
-  }
-
-  free_thread_resources(this);
 }
 
 /**

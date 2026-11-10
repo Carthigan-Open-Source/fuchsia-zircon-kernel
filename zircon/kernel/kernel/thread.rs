@@ -18,31 +18,37 @@ use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     SinglyLinkedListContainable, SinglyLinkedListNode,
 };
-use ksync::KCell;
+use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pinned_drop};
 use thread_layout_bindings as layout;
 use thread_lock_guard_bindings as lock_guard_bindings;
 use zr::{Opaque, OpaqueBytes, static_assert};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_instant_mono_t, zx_koid_t, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_status_t};
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::Deadline;
+use crate::kernel::dpc::Dpc;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32, RelaxedAtomicU64};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
 use crate::kernel::scheduler_state::{SchedulerState, SchedulerStateBaseProfile, ThreadStateKind};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
-use crate::kernel::wait_queue::{ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase};
+use crate::kernel::wait_queue::{
+    ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
+};
+use crate::ksync_kernel::{IrqSavePolicy, NoIrqSavePolicy};
 use crate::ktrace_rs::InternedString;
 use crate::vm::kstack::KernelStack;
 use crate::vm::vm_aspace::VmAspace;
 
 pub use crate::kconcurrent::CallsiteInfo as CltTag;
 use crate::kconcurrent::{
-    ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, ClassedChainLock,
-    OwnerGuard,
+    Action, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked,
+    ClassedChainLock, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard,
+    PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, acquire_both_or_backoff, clt_tag,
 };
 
 /// Lock class for data guarded by a [`Thread`]'s chain lock.
@@ -53,43 +59,16 @@ pub enum ThreadLockClass {}
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn cpp_thread_create_default(
+    fn cpp_thread_new(name: *const c_char, name_len: usize) -> *mut Thread;
+    fn cpp_thread_construct(
+        storage: *mut core::mem::MaybeUninit<Thread>,
         name: *const c_char,
-        entry: extern "C" fn(*mut c_void) -> i32,
-        arg: *mut c_void,
-    ) -> *mut Thread;
-    fn cpp_thread_create_with_priority(
-        name: *const c_char,
-        entry: extern "C" fn(*mut c_void) -> i32,
-        arg: *mut c_void,
-        priority: i32,
-    ) -> *mut Thread;
-    fn cpp_thread_create_with_profile(
-        name_ptr: *const c_char,
         name_len: usize,
-        entry: extern "C" fn(*mut c_void) -> i32,
-        arg: *mut c_void,
-        profile: *const SchedulerStateBaseProfile,
-    ) -> *mut Thread;
-    fn cpp_thread_create_etc(
-        t: *mut Thread,
-        name_ptr: *const c_char,
-        name_len: usize,
-        entry: Option<extern "C" fn(*mut c_void) -> i32>,
-        arg: *mut c_void,
-        profile: *const SchedulerStateBaseProfile,
-        alt_trampoline: Option<unsafe extern "C" fn() -> !>,
-    ) -> *mut Thread;
+    );
+    fn cpp_thread_destroy(thread: *mut Thread);
+    fn cpp_thread_get_thread_list() -> *mut ThreadList;
+    fn cpp_thread_get_migrate_list() -> *mut MigrateList;
     fn cpp_thread_set_base_profile(thread: *mut Thread, profile: *const SchedulerStateBaseProfile);
-    fn cpp_thread_resume(thread: *mut Thread);
-    fn cpp_thread_detach(thread: *mut Thread) -> zx_status_t;
-    fn cpp_thread_detach_and_resume(thread: *mut Thread) -> zx_status_t;
-    fn cpp_thread_join(
-        thread: *mut Thread,
-        out_retcode: *mut i32,
-        deadline: zx_instant_mono_t,
-    ) -> i32;
-    fn cpp_thread_forget(thread: *mut Thread);
     fn cpp_thread_current_yield();
     fn cpp_thread_kill(thread: *mut Thread);
     fn cpp_thread_suspend(thread: *mut Thread) -> zx_status_t;
@@ -170,7 +149,6 @@ unsafe extern "C" {
         context: *const crate::arch_rs::ArchExceptionContext,
     );
     fn cpp_scoped_thread_exception_context_destroy(context: *mut CppScopedThreadExceptionContext);
-    fn cpp_thread_create_empty() -> *mut Thread;
     fn cpp_thread_delete(thread: *mut Thread);
     // TODO: Remove these test-only shims once `Thread` construction and destruction are ported to
     // Rust.
@@ -525,6 +503,25 @@ pub type OwnedWaitQueueList = DoublyLinkedList<NonNull<OwnedWaitQueue>>;
 // single head pointer.
 static_assert!(size_of::<OwnedWaitQueueList>() == size_of::<*mut c_void>());
 static_assert!(align_of::<OwnedWaitQueueList>() == align_of::<*mut c_void>());
+
+// The global `thread_list` (`Thread::List`) and `Thread::migrate_list_` (`Thread::MigrateList`)
+// stay C++ objects that Rust reaches through `cpp_thread_get_thread_list` and
+// `cpp_thread_get_migrate_list`. Each is an `fbl::DoublyLinkedList` of raw `Thread*`s, which
+// consists of a single head pointer; `thread.cc` asserts the same of the C++ types.
+static_assert!(size_of::<ThreadList>() == size_of::<*mut c_void>());
+static_assert!(align_of::<ThreadList>() == align_of::<*mut c_void>());
+static_assert!(size_of::<MigrateList>() == size_of::<*mut c_void>());
+static_assert!(align_of::<MigrateList>() == align_of::<*mut c_void>());
+
+// kernel counters.
+// The counters below never decrease.
+//
+// counts the number of Threads successfully created.
+crate::counters::define_kcounter!(THREAD_CREATE_COUNT, "thread.create", Sum);
+// counts the number of Threads joined. Never decreases.
+crate::counters::define_kcounter!(THREAD_JOIN_COUNT, "thread.join", Sum);
+// counts the number of calls to resume() that succeeded.
+crate::counters::define_kcounter!(THREAD_RESUME_COUNT, "thread.resume", Sum);
 
 /// Per-thread preemption state.
 #[repr(C)]
@@ -1469,6 +1466,12 @@ impl TaskState {
         }
     }
 
+    /// Returns the lock of the queue that joiners wait in (`TaskState::get_lock`).
+    #[inline]
+    fn get_lock(&self) -> &ClassedChainLock<WaitQueueLockClass> {
+        self.retcode_wait_queue.lock()
+    }
+
     /// Attempt to wake all of our joiners.  This operation might fail because of a
     /// conflict while attempting to obtain the required locks, in which case the
     /// caller needs to back off (drop all currently held chain locks) and try
@@ -1758,11 +1761,13 @@ pub struct Thread {
     /// Used to track threads that have set `migrate_fn`. This is used to migrate
     /// threads before a CPU is taken offline.
     // Guard: `Thread::list_lock_`.
+    // Safety invariant: while linked, this node is linked only into `Thread::migrate_list_`.
     #[dll_node(tag = MigrateListTag)]
     migrate_list_node: DoublyLinkedListNode<Thread>,
 
     /// Node storage for existing on the global thread list.
     // Guard: `Thread::list_lock_`.
+    // Safety invariant: while linked, this node is linked only into the global thread list.
     #[dll_node(tag = ThreadListTag)]
     thread_list_node: DoublyLinkedListNode<Thread>,
 
@@ -1925,9 +1930,10 @@ impl Thread {
     /// initializing its kernel stack or placing it in the global thread list.
     #[inline]
     pub fn create_empty() -> Option<NonNull<Self>> {
-        // SAFETY: `cpp_thread_create_empty` allocates a `Thread("")` using `fbl::AllocChecker`
-        // and returns null on allocation failure.
-        NonNull::new(unsafe { cpp_thread_create_empty() })
+        let name = b"";
+        // SAFETY: `cpp_thread_new` allocates a `Thread(name)` using `fbl::AllocChecker` and
+        // returns null on allocation failure; `name` is valid for reads of `name.len()` bytes.
+        NonNull::new(unsafe { cpp_thread_new(name.as_ptr().cast::<c_char>(), name.len()) })
     }
 
     /// Initializes the kernel stack of `thread`.
@@ -1948,16 +1954,18 @@ impl Thread {
         unsafe { (*(*stack).get().cast::<KernelStack>()).init() }
     }
 
-    /// Deletes a `Thread` instance previously allocated with [`Self::create_empty`].
+    /// Deletes a heap-allocated `Thread` instance (`delete thread`), such as one previously
+    /// allocated with [`Self::create_empty`].
     ///
     /// # Safety
     ///
-    /// `thread` must be either null or a pointer returned by [`Self::create_empty`] that has not
-    /// been started or deleted yet.
+    /// `thread` must be either null or a pointer to a `Thread` allocated on the kernel heap by
+    /// [`Self::create_empty`] or [`create_etc`] that is not on any list, not scheduled, not in any
+    /// wait queue, not referenced by anything else, and not deleted yet.
     #[inline]
     pub unsafe fn delete(thread: *mut Self) {
-        // SAFETY: The caller guarantees `thread` is null or a valid unstarted `Thread` allocated
-        // by `create_empty`.
+        // SAFETY: The caller guarantees `thread` is null or an unreferenced heap-allocated
+        // `Thread`.
         unsafe { cpp_thread_delete(thread) }
     }
 
@@ -2452,6 +2460,129 @@ impl Thread {
         );
         *guard.proof().effective_profile()
     }
+
+    /// Erase this thread from all global lists, where applicable.
+    ///
+    /// `list_token` proves that `Thread::get_list_lock()`, which guards both global lists and
+    /// this thread's nodes in them, is held (`TA_REQ(list_lock_)`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once on `self`, during final thread teardown (`join`, `forget`, or a
+    /// detached thread's exit path), when `self` is still linked in `thread_list` and will not have
+    /// `Thread::SetMigrateFn` called on it afterwards.
+    unsafe fn erase_from_lists_locked(&self, list_token: &mut LockToken<'_, ThreadListLockClass>) {
+        // Every constructed thread is on the global thread list until it is erased here.
+        debug_assert!(self.thread_list_node.in_container());
+        // SAFETY: `thread_list_node` is only ever linked into the global thread list (the only
+        // `ThreadList`), and it is in a container (guaranteed by the caller), so `self` is a
+        // member of that list.
+        let erased = unsafe { thread_list(list_token).erase(self) };
+        debug_assert!(erased.is_some());
+        if self.migrate_list_node.in_container() {
+            // SAFETY: `migrate_list_node` is only ever linked into `Thread::migrate_list_` (the
+            // only `MigrateList`), and it is in a container (checked above), so `self` is a
+            // member of that list.
+            let _ = unsafe { migrate_list(list_token).erase(self) };
+        }
+    }
+
+    /// Dpc callback used for cleaning up a detached Thread's resources.
+    ///
+    /// called back in the DPC worker thread to free the stack and/or the thread structure
+    /// itself for a thread that is exiting on its own.
+    ///
+    /// # Safety
+    ///
+    /// `dpc` must be the `Dpc` that `Thread::Current::Exit` queued for its detached thread (as
+    /// copied and invoked by the DPC worker), whose `arg` is that exiting thread; nothing else
+    /// may free that thread.
+    unsafe fn free_dpc(dpc: &Dpc) {
+        let t = dpc
+            .arg::<Thread>()
+            .expect("Thread::FreeDpc is always queued with the exiting thread as its argument");
+
+        {
+            // SAFETY: `t` is the exiting thread, which stays allocated until
+            // `free_thread_resources` below; this `&Thread` does not outlive this block.
+            let thread = unsafe { t.as_ref() };
+            thread.assert_canary();
+
+            // grab and release the thread's lock, which effectively serializes us with
+            // the thread that is queuing itself for destruction.  It ensures that:
+            //
+            // 1) The thread is no longer on any lists or referenced in any way.
+            // 2) The thread is no longer assigned to any scheduler, and it has already
+            //    entered the scheduler for the final time.
+            crate::kconcurrent::single_chain_lock_guard_owned!(
+                guard,
+                thread,
+                IRQ_SAVE_OPTION,
+                clt_tag!("Thread::FreeDpc")
+            );
+            debug_assert!(guard.proof().state() == ThreadStateKind::Death);
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+
+        // SAFETY: The thread is dead, off every list, and has entered the scheduler for the last
+        // time (synchronized with by taking its lock above), so nothing else references it.
+        unsafe { free_thread_resources(t.as_ptr()) };
+    }
+}
+
+/// Returns the global thread list (`thread_list` in `thread.cc`).
+///
+/// `_list_token` proves that `Thread::get_list_lock()`, which guards the list, is held; the
+/// returned borrow is bounded by the exclusive borrow of the token.
+#[inline]
+fn thread_list<'a>(
+    _list_token: &'a mut LockToken<'_, ThreadListLockClass>,
+) -> Pin<&'a mut ThreadList> {
+    // SAFETY: `cpp_thread_get_thread_list` returns the static C++ list, initialized by
+    // `thread_init_early` before any thread is created or joined. C++ only touches it under
+    // `Thread::get_list_lock()` (or on the boot CPU before other CPUs or threads run), and the
+    // exclusive borrow of `_list_token` excludes other Rust borrows. The list never moves.
+    unsafe { Pin::new_unchecked(&mut *cpp_thread_get_thread_list()) }
+}
+
+/// Returns the global list of threads with migrate functions (`Thread::migrate_list_`).
+///
+/// `_list_token` proves that `Thread::get_list_lock()`, which guards the list, is held; the
+/// returned borrow is bounded by the exclusive borrow of the token.
+#[inline]
+fn migrate_list<'a>(
+    _list_token: &'a mut LockToken<'_, ThreadListLockClass>,
+) -> Pin<&'a mut MigrateList> {
+    // SAFETY: `cpp_thread_get_migrate_list` returns the static C++ list (a global constructed
+    // before threads are created). C++ only touches it under `Thread::get_list_lock()`, and the
+    // exclusive borrow of `_list_token` excludes other Rust borrows. The list never moves.
+    unsafe { Pin::new_unchecked(&mut *cpp_thread_get_migrate_list()) }
+}
+
+/// Releases the resources of a thread that is being torn down (`free_thread_resources`).
+///
+/// # Safety
+///
+/// `t` must point to a constructed `Thread` that is off the global lists, not scheduled, not in
+/// any wait queue, and not referenced by anything else; it must not be used after this call.
+unsafe fn free_thread_resources(t: *mut Thread) {
+    // Free the thread structure itself unless marked otherwise.  If not freeing
+    // it, manually trigger the Thread destructor so that DEBUG_ASSERTs present
+    // in the owned_wait_queues member get triggered in all cases.
+    OwnedWaitQueuePool::get().shrink();
+    // SAFETY: `t` points to a constructed `Thread` that nothing else references (per the caller),
+    // and the temporary `&Thread` ends with this expression.
+    if unsafe { (*t).free_struct() } {
+        // SAFETY: `THREAD_FLAG_FREE_STRUCT` is only set on heap-allocated `Thread`s (by
+        // `create_etc` on a `Thread` allocated by `cpp_thread_new`, or by `set_free_struct`, whose
+        // contract requires the flag to match the allocation), and the caller hands over the last
+        // reference.
+        unsafe { Thread::delete(t) };
+    } else {
+        // SAFETY: `t` is a constructed `Thread` in caller-owned storage, whose memory is not freed
+        // here, and the caller hands over the last reference.
+        unsafe { cpp_thread_destroy(t) };
+    }
 }
 
 /// Finds a thread based on the thread ID (`thread_id_to_thread_slow`).
@@ -2794,6 +2925,17 @@ impl From<&Thread> for ThreadPtr {
     }
 }
 
+/// The outcome of a successful call to [`ThreadPtr::detach_internal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachResult {
+    /// The thread has been flagged as detached, and will release its memory
+    /// once execution is done.
+    Detached,
+    /// The thread had already exited, so it has been joined and its memory has
+    /// been released.  The caller must not touch the thread again.
+    Joined,
+}
+
 impl ThreadPtr {
     /// Creates a `ThreadPtr` from a raw pointer.
     ///
@@ -2829,16 +2971,126 @@ impl ThreadPtr {
         unsafe { self.0.as_ref() }
     }
 
-    /// Makes a suspended thread executable.
+    /// Makes a suspended thread executable (`Thread::Resume`).
     ///
-    /// This function is called to start a thread which has just been created with [`create`] or
-    /// which has been suspended with [`ThreadPtr::suspend`]. It cannot fail.
+    /// Called to mark a thread as schedulable.
+    ///
+    /// This function is called to start a thread which has just been
+    /// created with [`create`] or which has been suspended with
+    /// [`ThreadPtr::suspend`]. It can not fail.
     ///
     /// # Safety
     ///
-    /// The caller must ensure the thread has not been joined or destroyed.
+    /// The caller must ensure that:
+    ///
+    /// * The thread has not been joined or destroyed. If `self` is detached, it must still be in
+    ///   [`ThreadStateKind::Initial`] with nothing concurrently starting or freeing it before
+    ///   `resume` locks it (otherwise it could exit and be freed by `FreeDpc` before `resume`
+    ///   acquires its lock), and `self` must not be used after this call since it may exit and be
+    ///   freed by another CPU as soon as its lock is released.
+    /// * Either `num_spinlocks_held() == 0` or local preemption is disabled
+    ///   (`!preempt_is_enabled()`).
+    /// * The caller does not have an active `ChainLockTransaction`
+    ///   (`TA_EXCL(chainlock_transaction_token)`).
     pub unsafe fn resume(self) {
-        unsafe { cpp_thread_resume(self.as_raw()) }
+        // SAFETY: The caller guarantees the thread has not been joined or destroyed.
+        unsafe { Thread::assert_canary_ptr(self.as_raw()) };
+
+        // We cannot allow a resume to happen if we are holding any spinlocks, unless
+        // local preemption has been disabled.  If we have local preemption enabled,
+        // and a spinlock held, then it is theoretically possible for our current CPU
+        // to be chosen as the target for the thread being resumed, triggering a local
+        // preemption event.  This is illegal; being preempted while holding a
+        // spinlock means that we might lose our CPU while holding a spinlock.
+        //
+        // So, assert this here.  Either we have no spinlocks, or preemption has
+        // already been disabled (presumably to the point where we have dropped all of
+        // our spinlocks)
+        debug_assert!(
+            (crate::arch_rs::ops::num_spinlocks_held() == 0) || !preempt_is_enabled(),
+            "It is illegal to Resume a thread when any spinlocks are held unless local \
+             preemption is disabled.  (spinlocks held {}, preemption enabled {})",
+            crate::arch_rs::ops::num_spinlocks_held(),
+            i32::from(preempt_is_enabled()),
+        );
+
+        // Disable preemption before grabbing the target thread's lock.  This will
+        // ensure that we have dropped the target thread's lock before any local
+        // reschedule takes place, helping to avoid lock thrash as the target thread
+        // becomes scheduled for the first time.
+        let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<()> {
+            // SAFETY: The thread has not been joined or destroyed (the caller's contract). The
+            // reference is formed per attempt rather than captured, and is disarmed before
+            // releasing the thread's lock.
+            let this = unsafe { self.as_ref() };
+            let mut guard = OwnerGuard::new(this, token);
+            ChainLockTransaction::finalize(token);
+
+            if guard.proof().state() == ThreadStateKind::Death {
+                core::hint::cold_path();
+                // The thread is dead, resuming it is a no-op.
+                let _ = guard.into_unguarded();
+                // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above, so
+                // no guard, proof, or `&Thread` reference is live across the unlock.
+                unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
+                return DONE.into();
+            }
+
+            // Emit the thread metadata the first time the thread is resumed so that trace
+            // events written by this thread have the correct name and process association.
+            if guard.proof().state() == ThreadStateKind::Initial {
+                // Only called from the trace macro arguments below, which are evaluated only when
+                // the trace category is enabled.
+                let job_koid = || {
+                    // SAFETY: `self` is a live `Thread`, and its `user_thread_` reference (if
+                    // any) keeps the `ThreadDispatcher` alive for as long as the `Thread` is.
+                    match unsafe { self.user_thread_raw().as_ref() } {
+                        Some(user_thread) => user_thread.process().job().get_koid(),
+                        None => 0,
+                    }
+                };
+                crate::ktrace_rs::kernel_object!(
+                    "kernel:meta",
+                    this.tid(),
+                    ZX_OBJ_TYPE_THREAD,
+                    this.name().as_bytes(),
+                    "process" => crate::ktrace_rs::Koid(this.pid()),
+                    "job" => crate::ktrace_rs::Koid(job_koid()),
+                );
+            }
+
+            // Clear the suspend signal in case there is a pending suspend
+            this.clear_signals(THREAD_SIGNAL_SUSPEND);
+            let state = guard.proof().state();
+            if state == ThreadStateKind::Initial || state == ThreadStateKind::Suspended {
+                // Wake up the new thread, putting it in a run queue on a cpu.
+                //
+                // Take over the lock from `guard` while it is still held, so that no `&Thread` is
+                // passed across its release: a detached thread may be freed as soon as its lock
+                // is released.
+                let _ = guard.into_unguarded();
+                // SAFETY: `self.0` is the stored pointer to the live thread, whose lock the
+                // active transaction (finalized above) holds with no guard, proof, or reference to
+                // the thread or its scheduler state live (the guard was consumed above); an
+                // initial or suspended thread is non-idle, not running, and in no wait queue or
+                // run queue; the transaction holds no other chain locks; interrupts are disabled
+                // by `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`; and `self` is not used afterwards.
+                unsafe { scheduler::unblock_ptr(self.0, token) };
+            } else {
+                let _ = guard.into_unguarded();
+                // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above, so
+                // no guard, proof, or `&Thread` reference is live across the unlock.
+                unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
+            }
+
+            THREAD_RESUME_COUNT.add(1);
+            DONE.into()
+        };
+        ChainLockTransaction::until_done(
+            PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Resume"),
+            do_transaction,
+        );
     }
 
     /// Marks a thread as detached, in this state its memory will be released once
@@ -2848,19 +3100,97 @@ impl ThreadPtr {
     ///
     /// The caller must ensure that:
     ///
-    /// * The thread has not been joined, detached, or destroyed.
+    /// * The thread has not been joined, detached, or destroyed, and no other thread joins,
+    ///   detaches, or forgets it concurrently.
     /// * `self` is not used after `detach()` returns unless the thread is still in its initial
     ///   state (i.e. it has not been resumed yet). If the thread has already exited, `detach()`
-    ///   synchronously joins it (`Join(nullptr, 0)`) and frees the [`Thread`] before returning;
+    ///   synchronously joins it (`join(InstantMono(0))`) and frees the [`Thread`] before returning;
     ///   once a detached thread has been resumed, it may exit and be freed at any time.
     /// * The caller does not hold `self`'s lock or `Thread::get_list_lock()`, and does not have an
-    ///   active `ChainLockTransaction`, since `Thread::Detach` creates its own transaction and
-    ///   may call `Thread::Join`.
-    #[inline]
+    ///   active `ChainLockTransaction`, since `detach` creates its own transaction and may call
+    ///   [`ThreadPtr::join`].
     pub unsafe fn detach(self) -> Result<(), Status> {
-        // SAFETY: Caller guarantees `self.as_raw()` points to a valid thread that has not been
-        // joined, detached, or destroyed.
-        Status::ok(unsafe { cpp_thread_detach(self.as_raw()) })
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.detach_internal() }.map(|_| ())
+    }
+
+    /// Common implementation of [`ThreadPtr::detach`] and [`ThreadPtr::detach_and_resume`]
+    /// (`Thread::DetachInternal`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold the [`ThreadPtr::detach`] preconditions.
+    unsafe fn detach_internal(self) -> Result<DetachResult, Status> {
+        // SAFETY: The caller guarantees the thread has not been joined, detached, or destroyed.
+        unsafe { Thread::assert_canary_ptr(self.as_raw()) };
+
+        #[derive(PartialEq, Eq)]
+        enum JoinThread {
+            No,
+            Yes,
+        }
+
+        let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<JoinThread> {
+            // SAFETY: `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION` disables preemption for the duration
+            // of this transaction.
+            let preempt_disabled = unsafe { PreemptDisabledToken::new() };
+            // SAFETY: The thread is neither detached nor joined yet, so it is not freed while this
+            // transaction holds its lock.
+            let this = unsafe { self.as_ref() };
+            // Lock the target thread's state before proceeding.
+            let mut guard = OwnerGuard::new(this, token);
+
+            // Try to wake our joiners with the error "BAD_STATE" (the thread is now
+            // detached and can no longer be joined).  If we fail, we need to drop our
+            // locks and try again.  If we succeed, our transaction will be finalized
+            // and we can finish updating all of our state.
+            if !this.task_state.try_wake_joiners(Err(Status::BAD_STATE), token, &preempt_disabled) {
+                return Action::Backoff.into();
+            }
+
+            // `flags` is relaxed; the thread's lock, held here, orders these updates with
+            // [`ThreadPtr::join`] and `Thread::Current::Exit`, which read `DETACHED` under it.
+            //
+            // If the target thread is not yet dead, flag it as detached and get out.
+            if guard.proof().state() != ThreadStateKind::Death {
+                this.flags.fetch_or(THREAD_FLAG_DETACHED);
+                let _ = guard.into_unguarded();
+                // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above, so
+                // no guard, proof, or `&Thread` reference is live across the unlock, after which
+                // the newly-detached thread may immediately exit and be freed on another CPU.
+                unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
+                return TransactionResult::Value(JoinThread::No);
+            }
+
+            // Looks like the thread has already died.  Make sure the DETACHED flag has
+            // been cleared (so that `join` continues).
+            this.flags.fetch_and(!THREAD_FLAG_DETACHED); // makes sure `join` continues
+            // Drop our lock and `join` to finish the cleanup.
+            TransactionResult::Value(JoinThread::Yes)
+        };
+
+        let result = ChainLockTransaction::until_done(
+            PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Detach"),
+            do_transaction,
+        );
+
+        if result == JoinThread::Yes {
+            // The thread was already dead, meaning we are the only ones positioned to do the
+            // cleanup.
+            //
+            // This `join` cannot be moved inside `do_transaction`, as it creates its own
+            // ChainLockTransaction, and nested transactions are not allowed.
+            //
+            // SAFETY: The thread is dead and was not detached (`DETACHED` was just cleared), and
+            // the caller guarantees nobody else joins, detaches, or forgets it. Since the thread
+            // is dead, `join` does not block and the caller is not that thread. `detach`'s
+            // contract excludes holding the thread's lock or the list lock, and no transaction is
+            // active here.
+            unsafe { self.join(InstantMono(0)) }?;
+            return Ok(DetachResult::Joined);
+        }
+        Ok(DetachResult::Detached)
     }
 
     /// Detaches and resumes a newly created thread (`Thread::DetachAndResume`).
@@ -2870,38 +3200,214 @@ impl ThreadPtr {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread has not been joined, detached, or destroyed, and
-    /// that `self` is not used after detaching once the thread may have exited.
+    /// The caller must ensure that:
+    ///
+    /// * The [`ThreadPtr::detach`] preconditions hold.
+    /// * Either the thread has already exited, or it is still in its initial state and nothing
+    ///   else can start it (no concurrent `resume` or `kill`) before this call returns; otherwise
+    ///   a detached thread could exit and be freed between the detach and the resume.
+    /// * `self` is not used after this call, since the detached thread may exit and be freed as
+    ///   soon as it is resumed.
+    /// * The caller does not have an active `ChainLockTransaction`.
     pub unsafe fn detach_and_resume(self) -> Result<(), Status> {
-        // SAFETY: Caller guarantees `self.as_raw()` points to a valid thread that has not been
-        // joined, detached, or destroyed.
-        Status::ok(unsafe { cpp_thread_detach_and_resume(self.as_raw()) })
+        // SAFETY: Forwarded from the caller.
+        let result = unsafe { self.detach_internal() }?;
+        // If the thread had already exited, then `detach_internal` has joined it and
+        // released its memory.  Resuming a dead thread is a no-op anyway, so skip the
+        // `resume` rather than touch the freed thread.
+        if result == DetachResult::Detached {
+            // SAFETY: `detach_internal` returned `Detached`, so the thread had not exited, and the
+            // caller guarantees nothing could start it in the meantime, so it has not been freed.
+            unsafe { self.resume() };
+        }
+        Ok(())
     }
 
-    /// Waits `deadline` time for a thread to complete execution then releases its memory.
+    /// Waits `deadline` time for a thread to complete execution then releases its memory
+    /// (`Thread::Join`).
     ///
     /// Returns the thread's return code on success.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread has not been joined yet.
+    /// The caller must ensure that:
+    ///
+    /// * The thread has not been joined or forgotten, has not been detached (unless it is still in
+    ///   [`ThreadStateKind::Initial`] with nothing concurrently resuming it), and no other thread
+    ///   joins, detaches, or forgets it concurrently.
+    /// * The caller is not the thread itself.
+    /// * No `&Thread` references to `self` remain live across `join`, since `free_thread_resources`
+    ///   runs `~Thread()` and frees the allocation when `join` returns `Ok`.
+    /// * `self` is invalidated when `join` returns `Ok` and must not be used afterwards.
+    /// * The caller does not hold `self`'s lock or `Thread::get_list_lock()`, and is in a context
+    ///   where blocking is permitted with no active `ChainLockTransaction`.
     pub unsafe fn join(self, deadline: InstantMono) -> Result<i32, Status> {
+        // SAFETY: The caller guarantees the thread has not been joined, forgotten, or freed.
+        unsafe { Thread::assert_canary_ptr(self.as_raw()) };
+
+        // No thread should be attempting to join itself.
+        let current_thread = current_get();
+        debug_assert!(self.as_raw() != current_thread);
+        // SAFETY: `current_get()` returns the running thread, which outlives this call.
+        let current_thread: &Thread = unsafe { &*current_thread };
+
         let mut retcode = 0;
-        let status = unsafe { cpp_thread_join(self.as_raw(), &mut retcode, deadline.0) };
-        Status::ok(status).map(|_| retcode)
+        let mut finished = false;
+        while !finished {
+            let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<Status> {
+                // SAFETY: Only this joiner frees the thread (the caller excludes concurrent
+                // join, detach, and forget). The reference is still formed per attempt and is not
+                // held across `TaskState::join`, as that function requires.
+                let this = unsafe { self.as_ref() };
+                // Start by locking the global thread list lock, and the target thread's lock.
+                ksync::lock!(
+                    let mut list_guard = Thread::get_list_lock().lock_policy::<NoIrqSavePolicy>()
+                );
+                let mut guard = OwnerGuard::new(this, token);
+
+                if this.detached() {
+                    // the thread is detached, go ahead and exit
+                    return TransactionResult::Value(Status::BAD_STATE);
+                }
+
+                // If we need to wait for our thread to die, we need exchange our current
+                // locks (the target thread's lock and the list lock) for the current thread
+                // and the wait_queue's lock.  If this operation fails with a back-off
+                // error, we need to drop all of our locks and try again.
+                if guard.proof().state() != ThreadStateKind::Death {
+                    // SAFETY: The raw locks are only acquired here; no guard or proof for the
+                    // current thread's lock or the target's retcode wait queue lock is live.
+                    let acquired = unsafe {
+                        acquire_both_or_backoff(
+                            current_thread.lock().as_chain_lock(),
+                            this.task_state.get_lock().as_chain_lock(),
+                            token,
+                        )
+                    };
+                    if !acquired {
+                        core::hint::cold_path();
+                        return Action::Backoff.into();
+                    }
+                    // SAFETY: The current thread's lock was just acquired by the active
+                    // transaction, and no other guard or proof for it is live.
+                    let mut current_guard =
+                        unsafe { OwnerGuard::adopt_unchecked(current_thread, token) };
+
+                    // We now have all of the locks we need for this operation.
+                    ChainLockTransaction::finalize(token);
+
+                    // Now go ahead and drop our other locks, and block in the wait queue.
+                    // This will release the wait queue's lock for us, and will release and
+                    // re-acquire our thread's lock (as we block and eventually become
+                    // rescheduled).  Once we are done waiting, drop the current thread's
+                    // lock, then either start again, or propagate any wait error we encounter
+                    // up the stack.
+                    guard.release();
+                    list_guard.as_mut().release();
+                    // SAFETY: The current thread is running, not in any wait queue, and may
+                    // block (the caller's contract). The finalized transaction holds exactly the
+                    // retcode wait queue's lock, with no guard or proof for it live, and the
+                    // current thread's lock. The queue stays valid while we are blocked in it:
+                    // the target is only freed by its joiner (us), and `this` is not used after
+                    // `TaskState::join` returns.
+                    let status = unsafe {
+                        TaskState::join(
+                            &raw const this.task_state,
+                            &mut current_guard.proof(),
+                            deadline,
+                            token,
+                        )
+                    };
+                    current_guard.release();
+                    if let Err(status) = status {
+                        return TransactionResult::Value(status);
+                    }
+
+                    // break out of the lock-acquisition loop, but do not set the finished
+                    // flag.  This way, we will start a ChainLockTransaction on the new
+                    // check of the thread's state instead of attempting to use our already
+                    // finalized transaction.
+                    return TransactionResult::Value(Status::SHOULD_WAIT);
+                }
+
+                this.assert_canary();
+                let proof = guard.proof();
+                debug_assert!(proof.state() == ThreadStateKind::Death);
+                proof.wait_queue_state().assert_not_blocked(proof.token());
+
+                // save the return code
+                // SAFETY: The thread's lock is held, and the thread is dead, so its exit path has
+                // already written the return code.
+                retcode = unsafe { this.task_state.retcode() };
+
+                // remove it from global lists
+                // SAFETY: The thread is dead and is being torn down here by its sole joiner.
+                unsafe { this.erase_from_lists_locked(list_guard.as_mut().token_mut()) };
+
+                // Our canary will be cleared out in free_thread_resources, which
+                // explicitly invokes ~Thread.  Set the finished flag and break out of our
+                // retry loop, dropping our locks in the process.
+                finished = true;
+                TransactionResult::Value(Status::SHOULD_WAIT)
+            };
+            let result = ChainLockTransaction::until_done(
+                IRQ_SAVE_OPTION,
+                clt_tag!("Thread::Join"),
+                do_transaction,
+            );
+            if result != Status::SHOULD_WAIT {
+                return Err(result);
+            }
+        }
+
+        // SAFETY: The thread is dead, off the global lists, and only this joiner references it.
+        unsafe { free_thread_resources(self.as_raw()) };
+
+        THREAD_JOIN_COUNT.add(1);
+
+        Ok(retcode)
     }
 
-    /// Drops the kernel thread without joining or waiting for it (`Thread::Forget`).
+    /// Remove this thread from the scheduler, discarding its execution state
+    /// (`Thread::Forget`).
+    ///
+    /// This is almost certainly not the function you want.  In the general case,
+    /// this is incredibly unsafe.
+    ///
+    /// This will free any resources allocated by [`create_etc`].
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `self` points to a valid `Thread` in a state where
-    /// `Thread::Forget` is permitted (e.g. initialized but never started) and is not used after
-    /// this call.
-    #[inline]
+    /// The caller must ensure that `self` points to a valid `Thread` that is not the current
+    /// thread, in a state where forgetting it is permitted (e.g. initialized but never started),
+    /// not in any wait queue, and not referenced by anything else, and that `self` is not used
+    /// after this call.
     pub unsafe fn forget(self) {
-        // SAFETY: The caller guarantees `self` points to a valid `Thread` that can be forgotten.
-        unsafe { cpp_thread_forget(self.as_raw()) }
+        debug_assert!(current_get() != self.as_raw());
+
+        {
+            // SAFETY: The caller guarantees `self` points to a valid `Thread`; the reference does
+            // not outlive this block.
+            let this = unsafe { self.as_ref() };
+            ksync::lock!(
+                let mut list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>()
+            );
+            crate::kconcurrent::single_chain_lock_guard_owned!(
+                guard,
+                this,
+                NO_IRQ_SAVE_OPTION,
+                clt_tag!("Thread::Forget")
+            );
+            let proof = guard.proof();
+            debug_assert!(!proof.wait_queue_state().in_wait_queue(proof.token()));
+            // SAFETY: The thread is being forgotten during final teardown and will not have
+            // `SetMigrateFn` called on it afterwards.
+            unsafe { this.erase_from_lists_locked(list_guard.as_mut().token_mut()) };
+        }
+
+        // SAFETY: The thread is off the global lists, not in any wait queue, and the caller hands
+        // over the last reference.
+        unsafe { free_thread_resources(self.as_raw()) };
     }
 
     /// Delivers a kill signal to a thread.
@@ -3361,20 +3867,22 @@ impl PinnedDrop for ThreadLockGuard {
 /// passed to `entry` when executed, and the return value of `entry` will be passed to `Exit()`.
 ///
 /// This call allocates a thread and places it in the global thread list. This memory will be freed
-/// by either [`ThreadPtr::join`] or `Detach()`, one of which MUST be called.
+/// by either [`ThreadPtr::join`] or [`ThreadPtr::detach`], one of which MUST be called.
 ///
 /// The thread will not be scheduled until [`ThreadPtr::resume`] is called.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `entry` and `arg` are safe to run on a new thread.
+/// The caller must ensure that `name` is a valid NUL-terminated string, that `entry` and `arg`
+/// are safe to run on a new thread, and that it may block and does not have an active
+/// `ChainLockTransaction`.
 pub unsafe fn create(
     name: *const c_char,
     entry: extern "C" fn(*mut c_void) -> i32,
     arg: *mut c_void,
 ) -> Result<ThreadPtr, Status> {
-    let thread = unsafe { cpp_thread_create_default(name, entry, arg) };
-    unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
+    // SAFETY: Forwarded from the caller.
+    unsafe { create_with_priority(name, entry, arg, DEFAULT_PRIORITY) }
 }
 
 /// Kernel thread priority levels matching Zircon C++ definitions in `<kernel/thread.h>`.
@@ -3383,10 +3891,11 @@ pub const DEFAULT_PRIORITY: i32 = 16;
 pub const HIGH_PRIORITY: i32 = 24;
 
 /// Creates a thread with `name` that will execute `entry` at `priority`. `arg` will be passed to
-/// `entry` when executed, and the return value of `entry` will be passed to `Exit()`.
+/// `entry` when executed, and the return value of `entry` will be passed to `Exit()`
+/// (`Thread::Create`).
 ///
 /// This call allocates a thread and places it in the global thread list. This memory will be freed
-/// by either [`ThreadPtr::join`] or `Detach()`, one of which MUST be called.
+/// by either [`ThreadPtr::join`] or [`ThreadPtr::detach`], one of which MUST be called.
 ///
 /// The thread will not be scheduled until [`ThreadPtr::resume`] is called.
 ///
@@ -3395,77 +3904,211 @@ pub const HIGH_PRIORITY: i32 = 24;
 ///
 /// # Safety
 ///
-/// The caller must ensure that `entry` and `arg` are safe to run on a new thread.
+/// The caller must ensure that `name` is a valid NUL-terminated string, that `entry` and `arg`
+/// are safe to run on a new thread, and that it may block and does not have an active
+/// `ChainLockTransaction`.
 pub unsafe fn create_with_priority(
     name: *const c_char,
     entry: extern "C" fn(*mut c_void) -> i32,
     arg: *mut c_void,
     priority: i32,
 ) -> Result<ThreadPtr, Status> {
-    let thread = unsafe { cpp_thread_create_with_priority(name, entry, arg, priority) };
-    unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
+    // SAFETY: The caller guarantees `name` is a valid NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: A null `t` makes `create_etc` allocate the `Thread`; the default trampoline runs
+    // `entry`, which the caller guarantees is safe to run with `arg`; and the caller may block
+    // with no active `ChainLockTransaction`.
+    unsafe {
+        create_etc(
+            core::ptr::null_mut(),
+            name,
+            Some(entry),
+            arg,
+            &scheduler::BaseProfile::new_fair(priority),
+            None,
+        )
+    }
 }
 
 /// Creates a thread with `name` that will execute `entry` with the given base `profile`. `arg`
 /// will be passed to `entry` when executed, and the return value of `entry` will be passed to
-/// `Exit()`.
+/// `Exit()` (`Thread::Create`).
 ///
 /// This call allocates a thread and places it in the global thread list. This memory will be freed
-/// by either [`ThreadPtr::join`] or `Detach()`, one of which MUST be called.
+/// by either [`ThreadPtr::join`] or [`ThreadPtr::detach`], one of which MUST be called.
 ///
 /// The thread will not be scheduled until [`ThreadPtr::resume`] is called.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `entry` and `arg` are safe to run on a new thread.
+/// The caller must ensure that `entry` and `arg` are safe to run on a new thread, and that it may
+/// block and does not have an active `ChainLockTransaction`.
 pub unsafe fn create_with_profile(
     name: &[u8],
     entry: extern "C" fn(*mut c_void) -> i32,
     arg: *mut c_void,
     profile: &SchedulerStateBaseProfile,
 ) -> Result<ThreadPtr, Status> {
-    let thread = unsafe {
-        cpp_thread_create_with_profile(
-            name.as_ptr() as *const c_char,
-            name.len(),
-            entry,
-            arg,
-            profile,
-        )
-    };
-    unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
+    // SAFETY: A null `t` makes `create_etc` allocate the `Thread`; the default trampoline runs
+    // `entry`, which the caller guarantees is safe to run with `arg`; and the caller may block
+    // with no active `ChainLockTransaction`.
+    unsafe { create_etc(core::ptr::null_mut(), name, Some(entry), arg, profile, None) }
 }
 
-/// Internal thread creation routine (`Thread::CreateEtc`) allowing a custom `alt_trampoline`.
+/// Create a new thread (`Thread::CreateEtc`).
+///
+/// This function creates a new thread.  The thread is initially suspended, so you
+/// need to call [`ThreadPtr::resume`] to execute it.
+///
+/// - `t`: If not null, use the supplied Thread
+/// - `name`: Name of thread
+/// - `entry`: Entry point of thread
+/// - `arg`: Arbitrary argument passed to entry(). It can be null.
+/// - `profile`: Scheduling profile for the thread.
+/// - `alt_trampoline`: If not `None`, an alternate trampoline for the thread to start on.
+///
+/// Returns the new thread, or an error on failure.
+///
+/// # Errors
+///
+/// Returns the error from growing the `OwnedWaitQueuePool` or initializing the thread's kernel
+/// stack, or [`Status::NO_MEMORY`] if the `Thread` itself cannot be allocated.
 ///
 /// # Safety
 ///
 /// The caller must ensure that:
-/// - `thread` is either null or points to uninitialized storage valid for a `Thread`.
+/// - `t` is either null or points to suitably aligned raw/unmanaged storage (e.g.
+///   `MaybeUninit<Thread>`) valid for reads and writes of a `Thread`, holding no live value with
+///   an automatic destructor, and not otherwise in use. If `t` is non-null: on `Ok`, the storage
+///   must not be freed, moved, or reused until the returned thread has been destroyed in place by
+///   [`ThreadPtr::join`], [`ThreadPtr::forget`], or (if detached) its exit path; on `Err`, `*t` is
+///   either left untouched (if `OwnedWaitQueuePool::grow` fails) or constructed and already
+///   destroyed in place by `~Thread()` (if `Thread::stack_init` fails), so the caller must not run
+///   `~Thread()` on `*t`.
 /// - `entry`, `arg`, and `alt_trampoline` are valid to execute on the new thread, and if
 ///   `alt_trampoline` is provided it upholds `Scheduler::TrampolineLockHandoff` and never returns.
+/// - The caller may block and does not have an active `ChainLockTransaction`.
 pub unsafe fn create_etc(
-    thread: *mut Thread,
-    name: &str,
+    t: *mut Thread,
+    name: &[u8],
     entry: Option<extern "C" fn(*mut c_void) -> i32>,
     arg: *mut c_void,
-    profile: &SchedulerStateBaseProfile,
+    profile: &scheduler::BaseProfile,
     alt_trampoline: Option<unsafe extern "C" fn() -> !>,
 ) -> Result<ThreadPtr, Status> {
-    // SAFETY: Forwarded from caller preconditions.
-    let thread = unsafe {
-        cpp_thread_create_etc(
-            thread,
-            name.as_ptr() as *const c_char,
-            name.len(),
-            entry,
-            arg,
-            profile,
-            alt_trampoline,
-        )
+    // Ensure pool capacity for this thread. Do this before allocating
+    // the thread itself to avoid complex unwinding.
+    OwnedWaitQueuePool::get().grow()?;
+
+    let mut flags: u32 = 0;
+
+    let t = if let Some(t) = NonNull::new(t) {
+        // assert that t is at least as aligned as the Thread is supposed to be
+        debug_assert!(t.is_aligned());
+        // SAFETY: The caller guarantees `t` is suitably aligned storage for a `Thread` that is
+        // not otherwise in use, and `name` is valid for reads of `name.len()` bytes.
+        unsafe {
+            cpp_thread_construct(
+                t.as_ptr().cast::<core::mem::MaybeUninit<Thread>>(),
+                name.as_ptr().cast::<c_char>(),
+                name.len(),
+            )
+        };
+        t
+    } else {
+        flags |= THREAD_FLAG_FREE_STRUCT;
+        // SAFETY: `name` is valid for reads of `name.len()` bytes; `cpp_thread_new` returns null
+        // on allocation failure.
+        let t = unsafe { cpp_thread_new(name.as_ptr().cast::<c_char>(), name.len()) };
+        let Some(t) = NonNull::new(t) else {
+            core::hint::cold_path();
+            OwnedWaitQueuePool::get().shrink();
+            return Err(Status::NO_MEMORY);
+        };
+        t
     };
-    // SAFETY: `cpp_thread_create_etc` returns either null or a valid `Thread*`.
-    unsafe { ThreadPtr::from_raw(thread) }.ok_or(Status::NO_MEMORY)
+
+    // save whether or not we need to free the thread struct and/or stack. This
+    // must happen before anything below can fail, so that free_thread_resources
+    // frees a heap-allocated thread struct on the error path.
+    // SAFETY: `t` is a constructed `Thread` that no other thread can reach yet, and the temporary
+    // `&Thread` ends with this statement.
+    unsafe { t.as_ref().flags.store(flags) };
+
+    {
+        // Do not hold the thread's lock while we initialize it.  We are going to
+        // perform some operations (like dynamic memory allocation) which will
+        // require us to obtain potentially contested mutexes, something we cannot
+        // safely do while holding any spinlocks, or chainlocks.
+        //
+        // Not holding the thread's lock here _should_ be OK.  We are basically in
+        // the process of constructing the thread, no one else knows about this
+        // memory just yet.  There are a limited number of ways that other CPUs in
+        // the system could find out about this thread, and they should all involve
+        // synchronizing via a lock which should establish proper memory ordering
+        // semantics.
+        //
+        // 1) After we add the thread to the global thread list, debug code could
+        //    find the thread, but only after synchronizing via the global thread
+        //    list lock.
+        // 2) After we add the thread to the scheduler (after create_etc), other CPUs
+        //    can find out about it, but only after synchronizing via the
+        //    scheduler's queue lock.
+        //
+        // `Scheduler::initialize_thread` and `arch_thread_initialize` nominally require the
+        // thread's lock (`TA_REQ(thread->get_lock())`); exclusive ownership of the unpublished
+        // thread while constructing it stands in for it here, as both of their contracts allow.
+
+        // SAFETY: `t` is a constructed `Thread` that no other thread can reach yet, and no Rust
+        // reference to it is live.
+        unsafe { TaskState::init(&raw mut (*t.as_ptr()).task_state, entry, arg) };
+        // SAFETY: As above; the caller owns the unpublished thread while constructing it.
+        unsafe { scheduler::Scheduler::initialize_thread(t.as_ptr(), profile) };
+
+        // SAFETY: As above; nothing else accesses the thread's `KernelStack`.
+        if let Err(status) = unsafe { Thread::stack_init(t.as_ptr()) } {
+            core::hint::cold_path();
+            // SAFETY: `t` was constructed above and was never published.
+            unsafe { free_thread_resources(t.as_ptr()) };
+            return Err(status);
+        }
+
+        let alt_trampoline = match alt_trampoline {
+            Some(alt_trampoline) => {
+                core::hint::cold_path();
+                alt_trampoline
+            }
+            None => rust_thread_trampoline,
+        };
+
+        // set up the initial stack frame
+        // SAFETY: `t` has an initialized stack, is not yet visible to any scheduler, and is owned
+        // by the caller while constructing it; `alt_trampoline` is a valid thread trampoline that
+        // never returns.
+        unsafe { crate::arch_rs::ops::thread_initialize(t.as_ptr(), alt_trampoline as usize) };
+    }
+
+    // SAFETY: `t` is a constructed `Thread`, which is only freed through `join`, `detach`, or
+    // `forget` of the `ThreadPtr` returned below.
+    let thread = unsafe { t.as_ref() };
+
+    // Add it to the global thread list.  Be sure to grab the locks in the proper
+    // order; global thread list lock first, then the thread's lock second.
+    {
+        ksync::lock!(let mut list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            thread_guard,
+            thread,
+            NO_IRQ_SAVE_OPTION,
+            clt_tag!("Thread::CreateEtc")
+        );
+        // SAFETY: `t` was just constructed, so it is in no list, and it stays allocated until it
+        // is erased from the list by `erase_from_lists_locked`.
+        unsafe { thread_list(list_guard.as_mut().token_mut()).push_front_raw(t) };
+    }
+
+    THREAD_CREATE_COUNT.add(1);
+    Ok(ThreadPtr(t))
 }
 
 /// Spawns a new kernel thread with default priority and resumes it.
@@ -4444,6 +5087,156 @@ pub extern "C" fn rust_thread_check_kill_or_suspend_signal(thread: &Thread) -> z
     Status::result_into_raw(thread.check_kill_or_suspend_signal())
 }
 
+/// Forwards C++ `Thread::CreateEtc`, returning null on failure.
+///
+/// # Safety
+///
+/// - When `name_len > 0`, `name` must be valid for reads of `name_len` initialized bytes that are
+///   not mutated during the call; when `name_len == 0`, `name` is not dereferenced and may be
+///   null.
+/// - `profile` must be a valid `SchedulerState::BaseProfile`.
+/// - `t`, `entry`, `arg`, and `alt_trampoline`, and the calling context, must satisfy the
+///   [`create_etc`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_create_etc(
+    t: *mut Thread,
+    name: *const c_char,
+    name_len: usize,
+    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    arg: *mut c_void,
+    profile: &SchedulerStateBaseProfile,
+    alt_trampoline: Option<unsafe extern "C" fn() -> !>,
+) -> *mut Thread {
+    // SAFETY: The caller guarantees `name` is valid for `name_len` unmutated bytes when
+    // `name_len > 0`, and `zr::slice_from_raw_parts` handles `name_len == 0` without
+    // dereferencing `name`.
+    let name = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), name_len) };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { create_etc(t, name, entry, arg, profile, alt_trampoline) }
+        .map_or(core::ptr::null_mut(), ThreadPtr::as_raw)
+}
+
+/// Wraps the `this` pointer that a C++ `Thread` method passes to its `rust_thread_*` forwarder.
+///
+/// The forwarders take a raw pointer rather than `&Thread` because the callee may free the
+/// `Thread` before returning (e.g. `join`, `forget`, or `detach` of an exited thread, or a
+/// detached thread exiting once resumed), so no reference to it may be live across the call. The
+/// pointer is not dereferenced here; the forwarder's own safety contract covers its use.
+///
+/// # Safety
+///
+/// `thread` must be non-null (as the C++ `this` pointer always is).
+#[inline(always)]
+unsafe fn thread_ptr_from_ffi(thread: *mut Thread) -> ThreadPtr {
+    debug_assert!(!thread.is_null());
+    // SAFETY: The caller guarantees `thread` is non-null.
+    ThreadPtr(unsafe { NonNull::new_unchecked(thread) })
+}
+
+/// Forwards C++ `Thread::Resume`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::resume`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_resume(thread: *mut Thread) {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { thread.resume() };
+}
+
+/// Forwards C++ `Thread::Detach`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::detach`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_detach(thread: *mut Thread) -> zx_status_t {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    Status::result_into_raw(unsafe { thread.detach() })
+}
+
+/// Forwards C++ `Thread::DetachAndResume`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::detach_and_resume`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_detach_and_resume(thread: *mut Thread) -> zx_status_t {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    Status::result_into_raw(unsafe { thread.detach_and_resume() })
+}
+
+/// Forwards C++ `Thread::Join`, storing the return code through `out_retcode` (if non-null) on
+/// success.
+///
+/// # Safety
+///
+/// - Callers must uphold the [`ThreadPtr::join`] preconditions.
+/// - `out_retcode` must be null, or aligned, valid for writes, and not accessed through any other
+///   path for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_join(
+    thread: *mut Thread,
+    out_retcode: Option<&mut i32>,
+    deadline: zx_instant_mono_t,
+) -> zx_status_t {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    let result = unsafe { thread.join(InstantMono(deadline)) };
+    Status::result_into_raw(result.map(|retcode| {
+        if let Some(out_retcode) = out_retcode {
+            *out_retcode = retcode;
+        }
+    }))
+}
+
+/// Forwards C++ `Thread::Forget`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::forget`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_forget(thread: *mut Thread) {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { thread.forget() };
+}
+
+/// Forwards C++ `Thread::EraseFromListsLocked`.
+///
+/// # Safety
+///
+/// `thread` must point to a live `Thread` being torn down (called at most once, while still linked
+/// in `thread_list`, with no subsequent `Thread::SetMigrateFn` calls), and the caller must hold
+/// `Thread::get_list_lock()` (`TA_REQ(list_lock_)`) for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_erase_from_lists_locked(thread: &Thread) {
+    // SAFETY: The caller holds `Thread::get_list_lock()`, and the token does not outlive this call.
+    let mut list_token = unsafe { LockToken::<ThreadListLockClass>::new() };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { thread.erase_from_lists_locked(&mut list_token) };
+}
+
+/// Forwards C++ `Thread::FreeDpc`.
+///
+/// # Safety
+///
+/// Callers must uphold the `Thread::free_dpc` preconditions: `dpc` is the `Dpc` that
+/// `Thread::Current::Exit` queued for its detached thread, as invoked by the DPC worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_free_dpc(dpc: &Dpc) {
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { Thread::free_dpc(dpc) };
+}
+
 /// Forwards C++ `TaskState::Init`.
 ///
 /// # Safety
@@ -5419,8 +6212,11 @@ mod tests {
         let thread = create_exited_thread();
         assert_true!(thread.is_some(), "failed to create the thread");
         let thread = thread.expect("checked above");
+        // SAFETY: The thread has exited but has been neither joined nor detached, so it is alive.
+        let tid = unsafe { thread.tid() };
         // SAFETY: The thread has been neither joined nor detached, and `thread` is not used again.
         expect_true!(unsafe { thread.detach() }.is_ok());
+        expect_false!(on_thread_list(tid));
     }
 
     /// Verifies that `Thread::DetachAndResume` frees an exited thread without resuming it.
@@ -5429,8 +6225,11 @@ mod tests {
         let thread = create_exited_thread();
         assert_true!(thread.is_some(), "failed to create the thread");
         let thread = thread.expect("checked above");
+        // SAFETY: The thread has exited but has been neither joined nor detached, so it is alive.
+        let tid = unsafe { thread.tid() };
         // SAFETY: The thread has been neither joined nor detached, and `thread` is not used again.
         expect_true!(unsafe { thread.detach_and_resume() }.is_ok());
+        expect_false!(on_thread_list(tid));
     }
 
     /// Verifies that a joiner blocked in `TaskState::join` is woken with the target's retcode.
@@ -5509,6 +6308,100 @@ mod tests {
         expect_eq!(joiner_retcode.unwrap_or(ZX_ERR_BAD_STATE), ZX_ERR_TIMED_OUT);
         expect_false!(target_joined);
         expect_eq!(target_retcode.unwrap_or(ZX_ERR_BAD_STATE), 7);
+    }
+
+    /// Returns whether a thread with `tid` is on the global thread list.
+    fn on_thread_list(tid: zx_types::zx_koid_t) -> bool {
+        ksync::lock!(
+            let _list_guard = Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
+        );
+        // SAFETY: `_list_guard` holds `Thread::get_list_lock()`, and the result is not
+        // dereferenced.
+        unsafe { super::thread_id_to_thread_slow(tid) }.is_some()
+    }
+
+    /// Verifies `create` lists the thread globally and `forget` unlists and frees it.
+    #[test]
+    fn test_thread_create_and_forget() {
+        // SAFETY: `double_entry` only uses the value of `arg`; the thread is never resumed.
+        let thread = unwrap_ok!(unsafe {
+            super::create(c"thread_rust_forget".as_ptr(), double_entry, core::ptr::null_mut())
+        });
+        // SAFETY: The thread is alive until it is forgotten below.
+        let tid = unsafe { thread.tid() };
+        let listed_before = on_thread_list(tid);
+        // SAFETY: The thread was never resumed, so it is in no wait queue and nothing else
+        // references it; `thread` is not used afterwards.
+        unsafe { thread.forget() };
+        expect_true!(listed_before);
+        expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies that joining a detached thread fails with `ZX_ERR_BAD_STATE`.
+    #[test]
+    fn test_thread_join_detached_fails() {
+        // SAFETY: `double_entry` only uses the value of `arg`.
+        let thread = unwrap_ok!(unsafe {
+            super::create(c"thread_rust_detached".as_ptr(), double_entry, core::ptr::null_mut())
+        });
+        // SAFETY: The thread is still in its initial state, so it stays alive until resumed below.
+        let tid = unsafe { thread.tid() };
+        // SAFETY: The thread has not been joined or detached, and it stays in its initial state
+        // (so alive) until it is resumed below.
+        let detached = unsafe { thread.detach() };
+        unwrap_ok!(detached);
+        // SAFETY: As above; nothing else joins or resumes the thread.
+        let joined = unsafe { thread.join(InstantMono::INFINITE) };
+        assert_eq!(joined.err().map_or(ZX_OK, Status::into_raw), ZX_ERR_BAD_STATE);
+        // SAFETY: The detached thread is still in its initial state and frees itself once it
+        // exits; `thread` is not used afterwards.
+        unsafe { thread.resume() };
+        wait_for_cond(|| !on_thread_list(tid));
+    }
+
+    /// Verifies that resuming a thread that has already exited is a no-op.
+    #[test]
+    fn test_thread_resume_after_exit() {
+        let thread = create_exited_thread();
+        assert_true!(thread.is_some(), "failed to create the thread");
+        let thread = thread.expect("checked above");
+        // SAFETY: The thread has exited but has not been joined, so it is still alive.
+        unsafe { thread.resume() };
+        // SAFETY: The thread is joined exactly once.
+        let retcode = unsafe { thread.join(InstantMono::INFINITE) };
+        expect_eq!(retcode.unwrap_or(ZX_ERR_BAD_STATE), 42);
+    }
+
+    /// Verifies `create_etc` and `join` on caller-supplied `Thread` storage.
+    #[test]
+    fn test_thread_create_etc_with_storage() {
+        // The `Thread` is constructed in place without `THREAD_FLAG_FREE_STRUCT`, so `join` runs
+        // its destructor but leaves the storage to its owner.
+        let mut storage = unwrap_ok!(kalloc::Box::<Thread>::try_new_uninit());
+        let t = storage.as_mut_ptr();
+        let profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);
+        // SAFETY: `t` is suitably aligned storage for a `Thread` that nothing else uses and that
+        // outlives the thread (joined below), and `double_entry` only uses the value of `arg`.
+        let thread = unwrap_ok!(unsafe {
+            create_etc(
+                t,
+                b"thread_rust_storage",
+                Some(double_entry),
+                core::ptr::without_provenance_mut(5),
+                &profile,
+                None,
+            )
+        });
+        expect_eq!(thread.as_raw(), t);
+        // SAFETY: The thread is alive until it is joined below.
+        expect_false!(unsafe { thread.as_ref() }.free_struct());
+        // SAFETY: The thread has not been joined or destroyed.
+        unsafe { thread.resume() };
+        // SAFETY: The thread is joined exactly once.
+        let retcode = unwrap_ok!(unsafe { thread.join(InstantMono::INFINITE) });
+        expect_eq!(retcode, 10);
+        // `join` ran the `Thread` destructor in place, so `storage` is freed as plain memory.
+        drop(storage);
     }
 
     unsafe extern "C" {
@@ -6169,7 +7062,7 @@ mod tests {
         let migrate = unwrap_ok!(unsafe {
             create_etc(
                 core::ptr::null_mut(),
-                "migrate",
+                b"migrate",
                 None,
                 core::ptr::null_mut(),
                 &profile,

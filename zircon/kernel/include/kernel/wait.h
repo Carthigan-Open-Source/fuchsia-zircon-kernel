@@ -108,11 +108,6 @@ class WaitQueueCollection {
 
     void AssertNoOwnedWaitQueues() const {}
 
-    void AssertNotBlocked() const {
-      DEBUG_ASSERT(blocking_wait_queue_ == nullptr);
-      DEBUG_ASSERT(!InWaitQueue());
-    }
-
     WaitQueueBase* blocking_wait_queue() { return blocking_wait_queue_; }
     const WaitQueueBase* blocking_wait_queue() const { return blocking_wait_queue_; }
     Interruptible interruptible() const { return interruptible_; }

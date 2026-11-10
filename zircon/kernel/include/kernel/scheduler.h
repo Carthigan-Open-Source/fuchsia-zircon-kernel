@@ -376,13 +376,14 @@ class Scheduler {
 
   // Public entry points.
 
-  // See the comment in Thread::CreateEtc for why InitializeThread does not take
-  // a stance on whether or not we should be in an active chain-lock
-  // transaction. On the surface, demanding that we hold a threads lock without
-  // also demanding that we also be involved in an active chain-lock transaction
-  // is an apparent contradiction of some fundamental invariants (how can a
-  // chain lock be held without being in a transaction?), but when used
-  // exclusively from Thread::CreateEtc, it should be OK.
+  // See the comment in create_etc (kernel/thread.rs) for why InitializeThread
+  // does not take a stance on whether or not we should be in an active
+  // chain-lock transaction. On the surface, demanding that we hold a threads
+  // lock without also demanding that we also be involved in an active
+  // chain-lock transaction is an apparent contradiction of some fundamental
+  // invariants (how can a chain lock be held without being in a transaction?),
+  // but when used while constructing a thread that has not been published yet
+  // (as create_etc does), it should be OK.
   static void InitializeThread(Thread* thread, const SchedulerState::BaseProfile& profile)
       TA_REQ(thread->get_lock()) {
     rust_kernel_scheduler_initialize_thread(thread, &profile);

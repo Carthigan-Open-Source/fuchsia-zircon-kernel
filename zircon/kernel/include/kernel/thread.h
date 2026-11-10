@@ -614,6 +614,27 @@ zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
 // thread locks held and interrupts disabled (it releases both locks) and never returns.
 void rust_thread_trampoline() __NO_RETURN;
 
+// Rust implementations of the Thread lifecycle methods. The C++ methods of the same name below
+// (CreateEtc, Resume, Detach, DetachAndResume, Join, Forget, EraseFromListsLocked and FreeDpc) are
+// thin forwarders to these. rust_thread_create_etc returns null on failure, and rust_thread_join
+// stores the return code through |out_retcode| (if non-null) on success.
+Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
+                               thread_start_routine entry, void* arg,
+                               const SchedulerState::BaseProfile& profile,
+                               thread_trampoline_routine alt_trampoline);
+void rust_thread_resume(Thread* thread);
+zx_status_t rust_thread_detach(Thread* thread);
+zx_status_t rust_thread_detach_and_resume(Thread* thread);
+zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
+void rust_thread_forget(Thread* thread);
+void rust_thread_erase_from_lists_locked(Thread* thread);
+void rust_thread_free_dpc(const Dpc& dpc);
+
+// Thread::migrate_list_ (Thread::MigrateList), which stays a C++ object, for the Rust lifecycle
+// methods above. It is guarded by Thread::get_list_lock(). Declared here rather than in
+// <kernel/thread_ffi.h> because Thread befriends it to reach the private list.
+void* cpp_thread_get_migrate_list();
+
 }  // extern "C"
 
 struct Thread : public ChainLockable {
@@ -643,12 +664,21 @@ struct Thread : public ChainLockable {
   // memory will be freed by either Join() or Detach(), one of these
   // MUST be called.
   // The thread will not be scheduled until Resume() is called.
-  static Thread* Create(ktl::string_view name, thread_start_routine entry, void* arg, int priority);
+  static Thread* Create(ktl::string_view name, thread_start_routine entry, void* arg, int priority)
+      TA_EXCL(chainlock_transaction_token) {
+    return CreateEtc(nullptr, name, entry, arg, SchedulerState::BaseProfile{priority}, nullptr);
+  }
   static Thread* Create(ktl::string_view name, thread_start_routine entry, void* arg,
-                        const SchedulerState::BaseProfile& profile);
+                        const SchedulerState::BaseProfile& profile)
+      TA_EXCL(chainlock_transaction_token) {
+    return CreateEtc(nullptr, name, entry, arg, profile, nullptr);
+  }
   static Thread* CreateEtc(Thread* t, ktl::string_view name, thread_start_routine entry, void* arg,
                            const SchedulerState::BaseProfile& profile,
-                           thread_trampoline_routine alt_trampoline);
+                           thread_trampoline_routine alt_trampoline)
+      TA_EXCL(chainlock_transaction_token) {
+    return rust_thread_create_etc(t, name.data(), name.size(), entry, arg, profile, alt_trampoline);
+  }
 
   // Public routines used by debugging code to dump thread state.
 
@@ -703,16 +733,20 @@ struct Thread : public ChainLockable {
   operator fxt::ThreadRef<fxt::RefType::kInline>() const { return fxt_ref(); }
 
   // Called to mark a thread as schedulable.
-  void Resume() TA_EXCL(chainlock_transaction_token);
+  void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
   zx_status_t Suspend() { return SuspendOrKillInternal(SuspendOrKillOp::Suspend); }
-  void Forget();
+  void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
   zx_status_t RestrictedKick();
   // Marks a thread as detached, in this state its memory will be released once
   // execution is done.
-  zx_status_t Detach();
-  zx_status_t DetachAndResume();
+  zx_status_t Detach() TA_EXCL(chainlock_transaction_token) { return rust_thread_detach(this); }
+  zx_status_t DetachAndResume() TA_EXCL(chainlock_transaction_token) {
+    return rust_thread_detach_and_resume(this);
+  }
   // Waits |deadline| time for a thread to complete execution then releases its memory.
-  zx_status_t Join(int* retcode, zx_instant_mono_t deadline);
+  zx_status_t Join(int* retcode, zx_instant_mono_t deadline) TA_EXCL(chainlock_transaction_token) {
+    return rust_thread_join(this, retcode, deadline);
+  }
   // Deliver a kill signal to a thread.
   void Kill() { SuspendOrKillInternal(SuspendOrKillOp::Kill); }
 
@@ -725,7 +759,7 @@ struct Thread : public ChainLockable {
   }
 
   // Erase this thread from all global lists, where applicable.
-  void EraseFromListsLocked() TA_REQ(list_lock_);
+  void EraseFromListsLocked() TA_REQ(list_lock_) { rust_thread_erase_from_lists_locked(this); }
 
   /**
    * @brief Set the base profile for this thread.
@@ -1232,7 +1266,7 @@ struct Thread : public ChainLockable {
   enum class SuspendOrKillOp { Suspend, Kill };
 
   // Dpc callback used for cleaning up a detached Thread's resources.
-  static void FreeDpc(Dpc* dpc);
+  static void FreeDpc(Dpc* dpc) { rust_thread_free_dpc(*dpc); }
 
   // Save the arch-specific user state.
   //
@@ -1244,19 +1278,6 @@ struct Thread : public ChainLockable {
 
   // Common implementation of Suspend and Kill.
   zx_status_t SuspendOrKillInternal(SuspendOrKillOp op) TA_EXCL(chainlock_transaction_token);
-
-  // The outcome of a successful call to DetachInternal.
-  enum class DetachResult : bool {
-    // The thread has been flagged as detached, and will release its memory
-    // once execution is done.
-    Detached,
-    // The thread had already exited, so it has been joined and its memory has
-    // been released.  The caller must not touch the thread again.
-    Joined,
-  };
-
-  // Common implementation of Detach and DetachAndResume.
-  zx::result<DetachResult> DetachInternal() TA_EXCL(chainlock_transaction_token);
 
   // Returns true if it decides to kill the thread, which must be the
   // current thread. The thread_lock must be held when calling this
@@ -1296,6 +1317,9 @@ struct Thread : public ChainLockable {
 
   // The global list of threads with migrate functions.
   static MigrateList migrate_list_ TA_GUARDED(list_lock_);
+
+  // Hands |migrate_list_| to the Rust lifecycle methods.
+  friend void* ::cpp_thread_get_migrate_list();
 
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
   friend struct ThreadLayout;

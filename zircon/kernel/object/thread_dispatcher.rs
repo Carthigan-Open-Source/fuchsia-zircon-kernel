@@ -405,16 +405,20 @@ impl ThreadDispatcher {
         // weight which is not inherited by default.
         let profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, false);
 
-        // Create the lower level thread and attach it to the scheduler.
-        // SAFETY: `user_thread` is valid for the lifetime of `handle`.
+        // Create the lower level thread and attach it to the scheduler. `zx_thread_create`
+        // documents `ZX_ERR_NO_MEMORY` for any failure to allocate the thread's resources, so
+        // report that regardless of the underlying error.
+        // SAFETY: `user_thread` is valid for the lifetime of `handle`, and syscall context may
+        // block with no active `ChainLockTransaction`.
         let core_thread = unsafe {
             crate::kernel::thread::create_with_profile(
                 name,
                 rust_thread_start_routine,
                 user_thread.cast::<c_void>(),
                 &profile,
-            )?
-        };
+            )
+        }
+        .map_err(|_| Status::NO_MEMORY)?;
 
         // We haven't yet completed initialization of `user_thread`, and references to it
         // haven't possibly escaped this thread. We can safely set `core_thread` outside the

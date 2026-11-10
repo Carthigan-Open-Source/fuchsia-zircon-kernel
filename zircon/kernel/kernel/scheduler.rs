@@ -1306,9 +1306,8 @@ mod base_profile {
 
         #[inline]
         pub fn fair_weight(&self) -> SchedWeight {
-            debug_assert!(self.is_fair());
-            // SAFETY: The type invariant guarantees `u.fair` is the active variant when
-            // `self.is_fair()`.
+            assert!(self.is_fair());
+            // SAFETY: `self.is_fair()` is asserted above, so `u.fair` is the active variant.
             unsafe { self.u.fair.weight }
         }
 
@@ -1320,9 +1319,9 @@ mod base_profile {
 
         #[inline]
         pub fn deadline(&self) -> SchedDeadlineParams {
-            debug_assert!(self.is_deadline());
-            // SAFETY: The type invariant guarantees `u.deadline` is the active variant when
-            // `self.is_deadline()`.
+            assert!(self.is_deadline());
+            // SAFETY: `self.is_deadline()` is asserted above, so `u.deadline` is the active
+            // variant.
             unsafe { self.u.deadline }
         }
 
@@ -14154,19 +14153,21 @@ pub unsafe extern "C" fn rust_scheduler_reschedule_internal(current_thread: *mut
 impl Scheduler {
     /// Initializes a thread's scheduler state.
     ///
-    /// See the comment in `Thread::CreateEtc` for why `initialize_thread` does not
-    /// take a stance on whether or not we should be in an active chain-lock
-    /// transaction. On the surface, demanding that we hold a thread's lock without
-    /// also demanding that we also be involved in an active chain-lock transaction
-    /// is an apparent contradiction of some fundamental invariants (how can a
-    /// chain lock be held without being in a transaction?), but when used
-    /// exclusively from `Thread::CreateEtc` (or `initialize_first_thread`), it is
-    /// sound.
+    /// See the comment in [`create_etc`](crate::kernel::thread::create_etc) for why
+    /// `initialize_thread` does not take a stance on whether or not we should be in an
+    /// active chain-lock transaction. On the surface, demanding that we hold a thread's
+    /// lock without also demanding that we also be involved in an active chain-lock
+    /// transaction is an apparent contradiction of some fundamental invariants (how can a
+    /// chain lock be held without being in a transaction?), but when used from
+    /// [`create_etc`](crate::kernel::thread::create_etc) (or `initialize_first_thread`),
+    /// it is sound.
     ///
     /// # Safety
-    /// - `thread` must point to a valid `Thread` whose lock is held exclusively by
-    ///   the caller (`TA_REQ(thread->get_lock())`) before the thread is associated
-    ///   with any scheduler or wait queue.
+    /// - `thread` must point to a valid `Thread` to which the caller has exclusive access
+    ///   before the thread is associated with any scheduler or wait queue: either it holds
+    ///   the thread's lock (`TA_REQ(thread->get_lock())`), or it owns the thread while
+    ///   constructing it, before the thread is published to any list, scheduler, or wait
+    ///   queue (as [`create_etc`](crate::kernel::thread::create_etc) does).
     #[inline]
     pub unsafe fn initialize_thread(thread: *mut Thread, profile: &BaseProfile) {
         let expected_runtime_ns = if profile.is_fair() {
@@ -14175,7 +14176,7 @@ impl Scheduler {
             profile.deadline().capacity_ns
         };
         // SAFETY: `thread` is valid, so `state_ptr` points to its `SchedulerState`, and
-        // the caller holds `thread`'s lock exclusively before the thread is visible
+        // the caller has exclusive access to `thread` before the thread is visible
         // elsewhere. Initializing in place avoids a stack temporary of the whole state.
         unsafe {
             let state_ptr = cpp_thread_get_scheduler_state(thread);
@@ -14901,6 +14902,38 @@ pub unsafe fn unblock(thread: OwnerGuard<'_, Thread>, clt_token: &ChainLockTrans
     // and the caller guarantees `thread` is ready to be unblocked in the scheduler.
     unsafe {
         unblock_raw(thread.as_raw());
+    }
+}
+
+/// Like [`unblock`], but takes the thread by raw pointer so that no reference to it is live
+/// across the release of its lock, after which a detached thread may exit and be freed by another
+/// CPU before this call returns.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `thread` points to a live, non-idle (`!Thread::is_idle_ptr(thread)`) `Thread` whose lock is
+///   held by the active, finalized transaction, with no guard or proof for that lock live; this
+///   call takes over releasing it.
+/// - No `&Thread`, `&SchedulerState`, or `&SchedulerQueueState` references to `thread` are live
+///   during this call (`unblock_raw` takes `&mut SchedulerState` / `&mut SchedulerQueueState`
+///   internally, and another CPU may free a detached `thread` once unlocked).
+/// - The thread is not running and is in no run queue or wait queue (an initial or suspended
+///   thread, or a blocked thread that has been dequeued from its wait queue).
+/// - The active transaction holds no other chain locks that would violate
+///   `Scheduler::reschedule_mask` after unlocking `thread`.
+/// - `thread` is not used after this call unless the caller otherwise keeps the thread alive.
+/// - Interrupts are disabled.
+#[inline(always)]
+pub unsafe fn unblock_ptr(
+    thread: core::ptr::NonNull<Thread>,
+    clt_token: &ChainLockTransactionToken,
+) {
+    assert_transaction_active(clt_token);
+    // SAFETY: Forwarded from the caller: `thread`'s lock is held by the active, finalized
+    // transaction, and `thread` is ready to be placed into a scheduler run queue.
+    unsafe {
+        unblock_raw(thread.as_ptr());
     }
 }
 

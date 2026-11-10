@@ -16,6 +16,7 @@
 #include <arch/exception.h>
 #include <arch/ops.h>
 #include <arch/regs.h>
+#include <fbl/alloc_checker.h>
 #include <kernel/auto_preempt_disabler.h>
 #include <kernel/deadline.h>
 #include <kernel/ffi.h>
@@ -29,10 +30,6 @@
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
 #include <vm/vm_object_paged.h>
-
-#ifdef UNITTESTS_ENABLED
-#include <fbl/alloc_checker.h>
-#endif
 
 extern "C" {
 
@@ -103,14 +100,6 @@ static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_sl
 ThreadStallState cpp_thread_memory_stall_state(const Thread* thread);
 void cpp_thread_set_memory_stall_state(Thread* thread, ThreadStallState value);
 
-Thread* cpp_thread_create_default(const char* name, thread_start_routine entry, void* arg);
-Thread* cpp_thread_create_with_priority(const char* name, thread_start_routine entry, void* arg,
-                                        int priority);
-Thread* cpp_thread_create_with_profile(const char* name_ptr, size_t name_len,
-                                       thread_start_routine entry, void* arg,
-                                       const SchedulerState::BaseProfile* profile);
-void cpp_thread_resume(Thread* thread);
-zx_status_t cpp_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void cpp_thread_current_yield();
 void cpp_thread_kill(Thread* thread);
 zx_status_t cpp_thread_suspend(Thread* thread);
@@ -135,19 +124,6 @@ void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
                                                 uint32_t policy_exception_data);
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_default(const char* name, thread_start_routine entry,
-                                                    void* arg) {
-  return Thread::Create(name, entry, arg, DEFAULT_PRIORITY);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_with_priority(const char* name,
-                                                          thread_start_routine entry, void* arg,
-                                                          int priority) {
-  return Thread::Create(name, entry, arg, priority);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_set_base_profile(Thread* thread,
                                                    const SchedulerState::BaseProfile* profile) {
   DEBUG_ASSERT(thread != nullptr);
@@ -155,39 +131,24 @@ FFI_ALWAYS_INLINE void cpp_thread_set_base_profile(Thread* thread,
   thread->SetBaseProfile(*profile);
 }
 
+static_assert(sizeof(ffi::Uninitialized<Thread>) == sizeof(Thread));
+static_assert(alignof(ffi::Uninitialized<Thread>) == alignof(Thread));
+
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_with_profile(
-    const char* name_ptr, size_t name_len, thread_start_routine entry, void* arg,
-    const SchedulerState::BaseProfile* profile) {
-  DEBUG_ASSERT(profile != nullptr);
-  return Thread::Create(ktl::string_view{name_ptr, name_len}, entry, arg, *profile);
+FFI_ALWAYS_INLINE Thread* cpp_thread_new(const char* name, size_t name_len) {
+  fbl::AllocChecker ac;
+  Thread* t = new (&ac) Thread(ktl::string_view{name, name_len});
+  return ac.check() ? t : nullptr;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr, size_t name_len,
-                                                thread_start_routine entry, void* arg,
-                                                const SchedulerState::BaseProfile* profile,
-                                                thread_trampoline_routine alt_trampoline) {
-  return Thread::CreateEtc(t, ktl::string_view{name_ptr, name_len}, entry, arg, *profile,
-                           alt_trampoline);
+FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage, const char* name,
+                                            size_t name_len) {
+  storage->Initialize(ktl::string_view{name, name_len});
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_resume(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  thread->Resume();
-}
-
-zx_status_t cpp_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline) {
-  DEBUG_ASSERT(thread != nullptr);
-  return thread->Join(out_retcode, deadline);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_forget(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  thread->Forget();
-}
+FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread) { ktl::destroy_at(thread); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_current_yield() { Thread::Current::Yield(); }
@@ -524,18 +485,6 @@ FFI_ALWAYS_INLINE void cpp_thread_dump_all_during_panic(const char* match_owner,
 FFI_ALWAYS_INLINE void cpp_thread_current_reschedule() { Thread::Current::Reschedule(); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  return thread->Detach();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_detach_and_resume(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  return thread->DetachAndResume();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx) {
   thread->SetMigrateFn([ctx](Thread* t, Thread::MigrateStage stage) {
     rust_thread_invoke_migrate_fn(ctx, t, stage);
@@ -595,13 +544,6 @@ FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_destroy(
 
 void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id) {
   Thread::SignalSampleStack(timer, now, session_id);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_empty() {
-  fbl::AllocChecker ac;
-  Thread* t = new (&ac) Thread("");
-  return ac.check() ? t : nullptr;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

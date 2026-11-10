@@ -158,6 +158,16 @@ zr::static_assert_size_and_align!(
     object_constants::kSchedulerStateBaseProfileAlign,
 );
 
+impl core::ops::Deref for SchedulerStateBaseProfile {
+    type Target = BaseProfile;
+
+    /// Returns the wrapped [`BaseProfile`].
+    #[inline]
+    fn deref(&self) -> &BaseProfile {
+        &self.0
+    }
+}
+
 unsafe extern "C" {
     fn cpp_scheduler_state_curr_cpu(state: *const SchedulerState) -> cpu_num_t;
     fn cpp_scheduler_state_last_cpu(state: *const SchedulerState) -> cpu_num_t;
