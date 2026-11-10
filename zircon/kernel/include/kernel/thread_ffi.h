@@ -84,8 +84,9 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_create_etc(Thread* t, const char* name_ptr,
                                                 const SchedulerState::BaseProfile* profile,
                                                 thread_trampoline_routine alt_trampoline);
 
-FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_init(ffi::Uninitialized<ScopedMemoryStall>* storage);
-FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_destroy(ScopedMemoryStall* stall);
+// Rust implementation of ScopedMemoryStall's constructor and destructor.
+void rust_scoped_memory_stall_enter();
+void rust_scoped_memory_stall_exit();
 
 FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
     ffi::Uninitialized<ScopedThreadExceptionContext>* storage,

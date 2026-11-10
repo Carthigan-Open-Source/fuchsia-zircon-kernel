@@ -165,8 +165,6 @@ unsafe extern "C" {
     fn cpp_thread_clear_migrate_fn(thread: *mut Thread);
     fn cpp_thread_set_context_switch_fn(thread: *mut Thread, ctx: *mut c_void);
     fn cpp_thread_clear_context_switch_fn(thread: *mut Thread);
-    fn cpp_scoped_memory_stall_init(storage: *mut core::mem::MaybeUninit<CppScopedMemoryStall>);
-    fn cpp_scoped_memory_stall_destroy(stall: *mut CppScopedMemoryStall);
     fn cpp_scoped_thread_exception_context_init(
         storage: *mut core::mem::MaybeUninit<CppScopedThreadExceptionContext>,
         context: *const crate::arch_rs::ArchExceptionContext,
@@ -3753,47 +3751,82 @@ impl Drop for ScopedMemoryAllocationDisabled {
     }
 }
 
-/// Opaque inline backing storage matching C++ `ScopedMemoryStall`.
-#[repr(C)]
-struct CppScopedMemoryStall(OpaqueBytes<1>);
-
 /// RAII class to mark sections of code as memory stalls.
 ///
 /// Nesting is not allowed. It is a programming error to instantiate this class
 /// if there exists another instance on the call stack.
-#[repr(C)]
 pub struct ScopedMemoryStall {
-    storage: core::mem::MaybeUninit<CppScopedMemoryStall>,
+    // The stall is accounted to the thread that created it, so the guard must not be sent to (and
+    // dropped on) another thread.
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-zr::static_assert!(core::mem::size_of::<ScopedMemoryStall>() == 1);
-zr::static_assert!(core::mem::align_of::<ScopedMemoryStall>() == 1);
-
 impl ScopedMemoryStall {
     /// Marks the current thread as experiencing a memory stall until the guard is dropped.
-    #[inline]
     pub fn new() -> Self {
-        let mut stall =
-            Self { storage: core::mem::MaybeUninit::uninit(), _not_send_sync: PhantomData };
-        // SAFETY: `stall.storage` has the verified size and alignment of C++
-        // `ScopedMemoryStall`, which is not self-referential.
-        unsafe {
-            cpp_scoped_memory_stall_init(&raw mut stall.storage);
+        let current_thread = current_get();
+
+        let _preempt_disable = AutoPreemptDisabler::new();
+
+        // SAFETY: `current_thread` is the running thread, so it is alive, and preemption is
+        // disabled by `_preempt_disable`, which guards its `memory_stall_state_`.
+        if unsafe { memory_stall_state(current_thread) } == ThreadStallState::IgnoredKernelOnly {
+            return Self { _not_send_sync: PhantomData };
         }
-        stall
+
+        debug_assert!(
+            // SAFETY: As above.
+            unsafe { memory_stall_state(current_thread) } == ThreadStallState::Progressing
+        );
+        // SAFETY: As above, and only the current thread writes its own stall state while
+        // preemption is disabled. `current_thread` is running on this CPU, so its `last_cpu` is
+        // this CPU's number, as required when entering `ThreadStallState::Stalling`.
+        unsafe { set_memory_stall_state(current_thread, ThreadStallState::Stalling) };
+        crate::kernel::percpu::PerCpu::get_current().memory_stall_accumulator.update(-1, 1);
+        Self { _not_send_sync: PhantomData }
     }
 }
 
 impl Drop for ScopedMemoryStall {
-    #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.storage` was initialized by `cpp_scoped_memory_stall_init` in `new()`
-        // and has not yet been destroyed.
-        unsafe {
-            cpp_scoped_memory_stall_destroy(self.storage.as_mut_ptr());
+        let current_thread = current_get();
+
+        let _preempt_disable = AutoPreemptDisabler::new();
+
+        // SAFETY: `current_thread` is the running thread, so it is alive, and preemption is
+        // disabled by `_preempt_disable`, which guards its `memory_stall_state_`.
+        if unsafe { memory_stall_state(current_thread) } == ThreadStallState::IgnoredKernelOnly {
+            return;
         }
+
+        debug_assert!(
+            // SAFETY: As above.
+            unsafe { memory_stall_state(current_thread) } == ThreadStallState::Stalling
+        );
+        // SAFETY: As above, and only the current thread writes its own stall state while
+        // preemption is disabled.
+        unsafe { set_memory_stall_state(current_thread, ThreadStallState::Progressing) };
+        crate::kernel::percpu::PerCpu::get_current().memory_stall_accumulator.update(1, -1);
     }
+}
+
+/// Starts a memory stall on the current thread on behalf of the C++ `ScopedMemoryStall`
+/// constructor. The stall lasts until the matching `rust_scoped_memory_stall_exit` call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_scoped_memory_stall_enter() {
+    core::mem::forget(ScopedMemoryStall::new());
+}
+
+/// Ends the memory stall started by `rust_scoped_memory_stall_enter` on behalf of the C++
+/// `ScopedMemoryStall` destructor.
+///
+/// # Safety
+///
+/// The caller must balance a prior `rust_scoped_memory_stall_enter` call on the current thread
+/// that has not already been ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_scoped_memory_stall_exit() {
+    drop(ScopedMemoryStall { _not_send_sync: PhantomData });
 }
 
 /// Opaque inline backing storage matching C++ `ScopedThreadExceptionContext`.

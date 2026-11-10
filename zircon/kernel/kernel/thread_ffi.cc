@@ -573,22 +573,6 @@ FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_soft_cpu_affinity(const Thread* thre
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE cpu_num_t cpp_thread_last_cpu(const Thread* thread) { return thread->LastCpu(); }
 
-static_assert(sizeof(ScopedMemoryStall) == 1);
-static_assert(alignof(ScopedMemoryStall) == 1);
-static_assert(sizeof(ffi::Uninitialized<ScopedMemoryStall>) == sizeof(ScopedMemoryStall));
-static_assert(alignof(ffi::Uninitialized<ScopedMemoryStall>) == alignof(ScopedMemoryStall));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_init(
-    ffi::Uninitialized<ScopedMemoryStall>* storage) {
-  storage->Initialize();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_scoped_memory_stall_destroy(ScopedMemoryStall* stall) {
-  ktl::destroy_at(stall);
-}
-
 static_assert(sizeof(ScopedThreadExceptionContext) == 3 * sizeof(uintptr_t));
 static_assert(alignof(ScopedThreadExceptionContext) == alignof(uintptr_t));
 static_assert(sizeof(ffi::Uninitialized<ScopedThreadExceptionContext>) ==

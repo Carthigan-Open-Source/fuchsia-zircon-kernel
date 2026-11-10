@@ -56,6 +56,7 @@
 #include <kernel/restricted.h>
 #include <kernel/scheduler.h>
 #include <kernel/stats.h>
+#include <kernel/thread_ffi.h>
 #include <kernel/timer.h>
 #include <ktl/algorithm.h>
 #include <ktl/atomic.h>
@@ -2415,30 +2416,6 @@ SchedulerState::BaseProfile Thread::SnapshotBaseProfile() const {
   return ret;
 }
 
-ScopedMemoryStall::ScopedMemoryStall() {
-  Thread* const current_thread = Thread::Current::Get();
+ScopedMemoryStall::ScopedMemoryStall() { rust_scoped_memory_stall_enter(); }
 
-  AutoPreemptDisabler preempt_disable;
-
-  if (current_thread->memory_stall_state() == ThreadStallState::IgnoredKernelOnly) {
-    return;
-  }
-
-  DEBUG_ASSERT(current_thread->memory_stall_state() == ThreadStallState::Progressing);
-  current_thread->set_memory_stall_state(ThreadStallState::Stalling);
-  percpu::GetCurrent().memory_stall_accumulator.Update(-1, +1);
-}
-
-ScopedMemoryStall::~ScopedMemoryStall() {
-  Thread* const current_thread = Thread::Current::Get();
-
-  AutoPreemptDisabler preempt_disable;
-
-  if (current_thread->memory_stall_state() == ThreadStallState::IgnoredKernelOnly) {
-    return;
-  }
-
-  DEBUG_ASSERT(current_thread->memory_stall_state() == ThreadStallState::Stalling);
-  current_thread->set_memory_stall_state(ThreadStallState::Progressing);
-  percpu::GetCurrent().memory_stall_accumulator.Update(+1, -1);
-}
+ScopedMemoryStall::~ScopedMemoryStall() { rust_scoped_memory_stall_exit(); }
