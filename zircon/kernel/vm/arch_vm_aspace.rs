@@ -431,24 +431,31 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `ArchVmAspace`, the specified virtual range must
-    /// no longer be in use, and if `ARCH_UNMAP_OPTION_HARVEST` is set, any mapped pages in the
-    /// range must be valid PMM-managed `VmPage`s.
+    /// - `self` must be an initialized, non-unified `ArchVmAspace`.
+    /// - `count * page::SIZE` must not overflow, and `[vaddr, vaddr + count * page::SIZE)` must
+    ///   lie within the range `self` was created with.
+    /// - Nothing may access `[vaddr, vaddr + count * page::SIZE)` in a way that relies on it
+    ///   staying mapped, and no Rust reference into it may be live.
+    /// - Unless `enlarge` is `ARCH_UNMAP_OPTION_NONE` and `self.unmap_only_enlarge_on_oom()` is
+    ///   true, both of these also apply to the rest of any large page the range partly covers.
+    /// - If `ARCH_UNMAP_OPTION_HARVEST` is set, any mapped pages in the range must be valid
+    ///   PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
     pub unsafe fn unmap(
         &self,
         vaddr: usize,
         count: usize,
         enlarge: ArchUnmapOptions,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
+        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, and the caller upholds this
+        // function's `# Safety` requirements for the range and `enlarge`.
         let status: zx_status_t =
             unsafe { bindings::cpp_arch_vm_aspace_unmap(self.as_ffi_ptr(), vaddr, count, enlarge) };
         Status::ok(status)
     }
 
-    /// Returns whether or not an unmap might need to enlarge an operation for reasons other than
-    /// being out of memory. If this returns true, then unmapping a partial large page will fail
-    /// always require an enlarged operation.
+    /// Returns whether an unmap needs to enlarge the operation only when it runs out of memory. If
+    /// this returns true, unmapping part of a large page with `ARCH_UNMAP_OPTION_NONE` either
+    /// splits it without unmapping anything outside the range, or fails.
     pub fn unmap_only_enlarge_on_oom(&self) -> bool {
         // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
         unsafe { bindings::cpp_arch_vm_aspace_unmap_only_enlarge_on_oom(self.as_ffi_ptr()) }

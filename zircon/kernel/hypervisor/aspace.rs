@@ -202,7 +202,8 @@ impl GuestPhysicalAspace {
                 }
                 // SAFETY: `mapping` is alive and the object lock is not held. `guest_paddr` is
                 // page-aligned and within `mapping`, the additional page count is less than
-                // `usize::MAX`, and `page_request` does not hold an active request.
+                // `usize::MAX`, and `page_request` does not hold an active request. `mapping` is in
+                // the guest-physical aspace.
                 let (fault_status, _) = unsafe {
                     mapping.page_fault_locked(
                         guard.as_mut().token_mut(),

@@ -1181,7 +1181,9 @@ impl VmAddressRegion {
     ///
     /// # Safety
     ///
-    /// Caller must ensure the specified virtual address region to unmap is no longer used.
+    /// Nothing may access `[base, base + size)`, or the rest of any page (including any large
+    /// page) it partly covers, in a way that relies on it staying mapped, and no Rust reference
+    /// into that memory may be live.
     pub unsafe fn unmap(
         &self,
         base: VAddr,
@@ -1203,8 +1205,9 @@ impl VmAddressRegion {
             return Err(Status::BAD_STATE);
         }
 
-        // SAFETY: `size` is not zero, `base` and `size` are page aligned, and the virtual
-        // address range `[base, base + size)` is no longer used.
+        // SAFETY: `size` is not zero, `base` and `size` are page aligned, nothing relies on
+        // `[base, base + size)`, or on the rest of any large page it partly covers, staying
+        // mapped, and no Rust reference into that memory is live.
         unsafe {
             self.unmap_internal_locked(
                 region_guard.as_mut().token_mut(),
@@ -1222,8 +1225,9 @@ impl VmAddressRegion {
     ///
     /// # Safety
     ///
-    /// `size` is not zero, `base` and `size` are page aligned, and the virtual address range
-    /// `[base, base + size)` is no longer used.
+    /// `size` is not zero, `base` and `size` are page aligned, nothing may access
+    /// `[base, base + size)`, or the rest of any large page it partly covers, in a way that relies
+    /// on it staying mapped, and no Rust reference into that memory may be live.
     unsafe fn unmap_internal_locked(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -1312,8 +1316,9 @@ impl VmAddressRegion {
                 // this is happening in response to a user request then they will most likely panic,
                 // as users have no ability to resolve `Status::NO_MEMORY`.
                 // SAFETY: `unmap_size` is not zero, `unmap_base` and `unmap_size` are page
-                // aligned, and `[unmap_base, unmap_base + unmap_size)` is a strict subrange of
-                // `mapping` that may be unmapped.
+                // aligned, `[unmap_base, unmap_base + unmap_size)` is a strict subrange of
+                // `mapping`, and nothing relies on that range, or on the rest of any large page it
+                // partly covers, staying mapped, and no Rust reference into that memory is live.
                 if let Err(status) = unsafe {
                     VmMapping::unmap_locked(
                         &mapping,
@@ -1340,8 +1345,10 @@ impl VmAddressRegion {
     ///
     /// # Safety
     ///
-    /// The virtual address range `[base, base + size)` may have its permissions changed and be
-    /// unmapped.
+    /// The virtual address range `[base, base + size)`, and the rest of any page it partly covers,
+    /// may have its permissions changed. Nothing may access that memory, or the rest of any large
+    /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference
+    /// into it may be live.
     pub unsafe fn protect(
         &self,
         base: VAddr,
@@ -1475,8 +1482,9 @@ impl VmAddressRegion {
             enumerator.as_mut().pause(token);
             // SAFETY: `protect_size` is not zero, `protect_base` and `protect_size` are page
             // aligned, `[protect_base, protect_base + protect_size)` is within `mapping` and may
-            // have its permissions changed and be unmapped, and `new_arch_mmu_flags` has no cache
-            // flags and is valid for `mapping`.
+            // have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is
+            // valid for `mapping`. Nothing relies on that range, or on the rest of any large page
+            // it partly covers, staying mapped, and no Rust reference into that memory is live.
             if let Err(status) = unsafe {
                 mapping.protect_locked(token, protect_base, protect_size, new_arch_mmu_flags)
             } {
@@ -2332,7 +2340,9 @@ pub extern "C" fn rust_vm_address_region_has_parent(this: &VmAddressRegion) -> b
 
 /// # Safety
 ///
-/// The specified virtual address range to unmap is no longer used.
+/// Nothing may access `[base, base + size)`, or the rest of any page (including any large page) it
+/// partly covers, in a way that relies on it staying mapped, and no Rust reference into that
+/// memory may be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_unmap(
     this: &VmAddressRegion,
@@ -2340,15 +2350,18 @@ pub unsafe extern "C" fn rust_vm_address_region_unmap(
     size: usize,
     op_children: VmAddressRegionOpChildren,
 ) -> zx_status_t {
-    // SAFETY: The specified virtual address range to unmap is no longer used.
+    // SAFETY: Nothing relies on `[base, base + size)`, or on the rest of any page (including any
+    // large page) it partly covers, staying mapped, and no Rust reference into that memory is
+    // live.
     Status::result_into_raw(unsafe { this.unmap(VAddr(base), size, op_children) })
 }
 
 /// # Safety
 ///
 /// The region lock and the aspace lock are held and the object lock is not held. `size` is not
-/// zero, `base` and `size` are page aligned, and the virtual address range
-/// `[base, base + size)` is no longer used.
+/// zero, `base` and `size` are page aligned, nothing may access `[base, base + size)`, or the rest
+/// of any large page it partly covers, in a way that relies on it staying mapped, and no Rust
+/// reference into that memory may be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_unmap_internal_locked(
     this: &VmAddressRegion,
@@ -2360,8 +2373,9 @@ pub unsafe extern "C" fn rust_vm_address_region_unmap_internal_locked(
     let mut region_token = unsafe { LockToken::new() };
     // SAFETY: The aspace lock is held.
     let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, and the virtual address
-    // range `[base, base + size)` is no longer used.
+    // SAFETY: `size` is not zero, `base` and `size` are page aligned, nothing relies on
+    // `[base, base + size)`, or on the rest of any large page it partly covers, staying mapped,
+    // and no Rust reference into that memory is live.
     Status::result_into_raw(unsafe {
         this.unmap_internal_locked(
             &mut region_token,
@@ -2375,8 +2389,10 @@ pub unsafe extern "C" fn rust_vm_address_region_unmap_internal_locked(
 
 /// # Safety
 ///
-/// The virtual address range `[base, base + size)` may have its permissions changed and be
-/// unmapped.
+/// The virtual address range `[base, base + size)`, and the rest of any page it partly covers, may
+/// have its permissions changed. Nothing may access that memory, or the rest of any large page it
+/// partly covers, in a way that relies on it staying mapped, and no Rust reference into it may be
+/// live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_protect(
     this: &VmAddressRegion,
@@ -2385,8 +2401,9 @@ pub unsafe extern "C" fn rust_vm_address_region_protect(
     new_arch_mmu_flags: ArchMmuFlags,
     op_children: VmAddressRegionOpChildren,
 ) -> zx_status_t {
-    // SAFETY: The virtual address range `[base, base + size)` may have its permissions changed and
-    // be unmapped.
+    // SAFETY: The virtual address range `[base, base + size)`, and the rest of any page it partly
+    // covers, may have its permissions changed. Nothing relies on that memory, or on the rest of
+    // any large page it partly covers, staying mapped, and no Rust reference into it is live.
     Status::result_into_raw(unsafe {
         this.protect(VAddr(base), size, new_arch_mmu_flags, op_children)
     })

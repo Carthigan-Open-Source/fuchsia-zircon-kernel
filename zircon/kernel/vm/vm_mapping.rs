@@ -1053,10 +1053,13 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// This mapping is in its VMO's mapping list, `offset` and `len` are page aligned, and the
-    /// pages that map `[offset, offset + len)` of the VMO in this mapping may be unmapped. If
-    /// `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any mappings of that range only
-    /// map the shared zero page.
+    /// This mapping is in its VMO's mapping list, `offset` and `len` are page aligned, and nothing
+    /// may access the pages that map `[offset, offset + len)` of the VMO in this mapping, or the
+    /// rest of any large page they partly cover, in a way that relies on them staying mapped, and
+    /// no Rust reference into that memory may be live. If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is
+    /// set in `options`, any mappings of that range only map the shared zero page. If
+    /// `UnmapOptions::HARVEST` is set in `options`, any pages mapped in that range are valid
+    /// PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
     pub(super) unsafe fn aspace_unmap_locked_object(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
@@ -1128,7 +1131,12 @@ impl VmMapping {
             aspace_op |= ARCH_UNMAP_OPTION_HARVEST;
         }
 
-        // SAFETY: `[base, base + new_len)` is part of this mapping and may be unmapped.
+        // SAFETY: `[base, base + new_len)` is part of this mapping and lies within its aspace,
+        // nothing relies on it, or on the rest of any large page it partly covers, staying
+        // mapped, and no Rust reference into that memory is live. `aspace_op` has
+        // `ARCH_UNMAP_OPTION_HARVEST` only if `options` has `UnmapOptions::HARVEST`, and then any
+        // pages mapped in that range are valid PMM-managed `VmPage`s eligible for
+        // `PageQueues::mark_accessed`.
         let status = unsafe {
             aspace.arch_aspace().unmap(base.0, new_len as usize / kernel_page::SIZE, aspace_op)
         };
@@ -1142,7 +1150,9 @@ impl VmMapping {
     ///
     /// This mapping is in its VMO's mapping list, `offset` and `len` are page aligned, and the
     /// pages that map `[offset, offset + len)` of the VMO in this mapping may have write permission
-    /// removed, and may be unmapped.
+    /// removed. Nothing may access those pages, or the rest of any large page they partly cover, in
+    /// a way that relies on them staying mapped, and no Rust reference into that memory may be
+    /// live.
     pub(super) unsafe fn aspace_remove_write_locked_object(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
@@ -1211,8 +1221,10 @@ impl VmMapping {
                 mmu_flags &= !ARCH_MMU_FLAG_PERM_WRITE;
 
                 // SAFETY: `region_base` and `region_len` are page aligned, and
-                // `[region_base, region_base + region_len)` is part of this mapping, its
-                // permissions may be changed to `mmu_flags`, and it may be unmapped.
+                // `[region_base, region_base + region_len)` is part of this mapping and its
+                // permissions may be changed to `mmu_flags`. Nothing relies on that range, or on
+                // the rest of any large page it partly covers, staying mapped, and no Rust
+                // reference into that memory is live.
                 let result = unsafe {
                     Self::protect_or_unmap(self.aspace(), region_base, region_len, mmu_flags)
                 };
@@ -1489,8 +1501,9 @@ impl VmMapping {
     /// # Safety
     ///
     /// `base` and `size` are page aligned, and `[base, base + size)` is part of a mapping in
-    /// `aspace` whose permissions may be changed to `new_arch_mmu_flags`, and which may be
-    /// unmapped.
+    /// `aspace` whose permissions may be changed to `new_arch_mmu_flags`. Nothing may access that
+    /// range, or the rest of any large page it partly covers, in a way that relies on it staying
+    /// mapped, and no Rust reference into that memory may be live.
     unsafe fn protect_or_unmap(
         aspace: &VmAspace,
         base: usize,
@@ -1530,7 +1543,9 @@ impl VmMapping {
             }
         }
 
-        // SAFETY: `[base, base + size)` may be unmapped.
+        // SAFETY: `[base, base + size)` is part of a mapping in `aspace` and lies within `aspace`,
+        // nothing relies on it, or on the rest of any large page it partly covers, staying
+        // mapped, and no Rust reference into that memory is live.
         unsafe {
             aspace.arch_aspace().unmap(base, size / kernel_page::SIZE, aspace.enlarge_arch_unmap())
         }
@@ -1672,8 +1687,10 @@ impl VmMapping {
     /// # Safety
     ///
     /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within
-    /// this mapping and may have its permissions changed and be unmapped, and `new_arch_mmu_flags`
-    /// has no cache flags and is valid for this mapping.
+    /// this mapping and may have its permissions changed, and `new_arch_mmu_flags` has no cache
+    /// flags and is valid for this mapping. Nothing may access that range, or the rest of any large
+    /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference into
+    /// that memory may be live.
     pub(super) unsafe fn protect_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1734,8 +1751,9 @@ impl VmMapping {
             }
 
             // SAFETY: `base` and `size` are page aligned, and `[base, base + size)` is part of a
-            // mapping in `self.aspace()` whose permissions may be changed to `flags`, and which
-            // may be unmapped.
+            // mapping in `self.aspace()` whose permissions may be changed to `flags`. Nothing
+            // relies on that range, or on the rest of any large page it partly covers, staying
+            // mapped, and no Rust reference into that memory is live.
             let status = unsafe { Self::protect_or_unmap(self.aspace(), base, size, flags) };
             // If the protect failed then we do not have sufficient information left to rollback in
             // order to return an error, nor can we claim success, so require the protect to have
@@ -1908,8 +1926,10 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is a
-    /// strict subrange of `[this.base(), this.base() + this.size())` that may be unmapped.
+    /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is a strict
+    /// subrange of `[this.base(), this.base() + this.size())`, and nothing may access that range,
+    /// or the rest of any large page it partly covers, in a way that relies on it staying mapped,
+    /// and no Rust reference into that memory may be live.
     pub(super) unsafe fn unmap_locked(
         this: &RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -2062,7 +2082,9 @@ impl VmMapping {
             unsafe { region_list::remove_region(parent, region_token, aspace_token, this) };
         }
 
-        // SAFETY: `[base, base + size)` may be unmapped.
+        // SAFETY: `[base, base + size)` lies within `this.aspace()`, nothing relies on it, or on
+        // the rest of any large page it partly covers, staying mapped, and no Rust reference into
+        // that memory is live.
         let status = unsafe {
             this.aspace().arch_aspace().unmap(
                 base,
@@ -2670,7 +2692,9 @@ impl VmMapping {
         }
 
         if unmap == DestroyUnmap::Yes {
-            // SAFETY: The virtual range of this mapping is no longer in use.
+            // SAFETY: `[this.base(), this.base() + this.size())` lies within `this.aspace()`,
+            // nothing relies on it, or on the rest of any large page it partly covers, staying
+            // mapped, and no Rust reference into that memory is live.
             unsafe {
                 this.aspace().arch_aspace().unmap(
                     this.base().0,
@@ -3112,15 +3136,19 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is a
-    /// strict subrange of `[self.base(), self.base() + self.size())` that may be unmapped.
+    /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is a strict
+    /// subrange of `[self.base(), self.base() + self.size())`, and nothing may access that range,
+    /// or the rest of any large page it partly covers, in a way that relies on it staying mapped,
+    /// and no Rust reference into that memory may be live.
     pub unsafe fn debug_unmap(&self, base: usize, size: usize) -> Result<(), Status> {
         ksync::lock!(let mut region_guard = self.region_lock().lock());
         ksync::lock!(let mut guard = self.lock().lock());
         // Take a ref to ourselves in case we drop the last one when removing from our parent.
         let this = RefPtr::from_ref(self);
-        // SAFETY: `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)`
-        // is a strict subrange of `[self.base(), self.base() + self.size())` that may be unmapped.
+        // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)`
+        // is a strict subrange of `[self.base(), self.base() + self.size())`, and nothing relies
+        // on that range, or on the rest of any large page it partly covers, staying mapped, and
+        // no Rust reference into that memory is live.
         unsafe {
             Self::unmap_locked(
                 &this,
@@ -3137,8 +3165,10 @@ impl VmMapping {
     /// # Safety
     ///
     /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within
-    /// this mapping and may have its permissions changed and be unmapped, and `new_arch_mmu_flags`
-    /// has no cache flags and is valid for this mapping.
+    /// this mapping and may have its permissions changed, and `new_arch_mmu_flags` has no cache
+    /// flags and is valid for this mapping. Nothing may access that range, or the rest of any large
+    /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference into
+    /// that memory may be live.
     pub unsafe fn debug_protect(
         &self,
         base: usize,
@@ -3147,8 +3177,10 @@ impl VmMapping {
     ) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock().lock());
         // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is
-        // within this mapping and may have its permissions changed and be unmapped, and
-        // `new_arch_mmu_flags` has no cache flags and is valid for this mapping.
+        // within this mapping and may have its permissions changed, and `new_arch_mmu_flags` has
+        // no cache flags and is valid for this mapping. Nothing relies on that range, or on the
+        // rest of any large page it partly covers, staying mapped, and no Rust reference into that
+        // memory is live.
         unsafe { self.protect_locked(guard.as_mut().token_mut(), base, size, new_arch_mmu_flags) }
     }
 
@@ -3203,7 +3235,8 @@ impl VmMapping {
     ///
     /// `object` is this mapping's object, or was until the mapping's object was reset, and the
     /// object lock is not held. `va` is page-aligned and within this mapping, `additional_pages` is
-    /// less than `usize::MAX`, and `page_request` does not hold an active request.
+    /// less than `usize::MAX`, and `page_request` does not hold an active request. `self.aspace()`
+    /// is a user or guest-physical aspace.
     #[inline(never)]
     pub unsafe fn page_fault(
         &self,
@@ -3225,9 +3258,9 @@ impl VmMapping {
 
         if let Some(paged) = object.as_paged() {
             // SAFETY: `paged` is this mapping's object, or was until the mapping's object was
-            // reset, and the object lock is not held. `va` is page-aligned and within this
-            // mapping, `additional_pages` is less than `usize::MAX`, and `page_request` does not
-            // hold an active request.
+            // reset, and the object lock is not held. `va` is page-aligned and within this mapping,
+            // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an
+            // active request. This mapping's aspace is a user or guest-physical aspace.
             return unsafe {
                 self.page_fault_paged(va, pf_flags, additional_pages, paged, page_request)
             };
@@ -3236,10 +3269,10 @@ impl VmMapping {
         let phys = object.as_physical();
         assert!(phys.is_some());
         let phys = phys.unwrap();
-        // SAFETY: `phys` is this mapping's object, or was until the mapping's object was
-        // reset, and the object lock is not held. `va` is page-aligned and within this
-        // mapping, `additional_pages` is less than `usize::MAX`, and `page_request` does not
-        // hold an active request.
+        // SAFETY: `phys` is this mapping's object, or was until the mapping's object was reset, and
+        // the object lock is not held. `va` is page-aligned and within this mapping,
+        // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
+        // request. This mapping's aspace is a user or guest-physical aspace.
         unsafe { self.page_fault_physical(va, pf_flags, additional_pages, phys, page_request) }
     }
 
@@ -3247,7 +3280,8 @@ impl VmMapping {
     ///
     /// `paged` is this mapping's object, or was until the mapping's object was reset, and the
     /// object lock is not held. `va` is page-aligned and within this mapping, `additional_pages` is
-    /// less than `usize::MAX`, and `page_request` does not hold an active request.
+    /// less than `usize::MAX`, and `page_request` does not hold an active request. `self.aspace()`
+    /// is a user or guest-physical aspace.
     #[inline(never)]
     unsafe fn page_fault_paged(
         &self,
@@ -3277,8 +3311,8 @@ impl VmMapping {
         //
         // SAFETY: `paged` is this mapping's object, and this mapping has no other
         // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
-        // less than `usize::MAX`, `deferred` was made for `paged`, and `page_request` does not
-        // hold an active request.
+        // less than `usize::MAX`, `deferred` was made for `paged`, and `page_request` does not hold
+        // an active request. This mapping's aspace is a user or guest-physical aspace.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3296,7 +3330,8 @@ impl VmMapping {
     ///
     /// `phys` is this mapping's object, or was until the mapping's object was reset, and the object
     /// lock is not held. `va` is page-aligned and within this mapping, `additional_pages` is less
-    /// than `usize::MAX`, and `page_request` does not hold an active request.
+    /// than `usize::MAX`, and `page_request` does not hold an active request. `self.aspace()` is a
+    /// user or guest-physical aspace.
     #[cold]
     #[inline(never)]
     unsafe fn page_fault_physical(
@@ -3318,7 +3353,8 @@ impl VmMapping {
         //
         // SAFETY: `phys` is this mapping's object, and this mapping has no other
         // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
-        // less than `usize::MAX`, and `phys` is not paged.
+        // less than `usize::MAX`, and `phys` is not paged. This mapping's aspace is a user or
+        // guest-physical aspace.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3339,7 +3375,7 @@ impl VmMapping {
     ///
     /// This mapping is alive and the object lock is not held. `va` is page-aligned and within this
     /// mapping, `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an
-    /// active request.
+    /// active request. `self.aspace()` is a user or guest-physical aspace.
     pub unsafe fn page_fault_locked(
         &self,
         token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -3355,7 +3391,8 @@ impl VmMapping {
         let object = unsafe { self.object_locked(token).as_deref().unwrap_unchecked() };
         // SAFETY: `object` is this mapping's object and the object lock is not held. `va` is
         // page-aligned and within this mapping, `additional_pages` is less than `usize::MAX`, and
-        // `page_request` does not hold an active request.
+        // `page_request` does not hold an active request. This mapping's aspace is a user or
+        // guest-physical aspace.
         unsafe { self.page_fault(va, pf_flags, additional_pages, object, page_request) }
     }
 
@@ -3370,7 +3407,7 @@ impl VmMapping {
     /// `object` is this mapping's object and this mapping has no other `CurrentlyFaulting`. `va` is
     /// page-aligned and within this mapping, and `additional_pages` is less than `usize::MAX`. If
     /// `object` is paged, `deferred` is `Some` and was made for it, and `page_request` does not
-    /// hold an active request.
+    /// hold an active request. `self.aspace()` is a user or guest-physical aspace.
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     unsafe fn page_fault_locked_object<T: PageFaultObject>(
@@ -3650,8 +3687,10 @@ impl VmMapping {
             (status, coalescer.total_mapped() as u32)
         };
         // SAFETY: `vmo_offset` and `currently_faulting_len` are page aligned, the range is in the
-        // range of the VMO that this mapping maps, this mapping has no other `CurrentlyFaulting`,
-        // and the pages that map it may be unmapped until this returns.
+        // range of the VMO that this mapping maps, and this mapping has no other
+        // `CurrentlyFaulting`. `self.aspace()` is a user or guest-physical aspace, and until this
+        // returns nothing relies on the pages that map the range, or on the rest of any large page
+        // they partly cover, staying mapped, and no Rust reference into that memory is live.
         unsafe { CurrentlyFaulting::scoped(self, token, vmo_offset, currently_faulting_len, fault) }
     }
 
@@ -3921,8 +3960,10 @@ impl<'a> CurrentlyFaulting<'a> {
     /// # Safety
     ///
     /// `object_offset` and `len` are page aligned, `[object_offset, object_offset + len)` is in the
-    /// range of the VMO that `mapping` maps, `mapping` has no other `CurrentlyFaulting`, and the
-    /// pages that map the range in `mapping` may be unmapped until this returns.
+    /// range of the VMO that `mapping` maps, `mapping` has no other `CurrentlyFaulting`, and until
+    /// this returns nothing may access the pages that map the range in `mapping`, or the rest of
+    /// any large page they partly cover, in a way that relies on them staying mapped, and no Rust
+    /// reference into that memory may be live.
     unsafe fn scoped<'t, R>(
         mapping: &'a VmMapping,
         token: &mut LockToken<'t, VmObjectLockClass>,
@@ -3949,7 +3990,9 @@ impl<'a> CurrentlyFaulting<'a> {
         if currently_faulting.state.get() == CurrentlyFaultingState::UnmapSkipped {
             // SAFETY: `object_offset` and `len` are page aligned,
             // `[object_offset, object_offset + len)` is in the range of the VMO that `mapping`
-            // maps, and the pages that map that range in `mapping` may be unmapped until now.
+            // maps, and nothing relies on the pages that map that range in `mapping`, or on the
+            // rest of any large page they partly cover, staying mapped, and no Rust reference into
+            // that memory is live.
             unsafe { currently_faulting.unmap_skipped(token) };
         }
         // SAFETY: `faulting` is `None`.
@@ -3980,7 +4023,9 @@ impl<'a> CurrentlyFaulting<'a> {
     ///
     /// `self.object_offset` and `self.len` are page aligned,
     /// `[self.object_offset, self.object_offset + self.len)` is in the range of the VMO that
-    /// `self.mapping` maps, and the pages that map that range in `self.mapping` may be unmapped.
+    /// `self.mapping` maps, and nothing may access the pages that map that range in
+    /// `self.mapping`, or the rest of any large page they partly cover, in a way that relies on
+    /// them staying mapped, and no Rust reference into that memory may be live.
     #[cold]
     #[inline(never)]
     unsafe fn unmap_skipped(&self, token: &LockToken<'_, VmObjectLockClass>) {
@@ -3988,8 +4033,10 @@ impl<'a> CurrentlyFaulting<'a> {
             self.mapping.object_range_to_vaddr_range(token, self.object_offset, self.len).unwrap();
         assert!(new_len == self.len);
         let aspace = self.mapping.aspace();
-        // SAFETY: `[base, base + new_len)` maps the range of the VMO given to `scoped`, whose pages
-        // may be unmapped.
+        // SAFETY: `[base, base + new_len)` maps the range of the VMO given to `scoped` in
+        // `self.mapping` and lies within `aspace`, nothing relies on it, or on the rest of any
+        // large page it partly covers, staying mapped, and no Rust reference into that memory is
+        // live.
         let status = unsafe {
             aspace.arch_aspace().unmap(
                 base.0,
@@ -4312,9 +4359,9 @@ pub extern "C" fn rust_vm_mapping_map_range(
 /// # Safety
 ///
 /// `object` is the mapping's object, or was until the mapping's object was reset, stays alive for
-/// the duration of the call, and its lock is not held. `va` is page-aligned and within the
-/// mapping, `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an
-/// active request.
+/// the duration of the call, and its lock is not held. `va` is page-aligned and within the mapping,
+/// `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
+/// request. `this.aspace()` is a user or guest-physical aspace.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_page_fault(
     this: &VmMapping,
@@ -4326,9 +4373,9 @@ pub unsafe extern "C" fn rust_vm_mapping_page_fault(
     out_mapped: &mut MaybeUninit<u32>,
 ) -> zx_status_t {
     // SAFETY: `object` is the mapping's object, or was until the mapping's object was reset, and
-    // the object lock is not held. `va` is page-aligned and within the mapping,
-    // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
-    // request.
+    // the object lock is not held. `va` is page-aligned and within the mapping, `additional_pages`
+    // is less than `usize::MAX`, and `page_request` does not hold an active request. The mapping's
+    // aspace is a user or guest-physical aspace.
     let (status, mapped) =
         unsafe { this.page_fault(VAddr(va), pf_flags, additional_pages, object, page_request) };
     out_mapped.write(mapped);
@@ -4339,7 +4386,7 @@ pub unsafe extern "C" fn rust_vm_mapping_page_fault(
 ///
 /// The aspace lock is held and the object lock is not held. The mapping is alive, `va` is
 /// page-aligned and within it, `additional_pages` is less than `usize::MAX`, and `page_request`
-/// does not hold an active request.
+/// does not hold an active request. The mapping's aspace is a user or guest-physical aspace.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_page_fault_locked(
     this: &VmMapping,
@@ -4351,9 +4398,9 @@ pub unsafe extern "C" fn rust_vm_mapping_page_fault_locked(
 ) -> zx_status_t {
     // SAFETY: The aspace lock is held.
     let mut token = unsafe { LockToken::new() };
-    // SAFETY: The mapping is alive and the object lock is not held. `va` is page-aligned and
-    // within it, `additional_pages` is less than `usize::MAX`, and `page_request` does not hold
-    // an active request.
+    // SAFETY: The mapping is alive and the object lock is not held. `va` is page-aligned and within
+    // it, `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
+    // request. The mapping's aspace is a user or guest-physical aspace.
     let (status, mapped) = unsafe {
         this.page_fault_locked(&mut token, VAddr(va), pf_flags, additional_pages, page_request)
     };
@@ -4364,8 +4411,9 @@ pub unsafe extern "C" fn rust_vm_mapping_page_fault_locked(
 /// # Safety
 ///
 /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within `this`
-/// and may have its permissions changed and be unmapped, and `new_arch_mmu_flags` has no cache
-/// flags and is valid for `this`.
+/// and may have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is valid
+/// for `this`. Nothing may access that range, or the rest of any large page it partly covers, in a
+/// way that relies on it staying mapped, and no Rust reference into that memory may be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_debug_protect(
     this: &VmMapping,
@@ -4374,17 +4422,21 @@ pub unsafe extern "C" fn rust_vm_mapping_debug_protect(
     new_arch_mmu_flags: ArchMmuFlags,
 ) -> zx_status_t {
     // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is
-    // within `this` and may have its permissions changed and be unmapped, and
-    // `new_arch_mmu_flags` has no cache flags and is valid for `this`.
+    // within `this` and may have its permissions changed, and `new_arch_mmu_flags` has no cache
+    // flags and is valid for `this`. Nothing relies on that range, or on the rest of any large page
+    // it partly covers, staying mapped, and no Rust reference into that memory is live.
     Status::result_into_raw(unsafe { this.debug_protect(base, size, new_arch_mmu_flags) })
 }
 
 /// # Safety
 ///
 /// The object lock is held, `this` is in its VMO's mapping list, `offset` and `len` are page
-/// aligned, and the pages that map `[offset, offset + len)` of the VMO in `this` may be unmapped.
-/// If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any mappings of that range only map
-/// the shared zero page.
+/// aligned, and nothing may access the pages that map `[offset, offset + len)` of the VMO in
+/// `this`, or the rest of any large page they partly cover, in a way that relies on them staying
+/// mapped, and no Rust reference into that memory may be live. If
+/// `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any mappings of that range only map the
+/// shared zero page. If `UnmapOptions::HARVEST` is set in `options`, any pages mapped in that range
+/// are valid PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_aspace_unmap_locked_object(
     this: &VmMapping,
@@ -4394,10 +4446,13 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_unmap_locked_object(
 ) {
     // SAFETY: The object lock is held by the caller.
     let token = unsafe { LockToken::new() };
-    // SAFETY: `this` is in its VMO's mapping list, `offset` and `len` are page aligned, and the
-    // pages that map `[offset, offset + len)` of the VMO in `this` may be unmapped. If
-    // `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any mappings of that range only map
-    // the shared zero page.
+    // SAFETY: `this` is in its VMO's mapping list, `offset` and `len` are page aligned, and
+    // nothing relies on the pages that map `[offset, offset + len)` of the VMO in `this`, or on
+    // the rest of any large page they partly cover, staying mapped, and no Rust reference into
+    // that memory is live. If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options`, any
+    // mappings of that range only map the shared zero page. If `UnmapOptions::HARVEST` is set in
+    // `options`, any pages mapped in that range are valid PMM-managed `VmPage`s eligible for
+    // `PageQueues::mark_accessed`.
     unsafe { this.aspace_unmap_locked_object(&token, offset, len, options) };
 }
 
@@ -4405,7 +4460,9 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_unmap_locked_object(
 ///
 /// The object lock is held, `this` is in its VMO's mapping list, `offset` and `len` are page
 /// aligned, and the pages that map `[offset, offset + len)` of the VMO in `this` may have write
-/// permission removed, and may be unmapped.
+/// permission removed. Nothing may access those pages, or the rest of any large page they partly
+/// cover, in a way that relies on them staying mapped, and no Rust reference into that memory may
+/// be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_aspace_remove_write_locked_object(
     this: &VmMapping,
@@ -4416,7 +4473,8 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_remove_write_locked_object(
     let token = unsafe { LockToken::new() };
     // SAFETY: `this` is in its VMO's mapping list, `offset` and `len` are page aligned, and the
     // pages that map `[offset, offset + len)` of the VMO in `this` may have write permission
-    // removed, and may be unmapped.
+    // removed. Nothing relies on those pages, or on the rest of any large page they partly cover,
+    // staying mapped, and no Rust reference into that memory is live.
     unsafe { this.aspace_remove_write_locked_object(&token, offset, len) };
 }
 
@@ -4438,16 +4496,20 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_debug_unpin_locked_object(
 ///
 /// `this` points to a live `VmMapping`. The region lock, the aspace lock, and the object lock are
 /// not held, and the children of the parent are not being iterated. `size` is not zero, `base` and
-/// `size` are page aligned, and `[base, base + size)` is a strict subrange of
-/// `[this.base(), this.base() + this.size())` that may be unmapped.
+/// `size` are page aligned, `[base, base + size)` is a strict subrange of
+/// `[this.base(), this.base() + this.size())`, and nothing may access that range, or the rest of
+/// any large page it partly covers, in a way that relies on it staying mapped, and no Rust
+/// reference into that memory may be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_debug_unmap(
     this: &VmMapping,
     base: usize,
     size: usize,
 ) -> zx_status_t {
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, and `[base, base + size)` is
-    // a strict subrange of `[this.base(), this.base() + this.size())` that may be unmapped.
+    // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is a
+    // strict subrange of `[this.base(), this.base() + this.size())`, and nothing relies on that
+    // range, or on the rest of any large page it partly covers, staying mapped, and no Rust
+    // reference into that memory is live.
     Status::result_into_raw(unsafe { this.debug_unmap(base, size) })
 }
 

@@ -631,8 +631,10 @@ impl VirtualAlloc {
         }
         // As this is the kernel aspace we cannot tolerate enlarging the operation, as other CPUs
         // may be accessing the nearby portions and we cannot trigger faults.
-        // SAFETY: The virtual range `[vaddr, vaddr + pages * page::SIZE)` is owned by this
-        // `VirtualAlloc` and is being freed.
+        // SAFETY: `[vaddr, vaddr + pages * page::SIZE)` lies within the kernel aspace, nothing
+        // relies on it staying mapped, and no Rust reference into it is live. `enlarge` is
+        // `ARCH_UNMAP_OPTION_NONE`. Unless `unmap_only_enlarge_on_oom()` is true,
+        // `can_attempt_contiguous_mappings()` is false and the range partly covers no large page.
         let status = unsafe {
             VmAspace::kernel_aspace().arch_aspace().unmap(vaddr, pages, ARCH_UNMAP_OPTION_NONE)
         };
@@ -654,8 +656,11 @@ impl VirtualAlloc {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 if self.mapped_count > 0 {
-                    // SAFETY: The virtual range `[vaddr, vaddr + mapped_count * page::SIZE)` was
-                    // mapped by this call and is being unmapped on failure.
+                    // SAFETY: `[vaddr, vaddr + mapped_count * page::SIZE)` lies within the kernel
+                    // aspace, nothing relies on it staying mapped, and no Rust reference into it
+                    // is live. `enlarge` is `ARCH_UNMAP_OPTION_NONE`. Unless
+                    // `unmap_only_enlarge_on_oom()` is true, `can_attempt_contiguous_mappings()`
+                    // is false and the range partly covers no large page.
                     let status = unsafe {
                         VmAspace::kernel_aspace().arch_aspace().unmap(
                             self.vaddr,
@@ -788,6 +793,10 @@ impl VirtualAlloc {
     /// Returns whether or not the allocator will attempt to optimize large allocations with
     /// contiguous allocations and mappings that can get promoted to large pages. It does not
     /// guarantee that it will succeed at doing this though.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If this returns false, this allocator maps only base pages.
     pub fn can_attempt_contiguous_mappings(&self) -> bool {
         // Ideally we would like to create the chance of using large pages with aligned allocations
         // and `map_contiguous`, but we can only do this if we can later safely unmap without
@@ -1253,7 +1262,9 @@ mod tests {
         expect_true!(range_empty(vaddr, 240));
 
         // Once we unmap our page we should successfully allocate the original mapping.
-        // SAFETY: `vaddr + 240 * page::SIZE` was mapped above.
+        // SAFETY: The page at `vaddr + 240 * page::SIZE` lies within the kernel aspace, nothing
+        // relies on it staying mapped, and no Rust reference into it is live. It was mapped above
+        // as a single base page and partly covers no large page.
         expect_ok!(unsafe {
             VmAspace::kernel_aspace().arch_aspace().unmap(
                 vaddr + 240 * page::SIZE,

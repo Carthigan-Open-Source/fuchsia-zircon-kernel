@@ -836,8 +836,10 @@ mod mmu_tests {
                 let _ = thread::sleep_relative(DurationMono::from_millis(50));
 
                 // Unmap a single page.
-                // SAFETY: Unmapping the single page at `target_offset` that the worker thread skips
-                // (`state.current_offset == i`), within a dynamic kernel test mapping.
+                // SAFETY: The page at `va + target_offset` lies within the kernel aspace, nothing
+                // relies on it staying mapped, and no Rust reference into it is live. `enlarge` is
+                // `ARCH_UNMAP_OPTION_NONE` and `unmap_only_enlarge_on_oom()` is true, so the rest
+                // of the large page it partly covers may stay in use.
                 let status = unsafe {
                     kaspace.arch_aspace().unmap(va + target_offset, 1, ARCH_UNMAP_OPTION_NONE)
                 };

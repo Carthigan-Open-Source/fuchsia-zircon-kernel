@@ -201,9 +201,10 @@ impl UserMemory {
         assert!(is_aligned(offset));
         assert!((flags & ARCH_MMU_FLAG_CACHE_MASK) == 0);
         // SAFETY: The size is not zero, the base and size are page aligned, the range is within the
-        // mapping, which is in a user aspace, so it may have its permissions changed and be
-        // unmapped, and the flags have no cache flags and are valid for the mapping, which may map
-        // with any permissions.
+        // mapping, which is in a user aspace, so it may have its permissions changed, nothing
+        // relies on it, or on the rest of any large page it partly covers, staying mapped, and no
+        // Rust reference into that memory is live, and the flags have no cache flags and are valid
+        // for the mapping, which may map with any permissions.
         unsafe {
             self.mapping.debug_protect(
                 self.mapping.base().0 + offset,
