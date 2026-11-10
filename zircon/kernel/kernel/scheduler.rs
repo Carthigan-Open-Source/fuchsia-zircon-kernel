@@ -732,6 +732,35 @@ pub fn fair_placement_affinity() -> boot_options::FairPlacementAffinity {
 /// a tenth of a CPU (0.1 in Q31).
 const PLACEMENT_UNKNOWN_DEMAND_FLOOR: SchedUtilization = SchedUtilization::from_raw(214_748_365);
 
+/// Under the `queue-time` placement policy, a candidate whose estimated queue time (the scaled
+/// sum of the expected runtimes of its runnable fair threads) is at or below this value is
+/// unloaded enough to stop the search: it approximates the cost of an intra-cluster migration
+/// for a thread with warm caches on its last CPU.
+const INTRA_CLUSTER_THRESHOLD: SchedDuration = sched_us(25);
+
+/// Under the `queue-time` placement policy, a fair thread crosses clusters (in placement and in
+/// work stealing) only when the CPU it would otherwise stay on has more than this much estimated
+/// queue time: a few times the cost of refilling a core's private caches on current
+/// heterogeneous SoCs. The 2 ms this once was let a thread woken in a small cluster wait most of
+/// a frame before an idle larger core would take it.
+const INTER_CLUSTER_THRESHOLD: SchedDuration = sched_us(250);
+
+/// Estimated queue time of a CPU: its exported fair utilization (the runtime estimates of its
+/// runnable fair threads over the default fair period) turned back into wall time at the CPU's
+/// current processing rate. Lock-free: both inputs are exported shadows.
+fn queue_time_from_load(
+    fair_utilization: SchedUtilization,
+    processing_rate: SchedProcessingRate,
+) -> SchedDuration {
+    // `util` and `rate` share the same fixed-point scale, so the scale cancels in the quotient.
+    // Clamp the utilization (Q31, so 2^39 is 256 CPUs' worth) to keep the product in i64; the
+    // kernel has no 128-bit division.
+    const UTIL_LIMIT: i64 = 1 << 39;
+    let util = fair_utilization.raw_value().clamp(0, UTIL_LIMIT);
+    let rate = processing_rate.raw_value().max(1);
+    SchedDuration::from_raw(util * K_DEFAULT_FAIR_PERIOD.raw_value() / rate)
+}
+
 /// Returns true if fair threads that saturate a CPU's capacity are periodically re-placed
 /// on CPUs with a higher maximum processing rate. Requires variable demand placement.
 #[inline]
@@ -11169,12 +11198,20 @@ struct ThreadDemand {
     /// running it immediately, on par with an idle CPU. Latched once per placement from the
     /// boot option so that every candidate is evaluated consistently.
     deadline_wake_affinity: bool,
+    /// The fair placement affinity policy, latched once per placement (see
+    /// `fair_placement_affinity`).
+    fair_placement_affinity: boot_options::FairPlacementAffinity,
     /// The CPU to start the search from instead of the last CPU, if any: the target a pending
     /// demand-driven migration was aiming for.
     preferred_cpu: CpuNum,
     /// Time until which the woken thread's variable demand may still be reserved on its last
     /// CPU, or `SchedTime::min()` if it cannot be. See `variable_demand_reservation_enabled`.
+    /// Latched whenever reservations are enabled, whether or not variable demand placement is.
     woken_thread_variable_reserved_until: SchedTime,
+    /// The variable demand `Scheduler::remove` reserved for the woken thread on its last CPU,
+    /// or zero. Valid with `woken_thread_variable_reserved_until`; unlike
+    /// `woken_thread_variable_utilization` it does not depend on variable demand placement.
+    woken_thread_variable_reservation: SchedUtilization,
 }
 
 impl ThreadDemand {
@@ -11232,6 +11269,7 @@ impl ThreadDemand {
         let woken_thread_reserved_utilization = woken_state.deadline_reservation_utilization;
         let variable_demand_enabled = variable_demand_placement_enabled();
         let deadline_wake_affinity = deadline_wake_affinity_enabled();
+        let fair_placement_affinity = fair_placement_affinity();
         let mut preferred_cpu = INVALID_CPU;
         let woken_thread_weight = if woken_state.effective_profile.is_fair() {
             woken_state.effective_profile.weight
@@ -11249,16 +11287,23 @@ impl ThreadDemand {
         let woken_thread_last_cluster =
             unsafe { (*(*cpp_scheduler_get(affinity_cpu)).state.get()).cluster };
         // A reservation of the woken thread's demand on its last CPU, if `Scheduler::remove`
-        // made one when it blocked (a thread that left its CPU ready has none).
-        let woken_thread_variable_reserved_until = if variable_demand_enabled
-            && woken_state.effective_profile.is_fair()
-            && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
-            && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
-        {
-            woken_state.variable_reservation_until
-        } else {
-            SchedTime::min()
-        };
+        // made one when it blocked (a thread that left its CPU ready has none). `remove`
+        // reserves whenever reservations are enabled, so the reservation is latched on that
+        // condition and not on variable demand placement, which the `queue-time` placement
+        // policy does not need.
+        let (woken_thread_variable_reserved_until, woken_thread_variable_reservation) =
+            if (variable_demand_enabled || variable_demand_reservation_enabled())
+                && woken_state.effective_profile.is_fair()
+                && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
+                && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
+            {
+                (
+                    woken_state.variable_reservation_until,
+                    Self::variable_utilization(woken_state.expected_runtime_ns, true),
+                )
+            } else {
+                (SchedTime::min(), SchedUtilization::from_raw(0))
+            };
         let (woken_utilization, woken_variable_utilization) = if woken_state
             .effective_profile
             .is_deadline()
@@ -11319,8 +11364,10 @@ impl ThreadDemand {
                 is_fair: woken_state.effective_profile.is_fair(),
                 variable_demand_enabled,
                 deadline_wake_affinity,
+                fair_placement_affinity,
                 preferred_cpu,
                 woken_thread_variable_reserved_until,
+                woken_thread_variable_reservation,
             };
             local_ktrace_instant!(
                 QUEUE,
@@ -11407,8 +11454,10 @@ impl ThreadDemand {
             is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
             variable_demand_enabled,
             deadline_wake_affinity,
+            fair_placement_affinity,
             preferred_cpu,
             woken_thread_variable_reserved_until,
+            woken_thread_variable_reservation,
         };
         local_ktrace_instant!(
             QUEUE,
@@ -11584,6 +11633,12 @@ struct CandidatePlacement {
     is_idle: bool,
     /// True if the candidate is in the woken thread's last cluster.
     is_last_cluster: bool,
+    /// Estimated queue time of the candidate's runnable fair threads at its current processing
+    /// rate, less the woken thread's own reservation on its last CPU and, when variable demand
+    /// placement is enabled, the current thread's share on a synchronous wakeup. Zero for an
+    /// idle candidate and for a deadline wakeup. Used by the `queue-time` placement affinity
+    /// policy; see `queue_time_from_load`.
+    queue_time_ns: SchedDuration,
     /// For a fair thread, true if the candidate is idle or its projected fair headroom covers
     /// the thread's demand (at least `PLACEMENT_UNKNOWN_DEMAND_FLOOR`), i.e. the thread would get
     /// what it needs there without waiting out a busier CPU's work. Used by the `headroom`
@@ -11625,6 +11680,7 @@ impl CandidatePlacement {
             cluster: 0,
             is_idle: false,
             is_last_cluster: false,
+            queue_time_ns: SchedDuration::from_raw(0),
             is_available: false,
             processing_rate: SchedProcessingRate::from_raw(0),
             max_processing_rate: SchedProcessingRate::from_raw(0),
@@ -11658,18 +11714,39 @@ impl CandidatePlacement {
         // the estimated variable/fair bandwidth demand of its threads. For a synchronous
         // wakeup the current thread's share of its own CPU's load is excluded, since it is
         // about to block (see `ThreadDemand::candidate_load`).
-        let cpu_fair_utilization = if demand.variable_demand_enabled {
-            load.fair_utilization
-        } else {
-            SchedUtilization::from_raw(0)
-        };
-        let (cpu_deadline_utilization, cpu_fair_utilization, cpu_fair_weight_total) = demand
+        let (cpu_deadline_utilization, measured_fair_utilization, cpu_fair_weight_total) = demand
             .candidate_load(
                 cpu_num,
                 load.deadline_utilization,
-                cpu_fair_utilization,
+                load.fair_utilization,
                 load.fair_weight_total,
             );
+        let cpu_fair_utilization = if demand.variable_demand_enabled {
+            measured_fair_utilization
+        } else {
+            SchedUtilization::from_raw(0)
+        };
+        // The candidate's measured fair load orders candidates under the `queue-time` policy
+        // whether or not variable demand takes part in the projections below. An idle CPU has
+        // no queue time even if blocked threads' reservations are still counted in its load,
+        // and a deadline thread does not queue behind fair work. The woken thread's own
+        // reservation on its last CPU is not queue time it would wait behind and is taken out
+        // (the current thread's share is taken out by `candidate_load` only when variable
+        // demand placement latched it).
+        let queue_time_ns = if !demand.is_fair || is_idle {
+            SchedDuration::from_raw(0)
+        } else {
+            let fair_utilization =
+                if demand.variable_demand_reserved_on(cpu_num, power_level_control_enabled, now) {
+                    core::cmp::max(
+                        measured_fair_utilization - demand.woken_thread_variable_reservation,
+                        SchedUtilization::from_raw(0),
+                    )
+                } else {
+                    measured_fair_utilization
+                };
+            queue_time_from_load(fair_utilization, load.processing_rate)
+        };
         // The competing deadline load on the candidate: where the woken thread's own
         // reservation is still present on its last CPU it is part of
         // `cpu_deadline_utilization` and is taken out, so that the thread's demand is then
@@ -11755,6 +11832,7 @@ impl CandidatePlacement {
             cluster,
             is_idle,
             is_last_cluster: cluster == demand.woken_thread_last_cluster,
+            queue_time_ns,
             is_available: fair_candidate_available(is_idle, fair_headroom, demand),
             processing_rate: load.processing_rate,
             max_processing_rate: load.max_processing_rate,
@@ -11956,6 +12034,15 @@ impl CandidatePlacement {
     /// Returns true if the load balancing objectives and constraints are
     /// sufficiently met that candidate selection can stop on this candidate.
     fn is_sufficient(&self, demand: &ThreadDemand) -> bool {
+        self.is_sufficient_with_policy(demand, demand.fair_placement_affinity)
+    }
+
+    /// `is_sufficient` under an explicit fair placement affinity `policy`.
+    fn is_sufficient_with_policy(
+        &self,
+        demand: &ThreadDemand,
+        policy: boot_options::FairPlacementAffinity,
+    ) -> bool {
         let fits = self.deficit(demand) == SchedUtilization::from_raw(0);
 
         // Bypass the remaining conditions for synchronous wakeups. For normal wakeups, the
@@ -11977,7 +12064,15 @@ impl CandidatePlacement {
         // threshold to terminate the search if the estimated power cost is
         // acceptably low.
         if demand.is_fair {
-            fits && self.is_idle && self.is_last_cluster
+            match policy {
+                // An unloaded CPU is good enough wherever it is: the search order visits the
+                // last CPU and its cluster first, so the first candidate under the threshold is
+                // the nearest one.
+                boot_options::FairPlacementAffinity::QueueTime => {
+                    fits && self.queue_time_ns <= INTRA_CLUSTER_THRESHOLD
+                }
+                _ => fits && self.is_idle && self.is_last_cluster,
+            }
         } else {
             fits && self.runs_at_once(demand) && self.estimated_power_delta_nw == 0
         }
@@ -11988,11 +12083,14 @@ impl CandidatePlacement {
     /// - `cluster`: last cluster, then idle. A busy CPU in the last cluster beats an idle CPU
     ///   elsewhere, which keeps cache affinity but leaves a thread whose demand is not yet
     ///   known behind other work in a small cluster.
-    /// - `idle` (default): idle, then last cluster. Any idle CPU beats a busy CPU in the last
+    /// - `idle`: idle, then last cluster. Any idle CPU beats a busy CPU in the last
     ///   cluster, including an idle CPU of a slower class.
     /// - `headroom`: available (idle, or projected headroom covers the demand), then last
     ///   cluster, then idle. Keeps light threads in their cluster, but on a heterogeneous device
     ///   it kept too many waking threads behind busy CPUs (see the boot option).
+    /// - `queue-time` (default): not a tuple; see `is_better_than_with_policy`, which orders by
+    ///   estimated queue time within a cluster and leaves the last cluster only above
+    ///   `INTER_CLUSTER_THRESHOLD`.
     fn fair_affinity_criteria(
         &self,
         policy: boot_options::FairPlacementAffinity,
@@ -12007,12 +12105,17 @@ impl CandidatePlacement {
             boot_options::FairPlacementAffinity::Headroom => {
                 (!self.is_available, !self.is_last_cluster, !self.is_idle)
             }
+            // Unreachable for the comparison (handled before the tuple); order by idle for the
+            // trace key and any future caller.
+            boot_options::FairPlacementAffinity::QueueTime => {
+                (!self.is_idle, !self.is_last_cluster, false)
+            }
         }
     }
 
     /// Returns true if this candidate is a better alternative than the current target.
     fn is_better_than(&self, current_target: &Self, demand: &ThreadDemand) -> bool {
-        self.is_better_than_with_policy(current_target, demand, fair_placement_affinity())
+        self.is_better_than_with_policy(current_target, demand, demand.fair_placement_affinity)
     }
 
     /// `is_better_than` under an explicit fair placement affinity `policy`.
@@ -12052,6 +12155,23 @@ impl CandidatePlacement {
         }
 
         if demand.is_fair {
+            if policy == boot_options::FairPlacementAffinity::QueueTime {
+                // A CPU in the thread's last cluster with at most `INTER_CLUSTER_THRESHOLD`
+                // queued beats any other CPU: cache affinity is kept unless the whole cluster
+                // is loaded. Otherwise the least estimated queue time wins (an idle CPU has
+                // none), the last cluster breaking ties, then the least deadline load. The key
+                // is a strict weak ordering whichever cluster the search started in.
+                let key = |c: &Self| {
+                    (
+                        !(c.is_last_cluster && c.queue_time_ns <= INTER_CLUSTER_THRESHOLD),
+                        c.queue_time_ns,
+                        !c.is_last_cluster,
+                        c.deadline_utilization,
+                    )
+                };
+                return key(self) < key(current_target);
+            }
+
             // Among candidates that serve the thread about equally well, weigh the last
             // cluster (cache affinity) against CPUs that are available now according to the
             // placement affinity policy (see `fair_affinity_criteria`), then prefer the lowest
@@ -12572,6 +12692,8 @@ impl Scheduler {
             unsafe { core::slice::from_raw_parts(entries_ptr, count) }
         };
 
+        let queue_time_policy =
+            fair_placement_affinity() == boot_options::FairPlacementAffinity::QueueTime;
         for entry in entries {
             if entry.cpu != current_cpu && (active_cpu_mask & cpu_num_to_mask(entry.cpu)) != 0 {
                 // SAFETY: `entry.cpu` is a valid CPU number.
@@ -12579,6 +12701,37 @@ impl Scheduler {
 
                 // SAFETY: `cluster` is immutable after init.
                 let same_cluster = unsafe { (*self.state.get()).cluster } == entry.cluster;
+
+                // Under the `queue-time` policy, only steal fair threads across clusters from a
+                // CPU that has more than `INTER_CLUSTER_THRESHOLD` of estimated queue time; a
+                // lightly loaded cluster keeps its threads' cache affinity. Deadline threads are
+                // not affected: a CPU with deadline load is still visited for them, and only the
+                // fair queue is left alone.
+                let mut allow_fair_steal = true;
+                if !same_cluster && queue_time_policy {
+                    // SAFETY: `scheduler` is valid, and the `exported_*` fields are atomic
+                    // shadows readable without its `queue_lock_`.
+                    let (source_queue_time, source_deadline_utilization) = unsafe {
+                        let state = (*scheduler).state.get();
+                        (
+                            queue_time_from_load(
+                                SchedUtilization::from_raw(
+                                    (*state).exported_fair_utilization.load(),
+                                ),
+                                SchedProcessingRate::from_raw(
+                                    (*state).exported_processing_rate.load(),
+                                ),
+                            ),
+                            (*state).exported_deadline_utilization.load(),
+                        )
+                    };
+                    if source_queue_time <= INTER_CLUSTER_THRESHOLD {
+                        if source_deadline_utilization == 0 {
+                            continue;
+                        }
+                        allow_fair_steal = false;
+                    }
+                }
 
                 // SAFETY: `scheduler` is valid, interrupts are disabled, and no `queue_lock_` is held.
                 let _guard = unsafe { QueueLockGuard::acquire(scheduler) };
@@ -12735,6 +12888,30 @@ impl Scheduler {
                         && !unsafe { cpp_thread_has_migrate_fn(thread) }
                 };
 
+                // Attempt to find a critical deadline thread that can run on this CPU.
+                // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
+                if let Some(res) = steal_from_queue(
+                    unsafe { (*scheduler).critical_deadline_queue_mut() },
+                    false,
+                    &deadline_predicate,
+                ) {
+                    return res;
+                }
+
+                // Attempt to find a deadline thread that can run on this CPU.
+                // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
+                if let Some(res) = steal_from_queue(
+                    unsafe { (*scheduler).deadline_queue_mut() },
+                    false,
+                    &deadline_predicate,
+                ) {
+                    return res;
+                }
+
+                // Attempt to find a fair thread that can run on this CPU.
+                if !allow_fair_steal {
+                    continue;
+                }
                 // Returns true if the given thread in the run queue meets the criteria to
                 // run on this CPU (see `should_steal_fair`). When variable demand placement is
                 // enabled, a fair thread whose estimated demand exceeds what this CPU can supply
@@ -12803,27 +12980,6 @@ impl Scheduler {
                         && !unsafe { cpp_thread_has_migrate_fn(thread) }
                 };
 
-                // Attempt to find a critical deadline thread that can run on this CPU.
-                // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
-                if let Some(res) = steal_from_queue(
-                    unsafe { (*scheduler).critical_deadline_queue_mut() },
-                    false,
-                    &deadline_predicate,
-                ) {
-                    return res;
-                }
-
-                // Attempt to find a deadline thread that can run on this CPU.
-                // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
-                if let Some(res) = steal_from_queue(
-                    unsafe { (*scheduler).deadline_queue_mut() },
-                    false,
-                    &deadline_predicate,
-                ) {
-                    return res;
-                }
-
-                // Attempt to find a fair thread that can run on this CPU.
                 // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
                 if let Some(res) = steal_from_queue(
                     unsafe { (*scheduler).fair_run_queue_mut() },
@@ -15734,6 +15890,11 @@ mod tests {
     /// The time at which placement tests project candidates.
     const TEST_NOW: SchedTime = SchedTime::from_raw(100_000_000);
 
+    /// Placement tests below were written against the `idle` affinity ordering; pin it so the
+    /// default policy can change without rewriting them. `queue-time` has its own test.
+    const LEGACY_TEST_POLICY: boot_options::FairPlacementAffinity =
+        boot_options::FairPlacementAffinity::Idle;
+
     /// Weight of a default-priority fair thread, for the placement tests.
     fn unit_weight() -> SchedWeight {
         SchedWeight::from_raw(1 << 10)
@@ -15761,8 +15922,10 @@ mod tests {
             is_fair: true,
             variable_demand_enabled,
             deadline_wake_affinity: false,
+            fair_placement_affinity: LEGACY_TEST_POLICY,
             preferred_cpu: INVALID_CPU,
             woken_thread_variable_reserved_until: SchedTime::min(),
+            woken_thread_variable_reservation: SchedUtilization::from_raw(0),
         }
     }
 
@@ -15977,16 +16140,24 @@ mod tests {
         let big = candidate(&demand, 7, 2, true, ONE, 0, 0, none);
         unittest::expect_true!(little.deficit(&demand) > SchedUtilization::from_raw(0));
         unittest::expect_eq!(big.deficit(&demand).raw_value(), 0);
-        unittest::expect_true!(big.is_better_than(&little, &demand));
-        unittest::expect_false!(little.is_better_than(&big, &demand));
+        unittest::expect_true!(big.is_better_than_with_policy(
+            &little,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(little.is_better_than_with_policy(
+            &big,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // The little core is not sufficient to stop the search; the big core is not either,
         // since it is outside the thread's cluster and a closer fit might follow.
-        unittest::expect_false!(little.is_sufficient(&demand));
-        unittest::expect_false!(big.is_sufficient(&demand));
+        unittest::expect_false!(little.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_false!(big.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
         // An idle, fitting CPU in the thread's own cluster is.
         let home = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
-        unittest::expect_true!(home.is_sufficient(&demand));
+        unittest::expect_true!(home.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
 
         // A deadline thread at 0.6 on an otherwise idle big core leaves only 0.4: deficit 0.1,
         // which queue length would not see. A mid core (max 0.8) shared with one saturating
@@ -15998,12 +16169,20 @@ mod tests {
         let near = |a: i64, b: i64| (a - b).abs() <= 2; // integer division rounding
         unittest::expect_true!(near(big_with_deadline.deficit(&demand).raw_value(), ONE / 10));
         unittest::expect_true!(near(mid_shared.deficit(&demand).raw_value(), ONE / 10));
-        unittest::expect_true!(mid_idle.is_better_than(&big_with_deadline, &demand));
-        unittest::expect_true!(mid_idle.is_better_than(&mid_shared, &demand));
+        unittest::expect_true!(mid_idle.is_better_than_with_policy(
+            &big_with_deadline,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(mid_idle.is_better_than_with_policy(
+            &mid_shared,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Between two candidates that fit equally, the affinity policy decides: under
-        // `headroom` the thread's own (busy but available) cluster wins; under the default
-        // `idle` the idle mid core wins. An idle home CPU beats a busy one under every policy.
+        // `headroom` the thread's own (busy but available) cluster wins; under `idle` the idle
+        // mid core wins. An idle home CPU beats a busy one under every policy.
         let home_busy = candidate(&demand, 1, 0, false, ONE, 0, ONE / 10, w);
         unittest::expect_true!(home_busy.is_better_than_with_policy(
             &mid_idle,
@@ -16015,7 +16194,11 @@ mod tests {
             &demand,
             boot_options::FairPlacementAffinity::Idle
         ));
-        unittest::expect_true!(home.is_better_than(&home_busy, &demand));
+        unittest::expect_true!(home.is_better_than_with_policy(
+            &home_busy,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // For a light thread whose deficit is zero everywhere, power delta precedes headroom so an
         // active energy model still chooses an idle little core over an idle big core, while equal
@@ -16026,7 +16209,11 @@ mod tests {
         idle_little.estimated_power_delta_nw = 100;
         let mut idle_big = candidate(&light, 7, 3, true, ONE, 0, 0, none);
         idle_big.estimated_power_delta_nw = 500;
-        unittest::expect_true!(idle_little.is_better_than(&idle_big, &light));
+        unittest::expect_true!(idle_little.is_better_than_with_policy(
+            &idle_big,
+            &light,
+            LEGACY_TEST_POLICY
+        ));
 
         let w2 = SchedWeight::from_raw(2 * w.raw_value());
         let busy_one_co = candidate(&light, 2, 1, false, ONE * 8 / 10, 0, ONE / 10, w);
@@ -16035,7 +16222,11 @@ mod tests {
             busy_one_co.fair_headroom.raw_value(),
             busy_two_co.fair_headroom.raw_value()
         );
-        unittest::expect_true!(busy_one_co.is_better_than(&busy_two_co, &light));
+        unittest::expect_true!(busy_one_co.is_better_than_with_policy(
+            &busy_two_co,
+            &light,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies a deadline thread is never placed on a CPU short of its demand when one fits.
@@ -16056,13 +16247,25 @@ mod tests {
         short.estimated_power_delta_nw = 100;
         unittest::expect_eq!(fits.deficit(&demand).raw_value(), 0);
         unittest::expect_eq!(short.deficit(&demand).raw_value(), short_by);
-        unittest::expect_true!(fits.is_better_than(&short, &demand));
-        unittest::expect_false!(short.is_better_than(&fits, &demand));
+        unittest::expect_true!(fits.is_better_than_with_policy(
+            &short,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(short.is_better_than_with_policy(
+            &fits,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Between two CPUs that both admit it, the lower power cost still wins.
         let mut fits_cheap = candidate(&demand, 4, 1, true, ONE / 2, 0, 0, none);
         fits_cheap.estimated_power_delta_nw = 300;
-        unittest::expect_true!(fits_cheap.is_better_than(&fits, &demand));
+        unittest::expect_true!(fits_cheap.is_better_than_with_policy(
+            &fits,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // The same shortfall on a fair thread is within the noise margin, so power decides.
         let mut fair = fair_demand(ONE / 2, true);
@@ -16072,7 +16275,11 @@ mod tests {
         let mut fair_short = candidate(&fair, 0, 0, true, ONE / 2 - short_by, 0, 0, none);
         fair_short.estimated_power_delta_nw = 100;
         unittest::expect_true!(fair_short.deficit(&fair) <= PLACEMENT_DEFICIT_MARGIN);
-        unittest::expect_true!(fair_short.is_better_than(&fair_fits, &fair));
+        unittest::expect_true!(fair_short.is_better_than_with_policy(
+            &fair_fits,
+            &fair,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies a thread pending demand-driven migration is infeasible on its saturated CPU's class.
@@ -16105,13 +16312,25 @@ mod tests {
         let big_idle = candidate(&demand, 7, 2, true, ONE, 0, 0, none);
         unittest::expect_true!(little_idle.deficit(&demand) > SchedUtilization::from_raw(0));
         unittest::expect_eq!(big_idle.deficit(&demand).raw_value(), 0);
-        unittest::expect_true!(big_idle.is_better_than(&little_idle, &demand));
-        unittest::expect_false!(little_idle.is_better_than(&big_idle, &demand));
+        unittest::expect_true!(big_idle.is_better_than_with_policy(
+            &little_idle,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(little_idle.is_better_than_with_policy(
+            &big_idle,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // A big core shared with one saturating thread gives half of it, 0.5: still enough.
         let big_shared = candidate(&demand, 7, 2, false, ONE, 0, ONE, unit_weight());
         unittest::expect_eq!(big_shared.deficit(&demand).raw_value(), 0);
-        unittest::expect_true!(big_shared.is_better_than(&little_idle, &demand));
+        unittest::expect_true!(big_shared.is_better_than_with_policy(
+            &little_idle,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies a reserved variable demand is not counted again on the thread's last CPU.
@@ -16167,7 +16386,7 @@ mod tests {
     /// Verifies how each fair placement affinity policy weighs the last cluster against availability.
     #[test]
     fn test_candidate_placement_fair_affinity_policy() {
-        use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle};
+        use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
         let w = unit_weight();
         let w2 = SchedWeight::from_raw(w.raw_value() * 2);
 
@@ -16234,7 +16453,7 @@ mod tests {
         let idle_big_h = candidate(&heavy, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
         unittest::expect_true!(crowded_h.deficit(&heavy) > SchedUtilization::from_raw(0));
         unittest::expect_false!(crowded_h.is_available);
-        for policy in [Cluster, Idle, Headroom] {
+        for policy in [Cluster, Idle, Headroom, QueueTime] {
             unittest::expect_true!(
                 idle_big_h.is_better_than_with_policy(&crowded_h, &heavy, policy)
             );
@@ -16248,9 +16467,128 @@ mod tests {
         let dl_busy = candidate(&dl, 0, 0, false, ONE * 4 / 10, 0, 0, w);
         let dl_idle = candidate(&dl, 7, 2, true, ONE, 0, 0, SchedWeight::from_raw(0));
         unittest::expect_false!(dl_busy.is_available);
-        for policy in [Cluster, Idle, Headroom] {
+        for policy in [Cluster, Idle, Headroom, QueueTime] {
             unittest::expect_true!(dl_idle.is_better_than_with_policy(&dl_busy, &dl, policy));
         }
+    }
+
+    /// Verifies the `queue-time` policy: least queue time in-cluster, 250us to cross, 25us to stop.
+    #[test]
+    fn test_candidate_placement_queue_time_policy() {
+        use boot_options::FairPlacementAffinity::QueueTime;
+        let w = unit_weight();
+        let none = SchedWeight::from_raw(0);
+        // Demand unknown (variable demand placement off): deficit is zero everywhere.
+        let demand = fair_demand(0, false);
+
+        // Queue time is the candidate's fair utilization over the 10 ms period at its rate:
+        // 0.01 of a full-rate CPU is 100 us; 0.001 is 10 us.
+        let q = |util_raw: i64, rate_raw: i64| {
+            queue_time_from_load(
+                SchedUtilization::from_raw(util_raw),
+                SchedProcessingRate::from_raw(rate_raw),
+            )
+        };
+        // Fixed-point truncation: within a few ns of the nominal value.
+        let near = |a: i64, b: i64| (a - b).abs() <= 4;
+        unittest::expect_true!(near(q(ONE / 100, ONE).raw_value(), 100_000));
+        unittest::expect_true!(near(q(ONE / 100, ONE / 2).raw_value(), 200_000));
+        unittest::expect_eq!(q(0, ONE).raw_value(), 0);
+
+        // Home cluster 0 (CPUs 0,1): CPU 0 has 100 us queued, CPU 1 has 40 us queued, CPU 2 in
+        // cluster 1 is idle. Within the cluster the lighter CPU wins; the idle CPU in the other
+        // cluster does not pull the thread across because the home candidate is under 250 us.
+        let home_100 = candidate(&demand, 0, 0, false, ONE, 0, ONE / 100, w);
+        let home_40 = candidate(&demand, 1, 0, false, ONE, 0, ONE * 4 / 1000, w);
+        let idle_other = candidate(&demand, 2, 1, true, ONE, 0, 0, none);
+        unittest::expect_true!(near(home_100.queue_time_ns.raw_value(), 100_000));
+        unittest::expect_true!(near(home_40.queue_time_ns.raw_value(), 40_000));
+        unittest::expect_eq!(idle_other.queue_time_ns.raw_value(), 0);
+        unittest::expect_true!(home_40.is_better_than_with_policy(&home_100, &demand, QueueTime));
+        unittest::expect_false!(home_100.is_better_than_with_policy(&home_40, &demand, QueueTime));
+        unittest::expect_false!(
+            idle_other.is_better_than_with_policy(&home_40, &demand, QueueTime)
+        );
+        unittest::expect_false!(
+            idle_other.is_better_than_with_policy(&home_100, &demand, QueueTime)
+        );
+        // ...and from the other side too: a search that started outside the last cluster
+        // still comes home while home is under the threshold.
+        unittest::expect_true!(home_100.is_better_than_with_policy(
+            &idle_other,
+            &demand,
+            QueueTime
+        ));
+
+        // With 300 us queued at home, the idle CPU in the other cluster wins; a busier CPU in
+        // the other cluster (400 us) still does not.
+        let home_300 = candidate(&demand, 0, 0, false, ONE, 0, ONE * 3 / 100, w);
+        let other_400 = candidate(&demand, 3, 1, false, ONE, 0, ONE * 4 / 100, w);
+        unittest::expect_true!(
+            idle_other.is_better_than_with_policy(&home_300, &demand, QueueTime)
+        );
+        unittest::expect_false!(
+            other_400.is_better_than_with_policy(&home_300, &demand, QueueTime)
+        );
+        unittest::expect_false!(home_300.is_better_than_with_policy(
+            &idle_other,
+            &demand,
+            QueueTime
+        ));
+
+        // Between two foreign CPUs there is no affinity to defend: a third cluster's CPU
+        // competes on queue time (and deadline load) alone, in both directions. From the
+        // overloaded home CPU either foreign CPU is reachable, and an overloaded home CPU still
+        // beats a foreign CPU with more queued.
+        let third_20 = candidate(&demand, 6, 2, false, ONE, 0, ONE * 2 / 1000, w);
+        let third_idle = candidate(&demand, 7, 2, true, ONE, 0, 0, none);
+        unittest::expect_true!(
+            idle_other.is_better_than_with_policy(&third_20, &demand, QueueTime)
+        );
+        unittest::expect_false!(third_20.is_better_than_with_policy(
+            &idle_other,
+            &demand,
+            QueueTime
+        ));
+        unittest::expect_false!(third_idle.is_better_than_with_policy(
+            &idle_other,
+            &demand,
+            QueueTime
+        ));
+        unittest::expect_true!(third_20.is_better_than_with_policy(&home_300, &demand, QueueTime));
+        unittest::expect_true!(
+            third_idle.is_better_than_with_policy(&home_300, &demand, QueueTime)
+        );
+        unittest::expect_true!(home_300.is_better_than_with_policy(&other_400, &demand, QueueTime));
+        unittest::expect_false!(
+            other_400.is_better_than_with_policy(&home_300, &demand, QueueTime)
+        );
+
+        // Equal queue time within a cluster: the less deadline-loaded CPU wins.
+        let home_40_dl = candidate(&demand, 1, 0, false, ONE, ONE / 10, ONE * 4 / 1000, w);
+        unittest::expect_true!(home_40.is_better_than_with_policy(&home_40_dl, &demand, QueueTime));
+
+        // Early stop: at or under 25 us the search stops; above it continues even if idle-free.
+        let home_25 = candidate(&demand, 0, 0, false, ONE, 0, ONE * 25 / 10_000, w);
+        unittest::expect_true!(near(home_25.queue_time_ns.raw_value(), 25_000));
+        unittest::expect_true!(home_25.is_sufficient_with_policy(&demand, QueueTime));
+        unittest::expect_false!(home_40.is_sufficient_with_policy(&demand, QueueTime));
+        unittest::expect_true!(idle_other.is_sufficient_with_policy(&demand, QueueTime));
+
+        // A slower CPU's queue drains slower: 0.01 at half rate is 200 us.
+        let slow_home = candidate(&demand, 0, 0, false, ONE / 2, 0, ONE / 100, w);
+        unittest::expect_true!(near(slow_home.queue_time_ns.raw_value(), 200_000));
+
+        // Feasibility still comes first when demand is known: a 0.5 thread prefers an idle big
+        // core over a little core that cannot supply it, regardless of queue time.
+        let heavy = fair_demand(ONE / 2, true);
+        let little_idle = candidate(&heavy, 0, 0, true, ONE * 4 / 10, 0, 0, none);
+        let big_idle = candidate(&heavy, 7, 2, true, ONE, 0, 0, none);
+        unittest::expect_true!(big_idle.is_better_than_with_policy(
+            &little_idle,
+            &heavy,
+            QueueTime
+        ));
     }
 
     /// Verifies that without variable demand a fair thread is placed by cluster, idle, and headroom.
@@ -16264,17 +16602,33 @@ mod tests {
         // its own cluster beats an idle big core elsewhere, and is sufficient.
         let little = candidate(&demand, 0, 0, true, ONE * 4 / 10, 0, 0, none);
         let big = candidate(&demand, 7, 2, true, ONE, 0, 0, none);
-        unittest::expect_false!(big.is_better_than(&little, &demand));
-        unittest::expect_true!(little.is_better_than(&big, &demand));
-        unittest::expect_true!(little.is_sufficient(&demand));
+        unittest::expect_false!(big.is_better_than_with_policy(
+            &little,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(little.is_better_than_with_policy(
+            &big,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(little.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
 
         // With no demand to project, headroom and deadline load still order otherwise equal
         // candidates: between two idle CPUs in the thread's cluster, the one without deadline
         // load wins.
         let loaded = candidate(&demand, 1, 0, true, ONE * 4 / 10, ONE / 4, 0, none);
         unittest::expect_eq!(loaded.deficit(&demand).raw_value(), 0);
-        unittest::expect_true!(little.is_better_than(&loaded, &demand));
-        unittest::expect_false!(loaded.is_better_than(&little, &demand));
+        unittest::expect_true!(little.is_better_than_with_policy(
+            &loaded,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(loaded.is_better_than_with_policy(
+            &little,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Outside the thread's home cluster when all candidates are busy, fair headroom orders
         // CPUs by post-deadline weight share: busy big (0.500) > busy mid (0.402) > busy mid
@@ -16287,10 +16641,26 @@ mod tests {
             candidate(&outside, 2, 1, false, ONE * 805 / 1000, ONE * 471 / 1000, 0, w);
         let busy_mid = candidate(&outside, 3, 1, false, ONE * 805 / 1000, 0, 0, w);
         let busy_big = candidate(&outside, 7, 3, false, ONE, 0, 0, w);
-        unittest::expect_true!(busy_big.is_better_than(&busy_mid, &outside));
-        unittest::expect_true!(busy_mid.is_better_than(&busy_mid_dl, &outside));
-        unittest::expect_true!(busy_mid_dl.is_better_than(&busy_little, &outside));
-        unittest::expect_false!(busy_little.is_better_than(&busy_mid_dl, &outside));
+        unittest::expect_true!(busy_big.is_better_than_with_policy(
+            &busy_mid,
+            &outside,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(busy_mid.is_better_than_with_policy(
+            &busy_mid_dl,
+            &outside,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(busy_mid_dl.is_better_than_with_policy(
+            &busy_little,
+            &outside,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(busy_little.is_better_than_with_policy(
+            &busy_mid_dl,
+            &outside,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Builds a `ThreadDemand` for a synchronous wakeup of a unit-weight fair thread by the
@@ -16388,7 +16758,7 @@ mod tests {
         unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
         unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
         unittest::expect_true!(home.is_admissible());
-        unittest::expect_true!(home.is_sufficient(&demand));
+        unittest::expect_true!(home.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
 
         // Other CPUs are charged with what the callee will inherit, not with the departing
         // caller: an idle CPU of half the capacity cannot take it.
@@ -16397,7 +16767,11 @@ mod tests {
         unittest::expect_eq!(idle.deficit(&demand).raw_value(), 0);
         let little = candidate(&demand, 2, 1, true, ONE / 2, 0, 0, none);
         unittest::expect_eq!(little.deficit(&demand).raw_value(), ONE / 2);
-        unittest::expect_true!(home.is_better_than(&little, &demand));
+        unittest::expect_true!(home.is_better_than_with_policy(
+            &little,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Control: the same thread woken normally (no current thread) is a fair thread that
         // does not fit on CPU 0, whose deadline load leaves no surplus.
@@ -16405,7 +16779,7 @@ mod tests {
         normal.woken_thread_last_cpu = 0;
         let busy = candidate(&normal, 0, 0, false, ONE, ONE, ONE * 15 / 16, none);
         unittest::expect_eq!(busy.deficit(&normal).raw_value(), ONE / 16);
-        unittest::expect_false!(busy.is_sufficient(&normal));
+        unittest::expect_false!(busy.is_sufficient_with_policy(&normal, LEGACY_TEST_POLICY));
 
         // A 1/2 caller sharing CPU 0 with another 1/2 deadline thread: once the caller leaves
         // and its half moves to the callee, CPU 0 is exactly full and the callee stays. With a
@@ -16414,14 +16788,18 @@ mod tests {
         let shared = sync_demand(ONE * 5 / 8, ONE / 2, ONE / 2, none, false);
         let full = candidate(&shared, 0, 0, false, ONE, ONE, ONE / 2, none);
         unittest::expect_eq!(full.required_processing_rate.raw_value(), ONE);
-        unittest::expect_true!(full.is_sufficient(&shared));
+        unittest::expect_true!(full.is_sufficient_with_policy(&shared, LEGACY_TEST_POLICY));
         let crowded = candidate(&shared, 0, 0, false, ONE, ONE * 9 / 8, ONE / 2, none);
         unittest::expect_eq!(crowded.deficit(&shared).raw_value(), ONE / 8);
-        unittest::expect_false!(crowded.is_sufficient(&shared));
+        unittest::expect_false!(crowded.is_sufficient_with_policy(&shared, LEGACY_TEST_POLICY));
         let idle = candidate(&shared, 1, 0, true, ONE, 0, 0, none);
         unittest::expect_eq!(idle.required_processing_rate.raw_value(), ONE / 2);
         unittest::expect_eq!(idle.deficit(&shared).raw_value(), 0);
-        unittest::expect_true!(idle.is_better_than(&crowded, &shared));
+        unittest::expect_true!(idle.is_better_than_with_policy(
+            &crowded,
+            &shared,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies a deadline callee carries its deadline caller's utilization, capped at one CPU.
@@ -16442,7 +16820,7 @@ mod tests {
                 let home = candidate(&demand, 0, 0, false, ONE, ONE * 5 / 8, 0, none);
                 unittest::expect_eq!(home.required_processing_rate.raw_value(), ONE);
                 unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
-                unittest::expect_true!(home.is_sufficient(&demand));
+                unittest::expect_true!(home.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
 
                 // With 1/8 of residual deadline load on CPU 0 after the 5/8 caller leaves, a 1/4
                 // callee carrying the caller's 5/8 fills CPU 0 exactly and stops there: the
@@ -16456,7 +16834,9 @@ mod tests {
                 unittest::expect_eq!(home_shared.deadline_utilization.raw_value(), ONE / 8);
                 unittest::expect_eq!(home_shared.required_processing_rate.raw_value(), ONE);
                 unittest::expect_eq!(home_shared.deficit(&shared_dl).raw_value(), 0);
-                unittest::expect_true!(home_shared.is_sufficient(&shared_dl));
+                unittest::expect_true!(
+                    home_shared.is_sufficient_with_policy(&shared_dl, LEGACY_TEST_POLICY)
+                );
 
                 // With another 3/8 deadline thread on CPU 0, a 3/8 caller and a 3/4 callee: the
                 // callee will run at 9/8, capped to 1.0, so CPU 0 is short by 3/8 once the caller
@@ -16469,11 +16849,15 @@ mod tests {
                 tight.woken_thread_weight = none;
                 let over = candidate(&tight, 0, 0, false, ONE, ONE * 3 / 4, 0, none);
                 unittest::expect_eq!(over.deficit(&tight).raw_value(), ONE * 3 / 8);
-                unittest::expect_false!(over.is_sufficient(&tight));
+                unittest::expect_false!(over.is_sufficient_with_policy(&tight, LEGACY_TEST_POLICY));
                 let remote = candidate(&tight, 1, 0, false, ONE, ONE / 4, 0, none);
                 unittest::expect_eq!(remote.required_processing_rate.raw_value(), ONE * 5 / 4);
                 unittest::expect_eq!(remote.deficit(&tight).raw_value(), ONE / 4);
-                unittest::expect_true!(remote.is_better_than(&over, &tight));
+                unittest::expect_true!(remote.is_better_than_with_policy(
+                    &over,
+                    &tight,
+                    LEGACY_TEST_POLICY
+                ));
             }
         }
     }
@@ -16488,7 +16872,7 @@ mod tests {
         unittest::expect_eq!(home.deficit(&demand).raw_value(), 0);
         unittest::expect_eq!(home.fair_headroom.raw_value(), ONE);
         unittest::expect_true!(home.is_available);
-        unittest::expect_true!(home.is_sufficient(&demand));
+        unittest::expect_true!(home.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
 
         // Had the caller's consumption and weight stayed in the projection, the callee would
         // have been entitled to only half of CPU 0 (deficit 1/4, not available), and an idle
@@ -16497,10 +16881,16 @@ mod tests {
         let unadjusted = candidate(&unadjusted_demand, 0, 0, false, ONE, 0, ONE * 3 / 4, w);
         unittest::expect_eq!(unadjusted.deficit(&unadjusted_demand).raw_value(), ONE / 4);
         unittest::expect_false!(unadjusted.is_available);
-        unittest::expect_false!(unadjusted.is_sufficient(&unadjusted_demand));
+        unittest::expect_false!(
+            unadjusted.is_sufficient_with_policy(&unadjusted_demand, LEGACY_TEST_POLICY)
+        );
         let idle = candidate(&demand, 1, 0, true, ONE, 0, 0, SchedWeight::from_raw(0));
         unittest::expect_eq!(idle.deficit(&demand).raw_value(), 0);
-        unittest::expect_true!(idle.is_better_than(&unadjusted, &demand));
+        unittest::expect_true!(idle.is_better_than_with_policy(
+            &unadjusted,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Negative: a second fair thread on CPU 0 consuming 1/2 leaves the callee only its
         // half-share, short of the 3/4 it needs, so the search moves on and the idle CPU wins.
@@ -16508,9 +16898,15 @@ mod tests {
         let w2 = SchedWeight::from_raw(2 * w.raw_value());
         let shared = candidate(&shared_demand, 0, 0, false, ONE, 0, ONE * 3 / 4, w2);
         unittest::expect_eq!(shared.deficit(&shared_demand).raw_value(), ONE / 4);
-        unittest::expect_false!(shared.is_sufficient(&shared_demand));
+        unittest::expect_false!(
+            shared.is_sufficient_with_policy(&shared_demand, LEGACY_TEST_POLICY)
+        );
         let idle = candidate(&shared_demand, 1, 0, true, ONE, 0, 0, SchedWeight::from_raw(0));
-        unittest::expect_true!(idle.is_better_than(&shared, &shared_demand));
+        unittest::expect_true!(idle.is_better_than_with_policy(
+            &shared,
+            &shared_demand,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies busy CPUs whose projected headroom differs by noise tie, so the earlier one keeps a fair thread.
@@ -16528,7 +16924,7 @@ mod tests {
         for c in [&last, &slightly_roomier, &much_busier] {
             unittest::expect_eq!(c.deficit(&demand).raw_value(), 0);
             unittest::expect_true!(c.is_available);
-            unittest::expect_false!(c.is_sufficient(&demand));
+            unittest::expect_false!(c.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
         }
 
         // Headroom differs by 1/64 of a CPU: a tie, so neither displaces the other and the
@@ -16536,26 +16932,58 @@ mod tests {
         unittest::expect_true!(
             slightly_roomier.fair_headroom.raw_value() > last.fair_headroom.raw_value()
         );
-        unittest::expect_false!(slightly_roomier.is_better_than(&last, &demand));
-        unittest::expect_false!(last.is_better_than(&slightly_roomier, &demand));
+        unittest::expect_false!(slightly_roomier.is_better_than_with_policy(
+            &last,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(last.is_better_than_with_policy(
+            &slightly_roomier,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Headroom differing by more than the margin still orders candidates.
-        unittest::expect_true!(last.is_better_than(&much_busier, &demand));
-        unittest::expect_false!(much_busier.is_better_than(&last, &demand));
+        unittest::expect_true!(last.is_better_than_with_policy(
+            &much_busier,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(much_busier.is_better_than_with_policy(
+            &last,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Within the margin, weight entitlement and deadline load still break the tie.
         let w2 = SchedWeight::from_raw(2 * w.raw_value());
         let crowded = candidate(&demand, 4, 0, false, ONE, 0, ONE / 64, w2);
-        unittest::expect_true!(last.is_better_than(&crowded, &demand));
-        unittest::expect_false!(crowded.is_better_than(&last, &demand));
+        unittest::expect_true!(last.is_better_than_with_policy(
+            &crowded,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(crowded.is_better_than_with_policy(
+            &last,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // With variable demand placement disabled headroom is the weight entitlement and
         // compares exactly: a CPU with a lighter runnable weight wins outright.
         let off = fair_demand(0, false);
         let off_last = candidate(&off, 1, 0, false, ONE, 0, 0, w2);
         let off_lighter = candidate(&off, 2, 0, false, ONE, 0, 0, w);
-        unittest::expect_true!(off_lighter.is_better_than(&off_last, &off));
-        unittest::expect_false!(off_last.is_better_than(&off_lighter, &off));
+        unittest::expect_true!(off_lighter.is_better_than_with_policy(
+            &off_last,
+            &off,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(off_last.is_better_than_with_policy(
+            &off_lighter,
+            &off,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies `deadline-wake-affinity` keeps a waking deadline thread on a fair-busy CPU with no deadline load.
@@ -16580,21 +17008,53 @@ mod tests {
         // With `deadline-wake-affinity` enabled, A runs at once: A is sufficient and ties with
         // idle B so B does not displace it, while C is neither sufficient nor competitive with A
         // or B.
-        unittest::expect_true!(cand_a.is_sufficient(&demand));
-        unittest::expect_false!(cand_b.is_better_than(&cand_a, &demand));
-        unittest::expect_false!(cand_a.is_better_than(&cand_b, &demand));
-        unittest::expect_false!(cand_c.is_sufficient(&demand));
-        unittest::expect_true!(cand_a.is_better_than(&cand_c, &demand));
-        unittest::expect_false!(cand_c.is_better_than(&cand_a, &demand));
-        unittest::expect_true!(cand_b.is_better_than(&cand_c, &demand));
-        unittest::expect_false!(cand_c.is_better_than(&cand_b, &demand));
+        unittest::expect_true!(cand_a.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_false!(cand_b.is_better_than_with_policy(
+            &cand_a,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_a.is_better_than_with_policy(
+            &cand_b,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_c.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cand_a.is_better_than_with_policy(
+            &cand_c,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_c.is_better_than_with_policy(
+            &cand_a,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(cand_b.is_better_than_with_policy(
+            &cand_c,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_c.is_better_than_with_policy(
+            &cand_b,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Candidate D is CPU 4, busy with fair work only but not the last CPU: it does not run
         // at once, so it is not sufficient and idle B displaces it.
         let cand_d = candidate(&demand, 4, 0, false, ONE, 0, ONE / 2, w);
-        unittest::expect_false!(cand_d.is_sufficient(&demand));
-        unittest::expect_true!(cand_b.is_better_than(&cand_d, &demand));
-        unittest::expect_false!(cand_d.is_better_than(&cand_b, &demand));
+        unittest::expect_false!(cand_d.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cand_b.is_better_than_with_policy(
+            &cand_d,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_d.is_better_than_with_policy(
+            &cand_b,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Under power level control, the thread's own reservation still present on its last
         // CPU (the cache slot confirms it) is not competing deadline work: A still runs at
@@ -16616,18 +17076,24 @@ mod tests {
         let cand_a_cached =
             CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
         unittest::expect_eq!(cand_a_cached.deadline_utilization.raw_value(), 0);
-        unittest::expect_true!(cand_a_cached.is_sufficient(&demand));
+        unittest::expect_true!(
+            cand_a_cached.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY)
+        );
         demand.woken_thread_finish_time = TEST_NOW - sched_ms(1);
         let cand_a_expired =
             CandidatePlacement::project(1, 0, false, load_a, &demand, true, TEST_NOW).0;
         unittest::expect_eq!(cand_a_expired.deadline_utilization.raw_value(), 0);
-        unittest::expect_true!(cand_a_expired.is_sufficient(&demand));
+        unittest::expect_true!(
+            cand_a_expired.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY)
+        );
         demand.woken_thread_finish_time = TEST_NOW + sched_ms(1);
         let load_a_cleared = CandidateLoad { woken_reservation_present: false, ..load_a };
         let cand_a_cleared =
             CandidatePlacement::project(1, 0, false, load_a_cleared, &demand, true, TEST_NOW).0;
         unittest::expect_eq!(cand_a_cleared.deadline_utilization.raw_value(), ONE / 4);
-        unittest::expect_false!(cand_a_cleared.is_sufficient(&demand));
+        unittest::expect_false!(
+            cand_a_cleared.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY)
+        );
         demand.woken_thread_finish_time = SchedTime::from_raw(0);
         demand.woken_thread_reservation_cpu = NO_RESERVATION_CPU;
         demand.woken_thread_reserved_utilization = SchedUtilization::from_raw(0);
@@ -16636,10 +17102,18 @@ mod tests {
         demand.deadline_wake_affinity = false;
         let cand_a_off = candidate(&demand, 1, 0, false, ONE, 0, ONE / 2, w);
         let cand_b_off = candidate(&demand, 2, 0, true, ONE, 0, 0, none);
-        unittest::expect_false!(cand_a_off.is_sufficient(&demand));
-        unittest::expect_true!(cand_b_off.is_sufficient(&demand));
-        unittest::expect_true!(cand_b_off.is_better_than(&cand_a_off, &demand));
-        unittest::expect_false!(cand_a_off.is_better_than(&cand_b_off, &demand));
+        unittest::expect_false!(cand_a_off.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cand_b_off.is_sufficient_with_policy(&demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cand_b_off.is_better_than_with_policy(
+            &cand_a_off,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cand_a_off.is_better_than_with_policy(
+            &cand_b_off,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
     }
 
     /// Verifies deadline admission ignores compressible fair load while power and tie-breaks retain it.
@@ -16670,12 +17144,24 @@ mod tests {
         let cpu1 = candidate(&demand, 1, 0, false, ONE, ONE / 4, ONE / 4, w);
         let cpu2 = candidate(&demand, 2, 0, true, ONE, 0, 0, none);
         let cpu2_cached_idle = candidate(&demand, 2, 0, true, ONE, ONE / 4, ONE / 4, w);
-        unittest::expect_true!(cpu1.is_better_than(&cpu0, &demand));
-        unittest::expect_false!(cpu0.is_better_than(&cpu1, &demand));
-        unittest::expect_true!(cpu2.is_better_than(&cpu1, &demand));
-        unittest::expect_true!(cpu2.is_better_than(&cpu0, &demand));
-        unittest::expect_true!(cpu2_cached_idle.is_better_than(&cpu1, &demand));
-        unittest::expect_true!(cpu2_cached_idle.is_better_than(&cpu0, &demand));
+        unittest::expect_true!(cpu1.is_better_than_with_policy(&cpu0, &demand, LEGACY_TEST_POLICY));
+        unittest::expect_false!(cpu0.is_better_than_with_policy(
+            &cpu1,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(cpu2.is_better_than_with_policy(&cpu1, &demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cpu2.is_better_than_with_policy(&cpu0, &demand, LEGACY_TEST_POLICY));
+        unittest::expect_true!(cpu2_cached_idle.is_better_than_with_policy(
+            &cpu1,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_true!(cpu2_cached_idle.is_better_than_with_policy(
+            &cpu0,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Negative control: constant demand exceeding `max_processing_rate` still reports a
         // capacity shortfall (`3/4 + 3/8 - 1 = 1/8`).
@@ -16687,10 +17173,18 @@ mod tests {
         // that have competing deadline load (`!runs_at_once`), while a fair-busy last CPU with no
         // deadline load (`runs_at_once`) continues to tie with an idle CPU.
         demand.deadline_wake_affinity = true;
-        unittest::expect_true!(cpu1.is_better_than(&cpu0, &demand));
+        unittest::expect_true!(cpu1.is_better_than_with_policy(&cpu0, &demand, LEGACY_TEST_POLICY));
         let last_fair_only = candidate(&demand, 0, 0, false, ONE, 0, ONE / 2, w);
-        unittest::expect_false!(cpu2.is_better_than(&last_fair_only, &demand));
-        unittest::expect_false!(last_fair_only.is_better_than(&cpu2, &demand));
+        unittest::expect_false!(cpu2.is_better_than_with_policy(
+            &last_fair_only,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(last_fair_only.is_better_than_with_policy(
+            &cpu2,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // With `variable_demand_enabled == false`, `fair_utilization` is zero and
         // `required_processing_rate` equals `deadline_required_processing_rate`, identical to
@@ -16704,8 +17198,16 @@ mod tests {
         unittest::expect_eq!(cpu0_off.deadline_required_processing_rate.raw_value(), ONE * 5 / 8);
         unittest::expect_eq!(cpu0_off.required_processing_rate.raw_value(), ONE * 5 / 8);
         unittest::expect_eq!(cpu0_off.fair_utilization.raw_value(), 0);
-        unittest::expect_false!(cpu1_off.is_better_than(&cpu0_off, &demand));
-        unittest::expect_false!(cpu0_off.is_better_than(&cpu1_off, &demand));
+        unittest::expect_false!(cpu1_off.is_better_than_with_policy(
+            &cpu0_off,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
+        unittest::expect_false!(cpu0_off.is_better_than_with_policy(
+            &cpu1_off,
+            &demand,
+            LEGACY_TEST_POLICY
+        ));
 
         // Synchronous deadline-caller -> fair-callee: CPU 0 carries a background fair thread
         // (`fair = 3/4`, weight `w`), the caller's own `U = 1/4`, and a co-resident `1/4`
@@ -16721,7 +17223,7 @@ mod tests {
         unittest::expect_eq!(sync_home.required_processing_rate.raw_value(), ONE * 5 / 4);
         unittest::expect_eq!(sync_home.deficit(&sync).raw_value(), 0);
         unittest::expect_true!(sync_home.is_admissible());
-        unittest::expect_true!(sync_home.is_sufficient(&sync));
+        unittest::expect_true!(sync_home.is_sufficient_with_policy(&sync, LEGACY_TEST_POLICY));
 
         // Likewise when the `1/4` caller is the only deadline thread on CPU 0
         // (`cpu_deadline_utilization == 0` once it leaves) and wakes a fair callee alongside
@@ -16737,7 +17239,9 @@ mod tests {
         unittest::expect_eq!(sync_alone_home.required_processing_rate.raw_value(), ONE);
         unittest::expect_eq!(sync_alone_home.deficit(&sync_alone).raw_value(), 0);
         unittest::expect_true!(sync_alone_home.is_admissible());
-        unittest::expect_true!(sync_alone_home.is_sufficient(&sync_alone));
+        unittest::expect_true!(
+            sync_alone_home.is_sufficient_with_policy(&sync_alone, LEGACY_TEST_POLICY)
+        );
     }
 
     /// A present reservation on the last CPU costs the same required-rate delta as an idle sibling.

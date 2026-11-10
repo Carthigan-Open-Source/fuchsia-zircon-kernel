@@ -968,8 +968,9 @@ of deadline threads, when selecting a CPU for a waking or migrating thread. A
 fair thread whose estimated demand cannot be supplied by a candidate CPU at its
 maximum processing rate is placed elsewhere when a feasible candidate exists.
 
-When disabled, only constant bandwidth demand and the weights of the fair
-threads already runnable on each candidate are considered.
+When disabled, only constant bandwidth demand is considered and fair placement
+falls back to `kernel.scheduler.fair-placement-affinity` (`queue-time` by
+default), which orders candidates by their estimated queue time.
 
 TODO(https://fxbug.dev/448195120): Enable by default once synchronous
 hand-offs and producer/consumer pairs on homogeneous cores keep their
@@ -1045,7 +1046,7 @@ baked.
 )""")
 
 DEFINE_OPTION("kernel.scheduler.fair-placement-affinity", FairPlacementAffinity,
-              scheduler_fair_placement_affinity, {FairPlacementAffinity::kIdle}, R"""(
+              scheduler_fair_placement_affinity, {FairPlacementAffinity::kQueueTime}, R"""(
 When a fair thread wakes or migrates, candidate CPUs that can supply its
 estimated demand about equally well are ordered by a secondary policy. This
 option selects how the thread's last cluster (cache affinity) is weighed against
@@ -1056,14 +1057,22 @@ CPUs that are available right now:
    which keeps cache affinity but leaves a thread whose demand is not yet
    known waiting behind other work in a small cluster (measured as a ~20 ms
    cold-start regression on a heterogeneous device).
- * `idle` (default): prefer an idle CPU, then the last cluster, then the
-   lowest power cost. Any idle CPU is preferred over a busy CPU in the last
-   cluster, including an idle CPU of a slower class. On a device whose big
-   cores greatly outnumber its little cores this spreads waking threads to
-   free capacity at the cost of occasionally running a thread on a little
-   core; refusing the slower class instead was measured to be far worse on a
-   device with a single top-class core, because it keeps work queued on that
-   core.
+ * `idle`: prefer an idle CPU, then the last cluster, then the lowest power
+   cost. Any idle CPU is preferred over a busy CPU in the last cluster,
+   including an idle CPU of a slower class. On a device whose big cores
+   greatly outnumber its little cores this spreads waking threads to free
+   capacity at the cost of occasionally running a thread on a little core;
+   refusing the slower class instead was measured to be far worse on a device
+   with a single top-class core, because it keeps work queued on that core.
+ * `queue-time` (default): order candidates by their estimated queue time
+   (the runtime estimates of their runnable fair threads, at the CPU's
+   processing rate). Within the last cluster the least-loaded CPU wins, an
+   idle CPU having no queue time; a CPU in another cluster is chosen only
+   when the one the thread would otherwise take has more than 250us queued,
+   and the search stops at the first CPU with 25us or less. This is the
+   ordering in use before share-based placement; measured on a heterogeneous
+   device, replacing it with the policies above cost a large messaging app
+   about 20 ms of cold-start time that `idle` only partly recovered.
  * `headroom`: prefer an available CPU, then the last cluster, then an idle CPU,
    then the lowest power cost. A CPU is available if it is idle or if its
    projected fair headroom for the thread covers the thread's estimated demand
@@ -1074,7 +1083,8 @@ CPUs that are available right now:
    demand is known.
 
 The remaining tie-breaks (projected headroom, weight entitlement, deadline load)
-are the same under every policy. Deadline threads are not affected.
+are the same under `cluster`, `idle` and `headroom`; `queue-time` uses the
+deadline load as its only further tie-break. Deadline threads are not affected.
 
 TODO(https://fxbug.dev/448195120): Remove once a policy is chosen.
 )""")

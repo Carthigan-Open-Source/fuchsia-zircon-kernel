@@ -49,7 +49,8 @@ inline constexpr auto Enum<FairPlacementAffinity> = [](auto&& Switch) {
   return Switch  //
       .Case("cluster", FairPlacementAffinity::kCluster)
       .Case("idle", FairPlacementAffinity::kIdle)
-      .Case("headroom", FairPlacementAffinity::kHeadroom);
+      .Case("headroom", FairPlacementAffinity::kHeadroom)
+      .Case("queue-time", FairPlacementAffinity::kQueueTime);
 };
 
 template <>
