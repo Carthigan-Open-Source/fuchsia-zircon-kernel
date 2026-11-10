@@ -6,6 +6,7 @@
 
 use super::anonymous_page_request::AnonymousPageRequest;
 use super::continuous_attribution_tracker::AttributionTracker;
+use super::page::object::MAX_PIN_COUNT;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
 use super::page_source::PageSource;
@@ -54,7 +55,7 @@ use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::{
     ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_paddr_t,
-    zx_pager_vmo_stats_t, zx_status_t,
+    zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -2087,7 +2088,7 @@ impl VmCowPages {
 
     /// Returns the debug discardable tracker, if present.
     pub fn debug_get_discardable_tracker(&self) -> Option<&DiscardableVmoTracker> {
-        self.discardable_tracker()
+        self.discardable_tracker().map(Pin::get_ref)
     }
 
     /// Evict a specific loaned page for the use case of reclaiming loaned pages by the physical
@@ -3176,15 +3177,20 @@ impl VmCowPages {
     }
 
     #[inline]
-    fn discardable_tracker(&self) -> Option<&DiscardableVmoTracker> {
+    fn discardable_tracker(&self) -> Option<Pin<&DiscardableVmoTracker>> {
         // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer, and `discardable_tracker_` is
         // const for the lifetime of `VmCowPages`.
         let raw = unsafe { bindings::cpp_vm_cow_pages_discardable_tracker(self.as_raw()) };
         if raw.is_null() {
             None
         } else {
-            // SAFETY: `raw` points to a live `DiscardableVmoTracker` owned by `self`.
-            Some(unsafe { DiscardableVmoTracker::from_raw_ref(raw) })
+            // SAFETY: `raw` is non-null, so it points to the `DiscardableVmoTracker` owned by
+            // `self`'s `const ktl::unique_ptr`, which is live for `self`'s lifetime (making the
+            // `from_raw_ref` reference valid). Pinning it is sound because the C++ tracker is
+            // neither movable nor copyable, so its address is stable until `~VmCowPages` runs,
+            // and that destructor drops it in place (`rust_discardable_vmo_tracker_destroy`)
+            // before releasing the allocation.
+            Some(unsafe { Pin::new_unchecked(DiscardableVmoTracker::from_raw_ref(raw)) })
         }
     }
 
@@ -3664,6 +3670,372 @@ impl VmCowPages {
             },
         );
         pinned_count == range.len / (::page::SIZE as u64)
+    }
+
+    /// Increases the pin count of the range of pages given by `range`. The full range must already
+    /// be committed and this either pins all pages in the range, or pins no pages and returns an
+    /// error. The caller can assume that on success `range.len / page::SIZE` pages were pinned.
+    /// The `offset` and `len` are assumed to be page aligned and within the range of `size`.
+    /// All pages in the specified range are assumed to be non-loaned pages, so the caller is
+    /// expected to replace any loaned pages beforehand if required.
+    pub fn pin_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        ltracef!("offset {:#x}, len {:#x}\n", range.offset, range.len);
+
+        debug_assert!(range.is_page_aligned());
+        debug_assert!(range.is_bounded_by(self.size_locked(token)));
+
+        self.set_ever_pinned_locked(token, true);
+
+        // Tracks our expected page offset when iterating to ensure all pages are present.
+        let mut next_offset = range.offset;
+
+        let mut status = self.page_list_locked(token).for_every_page_in_range(
+            range.offset,
+            range.end(),
+            #[inline(always)]
+            |p, page_offset| {
+                if page_offset != next_offset || !p.is_page() {
+                    core::hint::cold_path();
+                    return Status::BAD_STATE;
+                }
+                let page = p.page();
+                debug_assert_eq!(page.state(), VmPageState::OBJECT);
+                // SAFETY: `page` is owned by `self` while `self`'s lock is held via `token`.
+                debug_assert!(!unsafe { page.is_loaned() });
+
+                // SAFETY: `page` is in `self`'s page list (`OBJECT` state) while `self`'s lock is
+                // held via `token`, excluding all concurrent writers of the packed `flags` byte.
+                let pin_count = unsafe { page.get_pin_count() };
+                if u32::from(pin_count) == MAX_PIN_COUNT {
+                    core::hint::cold_path();
+                    return Status::UNAVAILABLE;
+                }
+
+                let new_pin_count = pin_count + 1;
+                // SAFETY: `page` is in the `OBJECT` state and `self`'s held lock excludes all
+                // concurrent writers of the packed `flags` byte.
+                unsafe { page.set_pin_count(new_pin_count) };
+                if new_pin_count == 1 {
+                    // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
+                    // queue.
+                    unsafe { self.move_to_pinned_locked(token, page, page_offset) };
+                }
+
+                // Pinning every page in the largest vmo possible as many times as possible can't
+                // overflow
+                ::zr::static_assert!(
+                    VmPageList::MAX_SIZE / (::page::SIZE as u64)
+                        < u64::MAX / (MAX_PIN_COUNT as u64)
+                );
+                next_offset += ::page::SIZE as u64;
+                Status::NEXT
+            },
+        );
+
+        let actual = next_offset.wrapping_sub(range.offset) / (::page::SIZE as u64);
+        // Count whatever pages we pinned, in the failure scenario this will get decremented on the
+        // unpin.
+        let new_pinned_count = self.pinned_page_count_locked(token) + actual;
+        self.set_pinned_page_count_locked(token, new_pinned_count);
+
+        if status.is_ok() {
+            // If the missing pages were at the end of the range (or the range was empty) then our
+            // iteration will have just returned Ok(()). Perform one final check that we actually
+            // pinned the number of pages we expected to.
+            let expected = range.len / (::page::SIZE as u64);
+            if actual != expected {
+                core::hint::cold_path();
+                status = Err(Status::BAD_STATE);
+            } else {
+                return Ok(());
+            }
+        }
+
+        // Should any errors occur we need to unpin everything.
+        core::hint::cold_path();
+        if next_offset > range.offset {
+            self.unpin_locked(
+                token,
+                VmCowRange::new(range.offset, next_offset.wrapping_sub(range.offset)),
+                None,
+            );
+        }
+        status
+    }
+
+    /// See `VmObject::unpin`.
+    /// An optional `DeferredOps` can be provided for the purposes of performing extra debugging
+    /// checks, but otherwise has no functional requirement. The debug checks are optional as call
+    /// sites may not be able to satisfy the locking requirements to construct a `DeferredOps`, and
+    /// may know (due to be undoing a pin they themselves had started), that no checks need to be
+    /// done.
+    pub fn unpin_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        // `deferred` is only used by the `cfg(debug_assertions)` DebugUnpin range-change updates.
+        #[cfg_attr(not(debug_assertions), allow(unused_variables, unused_mut))]
+        mut deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    ) {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+
+        // verify that the range is within the object
+        assert!(range.is_bounded_by(self.size_locked(token)));
+        // forbid zero length unpins as zero length pins return errors.
+        assert!(!range.is_empty());
+
+        let start_page_offset = ::page::round_down(range.offset as usize) as u64;
+        let end_page_offset = ::page::round_up(range.end() as usize) as u64;
+
+        #[cfg(debug_assertions)]
+        // For any pages that have their pin count transition to 0, i.e. become unpinned, we want
+        // to perform a range change op. For efficiency track contiguous ranges.
+        let (mut completely_unpin_start, mut completely_unpin_len) = (0u64, 0u64);
+
+        let mut unpin_count: u64 = 0;
+        let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+            start_page_offset,
+            end_page_offset,
+            |page, off| {
+                // Only real pages can be pinned.
+                assert!(page.is_page());
+
+                let p = page.page();
+                // SAFETY: `p` is in `self`'s page list (`OBJECT` state) while `self`'s lock is held
+                // via `token`, excluding all concurrent writers of the packed `flags` byte.
+                let pin_count = unsafe { p.get_pin_count() };
+                assert!(pin_count > 0);
+                let new_pin_count = pin_count - 1;
+                // SAFETY: `p` is in the `OBJECT` state and `self`'s held lock excludes all
+                // concurrent writers of the packed `flags` byte.
+                unsafe { p.set_pin_count(new_pin_count) };
+                if new_pin_count == 0 {
+                    // SAFETY: `p` is in `self`'s page list in the `OBJECT` state and already in a
+                    // page queue.
+                    unsafe { self.move_to_not_pinned_locked(token, p, off) };
+                    #[cfg(debug_assertions)]
+                    {
+                        // Check if the current range can be extended.
+                        if completely_unpin_start + completely_unpin_len == off {
+                            completely_unpin_len += ::page::SIZE as u64;
+                        } else {
+                            // Complete any existing range and then start again at this offset.
+                            if completely_unpin_len > 0
+                                && let Some(deferred) = deferred.as_mut()
+                            {
+                                let range_update =
+                                    VmCowRange::new(completely_unpin_start, completely_unpin_len);
+                                self.range_change_update_locked(
+                                    token,
+                                    range_update,
+                                    RangeChangeOp::DebugUnpin,
+                                    Some(deferred.as_mut()),
+                                );
+                            }
+                            completely_unpin_start = off;
+                            completely_unpin_len = ::page::SIZE as u64;
+                        }
+                    }
+                }
+                unpin_count += 1;
+                Status::NEXT
+            },
+            |_gap_start, _gap_end| Status::NOT_FOUND,
+        );
+        assert!(status.is_ok(), "Tried to unpin an uncommitted page");
+
+        // Possible that we were entirely inside a spare interval without any committed pages, in
+        // which case neither the page nor gap callback would have triggered, and the assert above
+        // would succeed. This is still an error though and can catch this, and any other mistakes,
+        // by ensuring we found and decremented the pin counts from the exact expected number of
+        // pages.
+        assert!(
+            unpin_count == end_page_offset.wrapping_sub(start_page_offset) / (::page::SIZE as u64)
+        );
+
+        #[cfg(debug_assertions)]
+        // Check any leftover range.
+        if completely_unpin_len > 0
+            && let Some(deferred) = deferred
+        {
+            let range_update = VmCowRange::new(completely_unpin_start, completely_unpin_len);
+            self.range_change_update_locked(
+                token,
+                range_update,
+                RangeChangeOp::DebugUnpin,
+                Some(deferred),
+            );
+        }
+
+        let old_pinned_count = self.pinned_page_count_locked(token);
+        let (new_pinned_count, overflow) = old_pinned_count.overflowing_sub(unpin_count);
+        self.set_pinned_page_count_locked(token, new_pinned_count);
+        assert!(!overflow);
+    }
+
+    /// Helper to check whether the requested range for `lock_range_locked` /
+    /// `try_lock_range_locked` / `unlock_range_locked` is valid.
+    #[inline]
+    fn is_lock_range_valid_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> bool {
+        range.offset == 0 && range.len == self.size_locked(token)
+    }
+
+    /// See `VmObject::lock_range`.
+    pub fn lock_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        lock_state_out: Option<&mut MaybeUninit<zx_vmo_lock_state_t>>,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        let discardable_tracker =
+            self.discardable_tracker().expect("lock_range_locked requires discardable_tracker");
+
+        if !self.is_lock_range_valid_locked(token, range) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let Some(lock_state_out) = lock_state_out else {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        };
+
+        // SAFETY: `discardable_tracker` belongs to `self` and `self`'s lock is held via `token`.
+        let res = unsafe {
+            discardable_tracker.lock_discardable_locked(token, /*try_lock=*/ false)
+        };
+        // Locking must succeed if try_lock was false.
+        debug_assert!(res.is_ok());
+        let ret = res?;
+
+        // If the VMO just became unreclaimable as a result of this lock, refresh the page queue
+        // state of all of its pages, which will move them out of any reclaimable queue.
+        if ret.updated_reclaim_candidates {
+            let _ = self.page_list_locked(token).for_every_page(|page_or_marker, offset| {
+                if page_or_marker.is_page() {
+                    let page = page_or_marker.page();
+                    // SAFETY: `page` is in `self`'s page list (`OBJECT` state) while `self`'s lock
+                    // is held via `token`, excluding all concurrent writers of the packed `flags`
+                    // byte.
+                    if unsafe { page.get_pin_count() } == 0 {
+                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
+                        // queue.
+                        unsafe { self.move_to_not_pinned_locked(token, page, offset) };
+                    }
+                }
+                Status::NEXT
+            });
+        }
+
+        lock_state_out.write(zx_vmo_lock_state_t {
+            offset: range.offset,
+            size: range.len,
+            discarded_offset: 0,
+            discarded_size: if ret.was_discarded { self.size_locked(token) } else { 0 },
+        });
+
+        Ok(())
+    }
+
+    /// See `VmObject::try_lock_range`.
+    pub fn try_lock_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        let discardable_tracker =
+            self.discardable_tracker().expect("try_lock_range_locked requires discardable_tracker");
+
+        if !self.is_lock_range_valid_locked(token, range) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // SAFETY: `discardable_tracker` belongs to `self` and `self`'s lock is held via `token`.
+        let ret = unsafe {
+            discardable_tracker.lock_discardable_locked(token, /*try_lock=*/ true)
+        }?;
+
+        // If the VMO just became unreclaimable as a result of this lock, refresh the page queue
+        // state of all of its pages, which will move them out of any reclaimable queue.
+        if ret.updated_reclaim_candidates {
+            let _ = self.page_list_locked(token).for_every_page(|page_or_marker, offset| {
+                if page_or_marker.is_page() {
+                    let page = page_or_marker.page();
+                    // SAFETY: `page` is in `self`'s page list (`OBJECT` state) while `self`'s lock
+                    // is held via `token`, excluding all concurrent writers of the packed `flags`
+                    // byte.
+                    if unsafe { page.get_pin_count() } == 0 {
+                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
+                        // queue.
+                        unsafe { self.move_to_not_pinned_locked(token, page, offset) };
+                    }
+                }
+                Status::NEXT
+            });
+        }
+
+        Ok(())
+    }
+
+    /// See `VmObject::unlock_range`.
+    pub fn unlock_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        let discardable_tracker =
+            self.discardable_tracker().expect("unlock_range_locked requires discardable_tracker");
+
+        if !self.is_lock_range_valid_locked(token, range) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // SAFETY: `discardable_tracker` belongs to `self` and `self`'s lock is held via `token`.
+        let updated_reclaim_candidates =
+            unsafe { discardable_tracker.unlock_discardable_locked(token) }?;
+
+        // If the VMO just became reclaimable as a result of this unlock, refresh the page queue
+        // state of all of its pages, which will move them into the reclaimable queue.
+        if updated_reclaim_candidates {
+            // SAFETY: `discardable_tracker` belongs to `self` and `self`'s lock is held via
+            // `token`.
+            debug_assert!(unsafe { discardable_tracker.is_eligible_for_reclamation_locked(token) });
+            let _ = self.page_list_locked(token).for_every_page(|page_or_marker, offset| {
+                if page_or_marker.is_page() {
+                    let page = page_or_marker.page();
+                    // SAFETY: `page` is in `self`'s page list (`OBJECT` state) while `self`'s lock
+                    // is held via `token`, excluding all concurrent writers of the packed `flags`
+                    // byte.
+                    if unsafe { page.get_pin_count() } == 0 {
+                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
+                        // queue.
+                        unsafe { self.move_to_not_pinned_locked(token, page, offset) };
+                    }
+                }
+                Status::NEXT
+            });
+        }
+
+        Ok(())
     }
 
     /// Internal check if any pages in a range are pinned.
@@ -4796,17 +5168,6 @@ unsafe extern "C" fn rust_vm_cow_pages_pinned_page_count_locked(this: &VmCowPage
 /// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_set_pinned_page_count_locked(this: &VmCowPages, v: u64) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    this.set_pinned_page_count_locked(&mut token, v)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_reclamation_event_count_locked(this: &VmCowPages) -> u64 {
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
@@ -5133,24 +5494,6 @@ unsafe extern "C" fn rust_vm_cow_pages_query_pager_vmo_stats_locked(
         // the (possibly uninitialised) previous contents.
         unsafe { stats.write(value) };
     }))
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `page` must be a valid `VmPagePtr` in the `OBJECT` state already in a page queue.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_move_to_pinned_locked(
-    this: &VmCowPages,
-    page: VmPagePtr,
-    offset: u64,
-) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
-    unsafe {
-        let token = LockToken::new();
-        this.move_to_pinned_locked(&token, page, offset);
-    }
 }
 
 /// # Safety
@@ -5999,6 +6342,76 @@ unsafe extern "C" fn rust_vm_cow_pages_unmap_and_free_pages_locked(
     this.unmap_and_free_pages_locked(&mut token, offset, len, deferred).map(|count| {
         *out_freed_count = count;
     })
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.pin_range_locked(&mut token, range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
+///   exclusively accessed for the duration of the call, and pinned in memory until
+///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_unpin_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    deferred: Option<Pin<&mut DeferredOps<'_>>>,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.unpin_locked(&mut token, range, deferred);
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lock_range_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    lock_state_out: Option<&mut MaybeUninit<zx_vmo_lock_state_t>>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.lock_range_locked(&mut token, range, lock_state_out)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_try_lock_range_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.try_lock_range_locked(&mut token, range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_unlock_range_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.unlock_range_locked(&mut token, range)
 }
 
 #[cfg(ktest)]

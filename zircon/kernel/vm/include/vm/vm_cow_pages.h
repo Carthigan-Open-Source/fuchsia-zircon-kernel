@@ -1437,9 +1437,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // and cannot be deleted.
   bool MergeContentWithChildLocked() TA_REQ(lock());
 
-  // Moves an existing page to the wired queue as a consequence of the page being pinned.
-  void MoveToPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
-
   // Updates the page queue of an existing non-pinned page, moving it to whichever queue is
   // appropriate.
   void MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
@@ -1486,10 +1483,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   void ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) TA_REQ(lock());
 
   void DropChildLocked(VmCowPages* c) TA_REQ(lock());
-
-  // Helper to check whether the requested range for LockRangeLocked() / TryLockRangeLocked() /
-  // UnlockRangeLocked() is valid.
-  bool IsLockRangeValidLocked(VmCowRange range) const TA_REQ(lock());
 
   // If page is still at offset, replace it with a different page.  If with_loaned is true, replace
   // with a loaned page.  If with_loaned is false, replace with a non-loaned page and a page_request
@@ -1673,7 +1666,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   uint32_t children_list_len_locked() const TA_REQ(lock());
   void set_children_list_len_locked(uint32_t v) TA_REQ(lock());
-  void set_pinned_page_count_locked(uint64_t v) TA_REQ(lock());
   void set_reclamation_event_count_locked(uint64_t v) TA_REQ(lock());
   int64_t high_priority_count_locked() const TA_REQ(lock());
   void set_high_priority_count_locked(int64_t v) TA_REQ(lock());
@@ -2244,7 +2236,6 @@ __PURE uint64_t rust_vm_cow_pages_heap_allocation_bytes_locked(const VmCowPages*
 __PURE uint32_t rust_vm_cow_pages_children_list_len_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_children_list_len_locked(const VmCowPages* cow, uint32_t v);
 __PURE uint64_t rust_vm_cow_pages_pinned_page_count_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_pinned_page_count_locked(const VmCowPages* cow, uint64_t v);
 __PURE uint64_t rust_vm_cow_pages_reclamation_event_count_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_reclamation_event_count_locked(const VmCowPages* cow, uint64_t v);
 __PURE int64_t rust_vm_cow_pages_high_priority_count_locked(const VmCowPages* cow);
@@ -2266,7 +2257,6 @@ __PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_can_decommit_zero_pages(const VmCowPages* cow);
 zx_status_t rust_vm_cow_pages_query_pager_vmo_stats_locked(const VmCowPages* cow, bool reset,
                                                            zx_pager_vmo_stats_t* stats);
-void rust_vm_cow_pages_move_to_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_move_to_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_update_dirty_state_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset,
@@ -2353,6 +2343,13 @@ zx_status_t rust_vm_cow_pages_unmap_and_free_pages_locked(VmCowPages* cow, uint6
                                                           uint64_t len,
                                                           VmCowPages::DeferredOps* deferred,
                                                           uint64_t* out_freed_count);
+zx_status_t rust_vm_cow_pages_pin_range_locked(VmCowPages* cow, VmCowRange range);
+void rust_vm_cow_pages_unpin_locked(VmCowPages* cow, VmCowRange range,
+                                    VmCowPages::DeferredOps* deferred);
+zx_status_t rust_vm_cow_pages_lock_range_locked(VmCowPages* cow, VmCowRange range,
+                                                zx_vmo_lock_state_t* lock_state_out);
+zx_status_t rust_vm_cow_pages_try_lock_range_locked(VmCowPages* cow, VmCowRange range);
+zx_status_t rust_vm_cow_pages_unlock_range_locked(VmCowPages* cow, VmCowRange range);
 }
 
 // VmPageOrMarkerRef is passed by value to Rust (`rust_vm_cow_pages_make_page_from_reference`,
@@ -2415,9 +2412,6 @@ inline void VmCowPages::set_root_parent_offset_locked(uint64_t v) {
 inline uint64_t VmCowPages::pinned_page_count_locked() const {
   return rust_vm_cow_pages_pinned_page_count_locked(this);
 }
-inline void VmCowPages::set_pinned_page_count_locked(uint64_t v) {
-  rust_vm_cow_pages_set_pinned_page_count_locked(this, v);
-}
 inline uint64_t VmCowPages::ReclamationEventCountLocked() const {
   return rust_vm_cow_pages_reclamation_event_count_locked(this);
 }
@@ -2467,9 +2461,6 @@ inline bool VmCowPages::can_decommit_zero_pages() const {
 }
 inline zx_status_t VmCowPages::QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) {
   return rust_vm_cow_pages_query_pager_vmo_stats_locked(this, reset, stats);
-}
-inline void VmCowPages::MoveToPinnedLocked(vm_page_t* page, uint64_t offset) {
-  rust_vm_cow_pages_move_to_pinned_locked(this, page, offset);
 }
 inline void VmCowPages::MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) {
   rust_vm_cow_pages_move_to_not_pinned_locked(this, page, offset);
@@ -2642,6 +2633,22 @@ inline zx::result<uint64_t> VmCowPages::UnmapAndFreePagesLocked(uint64_t offset,
     return zx::error(status);
   }
   return zx::ok(freed_count);
+}
+inline zx_status_t VmCowPages::PinRangeLocked(VmCowRange range) {
+  return rust_vm_cow_pages_pin_range_locked(this, range);
+}
+inline void VmCowPages::UnpinLocked(VmCowRange range, DeferredOps* deferred) {
+  rust_vm_cow_pages_unpin_locked(this, range, deferred);
+}
+inline zx_status_t VmCowPages::LockRangeLocked(VmCowRange range,
+                                               zx_vmo_lock_state_t* lock_state_out) {
+  return rust_vm_cow_pages_lock_range_locked(this, range, lock_state_out);
+}
+inline zx_status_t VmCowPages::TryLockRangeLocked(VmCowRange range) {
+  return rust_vm_cow_pages_try_lock_range_locked(this, range);
+}
+inline zx_status_t VmCowPages::UnlockRangeLocked(VmCowRange range) {
+  return rust_vm_cow_pages_unlock_range_locked(this, range);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_

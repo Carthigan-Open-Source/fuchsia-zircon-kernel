@@ -20,7 +20,7 @@ use crate::platform_rs::timer::current_mono_time;
 pub use crate::vm::vm_cow_pages::DiscardablePageCounts;
 use crate::vm::vm_cow_pages::{VmCowPages, VmCowPagesLock, VmCowPagesLockClass};
 use zx_status::Status;
-use zx_types::{ZX_TIME_INFINITE, zx_instant_mono_t, zx_status_t};
+use zx_types::{ZX_TIME_INFINITE, zx_instant_mono_t};
 
 /// Tracks the current state of a discardable VMO, depending on the lock count and whether
 /// it has been discarded.
@@ -1079,60 +1079,6 @@ unsafe extern "C" fn rust_discardable_vmo_tracker_remove_from_discardable_list_l
     let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
     // SAFETY: `token` is for the owning VmCowPages' lock, per the above.
     unsafe { tracker.remove_from_discardable_list_locked(&mut token) };
-}
-
-/// Locks a discardable tracker while the owning VMO lock is held.
-///
-/// # Safety
-///
-/// `tracker` must point to a live, pinned `DiscardableVmoTracker` whose address remains
-/// stable until it is unlinked from the discardable lists, and the caller must hold the owning
-/// `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_lock_discardable_locked(
-    tracker: *const DiscardableVmoTracker,
-    try_lock: bool,
-    was_discarded_out: &mut bool,
-    updated_reclaim_candidates_out: &mut bool,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `tracker` points to a live instance. The C++ facade object is
-    // neither copyable nor movable, so its address is stable.
-    let tracker = unsafe { Pin::new_unchecked(&*tracker) };
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: `token` is for the owning VmCowPages' lock, per the above.
-    let res = unsafe { tracker.lock_discardable_locked(&mut token, try_lock) };
-    // The only failure is `UNAVAILABLE`, from try-locking a discarded VMO.
-    debug_assert!(res.is_ok() || res == Err(Status::UNAVAILABLE));
-    let outcome =
-        res.unwrap_or(LockOutcome { was_discarded: true, updated_reclaim_candidates: false });
-    *was_discarded_out = outcome.was_discarded;
-    *updated_reclaim_candidates_out = outcome.updated_reclaim_candidates;
-    Status::result_into_raw(res.map(|_| ()))
-}
-
-/// Unlocks a discardable tracker while the owning VMO lock is held.
-///
-/// # Safety
-///
-/// `tracker` must point to a live, pinned `DiscardableVmoTracker`, and the caller must hold the
-/// owning `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_unlock_discardable_locked(
-    tracker: *const DiscardableVmoTracker,
-    updated_reclaim_candidates_out: &mut bool,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `tracker` points to a live instance. The C++ facade object is
-    // neither copyable nor movable, so its address is stable.
-    let tracker = unsafe { Pin::new_unchecked(&*tracker) };
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: `token` is for the owning VmCowPages' lock, per the above.
-    let res = unsafe { tracker.unlock_discardable_locked(&mut token) };
-    *updated_reclaim_candidates_out = res.unwrap_or(false);
-    Status::result_into_raw(res.map(|_| ()))
 }
 
 /// Returns whether this tracker is eligible for reclamation.
