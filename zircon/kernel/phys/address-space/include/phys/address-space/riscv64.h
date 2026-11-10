@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_RISCV64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
-#define ZIRCON_KERNEL_ARCH_RISCV64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#ifndef ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_RISCV64_H_
+#define ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_RISCV64_H_
 
 #include <lib/arch/riscv64/feature.h>
 #include <lib/arch/riscv64/paging-traits.h>
@@ -25,4 +25,4 @@ inline arch::RiscvMemoryType ArchMmioMemoryType() {
 
 inline arch::RiscvPagingTraitsBase::SystemState ArchCreatePagingState() { return {}; }
 
-#endif  // ZIRCON_KERNEL_ARCH_RISCV64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#endif  // ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_RISCV64_H_

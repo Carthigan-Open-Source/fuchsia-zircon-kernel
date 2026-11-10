@@ -57,6 +57,6 @@ static_library("allocation") {
       "allocation-init.cc",
       "allocation.cc",
     ]
-    deps += [ "//zircon/kernel/phys:address-space.header" ]
+    deps += [ "//zircon/kernel/phys/address-space:headers" ]
   }
 }

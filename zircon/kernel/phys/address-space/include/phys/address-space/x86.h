@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
-#define ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#ifndef ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_X86_H_
+#define ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_X86_H_
 
 #include <lib/arch/x86/boot-cpuid.h>
 #include <lib/arch/x86/paging-traits.h>
@@ -24,4 +24,4 @@ inline auto ArchCreatePagingState() {
   return state;
 }
 
-#endif  // ZIRCON_KERNEL_ARCH_X86_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#endif  // ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_X86_H_

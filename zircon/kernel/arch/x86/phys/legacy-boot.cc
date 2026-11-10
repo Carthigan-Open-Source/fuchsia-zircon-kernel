@@ -23,7 +23,7 @@
 #include <ktl/ranges.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>

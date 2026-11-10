@@ -7,7 +7,7 @@
 #include <lib/devicetree/devicetree.h>
 
 #include <fbl/alloc_checker.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>

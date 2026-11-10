@@ -41,7 +41,7 @@ if (current_cpu == "x64" || current_cpu == "arm64" ||
 config("configuration") {
   visibility = [
     ":*",
-    "//zircon/kernel/phys:address-space.header",
+    "//zircon/kernel/phys/address-space:headers",
   ]
   defines = [ "LIB_ARCH_PAGING_CONFIGURATION=\"$paging_configuration\"" ]
 }

@@ -22,7 +22,7 @@
 #include <ktl/span.h>
 #include <ktl/utility.h>
 #include <ktl/variant.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 
 #include <ktl/enforce.h>

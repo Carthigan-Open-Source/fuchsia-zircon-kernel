@@ -153,68 +153,6 @@ if (toolchain_environment == "kernel.phys" ||
     ]
   }
 
-  source_set("address-space.header") {
-    visibility = [
-      ":*",
-      "$arch_phys:address-space",
-      "allocation:*",
-      "handoff-prep:*",
-      "log:*",
-    ]
-    public_configs = [
-      "//zircon/kernel/lib/page:configuration",
-      ":includes",
-    ]
-
-    public = [
-      "$arch_phys/include/phys/arch/address-space.h",
-      "include/phys/address-space.h",
-    ]
-
-    public_deps = [
-      "runtime:headers",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-
-      # <phys/address-space.h> has #include <lib/fit/function.h>
-      "//sdk/lib/fit",
-
-      # <phys/address-space.h> has #include <lib/memalloc/range.h>
-      "//zircon/kernel/phys/lib/memalloc",
-
-      # <phys/address-space.h> has #include <lib/arch/paging.h>
-      # <phys/arch/address-space.h> has #include
-      # <lib/arch/${zircon_cpu}/paging-traits.h>
-      "//zircon/kernel/lib/arch:headers",
-
-      # <phys/address-space.h> has #include <hwreg/array.h>
-      "//zircon/system/ulib/hwreg:headers",
-    ]
-  }
-
-  static_library("address-space") {
-    complete_static_lib = true
-
-    public_deps = [ ":address-space.header" ]
-
-    sources = [ "address-space.cc" ]
-    deps = [
-      ":address-space-map",
-      "$arch_phys:address-space",
-      "allocation",
-      "uart",
-      "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/system/ulib/uart",
-    ]
-  }
-
-  static_library("address-space-map") {
-    public_deps = [ ":address-space.header" ]
-
-    sources = [ "address-space-map.cc" ]
-    deps = [ "allocation" ]
-  }
-
   library_headers("stdout.headers") {
     headers = [ "phys/stdout.h" ]
     include_dir = "./include/"
@@ -277,7 +215,7 @@ if (toolchain_environment == "kernel.phys" ||
       "zbi-memory.cc",
     ]
     deps = [
-      ":address-space",
+      "address-space",
       "allocation",
       "runtime",
       "//src/lib/zbitl",
@@ -305,7 +243,7 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     public_configs = [ ":includes" ]
     public_deps = [
-      ":address-space.header",
+      "address-space:headers",
       "allocation",
       "//sdk/lib/fit",
       "//src/lib/elfldltl",
@@ -341,10 +279,7 @@ if (toolchain_environment == "kernel.phys" ||
 }
 
 config("includes") {
-  include_dirs = [
-    "include",
-    "//zircon/kernel/arch/${zircon_cpu}/phys/include",
-  ]
+  include_dirs = [ "include" ]
 }
 
 group("tests") {

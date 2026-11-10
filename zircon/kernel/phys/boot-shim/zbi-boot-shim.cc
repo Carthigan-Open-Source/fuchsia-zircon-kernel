@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/main.h>

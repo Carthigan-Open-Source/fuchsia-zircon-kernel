@@ -54,7 +54,7 @@ source_set("boot-zbi") {
   if (!is_efi_toolchain) {
     sources += [ "fixed-address-boot-zbi.cc" ]
     deps += [
-      "..:address-space",
+      "../address-space",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/system/ulib/fbl",
     ]

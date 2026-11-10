@@ -6,7 +6,7 @@
 
 #include "phys/log/log.h"
 
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 
 Log* gLog;
 

@@ -26,10 +26,9 @@ zbi_executable("physboot") {
     "//zircon/kernel/phys",
   ]
   deps = [
-    "..:address-space",
-    "..:address-space-map",
     "..:elf-image",
     "..:stdout",
+    "../address-space",
     "../allocation",
     "../boot-zbi",
     "../handoff",
@@ -88,7 +87,7 @@ kernel_elf_binary("physboot-hello-world-test") {
 
   deps = [
     ":physboot.kernel",
-    "..:address-space",
+    "../address-space:headers",
     "../handoff",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching:self-test",

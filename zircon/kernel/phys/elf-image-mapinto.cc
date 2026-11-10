@@ -4,11 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/elf-image.h>
 
 // This method is in a separate file so that users of the phys:elf-image
-// static_library() need not link in phys:address-space if they don't use it.
+// static_library() need not link in phys/address-space if they don't use it.
 
 fit::result<AddressSpace::MapError> ElfImage::MapInto(MapSegmentFunction map_segment) const {
   fit::result<AddressSpace::MapError> result = fit::ok();

@@ -10,20 +10,6 @@ import("//build/toolchain/variant.gni")
 if (toolchain_environment == "kernel.phys") {
   assert(current_cpu == "riscv64")
 
-  # riscv64-specific definitions for things in <phys/address-space.h>.
-  static_library("address-space") {
-    visibility = [ "//zircon/kernel/phys:*" ]
-
-    complete_static_lib = true
-
-    sources = [ "address-space.cc" ]
-    deps = [
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/phys:address-space.header",
-    ]
-  }
-
   config("qemu.config") {
     # Like ZBI executables, direct QEMU phys executables can be loaded
     # anywhere, so they are linked at 0.
@@ -35,10 +21,6 @@ if (toolchain_environment == "kernel.phys") {
     deps = [ "//zircon/kernel/lib/arch" ]
     libs = [ "//zircon/kernel/phys/linuxboot-pic.ld" ]
   }
-}
-
-config("includes") {
-  include_dirs = [ "include" ]
 }
 
 group("tests") {

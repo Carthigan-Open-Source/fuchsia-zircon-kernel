@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/x86/boot-cpuid.h>
+#include <lib/arch/x86/system.h>
 #include <lib/fit/defer.h>
 #include <lib/memalloc/pool.h>
 #include <stdio.h>
@@ -17,7 +18,7 @@
 #include <ktl/limits.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
@@ -110,4 +111,19 @@ void ArchSetUpAddressSpace(AddressSpace& aspace) {
   // Now that we've bootstrapped, we no longer have any allocation
   // restrictions.
   aspace.SetPageTableAllocationBounds(ktl::nullopt, ktl::nullopt);
+}
+
+void AddressSpace::ArchInstall() const {
+  auto cr4 = arch::X86Cr4::Read();
+
+  // Disable global pages before installing the new root page table to ensure
+  // that any prior global TLB entries are flushed.
+  cr4.set_pge(0).Write();
+
+  // Set the new page table root. This will flush the TLB.
+  arch::X86Cr3::Write(root_paddr());
+
+  // Now that we have installed the new root, re-enable global pages. Doing
+  // this before the installation could result in more stale TLB entries.
+  cr4.set_pge(1).Write();
 }

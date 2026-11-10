@@ -13,7 +13,7 @@
 
 #include <ktl/array.h>
 #include <ktl/limits.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>

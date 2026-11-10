@@ -14,7 +14,7 @@
 #include <ktl/byte.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/elf-image.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/runtime/self.h>

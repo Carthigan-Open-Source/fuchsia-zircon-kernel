@@ -16,7 +16,7 @@
 
 #include <fbl/algorithm.h>
 #include <ktl/byte.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>

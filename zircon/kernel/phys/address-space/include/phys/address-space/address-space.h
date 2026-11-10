@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ADDRESS_SPACE_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ADDRESS_SPACE_H_
+#ifndef ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ADDRESS_SPACE_H_
+#define ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ADDRESS_SPACE_H_
 
 #include <lib/arch/paging-traits.h>
 #include <lib/fit/function.h>
@@ -19,7 +19,17 @@
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
-#include <phys/arch/address-space.h>
+
+// TODO(https://fxbug.dev/581892793): Use #elifdef when possible.
+#if defined(__aarch64__)
+#include <phys/address-space/arm64.h>
+#elif defined(__riscv)
+#include <phys/address-space/riscv64.h>
+#elif defined(__x86_64__)
+#include <phys/address-space/x86.h>
+#else
+#error "unsupported machine"
+#endif
 
 #ifndef LIB_ARCH_PAGING_CONFIGURATION
 #error "LIB_ARCH_PAGING_CONFIGURATION not defined?!"
@@ -240,7 +250,7 @@ class AddressSpace {
 
   // The architecture-specific subroutine of Install().
   //
-  // Defined in //zircon/kernel/arch/$arch/phys/address-space.cc
+  // Defined in //zircon/kernel/phys/address-space/${zircon_cpu}-address-space.cc
   void ArchInstall() const;
 
   fit::inline_function<PageTableDirectIo(uint64_t)> paddr_to_io_ = GetPageTableDirectIo;
@@ -272,4 +282,4 @@ class AddressSpace {
   ktl::optional<uint64_t> pt_allocation_upper_bound_;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ADDRESS_SPACE_H_
+#endif  // ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ADDRESS_SPACE_H_

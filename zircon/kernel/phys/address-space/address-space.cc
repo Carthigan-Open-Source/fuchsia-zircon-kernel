@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/address-space.h"
+#include "phys/address-space/address-space.h"
 
 #include <inttypes.h>
 #include <lib/arch/paging.h>

@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/address-space.h"
-
 #include <lib/arch/arm64/paging-traits.h>
 #include <lib/arch/arm64/system.h>
 #include <lib/arch/cache.h>
@@ -20,8 +18,8 @@
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/arch/address-space.h>
 
 #include <ktl/enforce.h>
 

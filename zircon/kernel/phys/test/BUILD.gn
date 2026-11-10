@@ -61,8 +61,8 @@ source_set("devicetree-test-main") {
   sources = [ "devicetree-test-main.cc" ]
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
-    "..:address-space",
     "..:stdout",
+    "../address-space",
     "../boot-shim:devicetree",
     "../runtime",
     "../uart",
@@ -201,7 +201,7 @@ common_test("memory-test") {
   sources = [ "phys-memory-test.cc" ]
   deps = [
     ":test-main",
-    "..:address-space",
+    "../address-space",
     "../allocation",
     "../uart",
     "//zircon/kernel/lib/ktl",
@@ -233,8 +233,8 @@ phys_zbi_test("zbi-decompress-test") {
   sources = [ "decompress-test.cc" ]
   deps = [
     ":test-main",
-    "..:address-space",
     "..:zbi-memory",
+    "../address-space",
     "../allocation",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
@@ -253,8 +253,8 @@ zbi_executable("boot-zbi-load-test") {
     #":physboot-test-data.zbi",
     ":test-main",
     ":turducken",
-    "..:address-space",
     "..:zbi-memory",
+    "../address-space",
     "../allocation",
     "../boot-zbi",
     "//src/lib/zbitl",
@@ -294,8 +294,8 @@ source_set("turducken") {
   sources = [ "turducken.cc" ]
   deps = [
     ":zbi-test-main",
-    "..:address-space",
     "..:zbi-memory",
+    "../address-space",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",

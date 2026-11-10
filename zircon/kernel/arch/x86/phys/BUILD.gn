@@ -24,8 +24,8 @@ if (current_cpu == "x64") {
     deps = [
       "//src/lib/zbitl",
       "//zircon/kernel/lib/acpi_lite",
-      "//zircon/kernel/phys:address-space",
       "//zircon/kernel/phys:stdout",
+      "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/memalloc",
@@ -76,7 +76,7 @@ if (current_cpu == "x64") {
     deps = [
       ":linuxboot.h",
       "//zircon/kernel/lib/arch",
-      "//zircon/kernel/phys:address-space",
+      "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/lib/memalloc",
       "//zircon/kernel/phys/runtime",
@@ -88,28 +88,6 @@ if (current_cpu == "x64") {
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
     ]
-  }
-
-  # x86-specific definitions for things in <phys/address-space.h>.
-  static_library("address-space") {
-    visibility = [ "//zircon/kernel/phys:address-space" ]
-
-    complete_static_lib = true
-
-    sources = [
-      "address-space-install.cc",
-      "address-space.cc",
-    ]
-    deps = [
-      "//sdk/lib/fit",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/phys:address-space.header",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/kernel/phys/runtime",
-    ]
-    include_dirs = [ "//." ]
   }
 }
 
@@ -133,7 +111,7 @@ if (current_cpu == "x64") {
     include_dirs = [ "//zircon/kernel/phys/test" ]
     deps = [
       ":legacy-boot",
-      "//zircon/kernel/phys:address-space",
+      "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/allocation",
       "//zircon/kernel/phys/runtime",
       "//zircon/kernel/phys/test:test-main",

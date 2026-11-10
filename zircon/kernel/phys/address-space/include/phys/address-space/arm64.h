@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_ARM64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
-#define ZIRCON_KERNEL_ARCH_ARM64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#ifndef ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ARM64_H_
+#define ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ARM64_H_
 
 #include <lib/arch/arm64/memory.h>
 #include <lib/arch/arm64/paging-traits.h>
@@ -26,4 +26,4 @@ inline arch::ArmSystemPagingState ArchCreatePagingState(
       mair, arch::ArmShareabilityAttribute::kInner);
 }
 
-#endif  // ZIRCON_KERNEL_ARCH_ARM64_PHYS_INCLUDE_PHYS_ARCH_ADDRESS_SPACE_H_
+#endif  // ZIRCON_KERNEL_PHYS_ADDRESS_SPACE_INCLUDE_PHYS_ADDRESS_SPACE_ARM64_H_

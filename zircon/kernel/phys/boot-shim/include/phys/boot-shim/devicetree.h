@@ -27,7 +27,7 @@
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/new.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/info.h>

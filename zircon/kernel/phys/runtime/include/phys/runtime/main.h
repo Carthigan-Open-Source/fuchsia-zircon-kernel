@@ -23,7 +23,7 @@
 struct ArchPhysInfo;
 extern ArchPhysInfo* gArchPhysInfo;
 
-// Defined in <phys/address-space.h>
+// Defined in <phys/address-space/address-space.h>
 class AddressSpace;
 
 // There's never any such object but the static analysis API requires some

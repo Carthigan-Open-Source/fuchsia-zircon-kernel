@@ -49,9 +49,9 @@ zbi_executable("basic-elf-loading-test") {
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:address-space",
     "//zircon/kernel/phys:elf-image",
     "//zircon/kernel/phys:zbi-memory",
+    "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/kernel-package",
   ]
@@ -98,10 +98,9 @@ zbi_executable("virtual-address-loading-test.executable") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:address-space",
-    "//zircon/kernel/phys:address-space-map",
     "//zircon/kernel/phys:elf-image",
     "//zircon/kernel/phys:zbi-memory",
+    "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/kernel-package",
   ]

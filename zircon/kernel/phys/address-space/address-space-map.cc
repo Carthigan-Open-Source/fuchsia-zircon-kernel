@@ -4,12 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 
-// This method is in a separate file and separate GN phys:address-space-map
-// static_library() so that its users don't need to link in the bootstrapping
-// dependencies if they only need to Map into an existing AddressSpace.
+// This method is in a separate file within the address-space static_library()
+// so that its users don't need to link in the bootstrapping dependencies if
+// they only need to Map into an existing AddressSpace.
 
 fit::result<AddressSpace::MapError> AddressSpace::Map(uint64_t vaddr, uint64_t size, uint64_t paddr,
                                                       AddressSpace::MapSettings settings) {

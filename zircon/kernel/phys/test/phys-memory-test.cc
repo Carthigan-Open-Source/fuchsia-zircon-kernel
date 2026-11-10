@@ -12,7 +12,7 @@
 #include <fbl/algorithm.h>
 #include <ktl/byte.h>
 #include <ktl/span.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/allocation/new.h>
 

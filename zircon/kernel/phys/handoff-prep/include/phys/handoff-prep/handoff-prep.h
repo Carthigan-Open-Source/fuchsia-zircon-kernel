@@ -24,7 +24,7 @@
 #include <ktl/span.h>
 #include <ktl/tuple.h>
 #include <ktl/utility.h>
-#include <phys/address-space.h>
+#include <phys/address-space/address-space.h>
 #include <phys/allocation/new.h>
 #include <phys/allocation/zbitl.h>
 #include <phys/elf-image.h>
