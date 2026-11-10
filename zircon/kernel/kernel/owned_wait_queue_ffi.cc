@@ -12,9 +12,6 @@
 
 extern "C" {
 
-static_assert(sizeof(ffi::Uninitialized<Thread::UnblockList>) == sizeof(Thread::UnblockList));
-static_assert(alignof(ffi::Uninitialized<Thread::UnblockList>) == alignof(Thread::UnblockList));
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_unblock_list_init(ffi::Uninitialized<Thread::UnblockList>* list) {
   DEBUG_ASSERT(list != nullptr);
@@ -25,22 +22,6 @@ FFI_ALWAYS_INLINE void cpp_thread_unblock_list_init(ffi::Uninitialized<Thread::U
 FFI_ALWAYS_INLINE void cpp_thread_unblock_list_destroy(Thread::UnblockList* list) {
   DEBUG_ASSERT(list != nullptr);
   ktl::destroy_at(list);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_owned_wait_queue_wake_requeue_hook_allow(
-    OwnedWaitQueue::IWakeRequeueHook* hook, const Thread* t) TA_NO_THREAD_SAFETY_ANALYSIS {
-  DEBUG_ASSERT(hook != nullptr);
-  DEBUG_ASSERT(t != nullptr);
-  return hook->Allow(*t);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_owned_wait_queue_wake_requeue_hook_on_wake_or_requeue(
-    OwnedWaitQueue::IWakeRequeueHook* hook, Thread* t) TA_NO_THREAD_SAFETY_ANALYSIS {
-  DEBUG_ASSERT(hook != nullptr);
-  DEBUG_ASSERT(t != nullptr);
-  hook->OnWakeOrRequeue(*t);
 }
 
 }  // extern "C"

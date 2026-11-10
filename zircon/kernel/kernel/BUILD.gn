@@ -14,7 +14,6 @@ source_set("kernel") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "brwlock.cc",
     "cpu_distance_map.cc",
     "cpu_distance_map_ffi.cc",
     "cpu_search_set.cc",
@@ -327,55 +326,28 @@ kernel_bindgen_crate("owned-wait-queue-bindings") {
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [
-    "cpp_owned_wait_queue_.*",
-    "cpp_thread_unblock_list_.*",
-  ]
+  function_allowlist = [ "cpp_thread_unblock_list_.*" ]
   type_allowlist = [
     "WaitQueueBase",
     "OwnedWaitQueue",
-    "OwnedWaitQueue::BAAOLockingDetails",
-    "OwnedWaitQueue_BAAOLockingDetails",
-    "OwnedWaitQueue::IWakeRequeueHook",
-    "OwnedWaitQueue_IWakeRequeueHook",
-    "OwnedWaitQueue::WakeThreadsResult",
-    "OwnedWaitQueue_WakeThreadsResult",
-    "OwnedWaitQueue::WakeOption",
-    "OwnedWaitQueue_WakeOption",
-    "ResourceOwnership",
-    "Interruptible",
-    "ForceInheritance",
     "SchedulerState::EffectiveProfile",
     "SchedulerState_EffectiveProfile",
     "Thread::UnblockList",
     "Thread_UnblockList",
   ]
   var_allowlist = [ "OwnedWaitQueue_kOwnedMagic" ]
-  var_blocklist = [ "OwnedWaitQueue_default_wake_hooks_" ]
   opaque_types = [
     "WaitQueueBase",
-    "OwnedWaitQueue::IWakeRequeueHook",
-    "OwnedWaitQueue_IWakeRequeueHook",
     "SchedulerState::EffectiveProfile",
     "SchedulerState_EffectiveProfile",
     "Thread::UnblockList",
     "Thread_UnblockList",
   ]
-  rustified_enum = [
-    "OwnedWaitQueue::WakeOption",
-    "OwnedWaitQueue_WakeOption",
-    "ResourceOwnership",
-    "Interruptible",
-    "ForceInheritance",
-  ]
   type_blocklist = [
     "WaitQueueBase_.*",
-    "OwnedWaitQueue_DefaultWakeHooks",
-    "Deadline",
     "SchedulerState_BaseProfile",
     "SchedulerState_WaitQueueInheritedSchedulerState",
     "Thread",
-    "zx_status_t",
   ]
   function_blocklist = [
     "WaitQueueBase_.*",
@@ -383,15 +355,12 @@ kernel_bindgen_crate("owned-wait-queue-bindings") {
     "SchedulerState_EffectiveProfile_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [
     "non_camel_case_types",
     "non_upper_case_globals",
   ]
   raw_lines = [
     "#![no_std]",
-    "pub use zx_types::zx_status_t;",
-    "pub type Deadline = core::ffi::c_void;",
     "pub type Thread = core::ffi::c_void;",
     "pub type SchedulerState_BaseProfile = core::ffi::c_void;",
     "pub type SchedulerState_WaitQueueInheritedSchedulerState = core::ffi::c_void;",
@@ -537,6 +506,7 @@ kernel_rust_mod("kernel-rs") {
     "align.rs",
     "auto_preempt_disabler.rs",
     "bits.rs",
+    "brwlock.rs",
     "cpu_distance_map.rs",
     "cpu_search_set.rs",
     "deadline.rs",

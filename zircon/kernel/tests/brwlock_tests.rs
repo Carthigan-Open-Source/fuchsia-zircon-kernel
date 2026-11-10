@@ -25,7 +25,7 @@ mod brwlock_tests {
         self, DEFAULT_PRIORITY, HIGH_PRIORITY, ThreadPtr, create_with_priority,
     };
     use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask, highest_cpu_set, lowest_cpu_set};
-    use crate::ksync_kernel::{RawBrwLockNoPi, RawBrwLockPi};
+    use crate::ksync_kernel::{TrackedBrwLockNoPi, TrackedBrwLockPi};
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 
     unsafe extern "C" {
@@ -178,10 +178,7 @@ mod brwlock_tests {
                     let num_writers: u32 = local_state >> 16;
                     expect_le!(num_readers, READERS as u32, "Too many readers");
                     expect_true!(num_writers == 0 || num_writers == 1, "Too many writers");
-                    expect_true!(
-                        num_readers == 0 || num_writers == 0,
-                        "Readers and writers"
-                    );
+                    expect_true!(num_readers == 0 || num_writers == 0, "Readers and writers");
                     thread::r#yield();
                 }
 
@@ -282,36 +279,36 @@ mod brwlock_tests {
     /// parallel readers(PI)
     #[test]
     fn parallel_readers_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockPi>::run_test::<8, 0>());
+        assert_true!(BrwLockTest::<TrackedBrwLockPi>::run_test::<8, 0>());
     }
 
     /// single writer(PI)
     #[test]
     fn single_writer_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockPi>::run_test::<0, 4>());
+        assert_true!(BrwLockTest::<TrackedBrwLockPi>::run_test::<0, 4>());
     }
 
     /// readers and writer(PI)
     #[test]
     fn readers_and_writer_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockPi>::run_test::<4, 2>());
+        assert_true!(BrwLockTest::<TrackedBrwLockPi>::run_test::<4, 2>());
     }
 
     /// parallel readers(No PI)
     #[test]
     fn parallel_readers_no_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockNoPi>::run_test::<8, 0>());
+        assert_true!(BrwLockTest::<TrackedBrwLockNoPi>::run_test::<8, 0>());
     }
 
     /// single writer(No PI)
     #[test]
     fn single_writer_no_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockNoPi>::run_test::<0, 4>());
+        assert_true!(BrwLockTest::<TrackedBrwLockNoPi>::run_test::<0, 4>());
     }
 
     /// readers and writer(No PI)
     #[test]
     fn readers_and_writer_no_pi() {
-        assert_true!(BrwLockTest::<RawBrwLockNoPi>::run_test::<4, 2>());
+        assert_true!(BrwLockTest::<TrackedBrwLockNoPi>::run_test::<4, 2>());
     }
 }

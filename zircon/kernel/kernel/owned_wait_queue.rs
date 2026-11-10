@@ -38,26 +38,11 @@ use owned_wait_queue_bindings as bindings;
 use pin_init::{PinInit, pin_data, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;
-use zx_types::{ZX_ERR_INTERNAL_INTR_KILLED, zx_status_t};
+use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
 /// Magic value identifying an [`OwnedWaitQueue`].
 pub const OWNED_MAGIC: u32 = fbl::magic(b"ownq");
 static_assert!(OWNED_MAGIC == bindings::OwnedWaitQueue_kOwnedMagic);
-
-static_assert!(ResourceOwnership::Normal as i32 == bindings::ResourceOwnership::Normal as i32);
-static_assert!(ResourceOwnership::Reader as i32 == bindings::ResourceOwnership::Reader as i32);
-static_assert!(size_of::<ResourceOwnership>() == size_of::<bindings::ResourceOwnership>());
-static_assert!(align_of::<ResourceOwnership>() == align_of::<bindings::ResourceOwnership>());
-
-static_assert!(Interruptible::No as u8 == bindings::Interruptible::No as u8);
-static_assert!(Interruptible::Yes as u8 == bindings::Interruptible::Yes as u8);
-static_assert!(size_of::<Interruptible>() == size_of::<bindings::Interruptible>());
-static_assert!(align_of::<Interruptible>() == align_of::<bindings::Interruptible>());
-
-static_assert!(ForceInheritance::No as u8 == bindings::ForceInheritance::No as u8);
-static_assert!(ForceInheritance::Yes as u8 == bindings::ForceInheritance::Yes as u8);
-static_assert!(size_of::<ForceInheritance>() == size_of::<bindings::ForceInheritance>());
-static_assert!(align_of::<ForceInheritance>() == align_of::<bindings::ForceInheritance>());
 
 // `ChainLockResult` crosses the FFI boundary as the `int32_t` value of the C++
 // `ChainLock::Result` enumerator, which is checked by matching `static_assert`s in
@@ -508,8 +493,14 @@ pub trait IWakeRequeueHook {
     ///
     /// `allow` may be called multiple times for the same thread during a locking operation if the
     /// code needs to back off and attempt to lock the set of threads to be woken multiple times.
+    ///
+    /// # Safety
+    ///
+    /// `t` must currently be blocked in a wait queue whose lock is held by the active
+    /// `ChainLockTransaction` (providing synchronized read-only access to `t`'s wait-queue state,
+    /// equivalent to C++ `TA_REQ_SHARED(t.get_lock())`).
     #[inline]
-    fn allow(&mut self, _t: &Thread) -> bool {
+    unsafe fn allow(&mut self, _t: &Thread) -> bool {
         true
     }
 
@@ -527,55 +518,6 @@ pub(crate) struct DefaultWakeHooks;
 
 impl IWakeRequeueHook for DefaultWakeHooks {}
 
-/// Adapts a C++ `OwnedWaitQueue::IWakeRequeueHook` for use as an [`IWakeRequeueHook`].
-struct CppWakeRequeueHook {
-    // Safety invariant: Points to a live C++ `OwnedWaitQueue::IWakeRequeueHook` for the lifetime
-    // of `self`.
-    hook: NonNull<bindings::OwnedWaitQueue_IWakeRequeueHook>,
-}
-
-impl CppWakeRequeueHook {
-    /// Wraps the C++ `OwnedWaitQueue::IWakeRequeueHook` pointed to by `hook`.
-    ///
-    /// # Safety
-    ///
-    /// `hook` must point to a live C++ `OwnedWaitQueue::IWakeRequeueHook` which outlives the
-    /// returned value.
-    #[inline]
-    unsafe fn new(hook: *mut bindings::OwnedWaitQueue_IWakeRequeueHook) -> Self {
-        debug_assert!(!hook.is_null());
-        // SAFETY: The caller guarantees `hook` points to a live hook, so it is non-null.
-        Self { hook: unsafe { NonNull::new_unchecked(hook) } }
-    }
-}
-
-impl IWakeRequeueHook for CppWakeRequeueHook {
-    #[inline]
-    fn allow(&mut self, t: &Thread) -> bool {
-        // SAFETY: `self.hook` points to a live C++ hook (type invariant), and `allow` is only
-        // called while `t` is a member of a wait queue whose lock is held, providing read-only
-        // access to `t`.
-        unsafe {
-            bindings::cpp_owned_wait_queue_wake_requeue_hook_allow(
-                self.hook.as_ptr(),
-                t.as_raw().cast(),
-            )
-        }
-    }
-
-    #[inline]
-    fn on_wake_or_requeue(&mut self, t: &mut ChainLockProof<'_, Thread>) {
-        // SAFETY: `self.hook` points to a live C++ hook (type invariant), and `t` proves that
-        // `t.owner().lock()` is held.
-        unsafe {
-            bindings::cpp_owned_wait_queue_wake_requeue_hook_on_wake_or_requeue(
-                self.hook.as_ptr(),
-                t.owner().as_raw().cast(),
-            );
-        }
-    }
-}
-
 /// A small struct which contains details about the locking used in order to prepare for a
 /// [`OwnedWaitQueue::block_and_assign_owner`] operation. See
 /// [`OwnedWaitQueue::lock_for_baao_operation_or_backoff`] for details.
@@ -589,21 +531,6 @@ pub struct BAAOLockingDetails {
     /// and never dereferenced.
     stop_point: *const c_void,
 }
-
-static_assert!(
-    size_of::<BAAOLockingDetails>() == size_of::<bindings::OwnedWaitQueue_BAAOLockingDetails>()
-);
-static_assert!(
-    align_of::<BAAOLockingDetails>() == align_of::<bindings::OwnedWaitQueue_BAAOLockingDetails>()
-);
-static_assert!(
-    offset_of!(BAAOLockingDetails, new_owner)
-        == offset_of!(bindings::OwnedWaitQueue_BAAOLockingDetails, new_owner)
-);
-static_assert!(
-    offset_of!(BAAOLockingDetails, stop_point)
-        == offset_of!(bindings::OwnedWaitQueue_BAAOLockingDetails, stop_point)
-);
 
 impl BAAOLockingDetails {
     /// Creates a new `BAAOLockingDetails` with the given `initial_new_owner`.
@@ -704,25 +631,6 @@ pub struct WakeThreadsResult {
     pub owner: Option<ThreadPtr>,
 }
 
-static_assert!(
-    size_of::<WakeThreadsResult>() == size_of::<bindings::OwnedWaitQueue_WakeThreadsResult>()
-);
-static_assert!(
-    align_of::<WakeThreadsResult>() == align_of::<bindings::OwnedWaitQueue_WakeThreadsResult>()
-);
-static_assert!(
-    offset_of!(WakeThreadsResult, woken)
-        == offset_of!(bindings::OwnedWaitQueue_WakeThreadsResult, woken)
-);
-static_assert!(
-    offset_of!(WakeThreadsResult, still_waiting)
-        == offset_of!(bindings::OwnedWaitQueue_WakeThreadsResult, still_waiting)
-);
-static_assert!(
-    offset_of!(WakeThreadsResult, owner)
-        == offset_of!(bindings::OwnedWaitQueue_WakeThreadsResult, owner)
-);
-
 impl Default for WakeThreadsResult {
     #[inline]
     fn default() -> Self {
@@ -737,13 +645,6 @@ pub enum WakeOption {
     None,
     AssignOwner,
 }
-
-static_assert!(WakeOption::None as i32 == bindings::OwnedWaitQueue_WakeOption::None as i32);
-static_assert!(
-    WakeOption::AssignOwner as i32 == bindings::OwnedWaitQueue_WakeOption::AssignOwner as i32
-);
-static_assert!(size_of::<WakeOption>() == size_of::<bindings::OwnedWaitQueue_WakeOption>());
-static_assert!(align_of::<WakeOption>() == align_of::<bindings::OwnedWaitQueue_WakeOption>());
 
 /// Pinned opaque wrapper around C++ `Thread::UnblockList`.
 ///
@@ -3486,7 +3387,8 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
             // also holding that lock. `t_proof` is only used for those reads.
             let t_proof = unsafe { assume_synchronized_read_only(t) };
             assert_in_wait_queue(&t_proof, &self.as_base());
-            hooks.allow(t)
+            // SAFETY: `t` is blocked in `self`, whose lock is held by the active transaction.
+            unsafe { hooks.allow(t) }
         };
         if !allow {
             return LockOneWaiterResult::NoneToWake;
@@ -3723,7 +3625,8 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
                 // without also holding that lock. `t_proof` is only used for those reads.
                 let t_proof = unsafe { assume_synchronized_read_only(t) };
                 assert_in_wait_queue(&t_proof, &self.as_base());
-                !hooks.allow(t)
+                // SAFETY: `t` is blocked in `self`, whose lock is held by the active transaction.
+                !unsafe { hooks.allow(t) }
             };
 
             if stop {
@@ -6017,373 +5920,6 @@ pub unsafe extern "C" fn rust_owned_wait_queue_set_thread_base_profile_and_propa
     OwnedWaitQueue::set_thread_base_profile_and_propagate(thread, profile);
 }
 
-/// C++ FFI entry point for `OwnedWaitQueue::ResetOwnerIfNoWaiters()`.
-///
-/// # Safety
-///
-/// `wait_queue` must point to a live [`OwnedWaitQueue`], and no [`ChainLockTransaction`] may be
-/// active on the current CPU.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_reset_owner_if_no_waiters(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-) {
-    debug_assert!(!wait_queue.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // `reset_owner_if_no_waiters` is safe; it asserts that no transaction is active (`TA_EXCL` in
-    // C++).
-    owq.reset_owner_if_no_waiters();
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::BlockAndAssignOwner()`.
-///
-/// # Safety
-///
-/// `wait_queue` and `deadline` must point to a live [`OwnedWaitQueue`] and [`Deadline`],
-/// `new_owner` must be null or point to a live [`Thread`], preemption must be disabled, and the
-/// preconditions of [`OwnedWaitQueue::block_and_assign_owner`] must hold.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_block_and_assign_owner(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    deadline: *const bindings::Deadline,
-    new_owner: *mut bindings::Thread,
-    resource_ownership: ResourceOwnership,
-    interruptible: Interruptible,
-) -> zx_status_t {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!deadline.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: C++ passes a non-null reference (`const Deadline&`) to a live `Deadline`.
-    let deadline: &Deadline = unsafe { &*deadline.cast::<Deadline>() };
-    // SAFETY: C++ passes null or a pointer to a live `Thread`.
-    let new_owner: Option<&Thread> = unsafe { new_owner.cast::<Thread>().as_ref() };
-    // SAFETY: The C++ declaration is `TA_REQ(preempt_disabled_token)`.
-    let preempt_disabled = unsafe { PreemptDisabledToken::new() };
-    // SAFETY: The C++ declaration is `TA_EXCL(chainlock_transaction_token)`, and the caller (the
-    // current thread) upholds the remaining blocking preconditions.
-    let res = unsafe {
-        owq.block_and_assign_owner(
-            deadline,
-            new_owner,
-            resource_ownership,
-            interruptible,
-            &preempt_disabled,
-        )
-    };
-    Status::result_into_raw(res)
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::BlockAndAssignOwnerLocked()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `current_thread`, `deadline`, and `details` must point to a live
-/// [`OwnedWaitQueue`], [`Thread`], [`Deadline`], and [`BAAOLockingDetails`], an active finalized
-/// transaction must be in progress with preemption disabled, and the preconditions of
-/// [`OwnedWaitQueue::block_and_assign_owner_locked`] must hold (`wait_queue`'s lock is released
-/// by this call).
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_block_and_assign_owner_locked(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    current_thread: *mut bindings::Thread,
-    deadline: *const bindings::Deadline,
-    details: *const BAAOLockingDetails,
-    resource_ownership: ResourceOwnership,
-    interruptible: Interruptible,
-    force_inheritance: ForceInheritance,
-) -> zx_status_t {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!current_thread.is_null());
-    debug_assert!(!deadline.is_null());
-    debug_assert!(!details.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: C++ passes a non-null pointer to the live, currently running `Thread`.
-    let thread: &Thread = unsafe { &*current_thread.cast::<Thread>() };
-    // SAFETY: C++ passes a non-null reference (`const Deadline&`) to a live `Deadline`.
-    let deadline: &Deadline = unsafe { &*deadline.cast::<Deadline>() };
-    // SAFETY: C++ passes a non-null reference to a live `BAAOLockingDetails` in the caller's
-    // frame, which has the same layout as the C++ type.
-    let details: &BAAOLockingDetails = unsafe { &*details };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(preempt_disabled_token)`.
-    let preempt_disabled = unsafe { PreemptDisabledToken::new() };
-    // SAFETY: The C++ declaration is `TA_REL(get_lock())`: the queue lock is held on entry and
-    // released by this call, so ownership of it is transferred to the guard.
-    let guard = unsafe { OwnerGuard::adopt_unchecked(owq, &token) };
-    // SAFETY: The C++ declaration is `TA_REQ(current_thread->get_lock())`, and no other Rust proof
-    // or guard for `thread` exists.
-    let mut t_proof = unsafe { ChainLockProof::assume_held_unchecked(thread) };
-    // SAFETY: The caller upholds the remaining preconditions of `block_and_assign_owner_locked`
-    // (`details` came from a successful BAAO lock operation in this finalized transaction).
-    let res = unsafe {
-        OwnedWaitQueue::block_and_assign_owner_locked(
-            guard,
-            &mut t_proof,
-            deadline,
-            details,
-            resource_ownership,
-            interruptible,
-            force_inheritance,
-            &token,
-            &preempt_disabled,
-        )
-    };
-    Status::result_into_raw(res)
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::TryLockForBAAOOperationLocked()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `current_thread`, and `details_out` must point to a live [`OwnedWaitQueue`]
-/// (whose lock is held by the active transaction), [`Thread`], and writable
-/// [`BAAOLockingDetails`], `new_owner` must be null or point to a live [`Thread`], and the
-/// preconditions of [`ChainLockProof::try_lock_for_baao_operation_locked`] must hold. On success,
-/// the caller takes responsibility for the acquired locks.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_try_lock_for_baao_operation_locked(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    current_thread: *mut bindings::Thread,
-    new_owner: *mut bindings::Thread,
-    details_out: *mut BAAOLockingDetails,
-) -> bool {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!current_thread.is_null());
-    debug_assert!(!details_out.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: C++ passes a non-null pointer to the live, currently running `Thread`.
-    let thread: &Thread = unsafe { &*current_thread.cast::<Thread>() };
-    // SAFETY: C++ passes null or a pointer to a live `Thread`.
-    let new_owner: Option<&Thread> = unsafe { new_owner.cast::<Thread>().as_ref() };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(get_lock())`, and no other Rust proof or guard for
-    // `owq` exists.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(owq) };
-    // SAFETY: The caller upholds the preconditions of `try_lock_for_baao_operation_locked` (the
-    // transaction is not finalized and the current thread's and PI-chain locks are not held).
-    let locked = unsafe { proof.try_lock_for_baao_operation_locked(thread, new_owner, &token) };
-    let Some((details, thread_guard)) = locked else {
-        return false;
-    };
-    // Ownership of the acquired locks passes to the C++ caller (`TA_TRY_ACQ(true,
-    // current_thread->get_lock())`).
-    let _ = thread_guard.into_unguarded();
-    // SAFETY: `details_out` points to a writable `BAAOLockingDetails` in the caller's frame.
-    unsafe { details_out.write(details) };
-    true
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::WakeThreads()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `wake_hooks`, and `out_result` must point to a live [`OwnedWaitQueue`], a live
-/// C++ `OwnedWaitQueue::IWakeRequeueHook`, and a writable [`WakeThreadsResult`], and no
-/// [`ChainLockTransaction`] may be active on the current CPU.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_wake_threads(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    wake_count: u32,
-    wake_hooks: *mut bindings::OwnedWaitQueue_IWakeRequeueHook,
-    out_result: *mut WakeThreadsResult,
-) {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!out_result.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: C++ passes a reference (`IWakeRequeueHook&`) to a live hook which outlives the call.
-    let mut wake_hooks = unsafe { CppWakeRequeueHook::new(wake_hooks) };
-    // `wake_threads` is safe; it asserts that no transaction is active (`TA_EXCL` in C++).
-    let result = owq.wake_threads(wake_count, &mut wake_hooks);
-    // SAFETY: `out_result` points to a writable `WakeThreadsResult` in the caller's frame.
-    unsafe { out_result.write(result) };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::WakeThreadAndAssignOwner()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `wake_hooks`, and `out_result` must point to a live [`OwnedWaitQueue`], a live
-/// C++ `OwnedWaitQueue::IWakeRequeueHook`, and a writable [`WakeThreadsResult`], and no
-/// [`ChainLockTransaction`] may be active on the current CPU.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_wake_thread_and_assign_owner(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    wake_hooks: *mut bindings::OwnedWaitQueue_IWakeRequeueHook,
-    out_result: *mut WakeThreadsResult,
-) {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!out_result.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: C++ passes a reference (`IWakeRequeueHook&`) to a live hook which outlives the call.
-    let mut wake_hooks = unsafe { CppWakeRequeueHook::new(wake_hooks) };
-    // `wake_thread_and_assign_owner` is safe; it asserts that no transaction is active
-    // (`TA_EXCL` in C++).
-    let result = owq.wake_thread_and_assign_owner(&mut wake_hooks);
-    // SAFETY: `out_result` points to a writable `WakeThreadsResult` in the caller's frame.
-    unsafe { out_result.write(result) };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::WakeThreadsLocked()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `threads`, `wake_hooks`, and `out_result` must point to a live
-/// [`OwnedWaitQueue`] (whose lock is held by the active, finalized transaction with preemption
-/// disabled), a live `Thread::UnblockList`, a live C++ `OwnedWaitQueue::IWakeRequeueHook`, and a
-/// writable [`WakeThreadsResult`], and the preconditions of
-/// [`ChainLockProof::wake_threads_locked`] must hold.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_wake_threads_locked(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    threads: *mut bindings::Thread_UnblockList,
-    wake_hooks: *mut bindings::OwnedWaitQueue_IWakeRequeueHook,
-    option: WakeOption,
-    force_inheritance: ForceInheritance,
-    out_result: *mut WakeThreadsResult,
-) {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!threads.is_null());
-    debug_assert!(!out_result.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ `Thread::UnblockList` (the by-value parameter of `WakeThreadsLocked`)
-    // lives in the caller's frame and is not moved for the duration of the call, no other
-    // reference to it exists, and the C++ caller runs `~UnblockList` (the equivalent of
-    // `ThreadUnblockList`'s `PinnedDrop`) before its storage is reused.
-    let threads = unsafe { Pin::new_unchecked(&mut *threads.cast::<ThreadUnblockList>()) };
-    // SAFETY: C++ passes a reference (`IWakeRequeueHook&`) to a live hook which outlives the call.
-    let mut wake_hooks = unsafe { CppWakeRequeueHook::new(wake_hooks) };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(preempt_disabled_token)`.
-    let preempt_disabled = unsafe { PreemptDisabledToken::new() };
-    // SAFETY: The C++ declaration is `TA_REQ(get_lock())`, and no other Rust proof or guard for
-    // `owq` exists.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(owq) };
-    // SAFETY: The caller upholds the preconditions of `wake_threads_locked` (`threads` came from
-    // a successful lock-for-wake operation in this transaction, which has been finalized).
-    let result = unsafe {
-        proof.wake_threads_locked(
-            threads,
-            &mut wake_hooks,
-            option,
-            force_inheritance,
-            &token,
-            &preempt_disabled,
-        )
-    };
-    // SAFETY: `out_result` points to a writable `WakeThreadsResult` in the caller's frame.
-    unsafe { out_result.write(result) };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::LockForWakeOperationOrBackoff()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `wake_hooks`, and `unblock_list_out` must point to a live [`OwnedWaitQueue`], a
-/// live C++ `OwnedWaitQueue::IWakeRequeueHook`, and a live empty `Thread::UnblockList`, and the
-/// preconditions of [`OwnedWaitQueue::lock_for_wake_operation_or_backoff`] must hold. On success,
-/// the caller takes responsibility for `wait_queue`'s lock.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_lock_for_wake_operation_or_backoff(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    max_wake: u32,
-    wake_hooks: *mut bindings::OwnedWaitQueue_IWakeRequeueHook,
-    unblock_list_out: *mut bindings::Thread_UnblockList,
-) -> bool {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!unblock_list_out.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ `Thread::UnblockList` (the `unblock_list_out` reference parameter) lives in
-    // the caller's frame and is not moved for the duration of the call, no other reference to it
-    // exists, and the C++ caller runs `~UnblockList` (the equivalent of `ThreadUnblockList`'s
-    // `PinnedDrop`) before its storage is reused.
-    let unblock_list =
-        unsafe { Pin::new_unchecked(&mut *unblock_list_out.cast::<ThreadUnblockList>()) };
-    // SAFETY: C++ passes a reference (`IWakeRequeueHook&`) to a live hook which outlives the call.
-    let mut wake_hooks = unsafe { CppWakeRequeueHook::new(wake_hooks) };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The caller upholds the preconditions of `lock_for_wake_operation_or_backoff` (the
-    // transaction is not finalized, no locks are held, no Rust proof or guard for any node in
-    // `owq`'s downstream PI chain or any waiter thread in `owq` is live, and `unblock_list` is
-    // empty).
-    let locked = unsafe {
-        owq.lock_for_wake_operation_or_backoff(max_wake, &mut wake_hooks, unblock_list, &token)
-    };
-    let Some(guard) = locked else {
-        return false;
-    };
-    // Ownership of the queue lock passes to the C++ caller (`TA_TRY_ACQ(true, get_lock())`).
-    let _ = guard.into_unguarded();
-    true
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::LockForWakeOperationLocked()`.
-///
-/// # Safety
-///
-/// `wait_queue`, `wake_hooks`, and `unblock_list_out` must point to a live [`OwnedWaitQueue`]
-/// (whose lock is held by the active transaction), a live C++
-/// `OwnedWaitQueue::IWakeRequeueHook`, and a live empty `Thread::UnblockList`, and the
-/// preconditions of [`ChainLockProof::lock_for_wake_operation_locked`] must hold.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_lock_for_wake_operation_locked(
-    wait_queue: *mut bindings::OwnedWaitQueue,
-    max_wake: u32,
-    wake_hooks: *mut bindings::OwnedWaitQueue_IWakeRequeueHook,
-    unblock_list_out: *mut bindings::Thread_UnblockList,
-) -> bool {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!unblock_list_out.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ `Thread::UnblockList` (a local in the C++ caller's frame) is not moved for
-    // the duration of the call, no other reference to it exists, and the C++ caller runs
-    // `~UnblockList` (the equivalent of `ThreadUnblockList`'s `PinnedDrop`) before its storage is
-    // reused.
-    let unblock_list =
-        unsafe { Pin::new_unchecked(&mut *unblock_list_out.cast::<ThreadUnblockList>()) };
-    // SAFETY: C++ passes a reference (`IWakeRequeueHook&`) to a live hook which outlives the call.
-    let mut hooks = unsafe { CppWakeRequeueHook::new(wake_hooks) };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(get_lock())`, and no other Rust proof or guard for
-    // `owq` exists.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(owq) };
-    // SAFETY: The caller upholds the preconditions of `lock_for_wake_operation_locked` (the
-    // transaction is not finalized, no downstream locks are held, no Rust proof or guard for any
-    // node in `owq`'s downstream PI chain or any waiter thread in `owq` is live, and
-    // `unblock_list` is empty).
-    unsafe { proof.lock_for_wake_operation_locked(max_wake, &mut hooks, unblock_list, &token) }
-}
-
 /// Unit tests for the Rust `OwnedWaitQueue` implementation.
 #[cfg(ktest)]
 #[unittest::suite(name = "owned_wait_queue_rust")]
@@ -6417,7 +5953,10 @@ mod tests {
     }
 
     impl IWakeRequeueHook for CountHook {
-        fn allow(&mut self, _thread: &Thread) -> bool {
+        /// # Safety
+        ///
+        /// See [`IWakeRequeueHook::allow`].
+        unsafe fn allow(&mut self, _thread: &Thread) -> bool {
             self.allow_count += 1;
             !self.deny
         }
@@ -6442,7 +5981,10 @@ mod tests {
     }
 
     impl IWakeRequeueHook for RejectFirstHook {
-        fn allow(&mut self, thread: &Thread) -> bool {
+        /// # Safety
+        ///
+        /// See [`IWakeRequeueHook::allow`].
+        unsafe fn allow(&mut self, thread: &Thread) -> bool {
             let thread = Some(ThreadPtr::from(thread));
             if self.rejected.is_none() {
                 self.rejected = thread;

@@ -1846,7 +1846,7 @@ impl WaitQueueLockOps {
 }
 
 /// Operations for locking threads in a [`WaitQueue`] for a `BrwLock` wake.
-pub struct BrwLockOps;
+pub(super) struct BrwLockOps;
 
 impl BrwLockOps {
     /// Attempts to lock the set of threads needed for a `BrwLock` wake operation.  If
@@ -1863,9 +1863,9 @@ impl BrwLockOps {
     /// On failure, no list is returned, and all threads will be unlocked and
     /// waiting in the collection.
     ///
-    /// The `ktl::optional<LockForWakeResult>` of the C++ API becomes `Some(count)` plus the
-    /// `unblock_list` out-parameter, with the same conventions as [`WaitQueueLockOps`]. The active
-    /// transaction must not yet be finalized. `now` is unused, as in C++.
+    /// The result is `Some(count)`, the number of threads to wake, plus the `unblock_list`
+    /// out-parameter, with the same conventions as [`WaitQueueLockOps`]. The active transaction
+    /// must not yet be finalized.
     ///
     /// # Safety
     ///
@@ -1875,16 +1875,14 @@ impl BrwLockOps {
     ///   `unblock_list` to [`scheduler::unblock_list`] before ending the transaction (and must not
     ///   drop `unblock_list` while non-empty).
     #[must_use]
-    pub unsafe fn lock_for_wake(
+    pub(super) unsafe fn lock_for_wake(
         queue: &mut ChainLockProof<'_, WaitQueue>,
-        _now: InstantMono,
-        unblock_list: Pin<&mut ThreadUnblockList>,
+        mut unblock_list: Pin<&mut ThreadUnblockList>,
         clt_token: &ChainLockTransactionToken,
     ) -> Option<u32> {
         assert_transaction_active(clt_token);
         queue.owner().debug_assert_magic_and_not_owq();
         debug_assert!(unblock_list.is_empty());
-        let mut list = unblock_list.as_list();
         let mut count: u32 = 0;
 
         while let Some(t_ptr) = queue.peek_front() {
@@ -1912,9 +1910,9 @@ impl BrwLockOps {
                 // Put each of the threads back where they belong before returning
                 // nothing, unlocking them as we go.  Make sure to set the thread's
                 // blocking wait queue pointer back to ourselves.
-                while let Some(return_to_queue) = list.as_mut().pop_front() {
-                    // SAFETY: Every thread in `list` was dequeued from `queue` below with its
-                    // lock held, so it is live.
+                while let Some(return_to_queue) = unblock_list.as_mut().pop_front() {
+                    // SAFETY: Every thread in `unblock_list` was dequeued from `queue` below with
+                    // its lock held, so it is live.
                     let return_to_queue: &Thread = unsafe { return_to_queue.as_ref() };
                     debug_assert!(return_to_queue.lock().is_held(clt_token));
                     // SAFETY: `return_to_queue`'s lock was acquired below in this transaction
@@ -1957,8 +1955,8 @@ impl BrwLockOps {
             // SAFETY: `t` is blocked in `queue`, a plain `WaitQueue`.
             unsafe { queue.dequeue_thread(&mut t_proof, Ok(())) };
             drop(t_proof);
-            // SAFETY: `t` is live (its lock is held) and in no unblock list.
-            unsafe { list.as_mut().push_back_raw(NonNull::from(t)) };
+            // SAFETY: `t_ptr` is live (its lock is held) and in no unblock list.
+            unsafe { unblock_list.as_mut().push_back_ptr(t_ptr) };
             count += 1;
 
             // The lock stays held: releasing it is now the list consumer's job.
@@ -1976,9 +1974,9 @@ impl BrwLockOps {
     }
 }
 
-// FFI entries for the C++ `WaitQueueLockOps` / `BrwLockOps` forwarders in `kernel/wait.cc`.
+// FFI entries for the C++ `WaitQueueLockOps` forwarders in `kernel/wait.cc`.
 //
-// Shared preconditions for every `rust_wait_queue_lock_ops_*` / `rust_brw_lock_ops_*` entry below:
+// Shared preconditions for every `rust_wait_queue_lock_ops_*` entry below:
 // - A `ChainLockTransaction` must be active on this CPU and not finalized (`assert_active` is
 //   debug-only; calling with no active transaction is UB in release).
 // - `queue` must be a valid `WaitQueue` whose lock is held by the active transaction's *current*
@@ -2087,43 +2085,6 @@ pub unsafe extern "C" fn rust_wait_queue_lock_ops_lock_for_wake_one_in_place(
     let unblock_list = unsafe { unblock_list_out_param(unblock_list) };
     // SAFETY: `unblock_list` is empty, and the C++ caller takes over the locked threads.
     unsafe { WaitQueueLockOps::lock_for_wake_one_in_place(&mut proof, unblock_list, &token) }
-}
-
-/// Attempts to lock the set of threads for a `BrwLock` wake; `false` on backoff, else `*count` is
-/// set.
-///
-/// # Safety
-///
-/// The shared preconditions above hold, and `count` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_brw_lock_ops_lock_for_wake(
-    queue: *const WaitQueue,
-    now: zx_instant_mono_t,
-    unblock_list: *mut c_void,
-    count: *mut u32,
-) -> bool {
-    // SAFETY: A transaction is active by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY: The caller guarantees `queue` is a valid `WaitQueue`; only a shared reference is
-    // formed, all mutation goes through locked cells.
-    let queue = unsafe { &*queue };
-    debug_assert!(queue.lock().is_held(&token));
-    // SAFETY: The caller guarantees the active transaction holds `queue`'s lock for the call
-    // (checked above in debug builds) and that no live proof exists for it.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(queue) };
-    // SAFETY: `unblock_list` is a valid, empty, pinned `Thread::UnblockList` (precondition).
-    let unblock_list = unsafe { unblock_list_out_param(unblock_list) };
-    // SAFETY: `unblock_list` is empty, and the C++ caller takes over the locked threads.
-    let res =
-        unsafe { BrwLockOps::lock_for_wake(&mut proof, InstantMono(now), unblock_list, &token) };
-    match res {
-        Some(c) => {
-            // SAFETY: `count` is valid (precondition).
-            unsafe { *count = c };
-            true
-        }
-        None => false,
-    }
 }
 
 impl WaitQueue {
@@ -4257,14 +4218,8 @@ mod tests {
                 pin_init::stack_pin_init!(let list = ThreadUnblockList::init());
                 // SAFETY: `list` is newly initialized and empty; on success the transaction is
                 // finalized and `list` is passed to `scheduler::unblock_list` below.
-                let res = unsafe {
-                    BrwLockOps::lock_for_wake(
-                        &mut guard.proof(),
-                        current_mono_time(),
-                        list.as_mut(),
-                        token,
-                    )
-                };
+                let res =
+                    unsafe { BrwLockOps::lock_for_wake(&mut guard.proof(), list.as_mut(), token) };
                 let Some(count) = res else {
                     // `lock_for_wake` put every thread back and released its lock; returning
                     // drops `guard`, releasing the queue lock before the backoff.
@@ -4335,14 +4290,8 @@ mod tests {
                 //
                 // SAFETY: `list` is newly initialized and empty; the call is expected to fail and
                 // leave it empty, which is checked below before it is dropped.
-                res = unsafe {
-                    BrwLockOps::lock_for_wake(
-                        &mut guard.proof(),
-                        current_mono_time(),
-                        list.as_mut(),
-                        token,
-                    )
-                };
+                res =
+                    unsafe { BrwLockOps::lock_for_wake(&mut guard.proof(), list.as_mut(), token) };
                 list_empty = list.is_empty();
                 first_unlocked = first_ref.lock().is_unlocked();
                 count = guard.proof().count();

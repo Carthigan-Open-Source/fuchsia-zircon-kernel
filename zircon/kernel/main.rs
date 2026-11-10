@@ -18,6 +18,8 @@
 // TODO(https://fxbug.dev/581987928): Remove once compiler options can control atomic coverage
 // counter updates.
 #![feature(coverage_attribute)]
+// `AtomicU128` (and so this library feature) only exists on targets with 16-byte atomics.
+#![cfg_attr(target_has_atomic = "128", feature(integer_atomics))]
 #![feature(link_llvm_intrinsics)]
 #![feature(sanitize)]
 

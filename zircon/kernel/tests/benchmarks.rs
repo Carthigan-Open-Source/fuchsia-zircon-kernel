@@ -23,6 +23,7 @@ use crate::arch_rs::ops::zero_page;
 use crate::arch_rs::{InterruptDisableGuard, InterruptSavedState, curr_cpu_num};
 use crate::console::CmdArgs;
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi, BrwLockNoPi, BrwLockPi};
 use crate::kernel::mutex::Mutex;
 use crate::kernel::scheduler::{Scheduler, peek_is_active};
 use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
@@ -31,22 +32,6 @@ use crate::pdev_watchdog::{hw_watchdog_is_enabled, hw_watchdog_present, hw_watch
 use crate::platform_rs::timer::{timer_current_mono_ticks, timer_get_ticks_to_time_ratio, zx_sec};
 
 unsafe extern "C" {
-    /// Runs the `BrwLockPi` uncontended read/write microbenchmark.
-    ///
-    /// # Safety
-    ///
-    /// Must be called from blockable kernel thread context after scheduler initialization with
-    /// interrupts enabled, no spinlocks held, and no `ChainLockTransaction` active.
-    fn cpp_bench_rwlock_pi();
-
-    /// Runs the `BrwLockNoPi` uncontended read/write microbenchmark.
-    ///
-    /// # Safety
-    ///
-    /// Must be called from blockable kernel thread context after scheduler initialization with
-    /// interrupts enabled, no spinlocks held, and no `ChainLockTransaction` active.
-    fn cpp_bench_rwlock_no_pi();
-
     /// Fills `n` bytes starting at `s` with the low byte of `c` using the kernel's `libc`
     /// `memset` implementation.
     ///
@@ -752,6 +737,69 @@ fn bench_mutex() {
     );
 }
 
+/// A `BrwLock` variant benchmarked by [`bench_rwlock`].
+trait BenchmarkRwLock {
+    /// Whether the lock respects priority inheritance.
+    type EnablePi: BrwLockEnablePi;
+}
+
+impl<P: BrwLockEnablePi> BenchmarkRwLock for BrwLock<P> {
+    type EnablePi = P;
+}
+
+/// Benchmarks uncontended read and write acquisition and release of a `LockType`.
+///
+/// # Safety
+///
+/// Must be called from blockable kernel thread context with interrupts enabled, no spinlocks held,
+/// and no `ChainLockTransaction` active.
+#[inline(never)]
+unsafe fn bench_rwlock<LockType: BenchmarkRwLock>() {
+    pin_init::stack_pin_init!(let rw = BrwLock::<LockType::EnablePi>::init());
+    const COUNT: u32 = 128 * 1024 * 1024;
+    let is_pi = i32::from(LockType::EnablePi::ENABLED);
+    let mut c = cycles_fenced();
+    for _ in 0..COUNT {
+        // SAFETY: Forwarded from the caller (`AutoPreemptDisabler` in `benchmarks` only defers
+        // preemption, and readers of a `BrwLockPi` do not block), and `rw` is unheld before
+        // `read_acquire` and held for read by the current thread for `read_release`.
+        unsafe {
+            rw.read_acquire();
+            rw.read_release();
+        }
+    }
+    c = cycles_fenced().wrapping_sub(c);
+
+    kprintln!(
+        "{:u} cycles to acquire/release uncontended brwlock(PI: {:d}) for read {:u} times ({:u} \
+         cycles per)",
+        c,
+        is_pi,
+        COUNT,
+        c / u64::from(COUNT),
+    );
+
+    c = cycles_fenced();
+    for _ in 0..COUNT {
+        // SAFETY: As above, with `rw` unheld before `write_acquire` and held for write by the
+        // current thread for `write_release`.
+        unsafe {
+            rw.write_acquire();
+            rw.write_release();
+        }
+    }
+    c = cycles_fenced().wrapping_sub(c);
+
+    kprintln!(
+        "{:u} cycles to acquire/release uncontended brwlock(PI: {:d}) for write {:u} times ({:u} \
+         cycles per)",
+        c,
+        is_pi,
+        COUNT,
+        c / u64::from(COUNT),
+    );
+}
+
 #[inline(never)]
 fn bench_heap() {
     const HEAP_TO_USE: usize = 256 * MB;
@@ -862,12 +910,11 @@ pub(super) unsafe extern "C" fn benchmarks(
     bench_spinlock::<SpinLock>("SpinLock");
     bench_spinlock::<MonitoredSpinLock>("MonitoredSpinLock");
     bench_mutex();
-    // SAFETY: `benchmarks` runs in blockable kernel thread context after scheduler initialization
-    // with interrupts enabled (all `InactiveCpuGuard` scopes above have ended), no spinlocks held,
-    // and no `ChainLockTransaction` active (`AutoPreemptDisabler` only defers preemption).
+    // SAFETY: `benchmarks` runs in blockable kernel thread context with interrupts enabled, no
+    // spinlocks held, and no `ChainLockTransaction` active.
     unsafe {
-        cpp_bench_rwlock_pi();
-        cpp_bench_rwlock_no_pi();
+        bench_rwlock::<BrwLockPi>();
+        bench_rwlock::<BrwLockNoPi>();
     }
 
     0

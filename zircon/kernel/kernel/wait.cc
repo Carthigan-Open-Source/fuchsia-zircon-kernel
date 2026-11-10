@@ -174,15 +174,6 @@ void WaitQueueBase::UpdateBlockedThreadEffectiveProfile(Thread& t) {
   rust_wait_queue_base_update_blocked_thread_effective_profile(this, &t);
 }
 
-ktl::optional<BrwLockOps::LockForWakeResult> BrwLockOps::LockForWake(WaitQueue& queue,
-                                                                     zx_instant_mono_t now) {
-  ktl::optional<LockForWakeResult> res{ktl::in_place};
-  if (!rust_brw_lock_ops_lock_for_wake(&queue, now, &res->list, &res->count)) {
-    res.reset();
-  }
-  return res;
-}
-
 ktl::optional<Thread::UnblockList> WaitQueueLockOps::LockForWakeAllInPlace(WaitQueue& queue) {
   ktl::optional<Thread::UnblockList> res{ktl::in_place};
   if (!rust_wait_queue_lock_ops_lock_for_wake_all_in_place(&queue, &*res)) {

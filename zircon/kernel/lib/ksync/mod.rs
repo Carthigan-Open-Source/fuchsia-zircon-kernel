@@ -10,18 +10,21 @@
 //! `crate::ksync_kernel`), rather than being part of the generic `ksync` crate. As a result, the
 //! `ksync` crate and any other non-kernel crate cannot name the kernel's raw locks
 //! ([`TrackedMutex`], [`TrackedCriticalMutex`], [`TrackedSpinlock`], [`TrackedMonitoredSpinlock`],
-//! [`RawBrwLockPi`], and [`RawBrwLockNoPi`]) directly.
+//! [`TrackedBrwLockPi`], and [`TrackedBrwLockNoPi`]) directly.
 //! Such generic code must instead be parameterized over its [`ksync::RawLock`] (or
 //! [`ksync::RawSharedLock`]) type, with the final usage site in the kernel crate supplying the
 //! concrete raw lock.
 //!
 //! The kernel mutex raw locks are defined alongside the kernel
-//! [`Mutex`](crate::kernel::mutex::Mutex) in `zircon/kernel/kernel/mutex.rs`, and the kernel
+//! [`Mutex`](crate::kernel::mutex::Mutex) in `zircon/kernel/kernel/mutex.rs`, the kernel
 //! spinlock raw locks alongside the kernel [`SpinLock`](crate::kernel::spinlock::SpinLock) in
-//! `zircon/kernel/kernel/spinlock.rs`. Both are re-exported here.
+//! `zircon/kernel/kernel/spinlock.rs`, and the kernel reader-writer raw locks alongside the kernel
+//! [`BrwLock`](crate::kernel::brwlock::BrwLock) in `zircon/kernel/kernel/brwlock.rs`. All are
+//! re-exported here.
 
-mod raw_kernel_brwlock;
-
+pub use crate::kernel::brwlock::{
+    BrwLockReaderPolicy, BrwLockWriterPolicy, TrackedBrwLockNoPi, TrackedBrwLockPi,
+};
 pub use crate::kernel::mutex::{
     CriticalMutexOrderedPolicy, CriticalMutexPolicy, MutexSpinMaxDurationPolicy,
     TrackedCriticalMutex, TrackedMutex,
@@ -29,10 +32,6 @@ pub use crate::kernel::mutex::{
 pub use crate::kernel::spinlock::{
     IrqSavePolicy, MonitoredSpinlockGuardState, NoIrqSavePolicy, TrackedMonitoredSpinlock,
     TrackedSpinlock, TryAcquireResult,
-};
-pub use raw_kernel_brwlock::{
-    RawBrwLockNoPi, RawBrwLockNoPiReadPolicy, RawBrwLockNoPiStorage, RawBrwLockNoPiWritePolicy,
-    RawBrwLockPi, RawBrwLockPiReadPolicy, RawBrwLockPiStorage, RawBrwLockPiWritePolicy,
 };
 
 /// A kernel spinlock (`KMutex` over a [`TrackedSpinlock`]).

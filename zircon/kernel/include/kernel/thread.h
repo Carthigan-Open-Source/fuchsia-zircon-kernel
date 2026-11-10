@@ -54,7 +54,6 @@
 #include <vm/kstack.h>
 
 class Dpc;
-struct BrwLockOps;
 class OwnedWaitQueue;
 class ThreadDispatcher;
 class VmAspace;
@@ -1607,29 +1606,6 @@ inline void PreemptionState::AssertCapabilityHeld(
     concurrent::CapabilityToken<PreemptionState>::TagType) {
   DEBUG_ASSERT(Thread::Current::preemption_state().PreemptIsEnabled() == false);
 }
-
-struct BrwLockOps {
-  // Attempt to lock the set of threads needed for a BrwLock wake operation.  If
-  // the first thread to wake is a writer, the set consists of just this thread.
-  // If the first thread to wake is a reader, then the set to wake is all of the
-  // readers we encounter until we hit another writer, or run out of threads to
-  // wake.
-  //
-  // On success, the list of threads to wake is returned with each thread
-  // locked, and with each thread prepared to unblock as if Dequeue had been
-  // called (blocked_status has been set to OK, and blocking_wait_queue has been
-  // cleared).
-  //
-  // On failure, no list is returned, and all threads will be unlocked and
-  // waiting in the collection.
-  struct LockForWakeResult {
-    Thread::UnblockList list;
-    uint32_t count{0};
-  };
-
-  static ktl::optional<LockForWakeResult> LockForWake(WaitQueue& queue, zx_instant_mono_t now)
-      TA_REQ(chainlock_transaction_token, queue.get_lock());
-};
 
 struct WaitQueueLockOps {
   // Attempt to lock one or all threads for waking.

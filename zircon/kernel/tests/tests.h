@@ -23,8 +23,6 @@ console_cmd hash_tests, vm_tests, auto_call_tests;
 console_cmd arena_tests, fifo_tests, alloc_checker_tests;
 console_cmd cpu_resume_tests;
 void unittests(void);
-void cpp_bench_rwlock_pi(void);
-void cpp_bench_rwlock_no_pi(void);
 
 __END_CDECLS
 

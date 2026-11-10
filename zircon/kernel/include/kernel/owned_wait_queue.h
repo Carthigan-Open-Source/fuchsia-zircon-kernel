@@ -16,7 +16,6 @@
 #include <kernel/scheduler_state.h>
 #include <kernel/thread.h>
 #include <kernel/wait.h>
-#include <ktl/optional.h>
 
 class OwnedWaitQueue;
 
@@ -51,76 +50,6 @@ void rust_owned_wait_queue_assert_safe_for_pooling(const OwnedWaitQueue* wait_qu
 //
 class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<OwnedWaitQueue*> {
  public:
-  struct IWakeRequeueHook {
-   public:
-    IWakeRequeueHook() = default;
-
-    // Note; do not force a virtual destructor here.  This interface exists
-    // only for the purpose of injecting into various wake operations to be
-    // used during thread selection and to update external bookkeeping.
-    // Instances of it are meant to be stack allocated and should always be
-    // destroyed in the scope where they were created.  They are never meant to
-    // be heap allocated or have their lifecycle managed using an IWakeRequeueHook
-    // pointer.
-
-    IWakeRequeueHook(const IWakeRequeueHook&) = delete;
-    IWakeRequeueHook(IWakeRequeueHook&&) = delete;
-    IWakeRequeueHook& operator=(const IWakeRequeueHook&) = delete;
-    IWakeRequeueHook& operator=(IWakeRequeueHook&&) = delete;
-
-    // The Allow hook is called during the locking phase of a wake or a requeue
-    // operation.  The locking code is holding the queue's lock at this point,
-    // but not the thread's lock yet.  The thread is still a member of the
-    // queue, meaning we have read-only access to the thread's variables.
-    //
-    // The implementation may use this hook to decide if this thread should be
-    // woken or not, returning true if it should be and false otherwise.  If
-    // true is returned, the locking operation will attempt to lock the thread
-    // in order to commit it to waking, backing of if needed.  If false is
-    // returned, the thread will be left in the queue and the enumeration of
-    // threads in the queue ceases.
-    //
-    // Allow may be called multiple times for the same thread during a locking
-    // operation if the code needs to back off and attempt to obtain lock the
-    // set of threads to be woken multiple times.
-    virtual bool Allow(const Thread& t) TA_REQ_SHARED(t.get_lock()) { return true; }
-
-    // OnWakeOrRequeue is called in the second phase of a wake/requeue
-    // operation.  At this point, all of the threads to wake have been
-    // identified and successfully locked.  This hook is called _just_ before
-    // the thread is removed from its queue, and either unblocked (wake
-    // operation) or moved to a different queue (requeue).
-    virtual void OnWakeOrRequeue(Thread& t) TA_REQ(t.get_lock()) {}
-
-   protected:
-    ~IWakeRequeueHook() = default;
-  };
-
-  static IWakeRequeueHook& default_wake_hooks() { return default_wake_hooks_; }
-
-  // A small struct which contains details about the locking used in order to
-  // prepare for a BlockAndAssignOwner operation.  See the comments in
-  // LockForBAAOOperation for details.
-  struct BAAOLockingDetails {
-    BAAOLockingDetails() = default;
-    explicit BAAOLockingDetails(Thread* initial_new_owner) : new_owner{initial_new_owner} {}
-
-    Thread* new_owner{nullptr};
-    const void* stop_point{nullptr};
-  };
-
-  // A structure which holds the state of the queue as observed just before the
-  // queue lock was dropped.  Used by futex and kernel mutex implementations to
-  // update their bookkeeping before unwinding after a wake operation.
-  struct WakeThreadsResult {
-    uint32_t woken{0};
-    uint32_t still_waiting{0};
-    Thread* owner{nullptr};
-  };
-
-  // Behavior control for wake/requeue operations
-  enum class WakeOption { None, AssignOwner };
-
   static constexpr uint32_t kOwnedMagic = fbl::magic("ownq");
   constexpr OwnedWaitQueue() : WaitQueueBase(kOwnedMagic) {}
   ~OwnedWaitQueue();
@@ -169,67 +98,10 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
     rust_owned_wait_queue_assert_not_owned(this);
   }
 
-  void ResetOwnerIfNoWaiters() TA_EXCL(chainlock_transaction_token, get_lock());
-
   // Check invariants before returning to the pool.
   void AssertSafeForPooling() const TA_NO_THREAD_SAFETY_ANALYSIS {
     rust_owned_wait_queue_assert_safe_for_pooling(this);
   }
-
-  // Block the current thread on this wait queue, and re-assign ownership to
-  // the specified thread (or remove ownership if new_owner is null).  If
-  // assigning new_owner would produce a cycle, the proposed owner is rejected
-  // (and any existing owner is removed), but the current thread still blocks.
-  //
-  // Note, if the new owner exists, but is dead or dying, it will not be
-  // permitted to become the new owner of the wait_queue.  Any existing owner
-  // will be replaced with no owner in this situation.
-  zx_status_t BlockAndAssignOwner(const Deadline& deadline, Thread* new_owner,
-                                  ResourceOwnership resource_ownership, Interruptible interruptible)
-      TA_EXCL(chainlock_transaction_token) TA_REQ(preempt_disabled_token);
-
-  zx_status_t BlockAndAssignOwnerLocked(Thread* current_thread, const Deadline& deadline,
-                                        const BAAOLockingDetails& details,
-                                        ResourceOwnership resource_ownership,
-                                        Interruptible interruptible,
-                                        ForceInheritance force_inheritance = ForceInheritance::No)
-      TA_REQ(chainlock_transaction_token, current_thread->get_lock(), preempt_disabled_token)
-          TA_REL(get_lock());
-
-  // Attempt to obtain all of the locks needed for a BAAO operation while
-  // already holding this queue's lock.  On success, the current thread's lock
-  // will have been obtained in addition to any other locks in the PI chain
-  // which are needed, and the details of the locking operation will be
-  // returned.  On failure, returns ktl::nullopt after dropping any locks which
-  // had been obtained.
-  bool TryLockForBAAOOperationLocked(Thread* current_thread, Thread* new_owner,
-                                     BAAOLockingDetails& details_out)
-      TA_REQ(chainlock_transaction_token, get_lock()) TA_TRY_ACQ(true, current_thread->get_lock());
-
-  // Wake the up to specified number of threads from the wait queue, removing
-  // any current queue owner in the process.
-  WakeThreadsResult WakeThreads(uint32_t wake_count,
-                                IWakeRequeueHook& wake_hooks = default_wake_hooks_)
-      TA_EXCL(chainlock_transaction_token, get_lock());
-
-  // Attempt to wake exactly one thread, and assign ownership of the queue to
-  // the woken thread (if any).
-  WakeThreadsResult WakeThreadAndAssignOwner(IWakeRequeueHook& wake_hooks = default_wake_hooks_)
-      TA_EXCL(chainlock_transaction_token, get_lock());
-
-  WakeThreadsResult WakeThreadsLocked(Thread::UnblockList threads, IWakeRequeueHook& wake_hooks,
-                                      WakeOption option = WakeOption::None,
-                                      ForceInheritance force_inheritance = ForceInheritance::No)
-      TA_REQ(chainlock_transaction_token, get_lock(), preempt_disabled_token);
-
-  // Obtain all of the locks needed for a WakeThreads operation.
-  bool LockForWakeOperationOrBackoff(uint32_t max_wake, IWakeRequeueHook& wake_hooks,
-                                     Thread::UnblockList& unblock_list_out)
-      TA_REQ(chainlock_transaction_token) TA_TRY_ACQ(true, get_lock());
-
-  ktl::optional<Thread::UnblockList> LockForWakeOperationLocked(uint32_t max_wake,
-                                                                IWakeRequeueHook& wake_hooks)
-      TA_REQ(chainlock_transaction_token, get_lock());
 
   // Accessor used only by the scheduler's PiNodeAdapter to handle bookkeeping
   // during profile inheritance situations.
@@ -249,9 +121,6 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
   }
 
  private:
-  struct DefaultWakeHooks : public IWakeRequeueHook {};
-  static inline DefaultWakeHooks default_wake_hooks_;
-
   TA_GUARDED(get_lock()) Thread* owner_ = nullptr;
 
   // A pointer to a thread (which _must_ be a current member of this owned wait queue's)
@@ -284,14 +153,14 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
   SchedulerState::WaitQueueInheritedSchedulerState* inherited_scheduler_state_storage_{nullptr};
 };
 
+// These also instantiate Thread::UnblockList, which bindgen needs in order to lay out the opaque
+// Rust ThreadUnblockList passed to the functions below.
+static_assert(sizeof(ffi::Uninitialized<Thread::UnblockList>) == sizeof(Thread::UnblockList));
+static_assert(alignof(ffi::Uninitialized<Thread::UnblockList>) == alignof(Thread::UnblockList));
+
 extern "C" {
 void cpp_thread_unblock_list_init(ffi::Uninitialized<Thread::UnblockList>* list);
 void cpp_thread_unblock_list_destroy(Thread::UnblockList* list);
-
-bool cpp_owned_wait_queue_wake_requeue_hook_allow(OwnedWaitQueue::IWakeRequeueHook* hook,
-                                                  const Thread* t);
-void cpp_owned_wait_queue_wake_requeue_hook_on_wake_or_requeue(
-    OwnedWaitQueue::IWakeRequeueHook* hook, Thread* t);
 
 void rust_owned_wait_queue_destroy(OwnedWaitQueue* wait_queue);
 void rust_owned_wait_queue_disown_all_queues(Thread* t);
@@ -299,37 +168,6 @@ void rust_owned_wait_queue_get_effective_profile(const OwnedWaitQueue* wait_queu
                                                  SchedulerState::EffectiveProfile* out_profile);
 void rust_owned_wait_queue_set_thread_base_profile_and_propagate(
     Thread* thread, const SchedulerState::BaseProfile* profile);
-void rust_owned_wait_queue_reset_owner_if_no_waiters(OwnedWaitQueue* wait_queue);
-zx_status_t rust_owned_wait_queue_block_and_assign_owner(OwnedWaitQueue* wait_queue,
-                                                         const Deadline* deadline,
-                                                         Thread* new_owner,
-                                                         ResourceOwnership resource_ownership,
-                                                         Interruptible interruptible);
-zx_status_t rust_owned_wait_queue_block_and_assign_owner_locked(
-    OwnedWaitQueue* wait_queue, Thread* current_thread, const Deadline* deadline,
-    const OwnedWaitQueue::BAAOLockingDetails* details, ResourceOwnership resource_ownership,
-    Interruptible interruptible, ForceInheritance force_inheritance);
-bool rust_owned_wait_queue_try_lock_for_baao_operation_locked(
-    OwnedWaitQueue* wait_queue, Thread* current_thread, Thread* new_owner,
-    OwnedWaitQueue::BAAOLockingDetails* details_out);
-void rust_owned_wait_queue_wake_threads(OwnedWaitQueue* wait_queue, uint32_t wake_count,
-                                        OwnedWaitQueue::IWakeRequeueHook* wake_hooks,
-                                        OwnedWaitQueue::WakeThreadsResult* out_result);
-void rust_owned_wait_queue_wake_thread_and_assign_owner(
-    OwnedWaitQueue* wait_queue, OwnedWaitQueue::IWakeRequeueHook* wake_hooks,
-    OwnedWaitQueue::WakeThreadsResult* out_result);
-void rust_owned_wait_queue_wake_threads_locked(OwnedWaitQueue* wait_queue,
-                                               Thread::UnblockList* threads,
-                                               OwnedWaitQueue::IWakeRequeueHook* wake_hooks,
-                                               OwnedWaitQueue::WakeOption option,
-                                               ForceInheritance force_inheritance,
-                                               OwnedWaitQueue::WakeThreadsResult* out_result);
-bool rust_owned_wait_queue_lock_for_wake_operation_or_backoff(
-    OwnedWaitQueue* wait_queue, uint32_t max_wake, OwnedWaitQueue::IWakeRequeueHook* wake_hooks,
-    Thread::UnblockList* unblock_list_out);
-bool rust_owned_wait_queue_lock_for_wake_operation_locked(
-    OwnedWaitQueue* wait_queue, uint32_t max_wake, OwnedWaitQueue::IWakeRequeueHook* wake_hooks,
-    Thread::UnblockList* unblock_list_out);
 }  // extern "C"
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_OWNED_WAIT_QUEUE_H_
