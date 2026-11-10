@@ -18,6 +18,7 @@ pub mod fault;
 pub mod heap;
 pub mod kstack;
 pub mod lz4_compressor;
+pub mod mapping_cursor;
 #[cfg(console_enabled)]
 mod mem_command;
 pub mod memory_stats;

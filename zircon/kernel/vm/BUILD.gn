@@ -1468,6 +1468,7 @@ kernel_rust_mod("vm-rs") {
     "fault.rs",
     "kstack.rs",
     "lz4_compressor.rs",
+    "mapping_cursor.rs",
     "mem_command.rs",
     "memory_stats.rs",
     "mod.rs",
