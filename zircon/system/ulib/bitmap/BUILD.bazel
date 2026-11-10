@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules:zx_library.bzl", "cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -10,7 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 # Bazel, so the non-kernel Fuchsia dependencies are emitted conditionally in GN
 # via raw_attribute.
 # @bazel2gn:raw_attribute:if (!is_kernel && !is_host) { public_deps += [ "//zircon/system/ulib/zx:headers" ] deps = [ "//src/zircon/lib/zircon", "//zircon/system/ulib/fbl", "//zircon/system/ulib/zx" ] }
-cc_source_library_zx(
+fx_cc_source_library_zx(
     name = "bitmap",
     srcs = ["raw-bitmap.cc"],
     hdrs = [
