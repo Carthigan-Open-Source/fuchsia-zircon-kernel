@@ -58,14 +58,14 @@ counters::define_kcounter!(
 
 // Architectural Page Table and Virtual Memory dimensions.
 // This code is currently set up to handle Sv39 only.
-const PAGE_MASK: usize = page::SIZE - 1;
+const PAGE_MASK: usize = page::MASK;
 
-const NUM_PAGE_TABLE_LEVELS: usize = 3;
-const PAGE_TABLE_LEVEL_SHIFT: usize = 9;
-const NUM_PAGE_TABLE_ENTRIES: usize = 1 << PAGE_TABLE_LEVEL_SHIFT; // 512 entries per page table
+const NUM_PAGE_TABLE_LEVELS: usize = page::NUM_TABLE_LEVELS;
+zr::static_assert!(NUM_PAGE_TABLE_LEVELS == 3);
+const PAGE_TABLE_LEVEL_SHIFT: usize = page::TABLE_LEVEL_SHIFT;
+const NUM_PAGE_TABLE_ENTRIES: usize = page::NUM_TABLE_ENTRIES;
 
-const VIRTUAL_ADDRESS_SIZE: usize = 39;
-const VIRTUAL_ADDRESS_MASK: usize = (1usize << VIRTUAL_ADDRESS_SIZE) - 1;
+const VIRTUAL_ADDRESS_MASK: usize = page::VIRTUAL_ADDRESS_MASK;
 
 // Constants to assist indexing into the top portion of the kernel top level page table.
 const MMU_PT_KERNEL_BASE_INDEX: usize = NUM_PAGE_TABLE_ENTRIES / 2; // 256

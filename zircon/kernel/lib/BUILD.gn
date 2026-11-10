@@ -61,6 +61,7 @@ all_libs = [
   "mmu_rcu",
   "object-constants",
   "object_cache",
+  "page",
   "page-map",
   "page_cache",
   "percpu_writer",
