@@ -26,7 +26,6 @@ group("tests") {
     "libc:tests",
     "psutils:tests",
     "pty:tests",
-    "stdio:stdio-test-package",
     "sysconf:tests",
     "thread-safe-deleter:tests",
     "trace:tests",
