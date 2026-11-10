@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <inttypes.h>
 #include <lib/code-patching/code-patching.h>
 #include <lib/memalloc/range.h>
 #include <lib/zbitl/error-stdio.h>
@@ -40,7 +41,7 @@ namespace {
 
 using Bootfs = zbitl::Bootfs<ktl::span<ktl::byte>>;
 
-constexpr size_t kExpectedNumPatches = 2;
+constexpr size_t kExpectedNumPatches = 3;
 
 // Returns the address range within this executable associated with a given
 // link-time, virtual range.
@@ -115,6 +116,33 @@ int TestMultiplyByFactorPatching(code_patching::PatcherWithGlobalCacheConsistenc
   }
 
   return 0;
+}
+
+int TestAddValuePatching(code_patching::PatcherWithGlobalCacheConsistency& patcher,
+                         const code_patching::Directive& patch) {
+  auto insns = GetInstructionRange(patch.range_start, patch.range_size);
+
+  auto test_case = [&](ktl::string_view alternative, uint64_t addend) -> bool {
+    if (auto result = patcher.PatchWithAlternative(insns, alternative); result.is_error()) {
+      printf("FAILED (%.*s): ", static_cast<int>(alternative.size()), alternative.data());
+      zbitl::PrintBootfsError(result.error_value());
+      return false;
+    }
+    patcher.Commit();
+
+    uint64_t result = add_value(583);
+    if (result != 583 + addend) {
+      printf("FAILED: add_value(583) [%.*s] returned %" PRIu64 "; expected %" PRIu64 ".\n",
+             static_cast<int>(alternative.size()), alternative.data(), result, 583 + addend);
+      return false;
+    }
+    return true;
+  };
+
+  bool ok = test_case("by-config/add_value"sv, 2);
+  ok = test_case("add_value"sv, 3) && ok;
+  ok = test_case("by-deps/add_ten"sv, 10) && ok;
+  return ok ? 0 : 1;
 }
 
 }  // namespace
@@ -206,6 +234,11 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
         break;
       case kMultiplyByFactorCaseId:
         if (int result = TestMultiplyByFactorPatching(patcher, patch); result != 0) {
+          return result;
+        }
+        break;
+      case kAddValueCaseId:
+        if (int result = TestAddValuePatching(patcher, patch); result != 0) {
           return result;
         }
         break;

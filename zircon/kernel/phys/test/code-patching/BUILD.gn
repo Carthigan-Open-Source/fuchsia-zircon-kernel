@@ -52,11 +52,73 @@ source_set("add-one") {
   ]
 }
 
+config("addend-two.config") {
+  visibility = [ ":*" ]
+  defines = [ "ADDEND=2" ]
+}
+
+config("addend-three.config") {
+  visibility = [ ":*" ]
+  defines = [ "ADDEND=3" ]
+}
+
+config("addend-bias.config") {
+  visibility = [ ":*" ]
+  defines = [ "ADDEND_BIAS=100" ]
+}
+
+config("addend-ten.config") {
+  visibility = [ ":*" ]
+  defines = [ "ADDEND=10" ]
+}
+
+# This tests the per-version $deps feature rather than $add_configs:
+# the dependency's public_configs determine how the alternative is compiled.
+source_set("addend-ten") {
+  visibility = [ ":*" ]
+  testonly = true
+  public_configs = [ ":addend-ten.config" ]
+}
+
+code_patching_hermetic_multiversion("add_value") {
+  visibility = [ ":*" ]
+  testonly = true
+
+  case_id_header = "test.h"
+  public_deps = [ ":test-api" ]
+  sources = [ "add-value.cc" ]
+  versions = [
+    {
+      subdir = "by-config"
+      add_configs = [ ":addend-two.config" ]
+    },
+    {
+      # If removing the bias config failed, this would add 103 instead of 3.
+      add_configs = [
+        ":addend-bias.config",
+        ":addend-three.config",
+      ]
+      remove_configs = [ ":addend-bias.config" ]
+    },
+    {
+      subdir = "by-deps"
+      name = "add_ten"
+      deps = [ ":addend-ten" ]
+    },
+  ]
+}
+
+config("test-include") {
+  visibility = [ ":*" ]
+  include_dirs = [ "." ]
+}
+
 source_set("test-api") {
   visibility = [ ":*" ]
   testonly = true
 
   public = [ "test.h" ]
+  public_configs = [ ":test-include" ]
   public_deps = [
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -70,6 +132,7 @@ zbi_executable("zbi-self-code-patching-test.executable") {
 
   deps = [
     ":add-one",
+    ":add_value",
     ":multiply_by_factor",
     ":test-api",
     "..:zbi-test-main",
@@ -101,6 +164,7 @@ kernel_package("code-patches-test") {
   testonly = true
 
   deps = [
+    ":add_value",
     ":code-patches",
     ":multiply_by_ten",
     ":multiply_by_two",
@@ -166,12 +230,28 @@ kernel_elf_binary("elf-code-patching-test-multiply") {
   ]
 }
 
+kernel_elf_binary("elf-code-patching-test-add-value") {
+  visibility = [ ":*" ]
+  testonly = true
+
+  install_name = "add_value"
+
+  ldflags = [ "-Wl,-e,add_value" ]
+
+  deps = [
+    ":add_value",
+    ":elf-code-patching-test.interp",
+    "//zircon/kernel/phys:boot-options",
+  ]
+}
+
 kernel_package("elf-code-patching-test-data") {
   visibility = [ ":*" ]
   testonly = true
 
   deps = [
     ":elf-code-patching-test-add-one($phys_toolchain)",
+    ":elf-code-patching-test-add-value($phys_toolchain)",
     ":elf-code-patching-test-multiply($phys_toolchain)",
   ]
 }
