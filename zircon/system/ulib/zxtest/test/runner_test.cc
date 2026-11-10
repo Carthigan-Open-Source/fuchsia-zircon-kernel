@@ -592,6 +592,27 @@ void TestDriverImplFatalFailureEndsTest() {
                 "TestDriverImpl::HadAnyFailures should return true after a fatal failure.\n");
 }
 
+void TestDriverImplSkipAfterFailure() {
+  TestDriverImpl driver;
+  Assertion assertion("desc", "A", "A", "B", "B",
+                      {.filename = kFileName, .line_number = kLineNumber},
+                      /*is_fatal*/ false, zxtest::Runner::GetInstance()->GetScopedTraces());
+
+  driver.Reset();
+  driver.Skip();
+  ZX_ASSERT_MSG(driver.Status() == internal::TestStatus::kSkipped,
+                "TestDriverImpl::Status should be kSkipped after a skip.\n");
+
+  driver.Reset();
+  driver.OnAssertion(assertion);
+  driver.Skip();
+  ZX_ASSERT_MSG(!driver.Continue(), "TestDriverImpl::Continue should return false after a skip.\n");
+  ZX_ASSERT_MSG(driver.IsSkipped(), "TestDriverImpl::IsSkipped should return true after a skip.\n");
+  ZX_ASSERT_MSG(
+      driver.Status() == internal::TestStatus::kFailed,
+      "TestDriverImpl::Status should stay kFailed after a skip that follows a failure.\n");
+}
+
 void TestDriverImplNonFatalFailureDoesNotEndTest() {
   TestDriverImpl driver;
   Assertion assertion("desc", "A", "A", "B", "B",

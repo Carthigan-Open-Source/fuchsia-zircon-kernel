@@ -40,7 +40,7 @@ class TestDriverImpl final : public TestDriver, public LifecycleObserver {
   void Skip() final;
 
   // Return true if the test has been skipped.
-  bool IsSkipped() const override { return status_ == TestStatus::kSkipped; }
+  bool IsSkipped() const override { return skipped_; }
 
   // Return true if the is allowed to continue execution.
   bool Continue() const final;
@@ -81,6 +81,7 @@ class TestDriverImpl final : public TestDriver, public LifecycleObserver {
 
  private:
   std::atomic<TestStatus> status_ = TestStatus::kFailed;
+  std::atomic<bool> skipped_ = false;
 
   std::atomic<bool> current_test_has_any_failures_ = false;
   std::atomic<bool> current_test_has_fatal_failures_ = false;

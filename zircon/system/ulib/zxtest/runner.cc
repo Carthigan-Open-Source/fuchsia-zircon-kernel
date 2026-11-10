@@ -23,11 +23,14 @@ namespace internal {
 TestDriverImpl::TestDriverImpl() = default;
 TestDriverImpl::~TestDriverImpl() = default;
 
-void TestDriverImpl::Skip() { status_ = TestStatus::kSkipped; }
-
-bool TestDriverImpl::Continue() const {
-  return !current_test_has_fatal_failures_ && status_ != TestStatus::kSkipped;
+void TestDriverImpl::Skip() {
+  skipped_ = true;
+  // A skip after a failure leaves the test failed.
+  TestStatus passed = TestStatus::kPassed;
+  status_.compare_exchange_strong(passed, TestStatus::kSkipped);
 }
+
+bool TestDriverImpl::Continue() const { return !current_test_has_fatal_failures_ && !skipped_; }
 
 void TestDriverImpl::OnTestStart(const TestCase& test_case, const TestInfo& test_info) {
   status_ = TestStatus::kPassed;
@@ -55,6 +58,7 @@ void TestDriverImpl::OnAssertion(const Assertion& assertion) {
 void TestDriverImpl::Reset() {
   current_test_has_fatal_failures_ = false;
   current_test_has_any_failures_ = false;
+  skipped_ = false;
   status_ = TestStatus::kPassed;
 }
 

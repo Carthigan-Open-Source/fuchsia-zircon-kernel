@@ -126,6 +126,7 @@ void RunnerListTests();
 // Verify that TestDriverImpl actually resets on the right spots,
 // and behaves correctly on fatal and non fatal failure(EXPECT_*, ASSERT_*).
 void TestDriverImplFatalFailureEndsTest();
+void TestDriverImplSkipAfterFailure();
 void TestDriverImplNonFatalFailureDoesNotEndTest();
 void TestDriverImplResetOnTestCompletion();
 void TestDriverImplReset();
@@ -226,6 +227,7 @@ static constexpr RegisteredTest kRegisteredTests[] = {
     RUN_TEST(ReporterSetLogSink),
     RUN_TEST(ReporterWritesToLogSink),
     RUN_TEST(TestDriverImplFatalFailureEndsTest),
+    RUN_TEST(TestDriverImplSkipAfterFailure),
     RUN_TEST(TestDriverImplNonFatalFailureDoesNotEndTest),
     RUN_TEST(TestDriverImplReset),
     RUN_TEST(TestDriverImplResetOnTestCompletion),
