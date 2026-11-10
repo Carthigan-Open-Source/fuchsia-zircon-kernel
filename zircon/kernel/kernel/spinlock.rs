@@ -21,7 +21,8 @@ use core::ptr;
 use core::sync::atomic::AtomicU32;
 use ksync::{
     ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawAssertHeldLock, RawLock,
-    RawUntrackedIrqLock, RawUntrackedLock, SourceTag, impl_lockdep_tracked_lock_policy,
+    RawUntrackedIrqLock, RawUntrackedLock, SourceTag, TryLockPolicy,
+    impl_lockdep_tracked_lock_policy,
 };
 use pin_init::{PinInit, pin_init_from_closure};
 
@@ -591,6 +592,27 @@ unsafe impl LockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {
 
 // SAFETY: `NoIrqSavePolicy` enforces exclusive mutual exclusion on `MonitoredSpinLock`.
 unsafe impl ExclusiveLockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {}
+
+// SAFETY: `MonitoredSpinLock::try_acquire` and `MonitoredSpinLock::release` establish exclusive
+// mutual exclusion on `MonitoredSpinLock` when `try_acquire` returns `Acquired` and interrupts are
+// disabled, which `try_acquire` asserts.
+unsafe impl TryLockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {
+    #[inline]
+    unsafe fn try_acquire(
+        lock: &MonitoredSpinLock,
+        state: &mut Self::GuardState,
+        tag: Self::AcquireArgs,
+    ) -> bool {
+        assert!(ints_disabled());
+        // SAFETY: `ints_disabled()` is asserted above, and the caller upholds the
+        // `TryLockPolicy::try_acquire` contract.
+        let acquired = unsafe { lock.try_acquire(tag) }.is_acquired();
+        if acquired {
+            *state = tag;
+        }
+        acquired
+    }
+}
 
 // SAFETY: `SpinLockBase` is a physical kernel spinlock with a unique storage address.
 unsafe impl<const MONITORED: bool> RawLock for SpinLockBase<MONITORED>
