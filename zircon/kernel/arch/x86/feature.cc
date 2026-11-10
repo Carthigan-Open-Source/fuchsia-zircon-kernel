@@ -368,18 +368,6 @@ static enum x86_hypervisor_list get_hypervisor() {
   }
 }
 
-bool x86_get_cpuid_subleaf(enum x86_cpuid_leaf_num num, uint32_t subleaf, struct cpuid_leaf* leaf) {
-  if (num < X86_CPUID_EXT_BASE) {
-    if (num > max_cpuid)
-      return false;
-  } else if (num > max_ext_cpuid) {
-    return false;
-  }
-
-  cpuid_c((uint32_t)num, subleaf, &leaf->a, &leaf->b, &leaf->c, &leaf->d);
-  return true;
-}
-
 const struct x86_model_info* x86_get_model(void) { return &model_info; }
 
 // Printable registers can take up quite a bit of unsafe stack space. By
@@ -1102,4 +1090,8 @@ void x86_cpu_maybe_l1d_flush(zx_status_t syscall_return) {
     }
   }
 }
+}
+
+bool x86_get_cpuid_subleaf(enum x86_cpuid_leaf_num num, uint32_t subleaf, struct cpuid_leaf* leaf) {
+  return rust_x86_get_cpuid_subleaf(static_cast<uint32_t>(num), subleaf, leaf);
 }

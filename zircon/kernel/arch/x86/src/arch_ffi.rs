@@ -93,7 +93,6 @@ unsafe extern "C" {
 
 #[cfg(console_enabled)]
 pub mod console {
-    use super::super::Iframe;
     use super::super::arch::console::CpuContext;
     use crate::kernel::types::cpu_num_t;
     use zx_types::{zx_duration_mono_t, zx_status_t};
@@ -111,14 +110,6 @@ pub mod console {
             timeout: zx_duration_mono_t,
             context: *mut CpuContext,
         ) -> zx_status_t;
-
-        /// Prints `frame` to the kernel console.
-        ///
-        /// # Safety
-        ///
-        /// The caller must ensure that `frame` points to a valid `Iframe`.
-        #[link_name = "cpp_x86_print_frame"]
-        pub fn x86_print_frame(frame: *const Iframe);
     }
 }
 

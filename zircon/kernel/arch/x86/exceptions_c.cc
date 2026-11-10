@@ -30,6 +30,7 @@
 #include <arch/x86/feature.h>
 #include <arch/x86/interrupts.h>
 #include <arch/x86/registers.h>
+#include <arch/x86/registers_ffi.h>
 #include <kernel/interrupt.h>
 #include <kernel/thread.h>
 #include <pretty/hexdump.h>
@@ -70,6 +71,9 @@ static void dump_double_fault(iframe_t* frame) {
   Thread::Current::GetBacktrace(main_stack_base, bt);
   bt.PrintWithoutVersion();
 }
+
+// Declared in <arch.h>.
+void PrintFrame(const iframe_t& frame, FILE* file) { rust_x86_print_frame(file, &frame); }
 
 static void dump_fault_frame(iframe_t* frame) {
   PrintFrame(*frame);

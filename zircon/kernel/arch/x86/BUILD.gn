@@ -194,7 +194,6 @@ source_set("x86") {
     "mmu.cc",
     "mp.cc",
     "ops.S",
-    "registers.cc",
     "spinlock.cc",
     "start.S",
     "start16.S",
@@ -387,6 +386,41 @@ kernel_bindgen_crate("x86-feature-bindings") {
   expect_lints = [ "non_camel_case_types" ]
 }
 
+kernel_bindgen_crate("x86-registers-bindings") {
+  visibility = [ ":*" ]
+  headers = [
+    "include/arch/arch_thread.h",
+    "include/arch/x86/registers.h",
+  ]
+  cpp = true
+  non_rust_deps = [
+    ":headers",
+    "//zircon/system/public",
+  ]
+  raw_lines = [
+    "#![no_std]",
+    "pub use arch_types_bindings::GeneralRegsSource;",
+  ]
+  deps = [ "//zircon/kernel/arch:arch-types-bindings" ]
+  rustified_enum = [ "x86_extended_register_feature" ]
+  type_allowlist = [
+    "arch_thread",
+    "x86_debug_state",
+    "x86_extended_register_feature",
+    "x86_xsave_legacy_area",
+    "x86_xsave_area",
+  ]
+  type_blocklist = [ "GeneralRegsSource" ]
+  std_derives = [
+    "default",
+    "eq",
+    "partialeq",
+  ]
+  layout_tests = true
+  expect_lints = [ "non_camel_case_types" ]
+  notice_year = 2026
+}
+
 kernel_rust_mod("arch-x86-rs") {
   output_name = "arch_x86"
   source_root = "src/mod.rs"
@@ -406,6 +440,7 @@ kernel_rust_mod("arch-x86-rs") {
     "src/descriptor_ffi.rs",
     "src/fake_msr_access.rs",
     "src/feature.rs",
+    "src/feature_ffi.rs",
     "src/handoff.rs",
     "src/handoff_ffi.rs",
     "src/hwp.rs",
@@ -431,6 +466,7 @@ kernel_rust_mod("arch-x86-rs") {
     "src/platform_access.rs",
     "src/pv.rs",
     "src/registers.rs",
+    "src/registers_ffi.rs",
     "src/restricted.rs",
     "src/restricted_ffi.rs",
     "src/smp.rs",
@@ -448,6 +484,7 @@ kernel_rust_mod("arch-x86-rs") {
     ":x86-crashlog-bindings",
     ":x86-feature-bindings",
     ":x86-idle-states-bindings",
+    ":x86-registers-bindings",
     "hypervisor:hypervisor-rs",
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",

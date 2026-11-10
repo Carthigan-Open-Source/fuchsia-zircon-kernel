@@ -359,7 +359,7 @@ pub mod console {
 
     use crate::arch_rs::InterruptDisableGuard;
     use crate::arch_rs::x86::Iframe;
-    use crate::arch_rs::x86::arch_ffi::console::{x86_print_frame, x86_request_context};
+    use crate::arch_rs::x86::arch_ffi::console::x86_request_context;
     use crate::arch_rs::x86::arch_ffi::x86_feature_debug;
     use crate::arch_rs::x86::msr::{read_msr_safe_on_cpu, write_msr_safe_on_cpu};
     use crate::backtrace::Backtrace;
@@ -371,8 +371,13 @@ pub mod console {
 
     /// Prints an x86 interrupt frame to the kernel console.
     fn print_frame(frame: &Iframe) {
-        // SAFETY: `frame` is a valid `Iframe` reference.
-        unsafe { x86_print_frame(frame) };
+        // SAFETY: Kernel code executes at CPL 0 and `frame` is a valid reference.
+        unsafe {
+            crate::arch_rs::x86::registers::print_frame(
+                frame,
+                &mut debug::dprintf::KernelConsoleWriter,
+            )
+        };
     }
 
     /// Prints x86 CPU feature and vulnerability information to the kernel console.

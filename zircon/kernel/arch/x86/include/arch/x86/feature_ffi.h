@@ -12,10 +12,12 @@
 #include <zircon/compiler.h>
 
 class X86IdleState;
+struct cpuid_leaf;
 struct x86_model_info;
 
 // TODO(https://fxbug.dev/540178114): Remove once feature.cc is ported to Rust.
 __BEGIN_CDECLS
+bool rust_x86_get_cpuid_subleaf(uint32_t num, uint32_t subleaf, struct cpuid_leaf* leaf);
 
 void rust_x86_amd_init_percpu();
 void rust_x86_intel_init_percpu();

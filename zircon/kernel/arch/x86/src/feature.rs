@@ -476,3 +476,30 @@ pub fn x86_feature_fsgsbase() -> bool {
     // SAFETY: Value is only written to during single threaded startup
     unsafe { core::ptr::addr_of!(G_X86_FEATURE_FSGSBASE).read() }
 }
+
+/// Retrieve the specified subleaf. This function is not cached.
+/// Returns `None` if leaf `num` is invalid.
+#[inline]
+pub fn get_cpuid_subleaf(num: X86CpuidLeafNum, subleaf: u32) -> Option<CpuidLeaf> {
+    get_cpuid_subleaf_raw(num as u32, subleaf)
+}
+
+/// Retrieve the specified subleaf using a raw leaf number.
+#[inline]
+pub(super) fn get_cpuid_subleaf_raw(num_val: u32, subleaf: u32) -> Option<CpuidLeaf> {
+    // SAFETY: `MAX_CPUID` and `MAX_EXT_CPUID` are written only during
+    // single-threaded boot initialization and are read-only thereafter.
+    unsafe {
+        if num_val < X86CpuidLeafNum::ExtBase as u32 {
+            if num_val > *MAX_CPUID.0.get() {
+                core::hint::cold_path();
+                return None;
+            }
+        } else if num_val > *MAX_EXT_CPUID.0.get() {
+            core::hint::cold_path();
+            return None;
+        }
+    }
+    let res = core::arch::x86_64::__cpuid_count(num_val, subleaf);
+    Some(CpuidLeaf { a: res.eax, b: res.ebx, c: res.ecx, d: res.edx })
+}
