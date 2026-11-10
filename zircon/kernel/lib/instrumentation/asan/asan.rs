@@ -12,7 +12,9 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 
 #[cfg(sanitize = "address")]
-pub use asan_ffi::{asan_heap_redzone_size, asan_poison_shadow, asan_unpoison_shadow};
+pub use asan_ffi::{
+    asan_heap_redzone_size, asan_map_shadow_for, asan_poison_shadow, asan_unpoison_shadow,
+};
 
 /// KASAN poison byte for C++ `operator new[]` array cookies (`kAsanArrayCookie`).
 pub const ASAN_ARRAY_COOKIE: u8 = 0xac;

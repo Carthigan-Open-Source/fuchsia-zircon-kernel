@@ -321,12 +321,12 @@ pub(crate) unsafe fn rust_heap_init() {
     // Note: VIRTUAL_ALLOC is already const-initialized with VmPageState::HEAP at compile time
     // (`static VIRTUAL_ALLOC: SyncVirtualAlloc = SyncVirtualAlloc::new(VmPageState::HEAP);`),
     // matching `virtual_alloc.Initialize(vm_page_state::HEAP)` in C++.
-    // SAFETY: `vm_init_preheap` runs before `heap_init` during early boot.
+    // `vm_init_preheap` runs before `heap_init` during early boot.
     if vm_using_virtual_heap() {
         // SAFETY: `heap_init` runs once during single-threaded early boot before `cmpct_init`.
         let va = unsafe { VIRTUAL_ALLOC.get_mut() };
-        // SAFETY: `vm_init_preheap` has completed and `cpp_vm_using_virtual_heap()` returned true,
-        // so the kernel heap VMAR is initialized.
+        // `vm_init_preheap` has completed and `vm_using_virtual_heap()` returned true, so the
+        // kernel heap VMAR is initialized.
         let (heap_base, heap_size) = (vm_get_kernel_heap_base(), vm_get_kernel_heap_size());
         if let Err(status) = va.init(heap_base, heap_size, 1, ARCH_HEAP_ALIGNMENT_BITS) {
             {
@@ -613,7 +613,7 @@ pub fn heap_get_info() -> (usize, usize) {
 pub unsafe fn heap_page_alloc(pages: usize) -> *mut c_void {
     debug_assert!(pages > 0);
 
-    // SAFETY: `heap_page_alloc` is only called after `vm_init_preheap` and `heap_init`.
+    // `heap_page_alloc` is only called after `vm_init_preheap` and `heap_init`.
     if vm_using_virtual_heap() {
         // SAFETY: `TheHeapLock` is held by the caller, granting exclusive access to
         // `VIRTUAL_ALLOC`.
@@ -685,7 +685,7 @@ pub unsafe fn heap_page_free(ptr: *mut c_void, mut pages: usize) {
 
     ltracef!("ptr {:p}, pages {}\n", ptr, pages);
 
-    // SAFETY: `heap_page_free` is only called after `vm_init_preheap` and `heap_init`.
+    // `heap_page_free` is only called after `vm_init_preheap` and `heap_init`.
     if vm_using_virtual_heap() {
         let vaddr = ptr.addr();
         // SAFETY: `TheHeapLock` is held by the caller, granting exclusive access to

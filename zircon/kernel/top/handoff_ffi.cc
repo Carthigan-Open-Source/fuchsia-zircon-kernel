@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include <zircon/assert.h>
 
+#include <memory>
+#include <span>
+
 #include <kernel/ffi.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
@@ -108,6 +111,60 @@ FFI_ALWAYS_INLINE bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out) {
   }
   *out = *platform_id;
   return true;
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const PhysVmar* cpp_phys_handoff_vmars(const PhysHandoff& handoff,
+                                                         size_t* count) {
+  std::span<const PhysVmar> vmars = handoff.vmars.get();
+  *count = vmars.size();
+  return vmars.data();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const PhysVmar* cpp_phys_handoff_temporary_vmar(const PhysHandoff& handoff) {
+  return handoff.temporary_vmar.get();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff) {
+  return handoff.heap_vmar.has_value() ? &*handoff.heap_vmar : nullptr;
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const PhysMapping* cpp_phys_vmar_mappings(const PhysVmar& vmar, size_t* count) {
+  std::span<const PhysMapping> mappings = vmar.mappings.get();
+  *count = mappings.size();
+  return mappings.data();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_phys_vmar_permissions(const PhysVmar& vmar,
+                                                 PhysMapping::Permissions* out) {
+  std::construct_at(out, vmar.permissions());
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_phys_vmar_log(const PhysVmar& vmar, const char* prefix) {
+  vmar.Log(prefix);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_readable(
+    const PhysMapping::Permissions& perms) {
+  return perms.readable();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_writable(
+    const PhysMapping::Permissions& perms) {
+  return perms.writable();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_executable(
+    const PhysMapping::Permissions& perms) {
+  return perms.executable();
 }
 
 }  // extern "C"

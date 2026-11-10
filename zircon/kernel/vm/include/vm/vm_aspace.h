@@ -42,6 +42,7 @@ extern "C" uint8_t cpp_vm_aspace_enlarge_arch_unmap(const VmAspace* aspace);
 extern "C" const VmMapping* cpp_vm_aspace_last_fault_locked(const VmAspace* aspace);
 extern "C" void cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace);
 extern "C" const VmMapping* cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace);
+extern "C" void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 
 class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCounted<VmAspace> {
  public:
@@ -381,7 +382,7 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // at a particular points in the bootup process
   static void KernelAspaceInitPreHeap();
   static VmAspace* kernel_aspace_;
-  friend void vm_init_preheap();
+  friend void ::cpp_vm_aspace_kernel_aspace_init_pre_heap();
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_

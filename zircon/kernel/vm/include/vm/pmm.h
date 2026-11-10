@@ -79,6 +79,9 @@ void rust_pmm_checker_init_from_cmdline();
 // caller in the kASAN runtime is itself compiled without ASan instrumentation.
 void pmm_asan_poison_all_free_pages();
 
+// virtual to physical for kernel addresses.
+paddr_t vaddr_to_paddr(const void* va);
+
 __END_CDECLS
 
 // Pmm class exists purely to serve as a way to provide a public accessor of the global PmmNode,
@@ -116,9 +119,6 @@ void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse = PmmOptDelayRe
 
 // Return the PageQueues.
 inline PageQueues* pmm_page_queues() { return Pmm::Node().GetPageQueues(); }
-
-// virtual to physical for kernel addresses.
-paddr_t vaddr_to_paddr(const void* va);
 
 // paddr to vm_page_t
 inline vm_page_t* paddr_to_vm_page(paddr_t addr) { return Pmm::Node().PaddrToPage(addr); }

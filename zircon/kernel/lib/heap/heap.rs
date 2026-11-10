@@ -13,6 +13,7 @@ mod heap_wrapper;
 #[path = "profile/profile.rs"]
 mod profile;
 
+pub use cmpctmalloc::cmpct_set_fill_on_alloc_threshold;
 pub use heap_wrapper::get_heap_profile;
 pub(crate) use heap_wrapper::{heap_get_info as get_info, profile_track_alloc, profile_track_free};
 

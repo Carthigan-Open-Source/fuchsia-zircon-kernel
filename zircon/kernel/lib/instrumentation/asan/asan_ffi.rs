@@ -34,4 +34,13 @@ unsafe extern "C" {
     /// The caller must ensure that `size` does not overflow when rounded up to an ASAN granule
     /// plus the heap right-redzone size.
     pub fn asan_heap_redzone_size(size: usize) -> usize;
+
+    /// Maps writable KASAN shadow memory backing the kernel virtual address range
+    /// `[start, start + size)`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `[start, start + size)` is a valid kernel virtual address range
+    /// within the KASAN shadow-mapped kernel address space during early boot.
+    pub fn asan_map_shadow_for(start: usize, size: usize);
 }

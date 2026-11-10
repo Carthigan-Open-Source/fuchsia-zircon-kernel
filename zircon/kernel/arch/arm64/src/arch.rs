@@ -430,8 +430,8 @@ pub extern "C" fn arch_early_init() {
     // SAFETY: `cpp_phys_handoff_get` takes no arguments and only reads `gPhysHandoff`.
     debug_assert!(!unsafe { cpp_phys_handoff_get() }.is_null());
     // SAFETY: The kernel calls `arch_early_init` once, on the boot CPU, before any other CPU
-    // starts, so nothing reads `ALTERNATE_VBAR` concurrently. Physboot stored a valid
-    // `Arm64AlternateVbar` in the hand-off.
+    // starts and before `EndHandoff()`, so `gPhysHandoff` is valid and nothing reads
+    // `ALTERNATE_VBAR` concurrently. Physboot stored a valid `Arm64AlternateVbar` in the hand-off.
     unsafe { ALTERNATE_VBAR.init(PhysHandoff::get().arch_handoff.alternate_vbar) };
 
     // put the cpu in a working state and read the feature flags

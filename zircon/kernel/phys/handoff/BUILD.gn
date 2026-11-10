@@ -5,9 +5,10 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_bindgen.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//zircon/kernel/kernel_rust_crate.gni")
 
 library_headers("headers") {
   headers = [
@@ -66,8 +67,9 @@ source_set("handoff") {
   public_deps = [ ":headers" ]
 }
 
-kernel_bindgen_crate("handoff-rs") {
-  crate_name = "handoff"
+rustc_bindgen("handoff-rs.bindgen") {
+  visibility = [ ":*" ]
+  output_name = "handoff_bindings.rs"
 
   notice_year = "2026"
 
@@ -76,8 +78,7 @@ kernel_bindgen_crate("handoff-rs") {
     "include/phys/handoff/handoff.h",
     "include/phys/handoff/zircon-abi-spec.h",
   ]
-  non_rust_deps = [ ":handoff" ]
-  deps = [ "//src/lib/stdbind:stdbind-rs" ]
+  deps = [ ":handoff" ]
 
   # The layout of PhysHandoff is compilation-dependent and very load-bearing,
   # so these tests represent an important regression stop against drift.
@@ -114,30 +115,7 @@ kernel_bindgen_crate("handoff-rs") {
   # Always better.
   rustified_enum = [ ".*" ]
 
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-
-  raw_lines = [
-    "#![no_std]",
-    "",
-    "use stdbind::Optional as stdbind_optional;",
-  ]
-
-  if (is_kernel) {
-    raw_lines += [
-      "",
-      "unsafe extern \"C\" { fn cpp_phys_handoff_get() -> *const PhysHandoff; }",
-      "",
-      "impl PhysHandoff {",
-      "    pub fn get() -> &'static Self { ",
-      "        // Safety: This pointer is set before the kernel proper boots.",
-      "        unsafe { cpp_phys_handoff_get().as_ref_unchecked() } ",
-      "    }",
-      "}",
-    ]
-  }
+  raw_lines = [ "use stdbind::Optional as stdbind_optional;" ]
 
   replacements = [
     # Drop "k" prefixes since that's a C++-ism that doesn't help with
@@ -146,5 +124,21 @@ kernel_bindgen_crate("handoff-rs") {
       "\bk([A-Z0-9])",
       "\\1",
     ],
+  ]
+}
+
+kernel_rust_crate("handoff-rs") {
+  crate_name = "handoff"
+  _bindgen_outputs = get_target_outputs(":handoff-rs.bindgen")
+  source_root = "handoff.rs"
+  sources = [ "handoff.rs" ] + _bindgen_outputs
+  inputs = _bindgen_outputs
+  rustenv = [ "HANDOFF_BINDINGS_RS=" +
+              rebase_path(_bindgen_outputs[0], root_build_dir) ]
+  deps = [
+    ":handoff-rs.bindgen",
+    "//src/lib/stdbind:stdbind-rs",
+    "//src/lib/zr",
+    "//zircon/kernel/bin/rustenv_path",
   ]
 }

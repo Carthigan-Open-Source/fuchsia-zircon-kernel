@@ -54,7 +54,10 @@ static EFI_ASPACE: AtomicPtr<VmAspace> = AtomicPtr::new(ptr::null_mut());
 
 fn efi_init_hook(_level: init::LkInitLevel) {
     // Attempt to initialize EFI.
-    if let Some(efi_system_table) = Option::from(PhysHandoff::get().efi_system_table) {
+    // SAFETY: `gPhysHandoff` stays valid until `EndHandoff` clears it, which is after the
+    // `LK_INIT_LEVEL_PLATFORM - 1` hook runs.
+    let efi_system_table = Option::from(unsafe { PhysHandoff::get() }.efi_system_table);
+    if let Some(efi_system_table) = efi_system_table {
         let status = init_efi_services(efi_system_table);
         if let Err(status) = status {
             dprintf!(INFO, "Unable to initialize EFI services: {}\n", status.into_raw());

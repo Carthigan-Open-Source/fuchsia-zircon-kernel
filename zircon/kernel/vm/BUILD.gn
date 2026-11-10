@@ -27,7 +27,6 @@ source_set("vm") {
     "pmm.cc",
     "pmm_node.cc",
     "scanner.cc",
-    "vm.cc",
     "vm_address_region.cc",
     "vm_address_region_ffi.cc",
     "vm_address_region_or_mapping.cc",
@@ -57,7 +56,6 @@ source_set("vm") {
     "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/dump",
     "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/heap/cmpctmalloc:headers",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/ktrace",
@@ -152,6 +150,7 @@ kernel_bindgen_crate("physmap-bindings") {
 
   notice_year = 2026
   function_allowlist = [
+    "cpp_is_physmap_addr",
     "cpp_is_physmap_phys_addr",
     "cpp_paddr_to_physmap",
     "cpp_physmap_to_paddr",
@@ -451,7 +450,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   function_allowlist = [
     "cpp_arch_vm_aspace_accessed_since_last_check",
     "cpp_kernel_physical_address_of",
-    "cpp_vaddr_to_paddr",
     "cpp_vm_aspace_accessed_fault",
     "cpp_vm_aspace_alloc_contiguous",
     "cpp_vm_aspace_alloc_physical",
@@ -482,6 +480,7 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "cpp_vm_aspace_is_high_memory_priority",
     "cpp_vm_aspace_is_user",
     "cpp_vm_aspace_kernel_aspace",
+    "cpp_vm_aspace_kernel_aspace_init_pre_heap",
     "cpp_vm_aspace_last_fault_locked",
     "cpp_vm_aspace_lock",
     "cpp_vm_aspace_map_object_internal",
@@ -556,26 +555,6 @@ kernel_bindgen_crate("vmm-bindings") {
   raw_lines = [
     "#![no_std]",
     "use vm_aspace_bindings::VmAspace;",
-  ]
-}
-
-kernel_bindgen_crate("vm-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/vm.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "vm_bindings.rs"
-  cpp = true
-
-  notice_year = 2026
-  var_allowlist = [ "zero_page_paddr" ]
-  type_blocklist = [ "paddr_t" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
-
-  edition = "2024"
-  raw_lines = [
-    "#![no_std]",
-    "use zx_types::zx_paddr_t as paddr_t;",
   ]
 }
 
@@ -1517,7 +1496,6 @@ kernel_rust_mod("vm-rs") {
     ":pmm-node-bindings",
     ":vm-address-region-bindings",
     ":vm-aspace-bindings",
-    ":vm-bindings",
     ":vm-constants-rs",
     ":vm-cow-pages-bindings",
     ":vm-fault-bindings",
@@ -1545,6 +1523,7 @@ kernel_rust_mod("vm-rs") {
     "//zircon/kernel/lib/dump:dump-rs",
     "//zircon/kernel/lib/heap:heap-rs",
     "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/instrumentation/asan:asan-rs",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/object-constants:object-constants-rs",
     "//zircon/kernel/lib/page:page-rs",

@@ -7,7 +7,13 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_INIT_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_INIT_H_
 
+#include <zircon/compiler.h>
+
+__BEGIN_CDECLS
+
 void vm_init_preheap();
 void vm_init();
+
+__END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_INIT_H_

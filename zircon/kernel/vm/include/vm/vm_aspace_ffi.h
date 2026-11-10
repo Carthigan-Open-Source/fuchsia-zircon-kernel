@@ -24,6 +24,7 @@ VmAspace* cpp_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Ty
                                          const char* name, VmAspace::ShareOpt share_opt);
 VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted, const char* name);
 VmAspace* cpp_vm_aspace_kernel_aspace();
+void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 VmAddressRegion* cpp_vm_aspace_root_vmar(VmAspace* aspace);
 VmAddressRegion* cpp_vm_aspace_root_vmar_locked(VmAspace* aspace);
 vaddr_t cpp_vm_aspace_base(VmAspace* aspace);

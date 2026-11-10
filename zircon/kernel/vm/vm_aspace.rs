@@ -304,6 +304,17 @@ impl VmAspace {
         }
     }
 
+    /// Called once at boot to initialize the singleton kernel address space.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once during single-threaded early boot before any other use of the
+    /// kernel address space.
+    pub unsafe fn kernel_aspace_init_pre_heap() {
+        // SAFETY: The caller guarantees this is called once during single-threaded early boot.
+        unsafe { bindings::cpp_vm_aspace_kernel_aspace_init_pre_heap() };
+    }
+
     /// Destroys this address space.
     ///
     /// `destroy()` does not free this object, but rather allows it to be freed when the last

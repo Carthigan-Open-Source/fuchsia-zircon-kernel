@@ -75,8 +75,14 @@ fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Status> {
 }
 
 /// Searches for and maps the SMBIOS entry point table, returning the mapped pointer and version.
-fn find_entry_point() -> Result<(NonNull<u8>, EntryPointVersion), Status> {
-    let smbios_phys = Option::from(PhysHandoff::get().smbios_phys).ok_or(Status::NOT_FOUND)?;
+///
+/// # Safety
+///
+/// Caller must ensure `gPhysHandoff` is valid (`EndHandoff()` has not been called).
+unsafe fn find_entry_point() -> Result<(NonNull<u8>, EntryPointVersion), Status> {
+    // SAFETY: Caller guarantees `gPhysHandoff` is valid.
+    let smbios_phys =
+        Option::from(unsafe { PhysHandoff::get() }.smbios_phys).ok_or(Status::NOT_FOUND)?;
     let (ep_virt_ptr, ep_mapping_base) = map_range(smbios_phys, MAX_EP_SIZE)?;
 
     // SAFETY: `ep_virt_ptr` points to at least `MAX_EP_SIZE` (31) valid mapped bytes.
@@ -96,16 +102,25 @@ fn find_entry_point() -> Result<(NonNull<u8>, EntryPointVersion), Status> {
 }
 
 /// Initializes the SMBIOS subsystem.
-pub(super) fn pc_init_smbios() {
-    // SAFETY: Initialization is serialized with respect to any other access.
+///
+/// # Safety
+///
+/// Caller must ensure this is called at most once during single-CPU platform initialization before
+/// `EndHandoff()`.
+pub(super) unsafe fn pc_init_smbios() {
+    // SAFETY: Caller guarantees serialized initialization prior to `EndHandoff()`.
     unsafe {
         SMBIOS_STATE.init(probe_smbios());
     }
 }
 
-fn probe_smbios() -> SmbiosState {
+/// # Safety
+///
+/// Caller must ensure `gPhysHandoff` is valid (`EndHandoff()` has not been called).
+unsafe fn probe_smbios() -> SmbiosState {
     let mut state = SmbiosState::default();
-    let (ep_ptr, version) = match find_entry_point() {
+    // SAFETY: Caller guarantees `gPhysHandoff` is valid.
+    let (ep_ptr, version) = match unsafe { find_entry_point() } {
         Ok(res) => res,
         Err(_) => {
             // SAFETY: `printf` format string is a valid null-terminated C string.

@@ -459,6 +459,9 @@ const zbi_topology_node_t* cpp_phys_handoff_cpu_topology(size_t* count);
 const memalloc::Range* cpp_phys_handoff_memory(size_t* count);
 const uint8_t* cpp_phys_handoff_efi_memory_attributes(size_t* size);
 const MappedMmioRange* cpp_phys_handoff_periph_ranges(size_t* count);
+const PhysVmar* cpp_phys_handoff_vmars(const PhysHandoff& handoff, size_t* count);
+const PhysVmar* cpp_phys_handoff_temporary_vmar(const PhysHandoff& handoff);
+const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff);
 // Copies the platform ID into *out and returns true, or returns false if none
 // was handed off.
 bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out);
@@ -468,6 +471,16 @@ bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out);
 uint64_t cpp_mapped_mmio_range_paddr(const MappedMmioRange& range);
 uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& range);
 size_t cpp_mapped_mmio_range_size_bytes(const MappedMmioRange& range);
+
+// PhysVmar and PhysMapping::Permissions accessors, for Rust callers: bindgen
+// leaves PhysHandoffSpan and std::bitset opaque, and blocks C++ methods.
+const PhysMapping* cpp_phys_vmar_mappings(const PhysVmar& vmar, size_t* count);
+// Constructs a `PhysMapping::Permissions` in-place in the uninitialized storage at `out`.
+void cpp_phys_vmar_permissions(const PhysVmar& vmar, PhysMapping::Permissions* out);
+void cpp_phys_vmar_log(const PhysVmar& vmar, const char* prefix);
+bool cpp_phys_mapping_permissions_readable(const PhysMapping::Permissions& perms);
+bool cpp_phys_mapping_permissions_writable(const PhysMapping::Permissions& perms);
+bool cpp_phys_mapping_permissions_executable(const PhysMapping::Permissions& perms);
 
 }  // extern "C"
 

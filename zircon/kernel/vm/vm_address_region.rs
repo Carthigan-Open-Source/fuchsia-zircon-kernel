@@ -433,8 +433,9 @@ impl VmAddressRegionOrMapping {
     ///
     /// # Safety
     ///
-    /// No child of the parent has the same base as `self`, and `self` is kept alive by another
-    /// owning reference for the duration of the call.
+    /// `self` must be in `LifeCycleState::NotReady` with a live parent `VmAddressRegion`, no child
+    /// of the parent has the same base as `self`, and `self` is kept alive by another owning
+    /// reference for the duration of the call.
     unsafe fn activate(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -442,12 +443,16 @@ impl VmAddressRegionOrMapping {
     ) -> Result<(), Status> {
         match self.downcast() {
             RegionOrMapping::Mapping(mapping) => {
-                // SAFETY: No child of the parent has the same base as `mapping`, and `mapping` is
-                // kept alive by another owning reference for the duration of the call.
+                // SAFETY: `mapping` is in `LifeCycleState::NotReady` with a live parent, no child
+                // of the parent has the same base as `mapping`, and `mapping` is kept alive by
+                // another owning reference for the duration of the call.
                 unsafe { VmMapping::activate(mapping, region_token, aspace_token) }
             }
             RegionOrMapping::Region(region) => {
-                VmAddressRegion::activate(region, region_token, aspace_token)
+                // SAFETY: `region` is in `LifeCycleState::NotReady` with a live parent, no child
+                // of the parent has the same base as `region`, and `region` is kept alive by
+                // another owning reference for the duration of the call.
+                unsafe { VmAddressRegion::activate(region, region_token, aspace_token) }
             }
         }
     }
@@ -1027,7 +1032,13 @@ impl VmAddressRegion {
     /// Transition from `NotReady` to `Alive`, and add references to `self` to related
     /// structures.
     /// On error no state is changed and no references are added.
-    fn activate(
+    ///
+    /// # Safety
+    ///
+    /// `self` must be in `LifeCycleState::NotReady` with a live parent `VmAddressRegion`, no child
+    /// of the parent has the same base as `self`, and `self` is kept alive by another owning
+    /// reference for the duration of the call.
+    pub(super) unsafe fn activate(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1718,17 +1729,17 @@ impl VmAddressRegion {
     /// Reserves a memory region within this VMAR without allocating physical pages.
     pub fn reserve_space(
         &self,
-        name: &[u8],
+        name: &CStr,
         base: usize,
         size: usize,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
-        let name_buf = name_to_c_buf(name);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`, and `name` is a valid
+        // NUL-terminated C string.
         Status::ok(unsafe {
             bindings::cpp_vm_address_region_reserve_space(
                 self.as_ffi_ptr(),
-                name_buf.as_ptr().cast(),
+                name.as_ptr(),
                 base,
                 size,
                 arch_mmu_flags,
@@ -2452,8 +2463,9 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy_locked(
 /// # Safety
 ///
 /// The region lock and the aspace lock are held and the object lock is not held, the children of
-/// the parent are not being iterated, no child of the parent has the same base as `this`, and
-/// `this` is kept alive by another owning reference for the duration of the call.
+/// the parent are not being iterated, `this` is in `LifeCycleState::NotReady` with a live parent
+/// `VmAddressRegion`, no child of the parent has the same base as `this`, and `this` is kept alive
+/// by another owning reference for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_or_mapping_activate(
     this: &VmAddressRegionOrMapping,
@@ -2462,8 +2474,9 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_activate(
     let mut region_token = unsafe { LockToken::new() };
     // SAFETY: The aspace lock is held by the caller.
     let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: No child of the parent has the same base as `this`, and `this` is kept alive by
-    // another owning reference for the duration of the call.
+    // SAFETY: `this` is in `LifeCycleState::NotReady` with a live parent, no child of the parent
+    // has the same base as `this`, and `this` is kept alive by another owning reference for the
+    // duration of the call.
     Status::result_into_raw(unsafe { this.activate(&mut region_token, &mut aspace_token) })
 }
 

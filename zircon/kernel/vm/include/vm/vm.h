@@ -20,7 +20,6 @@
 #include <arch/vm.h>
 #include <ktl/span.h>
 #include <vm/arch_vm_aspace.h>
-#include <vm/vm_ffi.h>
 
 #ifndef VM_TRACING_LEVEL
 #define VM_TRACING_LEVEL 0
@@ -89,25 +88,23 @@ extern char __data_end[];
 extern char __bss_start[];
 extern char _end[];
 
-extern paddr_t zero_page_paddr;
-extern vm_page_t* zero_page;
+__BEGIN_CDECLS
 
 // Ends the VM's role within the context of phys handoff: it destroys the VMAR
 // containing the mappings backing temporary hand-off data.
 void vm_end_handoff();
 
 // return a pointer to the zero page
-static inline vm_page_t* vm_get_zero_page(void) { return zero_page; }
-
-// return the physical address of the zero page
-static inline paddr_t vm_get_zero_page_paddr(void) { return zero_page_paddr; }
+__CONST vm_page_t* vm_get_zero_page();
 
 // Whether the virtual heap is enabled.
-bool vm_using_virtual_heap();
+__CONST bool vm_using_virtual_heap();
 
 // Request the heap dimensions.
-vaddr_t vm_get_kernel_heap_base();
-size_t vm_get_kernel_heap_size();
+__CONST vaddr_t vm_get_kernel_heap_base();
+__CONST size_t vm_get_kernel_heap_size();
+
+__END_CDECLS
 
 // internal kernel routines below, do not call directly
 

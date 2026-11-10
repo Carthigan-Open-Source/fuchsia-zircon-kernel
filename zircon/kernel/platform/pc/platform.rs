@@ -476,7 +476,9 @@ fn platform_init() {
     // Initialize all PvEoi instances and SMBIOS information prior to starting secondary CPUs.
     PvEoi::init_all();
 
-    super::smbios::pc_init_smbios();
+    // SAFETY: `platform_init` runs once on the boot CPU before starting secondary CPUs and before
+    // `EndHandoff()`.
+    unsafe { super::smbios::pc_init_smbios() };
 
     let _ = super::smbios::walk_structs(|version, h, raw_bytes, st| {
         update_smbios_system_info(version, h, raw_bytes, st, &MANUFACTURER, &PRODUCT);

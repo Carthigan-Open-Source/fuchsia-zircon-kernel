@@ -34,6 +34,10 @@ FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAsp
 
 FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_kernel_aspace() { return VmAspace::kernel_aspace(); }
 
+FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
+  VmAspace::KernelAspaceInitPreHeap();
+}
+
 FFI_ALWAYS_INLINE VmAddressRegion* cpp_vm_aspace_root_vmar(VmAspace* aspace) {
   fbl::RefPtr<VmAddressRegion> vmar = aspace->RootVmar();
   return fbl::ExportToRawPtr(&vmar);

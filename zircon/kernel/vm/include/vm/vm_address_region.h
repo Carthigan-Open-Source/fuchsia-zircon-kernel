@@ -837,7 +837,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
  protected:
   friend class VmAspace;
   friend lazy_init::Access;
-  friend void vm_init_preheap();
 
   // Should be considered private and Create...() should be used instead.
   VmAddressRegion(VmAspace& aspace, vaddr_t base, size_t size, uint32_t vmar_flags);
@@ -961,9 +960,6 @@ zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, 
                                            arch_mmu_flags_t new_arch_mmu_flags,
                                            VmAddressRegionOpChildren op_children);
 VmAddressRegion* rust_vm_address_region_kernel_root_init(VmAspace* kernel_aspace);
-VmAddressRegion* rust_vm_address_region_kernel_heap_init(VmAddressRegion* parent, vaddr_t base,
-                                                         size_t size, uint32_t vmar_flags,
-                                                         const char* name);
 VmAddressRegionOrMapping* rust_vm_address_region_find_region(const VmAddressRegion* vmar,
                                                              vaddr_t addr);
 VmMapping* rust_vm_address_region_find_mapping_locked(const VmAddressRegion* vmar, vaddr_t va);
