@@ -95,6 +95,10 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_r
       range_offset, range_len, range_is_zero);
 }
 
+FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lock_order(const VmCowPages* cow) {
+  return cow->lock_order();
+}
+
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
     ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow) {
   cow->InitDeferredPageSourceLock(lock_storage);
@@ -185,11 +189,9 @@ FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lookup_cursor_if_exist_pages(
   return cursor->IfExistPages(will_write, max_pages, paddrs);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_add_new_pages_locked(
-    VmCowPages* cow, uint64_t start_offset, VmPageDoublyLinkedList* pages,
-    VmCowPages::CanOverwriteSlot overwrite, bool zero,
-    VmCowPages::DeferredOps* deferred) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cow->AddNewPagesLocked(start_offset, pages, overwrite, zero, deferred);
+FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  return static_cast<bool>(cow->parent_);
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_zero_pages_locked(

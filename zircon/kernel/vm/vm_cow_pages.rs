@@ -15,12 +15,15 @@ use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
 use super::vm::vm_get_zero_page_paddr;
 pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
-use super::vm_page_list::{VmPageList, VmPageOrMarkerRef, VmPageSpliceList};
+use super::vm_page_list::{
+    IntervalHandling, ReferenceValue, VmPageList, VmPageOrMarker, VmPageOrMarkerRef,
+    VmPageSpliceList,
+};
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
-use crate::arch_rs::ops::zero_page;
+use crate::arch_rs::ops::zero_page as arch_zero_page;
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::TrackedCriticalMutex;
+use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
 use crate::page_cache::{PageCache, PageList};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
@@ -31,12 +34,12 @@ use boot_options::BootOptions;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
-use core::mem::MaybeUninit;
+use core::mem::{self, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{cmp, debug_assert_matches};
-use debug::dprintf;
+use debug::{dprintf, ltracef};
 use fbl::{
     Canary, DoublyLinkedListContainable, HasRefCount, HasRefCountUpgradeable, Recyclable,
     RefCounted, RefPtr,
@@ -53,6 +56,8 @@ use zx_types::{
     ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_paddr_t,
     zx_pager_vmo_stats_t, zx_status_t,
 };
+
+const LOCAL_TRACE: u32 = 0;
 
 /// A copy-on-write page hierarchy range.
 ///
@@ -414,30 +419,6 @@ pub enum CanOverwriteSlot {
 ::zr::static_assert!(
     CanOverwriteSlot::PageOrRef as u8 == bindings::VmCowPages_CanOverwriteSlot::PageOrRef as u8
 );
-impl From<bindings::VmCowPages_CanOverwriteSlot> for CanOverwriteSlot {
-    #[inline]
-    fn from(value: bindings::VmCowPages_CanOverwriteSlot) -> Self {
-        match value {
-            bindings::VmCowPages_CanOverwriteSlot::Empty => Self::Empty,
-            bindings::VmCowPages_CanOverwriteSlot::EmptyOrParent => Self::EmptyOrParent,
-            bindings::VmCowPages_CanOverwriteSlot::ZeroMarkerOrInterval => {
-                Self::ZeroMarkerOrInterval
-            }
-            bindings::VmCowPages_CanOverwriteSlot::PageOrRef => Self::PageOrRef,
-        }
-    }
-}
-impl From<CanOverwriteSlot> for bindings::VmCowPages_CanOverwriteSlot {
-    #[inline]
-    fn from(value: CanOverwriteSlot) -> Self {
-        match value {
-            CanOverwriteSlot::Empty => Self::Empty,
-            CanOverwriteSlot::EmptyOrParent => Self::EmptyOrParent,
-            CanOverwriteSlot::ZeroMarkerOrInterval => Self::ZeroMarkerOrInterval,
-            CanOverwriteSlot::PageOrRef => Self::PageOrRef,
-        }
-    }
-}
 
 #[derive(Debug, Copy, Clone)]
 pub struct VmCowPagesLockClass;
@@ -732,6 +713,10 @@ impl<'a> DeferredOps<'a> {
 
 #[pin_init::pinned_drop]
 impl PinnedDrop for DeferredOps<'_> {
+    // Kept out of line: every `DeferredOps` owner (Rust callers and the C++ shell's
+    // `rust_vm_cow_pages_deferred_ops_destroy`) would otherwise inline a copy of the range update
+    // and page freeing below, which is not on any hot path.
+    #[inline(never)]
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         let self_cow: &VmCowPages = this.cow;
@@ -1053,6 +1038,267 @@ impl<'a> LookupCursor<'a> {
         self: Pin<&mut Self>,
     ) -> &mut LockToken<'a, VmCowPagesLockClass> {
         self.project().token
+    }
+}
+
+/// The value of 64 was chosen as there is minimal performance gains originally measured by using
+/// higher values. There is an incentive on this being as small as possible due to this typically
+/// being created on the stack, and our stack space is limited.
+const BATCH_PQ_REMOVE_MAX_PAGES: usize = 64;
+
+/// Helper class for collecting pages to perform batched removes from the page queue so as not to
+/// incur its spinlock overhead for every single page. Pages that it removes from the page queue
+/// get placed into a provided list. Note that pages are not moved into the list until *after*
+/// `flush` has been called, and `flush` must be called prior to object destruction.
+///
+/// This struct has a large internal array; `pages` is left uninitialized and only `pages[..count]`
+/// is ever written.
+struct BatchPQRemove<'a> {
+    count: usize,
+    freed_count: usize,
+    is_loaned: bool,
+    // Safety invariant: `pages[..count]` are initialized and `count < BATCH_PQ_REMOVE_MAX_PAGES`
+    // between calls (`push` flushes as soon as `count` reaches the limit). Every initialized page
+    // is a valid `OBJECT`-state page in the page queues that was removed from the page list of a
+    // `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against (see
+    // `ScopedPageFreedList::list`), and that `VmCowPages`' lock is held by the caller until the
+    // page has been flushed. When `count > 0` every initialized page has
+    // `is_loaned() == self.is_loaned`.
+    pages: [MaybeUninit<VmPagePtr>; BATCH_PQ_REMOVE_MAX_PAGES],
+    freed_list: Pin<&'a mut ScopedPageFreedList>,
+}
+
+impl<'a> BatchPQRemove<'a> {
+    #[inline]
+    fn new(freed_list: Pin<&'a mut ScopedPageFreedList>) -> Self {
+        Self {
+            count: 0,
+            freed_count: 0,
+            is_loaned: false,
+            pages: [const { MaybeUninit::uninit() }; BATCH_PQ_REMOVE_MAX_PAGES],
+            freed_list,
+        }
+    }
+
+    /// Adds a page to the batch set. Automatically calls `flush` if the limit is reached.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `VmPage` in the `OBJECT` state in the page queues that has been
+    /// removed from the page list of a `VmCowPages` in the same hierarchy as the one `freed_list`
+    /// is later freed against, and that `VmCowPages`' lock must be held by the caller until the
+    /// page has been flushed, so `object.pin_count` and the loaned flag cannot change
+    /// concurrently.
+    #[inline]
+    unsafe fn push(&mut self, page: VmPagePtr) {
+        // SAFETY: Caller guarantees `page` is a valid `VmPage` in the `OBJECT` state under the
+        // owning `VmCowPages` lock.
+        let (pin_count, page_is_loaned) = unsafe {
+            let page_ref = page.as_ref();
+            (page_ref.get_pin_count(), page_ref.is_loaned())
+        };
+        assert!(pin_count == 0);
+        debug_assert!(self.count < BATCH_PQ_REMOVE_MAX_PAGES);
+        if self.count != 0 && page_is_loaned != self.is_loaned {
+            core::hint::cold_path();
+            self.flush();
+        }
+        if self.count == 0 {
+            self.is_loaned = page_is_loaned;
+        }
+
+        // SAFETY: Per the struct safety invariant `self.count < BATCH_PQ_REMOVE_MAX_PAGES` holds
+        // between calls (the flush below resets `count` to 0 as soon as it reaches the limit), so
+        // `self.count` is in bounds. `get_unchecked_mut` is used because LLVM cannot prove the
+        // bound across the out-of-line `self.flush()` calls.
+        unsafe { self.pages.get_unchecked_mut(self.count).write(page) };
+        self.count += 1;
+        if self.count == BATCH_PQ_REMOVE_MAX_PAGES {
+            core::hint::cold_path();
+            self.flush();
+        }
+    }
+
+    /// Removes any content from the supplied `page_or_marker` and either calls `push` or otherwise
+    /// frees it. Always leaves `page_or_marker` in the empty state. Automatically calls `flush` if
+    /// the limit on pages is reached.
+    ///
+    /// # Safety
+    ///
+    /// `page_or_marker` must be (or have been removed from) a slot of the page list of a
+    /// `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against, and that
+    /// `VmCowPages`' lock must be held by the caller until the content has been flushed; any page
+    /// it holds is in the `OBJECT` state, owned by that VMO and present in the page queues, and
+    /// any reference it holds is owned by that slot.
+    #[inline]
+    unsafe fn push_content(&mut self, page_or_marker: &mut VmPageOrMarker) {
+        if page_or_marker.is_page() {
+            let page = page_or_marker.release_page();
+            // SAFETY: Per `# Safety`, `page` was released from a populated `VmPageOrMarker` slot
+            // in a VMO's page list under its lock and is in the `OBJECT` state in the page queues.
+            unsafe { self.push(page) };
+        } else if page_or_marker.is_reference() {
+            // TODO(https://fxbug.dev/42138396): Consider whether it is worth batching these.
+            let r = page_or_marker.release_reference();
+            // SAFETY: Per `# Safety`, `r` was released from a populated reference slot of a VMO's
+            // page list, so it belongs to the global compressor and is owned by this function from
+            // here on, and the VMO's lock is held in case it is the temporary reference.
+            unsafe { free_reference(r) };
+        } else {
+            *page_or_marker = VmPageOrMarker::empty();
+        }
+    }
+
+    /// Performs `remove` on any pending pages. This allows you to know that all pages are in the
+    /// original list so that you can do operations on the list.
+    fn flush(&mut self) {
+        if self.count > 0 {
+            debug_assert!(self.count <= BATCH_PQ_REMOVE_MAX_PAGES);
+            // SAFETY: Per the struct safety invariant, `self.pages[..self.count]` has been
+            // initialized by `push` and `self.count <= BATCH_PQ_REMOVE_MAX_PAGES`.
+            let pages = unsafe { self.pages.get_unchecked(..self.count).assume_init_ref() };
+            if self.is_loaned {
+                core::hint::cold_path();
+                // SAFETY: Per the struct safety invariant, all `pages` are valid loaned
+                // `OBJECT`-state pages in the page queues, removed from the page list of a
+                // `VmCowPages` in `freed_list`'s hierarchy whose lock the caller still holds.
+                unsafe {
+                    pmm::node().begin_free_loaned_array(
+                        pages,
+                        |pages, free_list| {
+                            pmm_page_queues().remove_array_into_list(pages, free_list);
+                        },
+                        self.freed_list.as_mut().flph(),
+                    );
+                }
+            } else {
+                // SAFETY: Per the struct safety invariant, all `pages` are non-loaned
+                // `OBJECT`-state pages in the page queues, removed from the page list of a
+                // `VmCowPages` in `freed_list`'s hierarchy whose lock the caller still holds, which
+                // is what `ScopedPageFreedList::list` requires of the pages added to it.
+                unsafe {
+                    pmm_page_queues()
+                        .remove_array_into_list(pages, self.freed_list.as_mut().list());
+                }
+                self.freed_count = self.freed_count.wrapping_add(self.count);
+            }
+            self.count = 0;
+        }
+    }
+
+    /// Returns the number of pages that were added to `freed_list` by calls to `flush()`. The
+    /// `freed_count` counter keeps a running count of freed pages as they are removed and added to
+    /// `freed_list`, avoiding having to walk `freed_list` to compute its length.
+    #[inline]
+    fn freed_count(&self) -> usize {
+        self.freed_count
+    }
+}
+
+impl Drop for BatchPQRemove<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        debug_assert_eq!(self.count, 0);
+    }
+}
+
+/// Helper class for managing a two-part add page transaction. This object allows adding a page to
+/// be split into a check and allocation, which can fail, with the final insertion, which cannot
+/// fail.
+#[repr(C)]
+struct AddPageTransaction<'a> {
+    // Safety invariant: `Some(slot)` iff this transaction was constructed via `from_raw` and has
+    // not yet been completed, cancelled, or moved from.
+    slot: Option<NonNull<VmPageOrMarker>>,
+    offset: u64,
+    phantom: PhantomData<&'a mut VmPageOrMarker>,
+}
+
+::zr::static_assert!(
+    core::mem::size_of::<AddPageTransaction<'_>>()
+        == core::mem::size_of::<bindings::VmCowPages_AddPageTransaction>()
+);
+::zr::static_assert!(
+    core::mem::align_of::<AddPageTransaction<'_>>()
+        == core::mem::align_of::<bindings::VmCowPages_AddPageTransaction>()
+);
+
+impl Default for AddPageTransaction<'_> {
+    /// Returns a transaction that holds no slot. Used to leave C++-owned storage in a state whose
+    /// destructor is a no-op when `begin_add_page*_locked` fails or after a move.
+    #[inline]
+    fn default() -> Self {
+        Self { slot: None, offset: 0, phantom: PhantomData }
+    }
+}
+
+impl<'a> AddPageTransaction<'a> {
+    /// Creates an active transaction for the page-list slot at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to the live `VmPageOrMarker` slot at `offset` in a `VmPageList` and
+    /// remain valid until this transaction is completed or cancelled.
+    #[inline]
+    unsafe fn from_raw(slot: NonNull<VmPageOrMarker>, offset: u64) -> Self {
+        Self { slot: Some(slot), offset, phantom: PhantomData }
+    }
+
+    /// Ends the transaction without inserting content, returning the slot to `pl` if it is still
+    /// empty.
+    ///
+    /// # Safety
+    ///
+    /// This transaction must still be active (neither [`Self::cancel`] nor [`Self::complete`] has
+    /// been called on it and it has not been moved from, so `slot` is `Some`), the `VmCowPages`
+    /// lock that was held when it was begun must still be held, no mutating page-list operation
+    /// other than through this transaction may have been performed since, and `pl` must be the
+    /// page list the slot was looked up in.
+    #[inline]
+    unsafe fn cancel(&mut self, pl: &mut VmPageList) {
+        debug_assert!(self.slot.is_some());
+        // SAFETY: Per `# Safety` the transaction is still active, so `slot` is `Some`, and
+        // `slot_ptr` points to a valid `VmPageOrMarker` slot in `pl`.
+        let is_empty = unsafe {
+            let slot_ptr = self.slot.take().unwrap_unchecked();
+            slot_ptr.as_ref().is_empty()
+        };
+        if is_empty {
+            pl.return_empty_slot(self.offset);
+        }
+    }
+
+    /// Ends the transaction by placing `p`, which must not be empty, in the slot and returning the
+    /// slot's previous content.
+    ///
+    /// # Safety
+    ///
+    /// Same active-transaction, lock and no-intervening-page-list-mutation preconditions as
+    /// [`Self::cancel`]; ownership of any page or reference in `p` transfers to the slot.
+    #[inline]
+    unsafe fn complete(&mut self, p: VmPageOrMarker) -> VmPageOrMarker {
+        debug_assert!(self.slot.is_some());
+        debug_assert!(!p.is_empty());
+        // SAFETY: Per `# Safety` the transaction is still active, so `slot` is `Some`, and
+        // `slot_ptr` points to a valid `VmPageOrMarker` slot in `VmPageList` exclusively reserved
+        // by this transaction while the `VmCowPages` lock is held.
+        let mut slot = unsafe {
+            let mut slot_ptr = self.slot.take().unwrap_unchecked();
+            VmPageOrMarkerRef::new(slot_ptr.as_mut())
+        };
+        slot.swap_content(p)
+    }
+
+    #[inline]
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+impl Drop for AddPageTransaction<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        debug_assert!(self.slot.is_none());
     }
 }
 
@@ -1985,12 +2231,22 @@ impl VmCowPages {
     pub fn lock(
         &self,
     ) -> impl PinInit<KMutexGuard<'_, VmCowPagesLockClass, TrackedCriticalMutex>, Infallible> {
+        self.lock_ref().lock()
+    }
+
+    #[inline]
+    pub fn lock_ref(&self) -> &VmCowPagesLock {
         // SAFETY: `self.as_raw()` points to a live VmCowPages.
         let lock = unsafe { bindings::cpp_vm_cow_pages_get_lock(self.as_raw()) };
         let lock: *mut VmCowPagesLock = lock.cast();
         // SAFETY: `lock` is valid for reads for the lifetime of `self`.
-        let lock = unsafe { lock.as_ref_unchecked() };
-        lock.lock()
+        unsafe { lock.as_ref_unchecked() }
+    }
+
+    #[inline]
+    pub fn lock_order(&self) -> u64 {
+        // SAFETY: `self.as_raw()` points to a live VmCowPages.
+        unsafe { bindings::cpp_vm_cow_pages_lock_order(self.as_raw()) }
     }
 
     /// Adds a set of pages consecutively starting from the given offset. Regardless of the
@@ -2000,32 +2256,672 @@ impl VmCowPages {
     /// `overwrite` controls how the function handles pre-existing content in the range, however
     /// it is not valid to specify the `CanOverwriteSlot::PageOrRef` option, as any pages or
     /// compressed references that would get released as a consequence cannot be returned.
-    pub fn add_new_pages_locked(
+    ///
+    /// # Safety
+    ///
+    /// * Every page in `pages` must be a live `VmPage` in the `ALLOC` state that is exclusively
+    ///   owned by the caller and is not in any page queue or container.
+    /// * If `zero` is true, each page's physical frame must be writable in the physmap with no
+    ///   other access during the call; otherwise, if `self` is user-pager backed, each must be
+    ///   readable in the physmap with no concurrent writes.
+    /// * If `deferred` is `Some`, it must have been constructed for `self`.
+    pub unsafe fn add_new_pages_locked(
         &self,
-        _token: &LockToken<'_, VmCowPagesLockClass>,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
         start_offset: u64,
-        list: Pin<&mut VmPageDoublyLinkedList>,
+        mut pages: Pin<&mut VmPageDoublyLinkedList>,
         overwrite: CanOverwriteSlot,
         zero: bool,
-        deferred: Pin<&mut DeferredOps<'_>>,
+        deferred: Option<Pin<&mut DeferredOps<'_>>>,
     ) -> Result<(), Status> {
-        // SAFETY: We do not move `list`.
-        let list: &mut VmPageDoublyLinkedList = unsafe { list.get_unchecked_mut() };
-        let list: *mut VmPageDoublyLinkedList = list;
-        let list: *mut bindings::VmPageDoublyLinkedList = list.cast();
-        let deferred = deferred.as_raw();
-        // SAFETY: `self.as_raw()` is a live VmCowPages.
-        let status = unsafe {
-            bindings::cpp_vm_cow_pages_add_new_pages_locked(
+        assert!(overwrite != CanOverwriteSlot::PageOrRef);
+        self.assert_canary();
+
+        debug_assert!(::page::is_page_rounded(start_offset as usize));
+
+        let mut offset = start_offset;
+        while let Some(p) = pages.as_mut().pop_front() {
+            let page = VmPagePtr::new(p);
+            // Defer the range change update by passing None as we will do it in bulk at the end if
+            // needed.
+            // SAFETY: Per this function's `# Safety` contract `page`, which was popped from
+            // `pages`, is a live `ALLOC`-state page owned by the caller.
+            match unsafe { self.add_new_page_locked(token, offset, page, overwrite, zero, None) } {
+                // `overwrite` excludes `PageOrRef`, so nothing that needs freeing is released.
+                Ok(old) => debug_assert!(!old.is_page_or_ref()),
+                Err(status) => {
+                    // Put the page back on the list so that someone owns it and it'll get freed.
+                    // SAFETY: `p` is not in any list.
+                    unsafe { pages.as_mut().push_front_raw(p) };
+                    // SAFETY: `pages` holds the caller's remaining `ALLOC`-state pages (per
+                    // `# Safety`) and every slot in `[start_offset, offset)` was populated by
+                    // `add_new_page_locked` above under `token`.
+                    unsafe {
+                        self.rollback_add_new_pages_locked(token, start_offset, offset, pages)
+                    };
+                    return Err(status);
+                }
+            }
+            offset += ::page::SIZE as u64;
+        }
+
+        if let Some(deferred) = deferred {
+            // other mappings may have covered this offset into the vmo, so unmap those ranges
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(start_offset, offset - start_offset),
+                RangeChangeOp::Unmap,
+                Some(deferred),
+            );
+        }
+
+        self.continuous_attribution_validation_assert(token);
+        Ok(())
+    }
+
+    /// Failure path of [`Self::add_new_pages_locked`]: removes and frees the pages already placed
+    /// in `[start_offset, offset)` and frees the remaining `pages`.
+    ///
+    /// Kept out of line so that the `ScopedPageFreedList` and `BatchPQRemove` locals are not
+    /// reserved in `add_new_pages_locked`'s stack frame on the success path.
+    ///
+    /// # Safety
+    ///
+    /// Every page in `pages` must be a live `VmPage` in the `ALLOC` state that is exclusively
+    /// owned by the caller and is not in the page queues, and every slot in
+    /// `[start_offset, offset)` of `self.page_list` must hold a page added by
+    /// `add_new_page_locked` under the lock proven by `token`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn rollback_add_new_pages_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        start_offset: u64,
+        offset: u64,
+        pages: Pin<&mut VmPageDoublyLinkedList>,
+    ) {
+        // Remove any pages we already placed.
+        if offset > start_offset {
+            let mut populated_slots_removed: u32 = 0;
+            stack_pin_init!(let freed_list = ScopedPageFreedList::new());
+            {
+                let mut page_remover = BatchPQRemove::new(freed_list.as_mut());
+
+                let _ = self.page_list_locked_mut(token).remove_pages(
+                    start_offset,
+                    offset,
+                    |p, _off| {
+                        // We only added pages, so we should only expect pages on rollback.
+                        debug_assert!(p.is_page());
+                        populated_slots_removed += 1;
+                        // SAFETY: `p` is a slot of `self.page_list` handed to this closure by
+                        // `remove_pages` while `token` proves `self`'s lock is held, and
+                        // `freed_list` is freed against `self` below.
+                        unsafe { page_remover.push_content(p) };
+                        Status::NEXT
+                    },
+                );
+                page_remover.flush();
+            }
+            // SAFETY: All pages placed in `freed_list` by `page_remover` were owned by `self` and
+            // removed from `self.page_list` and the page queues above.
+            unsafe { freed_list.free_pages(self) };
+            if populated_slots_removed > 0 {
+                self.continuous_attribution_tracker_locked_mut(token)
+                    .decrement(populated_slots_removed);
+            }
+        }
+
+        // Free all the pages back as we had ownership of them.
+        // SAFETY: Per `# Safety`, `pages` contains valid `ALLOC`-state pages that are not in any
+        // page queues.
+        unsafe { self.free_pages(pages) };
+    }
+
+    /// Performs initial checks and slot allocations for inserting a new page at the specified
+    /// `offset`.
+    ///
+    /// `overwrite` controls how the function handles pre-existing content at `offset`. If
+    /// `overwrite` does not permit replacing the content, `Status::ALREADY_EXISTS` will be
+    /// returned.
+    ///
+    /// On success the returned [`AddPageTransaction`] *must* be used in a call to either
+    /// [`Self::complete_add_page_locked`], [`Self::complete_add_new_page_locked`], or
+    /// [`Self::cancel_add_page_locked`].
+    ///
+    /// No other `page_list` operations should be performed until the transaction is complete, and
+    /// starting or ending a transaction should be assumed to invalidate any `page_list` iterators
+    /// or slots that have been looked up unless the caller explicitly knows otherwise.
+    fn begin_add_page_locked<'a>(
+        &'a self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        overwrite: CanOverwriteSlot,
+    ) -> Result<AddPageTransaction<'a>, Status> {
+        self.assert_canary();
+        let mut interval_handling = IntervalHandling::NoIntervals;
+        // If we're backed by a user pager, we cannot directly update empty slots in the
+        // page list. An empty slot might lie in a sparse zero interval, which would
+        // require splitting the interval around the required offset before it can be
+        // manipulated.
+        if self.page_source_type() == PageSourceType::UserPager {
+            // We can overwrite zero intervals if we're allowed to overwrite zeros (or non-zeros).
+            interval_handling = if overwrite != CanOverwriteSlot::Empty {
+                IntervalHandling::SplitInterval
+            } else {
+                IntervalHandling::CheckForInterval
+            };
+        }
+        // Take the slot as a node-derived raw pointer: the transaction outlives this call and
+        // callers may perform non-mutating page-list lookups before completing it.
+        let (slot_ptr, is_in_interval) =
+            self.page_list_locked_mut(token).lookup_or_allocate_ptr(offset, interval_handling);
+        if is_in_interval {
+            // We should not have found an interval if we were not expecting any.
+            debug_assert!(interval_handling != IntervalHandling::NoIntervals);
+            // Return error if the offset lies in an interval but we cannot overwrite intervals.
+            if interval_handling != IntervalHandling::SplitInterval {
+                // The lookup should not have returned a slot for us to manipulate if it was in an
+                // interval that cannot be overwritten, even if that slot was already populated (by
+                // an interval sentinel).
+                debug_assert!(slot_ptr.is_none());
+                core::hint::cold_path();
+                return Err(Status::ALREADY_EXISTS);
+            }
+            // If offset was in an interval, we should have an interval slot to overwrite at this
+            // point.
+            debug_assert!(slot_ptr.is_some_and(|p| {
+                // SAFETY: `p` points to a valid `VmPageOrMarker` slot in `self.page_list`.
+                unsafe { p.as_ref().is_interval_slot() }
+            }));
+        }
+
+        let Some(slot_ptr) = slot_ptr else {
+            core::hint::cold_path();
+            return Err(Status::NO_MEMORY);
+        };
+        // SAFETY: `slot_ptr` points to a valid `VmPageOrMarker` slot in `self.page_list` while
+        // `self.lock()` is held.
+        let slot_ref = unsafe { slot_ptr.as_ref() };
+        let is_empty = slot_ref.is_empty();
+
+        // SAFETY: `slot_ref` is the live slot at `offset` in `self.page_list`.
+        if let Err(status) =
+            unsafe { self.check_overwrite_conditions_locked(token, offset, slot_ref, overwrite) }
+        {
+            core::hint::cold_path();
+            if is_empty {
+                self.page_list_locked_mut(token).return_empty_slot(offset);
+            }
+            return Err(status);
+        }
+
+        // SAFETY: `slot_ptr` is the live page-list slot at `offset` in `self.page_list` and
+        // remains valid until the returned transaction is completed or cancelled.
+        Ok(unsafe { AddPageTransaction::from_raw(slot_ptr, offset) })
+    }
+
+    /// Similar to [`Self::begin_add_page_locked`] except only the `overwrite` checks are performed
+    /// and a ready-to-use slot is provided by the caller. It is a requirement by the caller to
+    /// ensure that `slot`:
+    ///  * Is for `offset` in this `page_list`
+    ///  * Does not fall in the middle of an interval.
+    ///
+    /// All other requirements of [`Self::begin_add_page_locked`] otherwise apply.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to the live `VmPageOrMarker` slot at `offset` in `self.page_list`, and
+    /// `offset` must not fall in the middle of an interval. `*slot` must not be mutated (except
+    /// through the returned transaction) until the transaction is completed or cancelled.
+    #[inline]
+    unsafe fn begin_add_page_with_slot_locked<'a>(
+        &'a self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        slot: NonNull<VmPageOrMarker>,
+        overwrite: CanOverwriteSlot,
+    ) -> Result<AddPageTransaction<'a>, Status> {
+        self.assert_canary();
+        // SAFETY: Per `# Safety`, `slot` points to a valid `VmPageOrMarker` slot in
+        // `self.page_list` while `self.lock()` is held.
+        let slot_ref = unsafe { slot.as_ref() };
+        // SAFETY: Per `# Safety`, `slot_ref` is the live slot at `offset` in `self.page_list`.
+        if let Err(status) =
+            unsafe { self.check_overwrite_conditions_locked(token, offset, slot_ref, overwrite) }
+        {
+            core::hint::cold_path();
+            return Err(status);
+        }
+        // Do additional checks. The `is_offset_in_zero_interval` check is expensive, but the
+        // assumption is that this method is not used when this node is directly backed by a user
+        // pager, so the assertion should short circuit.
+        debug_assert!(
+            self.page_source_type() == PageSourceType::Anonymous
+                || self.page_source_type() == PageSourceType::Contiguous
+                || !slot_ref.is_empty()
+                || !self.page_list_locked(token).is_offset_in_zero_interval(offset)
+        );
+        // SAFETY: `slot` is the live page-list slot at `offset` in `self.page_list` and remains
+        // valid until the returned transaction is completed or cancelled.
+        Ok(unsafe { AddPageTransaction::from_raw(slot, offset) })
+    }
+
+    /// Helper for checking the `overwrite` conditions on a given slot.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must be the live `VmPageOrMarker` slot at `offset` in `self.page_list`.
+    #[inline]
+    unsafe fn check_overwrite_conditions_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        slot: &VmPageOrMarker,
+        overwrite: CanOverwriteSlot,
+    ) -> Result<(), Status> {
+        // Pages can be added as part of Init, but not once we transition to dead.
+        debug_assert!(self.life_cycle_locked(token) != LifeCycle::Dead);
+
+        if offset >= self.size_locked(token) {
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // Make sure we're allowed to overwrite the VmPageOrMarker type in `slot`. See the comments
+        // for CanOverwriteSlot for what each option means.
+        if overwrite == CanOverwriteSlot::Empty && !slot.is_empty() {
+            return Err(Status::ALREADY_EXISTS);
+        }
+
+        if overwrite == CanOverwriteSlot::EmptyOrParent
+            && !slot.is_empty()
+            && !slot.is_parent_content()
+        {
+            return Err(Status::ALREADY_EXISTS);
+        }
+
+        if overwrite == CanOverwriteSlot::ZeroMarkerOrInterval && slot.is_page_or_ref() {
+            // If we have a page source, the page source should be able to validate the page.
+            // Note that having a page source implies that any content must be an actual page and so
+            // although we return an error for any kind of content, the debug check only gets run
+            // for page sources where it will be a real page.
+            debug_assert!(self.page_source().is_none_or(|ps| {
+                slot.is_page() && {
+                    // SAFETY: `slot.is_page()` holds, and per `# Safety` `slot` is in `self`'s
+                    // page list under `self`'s lock, so `slot.page()` is a live `VmPage`.
+                    unsafe { ps.debug_is_page_ok(slot.page(), offset) }
+                }
+            }));
+            return Err(Status::ALREADY_EXISTS);
+        }
+
+        debug_assert!(overwrite == CanOverwriteSlot::PageOrRef || !slot.is_page_or_ref());
+        Ok(())
+    }
+
+    /// Completes an add page transaction that had been started by inserting the provided page `p`
+    /// into the slot looked up in `transaction`. Once complete the transaction must not be used in
+    /// any other complete or cancel calls.
+    ///
+    /// `p` must not be empty.
+    ///
+    /// This operation unmaps the corresponding offset from any existing mappings, unless `deferred`
+    /// is `None`, in which case it will skip updating mappings.
+    ///
+    /// Any previous content in the slot is returned and must be dealt with by the caller.
+    ///
+    /// # Safety
+    ///
+    /// * `transaction` was returned by `begin_add_page_locked` or `begin_add_page_with_slot_locked`
+    ///   on `self` while the lock proven by `token` was held, is still active (not completed,
+    ///   cancelled, or moved from), and no mutating page-list operation on `self` other than
+    ///   through `transaction` has been performed since.
+    /// * If `p` is a page, it is a valid `VmPage` in the `OBJECT` state (`initialize_vm_page` has
+    ///   run), exclusively owned by the caller and not in any page queue; if `p` is a reference, it
+    ///   is a valid compressed reference owned by the caller.
+    unsafe fn complete_add_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        transaction: &mut AddPageTransaction<'_>,
+        p: VmPageOrMarker,
+        deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    ) -> VmPageOrMarker {
+        if p.is_page() {
+            let page = p.page();
+            ltracef!(
+                "vmo {:p}, offset {:#x}, page {:p} ({:#x})\n",
                 self.as_raw(),
-                start_offset,
-                list,
-                overwrite.into(),
-                zero,
+                transaction.offset(),
+                page.as_non_null().as_ptr(),
+                p.page_as_paddr().0
+            );
+            // If the new page is an actual page and we have a page source, the page source should
+            // be able to validate the page.
+            // Note that having a page source implies that any content must be an actual page and
+            // so although we return an error for any kind of content, the debug check only gets
+            // run for page sources where it will be a real page.
+            debug_assert!(self.page_source().is_none_or(|ps| {
+                // SAFETY: Per `# Safety`, `page` is a live `VmPage` owned by the caller.
+                unsafe { ps.debug_is_page_ok(page, transaction.offset()) }
+            }));
+            // Since this is a real page, we need to place it into the appropriate queue.
+            // SAFETY: Per `# Safety`, `page` is a valid `VmPage` in the `OBJECT` state being added
+            // to `self` and not yet in any page queue (freshly initialized by
+            // `complete_add_new_page_locked` or released from a slot).
+            unsafe {
+                debug_assert_eq!(page.as_ref().state(), VmPageState::OBJECT);
+                debug_assert_eq!(page.get_pin_count(), 0);
+                self.set_not_pinned_locked(token, page, transaction.offset());
+            }
+        } else if p.is_reference() {
+            ltracef!(
+                "vmo {:p}, offset {:#x}, reference {:#x}\n",
+                self.as_raw(),
+                transaction.offset(),
+                p.reference().value()
+            );
+            // A page source implies that any content must be an actual page.
+            debug_assert!(self.page_source().is_none());
+        } else {
+            debug_assert!(p.is_marker());
+            ltracef!("vmo {:p}, offset {:#x}, marker\n", self.as_raw(), transaction.offset());
+            // Markers should never be placed in a node that uses parent content markers, since
+            // doing so is completely redundant and any attempt to do so represents a logic bug
+            // somewhere.
+            debug_assert!(!self.node_has_parent_content_markers());
+        }
+        // `p` is either a page, reference, or a marker.
+        let after_is_populated = p.is_page_or_ref();
+
+        // SAFETY: Per `# Safety`, `transaction` is active for `self.page_list`, `token` proves
+        // `self`'s lock is held, no mutating page-list operation has occurred since `transaction`
+        // began, and ownership of `p` transfers to the slot.
+        let old = unsafe { transaction.complete(p) };
+
+        let before_was_populated = old.is_page_or_ref() || old.is_parent_content();
+        if before_was_populated && !after_is_populated {
+            self.continuous_attribution_tracker_locked_mut(token).decrement(1);
+        } else if !before_was_populated && after_is_populated {
+            self.continuous_attribution_tracker_locked_mut(token).increment(1);
+        }
+
+        if let Some(deferred) = deferred {
+            // If the old entry is a reference then we know that there can be no mappings to it,
+            // since a reference cannot be mapped in, and we can skip the range update.
+            if !old.is_reference() {
+                if old.is_empty() && self.page_source_type() == PageSourceType::UserPager {
+                    // An empty slot where the page source is a user pager cannot have any mappings,
+                    // either in self or the children, since the content is unknown (i.e. not the
+                    // zero page), and so we do not need to perform any range change update.
+                    // However, as we are modifying the contents we still must synchronize with any
+                    // other modification to this hierarchy, which we know is true because a `Some`
+                    // `deferred` was passed in.
+                } else {
+                    // other mappings may have covered this offset into the vmo, so unmap those
+                    // ranges.
+                    self.range_change_update_locked(
+                        token,
+                        VmCowRange::new(transaction.offset(), ::page::SIZE as u64),
+                        RangeChangeOp::Unmap,
+                        Some(deferred),
+                    );
+                }
+            }
+        }
+
+        old
+    }
+
+    /// Cancels an add page transaction and potentially frees the unused slot. It is required to
+    /// call this, instead of dropping an [`AddPageTransaction`] to ensure the page list does not
+    /// gather empty nodes. If the transaction was created with
+    /// [`Self::begin_add_page_with_slot_locked`] then it is the responsibility of the caller to
+    /// know whether their slot might still be valid or not after cancelling. Once cancelled the
+    /// transaction must not have another further complete or cancel calls against it.
+    ///
+    /// # Safety
+    ///
+    /// `transaction` was begun on `self` under the lock proven by `token`, is still active (not
+    /// completed, cancelled, or moved from), and no mutating page-list operation on `self` other
+    /// than through `transaction` has been performed since.
+    #[inline]
+    unsafe fn cancel_add_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        transaction: &mut AddPageTransaction<'_>,
+    ) {
+        // SAFETY: Caller upholds `AddPageTransaction::cancel` preconditions.
+        unsafe { transaction.cancel(self.page_list_locked_mut(token)) };
+    }
+
+    /// Adds an allocated page to this cow pages at the specified offset, can be optionally zeroed
+    /// and any mappings invalidated. If an error is returned the caller retains ownership of
+    /// `page`. Offset must be page aligned. Mappings being invalidated is controlled by `deferred`
+    /// where if `None` is passed then no mappings, in this object or any child, will be
+    /// invalidated. If `deferred` is `Some` then mappings will be invalidated if necessary, both
+    /// immediately in this object, and via `deferred` for the children.
+    ///
+    /// `overwrite` controls how the function handles pre-existing content at `offset`. If
+    /// `overwrite` does not permit replacing the content, `Status::ALREADY_EXISTS` will be
+    /// returned. Any content released from the page list as a result of overwriting is returned
+    /// and the caller takes ownership of it.
+    ///
+    /// # Safety
+    ///
+    /// * `page` must be a valid `VmPage` in the `ALLOC` state, exclusively owned by the caller and
+    ///   not in any page queue or container.
+    /// * If `zero` is true, `page`'s physical frame must be writable in the physmap with no other
+    ///   access during the call; otherwise, if `self` is user-pager backed, it must be readable in
+    ///   the physmap with no concurrent writes.
+    /// * If `deferred` is `Some`, it must have been constructed for `self`.
+    #[inline]
+    pub unsafe fn add_new_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        page: VmPagePtr,
+        overwrite: CanOverwriteSlot,
+        zero: bool,
+        deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    ) -> Result<VmPageOrMarker, Status> {
+        self.assert_canary();
+
+        let mut transaction = self.begin_add_page_locked(token, offset, overwrite)?;
+        // SAFETY: `transaction` was begun immediately above on `self` with no intervening
+        // page-list operation, and caller guarantees `page` is a valid `VmPage` in the `ALLOC`
+        // state.
+        Ok(unsafe {
+            self.complete_add_new_page_locked(token, &mut transaction, page, zero, deferred)
+        })
+    }
+
+    /// Similar to [`Self::complete_add_page_locked`] except a `VmPagePtr` is provided that is
+    /// assumed to not yet be in the `OBJECT` state; this page may also be optionally zeroed.
+    ///
+    /// # Safety
+    ///
+    /// * `transaction` was begun on `self` under the lock proven by `token`, is still active (not
+    ///   completed, cancelled, or moved from), and no mutating page-list operation on `self` other
+    ///   than through `transaction` has been performed since.
+    /// * `page` must be a valid `VmPage` in the `ALLOC` state, exclusively owned by the caller and
+    ///   not in any page queue or container.
+    /// * If `zero` is true, `page`'s physical frame must be writable in the physmap with no other
+    ///   access during the call; otherwise, if `self` is user-pager backed, it must be readable in
+    ///   the physmap with no concurrent writes.
+    /// * If `deferred` is `Some`, it must have been constructed for `self`.
+    unsafe fn complete_add_new_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        transaction: &mut AddPageTransaction<'_>,
+        page: VmPagePtr,
+        zero: bool,
+        deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    ) -> VmPageOrMarker {
+        debug_assert!(::page::is_page_rounded(transaction.offset() as usize));
+
+        // SAFETY: Caller guarantees `page` is a valid, exclusively owned `VmPage` in the `ALLOC`
+        // state.
+        unsafe {
+            initialize_vm_page(page);
+            if zero {
+                zero_page(page);
+            }
+        }
+
+        // Pages being added to pager backed VMOs should have a valid dirty_state before being added
+        // to the page list, so that they can be inserted in the correct page queue. New pages start
+        // off clean.
+        if self.page_source_type() == PageSourceType::UserPager {
+            // Only zero pages can be added as new pages to pager backed VMOs.
+            debug_assert!(
+                zero || {
+                    // SAFETY: Per `# Safety`, `page` is a live `VmPage` whose physmap page is
+                    // readable with no concurrent writes.
+                    unsafe { is_zero_page(page) }
+                }
+            );
+            // SAFETY: `page` is in the `OBJECT` state and being added at `transaction.offset()`.
+            unsafe {
+                self.update_dirty_state_locked(
+                    token,
+                    page,
+                    transaction.offset(),
+                    DirtyState::Clean,
+                    /*is_pending_add=*/ true,
+                );
+            }
+        }
+        // SAFETY: `transaction` is valid per `# Safety`, and `page` was just initialized to
+        // `OBJECT` state and is not in any page queue.
+        unsafe {
+            self.complete_add_page_locked(
+                token,
+                transaction,
+                VmPageOrMarker::from_page(page),
                 deferred,
             )
+        }
+    }
+
+    /// Attempts to release pages in the page list causing the range to become copy-on-write again.
+    /// For consistency if there is a parent or a backing page source, such that the range would not
+    /// explicitly copy-on-write the zero page then this will fail. Use `zero_pages_locked` for an
+    /// operation that is guaranteed to succeed, but may not release memory.
+    pub fn decommit_range(&self, range: VmCowRange) -> Result<(), Status> {
+        self.assert_canary();
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+        // Validate the size and perform our zero-length hot-path check before we recurse
+        // up to our top-level ancestor. Size bounding needs to take place relative
+        // to the child the operation was originally targeted against.
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // was in range, just zero length
+        if range.is_empty() {
+            return Ok(());
+        }
+
+        // Currently, we can't decommit if the absence of a page doesn't imply zeroes. This is not a
+        // cold path: `VmObjectPaged::ZeroRangeInternal` probes `decommit_range` first on every
+        // non-contiguous VMO and falls back to zeroing when this fails.
+        if self.has_parent_locked(token) || self.page_source_type() == PageSourceType::UserPager {
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        debug_assert!(
+            self.page_source_type() == PageSourceType::Anonymous
+                || self.page_source_type() == PageSourceType::Contiguous
+        );
+
+        // Demand offset and length be correctly aligned to not give surprising user semantics.
+        if !range.is_page_aligned() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
+            .map(|_| ())
+    }
+
+    /// Unmaps and frees all the committed pages in the specified range.
+    /// Upon success the removed pages are placed in the `DeferredOps` freed list, and the number of
+    /// such pages is returned.
+    ///
+    /// Unlike `decommit_range()`, this function only operates on `self`, which must have no
+    /// parent. `offset` must be page aligned. `len` must be less than or equal to `size - offset`.
+    /// If `len` is less than `size - offset` it must be page aligned.
+    fn unmap_and_free_pages_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        len: u64,
+        mut deferred: Pin<&mut DeferredOps<'_>>,
+    ) -> Result<u64, Status> {
+        self.assert_canary();
+
+        if self.any_pages_pinned_locked(token, offset, len as usize) {
+            core::hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+
+        ltracef!("start offset {:#x}, end {:#x}\n", offset, offset + len);
+
+        // We've already trimmed the range in `decommit_range()`.
+        debug_assert!(VmCowRange::new(offset, len).is_bounded_by(self.size_locked(token)));
+
+        // Verify page alignment.
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        debug_assert!(
+            ::page::is_page_rounded(len as usize) || (offset + len == self.size_locked(token))
+        );
+
+        // `decommit_range()` will call this function only on a VMO with no parent.
+        debug_assert!(!self.has_parent_locked(token));
+
+        // unmap all of the pages in this range on all the mapping regions
+        self.range_change_update_locked(
+            token,
+            VmCowRange::new(offset, len),
+            RangeChangeOp::Unmap,
+            Some(deferred.as_mut()),
+        );
+
+        let mut populated_slots_removed: u32 = 0;
+        let freed_count = {
+            let freed_list = deferred.as_mut().freed_list(self);
+            let mut page_remover = BatchPQRemove::new(freed_list);
+
+            let _ =
+                self.page_list_locked_mut(token).remove_pages(offset, offset + len, |p, _off| {
+                    // Despite there being no `parent`, we must check for parent content markers
+                    // here. See the comment on `tree_has_parent_content_markers` for more about
+                    // spurious parent content markers.
+                    if p.is_page_or_ref() || p.is_parent_content() {
+                        populated_slots_removed += 1;
+                    }
+                    // SAFETY: `p` is a slot of `self.page_list` handed to this closure by
+                    // `remove_pages` while `token` proves `self`'s lock is held.
+                    unsafe { page_remover.push_content(p) };
+                    Status::NEXT
+                });
+            page_remover.flush();
+            page_remover.freed_count() as u64
         };
-        Status::ok(status)
+        if populated_slots_removed > 0 {
+            self.continuous_attribution_tracker_locked_mut(token)
+                .decrement(populated_slots_removed);
+        }
+
+        self.continuous_attribution_validation_assert(token);
+        Ok(freed_count)
     }
 
     /// After successful completion the range of pages will all read as zeros. The mechanism used
@@ -3208,6 +4104,22 @@ impl VmCowPages {
     }
 
     #[inline]
+    fn page_list_locked_mut<'a>(
+        &'a self,
+        token: &'a mut LockToken<'_, VmCowPagesLockClass>,
+    ) -> &'a mut VmPageList {
+        // SAFETY: `token` proves the VmCowPages lock guarding `page_list` is held, and the
+        // exclusive borrow of `token` for `'a` prevents any other token-derived access.
+        unsafe { self.state().page_list.get_mut(token) }
+    }
+
+    #[inline]
+    fn has_parent_locked(&self, _token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` and `self.lock()` is held.
+        unsafe { bindings::cpp_vm_cow_pages_has_parent_locked(self.as_raw()) }
+    }
+
+    #[inline]
     fn page_list_locked_ptr(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -3223,6 +4135,17 @@ impl VmCowPages {
     ) -> &'a AttributionTracker {
         // SAFETY: The VmCowPages lock is held.
         unsafe { self.state().continuous_attribution_tracker.get(token) }
+    }
+
+    #[inline]
+    fn continuous_attribution_tracker_locked_mut<'a>(
+        &'a self,
+        token: &'a mut LockToken<'_, VmCowPagesLockClass>,
+    ) -> &'a mut AttributionTracker {
+        // SAFETY: `token` proves the VmCowPages lock guarding `continuous_attribution_tracker` is
+        // held, and the exclusive borrow of `token` for `'a` prevents any other token-derived
+        // access.
+        unsafe { self.state().continuous_attribution_tracker.get_mut(token) }
     }
 
     #[inline]
@@ -3570,7 +4493,7 @@ impl VmCowPages {
             // Avoid pointless fetches by directly zeroing `dst`.
             // SAFETY: `dst_paddr` maps to a valid writable `PAGE_SIZE`-byte physmap page.
             unsafe {
-                zero_page(paddr_to_physmap(dst_paddr));
+                arch_zero_page(paddr_to_physmap(dst_paddr));
             }
         }
 
@@ -3623,6 +4546,51 @@ impl VmCowPages {
     }
 }
 
+/// Zeroes the physical page at `pa` via the physmap.
+///
+/// # Safety
+///
+/// `pa` must be the page-aligned physical address of a valid writable physical page in the
+/// physmap.
+#[inline]
+unsafe fn zero_page_paddr(pa: PAddr) {
+    let vaddr = paddr_to_physmap(pa);
+    debug_assert_ne!(vaddr.0, 0);
+    // SAFETY: Caller guarantees `pa` maps to a valid writable page in the physmap.
+    unsafe { arch_zero_page(vaddr) };
+}
+
+/// Zeroes the physical page backing `p` via the physmap.
+///
+/// # Safety
+///
+/// `p` must point to a valid `VmPage` whose physical page is writable in the physmap, and the
+/// caller must have exclusive access to that page's memory for the duration of the call.
+#[inline]
+unsafe fn zero_page(p: VmPagePtr) {
+    // SAFETY: Caller guarantees `p` is a valid `VmPage` with an exclusively writable physmap page.
+    unsafe { zero_page_paddr(p.as_ref().paddr()) };
+}
+
+/// # Safety
+///
+/// `p` must point to a valid `VmPage` whose physical page is readable in the physmap, and no other
+/// CPU, thread, or DMA engine may write to the page during the call (e.g. the page is newly
+/// allocated and not yet mapped).
+#[inline]
+unsafe fn is_zero_page(p: VmPagePtr) -> bool {
+    // SAFETY: Caller guarantees `p` is a valid `VmPage` in the physmap.
+    let base = paddr_to_physmap_ptr::<u64>(unsafe { p.as_ref() }.paddr());
+    let count = ::page::SIZE / core::mem::size_of::<u64>();
+    // Form the slice once so the pointer validity checks are hoisted out of the loop (this runs
+    // under `debug_assert!`, where raw-pointer `ub_checks` would otherwise be emitted per word).
+    // SAFETY: Caller guarantees `p` is a valid `VmPage` in the physmap, so `base` points to a
+    // `PAGE_SIZE`-byte page aligned to at least 8 bytes with no concurrent writes for the
+    // duration of this call.
+    let words = unsafe { core::slice::from_raw_parts(base, count) };
+    words.iter().all(|&w| w == 0)
+}
+
 /// Transitions a newly allocated `VmPage` from `ALLOC` to `OBJECT` and initializes its `object`
 /// metadata fields.
 ///
@@ -3673,6 +4641,24 @@ unsafe fn initialize_vm_page(p: VmPagePtr) {
 unsafe extern "C" fn rust_vm_cow_pages_initialize_vm_page(page: VmPagePtr) {
     // SAFETY: Caller upholds the `initialize_vm_page` preconditions.
     unsafe { initialize_vm_page(page) };
+}
+
+/// Frees the compressed reference `content` without decompressing it.
+///
+/// # Safety
+///
+/// `content` must be a valid compressed reference belonging to `pmm::node()`'s `VmCompression`
+/// instance, owned by the caller and not used again; if `content` is the temporary reference, the
+/// lock of the VMO that owns the temporary reference must be held.
+#[inline]
+unsafe fn free_reference(content: ReferenceValue) {
+    // `ReferenceValue::new` is safe, so holding one does not by itself prove a compressor exists;
+    // the `# Safety` contract (a live reference from `pmm::node()`'s compressor) does.
+    let compression = pmm::node().get_page_compression().expect("compression must be present");
+    // SAFETY: Per `# Safety`, `content` is a valid reference belonging to this `VmCompression`,
+    // owned by the caller and not used again, and the owning VMO's lock is held if it is the
+    // temporary reference.
+    unsafe { compression.free(content) };
 }
 
 /// `PageCache` instance for COW page allocations.
@@ -4777,6 +5763,242 @@ unsafe extern "C" fn rust_vm_cow_pages_range_change_update_mappings_locked(
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let token = unsafe { LockToken::new() };
     this.range_change_update_mappings_locked(&token, paged, range, op);
+}
+
+/// `slot` is received as the raw slot pointer (the C++ `VmPageOrMarkerRef` is a trivially copyable
+/// pointer wrapper with the same ABI) rather than as `VmPageOrMarkerRef<'a>`, because C++ callers
+/// such as `DedupZeroPage` keep reading the slot through their own copy of the pointer while the
+/// returned transaction is live, which a by-value `&'a mut` argument would forbid.
+///
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `slot` must point to the valid `VmPageOrMarker` slot at `offset` in `this.page_list`,
+///   `offset` must not fall in the middle of an interval, and `*slot` must not be mutated before
+///   the returned transaction is completed or cancelled.
+/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
+/// * `out_transaction` must point to valid uninitialized storage for `AddPageTransaction`. It is
+///   always initialized on return (to an inert transaction on failure) because the C++
+///   `AddPageTransaction` destructor runs on it either way.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_begin_add_page_with_slot_locked<'a>(
+    this: &'a VmCowPages,
+    offset: u64,
+    slot: NonNull<VmPageOrMarker>,
+    overwrite: CanOverwriteSlot,
+    out_transaction: &mut MaybeUninit<AddPageTransaction<'a>>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The C++ caller upholds `begin_add_page_with_slot_locked` preconditions.
+    match unsafe { this.begin_add_page_with_slot_locked(&mut token, offset, slot, overwrite) } {
+        Ok(tx) => {
+            out_transaction.write(tx);
+            Ok(())
+        }
+        Err(status) => {
+            core::hint::cold_path();
+            out_transaction.write(AddPageTransaction::default());
+            Err(status)
+        }
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
+/// * `out_transaction` must point to valid uninitialized storage for `AddPageTransaction`. It is
+///   always initialized on return (to an inert transaction on failure) because the C++
+///   `AddPageTransaction` destructor runs on it either way.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_begin_add_page_locked<'a>(
+    this: &'a VmCowPages,
+    offset: u64,
+    overwrite: CanOverwriteSlot,
+    out_transaction: &mut MaybeUninit<AddPageTransaction<'a>>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    match this.begin_add_page_locked(&mut token, offset, overwrite) {
+        Ok(tx) => {
+            out_transaction.write(tx);
+            Ok(())
+        }
+        Err(status) => {
+            core::hint::cold_path();
+            out_transaction.write(AddPageTransaction::default());
+            Err(status)
+        }
+    }
+}
+
+/// Move constructor for the C++ `AddPageTransaction` shell: moves the transaction out of `src`
+/// into `dst`, leaving `src` inert so its destructor is a no-op.
+///
+/// # Safety
+///
+/// * `dst` must point to valid uninitialized storage for `AddPageTransaction`.
+/// * `src` must point to a valid `AddPageTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_add_page_transaction_move<'a>(
+    dst: &mut MaybeUninit<AddPageTransaction<'a>>,
+    src: &mut AddPageTransaction<'a>,
+) {
+    dst.write(AddPageTransaction {
+        slot: src.slot.take(),
+        offset: src.offset,
+        phantom: PhantomData,
+    });
+}
+
+/// Destructor for the C++ `AddPageTransaction` shell.
+///
+/// # Safety
+///
+/// `transaction` must be a properly aligned pointer to a valid `AddPageTransaction` that is not
+/// used again.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_add_page_transaction_destroy(
+    transaction: *mut AddPageTransaction<'_>,
+) {
+    // SAFETY: Per `# Safety`, `transaction` is valid and C++ never uses it again.
+    unsafe { ptr::drop_in_place(transaction) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `transaction` must point to a valid active `AddPageTransaction` for `this` with no
+///   intervening mutating page-list operation since it began.
+/// * `p` must point to a valid non-empty `VmPageOrMarker` whose ownership is transferred and
+///   that satisfies [`VmCowPages::complete_add_page_locked`]'s page/reference ownership
+///   preconditions.
+/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
+///   exclusively accessed for the duration of the call, and pinned in memory until
+///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
+/// * `out_old` must point to an empty `VmPageOrMarker` to receive the previous slot contents.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_complete_add_page_locked(
+    this: &VmCowPages,
+    transaction: &mut AddPageTransaction<'_>,
+    p: &mut VmPageOrMarker,
+    deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    out_old: &mut VmPageOrMarker,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    let p = mem::replace(p, VmPageOrMarker::empty());
+    // SAFETY: The C++ caller upholds `complete_add_page_locked` preconditions.
+    *out_old = unsafe { this.complete_add_page_locked(&mut token, transaction, p, deferred) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `transaction` must point to a valid active `AddPageTransaction` for `this` with no
+///   intervening mutating page-list operation since it began.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_cancel_add_page_locked(
+    this: &VmCowPages,
+    transaction: &mut AddPageTransaction<'_>,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The C++ caller upholds `cancel_add_page_locked` preconditions.
+    unsafe { this.cancel_add_page_locked(&mut token, transaction) };
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `page` must satisfy [`VmCowPages::add_new_page_locked`]'s preconditions: a valid non-null
+///   `VmPage` in the `ALLOC` state, exclusively owned, not in any page queue or container, with
+///   the physmap access `zero` requires.
+/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
+/// * `released_page` must be null or point to an initialized `VmPageOrMarker` not holding a page
+///   or reference, with exclusive access for the duration of the call.
+/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
+///   exclusively accessed for the duration of the call, and pinned in memory until
+///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_add_new_page_locked(
+    this: &VmCowPages,
+    offset: u64,
+    page: VmPagePtr,
+    overwrite: CanOverwriteSlot,
+    released_page: Option<&mut VmPageOrMarker>,
+    zero: bool,
+    deferred: Option<Pin<&mut DeferredOps<'_>>>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: Caller upholds `add_new_page_locked` safety preconditions.
+    let old =
+        unsafe { this.add_new_page_locked(&mut token, offset, page, overwrite, zero, deferred)? };
+    // The C++ caller may pass a null `released_page` only when `overwrite` cannot release a page.
+    if let Some(released_page) = released_page {
+        *released_page = old;
+    } else {
+        debug_assert!(!old.is_page_or_ref());
+    }
+    Ok(())
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `pages` must point to a valid pinned `VmPageDoublyLinkedList`, exclusively accessed for the
+///   duration of the call, whose pages satisfy [`VmCowPages::add_new_pages_locked`]'s
+///   preconditions (`ALLOC` state, exclusively owned, not in any page queue or container, with the
+///   physmap access `zero` requires).
+/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
+/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
+///   exclusively accessed for the duration of the call, and pinned in memory until
+///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_add_new_pages_locked(
+    this: &VmCowPages,
+    start_offset: u64,
+    pages: Pin<&mut VmPageDoublyLinkedList>,
+    overwrite: CanOverwriteSlot,
+    zero: bool,
+    deferred: Option<Pin<&mut DeferredOps<'_>>>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: Caller upholds `add_new_pages_locked` safety preconditions.
+    unsafe { this.add_new_pages_locked(&mut token, start_offset, pages, overwrite, zero, deferred) }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and `this.lock()` must not be held.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_decommit_range(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    this.decommit_range(range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `deferred` must be a `DeferredOps` for `this`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_unmap_and_free_pages_locked(
+    this: &VmCowPages,
+    offset: u64,
+    len: u64,
+    deferred: Pin<&mut DeferredOps<'_>>,
+    out_freed_count: &mut u64,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.unmap_and_free_pages_locked(&mut token, offset, len, deferred).map(|count| {
+        *out_freed_count = count;
+    })
 }
 
 #[cfg(ktest)]

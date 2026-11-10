@@ -62,6 +62,7 @@ void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
 zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset, paddr_t pa);
 zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t range_offset,
                                                  uint64_t range_len, bool range_is_zero);
+__PURE uint64_t cpp_vm_cow_pages_lock_order(const VmCowPages* cow);
 void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
     ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
 void cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock(DeferredPageSourceLock* lock_storage);
@@ -87,10 +88,7 @@ uint64_t cpp_vm_cow_pages_lookup_cursor_skip_missing_pages(VmCowPages::LookupCur
 uint64_t cpp_vm_cow_pages_lookup_cursor_if_exist_pages(VmCowPages::LookupCursor* cursor,
                                                        bool will_write, uint64_t max_pages,
                                                        paddr_t* paddrs);
-zx_status_t cpp_vm_cow_pages_add_new_pages_locked(VmCowPages* cow, uint64_t start_offset,
-                                                  VmPageDoublyLinkedList* pages,
-                                                  VmCowPages::CanOverwriteSlot overwrite, bool zero,
-                                                  VmCowPages::DeferredOps* deferred);
+__PURE bool cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow);
 zx_status_t cpp_vm_cow_pages_zero_pages_locked(VmCowPages* cow, VmCowRange range, bool dirty_track,
                                                VmCowPages::DeferredOps* deferred,
                                                MultiPageRequest* page_request,

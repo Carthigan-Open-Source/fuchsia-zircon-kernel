@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::page::VmPageDoublyLinkedList;
+use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::kernel::event::Event;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
@@ -700,6 +700,22 @@ impl PageSource {
                 core::ptr::from_mut(pages.get_unchecked_mut()).cast(),
             )
         }
+    }
+
+    /// For asserting purposes only. This gives the PageProvider a chance to check that a page is
+    /// consistent with any rules the PageProvider has regarding which pages can go where in the
+    /// VmCowPages. PhysicalPageProvider implements this to verify that page at offset makes sense
+    /// with respect to `phys_base`, since VmCowPages can't do that on its own due to lack of
+    /// knowledge of `phys_base` and lack of awareness of contiguous.
+    ///
+    /// # Safety
+    ///
+    /// `page` must point to a live `VmPage`.
+    #[inline]
+    pub unsafe fn debug_is_page_ok(&self, page: VmPagePtr, offset: u64) -> bool {
+        // SAFETY: `self.as_raw()` points to an initialized C++ `PageSource`; per `# Safety`
+        // `page.as_ffi()` is a live `vm_page_t*` that C++ only reads.
+        unsafe { bindings::cpp_page_source_debug_is_page_ok(self.as_raw(), page.as_ffi(), offset) }
     }
 }
 

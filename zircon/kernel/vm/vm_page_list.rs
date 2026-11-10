@@ -8,6 +8,7 @@ use super::pmm::{self, node as pmm_node};
 use crate::kernel::types::PAddr;
 use core::ops::Deref;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use debug::{ltracef, ltracef_level};
 use pin_init::pin_data;
 use vm_constants_rs::{
@@ -1595,12 +1596,28 @@ impl VmPageList {
         offset: u64,
         interval_handling: IntervalHandling,
     ) -> (Option<&mut VmPageOrMarker>, bool) {
+        let (slot, is_in_interval) = self.lookup_or_allocate_ptr(offset, interval_handling);
+        // SAFETY: `lookup_or_allocate_ptr` returns either `None` or a pointer to a live slot in
+        // `self.list`, valid for the lifetime of `&mut self`, and no other reference to the slot
+        // is held by `self`.
+        (slot.map(|mut slot| unsafe { slot.as_mut() }), is_in_interval)
+    }
+
+    /// Like [`Self::lookup_or_allocate`], but returns the slot as a raw pointer derived directly
+    /// from the node rather than through a `&mut VmPageOrMarker`, so that a caller which keeps
+    /// the slot pointer across later non-mutating lookups in `self` (such as
+    /// `VmCowPages::AddPageTransaction`) does not have its pointer invalidated by them.
+    ///
+    /// The returned pointer is valid until the next page-list operation that may free or move the
+    /// node holding the slot (such as `return_empty_slot` or `remove_pages`).
+    pub fn lookup_or_allocate_ptr(
+        &mut self,
+        offset: u64,
+        interval_handling: IntervalHandling,
+    ) -> (Option<NonNull<VmPageOrMarker>>, bool) {
         match interval_handling {
             IntervalHandling::NoIntervals => {
-                let slot = self.lookup_or_allocate_internal(offset);
-                // SAFETY: `lookup_or_allocate_internal` returns either null or a pointer to a live
-                // slot in `self.list`, valid for the lifetime of `&mut self`.
-                (unsafe { slot.as_mut() }, false)
+                (NonNull::new(self.lookup_or_allocate_internal(offset)), false)
             }
             IntervalHandling::CheckForInterval => {
                 self.lookup_or_allocate_check_for_interval(offset, false)
@@ -1689,7 +1706,7 @@ impl VmPageList {
         &mut self,
         offset: u64,
         split_interval: bool,
-    ) -> (Option<&mut VmPageOrMarker>, bool) {
+    ) -> (Option<NonNull<VmPageOrMarker>>, bool) {
         // Find the node that would contain this offset.
         let node_offset = VmPageListNode::node_offset(offset);
         let node_index = VmPageListNode::node_index(offset);
@@ -1781,8 +1798,8 @@ impl VmPageList {
         if !is_in_interval || unsafe { (*slot).is_interval_slot() } {
             // We currently only support zero intervals.
             debug_assert!(!is_in_interval || unsafe { (*slot).is_interval_zero() });
-            // SAFETY: `slot` is non-null and valid for the lifetime of `&mut self`.
-            return (Some(unsafe { &mut *slot }), is_in_interval);
+            // SAFETY: `slot` is non-null (checked above).
+            return (Some(unsafe { NonNull::new_unchecked(slot) }), is_in_interval);
         }
 
         // If we reached here, we know that we are in an interval and we need to split it in order
@@ -1984,7 +2001,10 @@ impl VmPageList {
             slot_ref.change_interval_sentinel(SentinelType::Slot);
         }
 
-        (Some(slot_ref), true)
+        // Return the node-derived `slot` pointer rather than `slot_ref` so the caller's pointer
+        // is not invalidated by later shared reads of the node.
+        // SAFETY: `slot` is non-null (checked above).
+        (Some(unsafe { NonNull::new_unchecked(slot) }), true)
     }
 
     /// Returns a slot that was empty after `lookup_or_allocate`, and that the caller did not end up
@@ -2551,12 +2571,13 @@ impl VmPageList {
         // interval should be returned to its original state before the call.
         let (start_slot, is_start_in_interval) =
             self.lookup_or_allocate_check_for_interval(start_offset, true);
-        if start_slot.is_none() {
+        let Some(start_slot) = start_slot else {
             return Err(Status::NO_MEMORY);
-        }
+        };
         debug_assert!(is_start_in_interval);
         let start_dirty_state = {
-            let start_slot_ref = start_slot.unwrap();
+            // SAFETY: `start_slot` was just returned as a live slot in `self.list`.
+            let start_slot_ref = unsafe { start_slot.as_ref() };
             debug_assert!(start_slot_ref.is_interval_slot());
             start_slot_ref.zero_interval_dirty_state()
         };
@@ -2567,14 +2588,15 @@ impl VmPageList {
 
         let (end_slot, is_end_in_interval) =
             self.lookup_or_allocate_check_for_interval(end_offset, true);
-        if end_slot.is_none() {
+        let Some(end_slot) = end_slot else {
             // Return the start slot before returning.
             self.return_interval_slot(start_offset);
             return Err(Status::NO_MEMORY);
-        }
+        };
         debug_assert!(is_end_in_interval);
         {
-            let end_slot_ref = end_slot.unwrap();
+            // SAFETY: `end_slot` was just returned as a live slot in `self.list`.
+            let end_slot_ref = unsafe { end_slot.as_ref() };
             debug_assert!(end_slot_ref.is_interval_slot());
             // We only support zero intervals and the start and end dirty state should match.
             debug_assert!(start_dirty_state == end_slot_ref.zero_interval_dirty_state());
@@ -4742,7 +4764,7 @@ extern "C" fn rust_vm_page_list_lookup_or_allocate_check_for_interval(
 ) -> VmPageOrMarkerSlotAndBool {
     let (slot, is_interval) = list.lookup_or_allocate_check_for_interval(offset, split_interval);
     VmPageOrMarkerSlotAndBool {
-        slot: slot.map_or(core::ptr::null_mut(), core::ptr::from_mut),
+        slot: slot.map_or(core::ptr::null_mut(), NonNull::as_ptr),
         is_interval,
     }
 }

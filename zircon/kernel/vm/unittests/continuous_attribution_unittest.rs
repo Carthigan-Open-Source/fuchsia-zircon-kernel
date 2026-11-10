@@ -780,7 +780,7 @@ mod tests {
             }
 
             stack_pin_init!(let deferred = DeferredOps::new(&vmo_cow));
-            lock!(let guard = vmo_cow.lock());
+            lock!(let mut guard = vmo_cow.lock());
 
             stack_pin_init!(let list = VmPageDoublyLinkedList::new());
             let count: usize = 3;
@@ -788,14 +788,18 @@ mod tests {
             let mut cleanup = CleanupList { list };
 
             expect_err!(
-                vmo_cow.add_new_pages_locked(
-                    guard.token(),
-                    0,
-                    cleanup.list.as_mut(),
-                    CanOverwriteSlot::Empty,
-                    /*zero=*/ true,
-                    deferred.as_mut(),
-                ),
+                // SAFETY: `cleanup.list` holds freshly allocated `ALLOC`-state pages exclusively
+                // owned by this test and not in any page queue.
+                unsafe {
+                    vmo_cow.add_new_pages_locked(
+                        guard.as_mut().token_mut(),
+                        0,
+                        cleanup.list.as_mut(),
+                        CanOverwriteSlot::Empty,
+                        /*zero=*/ true,
+                        Some(deferred.as_mut()),
+                    )
+                },
                 Status::ALREADY_EXISTS
             );
         }

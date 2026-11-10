@@ -11,6 +11,7 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
+#include <vm/page.h>
 #include <vm/page_source.h>
 
 __BEGIN_CDECLS
@@ -75,6 +76,7 @@ zx_status_t cpp_page_provider_wait_on_event(PageProvider* provider, Event* event
 void cpp_page_provider_dump(PageProvider* provider, uint32_t depth, uint32_t max_items);
 zx_koid_t cpp_page_provider_get_koid(const PageProvider* provider);
 void cpp_page_provider_get_debug_name(const PageProvider* provider, char (*name)[ZX_MAX_NAME_LEN]);
+bool cpp_page_source_debug_is_page_ok(PageSource* page_source, vm_page_t* page, uint64_t offset);
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_FFI_H_

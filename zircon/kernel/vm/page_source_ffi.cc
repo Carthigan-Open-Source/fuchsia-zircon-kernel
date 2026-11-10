@@ -265,4 +265,9 @@ FFI_ALWAYS_INLINE void cpp_page_provider_get_debug_name(const PageProvider* prov
                                                         char (*name)[ZX_MAX_NAME_LEN]) {
   PageProviderFfi::GetDebugName(provider, *name);
 }
+
+FFI_ALWAYS_INLINE bool cpp_page_source_debug_is_page_ok(PageSource* page_source, vm_page_t* page,
+                                                        uint64_t offset) {
+  return page_source->DebugIsPageOk(page, offset);
+}
 }  // extern "C"

@@ -2301,7 +2301,9 @@ impl PageQueues {
     /// # Safety
     ///
     /// The caller must guarantee `pages` are owned by a VMO and assigned to this PageQueue.
-    #[inline]
+    ///
+    /// Deliberately not `#[inline]`: this processes up to a full batch per call, so the call is
+    /// amortized, and inlining duplicated the spinlock/LRU body into every `BatchPQRemove` user.
     pub unsafe fn remove_array_into_list(
         &self,
         pages: &[VmPagePtr],

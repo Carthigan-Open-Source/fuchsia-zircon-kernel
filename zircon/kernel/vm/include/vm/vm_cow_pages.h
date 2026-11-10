@@ -24,6 +24,7 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
+#include <ktl/utility.h>
 #include <vm/compressor.h>
 #include <vm/continuous_attribution_tracker.h>
 #include <vm/page_source.h>
@@ -166,6 +167,7 @@ extern "C" void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
 extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
+extern "C" __PURE bool cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow);
 extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
@@ -628,7 +630,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // For consistency if there is a parent or a backing page source, such that the range would not
   // explicitly copy-on-write the zero page then this will fail. Use ZeroPagesLocked for an
   // operation that is guaranteed to succeed, but may not release memory.
-  zx_status_t DecommitRange(VmCowRange range);
+  zx_status_t DecommitRange(VmCowRange range) TA_EXCL(lock());
 
   // After successful completion the range of pages will all read as zeros. The mechanism used to
   // achieve this is not guaranteed to decommit, but it will try to.
@@ -923,6 +925,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
+  friend __PURE bool ::cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -1167,31 +1170,27 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // Helper for removing a page from the PageQueues and adding to a deferred ops for later freeing.
   void RemovePageLocked(vm_page_t* page, DeferredOps& ops) TA_REQ(lock());
 
-  // Helper class for managing a two part add page transaction. This object allows adding a page to
+  // Helper class for managing a two-part add page transaction. This object allows adding a page to
   // be split into a check and allocation, which can fail, with the final insertion, which cannot
   // fail.
+  //
+  // The transaction state lives in Rust (vm_cow_pages.rs); this is a thin wrapper over Rust-owned
+  // storage so that C++ callers can hold one across a Begin*/Complete pair.
   class AddPageTransaction {
    public:
-    AddPageTransaction(VmPageOrMarkerRef slot, uint64_t offset, CanOverwriteSlot overwrite)
-        : slot_(slot), offset_(offset), overwrite_(overwrite) {}
-    AddPageTransaction(AddPageTransaction&& other)
-        : slot_(other.slot_), offset_(other.offset_), overwrite_(other.overwrite_) {
-      other.slot_ = VmPageOrMarkerRef();
-    }
-    ~AddPageTransaction() { DEBUG_ASSERT(!slot_); }
+    AddPageTransaction(AddPageTransaction&& other);
+    ~AddPageTransaction();
     AddPageTransaction(const AddPageTransaction&) = delete;
     AddPageTransaction& operator=(const AddPageTransaction&) = delete;
     AddPageTransaction& operator=(AddPageTransaction&&) = delete;
 
-    void Cancel(VmPageList& pl);
-    VmPageOrMarker Complete(VmPageOrMarker p);
-    uint64_t offset() const { return offset_; }
-    CanOverwriteSlot overwrite() const { return overwrite_; }
-
    private:
-    VmPageOrMarkerRef slot_;
-    const uint64_t offset_;
-    const CanOverwriteSlot overwrite_;
+    friend VmCowPages;
+    // Leaves |storage_| uninitialized; only the Begin* forwarders construct one, and they always
+    // have it initialized by Rust before it is destroyed.
+    AddPageTransaction() = default;
+
+    [[maybe_unused]] OpaqueStorage<16, 8> storage_;
   };
 
   // Performs initial checks and slot allocations for inserting a new page at the specified
@@ -1201,7 +1200,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // does not permit replacing the content, ZX_ERR_ALREADY_EXISTS will be returned.
   //
   // On success the returned |AddPageTransaction| *must* be used in a call to either
-  // |CompleteAddPageLocked|, |CompleteAddNewPageLocked| or |CancelAddPageLocked|.
+  // |CompleteAddPageLocked| or |CancelAddPageLocked|.
   //
   // No other |page_list_| operations should be performed until the transaction is complete, and
   // starting or ending a transaction should be assumed to invalidate any page_list_ iterators or
@@ -1232,12 +1231,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
                                                      VmPageOrMarker&& p, DeferredOps* deferred)
       TA_REQ(lock());
 
-  // Similar to |CompleteAddPageLocked| except a |vm_page_t| is provided that is assumed to not yet
-  // be in the |OBJECT| state, this page may also be optionally zeroed.
-  [[nodiscard]] VmPageOrMarker CompleteAddNewPageLocked(AddPageTransaction& transaction,
-                                                        vm_page_t* page, bool zero,
-                                                        DeferredOps* deferred) TA_REQ(lock());
-
   // Cancels an add page transaction and potentially frees the unused slot. It is required to call
   // this, instead of dropping an |AddPageTransaction| to ensure the page list does not gather empty
   // nodes. If the transaction was created with |BeginAddPageWithSlotLocked| then it is the
@@ -1245,10 +1238,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // cancelling. Once cancelled the transaction must not have another further complete or cancel
   // calls against it.
   void CancelAddPageLocked(AddPageTransaction& transaction) TA_REQ(lock());
-
-  // Helper for checking the |overwrite| conditions on a given slot.
-  zx_status_t CheckOverwriteConditionsLocked(uint64_t offset, const VmPageOrMarker& slot,
-                                             CanOverwriteSlot overwrite) TA_REQ(lock());
 
   // Add a page to the object at |offset|. This is just a wrapper around performing
   // |BeginAddPageLocked| and then |CompleteAddPageLocked|, with error handling to perform a free of
@@ -2334,10 +2323,41 @@ void rust_vm_cow_pages_range_change_update_locked(const VmCowPages* cow, VmCowRa
 void rust_vm_cow_pages_range_change_update_mappings_locked(const VmCowPages* cow,
                                                            VmObjectPaged* paged, VmCowRange range,
                                                            VmObject::RangeChangeOp op);
+// AddPageTransaction is a private member of VmCowPages, so it crosses the FFI boundary as void*;
+// the private forwarders below pass the object's address. |out_transaction| is always initialized
+// on return (to an inert transaction on failure) so that the C++ AddPageTransaction destructor is
+// well defined on every path.
+zx_status_t rust_vm_cow_pages_begin_add_page_with_slot_locked(
+    VmCowPages* cow, uint64_t offset, VmPageOrMarkerRef slot,
+    VmCowPages::CanOverwriteSlot overwrite, void* out_transaction);
+zx_status_t rust_vm_cow_pages_begin_add_page_locked(VmCowPages* cow, uint64_t offset,
+                                                    VmCowPages::CanOverwriteSlot overwrite,
+                                                    void* out_transaction);
+void rust_vm_cow_pages_add_page_transaction_move(void* dst, void* src);
+void rust_vm_cow_pages_add_page_transaction_destroy(void* transaction);
+void rust_vm_cow_pages_complete_add_page_locked(VmCowPages* cow, void* transaction,
+                                                VmPageOrMarker* p,
+                                                VmCowPages::DeferredOps* deferred,
+                                                VmPageOrMarker* out_old);
+void rust_vm_cow_pages_cancel_add_page_locked(VmCowPages* cow, void* transaction);
+zx_status_t rust_vm_cow_pages_add_new_page_locked(VmCowPages* cow, uint64_t offset, vm_page_t* page,
+                                                  VmCowPages::CanOverwriteSlot overwrite,
+                                                  VmPageOrMarker* released_page, bool zero,
+                                                  VmCowPages::DeferredOps* deferred);
+zx_status_t rust_vm_cow_pages_add_new_pages_locked(VmCowPages* cow, uint64_t start_offset,
+                                                   VmPageDoublyLinkedList* pages,
+                                                   VmCowPages::CanOverwriteSlot overwrite,
+                                                   bool zero, VmCowPages::DeferredOps* deferred);
+zx_status_t rust_vm_cow_pages_decommit_range(VmCowPages* cow, VmCowRange range);
+zx_status_t rust_vm_cow_pages_unmap_and_free_pages_locked(VmCowPages* cow, uint64_t offset,
+                                                          uint64_t len,
+                                                          VmCowPages::DeferredOps* deferred,
+                                                          uint64_t* out_freed_count);
 }
 
 // VmPageOrMarkerRef is passed by value to Rust (`rust_vm_cow_pages_make_page_from_reference`,
-// `rust_vm_cow_pages_replace_reference_with_page_locked`) as a single pointer register.
+// `rust_vm_cow_pages_replace_reference_with_page_locked`,
+// `rust_vm_cow_pages_begin_add_page_with_slot_locked`) as a single pointer register.
 static_assert(ktl::is_trivially_copyable_v<VmPageOrMarkerRef> &&
               ktl::is_trivially_destructible_v<VmPageOrMarkerRef> &&
               sizeof(VmPageOrMarkerRef) == sizeof(VmPageOrMarker*) &&
@@ -2560,6 +2580,68 @@ inline void VmCowPages::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp 
 inline void VmCowPages::RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range,
                                                         RangeChangeOp op) {
   rust_vm_cow_pages_range_change_update_mappings_locked(this, &paged, range, op);
+}
+inline VmCowPages::AddPageTransaction::AddPageTransaction(AddPageTransaction&& other) {
+  rust_vm_cow_pages_add_page_transaction_move(this, &other);
+}
+inline VmCowPages::AddPageTransaction::~AddPageTransaction() {
+  rust_vm_cow_pages_add_page_transaction_destroy(this);
+}
+inline zx::result<VmCowPages::AddPageTransaction> VmCowPages::BeginAddPageWithSlotLocked(
+    uint64_t offset, VmPageOrMarkerRef slot, CanOverwriteSlot overwrite) {
+  __UNINITIALIZED AddPageTransaction transaction;
+  zx_status_t status = rust_vm_cow_pages_begin_add_page_with_slot_locked(this, offset, slot,
+                                                                         overwrite, &transaction);
+  if (unlikely(status != ZX_OK)) {
+    return zx::error(status);
+  }
+  return zx::ok(ktl::move(transaction));
+}
+inline zx::result<VmCowPages::AddPageTransaction> VmCowPages::BeginAddPageLocked(
+    uint64_t offset, CanOverwriteSlot overwrite) {
+  __UNINITIALIZED AddPageTransaction transaction;
+  zx_status_t status =
+      rust_vm_cow_pages_begin_add_page_locked(this, offset, overwrite, &transaction);
+  if (unlikely(status != ZX_OK)) {
+    return zx::error(status);
+  }
+  return zx::ok(ktl::move(transaction));
+}
+inline VmPageOrMarker VmCowPages::CompleteAddPageLocked(AddPageTransaction& transaction,
+                                                        VmPageOrMarker&& p, DeferredOps* deferred) {
+  VmPageOrMarker old = VmPageOrMarker::Empty();
+  rust_vm_cow_pages_complete_add_page_locked(this, &transaction, &p, deferred, &old);
+  return old;
+}
+inline void VmCowPages::CancelAddPageLocked(AddPageTransaction& transaction) {
+  rust_vm_cow_pages_cancel_add_page_locked(this, &transaction);
+}
+inline zx_status_t VmCowPages::AddNewPageLocked(uint64_t offset, vm_page_t* page,
+                                                CanOverwriteSlot overwrite,
+                                                VmPageOrMarker* released_page, bool zero,
+                                                DeferredOps* deferred) {
+  return rust_vm_cow_pages_add_new_page_locked(this, offset, page, overwrite, released_page, zero,
+                                               deferred);
+}
+inline zx_status_t VmCowPages::AddNewPagesLocked(uint64_t start_offset,
+                                                 VmPageDoublyLinkedList* pages,
+                                                 CanOverwriteSlot overwrite, bool zero,
+                                                 DeferredOps* deferred) {
+  return rust_vm_cow_pages_add_new_pages_locked(this, start_offset, pages, overwrite, zero,
+                                                deferred);
+}
+inline zx_status_t VmCowPages::DecommitRange(VmCowRange range) {
+  return rust_vm_cow_pages_decommit_range(this, range);
+}
+inline zx::result<uint64_t> VmCowPages::UnmapAndFreePagesLocked(uint64_t offset, uint64_t len,
+                                                                DeferredOps& deferred) {
+  uint64_t freed_count = 0;
+  zx_status_t status =
+      rust_vm_cow_pages_unmap_and_free_pages_locked(this, offset, len, &deferred, &freed_count);
+  if (unlikely(status != ZX_OK)) {
+    return zx::error(status);
+  }
+  return zx::ok(freed_count);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
