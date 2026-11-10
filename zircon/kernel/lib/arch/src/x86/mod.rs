@@ -8,7 +8,7 @@ mod cache;
 pub mod cpuid;
 mod extension;
 mod feature;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 mod intrin;
 mod speculation;
 mod system;
@@ -18,7 +18,7 @@ pub use bug::*;
 pub use cache::*;
 pub use extension::*;
 pub use feature::*;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub use intrin::*;
 pub use speculation::*;
 pub use system::*;

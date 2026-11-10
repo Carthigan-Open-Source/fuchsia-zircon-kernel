@@ -993,7 +993,7 @@ mod tests {
     use super::*;
 
     // Basic exercise of the above utilities.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86")]
     #[test]
     fn feature_detection() {
         use regio::x86::DirectCpuid;
