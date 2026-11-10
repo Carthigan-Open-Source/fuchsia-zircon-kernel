@@ -181,7 +181,7 @@ impl PhysicalPageProvider {
     /// at the start of `wait_on_event`.
     fn send_async_request(&self, request: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(request.request_type(), PageRequestType::READ);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -207,7 +207,7 @@ impl PhysicalPageProvider {
     /// Removes a previously queued asynchronous request.
     fn clear_async_request(&self, request: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(request.request_type(), PageRequestType::READ);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -226,8 +226,8 @@ impl PhysicalPageProvider {
     /// Swaps an old request node with a new request node in the pending queue.
     fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(old.request_type(), PageRequestType::READ);
-        debug_assert_eq!(new_req.request_type(), PageRequestType::READ);
+        debug_assert_eq!(old.request_type(), PageRequestType::Read);
+        debug_assert_eq!(new_req.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -375,7 +375,7 @@ impl PhysicalPageProvider {
         // C++ keeps alive at least until it is cleared from the queue, which cannot happen while
         // we hold `mtx`.
         let request = unsafe { request.as_ref() };
-        debug_assert_eq!(request.request_type(), PageRequestType::READ);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
         let offset = request.offset();
         let length = request.len();
         debug_assert!(range_check::in_range_max(offset, length, self.size));
@@ -811,7 +811,7 @@ impl PhysicalPageProvider {
         );
         printer.begin_list(max_items as usize);
         for req in fields.pending_requests.iter() {
-            debug_assert_eq!(req.request_type(), PageRequestType::READ);
+            debug_assert_eq!(req.request_type(), PageRequestType::Read);
             dump::emit!(printer, "  pending req [0x{:x}, 0x{:x})", req.offset(), req.len());
         }
         printer.end_list();

@@ -6,6 +6,7 @@
 
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::kernel::event::Event;
+use core::fmt;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -18,7 +19,57 @@ use zx_status::Status;
 use zx_types::{ZX_KOID_INVALID, ZX_MAX_NAME_LEN, zx_koid_t};
 
 /// The different types of page requests that can exist.
-pub type PageRequestType = bindings::page_request_type;
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageRequestType {
+    /// Request to provide the initial contents for the page.
+    Read = 0,
+    /// Request to alter contents of the page, i.e. transition it from clean to dirty.
+    Dirty = 1,
+    /// Request to write back modified page contents back to the source.
+    Writeback = 2,
+}
+
+static_assert!(size_of::<PageRequestType>() == size_of::<bindings::page_request_type>());
+static_assert!(align_of::<PageRequestType>() == align_of::<bindings::page_request_type>());
+static_assert!(PageRequestType::Read as u32 == bindings::page_request_type::READ as u32);
+static_assert!(PageRequestType::Dirty as u32 == bindings::page_request_type::DIRTY as u32);
+static_assert!(PageRequestType::Writeback as u32 == bindings::page_request_type::WRITEBACK as u32);
+static_assert!(PageRequestType::COUNT == bindings::page_request_type::COUNT as usize);
+
+impl PageRequestType {
+    /// Number of page request types.
+    pub const COUNT: usize = 3;
+
+    /// Returns a human readable name for this `PageRequestType`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "READ",
+            Self::Dirty => "DIRTY",
+            Self::Writeback => "WRITEBACK",
+        }
+    }
+}
+
+impl TryFrom<u32> for PageRequestType {
+    type Error = u32;
+
+    /// Converts the raw `page_request_type` value `value`, failing for out-of-range values.
+    fn try_from(value: u32) -> Result<Self, u32> {
+        match value {
+            x if x == Self::Read as u32 => Ok(Self::Read),
+            x if x == Self::Dirty as u32 => Ok(Self::Dirty),
+            x if x == Self::Writeback as u32 => Ok(Self::Writeback),
+            other => Err(other),
+        }
+    }
+}
+
+impl fmt::Display for PageRequestType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// These properties are constant per `PageProvider` type, so a given `VmCowPages` can query and
 /// cache these properties once (if it has a `PageSource`) and know they won't change after that.
@@ -211,15 +262,7 @@ impl PageRequest {
         // SAFETY: `self.as_raw()` points to an initialized C++ `PageRequest` that is currently
         // owned by a `PageProvider`, so `type_` is initialized and not concurrently modified.
         let raw = unsafe { bindings::cpp_page_request_get_type(self.as_raw()) };
-        match raw {
-            // Request to provide the initial contents for the page.
-            x if x == PageRequestType::READ as u32 => PageRequestType::READ,
-            // Request to alter contents of the page, i.e. transition it from clean to dirty.
-            x if x == PageRequestType::DIRTY as u32 => PageRequestType::DIRTY,
-            // Request to write back modified page contents back to the source.
-            x if x == PageRequestType::WRITEBACK as u32 => PageRequestType::WRITEBACK,
-            _ => panic!("invalid page request type"),
-        }
+        PageRequestType::try_from(raw).expect("invalid page request type")
     }
 
     /// Returns the offset of this request.
