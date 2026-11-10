@@ -20,5 +20,6 @@ test_suite(
         "//zircon/system/utest/posixio:posixio-test",
         "//zircon/system/utest/qsort:qsort-test",
         "//zircon/system/utest/stdio:tests",
+        "//zircon/system/utest/sysconf:tests",
     ],
 )
