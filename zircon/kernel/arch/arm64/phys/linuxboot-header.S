@@ -9,7 +9,7 @@
 // The phys.ld linker script places this first in the image.
 .section .boot.header, "awx", %progbits
 
-// cf https://www.kernel.org/doc/html/latest/arm64/booting.html
+// See https://www.kernel.org/doc/html/latest/arm64/booting.html
 
 .org 0
 
@@ -39,8 +39,14 @@
   // defined by the linuxboot.ld linker script.
   .quad LINUXBOOT_SIZE
 
-  // Flags: place anywhere (aligned to 2MiB, but we only presume 64KiB anyway)
-  .quad 0x4
+  // Flags (see Documentation/arch/arm64/booting.rst):
+  //  * Bit 0: Kernel endianness: 0 = little-endian.
+  //  * Bits 1-2: Kernel page size: 2 = 16KiB.
+  //  * Bit 3: Kernel physical placement: 1 = anywhere in physical memory
+  //    (aligned to 2MiB, but we only presume 64KiB anyway).  Without this a
+  //    loader is expected to move the image to the base of RAM, which on
+  //    many machines is where it also put the devicetree.
+  .quad (2 << 1) | (1 << 3)
 
   // An obvious magic number that boot loaders will check for.
   .org 56
@@ -52,3 +58,11 @@
   .org 60
   .int 0
 .end_object
+
+// Add the in-kernel config file, which is gzipped.  Some emulators look for
+// this file using extract-ikconfig to learn the kernel's architecture before
+// booting.  Nothing executes past the branch to _start above, so this is inert
+// data as far as the boot CPU is concerned.
+.ascii "IKCFG_ST"
+.incbin IKCONFIG_FILE
+.ascii "IKCFG_ED"
