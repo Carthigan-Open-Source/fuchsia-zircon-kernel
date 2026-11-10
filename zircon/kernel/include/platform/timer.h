@@ -119,9 +119,6 @@ zx_status_t platform_suspend_timer_curr_cpu();
 // It is an error to call this function with interrupts enabled.
 zx_status_t platform_resume_timer_curr_cpu();
 
-// C linkage so that Rust timer interrupt handlers can call it directly.
-extern "C" void timer_tick();
-
 // A bool indicating whether or not user mode has direct access to the registers
 // which allow directly observing the tick counter or not.
 bool platform_usermode_can_access_tick_registers();

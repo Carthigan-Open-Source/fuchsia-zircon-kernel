@@ -56,7 +56,6 @@ static_assert(alignof(TimerSlack) == 8);
 
 class Deadline;
 extern "C" {
-zx_time_t rust_deadline_earliest(const Deadline* deadline);
 zx_time_t rust_deadline_latest(const Deadline* deadline);
 }
 
@@ -94,9 +93,6 @@ class Deadline {
   constexpr zx_time_t when() const { return when_; }
 
   constexpr TimerSlack slack() const { return slack_; }
-
-  // Returns the earliest point in time at which this deadline may occur.
-  zx_time_t earliest() const { return rust_deadline_earliest(this); }
 
   // Returns the latest point in time at which this deadline may occur.
   zx_time_t latest() const { return rust_deadline_latest(this); }

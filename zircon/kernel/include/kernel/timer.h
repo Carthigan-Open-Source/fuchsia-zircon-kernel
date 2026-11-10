@@ -40,11 +40,7 @@ zx_duration_t rust_timer_slack_for_test(const Timer* timer);
 zx_time_t rust_timer_scheduled_time_for_test(const Timer* timer, zx_clock_t expected_clock_id);
 void rust_timer_queue_init(TimerQueue* timer_queue);
 void rust_timer_queue_destroy(TimerQueue* timer_queue);
-void rust_timer_queue_preempt_reset(TimerQueue* timer_queue, zx_instant_mono_t deadline);
-bool rust_timer_queue_preempt_armed(const TimerQueue* timer_queue);
 void rust_timer_queue_transition_off_cpu(TimerQueue* timer_queue, TimerQueue* source);
-void rust_timer_queue_print_timer_queues(char* buf, size_t len);
-void rust_timer_queue_update_platform_timer(TimerQueue* timer_queue);
 }  // extern "C"
 
 #ifdef UNITTESTS_ENABLED
@@ -198,36 +194,10 @@ class TimerQueue {
   TimerQueue& operator=(const TimerQueue&) = delete;
   TimerQueue& operator=(TimerQueue&&) = delete;
 
-  // Set/reset/cancel the preemption timer.
-  //
-  // When the preemption timer fires, Scheduler::TimerTick is called. Set the
-  // deadline to ZX_TIME_INFINITE to cancel the preemption timer.
-  // Scheduler::TimerTick may be called spuriously after cancellation.
-  void PreemptReset(zx_instant_mono_t deadline) { rust_timer_queue_preempt_reset(this, deadline); }
-
-  // Returns true if the preemption deadline is set and will definitely fire in
-  // the future. A false value does not definitively mean the preempt timer will
-  // not fire, as a spurious expiration is allowed.
-  bool PreemptArmed() const { return rust_timer_queue_preempt_armed(this); }
-
   // Internal routines used when bringing cpus online/offline
 
   // Moves |source|'s timers (except its preemption timer) to this TimerQueue.
   void TransitionOffCpu(TimerQueue& source) { rust_timer_queue_transition_off_cpu(this, &source); }
-
-  // Prints the contents of all timer queues into |buf| of length |len| and null
-  // terminates |buf|.
-  static void PrintTimerQueues(char* buf, size_t len) {
-    rust_timer_queue_print_timer_queues(buf, len);
-  }
-
-  // UpdatePlatformTimer updates the platform's oneshot timer to the minimum of:
-  // 1. The scheduled time of the head of the monotonic timer queue.
-  // 2. The scheduled time of the head of the boot timer queue.
-  // 3. The preemption timer deadline.
-  //
-  // This can only be called when interrupts are disabled.
-  void UpdatePlatformTimer() { rust_timer_queue_update_platform_timer(this); }
 
  private:
   // The Rust TimerQueue (kernel/timer.rs) lives in this storage; only Rust interprets it.

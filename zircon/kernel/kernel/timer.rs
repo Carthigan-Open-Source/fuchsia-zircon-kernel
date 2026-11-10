@@ -27,7 +27,7 @@
 //! file.
 
 use core::cell::{Cell, UnsafeCell};
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::fmt::Write;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -1510,15 +1510,13 @@ impl core::fmt::Display for PrintfPtr {
     }
 }
 
-/// called at interrupt time to process any pending timers
+/// Called at interrupt time to process any pending timers.
 ///
 /// # Safety
 ///
-/// Must be called from the timer interrupt, with interrupts disabled.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn timer_tick() {
+/// The caller must ensure that this function is called from the timer interrupt with interrupts
+/// disabled, and that [`TimerLock`] is not held on the current CPU.
+pub unsafe fn timer_tick() {
     debug_assert!(ints_disabled());
 
     inc_timer_ints();
@@ -1650,35 +1648,6 @@ pub unsafe extern "C" fn rust_timer_queue_destroy(timer_queue: *mut TimerQueue) 
     unsafe { ptr::drop_in_place(timer_queue) };
 }
 
-/// C++ FFI entry point for `TimerQueue::PreemptReset()`.
-///
-/// # Safety
-///
-/// Same as [`TimerQueue::preempt_reset`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_preempt_reset(
-    timer_queue: &TimerQueue,
-    deadline: InstantMono,
-) {
-    // SAFETY: The caller upholds the requirements of `TimerQueue::preempt_reset`.
-    unsafe { timer_queue.preempt_reset(deadline) }
-}
-
-/// C++ FFI entry point for `TimerQueue::PreemptArmed()`.
-///
-/// # Safety
-///
-/// Same as [`TimerQueue::preempt_armed`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_preempt_armed(timer_queue: &TimerQueue) -> bool {
-    // SAFETY: The caller upholds the requirements of `TimerQueue::preempt_armed`.
-    unsafe { timer_queue.preempt_armed() }
-}
-
 /// C++ FFI entry point for `TimerQueue::TransitionOffCpu()`.
 ///
 /// # Safety
@@ -1693,38 +1662,6 @@ pub unsafe extern "C" fn rust_timer_queue_transition_off_cpu(
 ) {
     // SAFETY: The caller upholds the requirements of `TimerQueue::transition_off_cpu`.
     unsafe { timer_queue.transition_off_cpu(source) }
-}
-
-/// C++ FFI entry point for `TimerQueue::PrintTimerQueues()`.
-///
-/// # Safety
-///
-/// If `len > 0`, `buf` must be non-null and valid for writes of `len` bytes.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_print_timer_queues(buf: *mut c_char, len: usize) {
-    let buf: &mut [u8] = if len == 0 {
-        &mut []
-    } else {
-        // SAFETY: `len > 0`, so the caller guarantees that `buf` is non-null and valid for writes
-        // of `len` bytes.
-        unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), len) }
-    };
-    TimerQueue::print_timer_queues(buf);
-}
-
-/// C++ FFI entry point for `TimerQueue::UpdatePlatformTimer()`.
-///
-/// # Safety
-///
-/// Same as [`TimerQueue::update_platform_timer`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_update_platform_timer(timer_queue: &TimerQueue) {
-    // SAFETY: The caller upholds the requirements of `TimerQueue::update_platform_timer`.
-    unsafe { timer_queue.update_platform_timer() }
 }
 
 /// # Safety
