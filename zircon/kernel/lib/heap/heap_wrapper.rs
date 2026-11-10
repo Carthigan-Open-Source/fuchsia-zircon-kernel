@@ -560,7 +560,7 @@ pub(crate) fn profile_track_alloc(size: usize) -> u32 {
         current_get_backtrace(&mut bt);
         lock!(let mut guard = StatLock::get().lock());
         let alloc_map = ALLOC_MAP.get(guard.token_mut());
-        let (counters, handle) = alloc_map.try_get(bt.as_slice());
+        let (counters, handle) = alloc_map.try_get(bt.data());
         if let Some(counters) = counters {
             counters.allocate(size as u64);
             return handle as u32;

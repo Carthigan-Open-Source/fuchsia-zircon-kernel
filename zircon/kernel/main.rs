@@ -56,7 +56,7 @@ pub mod hypervisor;
 #[path = "kernel/mod.rs"]
 pub mod kernel;
 
-#[path = "lib/backtrace/backtrace.rs"]
+#[path = "lib/backtrace/src/mod.rs"]
 pub mod backtrace;
 
 #[path = "lib/cbuf/src/mod.rs"]

@@ -12,21 +12,27 @@ static_library("backtrace") {
 
   complete_static_lib = true
 
-  sources = [ "backtrace.cc" ]
+  sources = [ "backtrace_ffi.cc" ]
   deps = [
+    ":backtrace-rs",
     "//zircon/kernel/lib/object-constants:headers",
-    "//zircon/kernel/phys/handoff",
   ]
 }
 
 kernel_rust_mod("backtrace-rs") {
-  sources = [ "backtrace.rs" ]
+  sources = [
+    "src/backtrace_ffi.rs",
+    "src/mod.rs",
+    "src/tests.rs",
+  ]
   deps = [
-    ":backtrace",
     "//src/lib/zr",
+
+    # Provides crate `libc`, for libc::stdio::{FILE, fprintf, stdout}.
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/object-constants:object-constants-rs",
   ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
 library_headers("headers") {
