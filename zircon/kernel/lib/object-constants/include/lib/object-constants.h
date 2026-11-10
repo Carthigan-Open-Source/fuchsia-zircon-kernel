@@ -112,10 +112,6 @@ constexpr size_t kLogDispatcherStateSize = 112;
 constexpr size_t kLogDispatcherStateAlign = 8;
 constexpr size_t kLogDispatcherStateOffset = 48;
 
-// Size and alignment for DlogReaderStorage (DlogReader).
-constexpr size_t kDlogReaderStorageSize = 48;
-constexpr size_t kDlogReaderStorageAlign = 8;
-
 // Size, alignment, and offset for PagerDispatcherState.
 constexpr size_t kPagerDispatcherStateSize = 120 + (2 * kLockClassIdSize);
 constexpr size_t kPagerDispatcherStateAlign = 8;

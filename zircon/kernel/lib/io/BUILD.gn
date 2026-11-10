@@ -6,7 +6,9 @@
 
 import("//build/cpp/library_headers.gni")
 
-static_library("io") {
+# source_set so gStdout and cpp_serial_write are always linked into the kernel
+# even when lk_debug_level = 0.
+source_set("io") {
   public_deps = [ ":headers" ]
 
   sources = [ "console.cc" ]

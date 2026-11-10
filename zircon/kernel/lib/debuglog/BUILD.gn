@@ -4,8 +4,6 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/config/current_target_tuple.gni")
-import("//build/config/sysroot.gni")
 import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
@@ -20,23 +18,11 @@ library_headers("headers") {
 source_set("debuglog") {
   public_deps = [ ":headers" ]
 
-  sources = [
-    "debuglog.cc",
-    "debuglog_ffi.cc",
-  ]
+  sources = [ "debuglog_ffi.cc" ]
   deps = [
     ":debuglog-rs",
-    "//sdk/lib/fit",
-    "//src/lib/lazy_init",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/crashlog",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/io",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/object-constants:headers",
-    "//zircon/kernel/lib/persistent-debuglog",
     "//zircon/kernel/phys/handoff",
-    "//zircon/kernel/vm:headers",
   ]
 }
 
@@ -44,16 +30,8 @@ group("tests") {
   testonly = true
 }
 
-source_set("kernel-tests") {
+group("kernel-tests") {
   testonly = true
-
-  sources = [ "debuglog_tests.cc" ]
-
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zircon-internal",
-  ]
 }
 
 group("phys-tests") {
@@ -87,15 +65,27 @@ kernel_bindgen_crate("debuglog-types") {
 }
 
 kernel_rust_mod("debuglog-rs") {
-  output_name = "debuglog_rs"
-  source_root = "debuglog.rs"
   sources = [ "debuglog.rs" ]
   deps = [
     ":debuglog-types",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
-    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/init:init_rust",
+
+    # Needed for cpp_serial_write.
+    "//zircon/kernel/lib/io",
+    "//zircon/kernel/lib/libc:rust",
+    "//zircon/system/ulib/fbl/rust:fbl",
+  ]
+  test_deps = [
+    "//src/lib/kalloc",
+    "//zircon/kernel/lib/unittest:unittest-rs",
   ]
 }

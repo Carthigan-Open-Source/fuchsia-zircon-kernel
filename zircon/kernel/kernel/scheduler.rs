@@ -14664,10 +14664,10 @@ impl Scheduler {
     /// Interrupts must be disabled and `queue_lock_` must not be held.
     unsafe fn dump_to(&self, output_target: &mut libc::stdio::FILE, queue_state_only: bool) {
         // We're about to acquire the `queue_lock` and write some things.
-        // Depending on the output target, writing may end up calling `DLog::Write`,
+        // Depending on the output target, writing may end up calling `DLog::write`,
         // which may call `Event::Signal`, which may re-enter the Scheduler. If that
         // happens while we're holding the `queue_lock` that would be bad.
-        // `DLog::Write` has a hack that allows it to defer the Signal operation when
+        // `DLog::write` has a hack that allows it to defer the Signal operation when
         // there's an active chain lock transaction. So even though we don't *need* a
         // chain lock transaction, we establish one anyway in order to leverage the
         // deferred Signal behavior and avoid a re-entrancy issue.
