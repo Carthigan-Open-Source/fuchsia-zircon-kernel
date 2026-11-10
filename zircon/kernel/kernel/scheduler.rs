@@ -12,7 +12,7 @@ use super::scheduler_state::{
     HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
 };
 use super::stats::CpuStats;
-use super::thread::{Thread, ThreadName};
+use super::thread::{Thread, ThreadName, ThreadPtr};
 use super::types::{
     AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
     cpu_num_to_mask, remove_cpu_from_mask,
@@ -21,9 +21,8 @@ use super::wait_queue::WaitQueueBase;
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
     Action, AllowFinalized, ChainLock, ChainLockGuard, ChainLockProof, ChainLockTransaction,
-    ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard,
-    RecordBackoff, SavedState, TransactionResult, assert_transaction_active, clt_tag,
-    single_chain_lock_guard,
+    ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, RecordBackoff,
+    SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
 use crate::ktrace_rs;
 use crate::platform_rs::timer::InstantMono;
@@ -14888,71 +14887,48 @@ pub unsafe fn block(
 /// Finishes unblocking `thread`, placing it into a compatible scheduler's run queue, releasing
 /// its lock, and rescheduling if needed/permitted.
 ///
+/// Takes `thread` by raw pointer so that no reference to it need be live across the release of its
+/// lock, after which a woken thread may exit and be freed by another CPU before this call
+/// returns.
+///
 /// # Safety
 ///
 /// The caller must ensure that:
-/// - `thread.owner()` is a blocked thread that has been dequeued from its wait queue and is
-///   ready to be placed into a scheduler run queue.
-/// - The active transaction is finalized.
+/// - `thread` points to a live, non-idle `Thread` whose lock is held by the active, finalized
+///   transaction, with no `&mut Thread`, guard, or proof for it live, and no `&Thread` live unless
+///   the caller otherwise keeps the thread alive; this call takes over releasing `thread`'s lock.
+/// - The thread is not running and is in no run queue or wait queue (an initial or suspended
+///   thread, or a blocked thread that has been dequeued from its wait queue).
+/// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
+///   alive.
+/// - Interrupts are disabled, and either local preemption is disabled (`!preempt_is_enabled()`) or
+///   `thread`'s lock is the sole `ChainLock` held by the active transaction.
 #[inline(always)]
-pub unsafe fn unblock(thread: OwnerGuard<'_, Thread>, clt_token: &ChainLockTransactionToken) {
+pub unsafe fn unblock(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
-    let thread = thread.into_unguarded();
-    // SAFETY: `thread.lock()` is held via the consumed `OwnerGuard` in the active transaction,
-    // and the caller guarantees `thread` is ready to be unblocked in the scheduler.
+    // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
+    // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
+    // transaction with no conflicting reference, guard, or proof live, and interrupts are
+    // disabled.
     unsafe {
         unblock_raw(thread.as_raw());
     }
 }
 
-/// Like [`unblock`], but takes the thread by raw pointer so that no reference to it is live
-/// across the release of its lock, after which a detached thread may exit and be freed by another
-/// CPU before this call returns.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `thread` points to a live, non-idle (`!Thread::is_idle_ptr(thread)`) `Thread` whose lock is
-///   held by the active, finalized transaction, with no guard or proof for that lock live; this
-///   call takes over releasing it.
-/// - No `&Thread`, `&SchedulerState`, or `&SchedulerQueueState` references to `thread` are live
-///   during this call (`unblock_raw` takes `&mut SchedulerState` / `&mut SchedulerQueueState`
-///   internally, and another CPU may free a detached `thread` once unlocked).
-/// - The thread is not running and is in no run queue or wait queue (an initial or suspended
-///   thread, or a blocked thread that has been dequeued from its wait queue).
-/// - The active transaction holds no other chain locks that would violate
-///   `Scheduler::reschedule_mask` after unlocking `thread`.
-/// - `thread` is not used after this call unless the caller otherwise keeps the thread alive.
-/// - Interrupts are disabled.
-#[inline(always)]
-pub unsafe fn unblock_ptr(
-    thread: core::ptr::NonNull<Thread>,
-    clt_token: &ChainLockTransactionToken,
-) {
-    assert_transaction_active(clt_token);
-    // SAFETY: Forwarded from the caller: `thread`'s lock is held by the active, finalized
-    // transaction, and `thread` is ready to be placed into a scheduler run queue.
-    unsafe {
-        unblock_raw(thread.as_ptr());
-    }
-}
-
-/// Like [`unblock`] (consumes the thread's guard, releasing its lock), but uses target CPU
-/// selection criteria that enable a "synchronous wake", if possible; local rescheduling is
-/// deferred rather than performed here.
+/// Like [`unblock`] (places `thread` into a scheduler's run queue and releases its lock), but
+/// uses target CPU selection criteria that enable a "synchronous wake", if possible; local
+/// rescheduling is deferred rather than performed here.
 ///
 /// # Safety
 ///
 /// As [`unblock`].
 #[inline(always)]
-pub unsafe fn unblock_synchronous(
-    thread: OwnerGuard<'_, Thread>,
-    clt_token: &ChainLockTransactionToken,
-) {
+pub unsafe fn unblock_synchronous(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
-    let thread = thread.into_unguarded();
-    // SAFETY: `thread.lock()` is held via the consumed `OwnerGuard` in the active transaction,
-    // and the caller guarantees `thread` is ready to be unblocked in the scheduler.
+    // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
+    // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
+    // transaction with no conflicting reference, guard, or proof live, and interrupts are
+    // disabled.
     unsafe {
         unblock_synchronous_raw(thread.as_raw());
     }
@@ -14971,6 +14947,7 @@ pub unsafe fn unblock_synchronous(
 ///   `mark_released` / `assert_acquired`), and is ready to be placed into a scheduler run queue
 ///   (passing ownership of releasing each thread's lock to the scheduler).
 /// - The active transaction is finalized.
+/// - Interrupts are disabled.
 #[inline]
 pub unsafe fn unblock_list(
     list: Pin<&mut ThreadUnblockList>,

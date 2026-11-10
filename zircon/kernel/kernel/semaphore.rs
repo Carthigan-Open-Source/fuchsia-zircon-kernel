@@ -195,7 +195,7 @@ impl Semaphore {
             // which counts as preemption being disabled for the duration of this transaction.
             let preempt_disabled = unsafe { PreemptDisabledToken::new() };
 
-            let thread_guard = {
+            let thread_ptr = {
                 // SAFETY: The caller guarantees `this` points to a valid `Semaphore` that stays
                 // live at least until `guard.release()` at the end of this block (or until a
                 // return from this block that wakes no waiter). Nothing reads it afterwards.
@@ -249,7 +249,9 @@ impl Semaphore {
                 // SAFETY: `num_in_queue != 0`, so `peek_front` returned a thread which is
                 // currently blocked in `sema.waitq`, and which cannot exit while `sema.waitq`'s
                 // lock (held by `guard`) or its own lock (held by `thread_guard` below, once
-                // acquired, until `thread_guard` is consumed by `scheduler::unblock*`) is held.
+                // acquired, until `scheduler::unblock*` releases it) is held. `thread` and
+                // `thread_guard` are scoped to this block so no `&Thread` remains live across
+                // `scheduler::unblock*`.
                 let thread: &Thread = unsafe { thread_ptr.as_ref() };
                 let Some(mut thread_guard) = OwnerGuard::acquire_or_backoff(thread, token) else {
                     return Action::Backoff.into();
@@ -326,7 +328,8 @@ impl Semaphore {
                 }
 
                 guard.release();
-                thread_guard
+                let _ = thread_guard.into_unguarded();
+                thread_ptr
             };
 
             ChainLockTransaction::finalize(token);
@@ -334,13 +337,17 @@ impl Semaphore {
                 // The new owner of the queue will unblock synchronously. This causes us to defer
                 // rescheduling until we block in `MessageWaiter::wait`
                 // (object/channel_dispatcher.rs).
-                // SAFETY: `thread` was dequeued from `waitq` and the active transaction is
-                // finalized.
-                unsafe { scheduler::unblock_synchronous(thread_guard, token) };
+                // SAFETY: `thread_ptr` is non-idle (it was blocked in `waitq`) and was dequeued
+                // from `waitq` with its lock held as the sole lock in the active, finalized
+                // transaction `token` and no conflicting reference, guard, or proof live;
+                // interrupts and local preemption are disabled by
+                // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION`; and `thread_ptr` is not
+                // dereferenced after this call.
+                unsafe { scheduler::unblock_synchronous(thread_ptr, token) };
             } else {
-                // SAFETY: `thread` was dequeued from `waitq` and the active transaction is
-                // finalized.
-                unsafe { scheduler::unblock(thread_guard, token) };
+                // SAFETY: Same preconditions as `unblock_synchronous` above; `scheduler::unblock`
+                // has the identical safety contract.
+                unsafe { scheduler::unblock(thread_ptr, token) };
             }
             DONE.into()
         };

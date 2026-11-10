@@ -571,21 +571,17 @@ impl Event {
                 ChainLockTransaction::finalize(token);
 
                 if queue_to_own.is_some() {
-                    let t = unblock_list
-                        .as_mut()
-                        .as_list()
-                        .pop_front()
-                        .expect("non-empty list has a front");
-                    // SAFETY: `t` was just dequeued with its lock held (so it is live).
-                    let t: &Thread = unsafe { t.as_ref() };
-                    // SAFETY: `t`'s lock is held by this transaction (checked by `adopt`) with no
-                    // guard or proof for it; `unblock_synchronous` releases it.
-                    let t_guard = unsafe { OwnerGuard::adopt(t, token) };
+                    let t = unblock_list.as_mut().pop_front().expect("non-empty list has a front");
                     // The new owner of the queue will unblock synchronously. This causes us to
                     // defer rescheduling until we block in ChannelDispatcher::MessageWaiter::Wait.
                     //
-                    // SAFETY: `t` was dequeued above with its `blocked_status` set.
-                    unsafe { scheduler::unblock_synchronous(t_guard, token) };
+                    // SAFETY: `t` is non-idle (it was blocked in `wait`) and was dequeued above
+                    // with its `blocked_status` set and its lock held by the active, finalized
+                    // transaction `token` with no conflicting reference, guard, or proof live;
+                    // interrupts and local preemption are disabled by
+                    // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION`; and `t` is not dereferenced
+                    // after this call.
+                    unsafe { scheduler::unblock_synchronous(t, token) };
                 }
 
                 // We have all of our locks now, time to proceed with the wake operations.

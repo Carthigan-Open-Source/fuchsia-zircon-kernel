@@ -1483,11 +1483,17 @@ impl TaskState {
     /// unfinalized transaction); on `false`, either `acquire_or_backoff` or `wake_all_locked`
     /// backed off without finalizing.
     ///
-    /// # Panics
+    /// # Safety
     ///
-    /// Debug-asserts (via `acquire_or_backoff` and `wake_all_locked`) that the active
-    /// transaction is not already finalized on entry.
-    pub fn try_wake_joiners(
+    /// The caller must ensure that:
+    /// - The active transaction is not already finalized on entry.
+    /// - Neither `self.retcode_wait_queue`'s lock nor any joiner thread's lock in
+    ///   `self.retcode_wait_queue` is currently held by the active transaction, no `&mut Thread`,
+    ///   [`OwnerGuard<'_, Thread>`], or [`ChainLockProof<'_, Thread>`] for any joiner thread in
+    ///   `self.retcode_wait_queue` is live across this call, and no `&Thread` for any joiner
+    ///   thread in `self.retcode_wait_queue` is live across this call unless the caller otherwise
+    ///   keeps that thread alive.
+    pub unsafe fn try_wake_joiners(
         &self,
         status: impl Into<Result<(), Status>>,
         clt_token: &ChainLockTransactionToken,
@@ -1501,7 +1507,9 @@ impl TaskState {
         };
 
         // Now, try to lock and wake all of our waiting threads.
-        let result = guard.proof().wake_all_locked(status, clt_token, preempt_disabled_token);
+        // SAFETY: Forwarded from the caller.
+        let result =
+            unsafe { guard.proof().wake_all_locked(status, clt_token, preempt_disabled_token) };
 
         // No matter what just happened, we need to drop the queue's lock.
         guard.release();
@@ -2983,11 +2991,11 @@ impl ThreadPtr {
     ///
     /// The caller must ensure that:
     ///
-    /// * The thread has not been joined or destroyed. If `self` is detached, it must still be in
-    ///   [`ThreadStateKind::Initial`] with nothing concurrently starting or freeing it before
-    ///   `resume` locks it (otherwise it could exit and be freed by `FreeDpc` before `resume`
-    ///   acquires its lock), and `self` must not be used after this call since it may exit and be
-    ///   freed by another CPU as soon as its lock is released.
+    /// * The thread is non-idle and has not been joined or destroyed. If `self` is detached, it
+    ///   must still be in [`ThreadStateKind::Initial`] with nothing concurrently starting or
+    ///   freeing it before `resume` locks it (otherwise it could exit and be freed by `FreeDpc`
+    ///   before `resume` acquires its lock), and `self` must not be used after this call since it
+    ///   may exit and be freed by another CPU as soon as its lock is released.
     /// * Either `num_spinlocks_held() == 0` or local preemption is disabled
     ///   (`!preempt_is_enabled()`).
     /// * The caller does not have an active `ChainLockTransaction`
@@ -3019,67 +3027,71 @@ impl ThreadPtr {
         // reschedule takes place, helping to avoid lock thrash as the target thread
         // becomes scheduled for the first time.
         let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<()> {
-            // SAFETY: The thread has not been joined or destroyed (the caller's contract). The
-            // reference is formed per attempt rather than captured, and is disarmed before
-            // releasing the thread's lock.
-            let this = unsafe { self.as_ref() };
-            let mut guard = OwnerGuard::new(this, token);
-            ChainLockTransaction::finalize(token);
+            let should_unblock = {
+                // SAFETY: The thread has not been joined or destroyed (the caller's contract). The
+                // reference is formed per attempt rather than captured, and ends with this block
+                // before releasing the thread's lock.
+                let this = unsafe { self.as_ref() };
+                let mut guard = OwnerGuard::new(this, token);
+                ChainLockTransaction::finalize(token);
 
-            if guard.proof().state() == ThreadStateKind::Death {
-                core::hint::cold_path();
-                // The thread is dead, resuming it is a no-op.
-                let _ = guard.into_unguarded();
-                // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above, so
-                // no guard, proof, or `&Thread` reference is live across the unlock.
-                unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
-                return DONE.into();
-            }
+                if guard.proof().state() == ThreadStateKind::Death {
+                    core::hint::cold_path();
+                    // The thread is dead, resuming it is a no-op.
+                    let _ = guard.into_unguarded();
+                    // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above,
+                    // so no guard, proof, or `&Thread` reference is live across the unlock.
+                    unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
+                    return DONE.into();
+                }
 
-            // Emit the thread metadata the first time the thread is resumed so that trace
-            // events written by this thread have the correct name and process association.
-            if guard.proof().state() == ThreadStateKind::Initial {
-                // Only called from the trace macro arguments below, which are evaluated only when
-                // the trace category is enabled.
-                let job_koid = || {
-                    // SAFETY: `self` is a live `Thread`, and its `user_thread_` reference (if
-                    // any) keeps the `ThreadDispatcher` alive for as long as the `Thread` is.
-                    match unsafe { self.user_thread_raw().as_ref() } {
-                        Some(user_thread) => user_thread.process().job().get_koid(),
-                        None => 0,
-                    }
-                };
-                crate::ktrace_rs::kernel_object!(
-                    "kernel:meta",
-                    this.tid(),
-                    ZX_OBJ_TYPE_THREAD,
-                    this.name().as_bytes(),
-                    "process" => crate::ktrace_rs::Koid(this.pid()),
-                    "job" => crate::ktrace_rs::Koid(job_koid()),
-                );
-            }
+                // Emit the thread metadata the first time the thread is resumed so that trace
+                // events written by this thread have the correct name and process association.
+                if guard.proof().state() == ThreadStateKind::Initial {
+                    // Only called from the trace macro arguments below, which are evaluated only
+                    // when the trace category is enabled.
+                    let job_koid = || {
+                        // SAFETY: `self` is a live `Thread`, and its `user_thread_` reference (if
+                        // any) keeps the `ThreadDispatcher` alive for as long as the `Thread` is.
+                        match unsafe { self.user_thread_raw().as_ref() } {
+                            Some(user_thread) => user_thread.process().job().get_koid(),
+                            None => 0,
+                        }
+                    };
+                    crate::ktrace_rs::kernel_object!(
+                        "kernel:meta",
+                        this.tid(),
+                        ZX_OBJ_TYPE_THREAD,
+                        this.name().as_bytes(),
+                        "process" => crate::ktrace_rs::Koid(this.pid()),
+                        "job" => crate::ktrace_rs::Koid(job_koid()),
+                    );
+                }
 
-            // Clear the suspend signal in case there is a pending suspend
-            this.clear_signals(THREAD_SIGNAL_SUSPEND);
-            let state = guard.proof().state();
-            if state == ThreadStateKind::Initial || state == ThreadStateKind::Suspended {
-                // Wake up the new thread, putting it in a run queue on a cpu.
-                //
+                // Clear the suspend signal in case there is a pending suspend
+                this.clear_signals(THREAD_SIGNAL_SUSPEND);
+                let state = guard.proof().state();
                 // Take over the lock from `guard` while it is still held, so that no `&Thread` is
-                // passed across its release: a detached thread may be freed as soon as its lock
-                // is released.
+                // passed across its release: a detached thread may be freed as soon as its lock is
+                // released.
                 let _ = guard.into_unguarded();
-                // SAFETY: `self.0` is the stored pointer to the live thread, whose lock the
-                // active transaction (finalized above) holds with no guard, proof, or reference to
-                // the thread or its scheduler state live (the guard was consumed above); an
-                // initial or suspended thread is non-idle, not running, and in no wait queue or
-                // run queue; the transaction holds no other chain locks; interrupts are disabled
-                // by `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`; and `self` is not used afterwards.
-                unsafe { scheduler::unblock_ptr(self.0, token) };
+                state == ThreadStateKind::Initial || state == ThreadStateKind::Suspended
+            };
+
+            if should_unblock {
+                // Wake up the new thread, putting it in a run queue on a cpu.
+                // SAFETY: `self` is the stored pointer to the live, non-idle thread, whose lock
+                // the active transaction (finalized above) holds as the sole lock with no
+                // conflicting reference, guard, or proof live (`this` and `guard` ended with the
+                // block above); an initial or suspended thread is not running and is in no wait
+                // queue or run queue; interrupts and local preemption are disabled by
+                // `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`; and `self` is not dereferenced
+                // afterwards.
+                unsafe { scheduler::unblock(self, token) };
             } else {
-                let _ = guard.into_unguarded();
-                // SAFETY: `self.as_raw()` is the locked thread and `guard` was consumed above, so
-                // no guard, proof, or `&Thread` reference is live across the unlock.
+                // SAFETY: `self.as_raw()` is the locked thread and `this` and `guard` ended with
+                // the block above, so no guard, proof, or `&Thread` reference is live across the
+                // unlock.
                 unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
             }
 
@@ -3144,7 +3156,11 @@ impl ThreadPtr {
             // detached and can no longer be joined).  If we fail, we need to drop our
             // locks and try again.  If we succeed, our transaction will be finalized
             // and we can finish updating all of our state.
-            if !this.task_state.try_wake_joiners(Err(Status::BAD_STATE), token, &preempt_disabled) {
+            // SAFETY: The transaction is not yet finalized and only `this`'s lock is held (a
+            // thread cannot be blocked in its own `retcode_wait_queue`).
+            if !unsafe {
+                this.task_state.try_wake_joiners(Err(Status::BAD_STATE), token, &preempt_disabled)
+            } {
                 return Action::Backoff.into();
             }
 
@@ -5305,7 +5321,8 @@ pub unsafe extern "C" fn rust_task_state_join(
 /// - A `ChainLockTransaction` must be active and not finalized on this CPU (`assert_active` is
 ///   debug-only; calling with no active transaction is UB in release).
 /// - Preemption must be disabled (`TA_REQ(preempt_disabled_token)`).
-/// - `task_state`'s queue lock must not already be held by this transaction.
+/// - Neither `task_state`'s queue lock nor any joiner thread's lock in `task_state` may already be
+///   held by this transaction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_task_state_try_wake_joiners(
     task_state: &TaskState,
@@ -5315,7 +5332,8 @@ pub unsafe extern "C" fn rust_task_state_try_wake_joiners(
     let token = unsafe { ChainLockTransaction::assert_active() };
     // SAFETY: Preemption is disabled by precondition (`TA_REQ(preempt_disabled_token)`).
     let preempt_disabled_token = unsafe { PreemptDisabledToken::new() };
-    task_state.try_wake_joiners(Status::ok(status), &token, &preempt_disabled_token)
+    // SAFETY: Forwarded from the caller.
+    unsafe { task_state.try_wake_joiners(Status::ok(status), &token, &preempt_disabled_token) }
 }
 
 /// The default trampoline used when running the Thread. This can be

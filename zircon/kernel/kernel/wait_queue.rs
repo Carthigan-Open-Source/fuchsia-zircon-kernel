@@ -12,7 +12,7 @@ use crate::kconcurrent::{
 };
 use crate::kernel::deadline::Deadline;
 use crate::kernel::owned_wait_queue::{
-    OWNED_MAGIC, OwnedWaitQueue, REMOVE_SINGLE_EDGE_OP, ThreadUnblockList,
+    OWNED_MAGIC, OwnedWaitQueue, PiChainNodeRef, REMOVE_SINGLE_EDGE_OP, ThreadUnblockList,
 };
 use crate::kernel::scheduler::{self, SchedDuration, WaitQueueInheritedSchedulerState};
 use crate::kernel::scheduler_state::ThreadStateKind;
@@ -1101,8 +1101,7 @@ impl WaitQueueBase {
     /// Removes a specific thread out of the wait queue it's blocked on, and deals with any PI side
     /// effects. Note: when calling this function:
     ///
-    /// 1) The thread `t` must be actively blocked in the `WaitQueue` instance indicated by
-    ///    `guard`.
+    /// 1) The thread `t` must be actively blocked in the `WaitQueue` instance indicated by `wq`.
     /// 2) In addition to `t`'s lock, all of the `ChainLock`s downstream of `t` (starting from `t`
     ///    and ending at the target of `t`'s PI graph) must be held. Note that we are only able to
     ///    statically assert the first two of these locks; `t`'s lock, and the lock of the wait
@@ -1110,22 +1109,31 @@ impl WaitQueueBase {
     /// 3) During the call to `unblock_thread`, all of the locks identified in #2 (above) will be
     ///    released.
     ///
+    /// Takes `wq` and `t` by raw pointer so that no reference to either is live across the release
+    /// of their locks, after which `t` may resume on another CPU and destroy `wq` (e.g. a
+    /// stack-pinned `Event`) or exit and free `t` before this call returns.
+    ///
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - `t_guard.owner()` is actively blocked in `guard.owner()`.
-    /// - The active transaction is finalized, and all `ChainLock`s downstream of
-    ///   `t_guard.owner()` in its PI graph (in addition to `guard.owner().lock()` and
-    ///   `t_guard.owner().lock()`, which are consumed via `guard` and `t_guard`) are held by the
-    ///   active transaction and are not unlocked again by the caller after this call releases
-    ///   them.
-    /// - If `guard.owner().magic() == OWNED_MAGIC`, `guard.owner()` is the base subobject of a
-    ///   live [`OwnedWaitQueue`](crate::kernel::owned_wait_queue::OwnedWaitQueue) with provenance
-    ///   over the full `OwnedWaitQueue`.
+    /// - `wq` points to a live `WaitQueueBase` and `t` points to a live, non-idle `Thread`
+    ///   actively blocked in `wq`, with both `wq`'s lock and `t`'s lock held by the active
+    ///   transaction; no `&mut WaitQueueBase`, `&mut OwnedWaitQueue`, `&mut Thread`, guard, or
+    ///   proof for `wq`, `t`, or any node in `t`'s downstream PI chain is live, and no
+    ///   `&WaitQueueBase`, `&OwnedWaitQueue`, or `&Thread` for `wq` or `t` is live unless the
+    ///   caller otherwise keeps that object alive across this call.
+    /// - The active transaction is finalized, interrupts are disabled, and all `ChainLock`s
+    ///   downstream of `t` in its PI graph (in addition to `wq`'s lock and `t`'s lock) are held by
+    ///   the active transaction; this call takes over releasing them.
+    /// - Neither `wq` nor `t` is dereferenced after this call unless the caller otherwise keeps
+    ///   that object alive.
+    /// - If `wq`'s magic is `OWNED_MAGIC`, `wq` is the `base` subobject of a live
+    ///   [`OwnedWaitQueue`](crate::kernel::owned_wait_queue::OwnedWaitQueue) and carries
+    ///   provenance over the enclosing `OwnedWaitQueue`.
     #[inline(always)]
     pub unsafe fn unblock_thread(
-        mut guard: OwnerGuard<'_, Self>,
-        mut t_guard: OwnerGuard<'_, Thread>,
+        wq: NonNull<Self>,
+        t: ThreadPtr,
         wait_queue_error: impl Into<Result<(), Status>>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -1133,8 +1141,18 @@ impl WaitQueueBase {
         assert_transaction_active(clt_token);
         preempt_disabled_token.assert_held();
         {
-            let mut wq_proof = guard.proof();
-            let mut t_proof = t_guard.proof();
+            // SAFETY: The caller guarantees `wq` and `t` point to a live `WaitQueueBase` and
+            // `Thread`. `wq_ref`, `t_ref`, `wq_proof`, and `t_proof` are scoped to this block so
+            // no reference to `wq` or `t` remains live across the lock releases below.
+            let wq_ref: &Self = unsafe { wq.as_ref() };
+            let t_ref: &Thread = unsafe { t.as_ref() };
+            wq_ref.lock().assert_held(clt_token);
+            t_ref.lock().assert_held(clt_token);
+            // SAFETY: The caller guarantees `wq_ref.lock()` and `t_ref.lock()` are held by the
+            // active transaction with no other guard or proof live (verified in debug builds
+            // above), and remain held for the lifetime of `wq_proof` and `t_proof`.
+            let mut wq_proof = unsafe { ChainLockProof::assume_held_unchecked(wq_ref) };
+            let mut t_proof = unsafe { ChainLockProof::assume_held_unchecked(t_ref) };
             wq_proof.owner().debug_assert_magic_check();
             t_proof.owner().assert_canary();
 
@@ -1153,11 +1171,13 @@ impl WaitQueueBase {
                 wq_proof.dequeue(&mut t_proof, wait_queue_error);
             }
 
-            // SAFETY: The caller guarantees that if `wq_proof.owner().magic() == OWNED_MAGIC`,
-            // `wq_proof.owner()` is the base subobject of a live `OwnedWaitQueue` with provenance
-            // over the full `OwnedWaitQueue`.
-            if let Some(owq) = unsafe { OwnedWaitQueue::downcast_to_owq(Some(wq_proof.owner())) } {
-                let mut owq_proof = wq_proof.retag(owq);
+            // SAFETY: `wq` points to a live `WaitQueueBase`, and the caller guarantees that if its
+            // magic is `OWNED_MAGIC`, `wq` is the `base` subobject of a live `OwnedWaitQueue` and
+            // carries provenance over the enclosing `OwnedWaitQueue`.
+            if let Some(owq) = unsafe { OwnedWaitQueue::downcast_ptr(wq) } {
+                // SAFETY: `owq` points to the live `OwnedWaitQueue` enclosing `wq`, whose lock is
+                // held for the duration of this block.
+                let mut owq_proof = wq_proof.retag(unsafe { owq.as_ref() });
                 // Get the effective profile of the owned wait queue before propagation,
                 // which will recompute the effective profile of the queue. This is
                 // necessary for the scheduler PI logic to determine how the wait queue's
@@ -1183,27 +1203,31 @@ impl WaitQueueBase {
             }
         }
 
-        let wait_queue = guard.into_unguarded();
-
         // Now that any required propagation is complete, we can release all of the PI
         // chain locks starting from this wait queue.
-        // SAFETY: `wait_queue`'s lock and all downstream PI chain locks are held by the active
-        // transaction and will not be unlocked again by the caller, and the caller guarantees that
-        // `wait_queue` carries provenance over the enclosing `OwnedWaitQueue` if its magic is
-        // `OWNED_MAGIC`.
+        // SAFETY: `wq` is live while its lock is held, `wq`'s lock and all downstream PI chain
+        // locks are held by the active transaction with no proofs or guards live, and the caller
+        // guarantees that `wq` carries provenance over the enclosing `OwnedWaitQueue` if its magic
+        // is `OWNED_MAGIC`.
         unsafe {
-            OwnedWaitQueue::unlock_pi_chain_common(wait_queue, core::ptr::null(), clt_token);
+            OwnedWaitQueue::unlock_pi_chain_from_node(
+                PiChainNodeRef::WaitQueue(wq),
+                core::ptr::null(),
+                clt_token,
+            );
         }
 
         // The PI consequences of the unblock (if any) have been applied, and all of
         // the (previously) downstream PI chain has been unlocked. Go ahead and
         // unblock the thread in the scheduler, which will drop the unblocking thread's
         // lock for us.
-        // SAFETY: `t_guard.owner()` is blocked and ready to be unblocked, its lock is held and
-        // consumed via `t_guard`, and the active transaction and preemption-disabled states are
-        // verified.
+        // SAFETY: `t` is non-idle (caller precondition) and was dequeued above with its lock held
+        // by the active, finalized transaction `clt_token` and no conflicting reference, guard, or
+        // proof live; interrupts are disabled (caller precondition) and local preemption is
+        // disabled by `preempt_disabled_token`; and `t` is not dereferenced after this call
+        // (unless independently kept alive by the caller).
         unsafe {
-            scheduler::unblock(t_guard, clt_token);
+            scheduler::unblock(t, clt_token);
         }
         Ok(())
     }
@@ -1284,14 +1308,21 @@ impl WaitQueueBase {
     /// # Safety
     ///
     /// The caller must ensure that `timer` points to a valid [`Timer`] in an active timer
-    /// callback context, `arg` points to the valid, live [`Thread`] associated with the wait
-    /// timeout, and no `ChainLockTransaction` is currently active on the current CPU.
+    /// callback context, `arg` is non-null and points to the valid, live [`Thread`] associated
+    /// with the wait timeout (which remains live until either `timer.trylock_or_cancel` observes
+    /// cancellation or `unblock_thread` releases `arg`'s lock), and no `ChainLockTransaction` is
+    /// currently active on the current CPU.
     pub unsafe fn timeout_handler(timer: *mut Timer, _now: InstantMono, arg: *mut c_void) {
         debug_assert!(!timer.is_null());
         debug_assert!(!arg.is_null());
-        // SAFETY: The caller guarantees `arg` points to a valid, live `Thread`.
-        let thread: &Thread = unsafe { &*arg.cast::<Thread>() };
-        thread.assert_canary();
+        // SAFETY: The caller guarantees `arg` is a valid, non-null (`unwrap_unchecked`) pointer to
+        // a live `Thread` (`ThreadPtr::from_raw`).
+        let thread_ptr = unsafe { ThreadPtr::from_raw(arg.cast::<Thread>()).unwrap_unchecked() };
+        // SAFETY: The caller guarantees `arg` points to a valid, live `Thread` that remains live
+        // until `trylock_or_cancel` or `unblock_thread` below. `assert_canary_ptr` projects only
+        // the `canary` field without forming a whole-struct `&Thread` while the thread is
+        // unlocked.
+        unsafe { Thread::assert_canary_ptr(thread_ptr.as_raw()) };
 
         // In order to wake the thread with a TIMED_OUT error, we need to hold the
         // entire PI chain starting from the thread, and ending at the target of the
@@ -1330,16 +1361,22 @@ impl WaitQueueBase {
             // SAFETY: `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION` disables preemption for the duration
             // of this transaction.
             let preempt_disabled = unsafe { PreemptDisabledToken::new() };
-            // SAFETY: `try_lock_or_cancel` calls `Timer::trylock_or_cancel(lock)` and returns
-            // `true` iff `lock` was acquired for the active transaction.
-            let Some(mut thread_guard) =
-                (unsafe { OwnerGuard::try_acquire_with(thread, token, try_lock_or_cancel) })
-            else {
-                return DONE.into();
-            };
-
             let wq_ptr = {
-                let t_proof = thread_guard.proof();
+                // SAFETY: The caller guarantees `arg` points to a valid, live `Thread` associated
+                // with `timer`; the thread cannot exit until either `try_lock_or_cancel` sees the
+                // timer was canceled or `unblock_thread` releases the thread's lock below.
+                // `thread` and `thread_guard` are scoped to this block so no `&Thread` remains
+                // live across `unblock_thread`.
+                let thread: &Thread = unsafe { thread_ptr.as_ref() };
+                // SAFETY: `try_lock_or_cancel` calls `Timer::trylock_or_cancel(lock)` and returns
+                // `true` iff `lock` was acquired for the active transaction.
+                let Some(mut thread_guard) =
+                    (unsafe { OwnerGuard::try_acquire_with(thread, token, try_lock_or_cancel) })
+                else {
+                    return DONE.into();
+                };
+
+                let mut t_proof = thread_guard.proof();
                 let Some(wq_ptr) = t_proof.wait_queue_state().blocking_wait_queue(t_proof.token())
                 else {
                     debug_assert!(t_proof.state() == ThreadStateKind::Ready);
@@ -1350,14 +1387,7 @@ impl WaitQueueBase {
                     t_proof.state() == ThreadStateKind::Blocked
                         || t_proof.state() == ThreadStateKind::BlockedReadLock
                 );
-                wq_ptr
-            };
 
-            // SAFETY: While `thread` is blocked on `wq_ptr` and `thread`'s lock is held, `wq_ptr`
-            // points to a valid, live `WaitQueueBase`.
-            let wq: &WaitQueueBase = unsafe { wq_ptr.as_ref() };
-            {
-                let mut t_proof = thread_guard.proof();
                 // SAFETY: The transaction is not yet finalized and no downstream locks in
                 // `thread`'s PI chain are held yet; if `Ok` is returned, `unblock_thread` below
                 // unlocks all downstream locks in the PI chain.
@@ -1367,20 +1397,26 @@ impl WaitQueueBase {
                     thread_guard.release();
                     return Action::Backoff.into();
                 }
-            }
-            wq.get_lock().assert_acquired(token);
-            // SAFETY: `lock_pi_chain_from_thread` succeeded and acquired `wq.lock()` (verified by
-            // `assert_acquired` above), and `wq_guard` takes ownership of releasing `wq.lock()`.
-            let wq_guard = unsafe { OwnerGuard::adopt(wq, token) };
+                // SAFETY: `lock_pi_chain_from_thread` succeeded and acquired `wq_ptr`'s lock, so
+                // `wq_ptr` points to a valid, live `WaitQueueBase`.
+                unsafe { wq_ptr.as_ref() }.get_lock().assert_acquired(token);
+                let _ = thread_guard.into_unguarded();
+                wq_ptr
+            };
 
             ChainLockTransaction::finalize(token);
-            // SAFETY: `thread` is blocked in `wq`, the transaction is finalized with `thread` and
-            // its entire downstream PI chain locked, and if `wq` is an `OwnedWaitQueue`, `wq_ptr`
-            // was stored from the `OwnedWaitQueue`'s base subobject.
+            // SAFETY: `thread_ptr` is a live, non-idle thread blocked in `wq_ptr`, the transaction
+            // is finalized with `thread_ptr` and its entire downstream PI chain (including
+            // `wq_ptr`) locked, no conflicting reference, guard, or proof for `wq_ptr`,
+            // `thread_ptr`, or any downstream node is live, interrupts are disabled by
+            // `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`, neither `wq_ptr` nor `thread_ptr` is
+            // dereferenced after this call, and if `wq_ptr` is an `OwnedWaitQueue`, it carries
+            // provenance over the enclosing `OwnedWaitQueue` (`blocking_wait_queue` safety
+            // invariant).
             let _ = unsafe {
                 Self::unblock_thread(
-                    wq_guard,
-                    thread_guard,
+                    wq_ptr,
+                    thread_ptr,
                     Err(Status::TIMED_OUT),
                     token,
                     &preempt_disabled,
@@ -1524,8 +1560,19 @@ impl ChainLockProof<'_, WaitQueue> {
     /// Either way, unlike the non-locked versions of these routines, the wait queue's lock is held
     /// for the duration of the operation, instead of being released as soon as possible (during
     /// the call to [`scheduler::unblock`]).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - The active [`ChainLockTransaction`](crate::kconcurrent::ChainLockTransaction) has not yet
+    ///   been finalized.
+    /// - No waiter thread in `self.owner()` has its lock held by the active transaction, no
+    ///   `&mut Thread`, [`OwnerGuard<'_, Thread>`], or [`ChainLockProof<'_, Thread>`] for any
+    ///   waiter in `self.owner()` is live across this call, and no `&Thread` for any waiter in
+    ///   `self.owner()` is live across this call unless the caller otherwise keeps that thread
+    ///   alive.
     #[inline]
-    pub fn wake_one_locked(
+    pub unsafe fn wake_one_locked(
         &mut self,
         wait_queue_error: impl Into<Result<(), Status>>,
         clt_token: &ChainLockTransactionToken,
@@ -1544,31 +1591,39 @@ impl ChainLockProof<'_, WaitQueue> {
 
         // Check to see if there is a thread we want to wake.
         if let Some(t_ptr) = self.peek_front() {
-            // SAFETY: `t_ptr` is currently blocked in `self.owner()` and cannot exit while
-            // `self.owner().lock()` is held.
-            let t: &Thread = unsafe { t_ptr.as_ref() };
-            // There is!  Try to lock it so we can actually wake it up.  If we can't, we
-            // will need to unwind to allow the caller to release our lock before trying
-            // again.
-            let mut t_guard = OwnerGuard::acquire_or_backoff(t, clt_token)?;
+            {
+                // SAFETY: `t_ptr` is currently blocked in `self.owner()` and cannot exit while
+                // `self.owner().lock()` is held, and no `&mut Thread` for it is live (per the
+                // caller). `t` and `t_guard` are scoped to this block so no `&Thread` from here
+                // remains live across `scheduler::unblock` below.
+                let t: &Thread = unsafe { t_ptr.as_ref() };
+                // There is!  Try to lock it so we can actually wake it up.  If we can't, we
+                // will need to unwind to allow the caller to release our lock before trying
+                // again.
+                let mut t_guard = OwnerGuard::acquire_or_backoff(t, clt_token)?;
 
-            // We now have all of the locks we need for the wake operation to proceed.
-            // Make sure we mark the active `ChainLockTransaction` as finalized.
-            ChainLockTransaction::finalize(clt_token);
+                // We now have all of the locks we need for the wake operation to proceed.
+                // Make sure we mark the active `ChainLockTransaction` as finalized.
+                ChainLockTransaction::finalize(clt_token);
 
-            // Remove the thread from the queue and unblock it.  We cannot drop the
-            // queue lock yet, our caller needs us to hold onto it.  The scheduler will
-            // take care of dropping the thread's lock for us after it has found a CPU
-            // for the thread and added it to the proper scheduler.
-            // SAFETY: `t` was obtained from `self.peek_front()`, so it is currently blocked in
-            // `self.owner()`, and both locks are held.
-            unsafe {
-                self.as_base().dequeue(&mut t_guard.proof(), wait_queue_error);
+                // Remove the thread from the queue and unblock it.  We cannot drop the
+                // queue lock yet, our caller needs us to hold onto it.  The scheduler will
+                // take care of dropping the thread's lock for us after it has found a CPU
+                // for the thread and added it to the proper scheduler.
+                // SAFETY: `t` was obtained from `self.peek_front()`, so it is currently blocked in
+                // `self.owner()`, and both locks are held.
+                unsafe {
+                    self.as_base().dequeue(&mut t_guard.proof(), wait_queue_error);
+                }
+                let _ = t_guard.into_unguarded();
             }
-            // SAFETY: `t` was dequeued from `self.owner()` and the active transaction is
-            // finalized.
+            // SAFETY: `t_ptr` is non-idle (it was blocked in `self.owner()`) and was dequeued from
+            // `self.owner()` with its lock held by the active, finalized transaction `clt_token`
+            // and no conflicting reference, guard, or proof live (per the caller); interrupts are
+            // disabled by the active transaction `clt_token` and local preemption is disabled by
+            // `preempt_disabled_token`; and `t_ptr` is not dereferenced after this call.
             unsafe {
-                scheduler::unblock(t_guard, clt_token);
+                scheduler::unblock(t_ptr, clt_token);
             }
             return Some(true);
         }
@@ -1600,8 +1655,19 @@ impl ChainLockProof<'_, WaitQueue> {
     /// Either way, unlike the non-locked versions of these routines, the wait queue's lock is held
     /// for the duration of the operation, instead of being released as soon as possible (during
     /// the call to [`scheduler::unblock_list`]).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - The active [`ChainLockTransaction`](crate::kconcurrent::ChainLockTransaction) has not yet
+    ///   been finalized.
+    /// - No waiter thread in `self.owner()` has its lock held by the active transaction, no
+    ///   `&mut Thread`, [`OwnerGuard<'_, Thread>`], or [`ChainLockProof<'_, Thread>`] for any
+    ///   waiter in `self.owner()` is live across this call, and no `&Thread` for any waiter in
+    ///   `self.owner()` is live across this call unless the caller otherwise keeps that thread
+    ///   alive.
     #[inline]
-    pub fn wake_all_locked(
+    pub unsafe fn wake_all_locked(
         &mut self,
         wait_queue_error: impl Into<Result<(), Status>>,
         clt_token: &ChainLockTransactionToken,
@@ -2379,20 +2445,24 @@ impl WaitQueue {
             // lock.  Be prepared to drop all locks and retry the operation if we
             // fail.
             if let Some(t_ptr) = guard.proof().peek_front() {
-                // SAFETY: `t_ptr` is currently blocked in `self` and cannot exit while
-                // `self.lock()` is held.
-                let t: &Thread = unsafe { t_ptr.as_ref() };
-                let Some(mut t_guard) = OwnerGuard::acquire_or_backoff(t, token) else {
-                    return Action::Backoff.into();
-                };
-                ChainLockTransaction::finalize(token);
+                {
+                    // SAFETY: `t_ptr` is currently blocked in `self` and cannot exit while
+                    // `self.lock()` is held. `t` and `t_guard` are scoped to this block so no
+                    // `&Thread` remains live across `scheduler::unblock` below.
+                    let t: &Thread = unsafe { t_ptr.as_ref() };
+                    let Some(mut t_guard) = OwnerGuard::acquire_or_backoff(t, token) else {
+                        return Action::Backoff.into();
+                    };
+                    ChainLockTransaction::finalize(token);
 
-                // Remove the thread from the queue and drop the queue lock.  We no longer
-                // need to hold it once the thread has been removed.
-                // SAFETY: `t` was obtained from `guard.proof().peek_front()`, so it is currently
-                // blocked in `self`, and both locks are held.
-                unsafe {
-                    guard.proof().as_base().dequeue(&mut t_guard.proof(), wait_queue_error);
+                    // Remove the thread from the queue and drop the queue lock.  We no longer
+                    // need to hold it once the thread has been removed.
+                    // SAFETY: `t` was obtained from `guard.proof().peek_front()`, so it is
+                    // currently blocked in `self`, and both locks are held.
+                    unsafe {
+                        guard.proof().as_base().dequeue(&mut t_guard.proof(), wait_queue_error);
+                    }
+                    let _ = t_guard.into_unguarded();
                 }
                 guard.release();
 
@@ -2400,9 +2470,13 @@ impl WaitQueue {
                 // need to continue to hold the thread's lock while we do this, the
                 // scheduler will drop the lock for us once it has found a CPU for the
                 // thread and added it to the proper scheduler instance.
-                // SAFETY: `t` was dequeued from `self` and the active transaction is finalized.
+                // SAFETY: `t_ptr` is non-idle (it was blocked in `self`) and was dequeued from
+                // `self` with its lock held as the sole lock in the active, finalized transaction
+                // `token` and no conflicting reference, guard, or proof live; interrupts and local
+                // preemption are disabled by `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`; and `t_ptr` is
+                // not dereferenced after this call.
                 unsafe {
-                    scheduler::unblock(t_guard, token);
+                    scheduler::unblock(t_ptr, token);
                 }
                 return TransactionResult::Value(true);
             }
@@ -2633,7 +2707,9 @@ pub unsafe extern "C" fn rust_wait_queue_base_count(
 /// # Safety
 ///
 /// The caller must ensure that:
-/// - `wait_queue` and `t` are valid non-null pointers to a live [`WaitQueueBase`] and [`Thread`].
+/// - `wait_queue` and `t` are valid non-null pointers to a live [`WaitQueueBase`] and [`Thread`];
+///   if `wait_queue` has `magic == OWNED_MAGIC`, it must carry provenance over the enclosing
+///   [`OwnedWaitQueue`].
 /// - An active [`ChainLockTransaction`] is finalized on the current CPU with preemption disabled.
 /// - Both `wait_queue`'s lock and `t`'s lock (as well as any downstream `ChainLock`s in `t`'s PI
 ///   graph) are held by the active transaction, and ownership of releasing them is transferred to
@@ -2649,25 +2725,25 @@ pub unsafe extern "C" fn rust_wait_queue_base_unblock_thread(
 ) -> zx_status_t {
     debug_assert!(!wait_queue.is_null());
     debug_assert!(!t.is_null());
-    // SAFETY: The caller guarantees `wait_queue` and `t` are valid pointers to a live
-    // `WaitQueueBase` and `Thread`, an active `ChainLockTransaction` is finalized with preemption
-    // disabled, and both `wait_queue`'s lock and `t`'s lock (plus any downstream PI chain locks)
-    // are held and transferred to this function to release.
-    unsafe {
-        let wq: &WaitQueueBase = &*wait_queue.cast::<WaitQueueBase>();
-        let thread: &Thread = &*t.cast::<Thread>();
-        let token = ChainLockTransaction::mark_active();
-        let preempt_disabled = PreemptDisabledToken::new();
-        let wq_guard = OwnerGuard::adopt(wq, &token);
-        let t_guard = OwnerGuard::adopt(thread, &token);
-        Status::result_into_raw(WaitQueueBase::unblock_thread(
-            wq_guard,
-            t_guard,
+    // SAFETY: The caller guarantees `wait_queue` is non-null.
+    let wq = unsafe { NonNull::new_unchecked(wait_queue.cast::<WaitQueueBase>()) };
+    // SAFETY: The caller guarantees `t` is a valid non-null pointer to a live `Thread`.
+    let t = unsafe { ThreadPtr::from_raw(t.cast::<Thread>()).unwrap_unchecked() };
+    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
+    let token = unsafe { ChainLockTransaction::mark_active() };
+    // SAFETY: The C++ declaration is `TA_REQ(preempt_disabled_token)`.
+    let preempt_disabled = unsafe { PreemptDisabledToken::new() };
+    // SAFETY: The caller upholds the preconditions of `WaitQueueBase::unblock_thread`.
+    let res = unsafe {
+        WaitQueueBase::unblock_thread(
+            wq,
+            t,
             Status::ok(wait_queue_error),
             &token,
             &preempt_disabled,
-        ))
-    }
+        )
+    };
+    Status::result_into_raw(res)
 }
 
 /// C++ FFI entry point for `WaitQueueBase::BlockEtcPreamble()`.
@@ -2981,8 +3057,10 @@ pub unsafe extern "C" fn rust_wait_queue_wake_one_locked(
     // SAFETY: The caller guarantees an active transaction is in progress with preemption disabled.
     let (token, preempt_disabled) =
         unsafe { (ChainLockTransaction::mark_active(), PreemptDisabledToken::new()) };
+    // SAFETY: The caller guarantees the active transaction is not finalized and no waiter thread's
+    // lock, conflicting reference, guard, or proof is held.
     let Some(woken) =
-        proof.wake_one_locked(Status::ok(wait_queue_error), &token, &preempt_disabled)
+        (unsafe { proof.wake_one_locked(Status::ok(wait_queue_error), &token, &preempt_disabled) })
     else {
         return false;
     };
@@ -3023,8 +3101,10 @@ pub unsafe extern "C" fn rust_wait_queue_wake_all_locked(
     // SAFETY: The caller guarantees an active transaction is in progress with preemption disabled.
     let (token, preempt_disabled) =
         unsafe { (ChainLockTransaction::mark_active(), PreemptDisabledToken::new()) };
+    // SAFETY: The caller guarantees the active transaction is not finalized and no waiter thread's
+    // lock, conflicting reference, guard, or proof is held.
     let Some(woken) =
-        proof.wake_all_locked(Status::ok(wait_queue_error), &token, &preempt_disabled)
+        (unsafe { proof.wake_all_locked(Status::ok(wait_queue_error), &token, &preempt_disabled) })
     else {
         return false;
     };
@@ -3165,7 +3245,8 @@ mod tests {
                 let preempt_disabled = unsafe { PreemptDisabledToken::new() };
                 let mut guard = OwnerGuard::new(wq_ref, token);
                 let mut proof = guard.proof();
-                wake_one_res = proof.wake_one_locked(Ok(()), token, &preempt_disabled);
+                // SAFETY: The active transaction is not yet finalized and `wq_ref` is empty.
+                wake_one_res = unsafe { proof.wake_one_locked(Ok(()), token, &preempt_disabled) };
                 ChainLockTransaction::finalize(token);
                 guard.release();
                 DONE
@@ -3184,7 +3265,8 @@ mod tests {
                 let preempt_disabled = unsafe { PreemptDisabledToken::new() };
                 let mut guard = OwnerGuard::new(wq_ref, token);
                 let mut proof = guard.proof();
-                wake_all_res = proof.wake_all_locked(Ok(()), token, &preempt_disabled);
+                // SAFETY: The active transaction is not yet finalized and `wq_ref` is empty.
+                wake_all_res = unsafe { proof.wake_all_locked(Ok(()), token, &preempt_disabled) };
                 guard.release();
                 DONE
             },

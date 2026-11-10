@@ -2524,7 +2524,7 @@ impl OwnedWaitQueue {
     /// transaction, that no proofs or guards for those nodes are used during or after the call,
     /// and that if `start` is a wait queue whose magic is [`OWNED_MAGIC`], its pointer meets the
     /// requirements of [`Self::downcast_ptr`].
-    unsafe fn unlock_pi_chain_from_node(
+    pub(crate) unsafe fn unlock_pi_chain_from_node(
         start: PiChainNodeRef<'_>,
         stop_point: *const c_void,
         clt_token: &ChainLockTransactionToken,
@@ -3986,8 +3986,12 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     ///   [`Self::lock_for_wake_operation_locked`] on `self.owner()` in the current transaction
     ///   (or, for its wake list, by `OwnedWaitQueue::lock_for_requeue_operation_or_backoff`), with
     ///   no intervening modifications to `self.owner()`, `threads`, or the acquired locks.
-    /// - No [`ChainLockProof<'_, Thread>`] or [`OwnerGuard<'_, Thread>`] for any thread in
-    ///   `threads` is live across this call.
+    /// - For every thread in `threads`, no `&mut Thread`, [`ChainLockProof<'_, Thread>`], or
+    ///   [`OwnerGuard<'_, Thread>`] is live across this call, and no `&Thread` is live across this
+    ///   call unless the caller otherwise keeps that thread alive.
+    /// - No [`ThreadPtr`] to a woken thread (including [`WakeThreadsResult::owner`] when
+    ///   `option == WakeOption::AssignOwner`) is dereferenced after this call unless the caller
+    ///   otherwise keeps that thread alive.
     /// - The active transaction has been finalized via
     ///   [`ChainLockTransaction::finalize`](crate::kconcurrent::ChainLockTransaction::finalize).
     /// - If `option == WakeOption::AssignOwner`, `threads` contains at most one thread.
@@ -4013,17 +4017,17 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
 
         // Now wake all of the threads we had selected
         while let Some(t) = threads.as_mut().pop_front() {
-            // SAFETY: Every thread in `threads` is live and locked (per the caller).
-            let t: &Thread = unsafe { t.as_ref() };
             // SAFETY: `t` is live, locked by the finalized transaction, and blocked in
             // `self.owner()` with no other proof or guard for it live (per the caller).
             // `self.owner_thread()` is `None`: `clear_and_unlock_owner_locked` cleared it above,
             // and it stays `None` on every iteration, since `dequeue_waiter_and_update_pi_locked`
             // only assigns an owner when `option == WakeOption::AssignOwner`, in which case
             // `threads` contains at most one thread (per the caller, and debug-asserted above).
+            // The temporary `&Thread` ends when `dequeue_waiter_and_update_pi_locked` returns,
+            // before `scheduler::unblock` releases `t`'s lock below.
             unsafe {
                 self.dequeue_waiter_and_update_pi_locked(
-                    t,
+                    t.as_ref(),
                     wake_hooks,
                     option,
                     force_inheritance,
@@ -4033,11 +4037,13 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
             }
 
             // Finally, unblock the thread, drop its lock in the process.
-            // SAFETY: `t`'s lock is held (per the caller), and no other proof or guard for it is
-            // live.
-            let t_guard = unsafe { OwnerGuard::adopt_unchecked(t, clt_token) };
-            // SAFETY: `t` was dequeued from this queue and the active transaction is finalized.
-            unsafe { scheduler::unblock(t_guard, clt_token) };
+            // SAFETY: `t` is non-idle (it was blocked in this queue) and was dequeued above with
+            // its lock held by the active, finalized transaction `clt_token` and no conflicting
+            // reference, guard, or proof live (per the caller); interrupts are disabled by the
+            // active transaction `clt_token` and local preemption is disabled by
+            // `preempt_disabled_token`; and `t` is not dereferenced after this call (unless
+            // independently kept alive by the caller).
+            unsafe { scheduler::unblock(t, clt_token) };
             woken += 1;
         }
 
@@ -4192,7 +4198,8 @@ impl OwnedWaitQueue {
     ///   it is live, locked by the active transaction, and blocked in the queue, and the PI chain
     ///   downstream of the queue is locked by the active transaction).
     /// - No [`ChainLockProof`] or [`OwnerGuard`] for the queue, for any node in its downstream PI
-    ///   chain, or for `thread` is live across this call.
+    ///   chain, or for `thread` is live across this call, and if `thread` is `Some`, no
+    ///   `&mut Thread` for it is live across this call.
     /// - If `thread` is `Some(t)`, the caller must subsequently unblock `t` via
     ///   [`scheduler::unblock`] before ending the transaction.
     /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`].
@@ -4284,7 +4291,12 @@ impl OwnedWaitQueue {
     ///   it is live, locked by the active transaction, and blocked in the queue, and the PI chain
     ///   downstream of the queue is locked by the active transaction).
     /// - No [`ChainLockProof`] or [`OwnerGuard`] for the queue, for any node in its downstream PI
-    ///   chain, or for `thread` is live across this call.
+    ///   chain, or for `thread` is live across this call, and if `thread` is `Some`, no
+    ///   `&mut Thread` for it is live across this call and no `&Thread` for it is live across this
+    ///   call unless the caller otherwise keeps the thread alive.
+    /// - Neither `thread` nor [`WakeThreadsResult::owner`] (when
+    ///   `option == WakeOption::AssignOwner`) is dereferenced after this call unless the caller
+    ///   otherwise keeps the thread alive.
     /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`].
     #[inline]
     unsafe fn wake_one_and_release_locked<H: IWakeRequeueHook + ?Sized>(
@@ -4310,13 +4322,13 @@ impl OwnedWaitQueue {
         };
 
         if let Some(t_ptr) = thread {
-            // SAFETY: `t_ptr`'s ChainLock is still held by the active transaction `clt_token`, so
-            // the thread is live and cannot exit until `scheduler::unblock` releases its lock
-            // below, and no other proof or guard for it is live (per the caller).
-            let t_guard = unsafe { OwnerGuard::adopt_unchecked(t_ptr.as_ref(), clt_token) };
-            // SAFETY: `t` was dequeued from the wait queue above and the active transaction is
-            // finalized.
-            unsafe { scheduler::unblock(t_guard, clt_token) };
+            // SAFETY: `t_ptr` is non-idle (it was blocked in the wait queue) and was dequeued
+            // above with its lock held by the active, finalized transaction `clt_token` and no
+            // conflicting reference, guard, or proof live (per the caller); interrupts are
+            // disabled by the active transaction `clt_token` and local preemption is disabled by
+            // `preempt_disabled_token`; and `t_ptr` is not dereferenced after this call (unless
+            // independently kept alive by the caller).
+            unsafe { scheduler::unblock(t_ptr, clt_token) };
         }
 
         res
@@ -6057,8 +6069,9 @@ mod tests {
                 };
                 ChainLockTransaction::finalize(token);
                 // SAFETY: `(guard, waiter)` was produced by `lock_for_wake_one_or_backoff` in this
-                // transaction, which is finalized, no proof or guard for `owq`, its downstream PI
-                // chain, or `waiter` is live, and `waiter` (if any) is unblocked below.
+                // transaction, which is finalized, no `&mut Thread`, proof, or guard for `owq`,
+                // its downstream PI chain, or `waiter` is live, and `waiter` (if any) is unblocked
+                // below.
                 obs.res = unsafe {
                     OwnedWaitQueue::dequeue_one_and_release_locked(
                         guard,
@@ -6074,13 +6087,16 @@ mod tests {
                 obs.waiter = waiter;
                 if let Some(t_ptr) = waiter {
                     // SAFETY: `t_ptr`'s lock is still held by the active transaction, so it is
-                    // live, and no other proof or guard for it is live.
-                    let t: &Thread = unsafe { t_ptr.as_ref() };
-                    obs.waiter_held_until_unblock = t.lock().is_held(token);
-                    // SAFETY: As above.
-                    let t_guard = unsafe { OwnerGuard::adopt_unchecked(t, token) };
-                    // SAFETY: `t` was dequeued from `owq` above and the transaction is finalized.
-                    unsafe { scheduler::unblock(t_guard, token) };
+                    // live, and no other proof or guard for it is live. The temporary `&Thread`
+                    // ends before `scheduler::unblock` below.
+                    obs.waiter_held_until_unblock = unsafe { t_ptr.as_ref() }.lock().is_held(token);
+                    // SAFETY: `t_ptr` is non-idle (it was blocked in `owq`) and was dequeued from
+                    // `owq` above with its lock held as the sole lock in the active, finalized
+                    // transaction `token` and no conflicting reference, guard, or proof live;
+                    // interrupts and local preemption are disabled by
+                    // `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`; and `t_ptr` is not dereferenced after
+                    // this call (and the test threads remain alive until joined).
+                    unsafe { scheduler::unblock(t_ptr, token) };
                 }
                 DONE.into()
             },
