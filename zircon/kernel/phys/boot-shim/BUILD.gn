@@ -17,10 +17,7 @@ import("//zircon/kernel/phys/test/turducken_zbi_test.gni")
 import("//zircon/kernel/phys/zbi_executable.gni")
 
 group("boot-shim") {
-  deps = [
-    ":zbi-boot-shim",
-    "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim",
-  ]
+  deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim" ]
 }
 
 template("devicetree_zbi_test") {
@@ -77,24 +74,7 @@ if (have_devicetree) {
   }
 }
 
-zbi_executable("zbi-boot-shim") {
-  deps = [ ":noop-boot-shim" ]
-}
-
 if (toolchain_environment == "kernel.phys") {
-  source_set("noop-boot-shim") {
-    sources = [ "zbi-boot-shim.cc" ]
-    include_dirs = [ "//zircon/kernel/phys" ]
-    deps = [
-      "//src/lib/zbitl",
-      "//zircon/kernel/phys:zbi-memory",
-      "//zircon/kernel/phys/address-space",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/boot-zbi",
-      "//zircon/kernel/phys/runtime",
-    ]
-  }
-
   config("includes") {
     visibility = [ ":*" ]
     include_dirs = [ "include" ]
@@ -147,8 +127,6 @@ group("tests") {
 group("boot_tests") {
   testonly = true
   deps = [
-    ":zbi-boot-shim-core-tests",
-    ":zbi-boot-shim-phys-unittests",
     ":zbi-debugdata-boot-shim-hello-world-test",
     ":zbi-debugdata-boot-shim-test",
     "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:boot_tests",
@@ -161,23 +139,6 @@ group("boot_tests") {
       ":devicetree-shim-phys-unittests",
     ]
   }
-}
-
-zbi_test("zbi-boot-shim-phys-unittests") {
-  deps = [
-    ":zbi-boot-shim",
-    "//zircon/kernel/phys/test:zbi-phys-unittests.zbi($phys_toolchain)",
-  ]
-
-  # Set a short timeout since the tests don't reliably reboot the machine.
-  timeout = qemu_short_timeout
-}
-
-zbi_test("zbi-boot-shim-core-tests") {
-  deps = [
-    ":zbi-boot-shim",
-    "//zircon/system/utest/core:core-tests.${default_kernel_test_image}.zbi($default_toolchain)",
-  ]
 }
 
 zbi_executable("debugdata-boot-shim-test") {
