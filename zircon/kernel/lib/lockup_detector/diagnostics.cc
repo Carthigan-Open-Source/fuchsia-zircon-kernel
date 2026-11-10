@@ -11,6 +11,7 @@
 #include <lib/boot-options/boot-options.h>
 #include <lib/page/size.h>
 
+#include <kernel/percpu.h>
 #include <kernel/scheduler.h>
 #include <ktl/bit.h>
 

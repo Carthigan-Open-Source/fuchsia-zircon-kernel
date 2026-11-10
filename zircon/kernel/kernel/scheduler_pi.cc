@@ -87,10 +87,6 @@ FFI_ALWAYS_INLINE void cpp_thread_call_migrate_fn_for_cpu(cpu_num_t cpu) {
 
 }  // extern "C"
 
-void Scheduler::ThreadBaseProfileChanged(Thread& thread) {
-  rust_kernel_scheduler_pi_thread_base_profile_changed(&thread);
-}
-
 template <>
 void Scheduler::UpstreamThreadBaseProfileChanged<Thread>(const Thread& upstream, Thread& target) {
   rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(&upstream, &target);

@@ -51,7 +51,7 @@ use crate::counters::define_kcounter;
 use crate::kconcurrent::{ChainLock, ChainLockTransaction};
 use crate::kernel::mp::{INVALID_CPU, is_cpu_online};
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::scheduler::{SchedTime, rust_kernel_scheduler_timer_tick};
+use crate::kernel::scheduler;
 use crate::kernel::stats::{inc_timer_ints, inc_timers};
 use crate::kernel::types::cpu_num_t;
 use crate::ksync_kernel::{NoIrqSavePolicy, declare_singleton_monitored_spinlock};
@@ -1196,9 +1196,9 @@ impl TimerQueue {
 
     /// Set/reset/cancel the preemption timer.
     ///
-    /// When the preemption timer fires, the scheduler's [`rust_kernel_scheduler_timer_tick`] is
-    /// called. Set the deadline to `ZX_TIME_INFINITE` to cancel the preemption timer. The
-    /// scheduler's timer tick may be called spuriously after cancellation.
+    /// When the preemption timer fires, [`scheduler::timer_tick`] is called. Set the deadline to
+    /// `ZX_TIME_INFINITE` to cancel the preemption timer. The scheduler's timer tick may be called
+    /// spuriously after cancellation.
     ///
     /// # Safety
     ///
@@ -1249,9 +1249,9 @@ impl TimerQueue {
             // SAFETY: As above.
             unsafe { self.set_preempt_timer_deadline(InstantMono::INFINITE) };
             // SAFETY: `tick` only runs from `timer_tick`, in the current CPU's timer interrupt with
-            // interrupts disabled, which is where `rust_kernel_scheduler_timer_tick` must be called
-            // once the preemption deadline has passed.
-            unsafe { rust_kernel_scheduler_timer_tick(SchedTime::from_raw(now.0)) };
+            // interrupts disabled, which is where `scheduler::timer_tick` must be called once the
+            // preemption deadline has passed.
+            unsafe { scheduler::timer_tick() };
         }
 
         // Tick both of the timer lists.

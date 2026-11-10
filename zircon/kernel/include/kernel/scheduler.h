@@ -109,9 +109,7 @@ void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
 void cpp_thread_update_runtime_stats(Thread* thread, int32_t state);
-void rust_kernel_scheduler_lock_handoff();
 void rust_kernel_scheduler_block(Thread* current_thread);
-void rust_kernel_scheduler_timer_tick(SchedTime now);
 int32_t cpp_thread_get_disposition(const Thread* thread);
 bool cpp_thread_has_migrate_fn(const Thread* thread);
 bool cpp_thread_migrate_pending(const Thread* thread);
@@ -177,7 +175,6 @@ void rust_scheduler_preempt(uint8_t preempt_type);
 void rust_scheduler_reschedule(Thread* current_thread);
 void rust_scheduler_reschedule_internal(Thread* current_thread);
 cpu_mask_t rust_scheduler_peek_active_mask();
-cpu_mask_t rust_scheduler_peek_idle_mask();
 void rust_scheduler_set_idle(const Scheduler* sched, bool is_idle);
 void rust_scheduler_set_curr_cpu_active(bool is_active);
 bool rust_scheduler_enable_new_wakeup_accounting();
@@ -195,7 +192,6 @@ cpu_mask_t rust_kernel_scheduler_set_cpu_affinity(Thread* thread, cpu_mask_t aff
                                                   int32_t affinity_type);
 void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
 
-void rust_kernel_scheduler_pi_thread_base_profile_changed(Thread* thread);
 void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(const Thread* upstream,
                                                                           Thread* target);
 void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_owq(const Thread* upstream,
@@ -218,7 +214,6 @@ void rust_kernel_scheduler_pi_split_owq_owq(OwnedWaitQueue* upstream, OwnedWaitQ
 void rust_kernel_scheduler_state_recompute_effective_profile(SchedulerState* state);
 int32_t rust_kernel_effective_profile_get_weight_or_packed_deadline_params(
     SchedulerState::EffectiveProfile* ep);
-void rust_kernel_scheduler_get_projected_cpu_stats(cpu_num_t cpu, cpu_stats* stats);
 
 bool cpp_scheduler_save_state_list_is_empty(Scheduler* sched);
 void cpp_scheduler_save_state_list_move(Scheduler* sched,
@@ -277,16 +272,6 @@ class Scheduler {
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
 
-  // Accessors for total weight and number of runnable tasks.
-  SchedWeight GetTotalWeight() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_state_.weight_total;
-  }
-  size_t GetRunnableTasks() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return static_cast<size_t>(runnable_task_count());
-  }
-
   // Dumps the state of the run queue to the specified output target.  Note that
   // interrupts must be disabled in order to call this method.
   void Dump(FILE* output_target = stdout, bool queue_state_only = false) TA_EXCL(queue_lock_) {
@@ -308,13 +293,6 @@ class Scheduler {
     return rust_state_.reciprocal_fair_period;
   }
   SchedWeight weight_total() const TA_REQ(queue_lock_) { return rust_state_.weight_total; }
-  const RunQueue* critical_deadline_run_queue() const TA_REQ(queue_lock_) {
-    return &rust_state_.critical_deadline_run_queue;
-  }
-  const RunQueue* deadline_run_queue() const TA_REQ(queue_lock_) {
-    return &rust_state_.deadline_run_queue;
-  }
-  const RunQueue* fair_run_queue() const TA_REQ(queue_lock_) { return &rust_state_.fair_run_queue; }
   SchedUtilization normalized_utilization() const TA_REQ(queue_lock_) {
     return power_state_.normalized_utilization();
   }
@@ -378,14 +356,8 @@ class Scheduler {
   bool cpu_deactivating() const TA_NO_THREAD_SAFETY_ANALYSIS {
     return rust_state_.cpu_deactivating.load(ktl::memory_order_relaxed);
   }
-  void set_cpu_deactivating(bool deactivating) TA_NO_THREAD_SAFETY_ANALYSIS {
-    rust_state_.cpu_deactivating.store(deactivating, ktl::memory_order_release);
-  }
   Thread* previous_thread() const TA_NO_THREAD_SAFETY_ANALYSIS {
     return rust_state_.previous_thread.load(ktl::memory_order_relaxed);
-  }
-  void set_previous_thread(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-    rust_state_.previous_thread.store(thread, ktl::memory_order_relaxed);
   }
   int32_t runnable_task_count() const TA_REQ(queue_lock_) {
     return rust_state_.runnable_task_count;
@@ -486,24 +458,6 @@ class Scheduler {
     rust_kernel_scheduler_migrate_unpinned_threads(Get(arch_curr_cpu_num()));
   }
 
-  // TimerTick is called when the preemption timer for a CPU has fired.
-  //
-  // This function is logically private and should only be called by timer.cc.
-  static inline void TimerTick(SchedTime now) { rust_kernel_scheduler_timer_tick(now); }
-
-  // Releases the lock held by the previous and current threads after a context
-  // switch. This must be called by trampoline routines at some point before
-  // jumping to the current thread's entry point.
-  static inline void TrampolineLockHandoff() { rust_kernel_scheduler_lock_handoff(); }
-
-  // Called when the base profile of |thread| has been changed by a program. The
-  // thread must be either running or runnable when this method is called. If
-  // the thread had been blocked instead, the change of the base profile would
-  // have been managed at the WaitQueue level, perhaps eventually propagating to
-  // the scheduler via UpstreamThreadBaseProfileChanged.
-  static void ThreadBaseProfileChanged(Thread& thread)
-      TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(thread), preempt_disabled_token);
-
   // Called when the base profile of a thread (|upstream|) which exists upstream
   // of |target| has changed its base profile.  It is possible for the rules
   // regarding scheduling penalties base profile changes to be slightly
@@ -551,11 +505,6 @@ class Scheduler {
   static void UpdateProcessingLimits(ktl::span<zx_cpu_perf_limit_t> limits) TA_EXCL(queue_lock_) {
     rust_scheduler_update_processing_limits(limits.data(), limits.size());
   }
-
-  // Returns the CPU stats for the given CPU number, forward projected to
-  // account for idle or normalized busy time elapsed since the last relevant
-  // state change.
-  static cpu_stats GetProjectedCpuStats(cpu_num_t cpu_num) TA_EXCL(queue_lock_);
 
   // Get the mask of valid CPUs that thread may run on. If a new mask
   // is set, the thread will be migrated to satisfy the new constraint.
@@ -615,8 +564,6 @@ class Scheduler {
 
   // Accessors for the "idle" state mask; similar to the active state mask.
   void SetIdle(bool is_idle) const { rust_scheduler_set_idle(this, is_idle); }
-  static cpu_mask_t PeekIdleMask() { return rust_scheduler_peek_idle_mask(); }
-  static bool PeekIsIdle(cpu_num_t cpu) { return (PeekIdleMask() & cpu_num_to_mask(cpu)) != 0; }
 
   using PowerDomain = power_management::PowerDomain;
   using PowerDomainSet = power_management::PowerDomainSet;
@@ -866,72 +813,6 @@ class Scheduler {
     RunQueue(RunQueue&&) = delete;
     RunQueue& operator=(RunQueue&&) = delete;
 
-    void insert(Thread* thread) { rust_kernel_run_queue_insert(opaque_state_, thread); }
-    Thread* erase(Thread& thread) { return rust_kernel_run_queue_erase(opaque_state_, &thread); }
-    bool is_empty() const { return rust_kernel_run_queue_is_empty(opaque_state_); }
-    size_t size() const { return rust_kernel_run_queue_size(opaque_state_); }
-    Thread& front() {
-      Thread* t = rust_kernel_run_queue_front(opaque_state_);
-      DEBUG_ASSERT(t != nullptr);
-      return *t;
-    }
-    const Thread& front() const {
-      Thread* t = rust_kernel_run_queue_front(opaque_state_);
-      DEBUG_ASSERT(t != nullptr);
-      return *t;
-    }
-    const Thread* croot() const { return rust_kernel_run_queue_root(opaque_state_); }
-
-    class iterator {
-     public:
-      iterator() = default;
-      explicit iterator(RunQueueIterator iter) : iter_(iter) {}
-
-      bool IsValid() const { return rust_kernel_run_queue_iterator_is_valid(&iter_); }
-
-      Thread& operator*() const {
-        Thread* t = rust_kernel_run_queue_iterator_get(&iter_);
-        DEBUG_ASSERT(t != nullptr);
-        return *t;
-      }
-      Thread* operator->() const { return rust_kernel_run_queue_iterator_get(&iter_); }
-
-      iterator& operator++() {
-        rust_kernel_run_queue_iterator_next(&iter_);
-        return *this;
-      }
-
-      iterator operator++(int) {
-        iterator temp = *this;
-        rust_kernel_run_queue_iterator_next(&iter_);
-        return temp;
-      }
-
-      bool operator==(const iterator& other) const {
-        bool self_valid = IsValid();
-        bool other_valid = other.IsValid();
-        if (!self_valid && !other_valid) {
-          return true;
-        }
-        if (self_valid != other_valid) {
-          return false;
-        }
-        return rust_kernel_run_queue_iterator_get(&iter_) ==
-               rust_kernel_run_queue_iterator_get(&other.iter_);
-      }
-
-      bool operator!=(const iterator& other) const { return !(*this == other); }
-
-     private:
-      RunQueueIterator iter_{};
-    };
-
-    iterator begin() const {
-      return iterator(rust_kernel_run_queue_iterator_create(opaque_state_));
-    }
-
-    iterator end() const { return iterator{}; }
-
    private:
     alignas(8) uint8_t opaque_state_[32];
   };
@@ -1060,13 +941,5 @@ FFI_ALWAYS_INLINE zx_status_t cpp_scheduler_update_power_level(
     uint32_t domain_id, uint64_t controller_id, power_management::ControlInterface interface,
     uint64_t arg, cpu_mask_t* out_mask);
 }  // extern "C"
-
-#include <kernel/stats.h>
-
-inline cpu_stats Scheduler::GetProjectedCpuStats(cpu_num_t cpu_num) {
-  cpu_stats stats;
-  rust_kernel_scheduler_get_projected_cpu_stats(cpu_num, &stats);
-  return stats;
-}
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_

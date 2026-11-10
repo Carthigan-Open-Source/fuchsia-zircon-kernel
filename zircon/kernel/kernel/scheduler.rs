@@ -9563,42 +9563,6 @@ fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
     }
 }
 
-/// Updates a thread's effective profile and position in its container at the
-/// start of a base profile update operation, regardless of whether or not the
-/// target thread is currently blocked or currently assigned to a scheduler.
-///
-/// Later on, if the thread happens to be an upstream member of a PI graph whose
-/// target is either an `OwnedWaitQueue` or another thread, the
-/// `rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_*` operation
-/// will be triggered to handle the downstream target of the graph.
-///
-/// # Safety
-/// - `thread` must point to a valid, initialized `Thread` whose lock is held
-///   exclusively by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, thread->get_lock(), preempt_disabled_token)`).
-/// - If `thread` is blocked in a wait queue, that wait queue's lock must also
-///   be held in the transaction.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_thread_base_profile_changed(thread: *mut Thread) {
-    // The base profile of this thread has changed. While there may or may not be
-    // something downstream of this thread, we need to start by dealing with
-    // updating this thread's static and dynamic scheduling parameters first.
-    // SAFETY: `thread` is valid and its lock is held by the caller.
-    unsafe {
-        (*cpp_thread_get_scheduler_state(thread))
-            .effective_profile
-            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
-        pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, ctx| {
-            update_base_profile_changed_dynamic_params(
-                target_state,
-                target_old_ep,
-                target_new_ep,
-                || ctx,
-            );
-        });
-    }
-}
-
 /// Called when a thread (`_upstream`) in a graph whose target is a different
 /// `Thread` (`target`) changes its base profile in order to update the target's
 /// new effective profile, position in container, and dynamic scheduling
@@ -10705,10 +10669,11 @@ pub unsafe extern "C" fn rust_kernel_scheduler_block(current_thread: *mut Thread
 /// This function is logically private and should only be called by `timer.rs`.
 ///
 /// # Safety
-/// Must be called from the preemption timer interrupt handler on the current
-/// CPU with interrupts disabled, while the current thread is valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_timer_tick(_now: SchedTime) {
+///
+/// The caller must ensure that this is called from the preemption timer
+/// interrupt handler on the current CPU with interrupts disabled, while the
+/// current thread is valid.
+pub(crate) unsafe fn timer_tick() {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_timer_tick");
     // Called from the local CPU's preemption timer interrupt handler.
     super::thread::preempt_set_pending();
@@ -10771,18 +10736,6 @@ pub(crate) unsafe fn trampoline_lock_handoff() {
         // are finished.
         (*curr_lock).release(&token);
     }
-}
-
-/// Forwards C++ `Scheduler::TrampolineLockHandoff`.
-///
-/// # Safety
-/// Must be called on thread trampoline entry with interrupts disabled and an
-/// active `ChainLockTransaction` holding both `previous_thread`'s and
-/// `current_thread`'s locks with the reserved scheduler token.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_lock_handoff() {
-    // SAFETY: Forwarded from C++ `Scheduler::TrampolineLockHandoff`.
-    unsafe { trampoline_lock_handoff() };
 }
 
 /// Indicates how to select the target CPU for the woken task. This flag is a
@@ -14502,24 +14455,6 @@ impl Scheduler {
     }
 }
 
-/// Returns the CPU stats for the given CPU number, forward projected to
-/// account for idle or normalized busy time elapsed since the last relevant
-/// state change.
-///
-/// # Safety
-///
-/// The caller must ensure that `cpu_num` is a valid CPU number, that `out_stats`
-/// points to valid memory for a `CpuStats` structure, and that the target CPU's
-/// `queue_lock_` is not already held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_get_projected_cpu_stats(
-    cpu_num: CpuNum,
-    out_stats: *mut CpuStats,
-) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::project_cpu_stats(cpu_num, out_stats) };
-}
-
 impl Scheduler {
     /// Writes the diagnostic header for this scheduler's queue state to `output_target`.
     ///
@@ -14842,15 +14777,6 @@ pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
     peek_active_mask()
 }
 
-/// Peeks at the idle scheduler mask. See `peek_idle_mask`.
-///
-/// # Safety
-/// No preconditions; this is a lockless atomic load.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_peek_idle_mask() -> CpuMask {
-    peek_idle_mask()
-}
-
 /// Sets or clears `sched`'s bit in the idle scheduler mask. See `Scheduler::set_idle`.
 ///
 /// # Safety
@@ -15074,17 +15000,36 @@ unsafe impl PiNode for OwnedWaitQueue {
 /// profile update operation, regardless of whether or not the target thread is currently blocked
 /// or currently assigned to a scheduler.
 ///
+/// Later on, if the thread happens to be an upstream member of a PI graph whose target is either
+/// an [`OwnedWaitQueue`] or another [`Thread`], [`upstream_thread_base_profile_changed`] will be
+/// triggered to handle the downstream target of the graph.
+///
 /// # Safety
 ///
 /// The caller must ensure that `thread`'s lock, and every lock in the PI chain downstream of
-/// `thread`, is held by the active transaction, that preemption is disabled, and that `thread`'s
-/// base profile has just been changed and marked dirty.
+/// `thread`, is held by the active transaction, that no scheduler `queue_lock_` is held, that
+/// preemption is disabled, and that `thread`'s base profile has just been changed and marked dirty.
 #[inline]
 pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
-    // SAFETY: The caller guarantees `thread`'s PI chain is locked and its base profile is dirty.
+    let thread = thread.as_raw();
+    // The base profile of this thread has changed. While there may or may not be
+    // something downstream of this thread, we need to start by dealing with
+    // updating this thread's static and dynamic scheduling parameters first.
+    // SAFETY: The caller guarantees `thread`'s PI chain is locked, no scheduler `queue_lock_` is
+    // held, and `thread`'s base profile is marked dirty.
     unsafe {
-        rust_kernel_scheduler_pi_thread_base_profile_changed(thread.as_raw());
+        (*cpp_thread_get_scheduler_state(thread))
+            .effective_profile
+            .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
+        pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, ctx| {
+            update_base_profile_changed_dynamic_params(
+                target_state,
+                target_old_ep,
+                target_new_ep,
+                || ctx,
+            );
+        });
     }
 }
 
