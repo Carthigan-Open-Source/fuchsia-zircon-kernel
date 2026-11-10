@@ -158,6 +158,8 @@ static zx_status_t wait_for_cpu_dpc_runner(cpu_num_t i) {
     ASSERT_OK(hotplug_core(i), "hotplugging core failed");
     // Wait until the core is active.
     wait_for_cpu_active(i);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
+    ASSERT_OK(wait_for_cpu_dpc_runner(i), "waiting for core's dpc runner failed");
     // Create a thread, affine it to the core just hotplugged
     // and make sure the thread does get scheduled there.
     cpu_num_t running_core{INVALID_CPU};
@@ -210,6 +212,7 @@ static zx_status_t wait_for_cpu_dpc_runner(cpu_num_t i) {
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -266,6 +269,7 @@ static zx_status_t wait_for_cpu_dpc_runner(cpu_num_t i) {
     ASSERT_OK(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
     ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
     wait_for_cpu_active(target_cpu);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
     ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
   }
 
@@ -382,6 +386,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -507,6 +512,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
   // Hotplug |target_cpu| back online and verify that all queued pinned threads execute on it.
   ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
   wait_for_cpu_active(target_cpu);
+  // Unplug shuts down DPC threads, which start after the core becomes active.
   ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
 
   ASSERT_OK(mutex_holder->Join(nullptr, ZX_TIME_INFINITE), "joining mutex_holder failed");
@@ -649,6 +655,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -777,6 +784,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
 
   ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
   wait_for_cpu_active(target_cpu);
+  // Unplug shuts down DPC threads, which start after the core becomes active.
   ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
 
   // Phase 2: Repeatedly unplug and hotplug |target_cpu| while unpinned workers with migration
@@ -864,6 +872,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
     ASSERT_OK(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
     ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
     wait_for_cpu_active(target_cpu);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
     ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
   }
 
@@ -942,6 +951,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -973,6 +983,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
     ASSERT_OK(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
     ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
     wait_for_cpu_active(target_cpu);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
     ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
   }
 
@@ -1054,6 +1065,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -1133,6 +1145,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
     ASSERT_OK(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
     ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
     wait_for_cpu_active(target_cpu);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
     ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
   }
 
@@ -1206,6 +1219,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
       const zx_status_t status = hotplug_core(target_cpu);
       ASSERT_MSG(status == ZX_OK, "hotplugging core %u failed: %d", target_cpu, status);
       wait_for_cpu_active(target_cpu);
+      // Unplug shuts down DPC threads, which start after the core becomes active.
       const zx_status_t dpc_status = wait_for_cpu_dpc_runner(target_cpu);
       ASSERT_MSG(dpc_status == ZX_OK, "waiting for core %u's dpc runner failed: %d", target_cpu,
                  dpc_status);
@@ -1260,6 +1274,7 @@ static void wait_for_thread_state(const Thread& thread, thread_state expected_st
     ASSERT_OK(wait_for_cpu_offline(target_cpu), "waiting for core to go offline failed");
     ASSERT_OK(hotplug_core(target_cpu), "hotplugging core failed");
     wait_for_cpu_active(target_cpu);
+    // Unplug shuts down DPC threads, which start after the core becomes active.
     ASSERT_OK(wait_for_cpu_dpc_runner(target_cpu), "waiting for core's dpc runner failed");
   }
 
