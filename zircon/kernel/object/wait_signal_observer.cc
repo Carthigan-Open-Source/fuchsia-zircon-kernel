@@ -9,32 +9,9 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <object/signal_observer.h>
+#include <object/wait_signal_observer.h>
 
 #include <ktl/enforce.h>
-
-class OwnedWaitQueue;
-
-// Helper class for Waiting on the wait_one and wait_many syscalls.
-// Delegates business logic to its Rust state stored in opaque_storage_.
-class WaitSignalObserver final : public SignalObserver {
- public:
-  WaitSignalObserver();
-  ~WaitSignalObserver() final;
-
-  // |SignalObserver| implementation.
-  void OnMatch(zx_signals_t signals, OwnedWaitQueue* queue_to_own) final;
-  void OnCancel(zx_signals_t signals) final;
-
- private:
-  WaitSignalObserver(const WaitSignalObserver&) = delete;
-  WaitSignalObserver& operator=(const WaitSignalObserver&) = delete;
-
-  OpaqueStorage<kWaitSignalObserverStorageSize, kWaitSignalObserverStorageAlign> opaque_storage_;
-};
-
-static_assert(sizeof(WaitSignalObserver) == kWaitSignalObserverSize);
-static_assert(alignof(WaitSignalObserver) == kWaitSignalObserverAlign);
 
 #define OBSERVER_VERIFY_OFFSET(Class, offset_const)                           \
   _Pragma("GCC diagnostic push")                                              \
@@ -51,18 +28,18 @@ void rust_wait_signal_observer_on_match(void* storage, zx_signals_t signals,
 void rust_wait_signal_observer_on_cancel(void* storage, zx_signals_t signals);
 }
 
-WaitSignalObserver::WaitSignalObserver() {
+WaitSignalObserver::WaitSignalObserver() : SignalObserver(SignalObserver::Type::WaitSignal) {
   OBSERVER_VERIFY_OFFSET(WaitSignalObserver, kWaitSignalObserverStorageOffset);
   rust_wait_signal_observer_init(&opaque_storage_);
 }
 
 WaitSignalObserver::~WaitSignalObserver() { rust_wait_signal_observer_destroy(&opaque_storage_); }
 
-void WaitSignalObserver::OnMatch(zx_signals_t signals, OwnedWaitQueue* queue_to_own) {
+void WaitSignalObserver::OnMatchImpl(zx_signals_t signals, OwnedWaitQueue* queue_to_own) {
   rust_wait_signal_observer_on_match(&opaque_storage_, signals, queue_to_own);
 }
 
-void WaitSignalObserver::OnCancel(zx_signals_t signals) {
+void WaitSignalObserver::OnCancelImpl(zx_signals_t signals) {
   rust_wait_signal_observer_on_cancel(&opaque_storage_, signals);
 }
 

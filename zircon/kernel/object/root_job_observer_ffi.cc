@@ -10,6 +10,7 @@
 #include <new>
 
 #include <kernel/ffi.h>
+#include <object/root_job_observer.h>
 #include <object/signal_observer.h>
 
 extern "C" {
@@ -17,26 +18,16 @@ void rust_root_job_observer_on_match(void* rust_ctx, zx_signals_t signals);
 void rust_root_job_observer_on_cancel(void* rust_ctx, zx_signals_t signals);
 }
 
-namespace {
-
-class RootJobSignalObserver final : public SignalObserver {
- public:
-  explicit RootJobSignalObserver(void* rust_ctx) : rust_ctx_(rust_ctx) {}
-  void OnMatch(zx_signals_t signals, OwnedWaitQueue* queue_to_own) final {
-    rust_root_job_observer_on_match(rust_ctx_, signals);
-  }
-  void OnCancel(zx_signals_t signals) final {
-    rust_root_job_observer_on_cancel(rust_ctx_, signals);
-  }
-
- private:
-  void* rust_ctx_;
-};
-
 static_assert(sizeof(RootJobSignalObserver) == kRootJobSignalObserverSize);
 static_assert(alignof(RootJobSignalObserver) == kRootJobSignalObserverAlign);
 
-}  // namespace
+void RootJobSignalObserver::OnMatchImpl(zx_signals_t signals, OwnedWaitQueue* queue_to_own) {
+  rust_root_job_observer_on_match(rust_ctx_, signals);
+}
+
+void RootJobSignalObserver::OnCancelImpl(zx_signals_t signals) {
+  rust_root_job_observer_on_cancel(rust_ctx_, signals);
+}
 
 extern "C" {
 

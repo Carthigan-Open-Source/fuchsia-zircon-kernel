@@ -152,7 +152,8 @@ impl RootJobObserver {
         Self::create(root_job, root_job_handle, Some(callback_box))
     }
 
-    /// Handles `ZX_JOB_NO_CHILDREN` signal notifications from C++ `RootJobSignalObserver::OnMatch`.
+    /// Handles `ZX_JOB_NO_CHILDREN` signal notifications from C++
+    /// `RootJobSignalObserver::OnMatchImpl`.
     ///
     /// # Safety
     ///

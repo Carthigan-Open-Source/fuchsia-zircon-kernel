@@ -163,21 +163,21 @@ constexpr size_t kDpcStorageSize = 32;
 constexpr size_t kDpcStorageAlign = 8;
 
 // Size and alignment for WaitSignalObserver.
-constexpr size_t kWaitSignalObserverSize = 72;
+constexpr size_t kWaitSignalObserverSize = 64;
 constexpr size_t kWaitSignalObserverAlign = 8;
 
 // Size and alignment for RootJobSignalObserver.
-constexpr size_t kRootJobSignalObserverSize = 48;
+constexpr size_t kRootJobSignalObserverSize = 40;
 constexpr size_t kRootJobSignalObserverAlign = 8;
 
 // Size and alignment for PortSignalObserver.
-constexpr size_t kPortSignalObserverSize = 40;
+constexpr size_t kPortSignalObserverSize = 32;
 constexpr size_t kPortSignalObserverAlign = 8;
 
 // Size, alignment, and offset for WaitSignalObserverState.
 constexpr size_t kWaitSignalObserverStorageSize = 32;
 constexpr size_t kWaitSignalObserverStorageAlign = 8;
-constexpr size_t kWaitSignalObserverStorageOffset = 40;
+constexpr size_t kWaitSignalObserverStorageOffset = 32;
 
 // Size, alignment, and offset for ResourceDispatcherState.
 constexpr size_t kResourceDispatcherStateSize = 128 + kLockClassIdSize;

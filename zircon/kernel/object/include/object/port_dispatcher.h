@@ -27,7 +27,6 @@
 
 class PortDispatcher;
 class PortObserver;
-class PortSignalObserver;
 struct PortPacket;
 
 struct PortAllocator {
@@ -48,6 +47,21 @@ struct PortPacket final : public fbl::DoublyLinkedListable<PortPacket*> {
       : handle(handle), allocator(allocator) {}
   PortPacket(const PortPacket&) = delete;
   void operator=(PortPacket) = delete;
+};
+
+// SignalObserver base subobject embedded at offset 0 of Rust's `PortObserver`. Forwards the
+// observer callbacks to the Rust `PortObserver` that contains it.
+class PortSignalObserver final : public SignalObserver {
+ public:
+  explicit PortSignalObserver(uint32_t options)
+      : SignalObserver(SignalObserver::Type::Port, options) {}
+  ~PortSignalObserver() = default;
+
+  // Reached through SignalObserver's static dispatch and Dispatcher::MakePortObserver; forwards to
+  // the Rust `PortObserver`.
+  void OnMatchImpl(zx_signals_t signals, OwnedWaitQueue* queue_to_own);
+  void OnCancelImpl(zx_signals_t signals);
+  bool MatchesKeyImpl(const void* port, uint64_t key) const;
 };
 
 extern "C" {
@@ -102,8 +116,8 @@ class PortDispatcher final : public Dispatcher {
   // Creates an observer registered with this port.
   //
   // Requires that a read lock is held on the handle table containing |handle|.
-  zx::result<SignalObserver*> MakeObserver(uint32_t options, const Handle* handle, uint64_t key,
-                                           zx_signals_t signals) const;
+  zx::result<PortSignalObserver*> MakeObserver(uint32_t options, const Handle* handle, uint64_t key,
+                                               zx_signals_t signals) const;
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

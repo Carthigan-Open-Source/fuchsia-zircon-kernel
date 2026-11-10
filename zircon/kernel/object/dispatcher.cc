@@ -116,7 +116,7 @@ zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
   Guard<CriticalMutex> guard{get_lock()};
 
   // First, ask the port to create the observer object and register it on the port.
-  zx::result<SignalObserver*> observer = port->MakeObserver(options, handle, key, signals);
+  zx::result<PortSignalObserver*> observer = port->MakeObserver(options, handle, key, signals);
 
   if (observer.is_error()) {
     return observer.error_value();
@@ -127,7 +127,7 @@ zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
     // just execute the match now.
     const zx_signals_t active_signals = signals_.load(ktl::memory_order_acquire);
     if ((active_signals & signals) != 0) {
-      observer->OnMatch(active_signals);
+      observer->OnMatchImpl(active_signals, nullptr);
       return ZX_OK;
     }
   }
@@ -170,7 +170,7 @@ void Dispatcher::Cancel(const void* handle) {
 
   // Cancel all observers that registered on "handle".
   for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
-    if (it->handle_ != handle) {
+    if (it->handle() != handle) {
       ++it;
       continue;
     }
@@ -194,7 +194,7 @@ bool Dispatcher::CancelByKey(const void* handle, const void* port, uint64_t key)
   // Cancel all observers that registered on "handle" that match the given key.
   bool remove_performed = false;
   for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
-    if (it->handle_ != handle || !it->MatchesKey(port, key)) {
+    if (it->handle() != handle || !it->MatchesKey(port, key)) {
       ++it;
       continue;
     }

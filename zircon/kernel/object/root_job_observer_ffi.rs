@@ -30,7 +30,7 @@ unsafe extern "C" {
     pub(super) fn cpp_root_job_signal_observer_destroy(observer: *mut c_void);
 }
 
-/// Called by C++ `RootJobSignalObserver::OnMatch` under `JobDispatcher` lock.
+/// Called by C++ `RootJobSignalObserver::OnMatchImpl` under `JobDispatcher` lock.
 ///
 /// # Safety
 ///
@@ -52,7 +52,7 @@ pub unsafe extern "C" fn rust_root_job_observer_on_match(
     }
 }
 
-/// Called by C++ `RootJobSignalObserver::OnCancel` under `JobDispatcher` lock.
+/// Called by C++ `RootJobSignalObserver::OnCancelImpl` under `JobDispatcher` lock.
 ///
 /// # Safety
 ///

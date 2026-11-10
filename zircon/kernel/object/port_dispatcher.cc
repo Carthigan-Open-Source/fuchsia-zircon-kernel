@@ -48,8 +48,6 @@ static_assert(sizeof(fbl::DoublyLinkedListable<PortPacket*>) ==
               "PortPacket list node size mismatch");
 static_assert(sizeof(PortAllocator*) == sizeof(void*), "PortAllocator* must be pointer-sized");
 
-class PortSignalObserver;
-
 extern "C" {
 
 void rust_port_observer_on_match(PortSignalObserver* observer, uint32_t options,
@@ -64,25 +62,20 @@ zx_status_t rust_port_dispatcher_make_observer(const PortDispatcher* disp, uint3
 
 }  // extern "C"
 
-// Base class providing the C++ SignalObserver vtable for Rust's PortObserver.
-class PortSignalObserver final : public SignalObserver {
- public:
-  explicit PortSignalObserver(uint32_t options) : SignalObserver(options) {}
-  ~PortSignalObserver() final = default;
-
-  void OnMatch(zx_signals_t signals, OwnedWaitQueue* queue_to_own) final {
-    rust_port_observer_on_match(this, options(), signals, queue_to_own);
-  }
-
-  void OnCancel(zx_signals_t signals) final { rust_port_observer_on_cancel(this, signals); }
-
-  bool MatchesKey(const void* port, uint64_t key) final {
-    return rust_port_observer_matches_key(this, port, key);
-  }
-};
-
 static_assert(sizeof(PortSignalObserver) == kPortSignalObserverSize);
 static_assert(alignof(PortSignalObserver) == kPortSignalObserverAlign);
+
+void PortSignalObserver::OnMatchImpl(zx_signals_t signals, OwnedWaitQueue* queue_to_own) {
+  rust_port_observer_on_match(this, options(), signals, queue_to_own);
+}
+
+void PortSignalObserver::OnCancelImpl(zx_signals_t signals) {
+  rust_port_observer_on_cancel(this, signals);
+}
+
+bool PortSignalObserver::MatchesKeyImpl(const void* port, uint64_t key) const {
+  return rust_port_observer_matches_key(this, port, key);
+}
 
 PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(0u) {
   DISPATCHER_VERIFY_OFFSET(PortDispatcher, kPortDispatcherStateOffset);
@@ -92,15 +85,16 @@ PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(0u) {
 IMPLEMENT_DISPATCHER_RUST_STATE(PortDispatcher, rust_port_dispatcher_state_get_lock,
                                 rust_port_dispatcher_state_destroy)
 
-zx::result<SignalObserver*> PortDispatcher::MakeObserver(uint32_t options, const Handle* handle,
-                                                         uint64_t key, zx_signals_t signals) const {
+zx::result<PortSignalObserver*> PortDispatcher::MakeObserver(uint32_t options, const Handle* handle,
+                                                             uint64_t key,
+                                                             zx_signals_t signals) const {
   PortSignalObserver* observer = nullptr;
   zx_status_t status =
       rust_port_dispatcher_make_observer(this, options, handle, key, signals, &observer);
   if (status != ZX_OK) {
     return zx::error(status);
   }
-  return zx::ok(static_cast<SignalObserver*>(observer));
+  return zx::ok(observer);
 }
 
 extern "C" {

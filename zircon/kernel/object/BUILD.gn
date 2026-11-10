@@ -56,6 +56,7 @@ source_set("object") {
     "root_job_observer_ffi.cc",
     "sampler_dispatcher.cc",
     "sampler_dispatcher_ffi.cc",
+    "signal_observer.cc",
     "socket_dispatcher.cc",
     "socket_dispatcher_ffi.cc",
     "stream_dispatcher.cc",
