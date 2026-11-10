@@ -8,6 +8,7 @@
 #include <lib/elfldltl/static-pie.h>
 
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 
 // This is called from start.S just before PhysMain, once the stack and
 // thread pointer are set up.  It is not declared in any header: nothing but

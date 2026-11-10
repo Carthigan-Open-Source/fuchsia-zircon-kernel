@@ -17,6 +17,7 @@
 #include <phys/address-space.h>
 #include <phys/elf-image.h>
 #include <phys/kernel-package/kernel-package.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include "../test-main.h"
@@ -87,7 +88,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
       return 1;
     }
 
-    add_one->AssertInterpMatchesBuildId(kAddOne, symbolize.build_id());
+    add_one->AssertInterpMatchesBuildId(kAddOne, *Self().build_id());
     unpatched =
         add_one->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kUnpatchedAddOne), {}, false);
     add_one->Relocate();
@@ -109,7 +110,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
       return 1;
     }
 
-    add_one->AssertInterpMatchesBuildId(kAddOne, symbolize.build_id());
+    add_one->AssertInterpMatchesBuildId(kAddOne, *Self().build_id());
     patched =
         add_one->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kPatchedAddOne), {}, false);
     add_one->Relocate();
@@ -147,7 +148,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
       return 1;
     }
 
-    multiply->AssertInterpMatchesBuildId(kMultiply, symbolize.build_id());
+    multiply->AssertInterpMatchesBuildId(kMultiply, *Self().build_id());
     patched_stub2 =
         multiply->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kMultiplyBy2), {}, false);
     multiply->Relocate();
@@ -186,7 +187,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
       return 1;
     }
 
-    multiply->AssertInterpMatchesBuildId(kMultiply, symbolize.build_id());
+    multiply->AssertInterpMatchesBuildId(kMultiply, *Self().build_id());
     patched_stub10 =
         multiply->Load(memalloc::Type::kPhysElf, emit_markup(ModuleId::kMultiplyBy10), {}, false);
     multiply->Relocate();

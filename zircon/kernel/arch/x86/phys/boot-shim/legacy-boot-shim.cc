@@ -19,7 +19,9 @@
 #include <phys/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
+#include <phys/elf-image.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>
@@ -72,7 +74,7 @@ void PhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
   gPhysStdout.set_console(FILE{&uart});
 
   LegacyBootShim shim(symbolize.name(), gLegacyBoot);
-  shim.set_build_id(symbolize.build_id());
+  shim.set_build_id(*Self().build_id());
   shim.Get<boot_shim::UartItem<>>().Init(uart.config());
 
   // The pool knows all the memory details, so populate the ZBI item that way.

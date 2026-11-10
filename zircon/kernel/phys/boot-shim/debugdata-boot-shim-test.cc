@@ -13,6 +13,8 @@
 
 #include <ktl/iterator.h>
 #include <ktl/string_view.h>
+#include <phys/elf-image.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include "turducken.h"
@@ -35,7 +37,7 @@ constexpr ktl::string_view kLog = "test log text\nsecond line of log";
 
 int TurduckenTest::Main(Zbi::iterator kernel_item) {
   Shim shim(gSymbolize->name());
-  shim.set_build_id(gSymbolize->build_id());
+  shim.set_build_id(*Self().build_id());
 
   LogBootZbiItems(kernel_item);
 

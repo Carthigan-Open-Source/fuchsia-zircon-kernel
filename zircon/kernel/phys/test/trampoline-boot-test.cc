@@ -31,6 +31,7 @@
 #include <phys/allocation/new.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 #include <pretty/cpp/sizes.h>
 

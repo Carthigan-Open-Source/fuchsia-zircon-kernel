@@ -8,96 +8,35 @@
 
 #include <inttypes.h>
 #include <lib/boot-options/boot-options.h>
-#include <lib/elfldltl/diagnostics.h>
-#include <lib/elfldltl/self.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <zircon/assert.h>
 
-#include <fbl/no_destructor.h>
 #include <ktl/iterator.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
-#include <ktl/variant.h>
 #include <phys/elf-image.h>
 #include <phys/runtime/exception.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/stack.h>
 #include <pretty/hexdump.h>
 
 #include <ktl/enforce.h>
-
-// These are defined by the phys.ld linker script.
-extern "C" ktl::byte __executable_start[], _edata[], _end[];
-extern "C" const ktl::byte __start_note_gnu_build_id[];
-extern "C" const ktl::byte __stop_note_gnu_build_id[];
-
-namespace {
-
-using LoadInfo = ElfImage::LoadInfo;
-using size_type = ElfImage::Elf::size_type;
-
-auto PanicDiagnostics(ktl::string_view name) {
-  return elfldltl::Diagnostics{
-      elfldltl::PrintfDiagnosticsReport(__zx_panic, name, ": "),
-      elfldltl::DiagnosticsPanicFlags(),
-  };
-}
-
-void PruneSegment(LoadInfo::ZeroFillSegment& segment, size_type memsz) {
-  segment = LoadInfo::ZeroFillSegment{segment.vaddr(), memsz};
-}
-
-void PruneSegment(LoadInfo::DataWithZeroFillSegment& segment, size_type memsz) {
-  ZX_DEBUG_ASSERT(memsz >= segment.filesz());
-  segment = LoadInfo::DataWithZeroFillSegment{
-      segment.offset(),
-      segment.vaddr(),
-      memsz,
-      segment.filesz(),
-  };
-}
-
-void PruneSegment(auto& segment, size_type memsz) {
-  // The final segment being pruned should only ever be either
-  // DataWithZeroFillSegment or pure ZeroFillSegment.
-  ZX_PANIC("impossible segment type for Symbolize::PruneFromSelf!");
-}
-
-}  // namespace
 
 Symbolize* gSymbolize = nullptr;
 
 Symbolize::Symbolize(const char* name, FILE* f) : name_{name}, output_{f}, writer_{{output_}} {
   gSymbolize = this;
 
-  InitSelf();
+  InitSelf(name_);
+  InitStacks();
 
   Context();
 }
 
-void Symbolize::InitSelf() {
-  using Phdr = ElfImage::Elf::Phdr;
-
-  auto memory = elfldltl::Self<>::Memory(__executable_start, _end);
-  auto bias = elfldltl::Self<>::LoadBias();
-
-  Phdr load_segment = {
-      .type = elfldltl::ElfPhdrType::kLoad,
-      .vaddr = memory.base(),
-      .filesz = _edata - __executable_start,
-      .memsz = memory.image().size_bytes(),
-  };
-  load_segment.flags = Phdr::kRead | Phdr::kWrite | Phdr::kExecute;
-
-  static fbl::NoDestructor<ElfImage> gSelfImage;
-  gSelfImage->InitSelf(name_, memory, bias, load_segment,
-                       {__start_note_gnu_build_id, __stop_note_gnu_build_id});
-
-  ZX_DEBUG_ASSERT(!self_);
-  self_ = gSelfImage.get();
-
+void Symbolize::InitStacks() {
   static constexpr Stack<BootStack> kBootStacks[] = {
       {boot_stack, "boot"},
       {phys_exception_stack, "exception"},
@@ -120,12 +59,6 @@ const char* ProgramName() {
   return "early-init";
 }
 
-elfldltl::ElfNote Symbolize::build_id() const {
-  ZX_DEBUG_ASSERT(self_);
-  ZX_DEBUG_ASSERT(self_->build_id());
-  return self_->build_id().value();
-}
-
 void Symbolize::Printf(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -134,11 +67,10 @@ void Symbolize::Printf(const char* fmt, ...) {
 }
 
 void Symbolize::ContextAlways(FILE* log) {
-  ZX_DEBUG_ASSERT(self_);
   decltype(writer_) log_writer{{log}};
   auto& writer = log ? log_writer : writer_;
   writer.Prefix(name_).Reset().Newline();
-  self_->SymbolizerContext(writer, 0, name_);
+  Self().SymbolizerContext(writer, 0, name_);
 }
 
 void Symbolize::Context() {
@@ -238,31 +170,6 @@ arch::ShadowCallStackBacktrace Symbolize::GetShadowCallStackBacktrace(uintptr_t 
     }
   }
   return backtrace;
-}
-
-void Symbolize::PruneFromSelf(uint64_t start, uint64_t end) {
-  // Modify the ZeroFillSegment or DataWithZeroFillSegment to prune the range.
-  auto adjust_memsz = [start, end, this](auto& segment) {
-    [[maybe_unused]] auto abs = segment.vaddr() + self_->load_bias();
-    ZX_DEBUG_ASSERT(start >= abs);
-    ZX_DEBUG_ASSERT(end >= start);
-    ZX_DEBUG_ASSERT(end - abs <= segment.memsz());
-    auto rel_end = static_cast<size_type>(start - self_->load_bias());
-    size_type new_memsz = rel_end - segment.vaddr();
-    ZX_DEBUG_ASSERT(new_memsz >= segment.filesz());
-    PruneSegment(segment, new_memsz);
-  };
-
-  // Adjusting the last segment in LoadInfo is actually done by removing the
-  // existing segment and then adding back its replacement.
-  auto& load_info = const_cast<ElfImage*>(self_)->load_info();
-  auto segment = load_info.RemoveLastSegment();
-  ktl::visit(adjust_memsz, segment);
-  auto diag = PanicDiagnostics(name_);
-  load_info.AddSegment(diag, segment);
-
-  // Reset the symbolizer markup for the new bounds.
-  ContextAlways();
 }
 
 void Symbolize::PrintRegisters(const PhysExceptionState& exc) {

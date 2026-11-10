@@ -17,6 +17,7 @@ library_headers("headers") {
     "phys/runtime/exception.h",
     "phys/runtime/info.h",
     "phys/runtime/main.h",
+    "phys/runtime/self.h",
     "phys/runtime/stack.h",
     "phys/runtime/symbolize.h",
   ]
@@ -38,9 +39,6 @@ library_headers("headers") {
 
     # <phys/runtime/main.h> has #include <lib/memalloc/range.h>
     "//zircon/kernel/phys/lib/memalloc:range.headers",
-
-    # <phys/runtime/symbolize.h> has #include <lib/elfldltl/note.h>
-    "//src/lib/elfldltl",
 
     # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>
     "//src/lib/symbolizer-markup:headers",
@@ -72,6 +70,7 @@ if (toolchain_environment == "kernel.phys") {
       "exception.cc",
       "panic.cc",
       "self-relocation.cc",
+      "self.cc",
       "stack.cc",
       "symbolize.cc",
     ]

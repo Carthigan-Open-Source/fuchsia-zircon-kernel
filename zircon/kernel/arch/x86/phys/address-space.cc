@@ -19,6 +19,7 @@
 #include <ktl/span.h>
 #include <phys/address-space.h>
 #include <phys/allocation/allocation.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>
@@ -76,7 +77,8 @@ void ArchSetUpAddressSpace(AddressSpace& aspace) {
   // still inside the .bss region of this executable!  The ElfImage and
   // Symbolize bookkeeping does not expect overlapping modules.  So trim the
   // self image's vaddr size (and final segment) to omit what's being taken here.
-  gSymbolize->PruneFromSelf(bootstrap_start, bootstrap_end);
+  PruneFromSelf(bootstrap_start, bootstrap_end);
+  gSymbolize->ContextAlways();
 
   aspace.SetPageTableAllocationBounds(bootstrap_start, bootstrap_end);
   SetUpAddressSpace(aspace);

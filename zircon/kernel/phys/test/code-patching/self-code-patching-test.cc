@@ -18,6 +18,7 @@
 #include <ktl/utility.h>
 #include <phys/address-space.h>
 #include <phys/allocation/zbitl.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include "../test-main.h"

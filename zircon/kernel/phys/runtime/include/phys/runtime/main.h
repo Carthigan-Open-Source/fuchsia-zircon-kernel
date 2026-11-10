@@ -55,10 +55,6 @@ extern "C" [[noreturn]] void PhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD
 // executable defines.  It can use printf (and stdout generally) freely.
 [[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
-// These are defined by the linker script and give the bounds of the memory
-// image, i.e. the load image plus the reserve_memory_size (bss).
-extern "C" __LOCAL ktl::byte PHYS_LOAD_ADDRESS[], _end[];
-
 // Read the boot loader data to initialize memory for "allocation.h" APIs.
 // The argument is the pointer to the ZBI, Multiboot info, Device Tree, etc.
 // depending on the particular phys environment.  This panics if no memory is

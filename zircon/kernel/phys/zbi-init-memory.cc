@@ -17,6 +17,7 @@
 #include <phys/allocation/allocation.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>

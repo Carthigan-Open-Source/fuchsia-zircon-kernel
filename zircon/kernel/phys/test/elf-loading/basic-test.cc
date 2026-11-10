@@ -18,6 +18,7 @@
 #include <phys/allocation/zbitl.h>
 #include <phys/elf-image.h>
 #include <phys/kernel-package/kernel-package.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 
 #include "../test-main.h"
@@ -71,7 +72,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
 
   // The GN target for get-int uses kernel_elf_interp() on this test binary.
   printf("Verifying PT_INTERP matches test build ID...\n");
-  elf.AssertInterpMatchesBuildId(kGetInt, symbolize.build_id());
+  elf.AssertInterpMatchesBuildId(kGetInt, *Self().build_id());
 
   // If the file can't be loaded in place, this Allocation owns its image.
   auto emit_markup = [&symbolize](const ElfImage& image) {

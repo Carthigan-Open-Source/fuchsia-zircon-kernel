@@ -31,6 +31,7 @@
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/log/log.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>
@@ -105,7 +106,7 @@ void RelocateElfKernel(ElfImage& kernel) {
   }
 
   // Make sure the kernel was built to match this physboot binary.
-  kernel.AssertInterpMatchesBuildId(gSymbolize->name(), gSymbolize->build_id());
+  kernel.AssertInterpMatchesBuildId(gSymbolize->name(), *Self().build_id());
 
   if (kernel.machine() != elfldltl::ElfMachine::kNative) [[unlikely]] {
     ZX_PANIC("ELF kernel e_machine %#" PRIx16 " != expected %#" PRIx16 "\n",

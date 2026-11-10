@@ -31,6 +31,7 @@
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/log/log.h>
 #include <phys/runtime/main.h>
+#include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>
@@ -245,7 +246,7 @@ void HandoffPrep::SetInstrumentation() {
 
   // LlvmProfdata reads the running executable's own instrumentation
   // sections.
-  const ElfImage& self = gSymbolize->self();
+  const ElfImage& self = Self();
   LlvmProfdata profdata;
   ZX_DEBUG_ASSERT(self.build_id());
   profdata.Init(self.build_id()->desc);

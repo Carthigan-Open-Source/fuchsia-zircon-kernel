@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SYMBOLIZE_H_
 
 #include <lib/arch/backtrace.h>
-#include <lib/elfldltl/note.h>
 #include <lib/symbolizer-markup/writer.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,12 +64,6 @@ class Symbolize {
   explicit Symbolize(const char* name, FILE* f = stdout);
 
   const char* name() const { return name_; }
-
-  // The running phys executable's own image.
-  const ElfImage& self() const { return *self_; }
-
-  // Return the ELF build ID note for the currently executing module.
-  elfldltl::ElfNote build_id() const;
 
   void set_stacks(ktl::span<const Stack<BootStack>> stacks) { stacks_ = stacks; }
 
@@ -139,24 +132,17 @@ class Symbolize {
   PHYS_SINGLETHREAD void PrintException(uint64_t vector, const char* vector_name,
                                         const PhysExceptionState& regs);
 
-  // The arguments must be a subrange of the self image's final segment's
-  // runtime vaddr bounds (i.e. a range of data + bss addresses).  That tail
-  // should no longer be considered part of the segment's or module's bounds.
-  void PruneFromSelf(uint64_t start, uint64_t end);
-
  private:
   [[gnu::format(printf, 2, 3)]] void Printf(const char* fmt, ...);
 
-  // Set up self_ (and the stacks) to describe the running executable.  This is
-  // a no-op in non-ELF (i.e. EFI) environments.
-  void InitSelf();
+  // Register the boot stacks for IsOnStack() and PrintStack().
+  void InitStacks();
 
   const char* name_;
   FILE* output_;
   ktl::span<const Stack<BootStack>> stacks_;
   ktl::span<const Stack<BootShadowCallStack>> shadow_call_stacks_;
   FileMarkupWriter writer_;
-  const ElfImage* self_ = nullptr;
   bool context_done_ = false;
 };
 
