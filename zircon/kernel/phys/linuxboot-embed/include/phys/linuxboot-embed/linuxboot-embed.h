@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_LINUXBOOT_EMBED_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_LINUXBOOT_EMBED_H_
+#ifndef ZIRCON_KERNEL_PHYS_LINUXBOOT_EMBED_INCLUDE_PHYS_LINUXBOOT_EMBED_LINUXBOOT_EMBED_H_
+#define ZIRCON_KERNEL_PHYS_LINUXBOOT_EMBED_INCLUDE_PHYS_LINUXBOOT_EMBED_LINUXBOOT_EMBED_H_
 
 #include <ktl/byte.h>
 #include <ktl/span.h>
@@ -22,4 +22,4 @@ size_t GetLinuxbootLinkMemorySize();
 // Return the size of the whole image embedded in the header, perhaps edited.
 size_t GetLinuxbootHeaderMemorySize();
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_LINUXBOOT_EMBED_H_
+#endif  // ZIRCON_KERNEL_PHYS_LINUXBOOT_EMBED_INCLUDE_PHYS_LINUXBOOT_EMBED_LINUXBOOT_EMBED_H_

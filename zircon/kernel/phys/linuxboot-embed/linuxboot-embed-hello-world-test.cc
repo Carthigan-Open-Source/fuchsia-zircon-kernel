@@ -9,7 +9,7 @@
 #include <ktl/algorithm.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/linuxboot-embed.h>
+#include <phys/linuxboot-embed/linuxboot-embed.h>
 #include <pretty/hexdump.h>
 
 #include "test-main.h"

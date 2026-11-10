@@ -27,7 +27,7 @@
 #include <phys/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-options.h>
-#include <phys/linuxboot-embed.h>
+#include <phys/linuxboot-embed/linuxboot-embed.h>
 #include <phys/runtime/main.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>

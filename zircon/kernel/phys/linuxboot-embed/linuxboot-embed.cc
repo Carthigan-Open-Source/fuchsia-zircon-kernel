@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/linuxboot-embed.h"
+#include "phys/linuxboot-embed/linuxboot-embed.h"
 
 #include <stddef.h>
 #include <stdint.h>

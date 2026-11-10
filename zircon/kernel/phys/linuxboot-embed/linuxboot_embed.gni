@@ -96,7 +96,7 @@ template("linuxboot_embed") {
       deps += [ invoker.shim_label ]
     }
 
-    script = "//zircon/kernel/phys/linuxboot-embed.py"
+    script = "//zircon/kernel/phys/linuxboot-embed/linuxboot-embed.py"
     outputs = [ output_file ]
     sources = [ shim_binary ] + invoker.inputs
     args = [

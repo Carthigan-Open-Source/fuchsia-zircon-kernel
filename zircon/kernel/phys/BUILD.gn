@@ -338,13 +338,6 @@ if (toolchain_environment == "kernel.phys" ||
       ]
     }
   }
-
-  source_set("linuxboot-embed") {
-    public = [ "include/phys/linuxboot-embed.h" ]
-    public_configs = [ ":includes" ]
-    sources = [ "linuxboot-embed.cc" ]
-    deps = [ "//zircon/kernel/lib/arch" ]
-  }
 }
 
 config("includes") {
@@ -369,6 +362,7 @@ group("boot_tests") {
   deps = [
     "boot-shim:boot_tests",
     "test",
+    "//zircon/kernel/phys/linuxboot-embed:boot_tests",
   ]
   if (all_cpu_phys_boot_tests) {
     foreach(cpu, standard_fuchsia_cpus) {
