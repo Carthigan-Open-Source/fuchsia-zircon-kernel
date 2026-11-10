@@ -77,18 +77,11 @@ void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
 
 zx_status_t VmAddressRegion::CreateRootLocked(VmAspace& aspace, uint32_t vmar_flags,
                                               fbl::RefPtr<VmAddressRegion>* out) {
-  DEBUG_ASSERT(out);
-
-  VmAddressRegion* vmar =
-      rust_vm_address_region_create_root(&aspace, aspace.base(), aspace.size(), vmar_flags);
-  if (!vmar) {
-    return ZX_ERR_NO_MEMORY;
+  VmAddressRegion* vmar;
+  zx_status_t status = rust_vm_address_region_create_root_locked(&aspace, vmar_flags, &vmar);
+  if (status != ZX_OK) {
+    return status;
   }
-
-  AssertHeld(vmar->lock_ref());
-  AssertHeld(vmar->region_lock_ref());
-
-  vmar->set_state_locked(LifeCycleState::ALIVE);
   *out = fbl::ImportFromRawPtr(vmar);
   return ZX_OK;
 }

@@ -741,6 +741,23 @@ impl VmAddressRegion {
         unsafe { &*bindings::cpp_vm_address_region_state(self.as_ffi_ptr()).cast() }
     }
 
+    /// Creates a root region. This will span the entire aspace.
+    fn create_root_locked(
+        aspace: &VmAspace,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        vmar_flags: u32,
+    ) -> Result<RefPtr<VmAddressRegion>, Status> {
+        let vmar =
+            RefPtr::pin_init(Self::new_root(aspace, aspace.base(), aspace.size(), vmar_flags))
+                .map_err(|_| {
+                    hint::cold_path();
+                    Status::NO_MEMORY
+                })?;
+        vmar.set_state_locked(region_token, aspace_token, LifeCycleState::Alive);
+        Ok(vmar)
+    }
+
     /// Creates a subregion of this region.
     pub fn create_sub_vmar(
         &self,
@@ -2541,14 +2558,26 @@ pub unsafe extern "C" fn rust_vm_address_region_set_memory_priority_locked(
     Status::result_into_raw(this.set_memory_priority_locked(&mut token, priority))
 }
 
+/// # Safety
+///
+/// The region lock and the aspace lock of `aspace` are held.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_create_root(
+pub unsafe extern "C" fn rust_vm_address_region_create_root_locked(
     aspace: &VmAspace,
-    base: usize,
-    size: usize,
     vmar_flags: u32,
-) -> Option<RefPtr<VmAddressRegion>> {
-    RefPtr::pin_init(VmAddressRegion::new_root(aspace, base, size, vmar_flags)).ok()
+    out: &mut MaybeUninit<RefPtr<VmAddressRegion>>,
+) -> Result<(), Status> {
+    // SAFETY: The region lock is held.
+    let mut region_token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    let mut aspace_token = unsafe { LockToken::new() };
+    out.write(VmAddressRegion::create_root_locked(
+        aspace,
+        &mut region_token,
+        &mut aspace_token,
+        vmar_flags,
+    )?);
+    Ok(())
 }
 
 /// # Safety

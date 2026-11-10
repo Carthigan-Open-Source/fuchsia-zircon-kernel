@@ -946,8 +946,8 @@ void rust_vm_address_region_destruct(void* storage);
 const char* rust_vm_address_region_name(const VmAddressRegion* vmar);
 void rust_vm_address_region_assert_canary(const VmAddressRegion* vmar);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
-VmAddressRegion* rust_vm_address_region_create_root(VmAspace* aspace, vaddr_t base, size_t size,
-                                                    uint32_t vmar_flags);
+zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
+                                                      VmAddressRegion** out);
 VmAddressRegion* rust_vm_address_region_create_child(VmAddressRegion* parent, vaddr_t base,
                                                      size_t size, uint32_t vmar_flags,
                                                      const char* name);
