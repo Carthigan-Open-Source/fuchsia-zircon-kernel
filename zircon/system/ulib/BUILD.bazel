@@ -16,6 +16,8 @@ test_suite(
         "//zircon/system/ulib/concurrent/tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/fzl/tests",
+        "//zircon/system/ulib/id_allocator/test:tests",
+        "//zircon/system/ulib/mmio-ptr/test:tests",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
         "//zircon/system/ulib/perftest/test:tests",
         "//zircon/system/ulib/pretty/rust:tests",
