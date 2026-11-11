@@ -64,9 +64,9 @@ std::string_view PrintVolatile(volatile const void* ptr, size_t size) {
 
 }  // namespace internal
 
-std::string PrintValue(uint32_t value) { return std::string{fbl::StringPrintf("%" PRIu32, value)}; }
-
 std::string PrintValue(int32_t value) { return std::string{fbl::StringPrintf("%" PRIi32, value)}; }
+
+std::string PrintValue(uint32_t value) { return std::string{fbl::StringPrintf("%" PRIu32, value)}; }
 
 std::string PrintValue(int64_t value) { return std::string{fbl::StringPrintf("%" PRIi64, value)}; }
 

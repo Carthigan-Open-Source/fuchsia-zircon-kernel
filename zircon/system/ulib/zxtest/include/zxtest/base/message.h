@@ -8,10 +8,13 @@
 #include <zircon/status.h>
 
 #include <array>
+#include <concepts>
+#include <cstring>
 #include <iterator>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 
 #include <fbl/string_printf.h>
 #include <zxtest/base/types.h>
@@ -20,35 +23,35 @@ namespace zxtest {
 
 namespace internal {
 
-inline std::string_view ToStringView(std::string_view str) { return str; }
+// A contiguous character range with a known size, such as std::string_view,
+// std::string, std::span<const char>, or a char array.
+template <typename T>
+concept SizedCharRange = requires(T&& str) {
+  { std::data(str) } -> std::convertible_to<const char*>;
+  { std::size(str) } -> std::convertible_to<size_t>;
+};
 
-// We avoid calling std::string_view's constructor of a single `const char*`
-// argument, as that will call std::char_traits<char>::length() which may not
-// support nullptrs.
-inline std::string_view ToStringView(const char* str) {
-  if (!str) {
-    return {};
-  }
-  return {str, strlen(str)};
+// Strings are compared like C strings, so a sized range ends at its first NUL
+// character (if any) but never reads past its size.
+constexpr std::string_view ToStringView(SizedCharRange auto&& str) {
+  std::string_view sv{std::data(str), std::size(str)};
+  return sv.substr(0, sv.find('\0'));
 }
 
-inline std::string_view ToStringView(char* str) {
-  return ToStringView(static_cast<const char*>(str));
+// C strings, including nullptr and other types that convert to const char*.
+template <std::convertible_to<const char*> T>
+  requires(!SizedCharRange<T>)
+constexpr std::string_view ToStringView(T&& str) {
+  const char* cstr = std::forward<T>(str);
+  return cstr ? std::string_view{cstr} : std::string_view{};
 }
 
-// Else, default to assuming that std::data will yield a C string.
-template <typename Stringlike>
-inline std::enable_if_t<!std::is_convertible_v<Stringlike, nullptr_t>, std::string_view>
-ToStringView(const Stringlike& str) {
-  static_assert(
-      std::is_convertible_v<decltype(std::data(std::declval<Stringlike&>())), const char*>);
-  return ToStringView(std::data(str));
-}
-
-template <typename Stringlike>
-inline std::enable_if_t<std::is_convertible_v<Stringlike, nullptr_t>, std::string_view>
-ToStringView(const Stringlike& str) {
-  return {};
+// Other types that convert (even explicitly) to std::string_view.
+template <typename T>
+  requires(!SizedCharRange<T> && !std::convertible_to<T, const char*> &&
+           std::constructible_from<std::string_view, T>)
+constexpr std::string_view ToStringView(T&& str) {
+  return ToStringView(std::string_view(std::forward<T>(str)));
 }
 
 }  // namespace internal
@@ -115,7 +118,7 @@ std::string PrintValue(const T* value) {
 std::string PrintValue(int32_t value);
 std::string PrintValue(uint32_t value);
 std::string PrintValue(int64_t value);
-std::string PrintValue(uint64_t& value);
+std::string PrintValue(uint64_t value);
 std::string PrintValue(float value);
 std::string PrintValue(double value);
 std::string PrintValue(const char* value);
@@ -129,6 +132,10 @@ std::string PrintStatus(zx_status_t status);
 // For tuples, recursively print the individual components.
 template <typename... Ts>
 std::string PrintValue(const std::tuple<Ts...>& value) {
+  if constexpr (sizeof...(Ts) == 0) {
+    return "{ }";
+  }
+
   const auto strings = std::apply(
       [&](auto&&... elems) {
         return std::array<std::string, sizeof...(Ts)>{

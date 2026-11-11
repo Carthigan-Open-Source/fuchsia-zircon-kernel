@@ -184,12 +184,12 @@
   [&] -> std::string { return std::string(desc) + std::string{fbl::StringPrintf(" " __VA_ARGS__)}; }
 
 #define LIB_ZXTEST_COMPARE_FN(op) \
-  [](const auto& expected_, const auto& actual_) { return op(expected_, actual_); }
+  [](const auto& actual_, const auto& expected_) { return op(actual_, expected_); }
 
 #define LIB_ZXTEST_COMPARE_3_FN(op, third_param)                 \
   [](auto param) {                                               \
-    return [param](const auto& expected_, const auto& actual_) { \
-      return op(expected_, actual_, param);                      \
+    return [param](const auto& actual_, const auto& expected_) { \
+      return op(actual_, expected_, param);                      \
     };                                                           \
   }(third_param)
 
