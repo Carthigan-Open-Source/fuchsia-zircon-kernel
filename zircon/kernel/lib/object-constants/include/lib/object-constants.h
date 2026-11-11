@@ -206,15 +206,6 @@ constexpr size_t kPortPacketHandleOffset = 64;
 constexpr size_t kPortPacketObserverOffset = 72;
 constexpr size_t kPortPacketAllocatorOffset = 80;
 
-// Size and alignment for PortPacketArena.
-#if (defined(SCHEDULER_LOCK_SPIN_TRACING_ENABLED) && SCHEDULER_LOCK_SPIN_TRACING_ENABLED) || \
-    (defined(LOCK_NAME_TRACING_ENABLED) && LOCK_NAME_TRACING_ENABLED)
-constexpr size_t kPortPacketArenaSize = 280;
-#else
-constexpr size_t kPortPacketArenaSize = 272;
-#endif
-constexpr size_t kPortPacketArenaAlign = 8;
-
 // Size and alignment for FutexContext (Rust state).
 constexpr size_t kFutexContextStorageSize = 56;
 constexpr size_t kFutexContextStorageAlign = 8;

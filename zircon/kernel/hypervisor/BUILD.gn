@@ -26,7 +26,6 @@ source_set("hypervisor") {
     "//zircon/kernel/arch/$zircon_cpu/hypervisor",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/object-constants",
   ]
 }
 
@@ -55,7 +54,7 @@ kernel_rust_mod("hypervisor-rs") {
     "//src/lib/ksync",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
-    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/kernel/lib/object_cache:object_cache-rs",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/range_check:range_check_rs",
     "//zircon/system/ulib/bitmap/rust:bitmap",

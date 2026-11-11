@@ -4,22 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/object-constants.h>
 #include <stddef.h>
 
 #include <new>
 
-#include <fbl/arena.h>
 #include <hypervisor/trap_map.h>
 #include <kernel/ffi.h>
-#include <kernel/mutex.h>
-
-namespace hypervisor {
-
-static_assert(sizeof(PortPacketArena) == kPortPacketArenaSize);
-static_assert(alignof(PortPacketArena) == kPortPacketArenaAlign);
-
-}  // namespace hypervisor
 
 extern "C" {
 
@@ -36,35 +26,6 @@ zx_status_t rust_trap_map_insert_trap(hypervisor::TrapMap* trap_map, uint32_t ki
                                       uint64_t key);
 zx_status_t rust_trap_map_find_trap(const hypervisor::TrapMap* trap_map, uint32_t kind,
                                     zx_gpaddr_t addr, hypervisor::Trap** out);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_port_packet_arena_init(
-    ffi::Uninitialized<hypervisor::PortPacketArena>* arena) {
-  arena->Initialize();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_port_packet_arena_destroy(hypervisor::PortPacketArena* arena) {
-  arena->~PortPacketArena();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_port_packet_arena_init_pool(hypervisor::PortPacketArena* arena,
-                                                              const char* name, size_t ob_size,
-                                                              size_t max_count) {
-  return arena->Init(name, ob_size, max_count);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_port_packet_arena_alloc(hypervisor::PortPacketArena* arena) {
-  return arena->Alloc();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_port_packet_arena_free(hypervisor::PortPacketArena* arena,
-                                                  void* port_packet) {
-  arena->Free(port_packet);
-}
 
 }  // extern "C"
 
