@@ -24,6 +24,7 @@ use boot_options::BootOptions;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use debug::{dprintf, ltracef, ltracef_level};
+use libarch::EarlyTicks;
 use regio::arm64::{SysReg, spec};
 use zbi::DcfgArmGenericTimerDriver;
 use zx_status::Status;
@@ -186,9 +187,6 @@ fn read_cntvct() -> u64 {
     TIMER_REG_CNTVCT.read()
 }
 
-pub use libarch::EarlyTicks;
-
-zr::static_assert_size_and_align!(EarlyTicks, 16, 8);
 zr::static_assert_size_and_align!(DcfgArmGenericTimerDriver, 16, 4);
 
 struct TimerRegProcs {

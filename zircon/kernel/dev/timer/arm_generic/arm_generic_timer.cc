@@ -15,7 +15,6 @@
 
 #include "arm_generic_timer_ffi.h"
 
-static_assert(sizeof(arch::EarlyTicks) == 16 && alignof(arch::EarlyTicks) == 8);
 static_assert(sizeof(zbi_dcfg_arm_generic_timer_driver_t) == 16 &&
               alignof(zbi_dcfg_arm_generic_timer_driver_t) == 4);
 
