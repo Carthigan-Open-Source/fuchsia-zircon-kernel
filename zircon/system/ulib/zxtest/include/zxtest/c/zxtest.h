@@ -298,6 +298,9 @@ static void zxtest_clean_buffer(char** buffer) { free(*buffer); }
   LIB_ZXTEST_CHECK_VAR_COERCE(op, expected, actual, LIB_ZXTEST_COMMON_VAR_TYPE(expected, actual), \
                               fatal, file, line, desc, ##__VA_ARGS__)
 
+#define LIB_ZXTEST_CHECK_BOOL(expected, actual, fatal, file, line, desc, ...) \
+  LIB_ZXTEST_CHECK_VAR(LIB_ZXTEST_BOOL, expected, actual, fatal, file, line, desc, ##__VA_ARGS__)
+
 #define LIB_ZXTEST_FAIL_NO_RETURN(fatal, desc, ...)                         \
   do {                                                                      \
     LIB_ZXTEST_CHECK_RUNNING();                                             \

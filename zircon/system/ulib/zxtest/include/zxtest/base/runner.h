@@ -297,14 +297,16 @@ class Runner {
   void EnableAsserts() { test_driver_.EnableAsserts(); }
   void DisableAsserts() { test_driver_.DisableAsserts(); }
 
-  void PushTrace(zxtest::Message* trace) { scoped_traces_.push_back(trace); }
-  void PopTrace() { scoped_traces_.pop_back(); }
+  // The scoped traces are thread-local, not per-Runner.
+  static void PushTrace(SourceLocation location, std::string_view message);
+  static void PopTrace();
 
   std::span<zxtest::Message*> GetScopedTraces() { return scoped_traces_; }
 
  private:
   friend class RunnerTestPeer;
 
+  static thread_local std::vector<std::unique_ptr<zxtest::Message>> owned_scoped_traces_;
   static thread_local std::vector<zxtest::Message*> scoped_traces_;
 
   TestRef RegisterTest(std::string_view test_case_name, std::string_view test_name,

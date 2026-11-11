@@ -5,10 +5,12 @@
 #ifndef ZXTEST_BASE_MESSAGE_H_
 #define ZXTEST_BASE_MESSAGE_H_
 
+#include <zircon/compiler.h>
 #include <zircon/status.h>
 
 #include <array>
 #include <concepts>
+#include <cstdarg>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -90,6 +92,9 @@ std::string ToHex(const void* ptr, size_t size);
 // It's not necessarily safe to do pointer arithmetic on volatiles because of alignment issues, so
 // just print whether the pointer is nullptr/empty/normal.
 std::string_view PrintVolatile(volatile const void* ptr, size_t size);
+
+std::string FormatDescriptionV(std::string_view desc, const char* fmt, va_list args);
+std::string FormatDescription(std::string_view desc, const char* fmt, ...) __PRINTFLIKE(2, 3);
 
 }  // namespace internal
 

@@ -62,6 +62,30 @@ std::string_view PrintVolatile(volatile const void* ptr, size_t size) {
   return "<ptr>";
 }
 
+std::string FormatDescriptionV(std::string_view desc, const char* fmt, va_list args) {
+  if (fmt[0] == ' ' && fmt[1] == '\0') {
+    std::string result;
+    result.reserve(desc.size() + 1);
+    result.append(desc);
+    result.push_back(' ');
+    return result;
+  }
+  fbl::String extra = fbl::StringVPrintf(fmt, args);
+  std::string result;
+  result.reserve(desc.size() + extra.size());
+  result.append(desc);
+  result.append(extra.data(), extra.size());
+  return result;
+}
+
+std::string FormatDescription(std::string_view desc, const char* fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  std::string result = FormatDescriptionV(desc, fmt, args);
+  va_end(args);
+  return result;
+}
+
 }  // namespace internal
 
 std::string PrintValue(int32_t value) { return std::string{fbl::StringPrintf("%" PRIi32, value)}; }

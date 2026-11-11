@@ -180,8 +180,10 @@
 #define LIB_ZXTEST_BYTENE(actual, expected, size) !(LIB_ZXTEST_BYTEEQ(actual, expected, size))
 
 // Functions used as arguments for EvaluateCondition.
-#define LIB_ZXTEST_DESC_PROVIDER(desc, ...) \
-  [&] -> std::string { return std::string(desc) + std::string{fbl::StringPrintf(" " __VA_ARGS__)}; }
+#define LIB_ZXTEST_DESC_PROVIDER(desc, ...)                            \
+  [__VA_OPT__(&)]() -> std::string {                                   \
+    return zxtest::internal::FormatDescription(desc, " " __VA_ARGS__); \
+  }
 
 #define LIB_ZXTEST_COMPARE_FN(op) \
   [](const auto& actual_, const auto& expected_) { return op(actual_, expected_); }

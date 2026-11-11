@@ -1273,4 +1273,14 @@ TEST(ZxTestAssertionStreamTest, AssertContainedInUnbracedBranches) {
   TEST_CHECKPOINT();
 }
 
+TEST(ZxTestAssertionStreamTest, CapturelessLambdaConstexprScalar) {
+  TEST_EXPECTATION(CHECKPOINT_REACHED, NO_ERRORS, "Captureless lambda stream failed.");
+  constexpr ptrdiff_t kTlsBias = -16;
+  auto fn = [](size_t tp_offset) {
+    ASSERT_LT(tp_offset + kTlsBias, 64u) << " tp_offset " << tp_offset << " + bias " << kTlsBias;
+  };
+  fn(32);
+  TEST_CHECKPOINT();
+}
+
 }  // namespace
