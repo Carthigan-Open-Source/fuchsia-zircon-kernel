@@ -35,14 +35,21 @@ class Mutex;
 // `# Safety` sections in mutex.rs for their preconditions.
 extern "C" {
 void rust_mutex_destroy(Mutex* mutex);
-void rust_mutex_acquire_common(Mutex* mutex, zx_duration_t spin_max_duration)
-    TA_EXCL(chainlock_transaction_token);
-[[nodiscard]] bool rust_mutex_acquire_common_with_timeslice_extension(
-    Mutex* mutex, zx_duration_t spin_max_duration, zx_duration_t timeslice_extension)
+void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration)
     TA_EXCL(chainlock_transaction_token);
 void rust_mutex_release(Mutex* mutex) TA_EXCL(chainlock_transaction_token);
+bool rust_mutex_is_held(const Mutex* mutex);
+void rust_mutex_assert_held(const Mutex* mutex);
+bool rust_mutex_is_contested(const Mutex* mutex);
+
+[[nodiscard]] bool rust_critical_mutex_acquire(CriticalMutex* mutex,
+                                               zx_duration_t spin_max_duration)
+    TA_EXCL(chainlock_transaction_token);
 void rust_critical_mutex_release(CriticalMutex* mutex, bool should_clear)
     TA_EXCL(chainlock_transaction_token);
+bool rust_critical_mutex_is_held(const CriticalMutex* mutex);
+void rust_critical_mutex_assert_held(const CriticalMutex* mutex);
+bool rust_critical_mutex_is_contested(const CriticalMutex* mutex);
 }
 
 // Kernel mutex support.
@@ -73,43 +80,27 @@ class TA_CAP("mutex") Mutex
   static constexpr zx_duration_t DEFAULT_TIMESLICE_EXTENSION = SPIN_MAX_DURATION;
 
   // Acquire the mutex.
-  inline void Acquire(zx_duration_t spin_max_duration = SPIN_MAX_DURATION) TA_ACQ();
+  void Acquire(zx_duration_t spin_max_duration = SPIN_MAX_DURATION) TA_ACQ() {
+    rust_mutex_acquire(this, spin_max_duration);
+  }
 
   // Release the mutex. Must be held by the current thread.
   void Release() TA_REL() { rust_mutex_release(this); }
 
   // does the current thread hold the mutex?
-  bool IsHeld() const { return (holder() == Thread::Current::Get()); }
+  bool IsHeld() const { return rust_mutex_is_held(this); }
 
   // Panic unless the given lock is held.
   //
   // Can be used when thread safety analysis can't prove you are holding
   // a lock. The asserts may be optimized away in release builds.
-  void AssertHeld() const TA_ASSERT() { DEBUG_ASSERT(IsHeld()); }
-
-  // <jedi_mindtrick>This is not the method you are looking for.</jedi_mindtrick>
-  void MarkReleased() const TA_REL() {}
+  void AssertHeld() const TA_ASSERT() { rust_mutex_assert_held(this); }
 
   // Is the mutex contested i.e. is at least one thread blocked waiting on it?
   //
   // The contested flag does not track threads which are spin-waiting on the
   // Mutex and have yet to enter a blocking phase.
-  bool IsContested() const { return val() & STATE_FLAG_CONTESTED; }
-
- protected:
-  // TimesliceExtension is used to control whether a timeslice extension will be
-  // set and if so, what value will be used.
-  template <bool Enabled>
-  struct TimesliceExtension;
-
-  // Used by both Mutex and CriticalMutex.
-  //
-  // If TimesliceExtensionEnabled is true, attempt to set the timeslice
-  // extension after acquiring the mutex and return true if the extension was
-  // set.  Otherwise, return false.
-  template <bool TimesliceExtensionEnabled>
-  bool AcquireCommon(zx_duration_t spin_max_duration,
-                     TimesliceExtension<TimesliceExtensionEnabled> timeslice_extension);
+  bool IsContested() const { return rust_mutex_is_contested(this); }
 
  private:
   friend struct MutexLayout;
@@ -118,15 +109,6 @@ class TA_CAP("mutex") Mutex
   static constexpr uintptr_t STATE_FREE = 0u;
   static constexpr uintptr_t STATE_FLAG_CONTESTED = 1u;
 
-  // Accessors to extract the holder pointer from the val member
-  uintptr_t val() const { return val_.load(ktl::memory_order_relaxed); }
-
-  static Thread* holder_from_val(uintptr_t value) {
-    return reinterpret_cast<Thread*>(value & ~STATE_FLAG_CONTESTED);
-  }
-
-  Thread* holder() const { return holder_from_val(val()); }
-
   fbl::Canary<MAGIC> magic_;
 
   // See the comment near the start of Mutex::acquire_contended_mutex in
@@ -134,42 +116,11 @@ class TA_CAP("mutex") Mutex
   // affects the spin phase behavior of Mutex::acquire_contended_mutex
   ktl::atomic<cpu_num_t> maybe_acquired_on_cpu_{INVALID_CPU};
   // Holds the owning Thread* bitwise-ORed with STATE_FLAG_CONTESTED, or STATE_FREE. C++ only
-  // initializes this to STATE_FREE and reads it; all mutations are performed by Rust, which types
-  // this word as AtomicPtr<Thread> and dereferences the holders it loads.
+  // initializes this to STATE_FREE; all accesses are performed by Rust, which types this word as
+  // AtomicPtr<Thread> and dereferences the holders it loads.
   ktl::atomic<uintptr_t> val_{STATE_FREE};
   LazyOwnedWaitQueue wait_;
 };
-
-// TimesliceExtension specializations for Mutex::Acquire and
-// Mutex::AcquireCommon.
-//
-// No timeslice extension.
-template <>
-struct Mutex::TimesliceExtension<false> {};
-// A timeslice extension of |value| nanoseconds.
-template <>
-struct Mutex::TimesliceExtension<true> {
-  zx_duration_t value;
-};
-
-template <>
-inline bool Mutex::AcquireCommon<false>(zx_duration_t spin_max_duration,
-                                        TimesliceExtension<false>) {
-  // Without a timeslice extension no extension is ever set.
-  rust_mutex_acquire_common(this, spin_max_duration);
-  return false;
-}
-
-template <>
-inline bool Mutex::AcquireCommon<true>(zx_duration_t spin_max_duration,
-                                       TimesliceExtension<true> timeslice_extension) {
-  return rust_mutex_acquire_common_with_timeslice_extension(this, spin_max_duration,
-                                                            timeslice_extension.value);
-}
-
-inline void Mutex::Acquire(zx_duration_t spin_max_duration) TA_ACQ() {
-  AcquireCommon(spin_max_duration, TimesliceExtension<false>{});
-}
 
 // CriticalMutex is a mutex variant that uses a thread timeslice extension to
 // disable preemption for a limited time during the critical section.
@@ -214,10 +165,7 @@ class TA_CAP("mutex") CriticalMutex : private Mutex {
   enum class ShouldClear : bool { No = false, Yes = true };
   [[nodiscard]] ShouldClear Acquire(zx_duration_t spin_max_duration = Mutex::SPIN_MAX_DURATION)
       TA_ACQ() {
-    // TODO(maniscalco): What's the right duration here?  Is it a function of
-    // spin_max_duration?
-    const TimesliceExtension<true> timeslice_extension{spin_max_duration};
-    return static_cast<ShouldClear>(Mutex::AcquireCommon(spin_max_duration, timeslice_extension));
+    return static_cast<ShouldClear>(rust_critical_mutex_acquire(this, spin_max_duration));
   }
 
   // Release the mutex. Must be held by the current thread. The |should_clear| parameter is the
@@ -227,13 +175,13 @@ class TA_CAP("mutex") CriticalMutex : private Mutex {
   }
 
   // See |Mutex::IsHeld|.
-  bool IsHeld() const { return Mutex::IsHeld(); }
+  bool IsHeld() const { return rust_critical_mutex_is_held(this); }
 
   // See |Mutex::AssertHeld|.
-  void AssertHeld() const TA_ASSERT() { Mutex::AssertHeld(); }
+  void AssertHeld() const TA_ASSERT() { rust_critical_mutex_assert_held(this); }
 
   // See |Mutex::IsContested|.
-  bool IsContested() const { return Mutex::IsContested(); }
+  bool IsContested() const { return rust_critical_mutex_is_contested(this); }
 
   // We inherited privately from Mutex, which hides the SetLockClassId method
   // from lockdep.  Explicitly pass the call it makes to SetLockClassId to the

@@ -988,6 +988,7 @@ impl PreemptionState {
     /// non-zero and a timeslice extension is in place, the extension will be
     /// activated, but preemption will not occur until the count has dropped to
     /// zero and the extension has expired or has been clear.
+    #[inline]
     pub fn set_timeslice_extension(
         &self,
         extension_duration: zx_types::zx_duration_mono_t,
@@ -4404,9 +4405,15 @@ impl PreemptDisabledToken {
 /// is requested while the preempt disable count is non-zero and a timeslice extension is in place,
 /// the extension will be activated, but preemption will not occur until the count has dropped to
 /// zero and the extension has expired or has been cleared.
+#[inline]
 pub fn preempt_set_timeslice_extension(duration: DurationMono) -> bool {
-    // SAFETY: As in `preempt_disable`.
-    unsafe { (*current_preemption_state()).set_timeslice_extension(duration.0) }
+    // SAFETY: As in `preempt_disable`, and `current_preemption_state()` is by construction the
+    // current thread's non-null, aligned preemption state.
+    unsafe {
+        NonNull::new_unchecked(current_preemption_state().cast_mut())
+            .as_ref()
+            .set_timeslice_extension(duration.0)
+    }
 }
 
 /// Unconditionally clears any timeslice extension.

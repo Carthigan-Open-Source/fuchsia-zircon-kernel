@@ -11,8 +11,8 @@
 //! [`TrackedCriticalMutex`]) and their lock policies, which are re-exported from
 //! `crate::ksync_kernel`.
 //!
-//! The C++ `Mutex` and `CriticalMutex` methods `~Mutex`, `AcquireCommon`, and `Release` forward
-//! to the `rust_*mutex_*` functions at the bottom of this file.
+//! The C++ `Mutex` and `CriticalMutex` methods forward to the `rust_*mutex_*` functions at the
+//! bottom of this file.
 
 use affine::Round;
 use core::cell::UnsafeCell;
@@ -347,7 +347,7 @@ impl Mutex {
     /// The caller must be in blockable thread context (so the current thread is live while it
     /// runs), hold no spinlocks, have no `ChainLockTransaction` active on the current CPU, and not
     /// already hold this mutex.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn acquire(&self, spin_max_duration: DurationMono) {
         // SAFETY: Forwarded from the caller.
         unsafe { self.acquire_common(spin_max_duration, NoTimesliceExtension) };
@@ -428,7 +428,7 @@ impl Mutex {
     ///
     /// Can be used when thread safety analysis can't prove you are holding
     /// a lock. The asserts may be optimized away in release builds.
-    #[inline]
+    #[inline(always)]
     pub fn assert_held(&self) {
         debug_assert!(self.is_held());
     }
@@ -437,7 +437,7 @@ impl Mutex {
     ///
     /// The contested flag does not track threads which are spin-waiting on the
     /// Mutex and have yet to enter a blocking phase.
-    #[inline]
+    #[inline(always)]
     pub fn is_contested(&self) -> bool {
         (self.val().addr() & STATE_FLAG_CONTESTED) != 0
     }
@@ -542,6 +542,7 @@ impl Mutex {
     /// by the current thread: it must be unlocked, with no threads blocked on or attempting to
     /// acquire it, and no thread may use it after this returns. Other threads may only still be
     /// finishing a release of it (see [`Mutex::release_contended_mutex`]).
+    #[inline]
     unsafe fn destroy(&self) {
         self.magic().assert();
         debug_assert!(!blocking_disallowed());
@@ -638,14 +639,8 @@ impl Mutex {
                 // To ensure there is no gap between acquiring the mutex, and setting the timeslice
                 // extension, we optimistically set the timeslice extension first. Should acquiring
                 // the mutex fail we will roll it back.
-                //
-                // SAFETY: The caller guarantees we are in thread context, where the current thread
-                // is live while it runs. The reference is only formed when needed, keeping its
-                // validity checks off the fast path without a timeslice extension.
-                let current_thread: &Thread = unsafe { &*current_thread_ptr };
-                set_extension = current_thread
-                    .preemption_state()
-                    .set_timeslice_extension(timeslice_extension.value().0);
+                set_extension =
+                    thread::preempt_set_timeslice_extension(timeslice_extension.value());
             }
 
             // Fast path: The mutex is unlocked and uncontested. Try to acquire it immediately.
@@ -1619,7 +1614,7 @@ impl CriticalMutex {
     ///
     /// As for [`Mutex::acquire`].
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub unsafe fn acquire(&self, spin_max_duration: DurationMono) -> bool {
         // TODO(maniscalco): What's the right duration here?  Is it a function of
         // spin_max_duration?
@@ -1653,13 +1648,13 @@ impl CriticalMutex {
     }
 
     /// See [`Mutex::assert_held`].
-    #[inline]
+    #[inline(always)]
     pub fn assert_held(&self) {
         self.mutex.assert_held();
     }
 
     /// See [`Mutex::is_contested`].
-    #[inline]
+    #[inline(always)]
     pub fn is_contested(&self) -> bool {
         self.mutex.is_contested()
     }
@@ -2044,10 +2039,7 @@ pub unsafe extern "C" fn rust_mutex_destroy(mutex: &Mutex) {
     unsafe { mutex.destroy() };
 }
 
-/// C++ FFI entry point for `Mutex::AcquireCommon<false>()`.
-///
-/// Returns nothing, unlike `AcquireCommon<false>()` which always returns false, so that the
-/// contended path can be a tail call and the uncontended path needs no stack frame.
+/// C++ FFI entry point for `Mutex::Acquire()`.
 ///
 /// # Safety
 ///
@@ -2057,31 +2049,9 @@ pub unsafe extern "C" fn rust_mutex_destroy(mutex: &Mutex) {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_acquire_common(mutex: &Mutex, spin_max_duration: DurationMono) {
+pub unsafe extern "C" fn rust_mutex_acquire(mutex: &Mutex, spin_max_duration: DurationMono) {
     // SAFETY: Forwarded from the caller.
-    unsafe { mutex.acquire_common(spin_max_duration, NoTimesliceExtension) };
-}
-
-/// C++ FFI entry point for `Mutex::AcquireCommon<true>()`.
-///
-/// # Safety
-///
-/// As for [`rust_mutex_acquire_common`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/mutex.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_acquire_common_with_timeslice_extension(
-    mutex: &Mutex,
-    spin_max_duration: DurationMono,
-    timeslice_extension: DurationMono,
-) -> bool {
-    // SAFETY: Forwarded from the caller.
-    unsafe {
-        mutex.acquire_common(
-            spin_max_duration,
-            WithTimesliceExtension { value: timeslice_extension },
-        )
-    }
+    unsafe { mutex.acquire(spin_max_duration) };
 }
 
 /// C++ FFI entry point for `Mutex::Release()`.
@@ -2104,6 +2074,46 @@ pub unsafe extern "C" fn rust_mutex_release(mutex: NonNull<Mutex>) {
     unsafe { Mutex::release(mutex) }
 }
 
+/// C++ FFI entry point for `Mutex::IsHeld()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_mutex_is_held(mutex: &Mutex) -> bool {
+    mutex.is_held()
+}
+
+/// C++ FFI entry point for `Mutex::AssertHeld()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_mutex_assert_held(mutex: &Mutex) {
+    mutex.assert_held();
+}
+
+/// C++ FFI entry point for `Mutex::IsContested()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_mutex_is_contested(mutex: &Mutex) -> bool {
+    mutex.is_contested()
+}
+
+/// C++ FFI entry point for `CriticalMutex::Acquire()`.
+///
+/// # Safety
+///
+/// As for [`rust_mutex_acquire`].
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_critical_mutex_acquire(
+    mutex: &CriticalMutex,
+    spin_max_duration: DurationMono,
+) -> bool {
+    // SAFETY: Forwarded from the caller.
+    unsafe { mutex.acquire(spin_max_duration) }
+}
+
 /// C++ FFI entry point for `CriticalMutex::Release()`.
 ///
 /// # Safety
@@ -2118,6 +2128,30 @@ pub unsafe extern "C" fn rust_critical_mutex_release(
 ) {
     // SAFETY: Forwarded from the caller.
     unsafe { CriticalMutex::release(mutex, should_clear) }
+}
+
+/// C++ FFI entry point for `CriticalMutex::IsHeld()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_critical_mutex_is_held(mutex: &CriticalMutex) -> bool {
+    mutex.is_held()
+}
+
+/// C++ FFI entry point for `CriticalMutex::AssertHeld()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_critical_mutex_assert_held(mutex: &CriticalMutex) {
+    mutex.assert_held();
+}
+
+/// C++ FFI entry point for `CriticalMutex::IsContested()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_critical_mutex_is_contested(mutex: &CriticalMutex) -> bool {
+    mutex.is_contested()
 }
 
 /// Mutex tests.
