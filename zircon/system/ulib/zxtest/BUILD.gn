@@ -132,11 +132,7 @@ static_library("zxtest") {
   } else {
     deps = []
   }
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
-  public_configs = [
-    ":prod_config",
-    "//build/config:Wno-vla-cxx-extension",
-  ]
+  public_configs = [ ":prod_config" ]
   visibility = [ "//*" ]
   public_deps = _ZXTEST_DEPS
 }
@@ -149,12 +145,10 @@ static_library("zxtest-streams") {
   } else {
     deps = []
   }
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   defines = [ "ZXTEST_USE_STREAMABLE_MACROS" ]
   public_configs = [
     ":prod_config",
     ":zxtest_enable_streamable_assertions",
-    "//build/config:Wno-vla-cxx-extension",
   ]
   visibility = [ "//*" ]
   public_deps = _ZXTEST_DEPS

@@ -80,15 +80,8 @@ fx_cc_library(
         "@platforms//os:fuchsia": ["//src/sys/test_runners/gtest:zxtest"],
         "//conditions:default": [],
     }),
-    # TODO(https://fxbug.dev/42085293): zxtest uses VLAs. GN suppresses the
-    # warning for every dependent through a public config, but Bazel copts
-    # don't propagate, so dependents that use the zxtest macros need this too.
-    copts = ["-Wno-vla-cxx-extension"],
     includes = ["include"],
-    public_configs = [
-        ":prod_config",
-        "//build/config:Wno-vla-cxx-extension",
-    ],
+    public_configs = [":prod_config"],
     # Used by tests across the tree.
     visibility = ["//:__subpackages__"],
     deps = _ZXTEST_DEPS,
@@ -102,13 +95,11 @@ fx_cc_library(
         "@platforms//os:fuchsia": ["//src/sys/test_runners/gtest:zxtest"],
         "//conditions:default": [],
     }),
-    copts = ["-Wno-vla-cxx-extension"],
     defines = ["ZXTEST_USE_STREAMABLE_MACROS"],
     includes = ["include"],
     public_configs = [
         ":prod_config",
         ":zxtest_enable_streamable_assertions",
-        "//build/config:Wno-vla-cxx-extension",
     ],
     # Used by tests across the tree.
     visibility = ["//:__subpackages__"],

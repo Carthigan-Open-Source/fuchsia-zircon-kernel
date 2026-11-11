@@ -8,11 +8,10 @@
 #include <zircon/compiler.h>
 #include <zircon/status.h>
 
-#include <array>
 #include <concepts>
 #include <cstdarg>
-#include <cstring>
 #include <iterator>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -94,6 +93,7 @@ std::string_view PrintVolatile(volatile const void* ptr, size_t size);
 
 std::string FormatDescriptionV(std::string_view desc, const char* fmt, va_list args);
 std::string FormatDescription(std::string_view desc, const char* fmt, ...) __PRINTFLIKE(2, 3);
+std::string PrintAsTuple(std::span<const std::string> tuple);
 
 }  // namespace internal
 
@@ -132,42 +132,17 @@ std::string PrintStatus(zx_status_t status);
 
 // For tuples, recursively print the individual components.
 template <typename... Ts>
-std::string PrintValue(const std::tuple<Ts...>& value) {
+inline std::string PrintValue(const std::tuple<Ts...>& value) {
   if constexpr (sizeof...(Ts) == 0) {
     return "{ }";
+  } else {
+    return std::apply(
+        []<typename... E>(E&&... elems) -> std::string {
+          const std::string strings[]{PrintValue(std::forward<E>(elems))...};
+          return internal::PrintAsTuple(strings);
+        },
+        value);
   }
-
-  const auto strings = std::apply(
-      [&](auto&&... elems) {
-        return std::array<std::string, sizeof...(Ts)>{
-            PrintValue(std::forward<decltype(elems)>(elems))...};
-      },
-      value);
-
-  // Total size of all string representations, plus:
-  // * 1 for the opening "{".
-  // * 1 for each " " between representations, plus a "," if it is not the last representation.
-  // * 2 for the closing " }".
-  size_t total_size = 0;
-  for (const auto& s : strings) {
-    total_size += s.size();
-  }
-  total_size += 1 + ((2 * strings.size()) - 1) + 2;
-
-  char buffer[total_size];
-  size_t current = 0;
-  buffer[current++] = '{';
-  for (size_t index = 0; index < strings.size(); ++index) {
-    buffer[current++] = ' ';
-    std::memcpy(buffer + current, strings[index].data(), strings[index].size());
-    current += strings[index].size();
-    if (index + 1 < strings.size()) {
-      buffer[current++] = ',';
-    }
-  }
-  buffer[current++] = ' ';
-  buffer[current++] = '}';
-  return std::string(buffer, current);
 }
 
 template <typename StringTypeA, typename StringTypeB>

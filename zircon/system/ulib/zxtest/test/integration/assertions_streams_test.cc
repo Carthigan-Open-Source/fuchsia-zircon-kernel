@@ -996,7 +996,10 @@ TEST(ZxTestAssertionStreamTest, AssertNoDeathWithCrashingStatement) {
 TEST(ZxTestAssertionStreamTest, AssertBytesEqVla) {
   TEST_EXPECTATION(CHECKPOINT_REACHED, NO_ERRORS, "Failed to check buffer eq.");
   volatile int len = 2;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wvla-cxx-extension"
   char a[len];
+#pragma GCC diagnostic pop
   const char* b = reinterpret_cast<const char*>(a);
 
   memset(a, 0, len);

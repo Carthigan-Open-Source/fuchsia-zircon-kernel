@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <span>
 
 #include <zxtest/base/message.h>
 
@@ -31,25 +32,19 @@ std::string ToHex(const void* ptr, size_t size) {
     return "<nullptr>";
   }
 
-  // 2 char for 2 4 bit pairs in each byte.
-  // 1 char for each space after a byte, except for the last byte.
-  const size_t expected_size = 3 * size - 1;
-  char buffer[expected_size];
-  static constexpr char kHexTable[] = {'0', '1', '2', '3', '4', '5', '6', '7',
-                                       '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
-  const uint8_t* cur = static_cast<const uint8_t*>(ptr);
-  const uint8_t* end = static_cast<const uint8_t*>(ptr) + size;
-  size_t index = 0;
-  while (cur != end) {
-    buffer[index++] = kHexTable[*cur >> 4];
-    buffer[index++] = kHexTable[*cur & 0xF];
-    if (end - cur > 1) {
-      buffer[index++] = ' ';
-    }
-    ++cur;
+  constexpr std::string_view kHexDigits = "0123456789ABCDEF";
+  std::span bytes{static_cast<const uint8_t*>(ptr), size};
+  std::string result;
+  result.reserve((bytes.size() * 3) - 1);
+  for (uint8_t byte : bytes.subspan(0, bytes.size() - 1)) {
+    result += kHexDigits[(byte >> 4) & 0xf];
+    result += kHexDigits[(byte >> 0) & 0xf];
+    result += ' ';
   }
+  result += kHexDigits[(bytes.back() >> 4) & 0xf];
+  result += kHexDigits[(bytes.back() >> 0) & 0xf];
 
-  return std::string(buffer, index);
+  return result;
 }
 
 std::string_view PrintVolatile(volatile const void* ptr, size_t size) {
@@ -62,6 +57,28 @@ std::string_view PrintVolatile(volatile const void* ptr, size_t size) {
   }
 
   return "<ptr>";
+}
+
+std::string PrintAsTuple(std::span<const std::string> tuple) {
+  if (tuple.empty()) {
+    return "{ }";
+  }
+
+  size_t total_size = 4 + ((tuple.size() - 1) * 2);
+  for (const std::string& elem : tuple) {
+    total_size += elem.size();
+  }
+
+  std::string result;
+  result.reserve(total_size);
+  result += "{ ";
+  for (const std::string& elem : tuple.subspan(0, tuple.size() - 1)) {
+    result += elem;
+    result += ", ";
+  }
+  result += tuple.back();
+  result += " }";
+  return result;
 }
 
 std::string FormatDescriptionV(std::string_view desc, const char* fmt, va_list args) {
