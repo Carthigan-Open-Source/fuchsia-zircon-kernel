@@ -37,55 +37,6 @@ use fbl::{
 use ffl::{FastFixed, Fixed};
 use zx_status::Status;
 
-/// Diagnostic state reported when the target preemption time is inconsistent
-/// with the current time slice in `Scheduler::reschedule_common_helper`.
-struct PreemptionTimeDiagnostics {
-    cpu: CpuNum,
-    capacity_ns: SchedDuration,
-    deadline_ns: SchedDuration,
-    finish_time: SchedTime,
-    now: SchedTime,
-    target_preemption_time_ns: SchedTime,
-    start_of_current_time_slice_ns: SchedTime,
-    total_runtime_ns: SchedDuration,
-    actual_runtime_ns: SchedDuration,
-    time_slice_ns: SchedDuration,
-    time_slice_used_ns: SchedDuration,
-    remaining_time_slice_ns: SchedDuration,
-}
-
-/// Panics with the diagnostics logged by the C++ `DEBUG_ASSERT_MSG` in
-/// `RescheduleCommon`. Kept out of line and cold so that the formatting state
-/// does not occupy the stack frame of the reschedule path.
-#[cold]
-#[inline(never)]
-fn panic_preemption_time_inconsistent(d: &PreemptionTimeDiagnostics) -> ! {
-    panic!(
-        "cpu={} capacity_ns={} deadline_ns={}\n\
-         finish_time                   ={:16}\n\
-         now                           ={:16}\n\
-         target_preemption_time_ns     ={:16}\n\
-         start_of_current_time_slice_ns={:16}\n\
-         total_runtime_ns              ={:16}\n\
-         actual_runtime_ns             ={:16}\n\
-         time_slice_ns                 ={:16}\n\
-         time_slice_used_ns            ={:16}\n\
-         remaining_time_slice_ns       ={:16}",
-        d.cpu,
-        d.capacity_ns.raw_value(),
-        d.deadline_ns.raw_value(),
-        d.finish_time.raw_value(),
-        d.now.raw_value(),
-        d.target_preemption_time_ns.raw_value(),
-        d.start_of_current_time_slice_ns.raw_value(),
-        d.total_runtime_ns.raw_value(),
-        d.actual_runtime_ns.raw_value(),
-        d.time_slice_ns.raw_value(),
-        d.time_slice_used_ns.raw_value(),
-        d.remaining_time_slice_ns.raw_value()
-    );
-}
-
 /// Logs the critical deadline utilization warning emitted by `Scheduler::insert`.
 ///
 /// Kept out of line and cold so that the formatting state does not occupy the
@@ -1384,13 +1335,6 @@ pub struct InheritedProfileValues {
     pub critical_count: i32,
 }
 
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn panic_inconsistent_ipv() -> ! {
-    panic!("inconsistent InheritedProfileValues");
-}
-
 impl InheritedProfileValues {
     /// Returns `true` if these values carry either some fair weight, some deadline utilization,
     /// or both.
@@ -1402,16 +1346,14 @@ impl InheritedProfileValues {
 
     #[inline(always)]
     pub fn assert_consistency(&self) {
-        if cfg!(debug_assertions) {
-            let ok = self.total_weight >= SchedWeight::from_raw(0)
+        debug_assert!(
+            self.total_weight >= SchedWeight::from_raw(0)
                 && self.uncapped_utilization >= SchedUtilization::from_raw(0)
                 && self.min_deadline > SchedDuration::from_raw(0)
                 && (self.uncapped_utilization == SchedUtilization::from_raw(0)
-                    || self.min_deadline < SchedDuration::from_raw(i64::MAX));
-            if !ok {
-                panic_inconsistent_ipv();
-            }
-        }
+                    || self.min_deadline < SchedDuration::from_raw(i64::MAX)),
+            "inconsistent InheritedProfileValues"
+        );
     }
 }
 
@@ -6157,39 +6099,6 @@ impl Scheduler {
         }
     }
 
-    /// Reports a violated start/finish time invariant in `queue_thread`.
-    ///
-    /// Kept out of line and cold so that the formatting state does not occupy the
-    /// stack frame of the hot queue path. The message is matched by tefmocheck.
-    ///
-    /// # Safety
-    /// `state_ptr` must be valid and the caller must hold `queue_lock_`.
-    #[cold]
-    #[inline(never)]
-    unsafe fn panic_start_time_not_before_finish_time(
-        &self,
-        now: SchedTime,
-        state_ptr: *const SchedulerState,
-    ) -> ! {
-        // SAFETY: Forwarded from the caller.
-        unsafe {
-            // LINT.IfChange(scheduler_start_finish_time)
-            panic!(
-                "state.start_time < state.finish_time: now={} start={} finish={} \
-                 remaining_time_slice={} fair_period={} mono_ref={} var_ref={} slope={}\n",
-                now.raw_value(),
-                (*state_ptr).start_time.raw_value(),
-                (*state_ptr).finish_time.raw_value(),
-                (*state_ptr).remaining_time_slice_ns().raw_value(),
-                self.fair_period().raw_value(),
-                (*self.state.get()).fair_affine_transform.monotonic_reference_time.raw_value(),
-                (*self.state.get()).fair_affine_transform.variable_reference_time.raw_value(),
-                (*self.state.get()).fair_affine_transform.slope,
-            );
-            // LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:scheduler_start_finish_time)
-        }
-    }
-
     /// Dequeues the eligible thread with the earliest deadline. The caller must
     /// ensure that there is at least one eligible thread in either the critical
     /// deadline run queue or the deadline run queue.
@@ -6505,9 +6414,21 @@ impl Scheduler {
 
             // Check the consistency of the start and finish times before adding the
             // thread to the run queue.
-            if cfg!(debug_assertions) && (*state_ptr).start_time >= (*state_ptr).finish_time {
-                self.panic_start_time_not_before_finish_time(now, state_ptr);
-            }
+            // LINT.IfChange(scheduler_start_finish_time)
+            debug_assert!(
+                (*state_ptr).start_time < (*state_ptr).finish_time,
+                "state.start_time < state.finish_time: now={} start={} finish={} \
+                 remaining_time_slice={} fair_period={} mono_ref={} var_ref={} slope={}\n",
+                now.raw_value(),
+                (*state_ptr).start_time.raw_value(),
+                (*state_ptr).finish_time.raw_value(),
+                (*state_ptr).remaining_time_slice_ns().raw_value(),
+                self.fair_period().raw_value(),
+                (*self.state.get()).fair_affine_transform.monotonic_reference_time.raw_value(),
+                (*self.state.get()).fair_affine_transform.variable_reference_time.raw_value(),
+                (*self.state.get()).fair_affine_transform.slope,
+            );
+            // LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:scheduler_start_finish_time)
 
             // Only update the enqueue time and emit a flow event if this is an insertion,
             // preemption, or migration. In contrast, an adjustment only changes the queue
@@ -7615,25 +7536,39 @@ impl Scheduler {
         // slice.
         // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
         unsafe {
-            if cfg!(debug_assertions)
-                && !(now < self.target_preemption_time_ns() || timeslice_expired)
-            {
-                let ep = &(*current_state).effective_profile;
-                panic_preemption_time_inconsistent(&PreemptionTimeDiagnostics {
-                    cpu: current_cpu,
-                    capacity_ns: if is_deadline { ep.deadline().capacity_ns } else { sched_ns(0) },
-                    deadline_ns: if is_deadline { ep.deadline().deadline_ns } else { sched_ns(0) },
-                    finish_time: (*current_state).finish_time,
-                    now,
-                    target_preemption_time_ns: self.target_preemption_time_ns(),
-                    start_of_current_time_slice_ns: self.start_of_current_time_slice_ns(),
-                    total_runtime_ns,
-                    actual_runtime_ns,
-                    time_slice_ns: (*current_state).time_slice_ns,
-                    time_slice_used_ns: (*current_state).time_slice_used_ns,
-                    remaining_time_slice_ns: (*current_state).remaining_time_slice_ns(),
-                });
-            }
+            debug_assert!(
+                now < self.target_preemption_time_ns() || timeslice_expired,
+                "cpu={} capacity_ns={} deadline_ns={}\n\
+                 finish_time                   ={:16}\n\
+                 now                           ={:16}\n\
+                 target_preemption_time_ns     ={:16}\n\
+                 start_of_current_time_slice_ns={:16}\n\
+                 total_runtime_ns              ={:16}\n\
+                 actual_runtime_ns             ={:16}\n\
+                 time_slice_ns                 ={:16}\n\
+                 time_slice_used_ns            ={:16}\n\
+                 remaining_time_slice_ns       ={:16}",
+                current_cpu,
+                if is_deadline {
+                    (*current_state).effective_profile.deadline().capacity_ns.raw_value()
+                } else {
+                    0
+                },
+                if is_deadline {
+                    (*current_state).effective_profile.deadline().deadline_ns.raw_value()
+                } else {
+                    0
+                },
+                (*current_state).finish_time.raw_value(),
+                now.raw_value(),
+                self.target_preemption_time_ns().raw_value(),
+                self.start_of_current_time_slice_ns().raw_value(),
+                total_runtime_ns.raw_value(),
+                actual_runtime_ns.raw_value(),
+                (*current_state).time_slice_ns.raw_value(),
+                (*current_state).time_slice_used_ns.raw_value(),
+                (*current_state).remaining_time_slice_ns().raw_value()
+            );
         }
 
         // Bank the runtime of the current thread since the last reschedule (or PI update, which
@@ -8456,25 +8391,6 @@ trait PiNodeState {
     }
 }
 
-/// Panics with the diagnostic state logged by the C++ `DEBUG_ASSERT_MSG`s in
-/// the PI paths. Kept out of line and cold so that formatting state does not
-/// occupy the stack frames of the PI hot paths.
-#[cold]
-#[inline(never)]
-fn panic_pi_start_not_before_finish(
-    label: &str,
-    start_time: SchedTime,
-    finish_time: SchedTime,
-    deadline_ns: SchedDuration,
-) -> ! {
-    panic!(
-        "{label}: start_time={} finish_time={} deadline_ns={}",
-        start_time.raw_value(),
-        finish_time.raw_value(),
-        deadline_ns.raw_value()
-    );
-}
-
 /// Asserts `node.start_time() < node.finish_time()` in debug builds, reporting
 /// the node's times and `deadline_ns` on failure.
 #[inline]
@@ -8483,63 +8399,12 @@ fn debug_assert_pi_start_before_finish<N: PiNodeState>(
     node: &N,
     deadline_ns: SchedDuration,
 ) {
-    if cfg!(debug_assertions) && !(node.start_time() < node.finish_time()) {
-        panic_pi_start_not_before_finish(label, node.start_time(), node.finish_time(), deadline_ns);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn panic_pi_negative_finish_time(finish_time: SchedTime) -> ! {
-    panic!("finish_time {}", finish_time.raw_value());
-}
-
-#[cold]
-#[inline(never)]
-fn panic_pi_unexpected_thread_state(thread_state: ThreadState, tid: u64) -> ! {
-    panic!("Unexpected target_ state {} for tid {tid}", thread_state as u32);
-}
-
-#[cold]
-#[inline(never)]
-fn panic_pi_unassociated_thread(
-    name: &ThreadName,
-    tid: u64,
-    thread_state: ThreadState,
-    curr_cpu: CpuNum,
-) -> ! {
-    panic!(
-        "Found unassociated thread {name} with tid {tid} in state {}, curr_cpu is: {curr_cpu}",
-        thread_state as u32
-    );
-}
-
-#[cold]
-#[inline(never)]
-fn panic_pi_negative_remaining_time_slice(
-    capacity_ns: SchedDuration,
-    remaining_time_slice: SchedDuration,
-    remaining_period: SchedDuration,
-) -> ! {
-    panic!(
-        "capacity={} remaining_time_slice={} remaining_period={}",
-        capacity_ns.raw_value(),
-        remaining_time_slice.raw_value(),
-        remaining_period.raw_value()
-    );
-}
-
-#[cold]
-#[inline(never)]
-fn panic_pi_deadline_param_mismatch(
-    what: &str,
-    target_old: SchedDuration,
-    upstream: SchedDuration,
-) -> ! {
-    panic!(
-        "toep.deadline.{what}={} uep.deadline.{what}={}",
-        target_old.raw_value(),
-        upstream.raw_value()
+    debug_assert!(
+        node.start_time() < node.finish_time(),
+        "{label}: start_time={} finish_time={} deadline_ns={}",
+        node.start_time().raw_value(),
+        node.finish_time().raw_value(),
+        deadline_ns.raw_value()
     );
 }
 
@@ -8769,12 +8634,13 @@ where
     // SAFETY: `thread`'s lock is held exclusively by the caller.
     let (curr_cpu, thread_state) = unsafe { ((*state_ptr).curr_cpu, (*state_ptr).state) };
     if curr_cpu != INVALID_CPU {
-        if cfg!(debug_assertions)
-            && !(thread_state == ThreadState::Running || thread_state == ThreadState::Ready)
-        {
+        debug_assert!(
+            thread_state == ThreadState::Running || thread_state == ThreadState::Ready,
+            "Unexpected target_ state {} for tid {}",
+            thread_state as u32,
             // SAFETY: `thread` is valid per the caller's contract.
-            panic_pi_unexpected_thread_state(thread_state, unsafe { Thread::tid_ptr(thread) });
-        }
+            unsafe { Thread::tid_ptr(thread) },
+        );
         // SAFETY: `curr_cpu` is a valid CPU number, interrupts are disabled, and
         // `queue_lock_` is not already held.
         let scheduler = unsafe { cpp_scheduler_get(curr_cpu) };
@@ -8798,11 +8664,15 @@ where
         // bookkeeping.
         // SAFETY: `thread` is valid and both `thread`'s lock and `queue_lock_` are held.
         let disposition = unsafe { cpp_thread_get_disposition(thread) };
-        if cfg!(debug_assertions) && disposition == QueueDisposition::Unassociated as i32 {
+        debug_assert!(
+            disposition != QueueDisposition::Unassociated as i32,
+            "Found unassociated thread {} with tid {} in state {}, curr_cpu is: {curr_cpu}",
             // SAFETY: `thread` is valid per the caller's contract.
-            let (name, tid) = unsafe { (thread_name(thread), Thread::tid_ptr(thread)) };
-            panic_pi_unassociated_thread(&name, tid, thread_state, curr_cpu);
-        }
+            unsafe { thread_name(thread) },
+            // SAFETY: `thread` is valid per the caller's contract.
+            unsafe { Thread::tid_ptr(thread) },
+            thread_state as u32,
+        );
 
         if thread_state == ThreadState::Ready {
             if disposition == QueueDisposition::Enqueued as i32 {
@@ -9061,9 +8931,7 @@ where
 
     // SAFETY: `thread`'s lock is held exclusively by the caller.
     let finish_time = unsafe { (*state_ptr).finish_time };
-    if cfg!(debug_assertions) && finish_time.raw_value() < 0 {
-        panic_pi_negative_finish_time(finish_time);
-    }
+    debug_assert!(finish_time.raw_value() >= 0, "finish_time {}", finish_time.raw_value());
 }
 
 /// Common priority inheritance handler for a target `OwnedWaitQueue`.
@@ -9098,9 +8966,7 @@ unsafe fn pi_common_owq<F>(
 
     update_dynamic_params(iss, &old_ep, &new_ep);
 
-    if cfg!(debug_assertions) && iss.finish_time.raw_value() < 0 {
-        panic_pi_negative_finish_time(iss.finish_time);
-    }
+    debug_assert!(iss.finish_time.raw_value() >= 0, "finish_time {}", iss.finish_time.raw_value());
 }
 
 /// Scheduler context for updating the dynamic parameters of a PI target node.
@@ -9326,13 +9192,13 @@ fn join_deadline_pi_nodes<U: PiNodeState, T: PiNodeState>(
 
     target.set_time_slice_ns(target_cap);
     target.set_time_slice_used_ns(target_cap - new_remaining_time_slice);
-    if cfg!(debug_assertions) && target.remaining_time_slice_ns() < zero {
-        panic_pi_negative_remaining_time_slice(
-            target_cap,
-            composed_remaining_time_slice,
-            min_remaining_period,
-        );
-    }
+    debug_assert!(
+        target.remaining_time_slice_ns() >= zero,
+        "capacity={} remaining_time_slice={} remaining_period={}",
+        target_cap.raw_value(),
+        composed_remaining_time_slice.raw_value(),
+        min_remaining_period.raw_value()
+    );
 }
 
 // Called when an upstream node has its downstream edge removed, splitting it
@@ -9367,15 +9233,18 @@ fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         // node to change from deadline to fair, all of the deadline pressure must
         // have been coming from the upstream node. Assert all of this.
         debug_assert!(upstream_ep.is_deadline());
-        if cfg!(debug_assertions) {
-            let (toep, uep) = (target_old_ep.deadline(), upstream_ep.deadline());
-            if toep.capacity_ns != uep.capacity_ns {
-                panic_pi_deadline_param_mismatch("capacity", toep.capacity_ns, uep.capacity_ns);
-            }
-            if toep.deadline_ns != uep.deadline_ns {
-                panic_pi_deadline_param_mismatch("deadline", toep.deadline_ns, uep.deadline_ns);
-            }
-        }
+        debug_assert!(
+            target_old_ep.deadline().capacity_ns == upstream_ep.deadline().capacity_ns,
+            "toep.deadline.capacity={} uep.deadline.capacity={}",
+            target_old_ep.deadline().capacity_ns.raw_value(),
+            upstream_ep.deadline().capacity_ns.raw_value()
+        );
+        debug_assert!(
+            target_old_ep.deadline().deadline_ns == upstream_ep.deadline().deadline_ns,
+            "toep.deadline.deadline={} uep.deadline.deadline={}",
+            target_old_ep.deadline().deadline_ns.raw_value(),
+            upstream_ep.deadline().deadline_ns.raw_value()
+        );
 
         // Verify the start/finish times of the target node have the required
         // relationship.

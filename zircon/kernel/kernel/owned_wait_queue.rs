@@ -127,12 +127,6 @@ struct ChainLengthTracker<const OPTIONS: u32 = DEFAULT_CHAIN_LENGTH_TRACKER_OPT>
     nodes_visited: u32,
 }
 
-#[cold]
-#[inline(never)]
-fn panic_chain_length_exceeded(visited: u32) -> ! {
-    panic!("visited {}", visited);
-}
-
 impl<const OPTIONS: u32> ChainLengthTracker<OPTIONS> {
     #[inline(always)]
     fn new() -> Self {
@@ -147,9 +141,7 @@ impl<const OPTIONS: u32> ChainLengthTracker<OPTIONS> {
 
         if (OPTIONS & ChainLengthTrackerOpt::ENFORCE_LENGTH_GUARD) != ChainLengthTrackerOpt::NONE {
             const MAX_CHAIN_LEN: u32 = 2048;
-            if self.nodes_visited > MAX_CHAIN_LEN {
-                panic_chain_length_exceeded(self.nodes_visited);
-            }
+            assert!(self.nodes_visited <= MAX_CHAIN_LEN, "visited {}", self.nodes_visited);
         }
     }
 }
@@ -1637,13 +1629,6 @@ impl OwnedWaitQueue {
         iss.ipvs.assert_consistency();
     }
 
-    #[cold]
-    #[inline(never)]
-    #[track_caller]
-    fn panic_missing_owq_iss() -> ! {
-        panic!("OwnedWaitQueue has inherited scheduler state storage");
-    }
-
     /// Begin a propagation operation starting from an upstream thread, and going
     /// through a downstream owned wait queue.  Only for use during edge add/remove
     /// operations. Base profile changes call `finish_propagate` directly when
@@ -1693,9 +1678,9 @@ impl OwnedWaitQueue {
             if Op::OP == PropagateOp::AddSingleEdge {
                 debug_assert!(downstream_node.count() > 0);
             }
-            let Some(owq_iss_nn) = downstream_node.inherited_scheduler_state_storage() else {
-                Self::panic_missing_owq_iss();
-            };
+            let owq_iss_nn = downstream_node
+                .inherited_scheduler_state_storage()
+                .expect("OwnedWaitQueue has inherited scheduler state storage");
             let owq_iss = owq_iss_nn.as_ptr();
             let min_deadline = downstream_node.collection().min_inheritable_relative_deadline();
             // SAFETY: `owq_iss` is `downstream_node`'s storage, guarded by `downstream_node`'s

@@ -1198,36 +1198,6 @@ unsafe fn possibly_free_to_os(left_sentinel: *mut Header, total_size: usize) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn panic_unexpected_left_sentinel_size(left_size: u32) -> ! {
-    panic!("Unexpected left sentinel size {} != header size {}", left_size, size_of::<Header>());
-}
-
-#[cold]
-#[inline(never)]
-fn panic_remaining_underflow(remaining: usize, free_size: u32) -> ! {
-    panic!("{} >= {}", remaining, free_size);
-}
-
-#[cold]
-#[inline(never)]
-fn panic_unrounded_os_alloc(size: usize, ptr: *mut c_void) -> ! {
-    panic!("{:#x} bytes @{:p}", size, ptr);
-}
-
-#[cold]
-#[inline(never)]
-fn panic_header_size_too_small(header_size: u32) -> ! {
-    panic!("got {} min {}", header_size, size_of::<Header>());
-}
-
-#[cold]
-#[inline(never)]
-fn panic_sized_free_too_small(header_size: u32, s: usize) -> ! {
-    panic!("expected {} got {}", header_size, s);
-}
-
 /// Frees `size` bytes starting at `address`, either to a free bucket or to the
 /// OS (in which case the left/right sentinels are freed as well). `address`
 /// should point to what would be the `Header` of the memory area to free, and
@@ -1254,9 +1224,12 @@ unsafe fn free_memory(address: *mut c_void, left: *mut c_void, size: usize) {
             && is_end_of_os_allocation(address.cast::<u8>().add(size))
         {
             // Assert that it's safe to do a simple 2*size_of::<Header>() below.
-            if cfg!(debug_assertions) && ((*left).size as usize) != size_of::<Header>() {
-                panic_unexpected_left_sentinel_size((*left).size);
-            }
+            debug_assert!(
+                ((*left).size as usize) == size_of::<Header>(),
+                "Unexpected left sentinel size {} != header size {}",
+                (*left).size,
+                size_of::<Header>()
+            );
             possibly_free_to_os(left, size + 2 * size_of::<Header>());
         } else {
             create_free_area(address, left.cast(), size);
@@ -1280,9 +1253,7 @@ unsafe fn unlink_free(free_area: *mut Free, bucket: i32) {
     unsafe {
         let theheap = THE_HEAP.get();
         let free_size = (*free_area).header.size as usize;
-        if (*theheap).remaining < free_size {
-            panic_remaining_underflow((*theheap).remaining, (*free_area).header.size);
-        }
+        assert!((*theheap).remaining >= free_size, "{} >= {}", (*theheap).remaining, free_size);
         (*theheap).remaining -= free_size;
         let next = (*free_area).next;
         let prev = (*free_area).prev;
@@ -1445,11 +1416,12 @@ unsafe fn heap_grow(mut size: usize) -> bool {
                 );
                 ptr = os_alloc.cast();
                 size = os_alloc_size;
-                if cfg!(debug_assertions)
-                    && (!page::is_page_rounded(ptr.addr()) || !page::is_page_rounded(size))
-                {
-                    panic_unrounded_os_alloc(size, ptr);
-                }
+                debug_assert!(
+                    page::is_page_rounded(ptr.addr()) && page::is_page_rounded(size),
+                    "{:#x} bytes @{:p}",
+                    size,
+                    ptr
+                );
             } else {
                 // We need to allocate more from the OS. Return the cached OS
                 // allocation, in case we're holding an unusually-small block
@@ -1650,9 +1622,12 @@ unsafe fn cmpct_free_internal(payload: *mut c_void, mut header: *mut Header) {
         debug_assert!(!is_tagged_as_free(header)); // Double free!
         (*header).size
     };
-    if (header_size as usize) <= size_of::<Header>() {
-        panic_header_size_too_small(header_size);
-    }
+    assert!(
+        (header_size as usize) > size_of::<Header>(),
+        "got {} min {}",
+        header_size,
+        size_of::<Header>()
+    );
 
     // SAFETY: `TheHeapLock` is held and `header` is a valid allocated `Header`.
     header =
@@ -1803,9 +1778,7 @@ pub unsafe fn cmpct_sized_free(payload: *mut c_void, s: usize) {
         // plus the difference between the block size and the requested allocation size. If kernel
         // ASAN is enabled, it also includes an ASAN redzone.
         let header_size = (*header).size;
-        if (header_size as usize) < s {
-            panic_sized_free_too_small(header_size, s);
-        }
+        assert!((header_size as usize) >= s, "expected {} got {}", header_size, s);
         cmpct_free_internal(payload, header);
     }
 }

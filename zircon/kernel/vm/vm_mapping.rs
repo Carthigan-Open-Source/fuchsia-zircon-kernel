@@ -1199,13 +1199,17 @@ impl VmMapping {
 
         // If this is a kernel mapping then we should not modify mappings in the arch aspace,
         // unless this mapping has explicitly opted out of this check.
-        if cfg!(debug_assertions)
-            && !(self.aspace().is_user()
+        debug_assert!(
+            self.aspace().is_user()
                 || self.aspace().is_guest_physical()
-                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0)
-        {
-            debug_assert_aspace_remove_write_failed(self, offset, len);
-        }
+                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0,
+            "region {:p} obj_offset {:#x} size {}, offset {:#x} len {:#x}",
+            self,
+            self.object_offset(),
+            self.size(),
+            offset,
+            len
+        );
 
         let status = self.enumerate_protection_ranges_locked_object(
             token,
@@ -3871,19 +3875,6 @@ impl VmMapping {
             }
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn debug_assert_aspace_remove_write_failed(mapping: &VmMapping, offset: u64, len: u64) -> ! {
-    panic!(
-        "region {:p} obj_offset {:#x} size {}, offset {:#x} len {:#x}",
-        mapping,
-        mapping.object_offset(),
-        mapping.size(),
-        offset,
-        len
-    );
 }
 
 /// Ensure the `object` type is exactly the form we expect so that whether it is paged is

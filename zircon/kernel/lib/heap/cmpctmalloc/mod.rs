@@ -8,6 +8,10 @@
 
 #![cfg_attr(feature = "userspace", no_std)]
 
+#[cfg(feature = "userspace")]
+#[macro_use(assert, debug_assert)]
+extern crate zr;
+
 #[cfg_attr(not(feature = "userspace"), expect(clippy::module_inception))]
 mod cmpctmalloc;
 #[cfg(feature = "userspace")]

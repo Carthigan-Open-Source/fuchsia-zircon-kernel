@@ -670,29 +670,10 @@ impl PreemptionState {
     #[inline]
     pub fn preempt_disable(&self) {
         let old_state = self.state.fetch_add(1);
-        if Self::preempt_disable_count_of(old_state) >= Self::MAX_COUNT_VALUE {
-            Self::count_overflow("preempt disable", old_state);
-        }
-    }
-
-    /// Panics for a saturated disable counter. Kept out of line and cold so that the message
-    /// formatting does not bloat the hot `*_disable` entry points (which are inlined).
-    #[cold]
-    #[inline(never)]
-    #[track_caller]
-    fn count_overflow(what: &str, old_state: u32) -> ! {
-        panic!("{what} count overflow: old_state: {old_state:#x}");
-    }
-
-    /// Panics for a disable counter that was decremented from zero. Kept out of line and cold
-    /// so that the message formatting does not bloat the `*_reenable_slow` paths (formatting
-    /// `old_state` in place would force a SafeStack frame and defeat the tail call into
-    /// [`Self::flush_pending_continued`]).
-    #[cold]
-    #[inline(never)]
-    #[track_caller]
-    fn count_underflow(what: &str, old_state: u32) -> ! {
-        panic!("{what} count underflow: unmasked preemption state: {old_state:#x}");
+        assert!(
+            Self::preempt_disable_count_of(old_state) < Self::MAX_COUNT_VALUE,
+            "preempt disable count overflow: old_state: {old_state:#x}"
+        );
     }
 
     /// PreemptReenable() decrements the preempt disable counter and flushes any
@@ -753,9 +734,10 @@ impl PreemptionState {
     #[cold]
     #[inline(never)]
     unsafe fn preempt_reenable_slow(&self, old_state: u32) {
-        if Self::preempt_disable_count_of(old_state) == 0 {
-            Self::count_underflow("preempt disable", old_state);
-        }
+        assert!(
+            Self::preempt_disable_count_of(old_state) != 0,
+            "preempt disable count underflow: unmasked preemption state: {old_state:#x}"
+        );
 
         // First, check for the expected situation of dropping the preempt count to zero
         // with a zero eager resched disable count and no timeslice extension.  The inline
@@ -850,9 +832,10 @@ impl PreemptionState {
     #[cold]
     #[inline(never)]
     fn preempt_reenable_delay_flush_slow(&self, old_state: u32) -> bool {
-        if Self::preempt_disable_count_of(old_state) == 0 {
-            Self::count_underflow("preempt disable", old_state);
-        }
+        assert!(
+            Self::preempt_disable_count_of(old_state) != 0,
+            "preempt disable count underflow: unmasked preemption state: {old_state:#x}"
+        );
         debug_assert!(Self::has_timeslice_extension(old_state));
 
         // The inline wrapper already returned when either counter was still non-zero, so the
@@ -892,9 +875,10 @@ impl PreemptionState {
     #[inline]
     pub fn eager_resched_disable(&self) {
         let old_state = self.state.fetch_add(1 << Self::EAGER_RESCHED_DISABLE_SHIFT);
-        if Self::eager_resched_disable_count_of(old_state) >= Self::MAX_COUNT_VALUE {
-            Self::count_overflow("eager resched disable", old_state);
-        }
+        assert!(
+            Self::eager_resched_disable_count_of(old_state) < Self::MAX_COUNT_VALUE,
+            "eager resched disable count overflow: old_state: {old_state:#x}"
+        );
     }
 
     /// EagerReschedReenable() decrements the eager resched disable counter and
@@ -945,9 +929,10 @@ impl PreemptionState {
     #[cold]
     #[inline(never)]
     unsafe fn eager_resched_reenable_slow(&self, old_state: u32) {
-        if Self::eager_resched_disable_count_of(old_state) == 0 {
-            Self::count_underflow("eager resched disable", old_state);
-        }
+        assert!(
+            Self::eager_resched_disable_count_of(old_state) != 0,
+            "eager resched disable count underflow: unmasked preemption state: {old_state:#x}"
+        );
 
         // First check the expected case.
         if old_state == 1 << Self::EAGER_RESCHED_DISABLE_SHIFT {

@@ -452,40 +452,13 @@ const fn add_parity(mut pte: u64) -> u64 {
 
 #[cold]
 #[inline(never)]
-fn panic_pte_parity(pte: u64) -> ! {
-    panic!("PTE parity error: {pte:#x}");
-}
-
-#[cold]
-#[inline(never)]
 fn panic_unexpected_pte(pte: u64) -> ! {
     panic!("unexpected pte value {pte:x}");
 }
 
-#[cold]
-#[inline(never)]
-fn panic_nonzero_invalid_pte(pte: u64) -> ! {
-    panic!("invalid pte should be zero {pte:#x}\n");
-}
-
-#[cold]
-#[inline(never)]
-fn panic_invalid_query_table_pte(
-    index_shift: u32,
-    page_size_shift: u32,
-    descriptor_type: u64,
-) -> ! {
-    panic!(
-        "index_shift {index_shift}, page_size_shift {page_size_shift}, \
-         descriptor_type {descriptor_type:#x}"
-    );
-}
-
 #[inline(always)]
 fn check_parity(pte: u64) {
-    if !compute_parity(pte) {
-        panic_pte_parity(pte);
-    }
+    assert!(compute_parity(pte), "PTE parity error: {pte:#x}");
 }
 
 #[inline(always)]
@@ -2236,9 +2209,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             );
 
             if (pte & MMU_PTE_VALID) == 0 {
-                if pte != 0 {
-                    panic_nonzero_invalid_pte(pte);
-                }
+                assert!(pte == 0, "invalid pte should be zero {pte:#x}\n");
                 return Err(Status::NOT_FOUND);
             }
 
@@ -2254,9 +2225,11 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 return Ok((paddr, mmu_flags));
             }
 
-            if index_shift <= page_size_shift || descriptor_type != MMU_PTE_L012_DESCRIPTOR_TABLE {
-                panic_invalid_query_table_pte(index_shift, page_size_shift, descriptor_type);
-            }
+            assert!(
+                index_shift > page_size_shift && descriptor_type == MMU_PTE_L012_DESCRIPTOR_TABLE,
+                "index_shift {index_shift}, page_size_shift {page_size_shift}, \
+                 descriptor_type {descriptor_type:#x}"
+            );
 
             page_table = paddr_to_pte_ptr(pte_addr);
             index_shift -= page_size_shift - 3;

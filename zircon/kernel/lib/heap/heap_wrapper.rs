@@ -387,11 +387,8 @@ pub(crate) unsafe fn malloc(size: usize) -> *mut c_void {
         kprintln!("caller {:p} malloc {} -> {:p}", tr_caller, size, ptr);
     }
 
-    if HEAP_PANIC_ON_ALLOC_FAIL && ptr.is_null() && is_size_in_range(size) {
-        {
-            core::hint::cold_path();
-            panic!("malloc of size {} failed", size)
-        };
+    if HEAP_PANIC_ON_ALLOC_FAIL {
+        assert!(!ptr.is_null() || !is_size_in_range(size), "malloc of size {} failed", size);
     }
 
     ptr
@@ -425,11 +422,13 @@ pub(crate) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
         kprintln!("caller {:p} memalign {}, {} -> {:p}", tr_caller, alignment, size, ptr);
     }
 
-    if HEAP_PANIC_ON_ALLOC_FAIL && ptr.is_null() && is_size_in_range(size) {
-        {
-            core::hint::cold_path();
-            panic!("memalign of size {} align {} failed", size, alignment)
-        };
+    if HEAP_PANIC_ON_ALLOC_FAIL {
+        assert!(
+            !ptr.is_null() || !is_size_in_range(size),
+            "memalign of size {} align {} failed",
+            size,
+            alignment
+        );
     }
 
     ptr
