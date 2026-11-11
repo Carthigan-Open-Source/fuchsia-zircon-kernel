@@ -30,6 +30,9 @@ extern crate ktrace_macro;
 // `--extern` path in `cstore` before submodules load transitive dependents.
 use libarch as _;
 
+#[macro_use(assert, debug_assert)]
+extern crate zr;
+
 // Submodules in the kernel crate:
 
 #[path = "arch/src/mod.rs"]
