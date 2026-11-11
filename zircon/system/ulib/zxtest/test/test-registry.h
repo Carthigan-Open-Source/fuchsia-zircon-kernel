@@ -135,6 +135,9 @@ void TestDriverImplReset();
 void RunnerOptionsParseFromCmdLineShort();
 void RunnerOptionsParseFromCmdLineLong();
 void RunnerOptionsParseFromCmdLineErrors();
+void RunnerOptionsParseFromCmdLineHelpNoValue();
+void RunnerOptionsParseFromCmdLineOutputNoValue();
+void RunnerRunAllTestsExitStatusForOptions();
 
 // Verify that swapping the reporter actually changes where things are outputted.
 void ReporterWritesToLogSink();
@@ -234,6 +237,9 @@ static constexpr RegisteredTest kRegisteredTests[] = {
     RUN_TEST(RunnerOptionsParseFromCmdLineShort),
     RUN_TEST(RunnerOptionsParseFromCmdLineLong),
     RUN_TEST(RunnerOptionsParseFromCmdLineErrors),
+    RUN_TEST(RunnerOptionsParseFromCmdLineHelpNoValue),
+    RUN_TEST(RunnerOptionsParseFromCmdLineOutputNoValue),
+    RUN_TEST(RunnerRunAllTestsExitStatusForOptions),
     RUN_TEST(FilterOpFilterEmptyMatchesAll),
     RUN_TEST(FilterOpFilterFullMatch),
     RUN_TEST(FilterOpFilterFullNegativeMatch),

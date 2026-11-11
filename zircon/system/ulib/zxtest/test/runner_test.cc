@@ -760,6 +760,46 @@ void RunnerOptionsParseFromCmdLineErrors() {
   ZX_ASSERT_MSG(!errors.empty(), "Runner::Options::FromArgs should return error.\n.");
 }
 
+void RunnerOptionsParseFromCmdLineHelpNoValue() {
+  // Like a real argv, the array ends with a null pointer not counted in argc.
+  const char* kArgs[] = {"mybin", "-h", nullptr};
+
+  std::vector<std::string> errors;
+  Runner::Options options =
+      Runner::Options::FromArgs(std::size(kArgs) - 1, const_cast<char**>(kArgs), &errors);
+
+  ZX_ASSERT_MSG(errors.empty(), "Runner::Options::FromArgs returned errors.\n");
+  ZX_ASSERT_MSG(options.help, "Runner::Options::help not parsed correctly.\n");
+}
+
+void RunnerOptionsParseFromCmdLineOutputNoValue() {
+  for (const char* flag : {"-o", "--gtest_output"}) {
+    const char* kArgs[] = {"mybin", flag, nullptr};
+
+    std::vector<std::string> errors;
+    Runner::Options options =
+        Runner::Options::FromArgs(std::size(kArgs) - 1, const_cast<char**>(kArgs), &errors);
+
+    ZX_ASSERT_MSG(!errors.empty(), "Runner::Options::FromArgs should return error for %s.\n", flag);
+    ZX_ASSERT_MSG(options.help, "Runner::Options::help should be set for %s.\n", flag);
+  }
+}
+
+void RunnerRunAllTestsExitStatusForOptions() {
+  const char* kHelpArgs[] = {"mybin", "--help", nullptr};
+  ZX_ASSERT_MSG(RunAllTests(std::size(kHelpArgs) - 1, const_cast<char**>(kHelpArgs)) == 0,
+                "RunAllTests should return zero for --help.\n");
+
+  const char* kBadArgs[] = {"mybin", "--gtest_repeat=0", nullptr};
+  ZX_ASSERT_MSG(RunAllTests(std::size(kBadArgs) - 1, const_cast<char**>(kBadArgs)) != 0,
+                "RunAllTests should return nonzero for a bad option.\n");
+
+  const char* kUnrecognizedArgs[] = {"mybin", "--driver-flag", nullptr};
+  ZX_ASSERT_MSG(
+      RunAllTests(std::size(kUnrecognizedArgs) - 1, const_cast<char**>(kUnrecognizedArgs)) == 0,
+      "RunAllTests should return zero for an unrecognized option (and run tests).\n");
+}
+
 void FilterOpFilterEmptyMatchesAll() {
   constexpr char kPattern[] = "";
   FilterOp filter;

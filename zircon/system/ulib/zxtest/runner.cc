@@ -491,7 +491,7 @@ int RunAllTests(int argc, char** argv) {
   // Errors will always set help to true.
   if (options.help) {
     Runner::Options::Usage(argv[0], log_sink);
-    return errors.empty();
+    return errors.empty() ? 0 : 1;
   }
 
   if (options.list) {
