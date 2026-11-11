@@ -21,8 +21,9 @@ use crate::kernel::types::{
     BOOT_CPU_ID, PAddr, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set, lowest_cpu_set,
 };
 use crate::pdev_interrupt::{
-    InterruptControllerOps, InterruptHandler, InterruptPolarity, InterruptTriggerMode,
-    InterruptVector, MsiBlock, pdev_invoke_int_if_present, register_interrupt_controller,
+    INTERRUPT_VALID_KERNEL, InterruptControllerOps, InterruptHandler, InterruptPolarity,
+    InterruptTriggerMode, InterruptVector, MsiBlock, pdev_invoke_int_if_present,
+    register_interrupt_controller,
 };
 use crate::root_resource_filter::root_resource_filter_add_deny_region;
 use crate::vm::arch_vm_aspace::{
@@ -424,8 +425,18 @@ impl InterruptControllerOps for Gicv2 {
         Ok(())
     }
 
-    fn is_valid(&self, vector: InterruptVector, _flags: u32) -> bool {
-        vector.0 < MAX_IRQS.load(Ordering::Relaxed)
+    fn is_valid(&self, vector: InterruptVector, flags: u32) -> bool {
+        if vector.0 >= MAX_IRQS.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        if vector.0 < 16 {
+            // INTIDs 0-15 are SGIs.
+            // GICv2 does not support user-space non-kernel SGIs.
+            return (flags & INTERRUPT_VALID_KERNEL) != 0;
+        }
+
+        true
     }
 
     fn base_vector(&self) -> InterruptVector {
