@@ -111,7 +111,6 @@ if (toolchain_environment == "kernel") {
       "//zircon/kernel/arch/$zircon_cpu:kernel-tests",
       "//zircon/kernel/dev:kernel-tests",
       "//zircon/kernel/hypervisor:kernel-tests",
-      "//zircon/kernel/kernel:kernel-tests",
       "//zircon/kernel/lib:kernel-tests",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",

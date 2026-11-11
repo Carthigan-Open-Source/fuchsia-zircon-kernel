@@ -87,22 +87,6 @@ library_headers("headers") {
   headers = []
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "mutex_tests.cc" ]
-  deps = [
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zircon-internal",
-  ]
-}
-
-group("kernel-tests") {
-  testonly = true
-  deps = [ ":tests" ]
-}
-
 kernel_bindgen_crate("event-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/event_layout.h" ]

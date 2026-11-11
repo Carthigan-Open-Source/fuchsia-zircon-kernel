@@ -26,11 +26,11 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use ksync::{
-    ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawLock,
-    impl_lockdep_tracked_lock_policy,
+    ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawAssertHeldLock, RawLock,
+    RawUntrackedLock, RawUntrackedStatefulLock, impl_lockdep_tracked_lock_policy,
 };
 use mutex_bindings as bindings;
-use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
+use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
 use zr::static_assert;
 use zx_types::{ZX_KOID_INVALID, zx_duration_mono_t, zx_status_t};
 
@@ -267,9 +267,8 @@ impl TimesliceExtension for WithTimesliceExtension {
 /// waits for the releasing thread to drop the inner [`OwnedWaitQueue`] lock.
 ///
 /// Instances are constructed, acquired, released and destroyed both through the C++ `Mutex` API
-/// and, by Rust `ksync::KMutex`, through the Rust API below. The C++ kernel unit tests in
-/// `mutex_tests.cc` cover this implementation through the `rust_mutex_*` FFI forwarders, and the
-/// `ksync` kernel tests and `mutex_spin_time_tests.rs` cover the Rust API.
+/// and, by Rust `ksync::KMutex`, through the Rust API below, which is covered by the unit tests in
+/// this file, the `ksync` kernel tests, and `mutex_spin_time_tests.rs`.
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct Mutex {
@@ -427,6 +426,15 @@ impl Mutex {
     #[inline(always)]
     pub fn is_held(&self) -> bool {
         core::ptr::eq(self.holder(), thread::current_get())
+    }
+
+    /// Panic unless the given lock is held.
+    ///
+    /// Can be used when thread safety analysis can't prove you are holding
+    /// a lock. The asserts may be optimized away in release builds.
+    #[inline]
+    pub fn assert_held(&self) {
+        debug_assert!(self.is_held());
     }
 
     /// Is the mutex contested i.e. is at least one thread blocked waiting on it?
@@ -1591,6 +1599,11 @@ static_assert!(align_of::<CriticalMutex>() == align_of::<bindings::CriticalMutex
 static_assert!(offset_of!(CriticalMutex, mutex) == 0);
 
 impl CriticalMutex {
+    /// Creates an unlocked `CriticalMutex`, matching a constant-initialized C++ `CriticalMutex`.
+    pub const fn new() -> Self {
+        Self { mutex: Mutex::new() }
+    }
+
     /// Views `mutex` as a `CriticalMutex`.
     ///
     /// A `CriticalMutex` is a `Mutex` that is acquired with a timeslice extension, so the same
@@ -1636,6 +1649,30 @@ impl CriticalMutex {
         if should_clear {
             thread::preempt_clear_timeslice_extension();
         }
+    }
+
+    /// See [`Mutex::is_held`].
+    #[inline(always)]
+    pub fn is_held(&self) -> bool {
+        self.mutex.is_held()
+    }
+
+    /// See [`Mutex::assert_held`].
+    #[inline]
+    pub fn assert_held(&self) {
+        self.mutex.assert_held();
+    }
+
+    /// See [`Mutex::is_contested`].
+    #[inline]
+    pub fn is_contested(&self) -> bool {
+        self.mutex.is_contested()
+    }
+}
+
+impl Default for CriticalMutex {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1775,6 +1812,28 @@ impl ConstRawLock for Mutex {
     const INIT: Self = Self::new();
 }
 
+impl RawAssertHeldLock for Mutex {
+    #[inline]
+    fn assert_held(&self) {
+        Self::assert_held(self);
+    }
+}
+
+impl RawUntrackedLock for Mutex {
+    /// # Safety
+    ///
+    /// As for [`RawUntrackedLock::release`] and [`Mutex::release`].
+    #[inline]
+    unsafe fn release(&self) {
+        // SAFETY: The caller upholds the `RawUntrackedLock::release` contract: the current thread
+        // holds `self`, satisfies the preconditions of `Mutex::release` (blockable thread context
+        // with no `ChainLockTransaction` active), and keeps the allocation backing `self` live
+        // until this call returns. Holding `self` across the release is sound as `Mutex` has no
+        // `Freeze` bytes.
+        unsafe { Self::release(NonNull::from(self)) };
+    }
+}
+
 /// Lock policy for acquiring and releasing a `Mutex` as a [`CriticalMutex`].
 pub struct CriticalMutexPolicy;
 
@@ -1824,6 +1883,101 @@ unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
 // SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce exclusive mutual exclusion
 // on the `Mutex`.
 unsafe impl ExclusiveLockPolicy<Mutex> for CriticalMutexPolicy {}
+
+// SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce mutual exclusion on
+// `CriticalMutex`.
+unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
+    type AcquireArgs = ();
+    type GuardState = bool;
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, the calling thread must not already hold `lock`, and the
+    /// caller must be in a thread context where blocking on a kernel critical mutex is permitted.
+    #[inline]
+    unsafe fn acquire(lock: &CriticalMutex, should_clear: &mut Self::GuardState, _args: ()) {
+        // SAFETY: Caller upholds the `LockPolicy::acquire` contract.
+        *should_clear = unsafe { lock.acquire(Mutex::SPIN_MAX_DURATION) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized, `state` must have been previously populated by `acquire`, the
+    /// calling thread must not currently hold `lock`, and blocking on a kernel critical mutex must
+    /// be permitted.
+    #[inline]
+    unsafe fn reacquire(lock: &CriticalMutex, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
+        unsafe { <Self as LockPolicy<CriticalMutex>>::acquire(lock, state, ()) };
+    }
+
+    /// # Safety
+    ///
+    /// `lock` must be initialized and currently held by the calling thread with `should_clear`
+    /// produced by the corresponding `acquire` or `reacquire` call.
+    #[inline]
+    unsafe fn release(lock: &CriticalMutex, should_clear: &mut Self::GuardState) {
+        // SAFETY: As for the default `Mutex` policy's `release`, with `should_clear` produced by
+        // the matching `acquire` or `reacquire`. Holding `lock` across the release is sound as
+        // `CriticalMutex` is `repr(transparent)` over `Mutex` and has no `Freeze` bytes.
+        unsafe { CriticalMutex::release(NonNull::from(lock), *should_clear) };
+    }
+}
+
+// SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce exclusive mutual exclusion
+// on `CriticalMutex`.
+unsafe impl ExclusiveLockPolicy<CriticalMutex> for CriticalMutex {}
+
+// SAFETY: `CriticalMutex` is a physical kernel critical mutex with a unique storage address.
+unsafe impl RawLock for CriticalMutex {
+    type DefaultPolicy = Self;
+
+    /// # Safety
+    ///
+    /// `class_id` must be a valid lockdep lock class identifier or null; the returned `PinInit`
+    /// must be used to initialize pinned storage before the mutex is acquired.
+    #[inline]
+    unsafe fn init(class_id: *const c_void) -> impl PinInit<Self, core::convert::Infallible> {
+        pin_init!(Self {
+            // SAFETY: Forwarded from the caller.
+            mutex <- unsafe { <Mutex as RawLock>::init(class_id) },
+        })
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut c_void {
+        <Mutex as RawLock>::as_mut_ptr(&self.mutex)
+    }
+}
+
+impl ConstRawLock for CriticalMutex {
+    const INIT: Self = Self::new();
+}
+
+impl RawAssertHeldLock for CriticalMutex {
+    #[inline]
+    fn assert_held(&self) {
+        Self::assert_held(self);
+    }
+}
+
+impl RawUntrackedStatefulLock for CriticalMutex {
+    type State = bool;
+
+    /// # Safety
+    ///
+    /// As for [`RawUntrackedStatefulLock::release_with`] and [`CriticalMutex::release`].
+    #[inline]
+    unsafe fn release_with(&self, should_clear: Self::State) {
+        // SAFETY: The caller upholds the `RawUntrackedStatefulLock::release_with` contract: the
+        // current thread holds `self` with `should_clear` from its acquisition, satisfies the
+        // preconditions of `CriticalMutex::release` (blockable thread context with no
+        // `ChainLockTransaction` active), and keeps the allocation backing `self` live until this
+        // call returns. Holding `self` across the release is sound as `CriticalMutex` has no
+        // `Freeze` bytes.
+        unsafe { Self::release(NonNull::from(self), should_clear) };
+    }
+}
 
 /// Lockdep-tracked kernel mutex matching the Zircon C++ `Lock<Mutex>` layout.
 pub type TrackedMutex = LockdepTracked<Mutex>;
@@ -1940,4 +2094,397 @@ pub unsafe extern "C" fn rust_mutex_release_contended(
     // SAFETY: Forwarded from the caller. `mutex` stays live until its inner `OwnedWaitQueue` lock
     // is released or the queue is detached, as `Mutex::destroy` waits for that.
     unsafe { Mutex::release_contended_mutex(mutex, current_thread, old_mutex_state) }
+}
+
+/// Mutex tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "mutex")]
+mod tests {
+    use crate::kernel::thread::DEFAULT_PRIORITY;
+    use crate::platform_rs::timer::InstantMono;
+    use core::cell::Cell;
+    use core::sync::atomic::AtomicBool;
+    use debug::dprintf;
+    use ksync::KMutex;
+    use pin_init::stack_pin_init;
+    use unittest::{expect_false, expect_true, unwrap_ok};
+
+    /// Verifies acquiring and releasing a `Mutex`.
+    #[test]
+    fn mutex_lock_unlock() {
+        let mutex = Mutex::new();
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released immediately below.
+        unsafe {
+            mutex.acquire(Mutex::SPIN_MAX_DURATION);
+        }
+        // SAFETY: `mutex` is held by the current thread in blockable thread context with no
+        // `ChainLockTransaction` active, and stays live until `release` returns.
+        unsafe {
+            Mutex::release(NonNull::from(&mutex));
+        }
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released immediately below.
+        unsafe {
+            mutex.acquire(Mutex::SPIN_MAX_DURATION);
+        }
+        // SAFETY: `mutex` is held by the current thread in blockable thread context with no
+        // `ChainLockTransaction` active, and stays live until `release` returns.
+        unsafe {
+            Mutex::release(NonNull::from(&mutex));
+        }
+    }
+
+    /// Verifies `Mutex::is_held` before, during, and after holding a `Mutex`.
+    #[test]
+    fn mutex_is_held() {
+        let mutex = Mutex::new();
+
+        expect_false!(mutex.is_held(), "Lock not held");
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released below.
+        unsafe {
+            mutex.acquire(Mutex::SPIN_MAX_DURATION);
+        }
+        expect_true!(mutex.is_held(), "Lock held");
+        // SAFETY: `mutex` is held by the current thread in blockable thread context with no
+        // `ChainLockTransaction` active, and stays live until `release` returns.
+        unsafe {
+            Mutex::release(NonNull::from(&mutex));
+        }
+        expect_false!(mutex.is_held(), "Lock not held");
+    }
+
+    /// Verifies `Mutex::assert_held` succeeds when the `Mutex` is held.
+    #[test]
+    fn mutex_assert_held() {
+        let mutex = Mutex::new();
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released below.
+        unsafe {
+            mutex.acquire(Mutex::SPIN_MAX_DURATION);
+        }
+        mutex.assert_held(); // Lock is held: this should be a no-op.
+        // SAFETY: `mutex` is held by the current thread in blockable thread context with no
+        // `ChainLockTransaction` active, and stays live until `release` returns.
+        unsafe {
+            Mutex::release(NonNull::from(&mutex));
+        }
+    }
+
+    /// A struct with a guarded value.
+    #[ksync::guarded]
+    struct ObjectWithMutex {
+        #[mutex]
+        mu: KMutex<Mutex>,
+        #[guarded_by(mu)]
+        val: i32,
+    }
+
+    impl ObjectWithMutex {
+        fn new() -> impl PinInit<Self, core::convert::Infallible> {
+            pin_init!(Self {
+                mu <- KMutex::init(),
+                val: 0.into(),
+            })
+        }
+
+        /// # Safety
+        ///
+        /// As for [`Mutex::acquire`] on `self.mu`.
+        unsafe fn take_lock(&self) {
+            // SAFETY: Forwarded from the caller.
+            unsafe { self.mu.raw_mutex().acquire(Mutex::SPIN_MAX_DURATION) };
+        }
+    }
+
+    /// Verifies that `assert_held` grants compile-time access to `ksync`-guarded `Mutex` state.
+    #[test]
+    fn mutex_assert_held_compile() {
+        stack_pin_init!(let object = ObjectWithMutex::new());
+
+        // This shouldn't compile with ksync's compile-time lock checking.
+        #[cfg(enable_errors)]
+        {
+            object.val = 3;
+        }
+
+        // We take the lock, but Rust's type system can't see it.
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `object.mu` is not held and is released below.
+        unsafe {
+            object.take_lock();
+        }
+
+        // Without the assertion, Rust will object to setting "val".
+        #[cfg(not(enable_errors))]
+        // SAFETY: `take_lock()` acquired `object.mu` on the current thread above, `token` does not
+        // outlive the lock hold, and no other borrows of guarded fields on `object` exist.
+        let mut token = unsafe { object.mu.assert_held() };
+        // SAFETY: `token` was obtained from `object.mu` on this `object` instance.
+        *unsafe { object.guard_mu_mut(&mut token) }.val_mut() = 3;
+
+        // Without the assertion, Rust will object to releasing the lock.
+        // SAFETY: `object.mu` is held by the current thread in blockable thread context with no
+        // `ChainLockTransaction` active, no borrows of data guarded by this acquisition remain
+        // live, and `object` stays live until `release` returns.
+        unsafe {
+            object.mu.release(token);
+        }
+    }
+
+    /// Verifies acquiring and releasing a `CriticalMutex`.
+    #[test]
+    fn critical_mutex_lock_unlock() {
+        let mutex = CriticalMutex::new();
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released immediately below.
+        let mut should_clear = unsafe { mutex.acquire(Mutex::SPIN_MAX_DURATION) };
+        // SAFETY: `mutex` is held by the current thread with `should_clear` from `acquire`, in
+        // blockable thread context with no `ChainLockTransaction` active, and stays live until
+        // `release` returns.
+        unsafe {
+            CriticalMutex::release(NonNull::from(&mutex), should_clear);
+        }
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released immediately below.
+        should_clear = unsafe { mutex.acquire(Mutex::SPIN_MAX_DURATION) };
+        // SAFETY: `mutex` is held by the current thread with `should_clear` from `acquire`, in
+        // blockable thread context with no `ChainLockTransaction` active, and stays live until
+        // `release` returns.
+        unsafe {
+            CriticalMutex::release(NonNull::from(&mutex), should_clear);
+        }
+    }
+
+    /// Verifies `CriticalMutex::is_held` before, during, and after holding a `CriticalMutex`.
+    #[test]
+    fn critical_mutex_is_held() {
+        let mutex = CriticalMutex::new();
+
+        expect_false!(mutex.is_held(), "Lock not held");
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released below.
+        let should_clear = unsafe { mutex.acquire(Mutex::SPIN_MAX_DURATION) };
+        expect_true!(mutex.is_held(), "Lock held");
+        // SAFETY: `mutex` is held by the current thread with `should_clear` from `acquire`, in
+        // blockable thread context with no `ChainLockTransaction` active, and stays live until
+        // `release` returns.
+        unsafe {
+            CriticalMutex::release(NonNull::from(&mutex), should_clear);
+        }
+        expect_false!(mutex.is_held(), "Lock not held");
+    }
+
+    /// Verifies `CriticalMutex::assert_held` succeeds when the `CriticalMutex` is held.
+    #[test]
+    fn critical_mutex_assert_held() {
+        let mutex = CriticalMutex::new();
+
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `mutex` is not held and is released below.
+        let should_clear = unsafe { mutex.acquire(Mutex::SPIN_MAX_DURATION) };
+        mutex.assert_held(); // Lock is held: this should be a no-op.
+        // SAFETY: `mutex` is held by the current thread with `should_clear` from `acquire`, in
+        // blockable thread context with no `ChainLockTransaction` active, and stays live until
+        // `release` returns.
+        unsafe {
+            CriticalMutex::release(NonNull::from(&mutex), should_clear);
+        }
+    }
+
+    /// A struct with a guarded value.
+    #[ksync::guarded]
+    struct ObjectWithCriticalMutex {
+        #[mutex]
+        mu: KMutex<CriticalMutex>,
+        #[guarded_by(mu)]
+        val: i32,
+    }
+
+    impl ObjectWithCriticalMutex {
+        fn new() -> impl PinInit<Self, core::convert::Infallible> {
+            pin_init!(Self {
+                mu <- KMutex::init(),
+                val: 0.into(),
+            })
+        }
+
+        /// # Safety
+        ///
+        /// As for [`CriticalMutex::acquire`] on `self.mu`.
+        unsafe fn take_lock(&self) -> bool {
+            // SAFETY: Forwarded from the caller.
+            unsafe { self.mu.raw_mutex().acquire(Mutex::SPIN_MAX_DURATION) }
+        }
+    }
+
+    /// Verifies `assert_held` compile-time access to `ksync`-guarded `CriticalMutex` state.
+    #[test]
+    fn critical_mutex_assert_held_compile() {
+        stack_pin_init!(let object = ObjectWithCriticalMutex::new());
+
+        // This shouldn't compile with ksync's compile-time lock checking.
+        #[cfg(enable_errors)]
+        {
+            object.val = 3;
+        }
+
+        // We take the lock, but Rust's type system can't see it.
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held and no
+        // `ChainLockTransaction` active, and `object.mu` is not held and is released below.
+        let should_clear = unsafe { object.take_lock() };
+
+        // Without the assertion, Rust will object to setting "val".
+        #[cfg(not(enable_errors))]
+        // SAFETY: `take_lock()` acquired `object.mu` on the current thread above, `token` does not
+        // outlive the lock hold, and no other borrows of guarded fields on `object` exist.
+        let mut token = unsafe { object.mu.assert_held() };
+        // SAFETY: `token` was obtained from `object.mu` on this `object` instance.
+        *unsafe { object.guard_mu_mut(&mut token) }.val_mut() = 3;
+
+        // Without the assertion, Rust will object to releasing the lock.
+        // SAFETY: `object.mu` is held by the current thread with `should_clear` from `take_lock`
+        // in blockable thread context with no `ChainLockTransaction` active, no borrows of data
+        // guarded by this acquisition remain live, and `object` stays live until `release_with`
+        // returns.
+        unsafe {
+            object.mu.release_with(should_clear, token);
+        }
+    }
+
+    crate::ksync_kernel::declare_singleton_mutex!(TestSingletonMutex);
+
+    /// Ensure that acquiring a singleton mutex is thread-safe the first time it is acquired.
+    #[test]
+    fn singleton_mutex_threadsafe() {
+        // We've previously had bugs where singleton mutexes were defined static and lazily
+        // initialised, leading to a bug where the first time a mutex was acquired, it could be
+        // held by multiple threads simultaneously.
+        //
+        // This test sets up N threads and races them acquiring the singleton mutex
+        // "TestSingletonMutex". While the test is safe to run multiple times, it can only exercise
+        // static initialisation once per boot.
+
+        // If we have already run print a warning that this test is unlikely to exercise anything.
+        static ALREADY_RUN: AtomicBool = AtomicBool::new(false);
+        if ALREADY_RUN.load(Ordering::SeqCst) {
+            dprintf!(
+                INFO,
+                "Test has already run this boot. \
+                 Subsequent runs will not exercise the mutex init code path again.\n"
+            );
+        }
+        ALREADY_RUN.store(true, Ordering::SeqCst);
+
+        // Start multiple threads, all attempting to race to acquire the singleton mutex.
+        struct ThreadState<'a> {
+            ready: AtomicBool,
+            should_start: &'a AtomicBool,
+            in_critical_section: &'a AtomicBool,
+        }
+
+        extern "C" fn worker_body(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to this worker's element of `states` on the stack of
+            // `singleton_mutex_threadsafe`, which joins all spawned workers before `states`,
+            // `should_start`, and `in_critical_section` go out of scope.
+            let state = unsafe { &*arg.cast::<ThreadState<'_>>() };
+
+            // Tell parent we are ready.
+            state.ready.store(true, Ordering::SeqCst);
+
+            // Spin until all threads are ready to start.
+            //
+            // We busy-wait here without yielding to try and synchronise threads on
+            // different CPUs as much as possible, so that they all race to acquire
+            // the mutex below.
+            //
+            // Ordering: `Relaxed` suffices as we wait for the parent's start flag; synchronization
+            // of the critical section is provided by `TestSingletonMutex` below.
+            while !state.should_start.load(Ordering::Relaxed) {}
+
+            {
+                // Acquire the mutex.
+                ksync::lock!(let _guard = TestSingletonMutex::get().lock());
+
+                // Ensure no other thread already has the mutex.
+                let other_thread_in_critical_section =
+                    state.in_critical_section.swap(true, Ordering::SeqCst);
+                assert!(
+                    !other_thread_in_critical_section,
+                    "Another thread was already in the critical section."
+                );
+
+                // Delay before releasing the mutex, to give other threads a chance to
+                // notice we are holding it.
+                let _ = thread::sleep_relative(DurationMono::from_millis(1));
+
+                let still_hold_critical_section =
+                    state.in_critical_section.swap(false, Ordering::SeqCst);
+                assert!(
+                    still_hold_critical_section,
+                    "Another thread released our critical section."
+                );
+            }
+
+            0
+        }
+
+        // Create worker threads and start them up.
+        const NUM_THREADS: usize = 4;
+        let should_start = AtomicBool::new(false);
+        let in_critical_section = AtomicBool::new(false);
+        let states: [ThreadState<'_>; NUM_THREADS] = core::array::from_fn(|_| ThreadState {
+            ready: AtomicBool::new(false),
+            should_start: &should_start,
+            in_critical_section: &in_critical_section,
+        });
+        let threads: [Cell<Option<ThreadPtr>>; NUM_THREADS] =
+            [const { Cell::new(None) }; NUM_THREADS];
+        let _cleanup = zr::defer(|| {
+            should_start.store(true, Ordering::SeqCst);
+            for thread in threads.iter().filter_map(Cell::take) {
+                // SAFETY: Each stored `ThreadPtr` was created below and has not been joined yet.
+                let _ = unsafe { thread.join(InstantMono::INFINITE) };
+            }
+        });
+        for (state, thread_slot) in states.iter().zip(&threads) {
+            // SAFETY: `worker_body` only accesses `state` through shared references, and `state`
+            // (along with `should_start` and `in_critical_section`) stays live until the thread is
+            // joined below (or by `_cleanup` on early return).
+            let thread = unsafe {
+                thread::create_with_priority(
+                    c"test_singleton_mutex".as_ptr(),
+                    worker_body,
+                    ptr::from_ref(state).cast_mut().cast(),
+                    DEFAULT_PRIORITY,
+                )
+            };
+            let thread = unwrap_ok!(thread, "Thread::Create failed.");
+            // SAFETY: `thread` was just created and has not been resumed or joined yet.
+            unsafe { thread.resume() };
+            thread_slot.set(Some(thread));
+        }
+
+        // Wait for all the threads to start.
+        for state in &states {
+            while !state.ready.load(Ordering::SeqCst) {
+                thread::r#yield();
+            }
+        }
+
+        // Let all the threads race.
+        should_start.store(true, Ordering::SeqCst);
+
+        // Wait for all the threads to finish.
+        for thread in threads.iter().filter_map(Cell::take) {
+            // SAFETY: Each stored `ThreadPtr` was created above and has not been joined yet.
+            let _ = unsafe { thread.join(InstantMono::INFINITE) };
+        }
+    }
 }
