@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":image-format-test-package"],
+    visibility = ["//zircon/system/ulib:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "image-format-test",
+    srcs = [
+        "image-format-test.cc",
+        "intel-image-formats.cc",
+    ],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/zbi-format",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "image-format-test-package",
+    package_name = "image-format-test",
+    unit_tests = [":image-format-test"],
+)
