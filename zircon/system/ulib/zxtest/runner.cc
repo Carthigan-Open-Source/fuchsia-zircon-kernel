@@ -503,47 +503,37 @@ int RunAllTests(int argc, char** argv) {
 }
 
 namespace {
-bool MatchPatterns(std::string_view pattern, std::string_view str) {
-  static constexpr auto match_pattern = [](const char* pattern, const char* str) -> bool {
-    auto advance = [](const char* pattern, const char* str, auto& self) -> bool {
-      switch (*pattern) {
-        // Single character matching for gTest
-        case '?':
-          return *str != '\0' && self(pattern + 1, str + 1, self);
-        // Wild card matches anything.
-        case '*':
-          return (*str != '\0' && self(pattern, str + 1, self)) || self(pattern + 1, str, self);
-        // Pattern completed or another pattern in the list.
-        case '\0':
-        case ':':
-          return *str == '\0';
-        // 1:1 match
-        default:
-          return *str == *pattern && self(pattern + 1, str + 1, self);
-      };
-    };
-    return advance(pattern, str, advance);
-  };
 
+// Matches a single gTest glob pattern, where '?' matches any one character
+// and '*' matches any sequence of characters.
+bool MatchPattern(std::string_view pattern, std::string_view str) {
   if (pattern.empty()) {
-    return true;
+    return str.empty();
   }
+  switch (pattern.front()) {
+    case '?':
+      return !str.empty() && MatchPattern(pattern.substr(1), str.substr(1));
+    case '*':
+      return (!str.empty() && MatchPattern(pattern, str.substr(1))) ||
+             MatchPattern(pattern.substr(1), str);
+    default:
+      return !str.empty() && str.front() == pattern.front() &&
+             MatchPattern(pattern.substr(1), str.substr(1));
+  }
+}
 
-  bool has_next = true;
-  const char* curr_pattern = pattern.data();
-  while (has_next) {
-    if (match_pattern(curr_pattern, str.data())) {
+// Matches a ':'-separated list of patterns.
+bool MatchPatterns(std::string_view patterns, std::string_view str) {
+  while (true) {
+    size_t end = patterns.find(':');
+    if (MatchPattern(patterns.substr(0, end), str)) {
       return true;
     }
-    curr_pattern = strchr(curr_pattern, ':');
-    has_next = (curr_pattern != nullptr);
-    // Skip ':'
-    if (has_next) {
-      curr_pattern++;
+    if (end == std::string_view::npos) {
+      return false;
     }
+    patterns.remove_prefix(end + 1);
   }
-
-  return false;
 }
 
 }  // namespace
@@ -559,22 +549,15 @@ bool FilterOp::operator()(std::string_view test_case, std::string_view test) con
   full_test_name += '.';
   full_test_name += test;
 
-  const char* p = pattern.c_str();
-  const char* d = strchr(p, '-');
-  std::string_view positive, negative;
-
-  // No negative string.
-  if (d == nullptr) {
-    positive = std::string_view(p, pattern.size());
-  } else {
-    size_t delta = d - p;
-    // No positive pattern.
-    // E.g. ":-"
-    if (delta == 1) {
-      delta--;
-    }
-    positive = std::string_view(p, delta);
-    negative = std::string_view(d + 1, pattern.size() - delta - 1);
+  // The filter is "POSITIVE-NEGATIVE", where either part can be empty.  An
+  // empty (or all ':') positive part matches everything.
+  std::string_view positive = pattern, negative;
+  if (size_t dash = positive.find('-'); dash != std::string_view::npos) {
+    negative = positive.substr(dash + 1);
+    positive = positive.substr(0, dash);
+  }
+  if (positive.find_first_not_of(':') == std::string_view::npos) {
+    positive = {};
   }
   return (positive.empty() || MatchPatterns(positive, full_test_name)) &&
          (negative.empty() || !MatchPatterns(negative, full_test_name));

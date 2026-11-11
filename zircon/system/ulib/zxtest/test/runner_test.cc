@@ -860,5 +860,36 @@ void FilterOpFilterCombined() {
                 "FilterOp failed to recognize second of multiple patterns.");
 }
 
+void FilterOpFilterCombinedNoColon() {
+  for (const char* pattern : {"TestCase.*-TestCase.TestName2", "TestCase.Test?ame*-*2",
+                              "Other.*:TestCase.*-*2:Other.*"}) {
+    FilterOp filter;
+    filter.pattern = pattern;
+
+    ZX_ASSERT_MSG(filter(kTestCaseName, kTestName),
+                  "FilterOp \"%s\" failed to recognize positive pattern.", pattern);
+    ZX_ASSERT_MSG(!filter(kTestCaseName, kTestName2),
+                  "FilterOp \"%s\" failed to recognize negative pattern.", pattern);
+  }
+}
+
+void FilterOpFilterEmptyPositive() {
+  for (const char* pattern : {"-TestCase.TestName2", ":-TestCase.TestName2"}) {
+    FilterOp filter;
+    filter.pattern = pattern;
+
+    ZX_ASSERT_MSG(filter(kTestCaseName, kTestName),
+                  "FilterOp \"%s\" failed to match all with empty positive pattern.", pattern);
+    ZX_ASSERT_MSG(!filter(kTestCaseName, kTestName2),
+                  "FilterOp \"%s\" failed to recognize negative pattern.", pattern);
+  }
+
+  // A one-character positive pattern is not empty.
+  FilterOp filter;
+  filter.pattern = "X-TestCase.TestName2";
+  ZX_ASSERT_MSG(!filter(kTestCaseName, kTestName),
+                "FilterOp failed to apply one-character positive pattern.");
+}
+
 }  // namespace test
 }  // namespace zxtest

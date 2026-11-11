@@ -150,6 +150,8 @@ void FilterOpFilterPartialMatch();
 void FilterOpFilterFullNegativeMatch();
 void FilterOpFilterMultiMatch();
 void FilterOpFilterCombined();
+void FilterOpFilterCombinedNoColon();
+void FilterOpFilterEmptyPositive();
 
 // Verify that parameterized value tests run correctly.
 void TestAddParameterizedSuites();
@@ -246,6 +248,8 @@ static constexpr RegisteredTest kRegisteredTests[] = {
     RUN_TEST(FilterOpFilterPartialMatch),
     RUN_TEST(FilterOpFilterMultiMatch),
     RUN_TEST(FilterOpFilterCombined),
+    RUN_TEST(FilterOpFilterCombinedNoColon),
+    RUN_TEST(FilterOpFilterEmptyPositive),
     RUN_TEST(TestAddParameterizedSuites),
     RUN_TEST(TestAddParameterizedTests),
     RUN_TEST(TestAddParameterizedInstaniations),
