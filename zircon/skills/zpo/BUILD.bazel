@@ -14,17 +14,21 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 package(default_applicable_licenses = ["//:license"])
 
 _LIB_SRCS = [
+    "src/analysis.rs",
+    "src/attribution.rs",
     "src/lib.rs",
     "src/model.rs",
     "src/proc.rs",
     "src/profiles_file.rs",
     "src/roles.rs",
     "src/stats.rs",
+    "src/tasks.rs",
     "src/topology.rs",
     "src/tp/client.rs",
     "src/tp/mod.rs",
     "src/tp/queries.rs",
     "src/tp/session.rs",
+    "src/trace_db.rs",
 ]
 
 _LIB_DEPS = [
@@ -119,6 +123,7 @@ host_rustc_test(
     test_data = [":e2e_test_data"],
     deps = [
         ":lib",
+        "//third_party/rust_crates/vendor:indexmap",
         "//third_party/rust_crates/vendor:regex-lite",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",

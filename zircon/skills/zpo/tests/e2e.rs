@@ -16,6 +16,7 @@ mod fxt_writer;
 use fxt_writer::{BLOCKED, IDLE, Writer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zpo::attribution::Bucket;
 use zpo::proc::HostRunner;
 use zpo::tp::queries;
 use zpo::tp::session::Sessions;
@@ -235,6 +236,32 @@ fn chunks_keep_rows_and_order() {
 }
 
 #[test]
+fn analysis_matches_the_hand_computed_attribution() {
+    let e = env(100_000);
+    let tr = zpo::trace_db::load(&e.sessions, &e.trace, &|_| {}).unwrap();
+    assert!(tr.has_rates);
+    let spec = zpo::tasks::parse("events:irq:42->slice:Present").unwrap();
+    let res =
+        zpo::analysis::analyze(&tr, spec, None, zpo::analysis::MAX_JOBS, zpo::analysis::MAX_DEPTH)
+            .unwrap();
+    assert_eq!(res.jobs.len(), JOBS as usize);
+    assert!(res.response_ns.iter().all(|&r| r == 19_000));
+    // Per job: app blocked on the irq thread [10, 19]: the irq thread waits
+    // for IRQ 42 (2), waits for a CPU (1) and runs (6); then app waits for a
+    // CPU (1) and runs (9).
+    let bb = res.attributions[0].by_bucket();
+    assert_eq!(bb.get(&Bucket::Run), Some(&15_000));
+    assert_eq!(bb.get(&Bucket::WakeLatency), Some(&2_000));
+    assert_eq!(bb.get(&Bucket::HwWait), Some(&2_000));
+    let hops: Vec<&String> = res.hops.keys().map(|k| &k.2).collect();
+    assert_eq!(hops, vec!["<- Echo.Ping"]);
+    let irq_u = tr.threads.values().find(|t| t.tid == IRQ_T as i64).unwrap().utid;
+    assert_eq!(res.threads[&irq_u].deadline_params, Some((50_000, 1_000_000)));
+    assert_eq!(res.hw_waits.keys().next().map(|k| k.1), Some(42));
+    tr.check().unwrap();
+}
+
+#[test]
 fn warm_sessions_start_and_stop() {
     let e = env(100_000);
     let name = e.sessions.ensure(&e.trace, &|_| {}).unwrap();
@@ -242,4 +269,28 @@ fn warm_sessions_start_and_stop() {
     assert_eq!(e.sessions.ensure(&e.trace, &|_| {}).unwrap(), name);
     e.sessions.kill(&name);
     assert!(!e.sessions.alive(&name));
+}
+
+#[test]
+fn unsymbolized_ipc_is_explained() {
+    let e = env_with(100_000, fixture_with_ipc_name("ChannelMessage"));
+    let tr = zpo::trace_db::load(&e.sessions, &e.trace, &|_| {}).unwrap();
+    assert!(zpo::analysis::ipc_unsymbolized(&tr));
+    let spec = zpo::tasks::parse("events:irq:42->ipc-in:Echo.Ping").unwrap();
+    let Err(err) =
+        zpo::analysis::analyze(&tr, spec, None, zpo::analysis::MAX_JOBS, zpo::analysis::MAX_DEPTH)
+    else {
+        panic!("an ipc-in: task matched on an unsymbolized trace");
+    };
+    let err = err.to_string();
+    assert!(err.contains("not symbolized"), "{err}");
+    // Tasks that do not use FIDL names still work.
+    let spec = zpo::tasks::parse("events:irq:42->slice:Present").unwrap();
+    assert_eq!(
+        zpo::analysis::analyze(&tr, spec, None, zpo::analysis::MAX_JOBS, zpo::analysis::MAX_DEPTH)
+            .unwrap()
+            .jobs
+            .len(),
+        JOBS as usize
+    );
 }
