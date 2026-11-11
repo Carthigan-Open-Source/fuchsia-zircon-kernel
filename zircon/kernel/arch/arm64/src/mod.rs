@@ -35,11 +35,17 @@ pub const MAX_CACHE_LINE: usize = 64;
 pub struct CpuAlignMarker;
 
 pub use cache::clean_dcache_range;
+pub use feature::MPIDR_EL1_RAW;
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
+pub use mmu::arm64_mmu_early_init;
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
-pub use mp::arch_quirks_needs_arm_erratum_858921_mitigation;
+pub use mp::{
+    arch_max_num_cpus, arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug, arch_mp_send_ipi,
+    arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid, arch_set_num_cpus,
+    arm64_create_secondary_stack, arm64_free_secondary_stack,
+};
 pub use periphmap::{periph_paddr_to_vaddr, periph_vaddr_to_paddr};
 pub(crate) use registers::{arm64_hw_breakpoint_count, arm64_hw_watchpoint_count};
 pub use user_copy::{

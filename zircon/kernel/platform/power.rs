@@ -20,8 +20,6 @@ use core::slice;
 #[cfg(console_enabled)]
 use debug::dprintf;
 use zx_status::Status;
-#[cfg(target_arch = "aarch64")]
-use zx_types::zx_status_t;
 
 /// Action to perform when halting the platform.
 #[repr(u32)]
@@ -118,17 +116,6 @@ pub enum PlatformAllowDomainPowerDown {
     Yes = 1,
 }
 
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct PlatformCpuStateResult {
-    status: zx_status_t,
-    state: u32,
-}
-
-#[cfg(target_arch = "aarch64")]
-zr::static_assert_size_and_align!(PlatformCpuStateResult, 8, 4);
-
 /// Whether [`platform_panic_start_with_option`] should halt other CPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanicStartHaltOtherCpus {
@@ -147,27 +134,12 @@ unsafe extern "C" {
 
 pub use super::debug::{platform_serial_is_suspended, platform_serial_suspended_at};
 
-#[cfg(target_arch = "aarch64")]
-unsafe extern "C" {
-    /// Returns `true` iff this platform supports `platform_suspend_cpu`.
-    fn cpp_platform_supports_suspend_cpu() -> bool;
-    /// Suspends the calling CPU.
-    fn cpp_platform_suspend_cpu(allow_domain: bool) -> zx_status_t;
-    /// Returns `true` iff this platform supports `platform_suspend_system`.
-    fn cpp_platform_supports_suspend_system() -> bool;
-    /// Suspends the entire system from the boot CPU after secondary CPUs have powered off.
-    fn cpp_platform_suspend_system() -> zx_status_t;
-    /// Queries the current hardware power state of `cpu_id`.
-    fn cpp_platform_get_cpu_state(cpu_id: cpu_num_t) -> PlatformCpuStateResult;
-}
-
 /// Returns `true` iff this platform supports [`platform_suspend_cpu`].
 #[inline]
 pub fn platform_supports_suspend_cpu() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Pure platform capability query with no preconditions.
-        unsafe { cpp_platform_supports_suspend_cpu() }
+        crate::generic_arm::platform_supports_suspend_cpu()
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -220,11 +192,13 @@ pub unsafe fn platform_suspend_cpu(
 ) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller upholds the kernel-only thread, CPU-pinned, IRQ-disabled, and
-        // preempt-disabled preconditions of `platform_suspend_cpu`.
-        Status::ok(unsafe {
-            cpp_platform_suspend_cpu(allow_domain == PlatformAllowDomainPowerDown::Yes)
-        })
+        // SAFETY: The caller upholds this function's `# Safety` section, which is the same contract
+        // as `generic_arm::platform_suspend_cpu`.
+        unsafe {
+            crate::generic_arm::platform_suspend_cpu(
+                allow_domain == PlatformAllowDomainPowerDown::Yes,
+            )
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -245,8 +219,7 @@ pub unsafe fn platform_suspend_cpu(
 pub fn platform_supports_suspend_system() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Pure platform capability query with no preconditions.
-        unsafe { cpp_platform_supports_suspend_system() }
+        crate::generic_arm::platform_supports_suspend_system()
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -279,9 +252,10 @@ pub fn platform_supports_suspend_system() -> bool {
 pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller upholds the boot-CPU, kernel-only thread, IRQ-disabled, and
-        // preempt-disabled preconditions of `platform_suspend_system`.
-        Status::ok(unsafe { cpp_platform_suspend_system() })
+        // SAFETY: The caller upholds this function's `# Safety` section, which covers the boot CPU,
+        // kernel-only thread, interrupt, preemption and wakeup source requirements of
+        // `generic_arm::platform_suspend_system`.
+        unsafe { crate::generic_arm::platform_suspend_system() }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -298,16 +272,7 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
 pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Pure platform CPU power state query with no memory safety preconditions.
-        let res = unsafe { cpp_platform_get_cpu_state(cpu_id) };
-        Status::ok(res.status)?;
-        match PowerCpuState::try_from(res.state) {
-            Ok(state) => Ok(state),
-            Err(_) => {
-                core::hint::cold_path();
-                Err(Status::BAD_STATE)
-            }
-        }
+        crate::generic_arm::platform_get_cpu_state(cpu_id)
     }
     #[cfg(target_arch = "x86_64")]
     {

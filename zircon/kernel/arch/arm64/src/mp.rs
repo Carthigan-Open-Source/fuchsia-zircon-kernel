@@ -9,6 +9,7 @@
 //! through the fixed x20 register).
 
 use super::feature::{MPIDR_EL1_RAW, midr_to_microarch};
+use crate::generic_arm::platform_start_cpu;
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_t, mask_all_but_one};
 use arm64_feature_bindings::arm64_microarch;
@@ -23,10 +24,28 @@ use zx_status::Status;
 const LOCAL_TRACE: u32 = 0;
 
 unsafe extern "C" {
-    fn cpp_platform_halt_cpu();
-    fn platform_start_cpu(cpu_id: cpu_num_t, mpid: u64, context: u64) -> Result<(), Status>;
-    fn arm64_create_secondary_stack(cpu_num: cpu_num_t, out: *mut usize) -> Result<(), Status>;
-    fn arm64_free_secondary_stack(cpu_num: cpu_num_t) -> Result<(), Status>;
+    /// Allocates a stack for the secondary cpu with bootstrap data placed on it.
+    /// Ready to be passed to the cpu when starting it for the first time.
+    /// On success, `*out` is a virtual address near the top of the stack just below
+    /// the bootstrap payload.
+    ///
+    /// # Safety
+    ///
+    /// `cpu_num` must be in `1..SMP_MAX_CPUS`, since this indexes the per-CPU init threads with
+    /// `cpu_num - 1`. CPU `cpu_num` must not be running, and must not have a stack from an earlier
+    /// call that has not been freed. The caller must serialize this with every other create and
+    /// free for `cpu_num`. `out` must be valid to write, and the calling thread's `Thread` must be
+    /// initialized.
+    pub fn arm64_create_secondary_stack(cpu_num: cpu_num_t, out: *mut usize) -> Result<(), Status>;
+
+    /// Frees a stack created by [`arm64_create_secondary_stack`].
+    ///
+    /// # Safety
+    ///
+    /// `cpu_num` must be in `1..SMP_MAX_CPUS`, and CPU `cpu_num` must not be running on the stack
+    /// or start on it later. The caller must serialize this with every other create and free for
+    /// `cpu_num`.
+    pub fn arm64_free_secondary_stack(cpu_num: cpu_num_t) -> Result<(), Status>;
 }
 
 /// Per cpu structure, pointed to by a fixed register while in kernel mode.
@@ -332,14 +351,27 @@ static mut ARM64_PERCPU_ARRAY: [Arm64Percpu; SMP_MAX_CPUS] = unsafe { core::mem:
 
 /// Total number of detected cpus.
 ///
-/// C++ sets it through `arch_set_num_cpus()` in `<arch/arm64/mp.h>`, once on the boot CPU before
-/// the secondary CPUs start, and reads it through `arch_max_num_cpus()`.
+/// [`arch_set_num_cpus`] sets it once on the boot CPU before the secondary CPUs start. C++ reads
+/// it through `arch_max_num_cpus()` in `<arch/arm64/mp.h>`.
 #[unsafe(no_mangle)]
 pub static mut arm_num_cpus: u32 = 1;
 
+// TODO(https://fxbug.dev/42108040): get num_cpus from topology.
+/// Sets the number of detected cpus. This needs to be set very early (before arch_init).
+///
+/// # Safety
+///
+/// Must be called on the boot CPU before it starts any secondary CPU, and nothing may read the
+/// count concurrently.
+#[inline(always)]
+pub unsafe fn arch_set_num_cpus(cpu_count: u32) {
+    // SAFETY: The caller guarantees that nothing reads or writes `arm_num_cpus` concurrently.
+    unsafe { arm_num_cpus = cpu_count };
+}
+
 /// Returns the number of detected cpus.
 #[inline(always)]
-pub(super) fn arch_max_num_cpus() -> u32 {
+pub fn arch_max_num_cpus() -> u32 {
     // SAFETY: The boot CPU writes `arm_num_cpus` once, through `arch_set_num_cpus()`, before it
     // starts any secondary CPU, and nothing writes it afterwards.
     unsafe { arm_num_cpus }
@@ -351,8 +383,7 @@ pub(super) fn arch_max_num_cpus() -> u32 {
 ///
 /// CPU `cpu_id` must not have started yet, or be the calling CPU: it reads its `cpu_num` through
 /// x20, and C++ indexes per-CPU arrays with it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_register_mpid(cpu_id: u32, mpid: u64) {
+pub unsafe fn arch_register_mpid(cpu_id: u32, mpid: u64) {
     // SAFETY: Only this function writes `cpu_num`, and the caller guarantees that CPU `cpu_id`
     // is not running elsewhere, so nothing reads the field concurrently. `cpu_id` is the value
     // that CPU's per-CPU array indices are taken from.
@@ -374,8 +405,7 @@ pub extern "C" fn arm64_mpidr_to_cpu_num(mut mpidr: u64) -> cpu_num_t {
 }
 
 /// Translate a CPU number back to the MPIDR of the CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_cpu_num_to_mpidr(cpu_num: cpu_num_t) -> u64 {
+pub fn arch_cpu_num_to_mpidr(cpu_num: cpu_num_t) -> u64 {
     debug_assert!((cpu_num as usize) < ARM64_CPU_LIST.len());
     ARM64_CPU_LIST[cpu_num as usize].load(Ordering::Relaxed)
 }
@@ -403,7 +433,9 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut mask: cpu_mask_t, ip
     }
 
     // SAFETY: `interrupt_send_ipi` requires the interrupt ops to be registered. The interrupt
-    // controller driver registers them during platform early init, before the kernel sends IPIs.
+    // controller driver registers them in `DriverHandoffPostVm`, before any secondary CPU starts.
+    // Until then, as for an early panic, the call reaches the default ops, whose `send_ipi` only
+    // returns an error.
     let _ = unsafe { crate::pdev_interrupt::interrupt_send_ipi(mask, ipi) };
 }
 
@@ -440,8 +472,8 @@ pub unsafe extern "C" fn arm64_init_percpu_early() {
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_mp_init_percpu() {
     // SAFETY: `interrupt_init_percpu` requires the interrupt ops to be registered. The interrupt
-    // controller driver registers them during platform early init, before `arch_init` and before
-    // any secondary CPU starts.
+    // controller driver registers them in `DriverHandoffPostVm`, before `arch_init` and before any
+    // secondary CPU starts.
     unsafe { crate::pdev_interrupt::interrupt_init_percpu() };
 }
 
@@ -463,15 +495,14 @@ pub unsafe extern "C" fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEven
     // SAFETY: The caller guarantees that `flush_done` points at a live `MpUnplugEvent`, the
     // current `Thread` is initialized, and no spinlocks or active `ChainLockTransaction` are held.
     unsafe { crate::kernel::mp::unplug_event_signal(flush_done) };
-    // SAFETY: `cpp_platform_halt_cpu` takes no arguments and has no caller preconditions.
-    unsafe { cpp_platform_halt_cpu() };
-    panic!("control should never reach here");
+    // SAFETY: `lk_main` runs `platform_early_init` before it starts the scheduler, and the caller
+    // is the unplugging CPU's idle/power thread, which runs under the scheduler.
+    unsafe { crate::generic_arm::platform_halt_cpu() }
 }
 
 /// Should be invoked by platform_mp_prep_cpu_unplug to ask the
 /// arch to do whatever it needs to do to stop the CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }
@@ -480,8 +511,7 @@ pub extern "C" fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Statu
 
 /// Should be invoked by platform_mp_cpu_unplug to ask the
 /// arch to do whatever it needs to do to stop the CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // we do not allow unplugging the bootstrap processor
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
@@ -494,9 +524,10 @@ pub extern "C" fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// The caller must serialize this with every other hotplug and unplug of `cpu_id`, and `cpu_id`
-/// must be fully stopped: not still booting and not partway through halting. Otherwise its
-/// secondary stack can be reinitialized or freed while that CPU is running on it.
+/// `platform_early_init` must have run. The caller must run in thread context on a thread whose
+/// `Thread` is initialized. It must serialize this with every other hotplug and unplug of `cpu_id`,
+/// and `cpu_id` must be fully stopped: not still booting and not partway through halting. Otherwise
+/// its secondary stack can be reinitialized or freed while that CPU is running on it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // arm64_create_secondary_stack indexes its per-CPU threads by `cpu_id - 1`.
@@ -509,17 +540,23 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), St
 
     // Create a stack for the thread running on the CPU.
     let mut stack: usize = 0;
-    // SAFETY: `stack` is a valid place for the stack pointer to be written to.
+    // SAFETY: The check above puts `cpu_id` in `1..SMP_MAX_CPUS`, the caller guarantees that it is
+    // fully stopped, serializes this with its other hotplugs and unplugs, and runs on a thread
+    // whose `Thread` is initialized, and `stack` is a valid place for the stack pointer to be
+    // written to.
     unsafe { arm64_create_secondary_stack(cpu_id, &raw mut stack) }?;
 
     // Start the CPU.
     let mpid = ARM64_CPU_LIST[cpu_id as usize].load(Ordering::Relaxed);
-    // SAFETY: `stack` is the stack `arm64_create_secondary_stack` just created for `cpu_id`, and
-    // `mpid` is the MPIDR registered for it.
+    // SAFETY: The caller guarantees that `platform_early_init` has run. `stack` is the stack
+    // `arm64_create_secondary_stack` just created for `cpu_id`, and `mpid` is the MPIDR registered
+    // for it. CPU `cpu_id` is not running: the caller guarantees it is fully stopped (see
+    // `# Safety`), and the `is_cpu_online` check above rejected an online one.
     let status = unsafe { platform_start_cpu(cpu_id, mpid, stack as u64) };
     if status.is_err() {
         // Start failed, so free the stack.
-        // SAFETY: The CPU did not start, so nothing runs on the stack being freed.
+        // SAFETY: `cpu_id` is in range, as above, and the CPU did not start, so nothing runs on the
+        // stack being freed.
         let free_stack_status = unsafe { arm64_free_secondary_stack(cpu_id) };
         debug_assert!(free_stack_status.is_ok());
     }

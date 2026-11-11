@@ -30,6 +30,7 @@ use crate::lockup_detector::{
     lockup_get_critical_section_oops_count, lockup_get_no_heartbeat_oops_count,
 };
 use crate::object::{ChannelDispatcher, HandleTableArena, RootJobObserver};
+use crate::persistent_debuglog_rs::PERSISTENT_RAM_ALLOCATION_GRANULARITY;
 use crate::platform_rs::power::{
     ZirconCrashReason, platform_serial_is_suspended, platform_serial_suspended_at,
 };
@@ -50,6 +51,12 @@ mod panic_buffer;
 mod tests;
 
 use panic_buffer::PANIC_BUFFER;
+
+/// The amount of persistent RAM the crashlog is guaranteed to get, if that much is available.
+pub const MIN_CRASHLOG_SIZE: usize =
+    zr::parse_usize(env!("MIN_CRASHLOG_SIZE")).expect("MIN_CRASHLOG_SIZE invalid");
+// Minimum reserved crashlog size must be a multiple of the persistent RAM allocation granularity.
+zr::static_assert!(MIN_CRASHLOG_SIZE.is_multiple_of(PERSISTENT_RAM_ALLOCATION_GRANULARITY));
 
 unsafe extern "C" {
     // Defined in //zircon/kernel/lib/io.

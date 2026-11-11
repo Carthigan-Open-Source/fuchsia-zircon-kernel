@@ -277,28 +277,7 @@ enum class PanicStartHaltOtherCpus { No = 0, Yes };
 void platform_panic_start(PanicStartHaltOtherCpus option = PanicStartHaltOtherCpus::Yes);
 extern "C" void cpp_platform_panic_start(bool halt_other_cpus);
 
-// Start the given cpu in a way the platform finds appropriate.
-// 'context' contains an opaque value passed through to the new cpu for the
-// bootstrap code that the cpu starts on. Most likely the context is a pointer
-// to a data structure or the stack for the cpu to set up.
-// NOTE: ARM specific at the moment with the inclusion of the notion of a mpid.
-extern "C" zx_status_t platform_start_cpu(cpu_num_t cpu_id, uint64_t mpid, uint64_t context);
-
 // Get the state of a CPU.
 zx::result<power_cpu_state> platform_get_cpu_state(cpu_num_t cpu_id);
-
-#ifdef __aarch64__
-extern "C" {
-struct PlatformCpuStateResult {
-  zx_status_t status;
-  uint32_t state;
-};
-bool cpp_platform_supports_suspend_cpu();
-zx_status_t cpp_platform_suspend_cpu(bool allow_domain);
-bool cpp_platform_supports_suspend_system();
-zx_status_t cpp_platform_suspend_system();
-PlatformCpuStateResult cpp_platform_get_cpu_state(cpu_num_t cpu_id);
-}  // extern "C"
-#endif  // __aarch64__
 
 #endif  // ZIRCON_KERNEL_INCLUDE_PLATFORM_H_

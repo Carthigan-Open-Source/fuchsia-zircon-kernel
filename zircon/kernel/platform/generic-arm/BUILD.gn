@@ -11,11 +11,16 @@ kernel_rust_mod("generic-arm-rs") {
   source_root = "platform.rs"
   sources = [ "platform.rs" ]
   deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kprint",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
   ]
 }
 
@@ -31,7 +36,6 @@ source_set("generic-arm") {
     ":generic-arm-rs",
     "//sdk/lib/zbi-format",
     "//zircon/kernel/dev/hdcp/amlogic_s912",
-    "//zircon/kernel/dev/hw_rng",
     "//zircon/kernel/dev/hw_rng/amlogic_rng",
     "//zircon/kernel/dev/hw_rng/qcom_rng",
     "//zircon/kernel/dev/hw_watchdog/generic32",
@@ -39,34 +43,19 @@ source_set("generic-arm") {
     "//zircon/kernel/dev/interrupt/gic/v2",
     "//zircon/kernel/dev/interrupt/gic/v3",
     "//zircon/kernel/dev/iommu/arm_smmu",
-    "//zircon/kernel/dev/pdev/power",
     "//zircon/kernel/dev/power/iris",
     "//zircon/kernel/dev/power/moonflower",
     "//zircon/kernel/dev/power/motmot",
     "//zircon/kernel/dev/psci",
     "//zircon/kernel/dev/timer/arm_generic",
     "//zircon/kernel/dev/timer/armv7_mmio_timer",
-    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/cbuf",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/control-region:headers",
-    "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/efi:headers",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/instrumentation:headers",
-    "//zircon/kernel/lib/jtrace:headers",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/lockdep",
-    "//zircon/kernel/lib/persistent-debuglog",
-    "//zircon/kernel/lib/topology",
     "//zircon/kernel/phys/handoff",
-    "//zircon/kernel/phys/lib/memalloc:range",
     "//zircon/kernel/platform:headers",
-    "//zircon/kernel/vm",
-    "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/uart",
+    "//zircon/system/ulib/zx",
   ]
 }
 

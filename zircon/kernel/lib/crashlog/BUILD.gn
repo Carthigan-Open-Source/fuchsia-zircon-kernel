@@ -25,6 +25,7 @@ kernel_rust_mod("crashlog-rs") {
     "//src/lib/kalloc",
     "//src/lib/kprint",
     "//src/lib/ksync",
+    "//src/lib/zr",
     "//third_party/rust_crates:bitflags",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/console:console_rs",

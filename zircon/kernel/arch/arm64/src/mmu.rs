@@ -4070,8 +4070,7 @@ pub extern "C" fn arm64_mmu_translate(
 /// # Safety
 /// Must be called at most once during single-threaded early boot on the boot CPU after CPU MMU
 /// features (`arm64_mmu_features`) have been initialized and before secondary CPUs are started.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arm64_mmu_early_init() {
+pub unsafe fn arm64_mmu_early_init() {
     root_lower_page_table_phys.store(TTBR0_EL1.read().addr(), Ordering::Relaxed);
     root_kernel_page_table_phys.store(TTBR1_EL1.read().addr(), Ordering::Relaxed);
 

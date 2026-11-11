@@ -14,6 +14,7 @@
 #include <arch/arm64.h>
 #include <arch/arm64/smccc.h>
 #include <dev/psci.h>
+#include <kernel/ffi.h>
 #include <ktl/atomic.h>
 #include <pdev/power.h>
 #include <vm/handoff-end.h>
@@ -320,6 +321,30 @@ PsciCpuSuspendResult psci_cpu_suspend(uint32_t power_state) {
             arch_curr_cpu_num(), reinterpret_cast<uintptr_t>(do_psci_call), power_state, entry_pa,
             &context);
   };
+}
+
+// psci.rs mirrors these types: it passes PsciCpuSuspendMaxScope and psci_suspend_mode by value to
+// the extern "C" functions above and below, and receives CpuPoweredDown through
+// cpp_psci_cpu_suspend's out-parameter.
+static_assert(sizeof(PsciCpuSuspendMaxScope) == sizeof(uint8_t));
+static_assert(static_cast<uint8_t>(PsciCpuSuspendMaxScope::CpuOnly) == 0);
+static_assert(static_cast<uint8_t>(PsciCpuSuspendMaxScope::CpuAndMore) == 1);
+static_assert(sizeof(CpuPoweredDown) == sizeof(uint8_t));
+static_assert(static_cast<uint8_t>(CpuPoweredDown::No) == 0);
+static_assert(static_cast<uint8_t>(CpuPoweredDown::Yes) == 1);
+static_assert(sizeof(psci_suspend_mode) == sizeof(uint32_t));
+static_assert(static_cast<uint32_t>(psci_suspend_mode::platform_coordinated) == 0);
+static_assert(static_cast<uint32_t>(psci_suspend_mode::os_initiated) == 1);
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_psci_cpu_suspend(uint32_t power_state,
+                                                   CpuPoweredDown* out_powered_down) {
+  PsciCpuSuspendResult result = psci_cpu_suspend(power_state);
+  if (result.is_error()) {
+    return result.status_value();
+  }
+  *out_powered_down = result.value();
+  return ZX_OK;
 }
 
 zx_status_t psci_system_suspend() {

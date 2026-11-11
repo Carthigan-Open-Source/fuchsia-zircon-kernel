@@ -5,10 +5,16 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
   headers = [ "dev/psci.h" ]
   public_deps = [ "//sdk/lib/zbi-format" ]
+}
+
+kernel_rust_mod("psci-rs") {
+  sources = [ "psci.rs" ]
+  deps = [ "//sdk/rust/zx-status" ]
 }
 
 source_set("psci") {
@@ -18,6 +24,7 @@ source_set("psci") {
   ]
   public_deps = [ ":headers" ]
   deps = [
+    ":psci-rs",
     "//zircon/kernel/dev/pdev/power",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/counters",

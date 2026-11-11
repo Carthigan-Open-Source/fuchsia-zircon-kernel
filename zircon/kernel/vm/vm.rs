@@ -32,6 +32,7 @@ const LOCAL_TRACE: u32 = 0;
 
 unsafe extern "C" {
     static __executable_start: [c_char; 0];
+    fn cpp_kernel_physical_address_of(va: usize) -> u64;
 }
 
 #[repr(transparent)]
@@ -177,6 +178,17 @@ unsafe fn register_vmar(phys_vmar: &PhysVmar) -> RefPtr<VmAddressRegion> {
     unsafe { register_mappings(phys_vmar.mappings(), &vmar) };
 
     vmar
+}
+
+/// Returns the physical address of `va`, a virtual address in the kernel image.
+///
+/// # Safety
+///
+/// `va` must be in `[__executable_start, __data_end)`, the physically contiguous part of the image.
+/// The bss pages are not necessarily contiguous with it.
+pub unsafe fn kernel_physical_address_of(va: usize) -> PAddr {
+    // SAFETY: The caller guarantees the range that `KernelPhysicalAddressOf` requires.
+    PAddr::from(unsafe { cpp_kernel_physical_address_of(va) })
 }
 
 /// Whether the virtual heap is enabled.

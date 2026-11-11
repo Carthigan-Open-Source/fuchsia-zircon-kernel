@@ -316,17 +316,6 @@ pub unsafe fn pmm_checker_init_from_cmdline() {
     }
 }
 
-/// C++ entry point for [`pmm_checker_init_from_cmdline`].
-///
-/// # Safety
-///
-/// Must only be called during early boot, before the kernel console can access the PMM checker.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_checker_init_from_cmdline() {
-    // SAFETY: The caller guarantees the early-boot requirements of `pmm_checker_init_from_cmdline`.
-    unsafe { pmm_checker_init_from_cmdline() };
-}
-
 fn pmm_boot_memory(_level: init::LkInitLevel) {
     // Track the amount of free memory available in the PMM after kernel init, but before
     // userspace starts.
@@ -363,23 +352,6 @@ pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompr
 #[unsafe(no_mangle)]
 extern "C" fn rust_pmm_node() -> *mut PmmNode {
     PMM_NODE.as_ptr()
-}
-
-/// C++ entry point for [`init`]; see `pmm_init()`.
-///
-/// # Safety
-///
-/// `ranges` must point to `count` valid ranges, and the requirements of [`init`] must be met.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_init(ranges: *const memalloc::Range, count: usize) -> zx_status_t {
-    // SAFETY: The caller guarantees that `ranges` points to `count` valid ranges; the Rust
-    // `memalloc::Range` is layout-compatible with the C++ version.
-    let ranges = unsafe { zr::slice_from_raw_parts(ranges, count) };
-    // SAFETY: The caller guarantees the requirements of `init`.
-    match unsafe { init(ranges) } {
-        Ok(()) => zx_types::ZX_OK,
-        Err(status) => status.into_raw(),
-    }
 }
 
 /// C++ entry point for [`end_handoff`].

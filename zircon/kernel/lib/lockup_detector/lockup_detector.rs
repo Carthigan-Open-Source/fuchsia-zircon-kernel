@@ -212,6 +212,25 @@ unsafe extern "C" {
     fn cpp_lockup_percpu_shutdown();
     fn cpp_can_dump_registers_and_backtrace() -> bool;
     fn cpp_dump_registers_and_backtrace_stdout(cpu: u32) -> zx_types::zx_status_t;
+
+    /// Initialize the lockup detector for the calling CPU.
+    ///
+    /// This should be called once on each CPU after the platform timer has been initialized and
+    /// after the boot CPU has called `lockup_init`.
+    ///
+    /// # Safety
+    ///
+    /// - The calling CPU's `percpu` must be installed, by `percpu::InitializeBoot()` on the boot
+    ///   CPU and `percpu::InitializeSecondaryFinish()` on a secondary: this dereferences
+    ///   `arch_get_curr_percpu()`, which is null until then.
+    /// - The caller must stay on the calling CPU for the whole call. This reads the CPU number and
+    ///   the `percpu` pointer separately, and [`Timer::set_deadline`]'s requirement that nothing
+    ///   sets or cancels the CPU's heartbeat timer concurrently rests on that.
+    /// - `lockup_init` must have returned, on this CPU or before it started: this reads the
+    ///   non-atomic heartbeat period `lockup_init` writes.
+    ///
+    /// [`Timer::set_deadline`]: crate::kernel::timer::Timer::set_deadline
+    pub fn lockup_percpu_init();
 }
 
 #[inline]

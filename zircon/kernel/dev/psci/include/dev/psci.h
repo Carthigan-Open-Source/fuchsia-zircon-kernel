@@ -92,13 +92,13 @@ enum class PsciCpuSuspendMaxScope : bool { CpuOnly, CpuAndMore };
 // is allowed to target.
 //
 // |last| indicates whether the calling CPU is the last one to enter suspend.
-uint32_t psci_select_cpu_suspend_power_state(PsciCpuSuspendMaxScope scope, bool last);
+extern "C" uint32_t psci_select_cpu_suspend_power_state(PsciCpuSuspendMaxScope scope, bool last);
 
 // Returns true if a |psci_cpu_suspend| might result in a powerdown event for
 // the calling CPU.  This function allows callers to skip saving/restoring some
 // CPU state in the case where the suspend operation will not powerdown the
 // calling CPU.
-bool psci_might_powerdown();
+extern "C" bool psci_might_powerdown();
 
 // Whether or not the CPU powered down (lost state) during a CPU_SUSPEND
 // operation.  See |psci_cpu_suspend|.
@@ -135,6 +135,10 @@ using PsciCpuSuspendResult = zx::result<CpuPoweredDown>;
 // being in a low-power state.  This is a "normal" error that callers must be
 // prepared to handle (typically with a retry).
 PsciCpuSuspendResult psci_cpu_suspend(uint32_t power_state);
+
+// |psci_cpu_suspend| for Rust: on success, writes whether the CPU powered down to
+// |out_powered_down|.
+extern "C" zx_status_t cpp_psci_cpu_suspend(uint32_t power_state, CpuPoweredDown* out_powered_down);
 
 // Enters a PSCI SYSTEM_SUSPEND state.
 //
@@ -174,7 +178,7 @@ PsciCpuSuspendResult psci_cpu_suspend(uint32_t power_state);
 // TODO(https://fxbug.dev/568438295): Determine whether GIC distributor state
 // must be saved and restored by the caller on platforms which lose it during
 // SYSTEM_SUSPEND.
-zx_status_t psci_system_suspend();
+extern "C" zx_status_t psci_system_suspend();
 
 // Holds register state to be saved/restored across a suspend/resume cycle.
 //
@@ -225,17 +229,17 @@ enum psci_suspend_mode : uint32_t { platform_coordinated = 0, os_initiated = 1 }
 //
 // Other PSCI results are converted by psci_status_to_zx_status() (e.g.
 // PSCI_DISABLED -> ZX_ERR_NOT_SUPPORTED, unrecognized values -> ZX_ERR_BAD_STATE).
-zx_status_t psci_set_suspend_mode(psci_suspend_mode mode);
+extern "C" zx_status_t psci_set_suspend_mode(psci_suspend_mode mode);
 
 // Returns true iff PSCI version is 1.0 or better and SET_SUSPEND_MODE is supported.
-bool psci_is_set_suspend_mode_supported();
+extern "C" bool psci_is_set_suspend_mode_supported();
 
 // Returns true iff PSCI version is 1.0 or better, and CPU_SUSPEND is supported,
 // and we have valid ZBI-supplied power_state configuration.
-bool psci_is_cpu_suspend_supported();
+extern "C" bool psci_is_cpu_suspend_supported();
 
 // Returns true iff PSCI version is 1.0 or better and SYSTEM_SUSPEND is supported.
-bool psci_is_system_suspend_supported();
+extern "C" bool psci_is_system_suspend_supported();
 
 #endif  // !__ASSEMBLER__
 

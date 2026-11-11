@@ -58,8 +58,6 @@ FFI_ALWAYS_INLINE void cpp_platform_halt_cpu() { platform_halt_cpu(); }
 
 #ifdef __aarch64__
 
-static_assert(sizeof(PlatformCpuStateResult) == 8);
-static_assert(alignof(PlatformCpuStateResult) == 4);
 static_assert(sizeof(power_cpu_state) == sizeof(uint32_t));
 static_assert(static_cast<uint32_t>(power_cpu_state::ON) == 0);
 static_assert(static_cast<uint32_t>(power_cpu_state::OFF) == 1);
@@ -71,34 +69,6 @@ static_assert(static_cast<uint32_t>(power_cpu_state::STOP_PENDING) == 6);
 static_assert(static_cast<uint32_t>(power_cpu_state::SUSPENDED) == 7);
 static_assert(static_cast<uint32_t>(power_cpu_state::SUSPEND_PENDING) == 8);
 static_assert(static_cast<uint32_t>(power_cpu_state::RESUME_PENDING) == 9);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_platform_supports_suspend_cpu() {
-  return platform_supports_suspend_cpu();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_platform_suspend_cpu(bool allow_domain) {
-  return platform_suspend_cpu(allow_domain ? PlatformAllowDomainPowerDown::Yes
-                                           : PlatformAllowDomainPowerDown::No);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_platform_supports_suspend_system() {
-  return platform_supports_suspend_system();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_platform_suspend_system() { return platform_suspend_system(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE PlatformCpuStateResult cpp_platform_get_cpu_state(cpu_num_t cpu_id) {
-  const zx::result<power_cpu_state> state = platform_get_cpu_state(cpu_id);
-  return {
-      .status = state.status_value(),
-      .state = static_cast<uint32_t>(state.value_or(power_cpu_state::OFF)),
-  };
-}
 
 #endif  // __aarch64__
 }  // extern "C"

@@ -246,6 +246,10 @@ pub mod power_moonflower;
 pub mod power_motmot;
 
 #[cfg(target_arch = "aarch64")]
+#[path = "dev/psci/psci.rs"]
+pub mod psci;
+
+#[cfg(target_arch = "aarch64")]
 #[path = "dev/timer/arm_generic/arm_generic_timer.rs"]
 pub mod arm_generic_timer;
 

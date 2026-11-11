@@ -438,8 +438,6 @@ extern paddr_t root_lower_page_table_phys;
 // the physical address of a virtual address
 extern "C" zx_status_t arm64_mmu_translate(vaddr_t va, paddr_t* pa, bool user, bool write);
 
-extern "C" void arm64_mmu_early_init();
-
 #endif  // __ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_MMU_H_

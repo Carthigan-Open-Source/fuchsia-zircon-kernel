@@ -64,7 +64,6 @@ source_set("vm") {
     "//zircon/kernel/lib/user_copy",
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/phys/handoff",
-    "//zircon/kernel/phys/lib/memalloc:range",
     "//zircon/system/ulib/affine",
     "//zircon/system/ulib/ffl",
     "//zircon/system/ulib/pretty",

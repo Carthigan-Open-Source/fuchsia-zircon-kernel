@@ -21,19 +21,19 @@ unsafe extern "C" {
     fn arch_clean_cache_range(start: usize, len: usize);
 }
 
-// Persistent RAM allocation granularity configured for the kernel build.
-const PERSISTENT_RAM_ALLOCATION_GRANULARITY: usize =
+/// Persistent RAM allocation granularity configured for the kernel build.
+pub const PERSISTENT_RAM_ALLOCATION_GRANULARITY: usize =
     zr::parse_usize(env!("PERSISTENT_RAM_ALLOCATION_GRANULARITY"))
         .expect("PERSISTENT_RAM_ALLOCATION_GRANULARITY invalid");
+// The allocation granularity of persistent RAM must be a power of two greater than 0.
 zr::static_assert!(PERSISTENT_RAM_ALLOCATION_GRANULARITY.is_power_of_two());
 
-// Verify that the persistent debuglog minimum size is a multiple of the
-// persistent RAM allocation granularity, and fits within u32::MAX.
-const TARGET_PERSISTENT_DEBUGLOG_SIZE: usize =
+/// The amount of persistent RAM that persistent debug logging would like to have.
+pub const TARGET_PERSISTENT_DEBUGLOG_SIZE: usize =
     zr::parse_usize(env!("TARGET_PERSISTENT_DEBUGLOG_SIZE"))
         .expect("TARGET_PERSISTENT_DEBUGLOG_SIZE invalid");
-// Minimum reserved crashlog size must be a multiple of the persistent RAM allocation
-// granularity
+// The persistent debuglog target size must be a multiple of the persistent RAM allocation
+// granularity, and fit within u32::MAX.
 zr::static_assert!(
     TARGET_PERSISTENT_DEBUGLOG_SIZE.is_multiple_of(PERSISTENT_RAM_ALLOCATION_GRANULARITY)
 );

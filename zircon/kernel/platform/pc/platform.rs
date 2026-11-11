@@ -10,6 +10,7 @@
 use crate::arch_rs::x86::lapic::{apic_bsp_id, apic_local_id};
 use crate::arch_rs::x86::pv::PvEoi;
 use crate::arch_rs::x86::smp::{x86_bringup_aps, x86_init_smp};
+use crate::kernel::cpu_distance_map::CpuDistanceMap;
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::cpu_num_t;
 use crate::pdev_power::PowerCpuState;
@@ -19,7 +20,7 @@ use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::topology::{self, Graph};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::{CStr, c_char};
 use core::pin::Pin;
 use core::ptr::slice_from_raw_parts;
 use core::sync::atomic::Ordering;
@@ -32,9 +33,6 @@ use zx_status::Status;
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 static EFI_CRASHLOG: EfiCrashlog = EfiCrashlog::new();
 
-type CpuDistanceCallback =
-    extern "C" fn(from_id: cpu_num_t, to_id: cpu_num_t, ctx: *mut c_void) -> u32;
-
 unsafe extern "C" {
     fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status>;
     fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status>;
@@ -42,9 +40,6 @@ unsafe extern "C" {
     fn cpp_phys_handoff_crashlog(size: &mut usize) -> *const u8;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
-    fn cpp_cpu_distance_map_init(cpu_count: usize, cb: CpuDistanceCallback, ctx: *mut c_void);
-    fn cpp_cpu_distance_map_set_distance_threshold(threshold: u32);
-    fn cpp_cpu_distance_map_dump();
 }
 
 /// Preserves crashlog and NVRAM locations handed off from physboot before handoff memory is
@@ -173,28 +168,6 @@ unsafe impl Sync for BootCell {}
 
 static SMP_BOOT_DATA: BootCell = BootCell::new();
 
-/// Initializes the global `CpuDistanceMap` with distances computed by `f`.
-fn cpu_distance_map_initialize<F>(cpu_count: usize, mut f: F)
-where
-    F: FnMut(cpu_num_t, cpu_num_t) -> u32,
-{
-    extern "C" fn trampoline<F>(from_id: cpu_num_t, to_id: cpu_num_t, ctx: *mut c_void) -> u32
-    where
-        F: FnMut(cpu_num_t, cpu_num_t) -> u32,
-    {
-        // SAFETY: `ctx` is a valid pointer to `f` for the duration of `cpp_cpu_distance_map_init`.
-        let cb = unsafe { &mut *ctx.cast::<F>() };
-        cb(from_id, to_id)
-    }
-
-    let ctx = core::ptr::from_mut(&mut f).cast::<c_void>();
-    // SAFETY: `trampoline::<F>` and `ctx` are valid for the synchronous callbacks made during
-    // `cpp_cpu_distance_map_init`.
-    unsafe {
-        cpp_cpu_distance_map_init(cpu_count, trampoline::<F>, ctx);
-    }
-}
-
 /// Discovers active CPUs from the system topology graph and initializes the CPU distance map.
 fn traverse_topology(_level: init::LkInitLevel) {
     // Filter out hyperthreads if we've been told not to init them
@@ -244,13 +217,16 @@ fn traverse_topology(_level: init::LkInitLevel) {
                 if smp_data.apic_ids.push_back(apic_id).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate apic_ids table, disabling SMP!\n");
                     smp_data.apic_ids = fbl::Vector::new();
-                    cpu_distance_map_initialize(1, |_, _| 0);
+                    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`,
+                    // before anything uses the map, and this path returns right after.
+                    unsafe { CpuDistanceMap::initialize(1, |_, _| 0) };
                     return;
                 }
                 if logical_ids.push_back(index as cpu_num_t).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate logical_ids table, disabling SMP!\n");
                     smp_data.apic_ids = fbl::Vector::new();
-                    cpu_distance_map_initialize(1, |_, _| 0);
+                    // SAFETY: As for the `apic_ids` failure above.
+                    unsafe { CpuDistanceMap::initialize(1, |_, _| 0) };
                     return;
                 }
             }
@@ -289,7 +265,7 @@ fn traverse_topology(_level: init::LkInitLevel) {
     // Record the lowest level at which cpus are shared in the hierarchy, used later to
     // set the global distance threshold.
     let mut lowest_sharing_level: u32 = 4; // Start at the highest level we might compute.
-    cpu_distance_map_initialize(cpu_count, |from_id, to_id| {
+    let distance = |from_id: cpu_num_t, to_id: cpu_num_t| -> u32 {
         let logical_from_id = logical_ids[from_id as usize];
         let logical_to_id = logical_ids[to_id as usize];
         let topology: &Graph = topology::get_system_topology();
@@ -343,7 +319,10 @@ fn traverse_topology(_level: init::LkInitLevel) {
         // Above socket level is all distance 4
         lowest_sharing_level = core::cmp::min(lowest_sharing_level, 4);
         4
-    });
+    };
+    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`, before anything
+    // uses the map.
+    unsafe { CpuDistanceMap::initialize(cpu_count, distance) };
 
     // Set the point at which we should consider scheduling to be distant. Set it
     // one past the point a which we started seeing some sharing at the cache, die,
@@ -351,10 +330,10 @@ fn traverse_topology(_level: init::LkInitLevel) {
     // Limitations: does not handle asymmetric topologies, such as hybrid cpus
     // with dissimilar cpu clusters.
     let distance_threshold: u32 = lowest_sharing_level + 1;
-    // SAFETY: `CpuDistanceMap` was initialized above.
+    // SAFETY: `CpuDistanceMap` was initialized above, and the BSP has not started any other CPU.
     unsafe {
-        cpp_cpu_distance_map_set_distance_threshold(distance_threshold);
-        cpp_cpu_distance_map_dump();
+        CpuDistanceMap::set_distance_threshold(distance_threshold);
+        CpuDistanceMap::dump();
     }
 }
 

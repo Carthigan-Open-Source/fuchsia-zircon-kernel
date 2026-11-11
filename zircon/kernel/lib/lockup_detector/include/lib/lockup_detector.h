@@ -23,7 +23,7 @@ void lockup_init();
 //
 // This should be called once on each CPU after the platform timer has been initialized and after
 // the boot CPU has called |lockup_init|.
-void lockup_percpu_init();
+extern "C" void lockup_percpu_init();
 
 // Shutdown the lockup detector for the calling CPU.
 //
