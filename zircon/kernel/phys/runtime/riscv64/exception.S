@@ -158,9 +158,8 @@
   // Reload the interrupted PC (as modified) into sepc.
   ld a0, (sp)
   csrw sepc, a0
-#ifndef __clang__  // TODO(https://fxbug.dev/42073127)
-  .cfi_register 64, sepc
-#endif
+  // TODO(https://fxbug.dev/42073127): Clang does not accept `.cfi_register 64,
+  // sepc` here, so the CFI does not describe the PC as restored.
 
   .macro ld_cfa n
     ld x\n, (\n * 8)(sp)

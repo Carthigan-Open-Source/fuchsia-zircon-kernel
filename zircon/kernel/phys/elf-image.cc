@@ -37,24 +37,6 @@ auto PanicDiagnostics(ktl::string_view name) {
       elfldltl::DiagnosticsPanicFlags()};
 }
 
-// TODO(mcgrathr): BFD ld produces a spurious empty .eh_frame with its own
-// empty PT_LOAD segment. This is harmless enough to the actual layout,
-// but triggers a FormatWarning.
-#if 1  // def __clang__
-auto GetDiagnostics(ktl::string_view name) { return PanicDiagnostics(name); }
-#else
-constexpr auto GetPanicReport(ktl::string_view name) {
-  return elfldltl::PrintfDiagnosticsReport(__zx_panic, kDiagnosticsPrefix, name, ": ");
-}
-using DiagBase =
-    elfldltl::Diagnostics<decltype(GetPanicReport({})), elfldltl::DiagnosticsPanicFlags>;
-struct NoWarnings : public DiagBase {
-  constexpr explicit NoWarnings(std::string_view name) : DiagBase(GetPanicReport(name)) {}
-  static constexpr auto FormatWarning = [](auto&&...) { return true; };
-};
-auto GetDiagnostics(ktl::string_view name) { return NoWarnings(name); }
-#endif
-
 }  // namespace
 
 fit::result<ElfImage::Error> ElfImage::Init(ElfImage::BootfsDir dir, ktl::string_view name,
@@ -106,7 +88,7 @@ fit::result<ElfImage::Error> ElfImage::InitFromFile(ElfImage::BootfsDir::iterato
   name_ = file->name;
   image_.set_image(file->data);
 
-  auto diagnostics = GetDiagnostics(name_);
+  auto diagnostics = PanicDiagnostics(name_);
   auto phdr_allocator = elfldltl::NoArrayFromFile<Elf::Phdr>();
   auto headers = elfldltl::LoadHeadersFromFile<Elf>(
       // Don't check e_machine here, just stash it in machine_.
@@ -244,7 +226,7 @@ Allocation ElfImage::Load(memalloc::Type type, EmitMarkupFunction emit_markup,
 void ElfImage::Relocate() {
   ZX_DEBUG_ASSERT(load_bias_);  // The load address has already been chosen.
   if (!dynamic_.empty()) {
-    auto diagnostics = GetDiagnostics(name_);
+    auto diagnostics = PanicDiagnostics(name_);
     elfldltl::RelocationInfo<Elf> reloc_info;
     elfldltl::DecodeDynamic(diagnostics, image_, dynamic_,
                             elfldltl::DynamicInitObserver(init_info_),
@@ -340,7 +322,7 @@ fit::result<ElfImage::Error> ElfImage::SeparateZeroFill() {
 
     if (zero_fill_size > 0) {
       // Insert a second segment for the whole pages of zero-fill.
-      auto diagnostics = GetDiagnostics(name_);
+      auto diagnostics = PanicDiagnostics(name_);
       auto inserted = load_info_.segments().insert(
           diagnostics, "ELF segments for zero-fill normalization", ++it,
           LoadInfo::ZeroFillSegment{zero_fill_vaddr, zero_fill_size});
