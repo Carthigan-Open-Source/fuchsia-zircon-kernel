@@ -21,20 +21,17 @@
 extern "C" {
 int32_t rust_ktrace_test_interop(void* ktrace_ptr, uint64_t header, uint64_t val);
 void rust_ktrace_test_macros();
+void rust_ktrace_set_thread_local_override(void* ktrace_ptr);
 }
 
 class AutoThreadKTraceOverride {
  public:
   explicit AutoThreadKTraceOverride(const KTrace& ktrace) {
     DEBUG_ASSERT(ktrace.rust_ktrace() != nullptr);
-    Thread* current = Thread::Current::Get();
-    DEBUG_ASSERT(current->rust_ktrace_override() == nullptr);
-    current->set_rust_ktrace_override(ktrace.rust_ktrace());
+    DEBUG_ASSERT(Thread::Current::Get()->rust_ktrace_override() == nullptr);
+    rust_ktrace_set_thread_local_override(ktrace.rust_ktrace());
   }
-  ~AutoThreadKTraceOverride() {
-    Thread* current = Thread::Current::Get();
-    current->set_rust_ktrace_override(nullptr);
-  }
+  ~AutoThreadKTraceOverride() { rust_ktrace_set_thread_local_override(nullptr); }
   AutoThreadKTraceOverride(const AutoThreadKTraceOverride&) = delete;
   AutoThreadKTraceOverride& operator=(const AutoThreadKTraceOverride&) = delete;
 };
