@@ -197,7 +197,6 @@ source_set("x86") {
     "spinlock.cc",
     "start.S",
     "start16.S",
-    "thread.cc",
     "uspace_entry.S",
   ]
   deps = [
@@ -474,6 +473,8 @@ kernel_rust_mod("arch-x86-rs") {
     "src/spinlock.rs",
     "src/spinlock_ffi.rs",
     "src/system_topology.rs",
+    "src/thread.rs",
+    "src/thread_ffi.rs",
     "src/timer_freq.rs",
     "src/vm.rs",
     "src/x86.rs",

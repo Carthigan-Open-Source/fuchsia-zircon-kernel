@@ -102,7 +102,6 @@ unsafe extern "C" {
     fn cpp_thread_current_sleep_relative(duration: DurationMono) -> zx_status_t;
     fn cpp_thread_current_sleep_interruptible(deadline: InstantMono) -> zx_status_t;
     fn cpp_thread_current_soft_fault(va: usize, flags: u32) -> zx_status_t;
-    fn cpp_thread_get_arch(thread: *mut Thread) -> *mut c_void;
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
     fn cpp_thread_is_running(thread: *const Thread) -> bool;
     fn cpp_thread_process_pending_signals(frame: *mut c_void);
@@ -4107,9 +4106,12 @@ pub unsafe fn create_etc(
         };
 
         // set up the initial stack frame
-        // SAFETY: `t` has an initialized stack, is not yet visible to any scheduler, and is owned
-        // by the caller while constructing it; `alt_trampoline` is a valid thread trampoline that
-        // never returns.
+        // SAFETY: Early CPU 0 architectural initialization has completed (blocking is permitted per
+        // `create_etc`'s contract, and `Thread::stack_init` succeeded above, allocating a
+        // page-aligned kernel stack of `>= DEFAULT_STACK_SIZE` writable bytes and aligned
+        // `unsafe_sp` / shadow-call stack); `t` is not yet visible to any scheduler and is uniquely
+        // owned by the caller while constructing it; and `alt_trampoline` is a valid thread
+        // trampoline that never returns.
         unsafe { crate::arch_rs::ops::thread_initialize(t.as_ptr(), alt_trampoline as usize) };
     }
 
@@ -4715,16 +4717,22 @@ pub unsafe fn process_pending_signals(frame: *mut c_void) {
     unsafe { cpp_thread_process_pending_signals(frame) }
 }
 
+/// Byte offset of the architecture-specific state (`arch`) within [`Thread`].
+pub const ARCH_OFFSET: usize = offset_of!(Thread, arch);
+
 /// Returns a pointer to the architecture-specific state (`arch_thread`) of `thread`.
 ///
-/// The returned pointer is derived by offset only, so this is safe to call before
-/// `thread` is fully constructed; dereferencing the result is the caller's problem.
+/// The returned pointer is derived by wrapping byte-offset arithmetic ([`ARCH_OFFSET`]) without
+/// dereferencing `thread` or requiring `thread` itself to be in-bounds of an allocation, so this is
+/// safe to call before `thread` is fully constructed (including early-boot base-shifted thread
+/// pointers); dereferencing the result is the caller's responsibility.
 ///
 /// # Safety
-/// Caller must ensure `thread` points to a C++ `Thread` instance.
+/// Caller must ensure `thread` is a `Thread` pointer (or base-shifted early-boot pointer) whose
+/// offset by [`ARCH_OFFSET`] yields the target `arch_thread`.
+#[inline(always)]
 pub unsafe fn get_arch(thread: *mut Thread) -> *mut c_void {
-    // SAFETY: Forwarded to C++ Thread::arch() with caller-verified pointer.
-    unsafe { cpp_thread_get_arch(thread) }
+    thread.wrapping_byte_add(ARCH_OFFSET).cast::<c_void>()
 }
 
 /// Returns the top of the stack for `thread`.
@@ -4733,6 +4741,7 @@ pub unsafe fn get_arch(thread: *mut Thread) -> *mut c_void {
 ///
 /// `thread` must point to a valid, constructed `Thread` that meets the requirements of
 /// `Thread::stack`, so that its stack is not concurrently initialized or torn down.
+#[inline(always)]
 pub unsafe fn get_stack_top(thread: *mut Thread) -> usize {
     // SAFETY: The caller guarantees `thread` is valid and that the requirements of
     // `Thread::stack` hold.
@@ -4744,6 +4753,7 @@ pub unsafe fn get_stack_top(thread: *mut Thread) -> usize {
 /// # Safety
 ///
 /// As for [`get_stack_top`].
+#[inline(always)]
 pub unsafe fn get_shadow_call_base(thread: *mut Thread) -> usize {
     #[cfg(sanitize = "shadow-call-stack")]
     {
@@ -4780,10 +4790,13 @@ pub unsafe fn get_unsafe_stack_top(thread: *mut Thread) -> usize {
 ///
 /// # Safety
 /// Caller must ensure `thread` points to a valid `Thread` instance and that the caller holds
-/// `thread`'s lock for the duration of this call, with no proof for it live.
+/// `thread`'s lock for the duration of this call, with no conflicting `ChainLockProof` or live
+/// borrow of `thread`'s lock-protected state active for the duration of this call.
+#[inline(always)]
 pub unsafe fn is_user_state_saved_locked(thread: *const Thread) -> bool {
-    // SAFETY: `thread` is a valid `Thread` whose lock the caller holds with no proof live
-    // (caller's contract); the temporary proof does not escape this call.
+    // SAFETY: `thread` is a valid `Thread` whose lock the caller holds with no conflicting
+    // `ChainLockProof` or live borrow of its lock-protected state active (caller's contract); the
+    // temporary proof does not escape this synchronous read.
     unsafe { ChainLockProof::assume_held_unchecked(&*thread) }.user_state_saved()
 }
 
@@ -4800,6 +4813,7 @@ pub unsafe fn is_running(thread: *const Thread) -> bool {
 ///
 /// # Safety
 /// Caller must ensure `thread` points to a valid C++ `Thread` instance.
+#[inline(always)]
 pub unsafe fn in_restricted(thread: *mut Thread) -> bool {
     // SAFETY: Forwarded to C++ Thread::in_restricted() with caller-verified pointer.
     unsafe { cpp_thread_in_restricted(thread) }
@@ -4837,6 +4851,7 @@ pub unsafe fn is_user_thread(thread: *const Thread) -> bool {
 /// # Safety
 /// Caller must ensure `thread` points to a valid C++ `Thread` instance that is either the current
 /// thread or one of the two threads of a context switch in progress.
+#[inline(always)]
 pub unsafe fn active_aspace(thread: *mut Thread) -> *mut VmAspace {
     // SAFETY: Forwarded to C++ Thread::active_aspace() with caller-verified pointer.
     unsafe { cpp_thread_active_aspace(thread) }
@@ -7786,8 +7801,9 @@ mod preempt_disable_tests {
                 }
             );
             // SAFETY: `current_thread` is the current CPU's active thread, `_guard` holds its lock
-            // as the sole lock of a finalized transaction with interrupts disabled, and no
-            // `queue_lock_` is held in a timer callback.
+            // as the sole lock of a finalized transaction with interrupts disabled and no
+            // conflicting `ChainLockProof` or live borrow of `current_thread`'s lock-protected
+            // state, and no `queue_lock_` is held in a timer callback.
             unsafe { scheduler::reschedule(current_thread) };
         }
         assert!(preemption_state.preempts_pending() != 0);

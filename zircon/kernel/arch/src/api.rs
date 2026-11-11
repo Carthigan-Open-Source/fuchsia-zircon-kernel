@@ -10,6 +10,7 @@ use zx_status::Status;
 use zx_types::zx_restricted_state_t;
 
 use super::{GeneralRegsSource, UserEntryState};
+use crate::kernel::thread::Thread;
 
 // Function pointer type aliases for standard architecture functions.
 pub type ArchEarlyInitFn = unsafe fn();
@@ -23,7 +24,7 @@ pub type ArchEnterUspaceFn<Iframe> = unsafe extern "C" fn(*const Iframe) -> !;
 
 pub type ArchThreadInitializeFn = unsafe extern "C" fn(*mut core::ffi::c_void, usize);
 pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-pub type ArchContextSwitchFn = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void);
+pub type ArchContextSwitchFn = unsafe fn(*mut Thread, *mut Thread);
 pub type ArchSaveUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchRestoreUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchDumpThreadFn = unsafe extern "C" fn(*const core::ffi::c_void);
@@ -57,6 +58,9 @@ macro_rules! assert_arch_signatures {
             let _: ArchPrevmInitFn = $arch::arch_prevm_init;
             let _: ArchInitFn = $arch::arch_init;
             let _: ArchLateInitPercpuFn = $arch::arch_late_init_percpu;
+            // TODO(https://fxbug.dev/540178114): Enable on x86_64 once arch/x86/mp.cc is ported to
+            // Rust.
+            #[cfg(not(target_arch = "x86_64"))]
             let _: ArchEnterIdleStateFn = $arch::arch_enter_idle_state;
             let _: ArchPrepareUspaceFn<$arch::Iframe> = $arch::arch_prepare_uspace;
             let _: ArchEnterUspaceFn<$arch::Iframe> = $arch::arch_enter_uspace;

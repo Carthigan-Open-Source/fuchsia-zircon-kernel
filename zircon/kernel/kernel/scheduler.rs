@@ -2562,7 +2562,6 @@ unsafe extern "C" {
     fn cpp_thread_call_context_switch_fn_locked(thread: *mut Thread);
     fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
-    fn cpp_arch_context_switch(current_thread: *mut Thread, next_thread: *mut Thread);
     fn cpp_thread_signal_check_restartable_sequence_if_needed(thread: *mut Thread);
 
     fn cpp_get_cpu_search_set_entries(cpu: CpuNum) -> *const CpuSearchSetEntry;
@@ -10152,11 +10151,19 @@ impl Scheduler {
     /// `next_thread` and completes the lock handoff when `current_thread` resumes.
     ///
     /// # Safety
-    /// - `self` must be the current CPU's `Scheduler`, with interrupts disabled and
-    ///   `queue_lock_` unlocked.
-    /// - `current_thread` and `next_thread` must be distinct, valid `Thread`
-    ///   pointers whose locks are both held by the active `ChainLockTransaction` on
-    ///   the current CPU using the reserved scheduler token (`saved_state`).
+    /// - `self` must be the current CPU's `Scheduler`, with interrupts disabled,
+    ///   `queue_lock_` unlocked, and the calling CPU's kernel architectural and
+    ///   per-CPU state initialized.
+    /// - `current_thread` and `next_thread` must be distinct (`current_thread !=
+    ///   next_thread`) pointers to live, valid `Thread`s whose locks are both held
+    ///   by the active `ChainLockTransaction` on the current CPU using the reserved
+    ///   scheduler token (`saved_state`), with no conflicting `ChainLockProof` or
+    ///   live borrow of `current_thread`'s lock-protected state.
+    /// - `current_thread` must be the calling CPU's current thread, and `next_thread`
+    ///   must be ready to run (not running on any CPU) with a valid initialized
+    ///   `ArchThread` (valid saved context-switch stack frame, extended/FPU/vector
+    ///   state, canonical segment bases, and validated debug state) and remain live
+    ///   for as long as it is installed as the calling CPU's current thread.
     /// - `saved_state` must refer to a `ChainLockTransaction` pinned on
     ///   `current_thread`'s stack across the context switch.
     unsafe fn context_switch(
@@ -10229,11 +10236,15 @@ impl Scheduler {
             );
         }
 
-        // SAFETY: Interrupts are disabled, `self` is the current CPU's `Scheduler`,
-        // and both `current_thread` and `next_thread` are locked with the reserved
-        // scheduler token saved in `saved_state`. After `cpp_arch_context_switch`
-        // returns on `current_thread`'s stack, `Self::lock_handoff_internal` looks
-        // up the new CPU's `Scheduler` rather than using `self` or `next_thread`.
+        // SAFETY: Interrupts are disabled, `self` is the current CPU's `Scheduler` with
+        // initialized per-CPU and kernel architectural state, `current_thread` (this
+        // CPU's current thread, with no conflicting `ChainLockProof` or live borrow of
+        // its lock-protected state) and `next_thread` (distinct, not running on any CPU,
+        // with a valid initialized `ArchThread`, and remaining live while installed as
+        // current thread) are both locked with the reserved scheduler token saved in
+        // `saved_state`. After `crate::arch_rs::arch_context_switch` returns on
+        // `current_thread`'s stack, `Self::lock_handoff_internal` looks up the new
+        // CPU's `Scheduler` rather than using `self` or `next_thread`.
         unsafe {
             // Time for the context switch. Before actually performing the switch,
             // record the current thread as the "previous thread" for the next thread
@@ -10249,7 +10260,7 @@ impl Scheduler {
             (*self.state.get())
                 .previous_thread
                 .store(current_thread, core::sync::atomic::Ordering::Relaxed);
-            cpp_arch_context_switch(current_thread, next_thread);
+            crate::arch_rs::arch_context_switch(current_thread, next_thread);
 
             // We made it to the other side of the switch. We have switched stacks, so
             // the local variable meanings have become redefined.
@@ -10285,7 +10296,9 @@ impl Scheduler {
     /// - `current_thread` is the current CPU's active thread (`current_get()`),
     ///   and its lock is the only lock held by an active, finalized
     ///   `ChainLockTransaction`
-    ///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`).
+    ///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), with
+    ///   no conflicting `ChainLockProof` or live borrow of `current_thread`'s
+    ///   lock-protected state.
     unsafe fn reschedule_common(
         &self,
         current_thread: *mut Thread,
@@ -10469,7 +10482,18 @@ impl Scheduler {
                         super::mp::reschedule(cpu_num_to_mask(target_cpu), 0);
                     }
                 }
+            }
 
+            // SAFETY: `self` is `current_cpu`'s `Scheduler` with interrupts disabled,
+            // `queue_lock_` unlocked above, and kernel/per-CPU architectural state
+            // initialized; `current_thread` (`current_get()`, with no conflicting
+            // `ChainLockProof` or live borrow of its lock-protected state) and
+            // `next_thread` (distinct runnable/idle thread selected by
+            // `reschedule_common_helper`, not running on any CPU, with a valid
+            // initialized `ArchThread`, remaining live while installed as current
+            // thread) are both locked under `saved_state` (pinned on `current_thread`'s
+            // stack).
+            unsafe {
                 self.context_switch(
                     current_thread,
                     next_thread,
@@ -10503,8 +10527,9 @@ impl Scheduler {
 ///
 /// The caller must ensure that (as required by `Scheduler::reschedule_common`):
 /// - `current_thread` is non-null, properly aligned, and points to the live [`Thread`] currently
-///   executing on this CPU (`current_get()`), with no conflicting mutable references to its
-///   `SchedulerState`, and has already been transitioned to a non-`Running` (blocked) state.
+///   executing on this CPU (`current_get()`), with no conflicting `ChainLockProof` or live
+///   references to its lock-protected state, and has already been transitioned to a non-`Running`
+///   (blocked) state.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 /// - The active `ChainLockTransaction` is finalized with `current_thread`'s lock as the only held
 ///   chain lock (`assert_num_locks_held(1)`;
@@ -10523,8 +10548,9 @@ unsafe fn block_raw(current_thread: *mut Thread) {
         // (held by the active transaction) guards `state`, so this read is race-free.
         unsafe { (*cpp_thread_get_scheduler_state(current_thread)).state } != ThreadState::Running
     );
-    // SAFETY: Interrupts are disabled and `current_thread` is locked on the current
-    // CPU with `queue_lock_` not held.
+    // SAFETY: Interrupts are disabled and `current_thread` is locked as the sole lock on the
+    // current CPU with `queue_lock_` not held and no conflicting `ChainLockProof` or live borrow of
+    // `current_thread`'s lock-protected state.
     unsafe {
         let sched = cpp_scheduler_get(crate::arch_rs::curr_cpu_num());
         (*sched).reschedule_common(
@@ -10543,8 +10569,9 @@ unsafe fn block_raw(current_thread: *mut Thread) {
 ///
 /// The caller must ensure that (as required by `Scheduler::reschedule_common`):
 /// - `current_thread` is non-null, properly aligned, and points to the live `Thread` currently
-///   executing on this CPU (`current_get()`), with no conflicting mutable references to its
-///   `SchedulerState`, and has already been transitioned to a non-`Running` (blocked) state.
+///   executing on this CPU (`current_get()`), with no conflicting `ChainLockProof` or live
+///   references to its lock-protected state, and has already been transitioned to a non-`Running`
+///   (blocked) state.
 /// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 /// - The active `ChainLockTransaction` is finalized with `current_thread`'s lock as the only held
 ///   chain lock (`assert_num_locks_held(1)`;
@@ -12280,7 +12307,8 @@ impl Scheduler {
     /// # Safety
     /// The caller must ensure interrupts are disabled or preemption state is valid,
     /// and if a `ChainLockTransaction` is active, it holds either 0 locks or only
-    /// `current_thread`'s lock.
+    /// `current_thread`'s lock (finalized, with no conflicting `ChainLockProof` or
+    /// live borrow of `current_thread`'s lock-protected state).
     pub unsafe fn reschedule_mask(cpus_to_reschedule_mask: CpuMask) {
         // Does the local CPU need to be preempted?
         let local_mask = cpu_num_to_mask(crate::arch_rs::curr_cpu_num());
@@ -12358,7 +12386,8 @@ impl Scheduler {
             let _guard = ChainLockGuard::new(lock, &token);
             ChainLockTransaction::finalize(&token);
             // SAFETY: `current_thread` is valid and `_guard` holds its lock as the
-            // sole lock in the finalized `ChainLockTransaction`.
+            // sole lock in the finalized `ChainLockTransaction` with no conflicting
+            // `ChainLockProof` or live borrow of its lock-protected state.
             unsafe { preempt_locked(current_thread, PreemptType::Reschedule) };
             return;
         }
@@ -12366,7 +12395,8 @@ impl Scheduler {
         active_clt.assert_num_locks_held(1);
         lock.assert_acquired(&token);
         // SAFETY: `current_thread` is valid and its lock is the sole lock held in
-        // the active `ChainLockTransaction`.
+        // the active `ChainLockTransaction` with no conflicting `ChainLockProof` or
+        // live borrow of its lock-protected state.
         unsafe { preempt_locked(current_thread, PreemptType::Reschedule) };
     }
 
@@ -13908,7 +13938,9 @@ unsafe fn unblock_idle(thread: *mut Thread) {
 /// # Safety
 /// - `current_thread` must be the current CPU's active thread (`current_get()`),
 ///   and its lock must be the sole lock held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`).
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`),
+///   with no conflicting `ChainLockProof` or live borrow of `current_thread`'s
+///   lock-protected state.
 /// - Interrupts must be disabled and the current CPU's `queue_lock_` must not be held.
 unsafe fn yield_thread(current_thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_yield");
@@ -13935,7 +13967,8 @@ unsafe fn yield_thread(current_thread: *mut Thread) {
             // SAFETY: `current_thread`'s lock is held.
             unsafe { (*state_ptr).time_slice_used_ns = (*state_ptr).time_slice_ns };
             // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s
-            // lock is the sole lock held in the active `ChainLockTransaction`.
+            // lock is the sole lock held in the active `ChainLockTransaction` with no
+            // conflicting `ChainLockProof` or live borrow of its lock-protected state.
             unsafe {
                 (*sched).reschedule_common(
                     current_thread,
@@ -13961,7 +13994,7 @@ pub(crate) unsafe fn preempt(preempt_type: PreemptType) {
     let lock = unsafe { &*thread_get_lock(current_thread) };
     single_chain_lock_guard!(_guard, IRQ_SAVE_OPTION, lock, clt_tag!("Scheduler::Preempt"));
     // SAFETY: `current_thread` is valid and `_guard` holds its lock as the sole
-    // lock in the active `ChainLockTransaction`.
+    // lock in the active `ChainLockTransaction` with no `ChainLockProof` live.
     unsafe {
         preempt_locked(current_thread, preempt_type);
     }
@@ -13972,7 +14005,9 @@ pub(crate) unsafe fn preempt(preempt_type: PreemptType) {
 /// # Safety
 /// - `current_thread` must be the current CPU's active thread, and its lock
 ///   must be the sole lock held by an active, finalized `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`).
+///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), with no
+///   conflicting `ChainLockProof` or live borrow of `current_thread`'s
+///   lock-protected state.
 /// - Interrupts must be disabled and the current CPU's `queue_lock_` must not be held.
 unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType) {
     let mut trace = local_ktrace_begin_scope!(
@@ -14006,7 +14041,8 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
     // SAFETY: `current_cpu` is a valid CPU number.
     let sched = unsafe { cpp_scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
-    // is the sole lock held in the active `ChainLockTransaction`.
+    // is the sole lock held in the active `ChainLockTransaction` with no
+    // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
         (*sched).reschedule_common(
             current_thread,
@@ -14020,7 +14056,9 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
 /// # Safety
 /// - `current_thread` must be the current CPU's active thread (`current_get()`),
 ///   and its lock must be the sole lock held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`).
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`),
+///   with no conflicting `ChainLockProof` or live borrow of `current_thread`'s
+///   lock-protected state.
 /// - Interrupts must be disabled and the current CPU's `queue_lock_` must not be held.
 pub(crate) unsafe fn reschedule(current_thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_reschedule");
@@ -14055,7 +14093,8 @@ pub(crate) unsafe fn reschedule(current_thread: *mut Thread) {
     // SAFETY: `current_cpu` is a valid CPU number.
     let sched = unsafe { cpp_scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
-    // is the sole lock held in the active `ChainLockTransaction`.
+    // is the sole lock held in the active `ChainLockTransaction` with no
+    // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
         (*sched).reschedule_common(
             current_thread,
@@ -14069,7 +14108,9 @@ pub(crate) unsafe fn reschedule(current_thread: *mut Thread) {
 /// # Safety
 /// - `current_thread` must be the current CPU's active thread (`current_get()`),
 ///   and its lock must be the sole lock held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`).
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`),
+///   with no conflicting `ChainLockProof` or live borrow of `current_thread`'s
+///   lock-protected state.
 /// - Interrupts must be disabled and the current CPU's `queue_lock_` must not be held.
 unsafe fn reschedule_internal(current_thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_resched_internal");
@@ -14077,7 +14118,8 @@ unsafe fn reschedule_internal(current_thread: *mut Thread) {
     // SAFETY: `current_cpu` is a valid CPU number.
     let sched = unsafe { cpp_scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
-    // is the sole lock held in the active `ChainLockTransaction`.
+    // is the sole lock held in the active `ChainLockTransaction` with no
+    // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
         (*sched).reschedule_common(
             current_thread,
@@ -14125,10 +14167,11 @@ pub unsafe extern "C" fn rust_scheduler_unblock_idle(thread: *mut Thread) {
 /// Yields `current_thread`'s remaining time slice.
 ///
 /// # Safety
-/// `current_thread` must be the current CPU's active thread, with its lock held by
-/// an active `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), and no
-/// `queue_lock_` may be held.
+/// `current_thread` must be the current CPU's active thread, with its lock the sole
+/// lock held by an active, finalized `ChainLockTransaction`
+/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`) and no
+/// conflicting `ChainLockProof` or live borrow of `current_thread`'s lock-protected
+/// state; interrupts must be disabled and no `queue_lock_` may be held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_yield(current_thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
@@ -14151,10 +14194,11 @@ pub unsafe extern "C" fn rust_scheduler_preempt(preempt_type: u8) {
 /// Reschedules `current_thread` on the local CPU if preemption is enabled.
 ///
 /// # Safety
-/// `current_thread` must be the current CPU's active thread, with its lock held by
-/// an active `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), and no
-/// `queue_lock_` may be held.
+/// `current_thread` must be the current CPU's active thread, with its lock the sole
+/// lock held by an active, finalized `ChainLockTransaction`
+/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`) and no
+/// conflicting `ChainLockProof` or live borrow of `current_thread`'s lock-protected
+/// state; interrupts must be disabled and no `queue_lock_` may be held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_reschedule(current_thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
@@ -14166,8 +14210,9 @@ pub unsafe extern "C" fn rust_scheduler_reschedule(current_thread: *mut Thread) 
 /// # Safety
 /// `current_thread` must be the current CPU's active thread, with its lock the sole
 /// lock held by an active, finalized `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`); interrupts
-/// must be disabled and no `queue_lock_` may be held.
+/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`) and no
+/// conflicting `ChainLockProof` or live borrow of `current_thread`'s lock-protected
+/// state; interrupts must be disabled and no `queue_lock_` may be held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_reschedule_internal(current_thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
@@ -14894,7 +14939,9 @@ pub unsafe fn block(
 ) {
     assert_transaction_active(clt_token);
     // SAFETY: `current_thread` proves `current_thread.owner().lock()` is held in the active
-    // transaction, and the caller upholds the scheduler blocking preconditions.
+    // transaction, the `&mut ChainLockProof` borrow ensures no conflicting `ChainLockProof` or
+    // `KCell` borrow is live across the call, and the caller upholds the scheduler blocking
+    // preconditions.
     unsafe {
         block_raw(current_thread.owner().as_raw());
     }

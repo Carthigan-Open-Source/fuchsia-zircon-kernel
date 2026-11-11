@@ -69,23 +69,12 @@ struct arch_exception_context {
   bool is_page_fault;
 };
 
-// Register state layout used by x86_64_context_switch().
-struct x86_64_context_switch_frame {
-  uint64_t r15, r14, r13, r12;
-  uint64_t rbp;
-  uint64_t rbx;
-  uint64_t rip;
-};
-
 // Implemented in or called from assembly.
 extern "C" {
 
 #if __has_feature(safe_stack)
-void x86_64_context_switch(vaddr_t* oldsp, vaddr_t newsp, Thread* new_thread,
-                           vaddr_t* old_unsafe_sp, vaddr_t new_unsafe_sp);
 void x86_uspace_entry(const struct iframe_t* iframe, vaddr_t unsafe_sp) __NO_RETURN;
 #else
-void x86_64_context_switch(vaddr_t* oldsp, vaddr_t newsp, Thread* new_thread);
 void x86_uspace_entry(const struct iframe_t* iframe) __NO_RETURN;
 #endif
 
@@ -241,23 +230,6 @@ static inline void x86_set_cr0(ulong in_val) {
 static inline void x86_set_cr4(ulong in_val) {
   __asm__ __volatile__("mov %0,%%cr4 \n\t" : : "r"(in_val));
 }
-
-#define DEFINE_REGISTER_ACCESSOR(REG)                     \
-  static inline void set_##REG(uint16_t value) {          \
-    __asm__ volatile("mov %0, %%" #REG : : "r"(value));   \
-  }                                                       \
-  static inline uint16_t get_##REG() {                    \
-    uint16_t value;                                       \
-    __asm__ volatile("mov %%" #REG ", %0" : "=r"(value)); \
-    return value;                                         \
-  }
-
-DEFINE_REGISTER_ACCESSOR(ds)
-DEFINE_REGISTER_ACCESSOR(es)
-DEFINE_REGISTER_ACCESSOR(fs)
-DEFINE_REGISTER_ACCESSOR(gs)
-
-#undef DEFINE_REGISTER_ACCESSOR
 
 static inline uint64_t read_msr(uint32_t msr_id) {
   uint32_t msr_read_val_lo;

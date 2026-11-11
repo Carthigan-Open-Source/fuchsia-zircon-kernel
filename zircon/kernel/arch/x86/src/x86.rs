@@ -540,10 +540,16 @@ pub unsafe fn x86_ltr(sel: u16) {
 
 /// Offset of `direct` (`x86_percpu*`) in `x86_percpu` (`arch/x86/mp.h`).
 pub const PERCPU_DIRECT_OFFSET: usize = 0x0;
+/// Offset of `current_thread` (`Thread*`) in `x86_percpu` (`arch/x86/mp.h`).
+pub const PERCPU_CURRENT_THREAD_OFFSET: usize = 0x8;
+/// Offset of `in_restricted_mode` (`uint32_t`) in `x86_percpu` (`arch/x86/mp.h`).
+pub const PERCPU_IN_RESTRICTED_MODE: usize = 0x28;
 /// Offset of `cpu_num` (`cpu_num_t`) in `x86_percpu` (`arch/x86/mp.h`).
 pub const PERCPU_CPU_NUM_OFFSET: usize = 0x58;
 /// Offset of `num_spinlocks` (`uint32_t`) in `x86_percpu` (`arch/x86/mp.h`).
 pub const PERCPU_NUM_SPINLOCKS_OFFSET: usize = 0x5c;
+/// Offset of `last_user_aspace` (`void*`) in `x86_percpu` (`arch/x86/mp.h`).
+pub const PERCPU_LAST_USER_ASPACE_OFFSET: usize = 0x60;
 /// Offset of `default_tss` (`tss_t`) in `x86_percpu` (`arch/x86/mp.h`).
 pub const PERCPU_DEFAULT_TSS_OFFSET: usize = 0x70;
 /// Offset of `default_tss.rsp0` (`PERCPU_KERNEL_SP_OFFSET`) in `x86_percpu` (`arch/x86/mp.h`).
@@ -680,5 +686,105 @@ pub unsafe fn x86_cli() {
     // compiler memory barrier without an out-of-line `compiler_fence` call.
     unsafe {
         core::arch::asm!("cli", options(nostack, preserves_flags));
+    }
+}
+
+/// Writes `val` to the `%ds` data segment selector register.
+///
+/// # Safety
+///
+/// The caller must ensure that `val` is a valid data segment selector (or the null selector `0` in
+/// 64-bit mode).
+#[inline(always)]
+pub unsafe fn set_ds(val: u16) {
+    // SAFETY: Caller guarantees `val` is a valid `%ds` selector.
+    unsafe {
+        core::arch::asm!("mov ds, {:x}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Writes `val` to the `%es` extra segment selector register.
+///
+/// # Safety
+///
+/// The caller must ensure that `val` is a valid data segment selector (or the null selector `0` in
+/// 64-bit mode).
+#[inline(always)]
+pub unsafe fn set_es(val: u16) {
+    // SAFETY: Caller guarantees `val` is a valid `%es` selector.
+    unsafe {
+        core::arch::asm!("mov es, {:x}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Writes `val` to the `%fs` segment selector register.
+///
+/// # Safety
+///
+/// The caller must ensure that `val` is a valid data segment selector (or the null selector `0` in
+/// 64-bit mode). Note that loading `%fs` may clobber `%fs.base`.
+#[inline(always)]
+pub unsafe fn set_fs(val: u16) {
+    // SAFETY: Caller guarantees `val` is a valid `%fs` selector.
+    unsafe {
+        core::arch::asm!("mov fs, {:x}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Reads the `%gs` segment selector register.
+#[inline(always)]
+pub fn get_gs() -> u16 {
+    let val: u16;
+    // SAFETY: Reading the `%gs` selector has no stack or flag side effects.
+    unsafe {
+        core::arch::asm!("mov {:x}, gs", out(reg) val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+/// Writes `val` to the `%gs` segment selector register.
+///
+/// # Safety
+///
+/// The caller must ensure that `val` is a valid segment selector (or the null selector `0` in
+/// 64-bit mode), interrupts are disabled on the current CPU, and kernel `%gs.base` (`IA32_GS_BASE`)
+/// is restored before re-enabling interrupts or performing any subsequent `%gs`-relative per-CPU
+/// access, because loading `%gs` clobbers `%gs.base`.
+#[inline(always)]
+pub unsafe fn set_gs(val: u16) {
+    // SAFETY: Caller guarantees `val` is a valid `%gs` selector, interrupts are disabled, and
+    // `%gs.base` is restored afterwards.
+    unsafe {
+        core::arch::asm!("mov gs, {:x}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Reads the `%fs.base` register using the `rdfsbase` instruction (`_readfsbase_u64`).
+///
+/// # Safety
+///
+/// The caller must ensure that `CR4.FSGSBASE` is enabled on the current CPU.
+#[inline(always)]
+pub unsafe fn read_fsbase() -> u64 {
+    let val: u64;
+    // SAFETY: Caller guarantees `CR4.FSGSBASE` is enabled; `rdfsbase` has no stack or flag side
+    // effects.
+    unsafe {
+        core::arch::asm!("rdfsbase {}", out(reg) val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+/// Writes `val` to the `%fs.base` register using the `wrfsbase` instruction (`_writefsbase_u64`).
+///
+/// # Safety
+///
+/// The caller must ensure that `CR4.FSGSBASE` is enabled on the current CPU and `val` is a
+/// canonical virtual address.
+#[inline(always)]
+pub unsafe fn write_fsbase(val: u64) {
+    // SAFETY: Caller guarantees `CR4.FSGSBASE` is enabled and `val` is a canonical address.
+    unsafe {
+        core::arch::asm!("wrfsbase {}", in(reg) val, options(nostack, preserves_flags));
     }
 }

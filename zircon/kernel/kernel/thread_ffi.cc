@@ -113,7 +113,6 @@ zx_status_t cpp_thread_current_sleep_relative(zx_duration_mono_t duration);
 zx_status_t cpp_thread_current_sleep_interruptible(zx_instant_mono_t deadline);
 zx_status_t cpp_thread_current_soft_fault(vaddr_t va, uint flags);
 
-void* cpp_thread_get_arch(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS;
 bool cpp_thread_is_running(const Thread* thread);
 bool cpp_thread_is_user_thread(const Thread* thread);
 VmAspace* cpp_thread_active_aspace(Thread* thread);
@@ -246,12 +245,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_thread_current_sleep_interruptible(zx_instant_
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_status_t cpp_thread_current_soft_fault(vaddr_t va, uint flags) {
   return Thread::Current::SoftFault(va, flags);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotation once cross-language
-// inlining works.  This one matters: it is on the context switch path.
-FFI_ALWAYS_INLINE void* cpp_thread_get_arch(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &thread->arch();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

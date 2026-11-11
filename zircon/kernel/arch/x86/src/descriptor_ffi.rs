@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::descriptor::{clear_tss_busy, initialize_percpu_tss, set_tss_sp};
+use super::descriptor::{clear_tss_busy, initialize_percpu_tss};
 
 /// Temporary GDT defined in assembly is used during AP/BP setup process.
 pub const TEMP_GDT_SIZE: usize = 0x38 + crate::kernel::mp::SMP_MAX_CPUS * 16;
@@ -27,18 +27,6 @@ unsafe extern "C" {
 pub unsafe extern "C" fn x86_initialize_percpu_tss() {
     // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
     unsafe { initialize_percpu_tss() };
-}
-
-/// FFI entry point for [`set_tss_sp`].
-///
-/// # Safety
-///
-/// The caller must ensure that `%gs.base` points to the current CPU's `x86_percpu` structure and
-/// interrupts or preemption are disabled so the calling thread cannot migrate CPUs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_set_tss_sp(sp: usize) {
-    // SAFETY: Caller guarantees `%gs.base` is initialized and preemption/interrupts are disabled.
-    unsafe { set_tss_sp(sp) };
 }
 
 /// FFI entry point for [`clear_tss_busy`].

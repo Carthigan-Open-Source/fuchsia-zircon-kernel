@@ -56,6 +56,8 @@ mod smp_ffi;
 pub(crate) mod spinlock;
 mod spinlock_ffi;
 pub mod system_topology;
+pub mod thread;
+mod thread_ffi;
 mod timer_freq;
 pub mod vm;
 pub mod x86;
@@ -71,6 +73,12 @@ pub use restricted::{
     redirect_restricted_exception_to_normal, save_restricted_exception_state,
     save_restricted_iframe_state, save_restricted_syscall_state, save_state_pre_restricted_entry,
     validate_state_pre_restricted_entry,
+};
+pub use thread::context_switch as arch_context_switch;
+pub use thread_ffi::{
+    arch_dump_thread, arch_reset_suspended_general_regs, arch_restore_user_state,
+    arch_save_user_state, arch_set_suspended_general_regs, arch_thread_construct_first,
+    arch_thread_get_blocked_fp, arch_thread_initialize,
 };
 
 #[cfg(ktest)]

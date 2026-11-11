@@ -145,8 +145,6 @@ unsafe extern "C" {
         old_scsp: *mut *mut usize,
         new_scsp: *mut usize,
     );
-
-    fn cpp_with_frame_pointers() -> bool;
 }
 
 /// Points TPIDR_EL1 at `t`'s `thread_pointer_location`, which makes `t` the current thread.
@@ -335,12 +333,13 @@ unsafe fn arm64_context_switch_spec_mitigations(oldthread: *mut Thread, newthrea
 ///
 /// # Safety
 ///
-/// `oldthread` is the current thread and `newthread` a thread ready to run. Both point to live
-/// `Thread`s whose locks the caller holds. Interrupts are disabled.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_context_switch(oldthread: *mut c_void, newthread: *mut c_void) {
-    let oldthread: *mut Thread = oldthread.cast();
-    let newthread: *mut Thread = newthread.cast();
+/// The caller must ensure that interrupts are disabled on the calling CPU, `oldthread` and
+/// `newthread` are distinct (`oldthread != newthread`) live `Thread`s whose locks the caller holds
+/// (with no conflicting `ChainLockProof` or live borrow of `oldthread`'s lock-protected state),
+/// `oldthread` is the calling CPU's current thread, `newthread` is ready to run (not running on any
+/// CPU) with a valid initialized `ArchThread` (`sp`, `shadow_call_sp`, FPU, TPIDR, and debug
+/// state), and `newthread` remains live while installed as the calling CPU's current thread.
+pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
     ltracef!(
         "old {:p} ({}), new {:p} ({})\n",
         oldthread,
@@ -361,7 +360,8 @@ pub unsafe extern "C" fn arch_context_switch(oldthread: *mut c_void, newthread: 
     // SAFETY: The caller holds `newthread`'s lock, and `thread_arch` only offsets the pointer.
     unsafe { (*thread_arch(newthread)).current_percpu_ptr = arm64_read_percpu_ptr_for_thread() };
 
-    // SAFETY: The caller holds `oldthread`'s lock.
+    // SAFETY: The caller guarantees `oldthread` is valid and holds its lock with no conflicting
+    // `ChainLockProof` or live borrow of `oldthread`'s lock-protected state.
     if unsafe { !is_user_state_saved_locked(oldthread) } {
         // SAFETY: The caller guarantees both threads and holds their locks. `oldthread` is
         // running, so the user registers hold its state.
@@ -452,8 +452,7 @@ pub unsafe extern "C" fn arch_dump_thread(thread: *const c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_get_blocked_fp(thread: *mut c_void) -> usize {
     let t: *mut Thread = thread.cast();
-    // SAFETY: `cpp_with_frame_pointers` takes no arguments and has no caller preconditions.
-    if !unsafe { cpp_with_frame_pointers() } {
+    if !crate::arch_rs::with_frame_pointers() {
         return 0;
     }
 

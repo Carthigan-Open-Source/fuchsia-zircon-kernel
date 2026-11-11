@@ -31,9 +31,6 @@ unsafe extern "C" {
     fn cpp_arch_enter_idle_state();
     /// Flushes architectural CPU state and halts the calling CPU, signaling `flush_done`.
     fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> !;
-    /// Initializes the architectural state of `thread` so that its first context switch enters
-    /// `entry_point` at the top of its stack.
-    fn arch_thread_initialize(thread: *mut core::ffi::c_void, entry_point: usize);
 }
 
 /// Arch optimized version of a page zero routine against a page aligned buffer.
@@ -244,26 +241,21 @@ pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
 ///
 /// # Safety
 ///
-/// `thread` must point to a [`Thread`](crate::kernel::thread::Thread) whose stack is allocated and
-/// to which the caller has exclusive access (holding the thread's lock, or owning the unpublished
-/// thread while constructing it), and `entry_point` must be a valid thread trampoline that never
-/// returns. The thread must not be running.
+/// The caller must ensure that:
+/// - Early CPU 0 architectural initialization (including `x86::registers::extended_register_init`
+///   on x86-64) has completed.
+/// - `thread` points to a live (not freed), valid [`Thread`](crate::kernel::thread::Thread) that is
+///   not currently running, and to which the caller has exclusive access (holding the thread's
+///   lock, or owning the unpublished thread while constructing it).
+/// - `thread` has an initialized `KernelStack` whose top (`get_stack_top(thread)`) is 16-byte
+///   aligned with sufficient writable space below `stack_top` for the initial context-switch frame
+///   (at least 64 bytes on x86-64, plus a 16-byte-aligned `unsafe_sp` when safe-stack is enabled
+///   and an initialized shadow-call stack where applicable), and `entry_point` is a valid thread
+///   trampoline that never returns.
 #[inline(always)]
 pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entry_point: usize) {
-    let thread = thread.cast::<core::ffi::c_void>();
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: Forwarded from the caller.
-        unsafe { arch_thread_initialize(thread, entry_point) }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Forwarded from the caller.
-        unsafe { super::arm64::arch_thread_initialize(thread, entry_point) }
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: Forwarded from the caller.
-        unsafe { super::riscv64::arch_thread_initialize(thread, entry_point) }
-    }
+    // SAFETY: Caller guarantees early CPU 0 architectural initialization has completed, `thread` is
+    // a live, non-running `Thread` with exclusive access and an initialized, aligned kernel stack,
+    // and `entry_point` is a valid non-returning trampoline.
+    unsafe { super::arch_thread_initialize(thread.cast(), entry_point) }
 }

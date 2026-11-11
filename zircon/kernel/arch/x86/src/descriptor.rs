@@ -237,7 +237,7 @@ pub unsafe fn with_curr_tss_bitmap_mut<R>(f: impl FnOnce(&mut [u8; IO_BITMAP_BYT
     f(tss_bitmap)
 }
 
-/// Sets the kernel stack pointer (`rsp0`) in the current CPU's TSS (`x86_set_tss_sp`).
+/// Sets the kernel stack pointer (`rsp0`) in the current CPU's TSS.
 ///
 /// # Safety
 ///

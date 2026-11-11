@@ -61,7 +61,6 @@ __BEGIN_CDECLS
 
 /* tss stuff */
 void x86_initialize_percpu_tss();
-void x86_set_tss_sp(vaddr_t sp);
 void x86_clear_tss_busy(seg_sel_t sel);
 
 static inline void gdt_load(uintptr_t base) {

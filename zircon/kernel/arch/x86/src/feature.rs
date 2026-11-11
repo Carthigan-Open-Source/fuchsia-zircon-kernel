@@ -426,6 +426,13 @@ pub fn x86_cpu_vulnerable_to_rsb_underflow() -> bool {
     unsafe { core::ptr::addr_of!(G_CPU_VULNERABLE_TO_RSB_UNDERFLOW).read() }
 }
 
+/// Returns whether an Indirect Branch Prediction Barrier (`IBPB`) should be issued on context
+/// switches.
+///
+/// # Safety-usable invariant
+///
+/// When this function returns `true`, [`x86_cpu_has_ibpb()`] is guaranteed to be `true`
+/// (`g_should_ibpb_on_ctxt_switch` is only set in `feature.cc` when `g_has_ibpb` is `true`).
 #[inline]
 pub fn x86_cpu_should_ibpb_on_ctxt_switch() -> bool {
     // SAFETY: Value is only written to during single threaded startup
@@ -502,4 +509,17 @@ pub(super) fn get_cpuid_subleaf_raw(num_val: u32, subleaf: u32) -> Option<CpuidL
     }
     let res = core::arch::x86_64::__cpuid_count(num_val, subleaf);
     Some(CpuidLeaf { a: res.eax, b: res.ebx, c: res.ecx, d: res.edx })
+}
+
+/// Issues an Indirect Branch Prediction Barrier (`IA32_PRED_CMD.IBPB`).
+///
+/// # Safety
+///
+/// The caller must ensure that CPL is 0 and the CPU supports `IBPB` ([`x86_cpu_has_ibpb`]).
+#[inline(always)]
+pub unsafe fn x86_cpu_ibpb() {
+    debug_assert!(x86_cpu_has_ibpb());
+    // SAFETY: Caller guarantees CPL 0 and that the CPU supports IBPB (`X86_MSR_IA32_PRED_CMD`), and
+    // bit 0 (`1`) is the architectural IBPB command value.
+    unsafe { super::x86::write_msr(super::registers::X86_MSR_IA32_PRED_CMD, 1) };
 }

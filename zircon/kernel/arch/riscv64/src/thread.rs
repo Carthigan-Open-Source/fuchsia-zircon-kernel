@@ -14,7 +14,7 @@ use super::arch::{
     RISCV64_CSR_SSTATUS_VS_SHIFT, riscv64_csr_read,
 };
 use super::vm::is_user_accessible;
-use crate::kernel::thread::ThreadLockGuard;
+use crate::kernel::thread::{Thread, ThreadLockGuard};
 use core::pin::Pin;
 use debug::{dprintf, ltracef};
 use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET, zx_restricted_state_t};
@@ -108,7 +108,6 @@ unsafe extern "C" {
     pub fn riscv64_context_switch(old_sp: *mut usize, new_sp: usize);
     pub fn cpp_arch_set_current_thread(thread: *mut core::ffi::c_void);
     pub fn cpp_arch_set_restricted_flag(in_restricted: bool);
-    pub fn cpp_with_frame_pointers() -> bool;
 }
 
 /// Returns a pointer to the RISC-V 64 architectural state embedded in `thread`.
@@ -331,13 +330,18 @@ pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
 }
 
 /// Perform architecture context switch between threads.
+///
 /// # Safety
-/// Caller guarantees `old_thread` and `new_thread` are valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_context_switch(
-    old_thread: *mut core::ffi::c_void,
-    new_thread: *mut core::ffi::c_void,
-) {
+///
+/// The caller must ensure that supervisor-mode interrupts are disabled on the calling hart,
+/// `old_thread` and `new_thread` are distinct (`old_thread != new_thread`) live `Thread`s whose
+/// locks the caller holds (with no conflicting `ChainLockProof` or live borrow of `old_thread`'s
+/// lock-protected state), `old_thread` is the calling hart's current thread, `new_thread` is ready
+/// to run (not running on any hart) with a valid initialized `ArchThread` (`sp`, FPU, and vector
+/// state), and `new_thread` remains live while installed as the calling hart's current thread.
+pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thread) {
+    let old_thread = old_thread.cast::<core::ffi::c_void>();
+    let new_thread = new_thread.cast::<core::ffi::c_void>();
     debug_assert!(!old_thread.is_null());
     debug_assert!(!new_thread.is_null());
     debug_assert!(super::arch::arch_ints_disabled());
@@ -390,7 +394,8 @@ pub unsafe extern "C" fn arch_context_switch(
 
     let current_fpu_status = super::fpu::riscv64_fpu_status();
     let current_vector_status = super::vector::riscv64_vector_status();
-    // SAFETY: `old_thread` is valid per this function's contract.
+    // SAFETY: `old_thread` is valid and locked by the caller with no conflicting
+    // `ChainLockProof` or live borrow of `old_thread`'s lock-protected state.
     if !unsafe { crate::kernel::thread::is_user_state_saved_locked(old_thread.cast()) } {
         // Save the fpu and vector state for the old (current) thread, depending on
         // whether the fpu or vector hardware is currently in the initial state.
@@ -464,11 +469,11 @@ pub unsafe extern "C" fn arch_dump_thread(thread: *const core::ffi::c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_get_blocked_fp(thread: *mut core::ffi::c_void) -> usize {
     debug_assert!(!thread.is_null());
-    // SAFETY: Reads thread frame pointer if frame pointers enabled.
+    if !crate::arch_rs::with_frame_pointers() {
+        return 0;
+    }
+    // SAFETY: Reads thread frame pointer when frame pointers are enabled.
     unsafe {
-        if !cpp_with_frame_pointers() {
-            return 0;
-        }
         let arch = thread_arch(thread);
         let sp = (*arch).__bindgen_anon_1.sp;
         debug_assert!(sp != 0);

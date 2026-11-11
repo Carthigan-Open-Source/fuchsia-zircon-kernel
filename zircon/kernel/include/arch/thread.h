@@ -19,8 +19,6 @@ struct Thread;
 
 extern "C" {
 void arch_thread_initialize(Thread* thread, vaddr_t entry_point) TA_REQ(thread->get_lock());
-void arch_context_switch(Thread* oldthread, Thread* newthread)
-    TA_REQ(oldthread->get_lock(), newthread->get_lock());
 void arch_save_user_state(Thread* thread);
 void arch_restore_user_state(Thread* thread);
 void arch_thread_construct_first(Thread*);

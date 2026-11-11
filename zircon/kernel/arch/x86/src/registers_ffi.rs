@@ -9,7 +9,6 @@ use core::mem::MaybeUninit;
 
 use super::Iframe;
 use super::registers::{self, X86DebugState};
-use crate::kernel::thread::Thread;
 
 /// Thin `core::fmt::Write` adapter over a shared `&libc::stdio::FILE`.
 ///
@@ -228,44 +227,6 @@ pub unsafe extern "C" fn rust_x86_print_frame(file: &libc::stdio::FILE, iframe: 
     unsafe { registers::print_frame(iframe, &mut writer) };
 }
 
-/// Initializes an extended register buffer for save and restore
-/// (`x86_extended_register_init_state`).
-///
-/// # Safety
-///
-/// The caller must ensure that [`registers::extended_register_init`] has completed on CPU 0, and
-/// that `buffer` points to a 64-byte aligned writable buffer of at least
-/// [`registers::X86_MAX_EXTENDED_REGISTER_SIZE`] (`1024`) bytes.
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_extended_register_init_state(buffer: *mut c_void) {
-    // SAFETY: Caller guarantees `extended_register_init()` has completed and `buffer` is valid and
-    // 64-byte aligned.
-    unsafe { registers::extended_register_init_state(buffer.cast::<u8>()) };
-}
-
-/// Performs an extended register context switch from `old_thread` to `new_thread`
-/// (`x86_extended_register_context_switch`).
-///
-/// # Safety
-///
-/// The caller must ensure that [`registers::extended_register_init`] has completed on CPU 0, CPL
-/// is 0, `CR0.EM == 0`, `CR0.TS == 0`, `CR4.OSXSAVE == 1` when XSAVE is enabled, and `old_thread`
-/// (if non-null) and `new_thread` point to valid `Thread`s with 64-byte aligned, initialized
-/// `extended_register_buffer`s.
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emits LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-pub unsafe extern "C" fn x86_extended_register_context_switch(
-    old_thread: *mut Thread,
-    new_thread: *const Thread,
-) {
-    // SAFETY: Caller guarantees `extended_register_init()` has completed, CPL 0, `CR0.EM == 0`,
-    // `CR0.TS == 0`, `CR4.OSXSAVE == 1`, and `old_thread` and `new_thread` meet requirements.
-    unsafe { registers::extended_register_context_switch(old_thread, new_thread) };
-}
-
 /// Returns the address within `register_state` of the requested state `component`
 /// (`x86_get_extended_register_state_component`).
 ///
@@ -298,21 +259,6 @@ pub unsafe extern "C" fn x86_get_extended_register_state_component(
             core::ptr::null_mut()
         }
     }
-}
-
-/// Disables hardware debug functionalities for the current thread
-/// (`x86_disable_debug_state`).
-///
-/// # Safety
-///
-/// The caller must ensure that CPL is 0 and `DR7.GD == 0`.
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emits LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-pub unsafe extern "C" fn x86_disable_debug_state() {
-    // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`.
-    unsafe { registers::disable_debug_state() };
 }
 
 /// Validates the given debug state, masking reserved values on DR6 and DR7

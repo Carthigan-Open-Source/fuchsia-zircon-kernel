@@ -972,60 +972,55 @@ unsafe fn extended_register_restore_state_with_info(
     }
 }
 
-/// Extracts the architectural thread pointer from `thread`.
-///
-/// # Safety
-///
-/// `thread` must point to a valid C++ `Thread`.
-#[inline(always)]
-unsafe fn thread_arch(thread: *mut Thread) -> *mut x86_registers_bindings::arch_thread {
-    // SAFETY: Caller guarantees `thread` points to a C++ `Thread`; `get_arch` only offsets the
-    // pointer.
-    unsafe { crate::kernel::thread::get_arch(thread).cast::<x86_registers_bindings::arch_thread>() }
-}
-
+zr::static_assert!(align_of::<super::thread::ArchThread>() >= align_of::<AlignedInitState>());
 zr::static_assert!(
-    align_of::<x86_registers_bindings::arch_thread>() >= align_of::<AlignedInitState>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(x86_registers_bindings::arch_thread, extended_register_buffer)
+    core::mem::offset_of!(super::thread::ArchThread, extended_register_buffer)
         % align_of::<AlignedInitState>()
         == 0
 );
 zr::static_assert!(
-    // SAFETY: `arch_thread` is a plain C struct for which all-zero bytes are valid, and
-    // `size_of_val` only queries the field size at compile time without reading memory.
+    // SAFETY: `ArchThread` (`arch_thread`) is a `#[repr(C)]` struct whose fields are primitive
+    // integers, raw pointers, fixed-size arrays thereof, `bool` (`0` is `false`), and
+    // `GeneralRegsSource` (`#[repr(u32)]` with `GeneralRegsSource::None = 0`), for all of which
+    // all-zero bytes are valid, and `size_of_val` only queries the field size at compile time
+    // without reading memory.
     unsafe {
         core::mem::size_of_val(
-            &core::mem::zeroed::<x86_registers_bindings::arch_thread>().extended_register_buffer,
+            &core::mem::zeroed::<super::thread::ArchThread>().extended_register_buffer,
         )
     } == X86_MAX_EXTENDED_REGISTER_SIZE
 );
 
+/// Performs an extended register context switch from `old_thread` to `new_thread`.
+///
 /// # Safety
 ///
 /// The caller must ensure that [`extended_register_init`] has completed on CPU 0, that
-/// `old_thread` (if non-null) and `new_thread` point to valid `Thread`s with 64-byte aligned,
-/// initialized `extended_register_buffer`s, and that CPL == 0, `CR0.EM == 0`, and `CR0.TS == 0`
-/// (and `CR4.OSXSAVE == 1` when XSAVE is enabled).
+/// `old_thread` and `new_thread` point to valid `Thread`s with 64-byte aligned
+/// `extended_register_buffer`s (with exclusive access to `old_thread`'s writable buffer and shared
+/// access to `new_thread`'s buffer containing a valid extended register state image created by
+/// [`extended_register_init_state`], [`extended_register_init_state_from_bv`], or
+/// [`extended_register_save_state`] for the duration of the call), and that CPL == 0,
+/// `CR0.EM == 0`, and `CR0.TS == 0` (and `CR4.OSXSAVE == 1` when XSAVE is enabled).
 #[inline(always)]
-pub unsafe fn extended_register_context_switch(old_thread: *mut Thread, new_thread: *const Thread) {
-    // SAFETY: `extended_register_init` has completed on CPU 0, `old_thread` (if non-null) and
-    // `new_thread` are valid per caller contract, CPL == 0 with `CR0.EM == 0`, `CR0.TS == 0`, and
-    // `CR4.OSXSAVE == 1` when XSAVE is enabled, and the compile-time assertions above guarantee
-    // `extended_register_buffer` is 64-byte aligned and `X86_MAX_EXTENDED_REGISTER_SIZE` bytes.
+pub(super) unsafe fn extended_register_context_switch(
+    old_thread: *mut Thread,
+    new_thread: *const Thread,
+) {
+    // SAFETY: `extended_register_init` has completed on CPU 0, `old_thread` and `new_thread` are
+    // valid per caller contract (making `&raw mut`/`&raw const` of `extended_register_buffer`
+    // non-null, with `new_thread`'s buffer containing a valid extended register state image for the
+    // active mechanism), CPL == 0 with `CR0.EM == 0`, `CR0.TS == 0`, and `CR4.OSXSAVE == 1` when
+    // XSAVE is enabled, and the compile-time assertions above guarantee `extended_register_buffer`
+    // is 64-byte aligned and `X86_MAX_EXTENDED_REGISTER_SIZE` bytes.
     unsafe {
         let info = info();
-        if !old_thread.is_null() {
-            let old_arch = thread_arch(old_thread);
-            extended_register_save_state_with_info(
-                info,
-                (&raw mut (*old_arch).extended_register_buffer).cast::<u8>(),
-            );
-        } else {
-            core::hint::cold_path();
-        }
-        let new_arch = thread_arch(new_thread.cast_mut());
+        let old_arch = super::thread::thread_arch(old_thread);
+        extended_register_save_state_with_info(
+            info,
+            (&raw mut (*old_arch).extended_register_buffer).cast::<u8>(),
+        );
+        let new_arch = super::thread::thread_arch_const(new_thread);
         extended_register_restore_state_with_info(
             info,
             (&raw const (*new_arch).extended_register_buffer).cast::<u8>(),

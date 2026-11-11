@@ -23,7 +23,6 @@
 
 #include <arch/interrupt.h>
 #include <arch/ops.h>
-#include <arch/thread.h>
 #include <kernel/cpu.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
@@ -297,12 +296,6 @@ FFI_ALWAYS_INLINE VmAspace* cpp_thread_get_aspace(Thread* thread) TA_NO_THREAD_S
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace) {
   vmm_context_switch(old_aspace, new_aspace);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arch_context_switch(Thread* current_thread,
-                                               Thread* next_thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  arch_context_switch(current_thread, next_thread);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

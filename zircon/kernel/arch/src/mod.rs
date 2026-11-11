@@ -52,6 +52,9 @@ assert_arch_signatures!(arm64);
 #[cfg(target_arch = "riscv64")]
 assert_arch_signatures!(riscv64);
 
+#[cfg(target_arch = "x86_64")]
+assert_arch_signatures!(x86);
+
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::types::cpu_num_t;
 use zx_status::Status;
@@ -73,6 +76,7 @@ unsafe extern "C" {
     // against C++ `struct percpu`.
     #[allow(improper_ctypes)]
     fn cpp_arch_get_curr_percpu() -> &'static PerCpu;
+    fn cpp_with_frame_pointers() -> bool;
     #[cfg(target_arch = "x86_64")]
     fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
 }
@@ -108,9 +112,18 @@ unsafe extern "C" {
 }
 
 /// Sets the architecture-specific restricted mode flag on the current CPU.
+#[inline(always)]
 pub fn set_restricted_flag(restricted: bool) {
     // SAFETY: Foreign function call into architecture-specific restricted mode flag setting.
     unsafe { cpp_arch_set_restricted_flag(restricted) }
+}
+
+/// Returns `true` if the kernel was compiled with frame pointers enabled (`WITH_FRAME_POINTERS`).
+#[inline(always)]
+pub fn with_frame_pointers() -> bool {
+    // SAFETY: `cpp_with_frame_pointers` is a pure compile-time configuration query with no
+    // preconditions.
+    unsafe { cpp_with_frame_pointers() }
 }
 
 /// The arch_blocking_disallowed() flag is used to check that in-kernel interrupt

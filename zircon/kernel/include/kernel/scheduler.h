@@ -152,7 +152,6 @@ SchedUtilization cpp_scheduler_lookup_total_normalized_utilization(const Schedul
 void cpp_thread_call_context_switch_fn_locked(Thread* thread);
 VmAspace* cpp_thread_get_aspace(Thread* thread);
 void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace);
-void cpp_arch_context_switch(Thread* current_thread, Thread* next_thread);
 void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread);
 
 WaitQueueBase* cpp_thread_get_blocking_wait_queue(const Thread* thread);
