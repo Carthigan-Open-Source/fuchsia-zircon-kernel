@@ -103,16 +103,7 @@
   // to load at the load address for the 32-bit kernel image.  The linuxboot.ld
   // linker script calculates the value of LINUXBOOT_SYSSIZE.
   .org BOOT_PARAMS_HDR + SETUP_HEADER_SYSSIZE
-
-  // LLD would allow `.int LINUXBOOT_SYSSIZE` directly even in this
-  // position-independent link, but GNU (BFD) ld does not.  It will only allow a
-  // PC-relative relocation.  So linuxboot.ld also computes
-  // LINUXBOOT_SYSSIZE_RELATIVE as the difference between the LINUXBOOT_SYSSIZE
-  // value and the link-time load address (PHYS_LOAD_ADDRESS, aka the zero_page
-  // label above); it's not a meaningful address since it's scaled by 16, but
-  // it's the right addend for a PC-relative relocation to resolve to exactly
-  // LINUXBOOT_SYSSIZE.
-  .int LINUXBOOT_SYSSIZE_RELATIVE - zero_page
+  .int LINUXBOOT_SYSSIZE
 
   // This is a required magic number the boot loader checks for.
   .org BOOT_PARAMS_HDR + SETUP_HEADER_BOOT_FLAG

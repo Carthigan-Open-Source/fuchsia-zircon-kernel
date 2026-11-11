@@ -54,14 +54,6 @@ HIDDEN(PHYS_LOAD_ADDRESS = LINUXBOOT_LOAD_ADDRESS - LINUXBOOT_SETUP_SIZE);
 HIDDEN(LINUXBOOT_SYSSIZE = (PHYS_LOAD_END - LINUXBOOT_LOAD_ADDRESS) / 16);
 
 /*
- * This is needed by linuxboot-header.S to embed the LINUXBOOT_SYSSIZE value
- * while using only PC-relative relocations, as the position-independent link
- * requires.  The header stores `LINUXBOOT_SYSSIZE_RELATIVE - zero_page`, where
- * zero_page is the label at PHYS_LOAD_ADDRESS.
- */
-HIDDEN(LINUXBOOT_SYSSIZE_RELATIVE = PHYS_LOAD_ADDRESS + LINUXBOOT_SYSSIZE);
-
-/*
  * Size of the kernel in memory, including the bss after the image so that the
  * boot loader is sure to place the kernel where it has enough headroom after
  * the storage image is loaded.  This symbol is used by the header assembly

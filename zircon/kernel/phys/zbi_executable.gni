@@ -36,8 +36,7 @@ template("zbi_executable") {
                            ])
     forward_variables_from(invoker, [ "visibility" ])
 
-    # zbi-header.S needs this linker script.  Note it must go before the main
-    # phys.ld (at least for BFD ld); phys_executable will append it to ldflags.
+    # zbi-header.S needs this linker script.
     ldflags += [ "-Wl,-T," + rebase_path("//zircon/kernel/phys/zbi-header.ld",
                                          root_build_dir) ]
     deps += [ "//zircon/kernel/phys:zbi_executable.deps" ]

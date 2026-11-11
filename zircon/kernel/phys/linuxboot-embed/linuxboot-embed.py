@@ -7,7 +7,7 @@ import argparse
 import pathlib
 import shutil
 
-# See phys-end.ld for where this value comes from.
+# See phys.ld for where this value comes from.
 LINUXBOOT_TRAILER = 0xDEADD00DFEEDFACE.to_bytes(8, byteorder="little")
 
 
@@ -50,7 +50,7 @@ def main() -> None:
     # Extract the embedded memory size value.
     shim_memory_size = int.from_bytes(shim_bytes[16:24], byteorder="little")
 
-    # Check that this looks like a linuxboot phys executable (see phys-end.ld).
+    # Check that this looks like a linuxboot phys executable (see phys.ld).
     # The trailer is past the load image and into the bss, so it's not part of
     # the actual calculations, and the .bin file always winds up 8 bytes longer
     # than it really needs to be.  Chop that off before pasting.
