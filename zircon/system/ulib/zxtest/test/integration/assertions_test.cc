@@ -966,6 +966,7 @@ TEST(ZxTestAssertionTest, CoerceTypeToBoolExplicitNonMoveable) {
 }
 
 TEST(ZxTestAssertionTest, PromoteLiteralIntegersOnComp) {
+  TEST_EXPECTATION(CHECKPOINT_REACHED, NO_ERRORS, "Failed to compare mixed integer types.");
   int32_t a = -1;
   int64_t b = 2;
   int16_t c = -1;
@@ -977,11 +978,11 @@ TEST(ZxTestAssertionTest, PromoteLiteralIntegersOnComp) {
   uint16_t h = 1;
 
   // Signed to wider ints.
-  ASSERT_EQ(a, b);
+  ASSERT_NE(a, b);
   ASSERT_GE(b, a);
   ASSERT_LE(a, b);
   ASSERT_GT(b, c);
-  ASSERT_LT(b, a);
+  ASSERT_LT(a, b);
   ASSERT_GT(b, d);
 
   // Signed comparison with literals.
@@ -1004,6 +1005,7 @@ TEST(ZxTestAssertionTest, PromoteLiteralIntegersOnComp) {
   ASSERT_LE(f, 2);
   ASSERT_GT(g, 2);
   ASSERT_GE(g, 3);
+  TEST_CHECKPOINT();
 }
 
 TEST(ZxTestAssertionTest, PrintfLikeDescs) {
