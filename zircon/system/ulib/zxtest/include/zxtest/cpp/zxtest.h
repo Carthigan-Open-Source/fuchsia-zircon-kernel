@@ -13,7 +13,6 @@
 #include <string>
 #include <type_traits>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/assertion.h>
 #include <zxtest/base/parameterized-value-impl.h>
 #include <zxtest/base/runner.h>

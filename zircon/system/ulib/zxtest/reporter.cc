@@ -7,7 +7,6 @@
 
 #include <utility>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/reporter.h>
 #include <zxtest/base/runner.h>
 

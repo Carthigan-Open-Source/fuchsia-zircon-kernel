@@ -112,9 +112,9 @@ not_needed([ "_ZXTEST_HDRS" ])
 _ZXTEST_DEPS = []
 _ZXTEST_DEPS += [
   "//sdk/lib/fit",
+  "//sdk/lib/zircon-assert",
   "//src/zircon/lib/zircon",
   "//third_party/rapidjson",
-  "//zircon/system/ulib/fbl",
 ]
 if (is_fuchsia) {
   _ZXTEST_DEPS += [ "//zircon/system/ulib/zx" ]

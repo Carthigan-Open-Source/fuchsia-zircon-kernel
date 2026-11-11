@@ -60,7 +60,6 @@ fx_cc_test_binary(
     gn_output_name = "zxtest-integration-test",
     visibility = ["//visibility:private"],
     deps = [
-        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zxtest",
     ] + _COMMON_DEPS,
 )
@@ -86,7 +85,6 @@ fx_cc_test_binary(
     gn_output_name = "zxtest-integration-streams-test",
     visibility = ["//visibility:private"],
     deps = [
-        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zxtest:zxtest-streams",
     ] + _COMMON_DEPS,
 )

@@ -121,10 +121,7 @@ cc_test_executable("zxtest-integration") {
   ]
   output_name = "zxtest-integration-test"
   visibility = [ ":*" ]
-  deps = [
-           "//zircon/system/ulib/fbl",
-           "//zircon/system/ulib/zxtest",
-         ] + _COMMON_DEPS
+  deps = [ "//zircon/system/ulib/zxtest" ] + _COMMON_DEPS
   testonly = true
   emit_tool_path = false
 }
@@ -138,10 +135,7 @@ cc_test_executable("zxtest-integration-streams") {
   ]
   output_name = "zxtest-integration-streams-test"
   visibility = [ ":*" ]
-  deps = [
-           "//zircon/system/ulib/fbl",
-           "//zircon/system/ulib/zxtest:zxtest-streams",
-         ] + _COMMON_DEPS
+  deps = [ "//zircon/system/ulib/zxtest:zxtest-streams" ] + _COMMON_DEPS
   testonly = true
   emit_tool_path = false
 }

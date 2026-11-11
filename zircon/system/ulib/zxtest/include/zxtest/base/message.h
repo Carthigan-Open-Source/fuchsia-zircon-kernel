@@ -18,7 +18,6 @@
 #include <tuple>
 #include <type_traits>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/types.h>
 
 namespace zxtest {
@@ -110,16 +109,7 @@ std::string PrintValue(volatile const T& value) {
   return std::string{internal::PrintVolatile(&value, sizeof(value))};
 }
 
-// For pointers just print the address.
-template <typename T>
-std::string PrintValue(const T* value) {
-  if (value == nullptr) {
-    return "<nullptr>";
-  }
-  return std::string{fbl::StringPrintf("%p", static_cast<const void*>(value))};
-}
-
-// Explicit overloads for integers, floating point, char pointers, and strings.
+// Explicit overloads for generic and char pointers, integers, floating point, and strings.
 std::string PrintValue(int32_t value);
 std::string PrintValue(uint32_t value);
 std::string PrintValue(int64_t value);
@@ -127,8 +117,14 @@ std::string PrintValue(uint64_t value);
 std::string PrintValue(float value);
 std::string PrintValue(double value);
 std::string PrintValue(const char* value);
+std::string PrintValue(const void* value);
 inline std::string PrintValue(std::string str) { return str; }
 inline std::string PrintValue(std::string_view str) { return std::string{str}; }
+
+// All other pointers are treated like a void pointer.
+inline std::string PrintValue(const auto* value) {
+  return PrintValue(static_cast<const void*>(value));
+}
 
 // Print a string form of the status, can't be a specialization of PrintValue because zx_status_t is
 // a uint32_t.

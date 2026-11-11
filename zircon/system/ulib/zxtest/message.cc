@@ -2,12 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <stdint.h>
-#include <stdio.h>
+#include <zircon/assert.h>
 
-#include <cinttypes>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <format>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/message.h>
 
 namespace zxtest {
@@ -70,11 +72,14 @@ std::string FormatDescriptionV(std::string_view desc, const char* fmt, va_list a
     result.push_back(' ');
     return result;
   }
-  fbl::String extra = fbl::StringVPrintf(fmt, args);
+  char* malloc_str = nullptr;
+  int len = vasprintf(&malloc_str, fmt, args);
+  ZX_ASSERT(len >= 0 && malloc_str != nullptr);
   std::string result;
-  result.reserve(desc.size() + extra.size());
+  result.reserve(desc.size() + static_cast<size_t>(len));
   result.append(desc);
-  result.append(extra.data(), extra.size());
+  result.append(malloc_str, static_cast<size_t>(len));
+  free(malloc_str);
   return result;
 }
 
@@ -88,17 +93,17 @@ std::string FormatDescription(std::string_view desc, const char* fmt, ...) {
 
 }  // namespace internal
 
-std::string PrintValue(int32_t value) { return std::string{fbl::StringPrintf("%" PRIi32, value)}; }
+std::string PrintValue(int32_t value) { return std::to_string(value); }
 
-std::string PrintValue(uint32_t value) { return std::string{fbl::StringPrintf("%" PRIu32, value)}; }
+std::string PrintValue(uint32_t value) { return std::to_string(value); }
 
-std::string PrintValue(int64_t value) { return std::string{fbl::StringPrintf("%" PRIi64, value)}; }
+std::string PrintValue(int64_t value) { return std::to_string(value); }
 
-std::string PrintValue(uint64_t value) { return std::string{fbl::StringPrintf("%" PRIu64, value)}; }
+std::string PrintValue(uint64_t value) { return std::to_string(value); }
 
-std::string PrintValue(float value) { return std::string{fbl::StringPrintf("%f", value)}; }
+std::string PrintValue(float value) { return std::to_string(value); }
 
-std::string PrintValue(double value) { return std::string{fbl::StringPrintf("%f", value)}; }
+std::string PrintValue(double value) { return std::to_string(value); }
 
 std::string PrintValue(const char* value) {
   if (value == nullptr) {
@@ -107,9 +112,16 @@ std::string PrintValue(const char* value) {
   return std::string{value};
 }
 
+std::string PrintValue(const void* value) {
+  if (value == nullptr) {
+    return "<nullptr>";
+  }
+  return std::format("{}", value);
+}
+
 std::string PrintStatus(zx_status_t status) {
 #ifdef __Fuchsia__
-  return std::string{fbl::StringPrintf("%s(%d)", zx_status_get_string(status), status)};
+  return std::format("{}({})", zx_status_get_string(status), status);
 #else
   return std::to_string(status);
 #endif

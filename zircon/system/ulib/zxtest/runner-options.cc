@@ -9,7 +9,6 @@
 #include <ctime>
 #include <string_view>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/log-sink.h>
 #include <zxtest/base/runner.h>
 

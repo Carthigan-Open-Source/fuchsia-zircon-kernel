@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include <fbl/string_printf.h>
 #include <zxtest/base/json-reporter.h>
 #include <zxtest/base/log-sink.h>
 #include <zxtest/base/message.h>

@@ -6,16 +6,15 @@
 #include <lib/component/incoming/cpp/protocol.h>
 
 #include <iostream>
-
-#include <fbl/string.h>
-#include <fbl/vector.h>
+#include <string>
+#include <vector>
 
 #include "aemu.h"
 #include "common.h"
 
 namespace {
 
-fbl::String GetTestFilter() {
+std::string GetTestFilter() {
   zx::result sys_info = component::Connect<fuchsia_sysinfo::SysInfo>();
   if (sys_info.is_error()) {
     return "Unknown";
@@ -85,7 +84,7 @@ int main(int argc, char** argv) {
     options.help = true;
   }
 
-  options.filter = fbl::StringPrintf("%s:%s", GetTestFilter().c_str(), options.filter.c_str());
+  options.filter = GetTestFilter() + ':' + options.filter;
 
   // Errors will always set help to true.
   if (options.help) {

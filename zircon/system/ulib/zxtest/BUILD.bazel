@@ -62,9 +62,9 @@ _ZXTEST_HDRS = [
 # @bazel2gn:transformer=deps
 _ZXTEST_DEPS = [
     "//sdk/lib/fit",
+    "//sdk/lib/zircon-assert",
     "//src/zircon/lib/zircon",
     "//third_party/rapidjson",
-    "//zircon/system/ulib/fbl",
 ] + select({
     "@platforms//os:fuchsia": [
         "//zircon/system/ulib/zx",
