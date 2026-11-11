@@ -130,6 +130,8 @@ void TestDriverImplSkipAfterFailure();
 void TestDriverImplNonFatalFailureDoesNotEndTest();
 void TestDriverImplResetOnTestCompletion();
 void TestDriverImplReset();
+void TestDriverImplNonFatalFailureAfterFatalFailure();
+void TestDriverImplResetOnTestCaseEnd();
 
 // Verify that we parse options correctly.
 void RunnerOptionsParseFromCmdLineShort();
@@ -236,6 +238,8 @@ static constexpr RegisteredTest kRegisteredTests[] = {
     RUN_TEST(TestDriverImplNonFatalFailureDoesNotEndTest),
     RUN_TEST(TestDriverImplReset),
     RUN_TEST(TestDriverImplResetOnTestCompletion),
+    RUN_TEST(TestDriverImplNonFatalFailureAfterFatalFailure),
+    RUN_TEST(TestDriverImplResetOnTestCaseEnd),
     RUN_TEST(RunnerOptionsParseFromCmdLineShort),
     RUN_TEST(RunnerOptionsParseFromCmdLineLong),
     RUN_TEST(RunnerOptionsParseFromCmdLineErrors),

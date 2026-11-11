@@ -64,6 +64,9 @@ class TestDriverImpl final : public TestDriver, public LifecycleObserver {
   // Reports after test execution completed with no failures.
   void OnTestSuccess(const TestCase& test_case, const TestInfo& test) final;
 
+  // Reports after all tests in a test case have run, after TearDownTestSuite.
+  void OnTestCaseEnd(const TestCase& test_case) final;
+
   // Resets the states for running new tests.
   void Reset();
 

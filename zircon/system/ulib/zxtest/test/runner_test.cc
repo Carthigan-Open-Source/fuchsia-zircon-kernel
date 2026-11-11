@@ -668,6 +668,62 @@ void TestDriverImplResetOnTestCompletion() {
   }
 }
 
+void TestDriverImplNonFatalFailureAfterFatalFailure() {
+  TestDriverImpl driver;
+  Assertion fatal("desc", "A", "A", "B", "B", {.filename = kFileName, .line_number = kLineNumber},
+                  /*is_fatal*/ true, zxtest::Runner::GetInstance()->GetScopedTraces());
+  Assertion non_fatal("desc", "A", "A", "B", "B",
+                      {.filename = kFileName, .line_number = kLineNumber},
+                      /*is_fatal*/ false, zxtest::Runner::GetInstance()->GetScopedTraces());
+
+  driver.OnAssertion(fatal);
+  driver.OnAssertion(non_fatal);
+  ZX_ASSERT_MSG(!driver.Continue(),
+                "TestDriverImpl::Continue should return false after a fatal failure, even after a "
+                "later non-fatal failure.\n");
+}
+
+void TestDriverImplResetOnTestCaseEnd() {
+  for (bool skip : {true, false}) {
+    TestDriverImpl driver;
+    Assertion fatal("desc", "A", "A", "B", "B", {.filename = kFileName, .line_number = kLineNumber},
+                    /*is_fatal*/ true, zxtest::Runner::GetInstance()->GetScopedTraces());
+    int first_counter = 0;
+    int second_counter = 0;
+
+    // SetUpTestSuite skips or fails fatally, so its tests don't run.
+    TestCase first_case(
+        kTestCaseName,
+        [&] {
+          if (skip) {
+            driver.Skip();
+          } else {
+            driver.OnAssertion(fatal);
+          }
+        },
+        Test::TearDownTestSuite);
+    ZX_ASSERT(first_case.RegisterTest(kTestName,
+                                      {.filename = kFileName, .line_number = kLineNumber},
+                                      FakeTest::MakeFactory(&first_counter)));
+
+    TestCase second_case(kTestCaseName2, Test::SetUpTestSuite, Test::TearDownTestSuite);
+    ZX_ASSERT(second_case.RegisterTest(kTestName,
+                                       {.filename = kFileName, .line_number = kLineNumber},
+                                       FakeTest::MakeFactory(&second_counter)));
+
+    first_case.Run(&driver, &driver);
+    second_case.Run(&driver, &driver);
+
+    ZX_ASSERT_MSG(first_counter == 0, "Test ran after SetUpTestSuite %s.\n",
+                  skip ? "skipped" : "failed");
+    ZX_ASSERT_MSG(second_counter == 1,
+                  "Test in next test case didn't run after SetUpTestSuite %s.\n",
+                  skip ? "skipped" : "failed");
+    ZX_ASSERT_MSG(driver.HadAnyFailures() == !skip,
+                  "TestDriverImpl::HadAnyFailures should not be affected by test case end.\n");
+  }
+}
+
 void RunnerOptionsParseFromCmdLineShort() {
   const char* kArgs[15] = {};
   kArgs[0] = "mybin";

@@ -57,11 +57,19 @@ void TestDriverImpl::OnTestFailure(const TestCase& test_case, const TestInfo& te
   Reset();
 }
 
+void TestDriverImpl::OnTestCaseEnd(const TestCase& test_case) {
+  // A skip or fatal failure in SetUpTestSuite or TearDownTestSuite ends only
+  // its own test suite.
+  Reset();
+}
+
 void TestDriverImpl::OnAssertion(const Assertion& assertion) {
   if (asserts_enabled_) {
     status_ = TestStatus::kFailed;
     current_test_has_any_failures_ = true;
-    current_test_has_fatal_failures_ = assertion.is_fatal();
+    if (assertion.is_fatal()) {
+      current_test_has_fatal_failures_ = true;
+    }
     had_any_failures_ = true;
   }
 }
