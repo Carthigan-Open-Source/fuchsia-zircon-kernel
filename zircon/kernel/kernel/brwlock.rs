@@ -898,15 +898,16 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     ///
     /// # Panics
     ///
-    /// Panics on the contended path if blocking is disallowed, any spinlocks are held, or a
-    /// `ChainLockTransaction` is active on the current CPU (and in debug builds on the fast path
-    /// if blocking is disallowed).
+    /// Panics if contention exhausts adaptive spinning (entering the wait queue) while blocking is
+    /// disallowed, any spinlocks are held, or a `ChainLockTransaction` is active on the current CPU
+    /// (and in debug builds on the fast path if blocking is disallowed, or on any contended call if
+    /// blocking is disallowed or any spinlocks are held).
     ///
     /// # Safety
     ///
     /// Must be called from kernel thread context, and the acquired read lock must be released on
     /// the same thread with [`BrwLock::read_release`].
-    #[inline]
+    #[inline(always)]
     pub unsafe fn read_acquire(&self) {
         debug_assert!(!blocking_disallowed());
         self.canary().assert();
@@ -936,15 +937,16 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     ///
     /// # Panics
     ///
-    /// Panics on the contended path if blocking is disallowed, any spinlocks are held, or a
-    /// `ChainLockTransaction` is active on the current CPU (and in debug builds on the fast path
-    /// if blocking is disallowed).
+    /// Panics if contention exhausts adaptive spinning (entering the wait queue) while blocking is
+    /// disallowed, any spinlocks are held, or a `ChainLockTransaction` is active on the current CPU
+    /// (and in debug builds on the fast path if blocking is disallowed, or on any contended call if
+    /// blocking is disallowed or any spinlocks are held).
     ///
     /// # Safety
     ///
     /// Must be called from kernel thread context, and the acquired write lock must be released on
     /// the same thread with [`BrwLock::write_release`].
-    #[inline]
+    #[inline(always)]
     pub unsafe fn write_acquire(&self) {
         debug_assert!(!blocking_disallowed());
         self.canary().assert();
@@ -970,7 +972,7 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     ///
     /// The current thread must hold this lock for write, acquired by [`BrwLock::write_acquire`],
     /// and `self` must remain live until this call returns.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn write_release(&self) {
         self.canary().assert();
 
@@ -1032,7 +1034,7 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     /// The current thread must hold this lock for read, acquired by [`BrwLock::read_acquire`],
     /// have no live [`PreemptDisabledToken`] whose validity relies on [`BrwLock::read_acquire`]
     /// having disabled preemption, and `self` must remain live until this call returns.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn read_release(&self) {
         self.canary().assert();
         // Ordering: `Release`, so that the critical section happens-before the next acquisition.
@@ -1249,6 +1251,57 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
         unsafe { P::try_wake_locked(self, queue, token, preempt_disabled_token) }
     }
 
+    /// Attempts to acquire the locks needed to block in `self.wait` and, on success, finalizes
+    /// `token` and blocks the current thread (for write if `write`, and otherwise for read). On
+    /// lock conflict, releases `queue_guard` (after removing the caller's speculative waiter count
+    /// if `write`) and returns `false`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `queue_guard` holds `self.wait`'s lock, which is the only chain lock currently held, and
+    ///   `token`'s transaction is not yet finalized.
+    /// - The caller registered as a waiter in `self.state` with an `Acquire` RMW while holding
+    ///   `queue_guard` (or `self.state.writer()` was updated on the current thread while holding
+    ///   `queue_guard` with the caller's waiter count still present).
+    /// - `current_thread` is the live, currently running thread, holds no spinlocks, and is in no
+    ///   wait queue, and `self` remains live until `try_block` returns.
+    #[inline(always)]
+    unsafe fn try_block(
+        &self,
+        mut queue_guard: OwnerGuard<'_, P::WaitQueue>,
+        current_thread: &Thread,
+        write: bool,
+        token: &ChainLockTransactionToken,
+    ) -> bool {
+        // SAFETY: Forwarded from the caller: `queue_guard` holds `self.wait`'s lock (the only lock
+        // held) with a synchronized waiter registration in `self.state`, `token` is not finalized,
+        // and `current_thread` is the live current thread.
+        let maybe_lock_details =
+            unsafe { P::lock_for_block(self, &mut queue_guard.proof(), current_thread, token) };
+
+        if let Some((lock_details, current_thread_guard)) = maybe_lock_details {
+            ChainLockTransaction::finalize(token);
+            // SAFETY: `lock_details` and `current_thread_guard` were just returned by
+            // `P::lock_for_block` on `queue_guard`, `token` is finalized with no intervening
+            // mutations, and the caller upholds the thread, spinlock, wait-queue, and `self`
+            // liveness requirements.
+            unsafe { self.block(queue_guard, current_thread_guard, &lock_details, write, token) };
+            true
+        } else {
+            if write {
+                // Remove our speculative waiter count, then back off and try again.
+                //
+                // Ordering: `Relaxed`; this only undoes our own speculative waiter count, and the
+                // queue's lock orders it against the other waiters.
+                self.state.state().fetch_sub(BRW_LOCK_WAITER, Ordering::Relaxed);
+            }
+            // Back off and try again.
+            queue_guard.release();
+            false
+        }
+    }
+
     /// Acquires the read lock after the optimistic grab in [`BrwLock::read_acquire`] observed a
     /// writer or waiters, holding the optimistic reader count it added.
     ///
@@ -1258,7 +1311,7 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     /// `self.state`.
     #[inline(never)]
     unsafe fn contended_read_acquire(&self) {
-        assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
+        debug_assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
         lock_trace_duration!("ContendedReadAcquire", "name" => self.class_name_ref());
 
         // Remember the last call to current_ticks.
@@ -1295,6 +1348,8 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             }
         }
 
+        assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
+
         const READER_TO_WAITER: u64 = BRW_LOCK_WAITER.wrapping_sub(BRW_LOCK_READER);
         const WAITER_TO_READER: u64 = BRW_LOCK_READER.wrapping_sub(BRW_LOCK_WAITER);
 
@@ -1305,28 +1360,6 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             // rescheduling for the duration of this transaction, so it cannot be preempted.
             let preempt_disabled_token = unsafe { PreemptDisabledToken::new() };
             let mut queue_guard = OwnerGuard::new(&self.wait, token);
-
-            let try_block = |mut queue_guard: OwnerGuard<'_, P::WaitQueue>| -> bool {
-                // SAFETY: `queue_guard` holds this lock's queue's lock, the only lock held, the
-                // transaction is not finalized, and `current_thread` is the current thread.
-                let maybe_lock_details = unsafe {
-                    P::lock_for_block(self, &mut queue_guard.proof(), current_thread, token)
-                };
-
-                if let Some((lock_details, current_thread_guard)) = maybe_lock_details {
-                    ChainLockTransaction::finalize(token);
-                    // SAFETY: The locks were just obtained by `lock_for_block`, and the
-                    // transaction finalized.
-                    unsafe {
-                        self.block(queue_guard, current_thread_guard, &lock_details, false, token)
-                    };
-                    true
-                } else {
-                    // Back off and try again.
-                    queue_guard.release();
-                    false
-                }
-            };
 
             // Before blocking, remove our optimistic reader from the count,
             // and put a waiter on there instead.
@@ -1346,7 +1379,13 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             if state_has_writer(prev) {
                 // Try to grab all of our needed locks and block.  If we succeed, return,
                 // otherwise loop around and try again.
-                if try_block(queue_guard) {
+                //
+                // SAFETY: `queue_guard` holds `self.wait`'s lock (the only chain lock held),
+                // `token` is not finalized, we registered as a waiter with `Acquire` above while
+                // holding `queue_guard`, `current_thread` is the live running thread with no
+                // spinlocks or wait queue membership, and `self` stays live until `try_block`
+                // returns.
+                if unsafe { self.try_block(queue_guard, current_thread, false, token) } {
                     return TransactionResult::DONE;
                 }
                 // Make sure to convert our waiter back to an optimistic reader
@@ -1415,7 +1454,11 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             // attempt to wake the threads who have actually managed to block, waking either a
             // writer or a set of readers as needed.
 
-            if try_block(queue_guard) {
+            // SAFETY: `queue_guard` holds `self.wait`'s lock (the only chain lock held), `token`
+            // is not finalized, we registered as a waiter with `Acquire` above while holding
+            // `queue_guard`, `current_thread` is the live running thread with no spinlocks or wait
+            // queue membership, and `self` stays live until `try_block` returns.
+            if unsafe { self.try_block(queue_guard, current_thread, false, token) } {
                 return TransactionResult::DONE;
             }
 
@@ -1441,7 +1484,7 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
     /// As for [`BrwLock::write_acquire`].
     #[inline(never)]
     unsafe fn contended_write_acquire(&self) {
-        assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
+        debug_assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
         lock_trace_duration!("ContendedWriteAcquire", "name" => self.class_name_ref());
 
         // Remember the last call to current_ticks.
@@ -1489,6 +1532,8 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             }
         }
 
+        assert!(!blocking_disallowed() && num_spinlocks_held() == 0);
+
         // Enter our wait queue's lock and figure out what to do next.  We don't really know what
         // we need to do yet, so we need to be prepared for needing to back off and try again.
         let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult {
@@ -1496,35 +1541,6 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             // of this transaction.
             let preempt_disabled_token = unsafe { PreemptDisabledToken::new() };
             let mut queue_guard = OwnerGuard::new(&self.wait, token);
-
-            let try_block = |mut queue_guard: OwnerGuard<'_, P::WaitQueue>| -> bool {
-                // SAFETY: `queue_guard` holds this lock's queue's lock, the only lock held, the
-                // transaction is not finalized, and `current_thread` is the current thread.
-                let maybe_lock_details = unsafe {
-                    P::lock_for_block(self, &mut queue_guard.proof(), current_thread, token)
-                };
-
-                if let Some((lock_details, current_thread_guard)) = maybe_lock_details {
-                    // We got all of the locks we need, and are already marked as waiting.
-                    // Drop into the block operation, when we wake again, the lock should
-                    // have been assigned to us.
-                    ChainLockTransaction::finalize(token);
-                    // SAFETY: The locks were just obtained by `lock_for_block`, and the
-                    // transaction finalized.
-                    unsafe {
-                        self.block(queue_guard, current_thread_guard, &lock_details, true, token)
-                    };
-                    true
-                } else {
-                    // Remove our speculative waiter count, then back off and try again.
-                    //
-                    // Ordering: `Relaxed`; this only undoes our own speculative waiter count, and
-                    // the queue's lock orders it against the other waiters.
-                    self.state.state().fetch_sub(BRW_LOCK_WAITER, Ordering::Relaxed);
-                    queue_guard.release();
-                    false
-                }
-            };
 
             // There were either readers or writers just as we were attempting to
             // acquire the lock.  Now that we are on the slow path and have obtained the
@@ -1543,7 +1559,12 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             // locking conflict), we need to remove our speculative waiter count and try
             // again.  try_block has already dropped the queue lock.
             if state_has_writer(prev) || state_has_readers(prev) {
-                return if try_block(queue_guard) {
+                // SAFETY: `queue_guard` holds `self.wait`'s lock (the only chain lock held),
+                // `token` is not finalized, we registered as a waiter with `Acquire` above while
+                // holding `queue_guard`, `current_thread` is the live running thread with no
+                // spinlocks or wait queue membership, and `self` stays live until `try_block`
+                // returns.
+                return if unsafe { self.try_block(queue_guard, current_thread, true, token) } {
                     TransactionResult::DONE
                 } else {
                     TransactionResult::BACKOFF
@@ -1592,7 +1613,12 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
                 // attempting to block (which will require holding a new set of locks).
                 ChainLockTransaction::active_ref(token)
                     .restart(clt_tag!("BrwLock<PI>::ContendedWriteAcquire (restart)"), token);
-                if try_block(queue_guard) {
+                // SAFETY: `queue_guard` holds `self.wait`'s lock (the only chain lock held after
+                // `try_wake` released woken thread locks), `token` was just restarted above, our
+                // `Acquire` waiter registration from above remains active across `try_wake`,
+                // `current_thread` is the live running thread with no spinlocks or wait queue
+                // membership, and `self` stays live until `try_block` returns.
+                if unsafe { self.try_block(queue_guard, current_thread, true, token) } {
                     return TransactionResult::DONE;
                 }
 
@@ -1713,7 +1739,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockReaderPolicy {
     /// # Safety
     ///
     /// Caller must uphold the [`LockPolicy::acquire`] contract.
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(lock: &BrwLock<P>, _state: &mut Self::GuardState, _args: ()) {
         // SAFETY: Kernel code runs in thread context, and the caller pairs `acquire` with
         // `release` on the same thread via the `!Send` pinned guard (`state`). Ambient blocking /
@@ -1725,7 +1751,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockReaderPolicy {
     /// # Safety
     ///
     /// Caller must uphold the [`LockPolicy::reacquire`] contract.
-    #[inline]
+    #[inline(always)]
     unsafe fn reacquire(lock: &BrwLock<P>, state: &mut Self::GuardState) {
         // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
         unsafe { Self::acquire(lock, state, ()) };
@@ -1735,7 +1761,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockReaderPolicy {
     ///
     /// Caller must uphold the [`LockPolicy::release`] contract (`lock` must be currently held in
     /// shared (read) mode by the calling thread).
-    #[inline]
+    #[inline(always)]
     unsafe fn release(lock: &BrwLock<P>, _state: &mut Self::GuardState) {
         // SAFETY: The caller guarantees the current thread holds the read lock (acquired through
         // `read_acquire` by this policy, which mints no `PreemptDisabledToken`), and `lock`
@@ -1756,7 +1782,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockWriterPolicy {
     /// # Safety
     ///
     /// Caller must uphold the [`LockPolicy::acquire`] contract.
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(lock: &BrwLock<P>, _state: &mut Self::GuardState, _args: ()) {
         // SAFETY: Kernel code runs in thread context, and the caller pairs `acquire` with
         // `release` on the same thread via the `!Send` pinned guard (`state`). Ambient blocking /
@@ -1768,7 +1794,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockWriterPolicy {
     /// # Safety
     ///
     /// Caller must uphold the [`LockPolicy::reacquire`] contract.
-    #[inline]
+    #[inline(always)]
     unsafe fn reacquire(lock: &BrwLock<P>, state: &mut Self::GuardState) {
         // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
         unsafe { Self::acquire(lock, state, ()) };
@@ -1778,7 +1804,7 @@ unsafe impl<P: BrwLockEnablePi> LockPolicy<BrwLock<P>> for BrwLockWriterPolicy {
     ///
     /// Caller must uphold the [`LockPolicy::release`] contract (`lock` must be currently held in
     /// exclusive (write) mode by the calling thread).
-    #[inline]
+    #[inline(always)]
     unsafe fn release(lock: &BrwLock<P>, _state: &mut Self::GuardState) {
         // SAFETY: The caller guarantees the current thread holds the write lock (acquired through
         // `write_acquire` by this policy), and `lock` borrows the `BrwLock` for the duration of
