@@ -8,17 +8,23 @@
 //! when the answer is "the scheduler" derives deadline-profile parameters for
 //! the board's `.profiles` file, then verifies them on the device.
 
+pub mod agent;
 pub mod analysis;
 pub mod attribution;
+pub mod checkout;
+pub mod derive;
+pub mod extensions;
 pub mod model;
 pub mod proc;
 pub mod profiles_file;
+pub mod report;
 pub mod roles;
 pub mod stats;
 pub mod tasks;
 pub mod topology;
 pub mod tp;
 pub mod trace_db;
+pub mod verdict;
 
 /// The version reported by `zpo --version`.
 pub const VERSION: &str = "0.1.0";

@@ -5,10 +5,27 @@
 //! Core analysis tests (attribution, derive, stats) on hand-built traces.
 
 use zpo::attribution::{Attributor, Bucket};
+use zpo::derive::{RateModel, normalized_work_per_period};
 use zpo::model::StateKind::{Blocked, Preempted, Running, Woken};
 use zpo::model::{Irq, SchedSlice, SchedulingParams, State, StateKind, ThreadInfo, Trace};
 use zpo::profiles_file::{read_role, set_role};
 use zpo::stats;
+use zpo::tasks::Job;
+use zpo::topology::{Domain, Topology};
+
+/// A sample device's CPUs: little (0-1), a mid domain (2-6) and big (7).
+fn topology() -> Topology {
+    let d = |id, cpus: &[i64], max_rate| Domain {
+        id,
+        cpus: cpus.to_vec(),
+        core_count: cpus.len(),
+        max_rate,
+    };
+    Topology {
+        domains: vec![d(0, &[0, 1], 0.202), d(1, &[2, 3, 4, 5, 6], 0.805), d(2, &[7], 1.0)],
+        roles: Default::default(),
+    }
+}
 
 fn st(ts: i64, dur: i64, state: StateKind, cpu: i64, waker: Option<i64>) -> State {
     State { ts, dur, state, cpu, waker_utid: waker }
@@ -156,6 +173,67 @@ fn not_throttled_after_sleep_longer_than_period() {
     let bb = sleeper(-4001500, 4_000_000, 20_000_000, 500_000);
     assert_eq!(bb.get(&Bucket::Throttled).copied().unwrap_or(0), 0);
     assert_eq!(bb.get(&Bucket::WakeLatency).copied().unwrap_or(0), 500_000);
+}
+
+/// The work per period of a 4ms / 15ms deadline thread: a prior job ran 3ms
+/// at [2ms, 5ms]; the current job starts at 10ms, runs 1ms, is stalled
+/// (preempted) for `stall_ns`, then runs 2.5ms.
+fn work_for(stall_ns: i64) -> f64 {
+    let prio = -4001500;
+    let resume = 11_000_000 + stall_ns;
+    let job = Job { utid: 1, t0: 10_000_000, t1: resume + 2_500_000, event_ts: 10_000_000 };
+    let mut tr = renderengine();
+    tr.set_states(
+        1,
+        vec![
+            st(2_000_000, 3_000_000, Running, 7, None),
+            st(5_000_000, 5_000_000, Blocked, -1, None),
+            st(10_000_000, 1_000_000, Running, 7, None),
+            st(11_000_000, stall_ns, Preempted, 7, None),
+            st(resume, 2_500_000, Running, 7, None),
+        ],
+    );
+    tr.set_sched(
+        1,
+        vec![
+            sl(2_000_000, 3_000_000, 7, prio),
+            sl(10_000_000, 1_000_000, 7, prio),
+            sl(resume, 2_500_000, 7, prio),
+        ],
+    );
+    tr.finalize();
+    let at = Attributor::new(&tr, 6, None).attribute(1, job.t0, job.t1);
+    let t = topology();
+    let rates = RateModel::new(&tr, &t);
+    normalized_work_per_period(
+        &tr,
+        &rates,
+        1,
+        &[job.event_ts],
+        15_000_000,
+        Some(&[job]),
+        Some(&[at]),
+    )[0]
+}
+
+#[test]
+fn normalized_work_per_period_throttled_mid_job() {
+    // The job hits its 4ms budget at 11ms and is throttled for 6ms at
+    // [11ms, 17ms] (period [2ms, 17ms]), then runs 2.5ms at [17ms, 19.5ms].
+    let w = work_for(6_000_000);
+    // Active period [2ms, 17ms] with the [11ms, 17ms] stall removed has 3ms +
+    // 1ms + 2.5ms = 6.5ms of work on big core cpu 7 (rate 1.0).
+    assert!((w - 6_500_000.0).abs() < 1e-6, "{w}");
+}
+
+#[test]
+fn normalized_work_per_period_busy_cpu_after_replenish() {
+    // Same, but another thread holds the CPU for 1ms after the budget
+    // replenishes at 17ms, so the stall ends at 18ms. The inferred period starts
+    // at 3ms and misses 1ms of the prior job: 5.5ms, an undercount of the true
+    // 6.5ms but above the 3.5ms the other estimates give.
+    let w = work_for(7_000_000);
+    assert!((w - 5_500_000.0).abs() < 1e-6, "{w}");
 }
 
 #[test]

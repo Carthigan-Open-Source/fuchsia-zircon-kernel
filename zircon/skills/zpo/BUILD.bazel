@@ -14,12 +14,17 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 package(default_applicable_licenses = ["//:license"])
 
 _LIB_SRCS = [
+    "src/agent.rs",
     "src/analysis.rs",
     "src/attribution.rs",
+    "src/checkout.rs",
+    "src/derive.rs",
+    "src/extensions.rs",
     "src/lib.rs",
     "src/model.rs",
     "src/proc.rs",
     "src/profiles_file.rs",
+    "src/report.rs",
     "src/roles.rs",
     "src/stats.rs",
     "src/tasks.rs",
@@ -29,6 +34,7 @@ _LIB_SRCS = [
     "src/tp/queries.rs",
     "src/tp/session.rs",
     "src/trace_db.rs",
+    "src/verdict.rs",
 ]
 
 _LIB_DEPS = [
@@ -39,11 +45,10 @@ _LIB_DEPS = [
     "//third_party/rust_crates/vendor:serde",
     "//third_party/rust_crates/vendor:serde_json",
     "//third_party/rust_crates/vendor:sha2",
-]
-
-_TEST_DEPS = [
     "//third_party/rust_crates/vendor:tempfile",
 ]
+
+_TEST_DEPS = []
 
 # zpo's logic, shared by the binary and the tests.
 rustc_library(
