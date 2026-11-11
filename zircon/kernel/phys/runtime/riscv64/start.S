@@ -102,7 +102,7 @@
   // return, but it's nice to have the caller in a backtrace.
   mv a0, s1
   mv a1, s2
-  call PhysMain
+  call CppPhysMain
 
   // Trap forever just in case it does return.
 0:

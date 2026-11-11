@@ -18,7 +18,7 @@
 
 #include <ktl/enforce.h>
 
-void PhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
+void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
   ArchSetUpCpu();
 
   UartDriver& uart = SetUartDriver(uart::qemu::kConfig);

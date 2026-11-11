@@ -136,7 +136,7 @@ struct MaybeAddressSpace<false> {
 // error message and returns an empty `BootZbi::InputZbi`.
 BootZbi::InputZbi GetDevicetreeBootZbi(const char* shim_name, ktl::string_view zbi_boot);
 
-// Helper class that drives `PhysMain` on different boot shims.
+// Helper class that drives `CppPhysMain` on different boot shims.
 //
 // This provides a mechanism for external users to fork a shim, inject custom code and still benefit
 // from upstream changes, without requiring manual soft-migrations.
@@ -162,7 +162,7 @@ BootZbi::InputZbi GetDevicetreeBootZbi(const char* shim_name, ktl::string_view z
 // }
 //
 //  // Entry point for the shim.
-//  void PhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
+//  void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
 //    BootShimHelper<Shim, kOptions> shim_helper("foo-bar-shim", flat_devicetree_blob);
 //    // UART, memory and `gDevicetreeBoot` is available now.
 //    // Depending on options MMU may be enabled as well.

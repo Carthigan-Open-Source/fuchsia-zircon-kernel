@@ -48,10 +48,10 @@ constexpr Type kInstance;
 // The stack and thread pointer ABIs are fully set up for normal C++ code.
 // The first argument is passed along from the boot loader and the second
 // is the earliest possible time sample at entry.
-extern "C" [[noreturn]] void PhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
+extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
-// In ZBI executables, PhysMain is defined to set up the console on stdout and
-// then hand off to ZbiMain.  So ZbiMain is the main entry point that a ZBI
+// In ZBI executables, CppPhysMain is defined to set up the console on stdout
+// and then hand off to ZbiMain.  So ZbiMain is the main entry point that a ZBI
 // executable defines.  It can use printf (and stdout generally) freely.
 [[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks) PHYS_SINGLETHREAD;
 

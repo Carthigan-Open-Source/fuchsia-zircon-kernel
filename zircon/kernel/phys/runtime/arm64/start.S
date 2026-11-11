@@ -121,7 +121,7 @@
   mov x0, x19
   mov x1, x20
   mov x2, x21
-  bl PhysMain
+  bl CppPhysMain
 
   // Trap forever just in case it does return.
 0:

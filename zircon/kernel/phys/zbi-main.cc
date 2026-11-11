@@ -17,7 +17,7 @@
 
 #include <ktl/enforce.h>
 
-void PhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
+void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Perform any architecture-specific set-up dependent on machine state.
   ArchSetUpCpu();
 
