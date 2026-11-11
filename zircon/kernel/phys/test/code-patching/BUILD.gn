@@ -40,6 +40,21 @@ code_patching_hermetic_stub("multiply_by_factor") {
   include_dirs = [ "." ]
 }
 
+# This is identical to multiply_by_factor except for its patch case ID.  The
+# two stubs are identical trap fills of the same size, so identical code
+# folding must not be allowed to merge them.
+code_patching_hermetic_stub("multiply_by_factor_twin") {
+  visibility = [ ":*" ]
+  testonly = true
+
+  case_id_header = "test.h"
+  deps = [
+    ":multiply_by_ten",
+    ":multiply_by_two",
+  ]
+  include_dirs = [ "." ]
+}
+
 source_set("add-one") {
   visibility = [ ":*" ]
   testonly = true
@@ -130,10 +145,15 @@ zbi_executable("zbi-self-code-patching-test.executable") {
 
   sources = [ "self-code-patching-test.cc" ]
 
+  # The test of multiply_by_factor_twin needs identical code folding, which is
+  # otherwise enabled only in some build configurations.
+  configs += [ "//build/config:icf" ]
+
   deps = [
     ":add-one",
     ":add_value",
     ":multiply_by_factor",
+    ":multiply_by_factor_twin",
     ":test-api",
     "..:zbi-test-main",
     "//src/lib/zbitl",
