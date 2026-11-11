@@ -98,6 +98,8 @@ mod root_job_observer_ffi;
 mod sampler_dispatcher;
 #[allow(improper_ctypes)]
 mod sampler_dispatcher_ffi;
+mod signal_observer;
+mod signal_observer_ffi;
 mod singleton;
 mod socket_dispatcher;
 #[allow(improper_ctypes)]

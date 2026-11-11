@@ -53,10 +53,8 @@ source_set("object") {
     "profile_dispatcher.cc",
     "resource_dispatcher.cc",
     "resource_dispatcher_ffi.cc",
-    "root_job_observer_ffi.cc",
     "sampler_dispatcher.cc",
     "sampler_dispatcher_ffi.cc",
-    "signal_observer.cc",
     "socket_dispatcher.cc",
     "socket_dispatcher_ffi.cc",
     "stream_dispatcher.cc",
@@ -69,7 +67,6 @@ source_set("object") {
     "vcpu_dispatcher_ffi.cc",
     "vm_address_region_dispatcher.cc",
     "vm_object_dispatcher.cc",
-    "wait_signal_observer.cc",
   ]
   deps = [
     ":object-rs",
@@ -193,6 +190,8 @@ kernel_rust_mod("object-rs") {
     "root_job_observer_ffi.rs",
     "sampler_dispatcher.rs",
     "sampler_dispatcher_ffi.rs",
+    "signal_observer.rs",
+    "signal_observer_ffi.rs",
     "singleton.rs",
     "socket_dispatcher.rs",
     "socket_dispatcher_ffi.rs",

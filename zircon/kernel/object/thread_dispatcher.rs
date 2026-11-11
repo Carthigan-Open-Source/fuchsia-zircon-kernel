@@ -2426,11 +2426,11 @@ mod tests {
             }
             // SAFETY: `guard` holds `thread`'s state lock.
             if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
-                // SAFETY: `thread` is valid and `guard` holds the state lock.
+                let thread_ptr = RefPtr::as_ptr(thread).cast_mut();
+                // SAFETY: `thread_ptr` points to the live `ThreadDispatcher` and `guard` holds the
+                // state lock.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(
-                        core::ptr::from_ref(&**thread).cast_mut(),
-                    );
+                    cpp_thread_dispatcher_reset_core_thread(thread_ptr);
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it cleans
                 // up.
@@ -2749,19 +2749,28 @@ mod tests {
             observer_proc.dispatcher().make_and_add_handle_from_ref(process.clone(), proc_rights)
         );
         pin_init::stack_pin_init!(let terminated = Event::init_unsignaled());
-        let mut wait_observer = WaitSignalObserver::new();
+        let terminated = terminated.into_ref();
+        let wait_observer = core::pin::pin!(WaitSignalObserver::new());
+        let wait_observer = wait_observer.into_ref();
         {
             let handle_table = observer_proc.dispatcher().handle_table();
             ksync::lock!(let guard = handle_table.read_lock());
             let handle = handle_table
                 .get_handle_locked(guard.token(), observer_proc.dispatcher(), proc_hv)
                 .expect("process handle in observer table");
-            unwrap_ok!(wait_observer.begin(
-                guard.token(),
-                terminated.as_ref().get_ref(),
-                &handle,
-                zx_types::ZX_TASK_TERMINATED,
-            ));
+            // SAFETY: `wait_observer` is freshly constructed (not registered), stack-pinned
+            // strictly after `terminated`, and never leaked or forgotten; `handle.dispatcher()`'s
+            // lock is not held; and `end` is called unconditionally below (with no locks held)
+            // before `wait_observer` is dropped and before `terminated` is destroyed.
+            let status = unsafe {
+                wait_observer.begin(
+                    guard.token(),
+                    terminated.get_ref(),
+                    &handle,
+                    zx_types::ZX_TASK_TERMINATED,
+                )
+            };
+            unwrap_ok!(status);
         }
 
         process.kill(0);

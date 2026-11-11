@@ -116,7 +116,7 @@ zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
   Guard<CriticalMutex> guard{get_lock()};
 
   // First, ask the port to create the observer object and register it on the port.
-  zx::result<PortSignalObserver*> observer = port->MakeObserver(options, handle, key, signals);
+  zx::result<SignalObserver*> observer = port->MakeObserver(options, handle, key, signals);
 
   if (observer.is_error()) {
     return observer.error_value();
@@ -127,7 +127,7 @@ zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
     // just execute the match now.
     const zx_signals_t active_signals = signals_.load(ktl::memory_order_acquire);
     if ((active_signals & signals) != 0) {
-      observer->OnMatchImpl(active_signals, nullptr);
+      observer->OnMatch(active_signals);
       return ZX_OK;
     }
   }

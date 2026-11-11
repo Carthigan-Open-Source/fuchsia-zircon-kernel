@@ -162,22 +162,14 @@ constexpr size_t kTimerDispatcherStateOffset = 48;
 constexpr size_t kDpcStorageSize = 32;
 constexpr size_t kDpcStorageAlign = 8;
 
-// Size and alignment for WaitSignalObserver.
-constexpr size_t kWaitSignalObserverSize = 64;
-constexpr size_t kWaitSignalObserverAlign = 8;
-
-// Size and alignment for RootJobSignalObserver.
-constexpr size_t kRootJobSignalObserverSize = 40;
-constexpr size_t kRootJobSignalObserverAlign = 8;
-
-// Size and alignment for PortSignalObserver.
-constexpr size_t kPortSignalObserverSize = 32;
-constexpr size_t kPortSignalObserverAlign = 8;
-
-// Size, alignment, and offset for WaitSignalObserverState.
-constexpr size_t kWaitSignalObserverStorageSize = 32;
-constexpr size_t kWaitSignalObserverStorageAlign = 8;
-constexpr size_t kWaitSignalObserverStorageOffset = 32;
+// Size, alignment, and field offsets for SignalObserver. Both C++ (Dispatcher) and Rust
+// access fields directly, so each offset is asserted on both sides.
+constexpr size_t kSignalObserverSize = 32;
+constexpr size_t kSignalObserverAlign = 8;
+constexpr size_t kSignalObserverNodeOffset = 0;
+constexpr size_t kSignalObserverTriggeringSignalsOffset = 16;
+constexpr size_t kSignalObserverOptionsOffset = 20;
+constexpr size_t kSignalObserverHandleOffset = 24;
 
 // Size, alignment, and offset for ResourceDispatcherState.
 constexpr size_t kResourceDispatcherStateSize = 128 + kLockClassIdSize;

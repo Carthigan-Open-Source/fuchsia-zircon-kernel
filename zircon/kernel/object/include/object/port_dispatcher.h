@@ -18,7 +18,6 @@
 #include <kernel/mutex.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
-#include <object/signal_observer.h>
 
 // PortObserver lifetime and locking notes: the canonical description of the
 // PortDispatcher / PortObserver / Dispatcher pointer graph, cancelation
@@ -27,6 +26,7 @@
 
 class PortDispatcher;
 class PortObserver;
+class SignalObserver;
 struct PortPacket;
 
 struct PortAllocator {
@@ -49,21 +49,6 @@ struct PortPacket final : public fbl::DoublyLinkedListable<PortPacket*> {
   void operator=(PortPacket) = delete;
 };
 
-// SignalObserver base subobject embedded at offset 0 of Rust's `PortObserver`. Forwards the
-// observer callbacks to the Rust `PortObserver` that contains it.
-class PortSignalObserver final : public SignalObserver {
- public:
-  explicit PortSignalObserver(uint32_t options)
-      : SignalObserver(SignalObserver::Type::Port, options) {}
-  ~PortSignalObserver() = default;
-
-  // Reached through SignalObserver's static dispatch and Dispatcher::MakePortObserver; forwards to
-  // the Rust `PortObserver`.
-  void OnMatchImpl(zx_signals_t signals, OwnedWaitQueue* queue_to_own);
-  void OnCancelImpl(zx_signals_t signals);
-  bool MatchesKeyImpl(const void* port, uint64_t key) const;
-};
-
 extern "C" {
 
 void rust_port_dispatcher_state_init(void* state, const void* disp, uint32_t options);
@@ -75,9 +60,6 @@ bool rust_port_dispatcher_cancel_queued_packet(const PortDispatcher* disp, PortP
 
 zx_status_t cpp_port_dispatcher_create(
     uint32_t options, ffi::Uninitialized<KernelHandle<PortDispatcher>>* handle_out);
-void cpp_port_signal_observer_init(ffi::Uninitialized<PortSignalObserver>* observer,
-                                   uint32_t options);
-void cpp_port_signal_observer_destroy(PortSignalObserver* observer);
 
 }  // extern "C"
 
@@ -116,8 +98,8 @@ class PortDispatcher final : public Dispatcher {
   // Creates an observer registered with this port.
   //
   // Requires that a read lock is held on the handle table containing |handle|.
-  zx::result<PortSignalObserver*> MakeObserver(uint32_t options, const Handle* handle, uint64_t key,
-                                               zx_signals_t signals) const;
+  zx::result<SignalObserver*> MakeObserver(uint32_t options, const Handle* handle, uint64_t key,
+                                           zx_signals_t signals) const;
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

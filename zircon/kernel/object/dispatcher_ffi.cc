@@ -157,24 +157,4 @@ FFI_ALWAYS_INLINE zx_signals_t cpp_dispatcher_poll_signals(const Dispatcher* dis
   return disp->PollSignals();
 }
 
-#ifdef UNITTESTS_ENABLED
-
-static_assert(sizeof(CallbackSignalObserver) <= 80);
-static_assert(alignof(CallbackSignalObserver) <= 8);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE SignalObserver* cpp_callback_signal_observer_init(
-    void* storage, const void* ctx, CallbackSignalObserver::OnMatchFn on_match,
-    CallbackSignalObserver::OnCancelFn on_cancel,
-    CallbackSignalObserver::MatchesKeyFn matches_key) {
-  return new (storage) CallbackSignalObserver(ctx, on_match, on_cancel, matches_key);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_callback_signal_observer_destroy(SignalObserver* observer) {
-  static_cast<CallbackSignalObserver*>(observer)->~CallbackSignalObserver();
-}
-
-#endif  // UNITTESTS_ENABLED
-
 }  // extern "C"

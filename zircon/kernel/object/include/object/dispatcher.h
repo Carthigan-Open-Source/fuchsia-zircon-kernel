@@ -55,18 +55,6 @@ void cpp_dispatcher_cancel(Dispatcher* disp, const void* handle);
 bool cpp_dispatcher_cancel_by_key(Dispatcher* disp, const void* handle, const void* port,
                                   uint64_t key);
 zx_signals_t cpp_dispatcher_poll_signals(const Dispatcher* disp);
-
-#ifdef UNITTESTS_ENABLED
-typedef void (*cpp_callback_signal_observer_on_match_fn)(const void* ctx, zx_signals_t signals);
-typedef void (*cpp_callback_signal_observer_on_cancel_fn)(const void* ctx, zx_signals_t signals);
-typedef bool (*cpp_callback_signal_observer_matches_key_fn)(const void* ctx, const void* port,
-                                                            uint64_t key);
-SignalObserver* cpp_callback_signal_observer_init(
-    void* storage, const void* ctx, cpp_callback_signal_observer_on_match_fn on_match,
-    cpp_callback_signal_observer_on_cancel_fn on_cancel,
-    cpp_callback_signal_observer_matches_key_fn matches_key);
-void cpp_callback_signal_observer_destroy(SignalObserver* observer);
-#endif  // UNITTESTS_ENABLED
 }
 
 template <typename T>

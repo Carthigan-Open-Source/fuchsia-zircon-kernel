@@ -5,10 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::handle::{Handle, HandleRef, KernelHandle};
-use super::port_dispatcher::{
-    PortDispatcher, PortDispatcherState, PortObserver, PortPacket, PortSignalObserver,
-};
-use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use super::port_dispatcher::{PortDispatcher, PortDispatcherState, PortPacket};
+use super::signal_observer::SignalObserver;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use zx_types::{zx_signals_t, zx_status_t};
@@ -31,26 +29,6 @@ unsafe extern "C" {
         options: u32,
         handle_out: *mut MaybeUninit<KernelHandle<PortDispatcher>>,
     ) -> zx_status_t;
-
-    /// Initializes a C++ `PortSignalObserver` in place with `options`.
-    ///
-    /// # Safety
-    ///
-    /// `observer` must be non-null, properly aligned, and point to writable uninitialized storage
-    /// for a `PortSignalObserver`, and `(options & SignalObserver::kTypeMask)` must be zero.
-    pub(super) fn cpp_port_signal_observer_init(
-        observer: *mut MaybeUninit<PortSignalObserver>,
-        options: u32,
-    );
-
-    /// Destroys an initialized C++ `PortSignalObserver` in place.
-    ///
-    /// # Safety
-    ///
-    /// `observer` must be non-null, properly aligned, and point to an initialized
-    /// `PortSignalObserver` that is no longer registered with any `Dispatcher` and will not be
-    /// accessed again.
-    pub(super) fn cpp_port_signal_observer_destroy(observer: *mut PortSignalObserver);
 }
 
 /// Handles zero handles condition for the port dispatcher.
@@ -63,88 +41,8 @@ pub unsafe extern "C" fn rust_port_dispatcher_on_zero_handles(disp: &PortDispatc
     disp.on_zero_handles();
 }
 
-/// Invoked by C++ `PortSignalObserver::OnMatchImpl` when watched signals match.
-///
-/// # Safety
-///
-/// - `observer` must be non-null, properly aligned, and point to the `signal_observer` field at
-///   offset 0 of a valid, live `PortObserver` with write provenance over the entire
-///   `PortObserver` allocation and no aliasing references, and the watched `Dispatcher`'s lock
-///   must be held (with no spinlocks held or active `ChainLockTransaction` on the current CPU).
-/// - `queue_to_own` must be either null or a properly aligned pointer to an initialized
-///   `OwnedWaitQueue` that remains live and unaliased by any `&mut OwnedWaitQueue` for the
-///   duration of the call.
-/// - This call may destroy `observer`, so the caller must not access `observer` afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_port_observer_on_match(
-    observer: *mut PortSignalObserver,
-    options: u32,
-    signals: zx_signals_t,
-    queue_to_own: *mut OwnedWaitQueue,
-) {
-    let queue_to_own = {
-        // SAFETY: By the caller contract, `queue_to_own` is either null or a properly aligned
-        // pointer to an initialized `OwnedWaitQueue` that remains live with no exclusive `&mut`
-        // alias for the duration of this call (all `OwnedWaitQueue` bytes are interior-mutable).
-        unsafe { queue_to_own.as_ref() }
-    };
-    // SAFETY: `signal_observer` is at offset 0 of `#[repr(C)]` `PortObserver` (verified by
-    // `offset_of!` in `port_dispatcher.rs`), and the caller guarantees `observer` is non-null,
-    // aligned, unaliased, points to a live `PortObserver` with write provenance over the whole
-    // `PortObserver` allocation, holds the watched `Dispatcher`'s lock (with no spinlocks held or
-    // active `ChainLockTransaction`), and does not access `observer` afterwards.
-    unsafe {
-        PortObserver::on_match(observer.cast::<PortObserver>(), options, signals, queue_to_own);
-    }
-}
-
-/// Invoked by C++ `PortSignalObserver::OnCancelImpl` when the watched handle is closed.
-///
-/// # Safety
-///
-/// - `observer` must be non-null, properly aligned, and point to the `signal_observer` field at
-///   offset 0 of a valid, live `PortObserver` with write provenance over the entire
-///   `PortObserver` allocation and no aliasing references, and the watched `Dispatcher`'s lock
-///   must be held (with no spinlocks held or active `ChainLockTransaction` on the current CPU).
-/// - This call may destroy `observer`, so the caller must not access `observer` afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_port_observer_on_cancel(
-    observer: *mut PortSignalObserver,
-    signals: zx_signals_t,
-) {
-    // SAFETY: `signal_observer` is at offset 0 of `#[repr(C)]` `PortObserver` (verified by
-    // `offset_of!` in `port_dispatcher.rs`), and the caller guarantees `observer` is non-null,
-    // aligned, unaliased, points to a live `PortObserver` with write provenance over the whole
-    // `PortObserver` allocation, holds the watched `Dispatcher`'s lock (with no spinlocks held or
-    // active `ChainLockTransaction`), and does not access `observer` afterwards.
-    unsafe {
-        PortObserver::on_cancel(observer.cast::<PortObserver>(), signals);
-    }
-}
-
-/// Invoked by C++ `PortSignalObserver::MatchesKeyImpl` to check whether `observer` matches
-/// `(port, key)`.
-///
-/// # Safety
-///
-/// `observer` must be non-null, properly aligned, and point to the `signal_observer` field at
-/// offset 0 of a valid, live `PortObserver` with provenance over the entire `PortObserver`
-/// allocation and no exclusive `&mut PortObserver` alias for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_port_observer_matches_key(
-    observer: *const PortSignalObserver,
-    port: *const core::ffi::c_void,
-    key: u64,
-) -> bool {
-    // SAFETY: `signal_observer` is at offset 0 of `#[repr(C)]` `PortObserver` (verified by
-    // `offset_of!` in `port_dispatcher.rs`), and the caller guarantees `observer` is non-null,
-    // aligned, and points to a live `PortObserver` with whole-object provenance and no exclusive
-    // `&mut` alias during this call (mutable fields are wrapped in `UnsafeCell`).
-    unsafe { (*observer.cast::<PortObserver>()).matches_key(port, key) }
-}
-
 /// Creates and initializes a `PortObserver` registered with `disp`, returning its
-/// `PortSignalObserver` base pointer through `out_observer`.
+/// [`SignalObserver`] base pointer through `out_observer`.
 ///
 /// # Safety
 ///
@@ -158,7 +56,7 @@ pub unsafe extern "C" fn rust_port_dispatcher_make_observer(
     handle: &Handle,
     key: u64,
     signals: zx_signals_t,
-    out_observer: &mut *mut PortSignalObserver,
+    out_observer: &mut *mut SignalObserver,
 ) -> zx_status_t {
     let handle = {
         // SAFETY: `handle` is a live `Handle` and the caller guarantees the handle table lock is
@@ -167,7 +65,9 @@ pub unsafe extern "C" fn rust_port_dispatcher_make_observer(
     };
     zx_status::Status::result_into_raw(disp.make_observer(options, handle, key, signals).map(
         |observer| {
-            *out_observer = observer.as_ptr().cast::<PortSignalObserver>();
+            // `signal_observer` is at offset 0 of `PortObserver`; casting from `observer.as_ptr()`
+            // preserves provenance over the entire `PortObserver`.
+            *out_observer = observer.as_ptr().cast::<SignalObserver>();
         },
     ))
 }

@@ -4,22 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::declare_singleton_mutex;
-use core::ffi::{CStr, c_void};
+use core::ffi::CStr;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use fbl::RefPtr;
 use kalloc::Box;
-use object_constants_rs as object_constants;
 use zx_status::Status;
 use zx_types::{ZX_KOID_INVALID, ZX_MAX_NAME_LEN, zx_koid_t, zx_signals_t};
 
 use super::handle::HandleRef;
 use super::job_dispatcher::{JobDispatcher, ZX_JOB_NO_CHILDREN};
 use super::process_dispatcher::ProcessDispatcher;
-use super::root_job_observer_ffi::{
-    cpp_root_job_signal_observer_destroy, cpp_root_job_signal_observer_init,
-};
+use super::signal_observer::{SignalObserver, SignalObserverType};
 use crate::platform_rs::halt_token::HaltToken;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason, platform_halt};
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
@@ -35,35 +33,18 @@ static CRITICAL_PROCESS_KOID: ksync::KCell<zx_koid_t, CriticalProcessNameLock> =
 /// leaked-page checks) observe that system-wide critical-process teardown has started.
 static CRITICAL_PROCESS_DYING: AtomicBool = AtomicBool::new(false);
 
-/// Inline storage for C++ `RootJobSignalObserver`.
-#[derive(Default)]
-#[repr(C, align(8))]
-struct RootJobSignalObserverStorage(
-    zr::OpaqueBytes<{ object_constants::kRootJobSignalObserverSize }>,
-);
-
-zr::static_assert_size_and_align!(
-    RootJobSignalObserverStorage,
-    object_constants::kRootJobSignalObserverSize,
-    object_constants::kRootJobSignalObserverAlign,
-);
-
-impl RootJobSignalObserverStorage {
-    #[inline]
-    fn get(&self) -> *mut c_void {
-        self.0.get().cast()
-    }
-}
-
 #[cfg(ktest)]
 type Callback = Box<dyn FnMut() + Send>;
 
+#[repr(C)]
 struct RootJobObserverInner {
+    signal_observer: SignalObserver,
     root_job: RefPtr<JobDispatcher>,
-    signal_observer: RootJobSignalObserverStorage,
     #[cfg(ktest)]
     callback: Option<Callback>,
 }
+
+zr::static_assert!(core::mem::offset_of!(RootJobObserverInner, signal_observer) == 0);
 
 /// Observes termination of the root job and coordinates system shutdown or notifications.
 pub struct RootJobObserver {
@@ -80,41 +61,28 @@ impl RootJobObserver {
         root_job_handle: Option<HandleRef<'_>>,
         #[cfg(ktest)] callback: Option<Callback>,
     ) -> Result<Self, Status> {
-        #[cfg(ktest)]
-        let has_callback = callback.is_some();
         let inner = Box::try_new(RootJobObserverInner {
+            signal_observer: SignalObserver::new(SignalObserverType::RootJob, 0),
             root_job: root_job.clone(),
-            signal_observer: RootJobSignalObserverStorage::default(),
             #[cfg(ktest)]
             callback,
         })
         .map_err(|_| Status::NO_MEMORY)?;
         let raw: *mut RootJobObserverInner = Box::into_raw(inner);
-        #[cfg(ktest)]
-        let ctx = if has_callback { raw.cast::<c_void>() } else { core::ptr::null_mut() };
-        #[cfg(not(ktest))]
-        let ctx = core::ptr::null_mut();
-
-        // SAFETY: `raw` points to a valid heap-allocated `RootJobObserverInner` at a stable
-        // address; raw field projection to `signal_observer` (`OpaqueBytes`) does not create a
-        // whole-struct reference.
-        let signal_observer_ptr = unsafe { (*raw).signal_observer.get() };
-        // SAFETY: `signal_observer_ptr` points to valid writable storage of size and alignment
-        // matching `RootJobSignalObserver` at a stable heap address until `Drop` unregisters it,
-        // and `ctx` is either null or points to `raw` (valid until `Drop` unregisters it).
-        unsafe {
-            cpp_root_job_signal_observer_init(signal_observer_ptr, ctx);
-        }
         let handle_ptr = root_job_handle.map_or(core::ptr::null(), |h| h.as_ptr().cast());
         // Observer registration on the root job object will always succeed.
         // Calling `add_observer` on the cloned `root_job` avoids holding any Rust reference to
-        // `*raw` across `add_observer`, which may synchronously invoke
-        // `rust_root_job_observer_on_match` when `root_job` currently has no children.
+        // `*raw` across `add_observer`, which may synchronously invoke `on_match_impl` when
+        // `root_job` currently has no children.
         //
-        // SAFETY: `signal_observer_ptr` is an initialized `RootJobSignalObserver` at a stable heap
-        // address, and `handle_ptr` is either null or a valid `Handle` pointer.
-        let _ =
-            unsafe { root_job.add_observer(signal_observer_ptr, handle_ptr, ZX_JOB_NO_CHILDREN) };
+        // SAFETY: `raw` points to a valid, freshly heap-allocated `RootJobObserverInner` with
+        // `signal_observer` at offset 0 (preserving whole-allocation provenance), is not already
+        // registered or mutably aliased, remains pinned on the heap until `Drop` calls
+        // `remove_observer` while holding a `RefPtr` to `root_job`, and `root_job`'s lock is not
+        // held by the calling thread.
+        let _ = unsafe {
+            root_job.add_observer(raw.cast::<SignalObserver>(), handle_ptr, ZX_JOB_NO_CHILDREN)
+        };
         // SAFETY: `raw` was obtained from `Box::into_raw` above and is non-null.
         Ok(Self { inner: unsafe { NonNull::new_unchecked(raw) } })
     }
@@ -152,41 +120,47 @@ impl RootJobObserver {
         Self::create(root_job, root_job_handle, Some(callback_box))
     }
 
-    /// Handles `ZX_JOB_NO_CHILDREN` signal notifications from C++
-    /// `RootJobSignalObserver::OnMatchImpl`.
+    /// Handles `ZX_JOB_NO_CHILDREN` signal notifications from [`SignalObserver::on_match`].
     ///
     /// # Safety
     ///
     /// The caller must ensure this is called at most once per observer registration while holding
     /// the watched `JobDispatcher`'s lock (after erasing the observer from `observers_`), and that
-    /// non-null `rust_ctx` points to the live `RootJobObserverInner` passed during initialization
-    /// with no concurrent or reentrant calls to `on_match` on `rust_ctx`.
-    pub(super) unsafe fn on_match(rust_ctx: *mut c_void) {
+    /// `this` points to the `signal_observer` field at offset 0 of a live `RootJobObserverInner`
+    /// with provenance over the entire `RootJobObserverInner` and no concurrent or reentrant calls
+    /// to `on_match_impl` on `this`.
+    pub(super) unsafe fn on_match_impl(
+        this: *mut SignalObserver,
+        _signals: zx_signals_t,
+        _queue_to_own: Option<&OwnedWaitQueue>,
+    ) {
         // Remember, the root job's dispatcher lock is held for the duration of
         // this method. Take care to avoid calling anything that might attempt to
         // acquire that lock.
         #[cfg(ktest)]
-        if !rust_ctx.is_null() {
-            // SAFETY: `rust_ctx` points to a live `RootJobObserverInner` whose `callback` field is
+        {
+            let inner = this.cast::<RootJobObserverInner>();
+            // SAFETY: `inner` points to a live `RootJobObserverInner` whose `callback` field is
             // never mutated after allocation until `Drop` completes `remove_observer` under
             // `root_job`'s lock. Projecting to `callback` only reads that disjoint field, and the
             // shared borrow ends before invoking `callback_ptr`.
-            let callback_ptr = unsafe {
-                (*rust_ctx.cast::<RootJobObserverInner>()).callback.as_ref().map(Box::as_ptr)
-            };
+            let callback_ptr = unsafe { (*inner).callback.as_ref().map(Box::as_ptr) };
             if let Some(callback_ptr) = callback_ptr {
                 // SAFETY: `callback_ptr` points to the heap-allocated closure owned by this
-                // observer. `OnMatch` runs at most once under `root_job`'s lock, and `Drop` cannot
-                // deallocate the closure until `remove_observer` acquires and releases `root_job`'s
-                // lock.
+                // observer. `on_match_impl` runs at most once under `root_job`'s lock, and `Drop`
+                // cannot deallocate the closure until `remove_observer` acquires and releases
+                // `root_job`'s lock.
                 unsafe { (*callback_ptr)() };
                 return;
             }
         }
         #[cfg(not(ktest))]
-        let _ = rust_ctx;
+        let _ = this;
         Self::halt();
     }
+
+    /// Handles handle cancellation notifications from [`SignalObserver::on_cancel`] (no-op).
+    pub(super) fn on_cancel_impl(_this: *mut SignalObserver, _signals: zx_signals_t) {}
 
     /// Halts or reboots the platform in response to root job termination.
     ///
@@ -313,16 +287,15 @@ impl Drop for RootJobObserver {
     fn drop(&mut self) {
         let raw = self.inner.as_ptr();
         let mut out_signals: zx_signals_t = 0;
-        // SAFETY: `raw` points to a valid `RootJobObserverInner`. Raw field projections to
-        // `signal_observer` and `root_job` avoid forming any whole-struct reference to `*raw`
-        // while `on_match` may still be running under `root_job`'s lock on another CPU.
-        // `remove_observer` acquires `root_job`'s lock, guaranteeing that any concurrent `OnMatch`
-        // or `OnCancel` callback has completed before `signal_observer` is destroyed and `raw` is
-        // reclaimed via `Box::from_raw`.
+        // SAFETY: `raw` points to a valid heap-pinned `RootJobObserverInner` with `signal_observer`
+        // at offset 0 (preserving whole-allocation provenance) that was registered only with
+        // `(*raw).root_job`. Projecting to `root_job` avoids forming any whole-struct reference to
+        // `*raw` while `on_match_impl` may still be running under `root_job`'s lock on another CPU.
+        // `root_job`'s lock is not held, and `remove_observer` acquires and releases it,
+        // guaranteeing that any concurrent callback has completed before `raw` is reclaimed via
+        // `Box::from_raw`.
         unsafe {
-            let signal_observer_ptr = (*raw).signal_observer.get();
-            (*raw).root_job.remove_observer(signal_observer_ptr, &mut out_signals);
-            cpp_root_job_signal_observer_destroy(signal_observer_ptr);
+            (*raw).root_job.remove_observer(raw.cast::<SignalObserver>(), &mut out_signals);
             drop(Box::from_raw(raw));
         }
     }
