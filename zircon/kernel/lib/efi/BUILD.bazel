@@ -62,7 +62,10 @@ fx_cc_library_headers(
     ],
     visibility = ["//:__subpackages__"],
     deps = [
-        # All headers use `#include <zircon/compiler.h>`.
-        "//zircon/system/public",
+        # All headers use `#include <zircon/compiler.h>`. On Fuchsia in Bazel,
+        # `<zircon/compiler.h>` is provided by the sysroot, whereas depending on
+        # `//zircon/system/public` shadows sysroot's `<zircon/syscalls.h>` in
+        # downstream consumers (https://fxbug.dev/457448700).
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
     ],
 )
