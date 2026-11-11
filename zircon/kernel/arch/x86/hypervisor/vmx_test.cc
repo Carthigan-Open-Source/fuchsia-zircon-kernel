@@ -4,23 +4,32 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/fit/defer.h>
 #include <lib/unittest/unittest.h>
+#include <lib/zx/result.h>
 
 #include <arch/hypervisor.h>
+#include <arch/x86/feature.h>
+
+#include "vmx_cpu_state_priv.h"
 
 namespace {
 
 bool vmlaunch_fail() {
   BEGIN_TEST;
 
-  // Create a Guest object, which will both determine if VMX is supported, and
-  // set up the CPU state correctly if so.
-  auto guest = Guest::Create();
-  if (guest.is_error() && guest.status_value() == ZX_ERR_NOT_SUPPORTED) {
+  // Allocate the VMX state, as creating a guest does, which will both determine
+  // if VMX is supported, and set up the CPU state correctly if so.
+  zx::result<> result = zx::error(ZX_ERR_NOT_SUPPORTED);
+  if (x86_feature_test(X86_FEATURE_VMX)) {
+    result = alloc_vmx_state();
+  }
+  if (result.is_error() && result.status_value() == ZX_ERR_NOT_SUPPORTED) {
     printf("VMX not supported. Skipping test.\n");
     return true;
   }
-  ASSERT_TRUE(guest.is_ok());
+  ASSERT_TRUE(result.is_ok());
+  auto free_vmx = fit::defer(free_vmx_state);
 
   // Attempt to launch an empty VMCS state.
   //
@@ -29,7 +38,7 @@ bool vmlaunch_fail() {
   // shouldn't fault, but gracefully return ZX_ERR_INTERNAL.
   VmxState state = {};
   interrupt_saved_state_t interrupt_state = arch_interrupt_save();
-  auto result = vmx_enter(&state);
+  result = vmx_enter(&state);
   arch_interrupt_restore(interrupt_state);
   EXPECT_EQ(result.status_value(), ZX_ERR_INTERNAL);
 

@@ -35,7 +35,7 @@ struct VmxInfo;
 class VpidAllocator;
 
 extern "C" {
-// TODO(https://fxbug.dev/576430432): Remove once guest.cc and vcpu.cc are ported to Rust.
+// TODO(https://fxbug.dev/576430432): Remove once vcpu.cc and vmx_test.cc are ported to Rust.
 zx_status_t rust_vmx_page_alloc(VmxPage* page, const VmxInfo* vmx_info, uint8_t fill);
 void rust_vpid_allocator_init(VpidAllocator* allocator);
 void rust_vpid_allocator_destroy(VpidAllocator* allocator);
@@ -96,22 +96,23 @@ class VpidAllocator {
 static_assert(alignof(VpidAllocator) == 8);
 
 // Represents a guest within the hypervisor.
+//
+// This is a layout-compatible view of the Rust `Guest` in arch/x86/hypervisor/guest.rs, which
+// creates and destroys guests. As Rust may hold a shared reference to the guest concurrently, C++
+// must only mutate it through Rust exports that take shared references (e.g. the
+// `GuestPhysicalAspace`, `TrapMap` and `VpidAllocator` facade methods).
 class Guest {
  public:
   // Maximum VCPUs per guest.
   static constexpr size_t kMaxGuestVcpus = 64;
 
-  static zx::result<ktl::unique_ptr<Guest>> Create();
-
+  Guest() = delete;
   Guest(const Guest&) = delete;
   Guest(Guest&&) = delete;
   Guest& operator=(const Guest&) = delete;
   Guest& operator=(Guest&&) = delete;
 
-  virtual ~Guest();
-
-  zx::result<> SetTrap(uint32_t kind, zx_vaddr_t addr, size_t len, fbl::RefPtr<PortDispatcher> port,
-                       uint64_t key);
+  ~Guest() = delete;
 
   hypervisor::GuestPhysicalAspace& PhysicalAspace() { return gpa_; }
   fbl::RefPtr<VmAddressRegion> RootVmar() const { return gpa_.RootVmar(); }
@@ -122,8 +123,6 @@ class Guest {
   zx::result<> FreeVpid(uint16_t vpid) { return vpid_allocator_.Free(vpid); }
 
  private:
-  explicit Guest(hypervisor::GuestPhysicalAspace gpa);
-
   hypervisor::GuestPhysicalAspace gpa_;
   hypervisor::TrapMap traps_;
   VpidAllocator vpid_allocator_;

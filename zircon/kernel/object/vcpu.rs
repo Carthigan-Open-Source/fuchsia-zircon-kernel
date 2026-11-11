@@ -11,12 +11,18 @@ use zx_types::{
     zx_info_vcpu_t, zx_port_packet_t, zx_status_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
 };
 
+// On x86, `Guest` is a Rust type containing fields that are not FFI-safe. It is only passed by
+// pointer, and C++ accesses it through the layout-compatible C++ `Guest`.
+#[cfg_attr(target_arch = "x86_64", allow(improper_ctypes))]
 unsafe extern "C" {
     fn cpp_vcpu_create(
-        guest: *mut Guest,
+        guest: *const Guest,
         entry: zx_vaddr_t,
         vcpu_out: *mut *mut Vcpu,
     ) -> zx_status_t;
+}
+
+unsafe extern "C" {
     fn cpp_vcpu_destroy(vcpu: *mut Vcpu);
     fn cpp_vcpu_enter(vcpu: *mut Vcpu, packet: *mut zx_port_packet_t) -> zx_status_t;
     fn cpp_vcpu_kick(vcpu: *mut Vcpu);
@@ -37,21 +43,26 @@ impl Vcpu {
     /// Returns a raw pointer to this `Vcpu` for FFI calls.
     #[inline]
     pub fn as_ffi(&self) -> *const Self {
-        self as *const Self
+        core::ptr::from_ref(self)
     }
 
     /// Returns a mutable raw pointer to this `Vcpu` for FFI calls.
     #[inline]
     pub fn as_ffi_mut(&self) -> *mut Self {
-        self as *const Self as *mut Self
+        core::ptr::from_ref(self).cast_mut()
     }
 
     /// Creates a new `Vcpu` within `guest`, which begins execution at `entry`.
-    pub fn create(guest: &Guest, entry: zx_vaddr_t) -> Result<UniquePtr<Self>, Status> {
+    ///
+    /// # Safety
+    ///
+    /// `guest` must outlive the returned `Vcpu`, which refers to the guest until it is destroyed.
+    pub unsafe fn create(guest: &Guest, entry: zx_vaddr_t) -> Result<UniquePtr<Self>, Status> {
         let mut vcpu_raw = core::ptr::null_mut();
-        // SAFETY: `guest.as_ffi_mut()` is a valid `Guest` pointer for the lifetime of `guest`,
-        // and `vcpu_raw` is a valid out-pointer to receive the created `Vcpu*` on `ZX_OK`.
-        let status = unsafe { cpp_vcpu_create(guest.as_ffi_mut(), entry, &mut vcpu_raw) };
+        // SAFETY: `guest.as_ffi()` is a valid `Guest` pointer, which the caller guarantees outlives
+        // the `Vcpu`, and `vcpu_raw` is a valid out-pointer to receive the created `Vcpu*` on
+        // `ZX_OK`.
+        let status = unsafe { cpp_vcpu_create(guest.as_ffi(), entry, &mut vcpu_raw) };
         Status::ok(status)?;
         // SAFETY: `cpp_vcpu_create` succeeded and returned a non-null owning `Vcpu*` released
         // from `ktl::unique_ptr<Vcpu>`.

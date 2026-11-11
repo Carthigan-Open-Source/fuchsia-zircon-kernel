@@ -25,9 +25,7 @@
 #include <vm/vm_object.h>
 #include <vm/vm_object_paged.h>
 
-#ifdef __x86_64__
-#include <arch/x86/page_tables/constants.h>
-#elif __aarch64__
+#ifdef __aarch64__
 #include <arch/arm64.h>
 #include <arch/arm64/feature.h>
 #endif
@@ -520,6 +518,8 @@ static bool interrupt_bitmap() {
   END_TEST;
 }
 
+// On x86, guests are implemented in Rust, and the `x86_hypervisor_guest` suite tests this.
+#ifndef __x86_64__
 static bool vcpu_enter() {
   BEGIN_TEST;
 
@@ -533,10 +533,7 @@ static bool vcpu_enter() {
   }
   ASSERT_EQ(ZX_OK, guest.status_value(), "Failed to create Guest\n");
 
-  // Map 3 pages at GPA 0x0:
-  //   [0x0000, 0x1000): PML4 (on x86)
-  //   [0x1000, 0x2000): PDP (on x86)
-  //   [0x2000, 0x3000): Guest entry code
+  // Map 3 pages at GPA 0x0, with guest entry code in the third page ([0x2000, 0x3000)).
   constexpr size_t kVmoPages = 3;
   constexpr zx_gpaddr_t kEntryAddr = kPageSize * 2;
   constexpr zx_gpaddr_t kTrapAddr = kPageSize * 3;
@@ -548,25 +545,7 @@ static bool vcpu_enter() {
   status = commit_vmo(vmo);
   ASSERT_EQ(ZX_OK, status, "Failed to commit VMO\n");
 
-#ifdef __x86_64__
-  // Set up a 1 GiB identity mapping in the first two pages for the guest's initial CR3 (0x0).
-  constexpr uint64_t kPml4Entry = kPageSize | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
-  status = vmo->Write(&kPml4Entry, 0, sizeof(kPml4Entry));
-  ASSERT_EQ(ZX_OK, status, "Failed to write PML4 entry\n");
-  constexpr uint64_t kPdpEntry = X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
-  status = vmo->Write(&kPdpEntry, kPageSize, sizeof(kPdpEntry));
-  ASSERT_EQ(ZX_OK, status, "Failed to write PDP entry\n");
-
-  // Guest code at kEntryAddr (0x2000):
-  //   mov $0x1, %eax             (b8 01 00 00 00)
-  //   mov $0x2, %ebx             (bb 02 00 00 00)
-  //   add %ebx, %eax             (01 d8)
-  //   movq $0, (0x3000)          (48 c7 04 25 00 30 00 00 00 00 00 00)
-  static constexpr uint8_t kGuestCode[] = {
-      0xb8, 0x01, 0x00, 0x00, 0x00, 0xbb, 0x02, 0x00, 0x00, 0x00, 0x01, 0xd8,
-      0x48, 0xc7, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  };
-#elif __aarch64__
+#ifdef __aarch64__
   // Guest code at kEntryAddr (0x2000):
   //   mrs x1, CurrentEL          (0xd5384241)
   //   movz x3, #0x30, lsl #16    (0xd2a00603)  // CPACR_EL1.FPEN = 0b11
@@ -614,10 +593,7 @@ static bool vcpu_enter() {
   zx_vcpu_state_t vcpu_state = {};
   ASSERT_EQ(ZX_OK, (*vcpu)->ReadState(vcpu_state).status_value(), "Failed to read Vcpu state\n");
 
-#ifdef __x86_64__
-  EXPECT_EQ(3ul, vcpu_state.rax, "Expected guest rax to be 3\n");
-  EXPECT_EQ(2ul, vcpu_state.rbx, "Expected guest rbx to be 2\n");
-#elif __aarch64__
+#ifdef __aarch64__
   EXPECT_EQ(host_daif_before, __arm_rsr64("daif"), "Expected host DAIF to be preserved\n");
   if (arm64_mmu_features.pan) {
     EXPECT_EQ(host_pan_before, __arm_rsr64("s3_0_c4_c2_3"), "Expected host PAN to be preserved\n");
@@ -647,10 +623,7 @@ static bool vcpu_enter_preemption() {
   }
   ASSERT_EQ(ZX_OK, guest.status_value(), "Failed to create Guest\n");
 
-  // Map 3 pages at GPA 0x0:
-  //   [0x0000, 0x1000): PML4 (on x86)
-  //   [0x1000, 0x2000): PDP (on x86)
-  //   [0x2000, 0x3000): Guest entry code
+  // Map 3 pages at GPA 0x0, with guest entry code in the third page ([0x2000, 0x3000)).
   constexpr size_t kVmoPages = 3;
   constexpr zx_gpaddr_t kEntryAddr = kPageSize * 2;
 
@@ -660,19 +633,7 @@ static bool vcpu_enter_preemption() {
   status = commit_vmo(vmo);
   ASSERT_EQ(ZX_OK, status, "Failed to commit VMO\n");
 
-#ifdef __x86_64__
-  // Set up a 1 GiB identity mapping in the first two pages for the guest's initial CR3 (0x0).
-  constexpr uint64_t kPml4Entry = kPageSize | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
-  status = vmo->Write(&kPml4Entry, 0, sizeof(kPml4Entry));
-  ASSERT_EQ(ZX_OK, status, "Failed to write PML4 entry\n");
-  constexpr uint64_t kPdpEntry = X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
-  status = vmo->Write(&kPdpEntry, kPageSize, sizeof(kPdpEntry));
-  ASSERT_EQ(ZX_OK, status, "Failed to write PDP entry\n");
-
-  // Guest code at kEntryAddr (0x2000):
-  //   jmp .                      (eb fe)
-  static constexpr uint8_t kGuestCode[] = {0xeb, 0xfe};
-#elif __aarch64__
+#ifdef __aarch64__
   // Guest code at kEntryAddr (0x2000):
   //   b .                        (0x14000000)
   static constexpr uint32_t kGuestCode[] = {0x14000000};
@@ -725,6 +686,7 @@ static bool vcpu_enter_preemption() {
 
   END_TEST;
 }
+#endif  // __x86_64__
 
 // Use the function name as the test name
 #define HYPERVISOR_UNITTEST(fname) UNITTEST(#fname, fname)
@@ -743,6 +705,8 @@ HYPERVISOR_UNITTEST(guest_physical_aspace_write_combining)
 HYPERVISOR_UNITTEST(guest_physical_aspace_protect)
 HYPERVISOR_UNITTEST(guest_physical_aspace_query)
 HYPERVISOR_UNITTEST(interrupt_bitmap)
+#ifndef __x86_64__
 HYPERVISOR_UNITTEST(vcpu_enter)
 HYPERVISOR_UNITTEST(vcpu_enter_preemption)
+#endif
 UNITTEST_END_TESTCASE(hypervisor, "hypervisor", "Hypervisor unit tests.")

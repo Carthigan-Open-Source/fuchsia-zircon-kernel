@@ -50,16 +50,26 @@ pub struct VcpuDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"VCPU") }>,
 
+    /// Owned pointer to the underlying C++ `Vcpu` object (not protected by lock).
+    ///
+    /// Declared before `guest_dispatcher` so that it is dropped first, as the `Vcpu` refers to the
+    /// guest until it is destroyed.
+    vcpu: UniquePtr<Vcpu>,
+
     /// The guest this VCPU belongs to. Keeps the guest alive for the VCPU's lifetime.
     guest_dispatcher: RefPtr<GuestDispatcher>,
-
-    /// Owned pointer to the underlying C++ `Vcpu` object (not protected by lock).
-    vcpu: UniquePtr<Vcpu>,
 
     /// Mutex guarding state operations.
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
 }
+
+// Fields are dropped in declaration order, which for a `repr(C)` struct is also offset order, so
+// this checks that `vcpu` is dropped before `guest_dispatcher`.
+zr::static_assert!(
+    core::mem::offset_of!(VcpuDispatcherState, vcpu)
+        < core::mem::offset_of!(VcpuDispatcherState, guest_dispatcher)
+);
 
 impl VcpuDispatcherState {
     /// Initializes the `VcpuDispatcherState`.
@@ -71,8 +81,8 @@ impl VcpuDispatcherState {
         DISPATCHER_VCPU_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
-            guest_dispatcher,
             vcpu,
+            guest_dispatcher,
             lock <- KMutex::init(),
         })
     }
@@ -104,7 +114,10 @@ impl VcpuDispatcher {
         guest_dispatcher: RefPtr<GuestDispatcher>,
         entry: zx_vaddr_t,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        let vcpu = Vcpu::create(guest_dispatcher.guest(), entry)?;
+        // SAFETY: `guest_dispatcher` owns the guest. The `Vcpu` is either owned by a
+        // `VcpuDispatcherState` that also holds `guest_dispatcher` and drops the `Vcpu` first, or
+        // destroyed by `cpp_vcpu_dispatcher_create` before it releases `guest_dispatcher`.
+        let vcpu = unsafe { Vcpu::create(guest_dispatcher.guest(), entry) }?;
 
         // SAFETY: `RefPtr::into_raw` and `UniquePtr::into_raw` transfer ownership of the guest
         // reference and the `Vcpu` to `cpp_vcpu_dispatcher_create`, which adopts them into

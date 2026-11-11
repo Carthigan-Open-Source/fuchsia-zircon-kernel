@@ -24,7 +24,7 @@
 struct VmxInfo;
 
 // Implemented in Rust in arch/x86/hypervisor/vmx_cpu_state.rs; exported from vmx_cpu_state_ffi.rs.
-// TODO(https://fxbug.dev/576430432): Remove these once guest.cc and vcpu.cc are ported to Rust.
+// TODO(https://fxbug.dev/576430432): Remove these once vcpu.cc and vmx_test.cc are ported to Rust.
 extern "C" {
 void rust_vmx_info_init(VmxInfo* info);
 zx_status_t rust_alloc_vmx_state();

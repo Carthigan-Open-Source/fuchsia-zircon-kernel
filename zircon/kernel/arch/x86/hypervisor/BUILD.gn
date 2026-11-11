@@ -9,7 +9,6 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("hypervisor") {
   sources = [
-    "guest.cc",
     "vcpu.cc",
     "vmexit.cc",
     "vmx.S",
@@ -88,6 +87,7 @@ kernel_rust_mod("hypervisor-rs") {
     ":guest-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
     "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",

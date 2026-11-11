@@ -13,8 +13,8 @@ use super::vmx_cpu_state::{
 };
 
 // TODO(https://fxbug.dev/576430432): Remove `rust_vmx_info_init`, `rust_vmx_page_alloc`,
-// `rust_alloc_vmx_state`, `rust_free_vmx_state` and `rust_cr_is_invalid` once guest.cc and vcpu.cc
-// are ported to Rust.
+// `rust_alloc_vmx_state`, `rust_free_vmx_state` and `rust_cr_is_invalid` once vcpu.cc and
+// vmx_test.cc are ported to Rust.
 
 /// FFI entry point for `VmxInfo::VmxInfo`.
 ///
