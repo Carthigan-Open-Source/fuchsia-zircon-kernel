@@ -9,11 +9,10 @@
 use crate::ksync_kernel::{KSpinlock, TrackedSpinlock};
 use core::convert::Infallible;
 use core::ffi::{CStr, c_void};
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use fbl::{
-    Recyclable, RefPtr, UninitRecyclable, UniquePtr, WavlTree, WavlTreeContainable,
-    WavlTreeKeyable, WavlTreeNode,
+    Recyclable, RefPtr, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
 };
 use ksync::{KCell, LockClass};
 use object_constants_rs as object_constants;
@@ -72,6 +71,11 @@ zr::static_assert_size_and_align!(
 zr::unsafe_pinned_drop_ffi!(PortPacketArena, cpp_port_packet_arena_destroy);
 
 impl PortPacketArena {
+    #[inline]
+    fn as_ffi_ptr(&self) -> *mut Self {
+        self._storage.get().cast()
+    }
+
     fn new() -> impl PinInit<Self, Infallible> {
         zr::pin_init_ffi!(cpp_port_packet_arena_init)
     }
@@ -80,7 +84,7 @@ impl PortPacketArena {
         // SAFETY: `self` is a valid initialized `PortPacketArena` and `name` is a valid C string.
         let status = unsafe {
             cpp_port_packet_arena_init_pool(
-                core::ptr::from_ref(self).cast_mut(),
+                self.as_ffi_ptr(),
                 name.as_ptr(),
                 size_of::<PortPacket>(),
                 max_count,
@@ -104,9 +108,7 @@ impl PortPacketArena {
     ) -> Option<NonNull<PortPacket>> {
         // SAFETY: `self` is a valid initialized `PortPacketArena` (synchronized internally by its
         // embedded `Mutex`).
-        let raw = unsafe {
-            cpp_port_packet_arena_alloc(core::ptr::from_ref(self).cast_mut()).cast::<PortPacket>()
-        };
+        let raw = unsafe { cpp_port_packet_arena_alloc(self.as_ffi_ptr()).cast::<PortPacket>() };
         let pkt = NonNull::new(raw)?;
         // SAFETY: `pkt` points to a freshly allocated, uninitialized `PortPacket` slot from the
         // arena, and the caller guarantees `handle` and `allocator` are valid.
@@ -126,10 +128,7 @@ impl PortPacketArena {
         // its embedded `Mutex`.
         unsafe {
             core::ptr::drop_in_place(port_packet.as_ptr());
-            cpp_port_packet_arena_free(
-                core::ptr::from_ref(self).cast_mut(),
-                port_packet.as_ptr().cast(),
-            );
+            cpp_port_packet_arena_free(self.as_ffi_ptr(), port_packet.as_ptr().cast());
         }
     }
 }
@@ -225,6 +224,10 @@ impl BlockingPortAllocator {
 pub struct Trap {
     #[wavl_node]
     wavl_node: WavlTreeNode<Trap>,
+    // Safety invariant: Holds the non-null root `SharedReadWrite` allocation pointer of this
+    // pinned `Trap` instance; for any `Trap` inserted in a `TrapMap`, the allocation remains live
+    // with no `&mut Trap` aliases until that `TrapMap` is dropped.
+    self_ptr: NonNull<Trap>,
     kind: u32,
     addr: zx_gpaddr_t,
     len: usize,
@@ -266,43 +269,21 @@ unsafe impl Recyclable for Trap {
             let _ = kalloc::Box::from_non_null(ptr);
         }
     }
-
-    fn allocate(value: Self) -> Result<NonNull<Self>, kalloc::AllocError> {
-        let boxed = kalloc::Box::try_new(value)?;
-        let raw = kalloc::Box::into_raw(boxed);
-        // SAFETY: `Box::into_raw` returns a valid, non-null pointer.
-        unsafe { Ok(NonNull::new_unchecked(raw)) }
-    }
-}
-
-unsafe impl UninitRecyclable for Trap {
-    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
-        // SAFETY: `ptr` was allocated by `allocate_uninit` (`kalloc::Box`).
-        unsafe {
-            let _ = kalloc::Box::from_non_null(ptr);
-        }
-    }
-
-    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, kalloc::AllocError> {
-        let boxed = kalloc::Box::try_new_uninit()?;
-        let raw = kalloc::Box::into_raw(boxed);
-        // SAFETY: `Box::into_raw` returns a valid, non-null pointer.
-        unsafe { Ok(NonNull::new_unchecked(raw)) }
-    }
 }
 
 #[allow(clippy::len_without_is_empty)]
 impl Trap {
     /// Creates an in-place pinned initializer for `Trap`.
-    pub fn new(
+    fn new(
         kind: u32,
         addr: zx_gpaddr_t,
         len: usize,
         port: Option<RefPtr<PortDispatcher>>,
         key: u64,
     ) -> impl PinInit<Self, Infallible> {
-        pin_init!(Self {
+        pin_init!(&this in Self {
             wavl_node: WavlTreeNode::new(),
+            self_ptr: this,
             kind,
             addr,
             len,
@@ -313,8 +294,15 @@ impl Trap {
     }
 
     /// Initializes the trap's port allocator.
-    pub fn init(&self) -> Result<(), Status> {
+    fn init(&self) -> Result<(), Status> {
         self.port_allocator.init()
+    }
+
+    /// Returns the root heap allocation pointer for `self` without narrowing provenance through a
+    /// shared reference.
+    #[inline]
+    pub(super) fn as_mut_ptr(&self) -> *mut Self {
+        self.self_ptr.as_ptr()
     }
 
     /// Queues `packet` on the trap's port, optionally invalidating `invalidator` first.
@@ -422,13 +410,15 @@ pub struct TrapMap {
 }
 
 static_assert!(offset_of!(TrapMap, lock) == 0);
-static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<TrackedSpinlock>());
+static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<TrackedSpinlock>().next_multiple_of(8));
 #[cfg(target_arch = "x86_64")]
-static_assert!(offset_of!(TrapMap, io_traps) == size_of::<TrackedSpinlock>() + 24);
+static_assert!(
+    offset_of!(TrapMap, io_traps) == size_of::<TrackedSpinlock>().next_multiple_of(8) + 24
+);
 #[cfg(target_arch = "x86_64")]
-static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>() + 48);
+static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + 48);
 #[cfg(not(target_arch = "x86_64"))]
-static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>() + 24);
+static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + 24);
 static_assert!(align_of::<TrapMap>() == 8);
 
 impl TrapMap {
@@ -458,13 +448,15 @@ impl TrapMap {
 
         let uninit = kalloc::Box::<Trap>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
         let ptr = kalloc::Box::into_raw(uninit).cast::<Trap>();
-        // SAFETY: `ptr` is a valid, uninitialized, properly aligned heap allocation for `Trap`
-        // that remains pinned until `UniquePtr` drops it in place via `Recyclable::recycle`, and
-        // `UniquePtr::from_raw` adopts ownership of the initialized allocation.
-        let range = unsafe {
-            let _ = Trap::new(kind, addr, len, port, key).__pinned_init(ptr);
-            UniquePtr::from_raw(ptr)
-        };
+        // SAFETY: `ptr` is the non-null, aligned, exclusively writable root heap allocation
+        // pointer from `kalloc::Box::into_raw`, which remains pinned until dropped in place via
+        // `Trap::recycle` (avoiding `kalloc::Box::try_pin_init`'s intermediate `DerefMut` reborrow
+        // so `self_ptr` and `UniquePtr` share identical root allocation provenance).
+        let Ok(()) = unsafe { Trap::new(kind, addr, len, port, key).__pinned_init(ptr) };
+        // SAFETY: `ptr` was just fully initialized above, is uniquely owned, and was allocated via
+        // `kalloc::Box` matching `Trap::recycle` (`UniquePtr::deref_mut` is never called on
+        // `range` or by `WavlTree`).
+        let range = unsafe { UniquePtr::from_raw(ptr) };
         range.init()?;
 
         ksync::lock!(let mut guard = self.lock.lock());
@@ -491,24 +483,31 @@ impl TrapMap {
 
     /// Finds the trap containing `addr` for the given `kind`.
     pub fn find_trap(&self, kind: u32, addr: zx_gpaddr_t) -> Result<&Trap, Status> {
-        let traps = self.tree_of(kind).ok_or(Status::INVALID_ARGS)?;
+        let Some(traps) = self.tree_of(kind) else {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        };
 
-        let found = {
+        let found_ptr = {
             ksync::lock!(let mut guard = self.lock.lock());
-            // SAFETY: `guard` holds `self.lock`, which guards `traps`, and we hold exclusive
-            // mutable access to its lock token.
-            let traps = unsafe { traps.get_mut(guard.as_mut().token_mut()) };
+            // SAFETY: `guard` holds `self.lock`, which guards `traps` (`WavlTree::upper_bound`
+            // takes `&mut self`).
+            let traps = unsafe { traps.get_mut(guard.token_mut()) };
             let mut iter = traps.upper_bound(&addr);
             iter.move_prev();
             let Some(trap) = iter.get() else {
                 core::hint::cold_path();
                 return Err(Status::NOT_FOUND);
             };
-            // SAFETY: Traps are never removed from `TrapMap` until `TrapMap` itself is dropped,
-            // and `Trap` is never mutated through `&mut Trap` after insertion into the tree, so
-            // extending the shared reference lifetime to `&self` is sound.
-            unsafe { &*core::ptr::from_ref(trap) }
+            trap.self_ptr
         };
+        // SAFETY: By `Trap::self_ptr`'s safety invariant, `found_ptr` is the pinned root heap
+        // allocation pointer created in `Trap::new` (not derived from the lock-guarded `&mut
+        // TrapTree` reference, which has already been dropped). Traps are never removed from
+        // `TrapMap` until `TrapMap` itself is dropped, and `WavlTree` only mutates the intrusive
+        // `wavl_node` (which has interior mutability via `UnsafeCell`), so forming `&Trap` with
+        // the lifetime of `&self` is sound.
+        let found = unsafe { found_ptr.as_ref() };
         if !found.contains(addr) {
             core::hint::cold_path();
             return Err(Status::NOT_FOUND);
@@ -531,7 +530,7 @@ impl TrapMap {
 #[unittest::suite(name = "trap_map_rust")]
 mod tests {
     use pin_init::stack_pin_init;
-    use unittest::{expect_err, expect_ok};
+    use unittest::{expect_eq, expect_err, expect_ok, unwrap_ok};
 
     /// Verifies that `TrapMap::insert_trap` rejects intersecting ranges.
     #[test]
@@ -597,5 +596,42 @@ mod tests {
             trap_map.insert_trap(ZX_GUEST_TRAP_IO, 0, u32::MAX as usize, None, 0),
             Status::OUT_OF_RANGE
         );
+    }
+
+    /// Verifies `TrapMap::find_trap` range hits and misses across trap kinds.
+    #[test]
+    fn trap_map_find_trap() {
+        stack_pin_init!(let trap_map = TrapMap::new());
+        expect_ok!(trap_map.insert_trap(ZX_GUEST_TRAP_MEM, 0x1000, 0x1000, None, 11));
+        expect_ok!(trap_map.insert_trap(ZX_GUEST_TRAP_BELL, 0x3000, 0x1000, None, 22));
+
+        // Misses below first trap, in gap, past end, and invalid kind.
+        expect_err!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x0fff), Status::NOT_FOUND);
+        expect_err!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x2000), Status::NOT_FOUND);
+        expect_err!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x4000), Status::NOT_FOUND);
+        expect_err!(trap_map.find_trap(u32::MAX, 0x1000), Status::INVALID_ARGS);
+
+        // Hits at start, interior, and last byte (MEM and BELL share `mem_traps`).
+        let trap1 = unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x1000));
+        expect_eq!(trap1.kind(), ZX_GUEST_TRAP_MEM);
+        expect_eq!(trap1.key(), 11);
+        expect_eq!(unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x1800)).key(), 11);
+        expect_eq!(unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x1fff)).key(), 11);
+
+        let trap2 = unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_BELL, 0x3000));
+        expect_eq!(trap2.kind(), ZX_GUEST_TRAP_BELL);
+        expect_eq!(trap2.key(), 22);
+        expect_eq!(unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_MEM, 0x3fff)).key(), 22);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            expect_ok!(trap_map.insert_trap(ZX_GUEST_TRAP_IO, 0x3f8, 8, None, 33));
+            expect_err!(trap_map.find_trap(ZX_GUEST_TRAP_IO, 0x3f7), Status::NOT_FOUND);
+            expect_err!(trap_map.find_trap(ZX_GUEST_TRAP_IO, 0x400), Status::NOT_FOUND);
+            let io_trap = unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_IO, 0x3f8));
+            expect_eq!(io_trap.kind(), ZX_GUEST_TRAP_IO);
+            expect_eq!(io_trap.key(), 33);
+            expect_eq!(unwrap_ok!(trap_map.find_trap(ZX_GUEST_TRAP_IO, 0x3ff)).key(), 33);
+        }
     }
 }

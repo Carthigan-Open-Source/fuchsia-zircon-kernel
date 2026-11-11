@@ -6,8 +6,10 @@
 
 //! Pages of physical memory used by the hypervisor.
 
-use core::mem::{align_of, offset_of, size_of};
-use core::ptr;
+use core::mem::{align_of, size_of};
+use core::ops::{Deref, DerefMut};
+use core::ptr::{self, NonNull};
+use pin_init::Init;
 use zr::static_assert;
 use zx_status::Status;
 
@@ -18,32 +20,24 @@ use crate::vm::{physmap, pmm};
 
 /// A wired page of physical memory, which is freed when dropped.
 ///
-/// This mirrors the layout of the C++ `hypervisor::Page` in `<hypervisor/page.h>`, so that
-/// layout-compatible Rust and C++ objects can embed it.
+/// The C++ `hypervisor::Page` in `<hypervisor/page.h>` is a facade over this type.
+#[derive(Debug)]
 #[repr(C)]
 pub struct Page {
     /// The allocated page, or `None` if no page has been allocated.
-    ///
-    /// # Safety invariant
-    ///
-    /// If `Some`, the page was allocated from the PMM without allowing loaned pages, is in the
-    /// WIRED state, and is exclusively owned by this `Page`.
+    // Safety invariant: If `Some`, the page was allocated from the PMM without allowing loaned
+    // pages, is in the WIRED state, is not in any page queue, and is exclusively owned by this
+    // `Page`.
     page: Option<VmPagePtr>,
     /// The physical address of `page`, or 0 if no page has been allocated.
-    ///
-    /// # Safety invariant
-    ///
-    /// `pa` is `PAddr(0)` if and only if `page` is `None`. When `page` is `Some(p)`, `pa` is
-    /// `p`'s non-zero, `page::SIZE`-aligned physical address mapped in the kernel physmap.
+    // Safety invariant: `pa` is `PAddr(0)` if and only if `page` is `None`. When `page` is
+    // `Some(p)`, `pa` is `p`'s non-zero, `page::SIZE`-aligned physical address mapped in the
+    // kernel physmap.
     pa: PAddr,
 }
 
-static_assert!(offset_of!(Page, page) == 0);
-static_assert!(offset_of!(Page, pa) == 8);
 static_assert!(size_of::<Page>() == 16);
 static_assert!(align_of::<Page>() == 8);
-// `None` is represented as a null pointer, matching a null C++ `vm_page*`.
-static_assert!(size_of::<Option<VmPagePtr>>() == size_of::<usize>());
 
 // SAFETY: `Page` uniquely owns its page, so it may be dropped (freeing the page) on any thread.
 unsafe impl Send for Page {}
@@ -59,10 +53,23 @@ impl Page {
     }
 
     /// Allocates a wired page, and fills it with `fill`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is already allocated (`self.is_allocated()`) or if `pmm::alloc_page`
+    /// returns physical address 0, preventing a wired PMM page leak on double allocation.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, `self.is_allocated()` is `true` and the `page::SIZE` bytes at
+    /// `self.virtual_address()` are initialized to `fill` and exclusively owned by `self`.
     pub fn alloc(&mut self, fill: u8) -> Result<(), Status> {
         // Allocating again would leak the previously allocated page.
-        debug_assert!(!self.is_allocated());
+        assert!(!self.is_allocated());
         let (page, pa) = pmm::alloc_page(0)?;
+        // `pa == 0` is the unallocated sentinel for `is_allocated`; enforce the non-zero `pa`
+        // safety invariant across architectures where `pmm::alloc_page` does not guarantee it.
+        assert!(pa.0 != 0);
         self.page = Some(page);
         self.pa = pa;
 
@@ -118,20 +125,149 @@ impl Default for Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        if let Some(page) = self.page {
-            // SAFETY: `page` was allocated from the PMM by `alloc` without allowing loaned pages,
-            // `self` exclusively owns it, and as a wired page it is not in any page queue.
+        if let Some(page) = self.page.take() {
+            // SAFETY: By `self.page`'s safety invariant, `page` was allocated from the PMM without
+            // allowing loaned pages, is not in any page queue, and `self.page.take()` transfers
+            // exclusive ownership to `pmm::free_page`.
             unsafe { pmm::free_page(page) };
         }
     }
 }
 
-/// Unit tests for `Page`.
+/// Owns a wired physical page containing an in-place initialized value of type `T`.
+#[derive(Debug)]
+#[repr(C)]
+pub struct PagePtr<T> {
+    page: Page,
+    // Safety invariant: If `Some(ptr)`, `self.page` is allocated and `ptr` points to a valid,
+    // properly aligned, initialized `T` exclusively owned by `self` at the start of `self.page`'s
+    // physmap mapping.
+    ptr: Option<NonNull<T>>,
+}
+
+static_assert!(size_of::<PagePtr<u8>>() == 24);
+static_assert!(align_of::<PagePtr<u8>>() == 8);
+
+// SAFETY: `PagePtr<T>` exclusively owns the backing page and `T` instance.
+unsafe impl<T: Send> Send for PagePtr<T> {}
+// SAFETY: Shared references to `PagePtr<T>` only permit shared access (`&T` via `Deref`, or
+// `*const T` via `PagePtr::as_ptr`), which is sound because `T: Sync`. Exclusive access (`&mut T`
+// via `DerefMut` or `*mut T` via `PagePtr::as_mut_ptr`) requires an exclusive `&mut self`.
+unsafe impl<T: Sync> Sync for PagePtr<T> {}
+
+impl<T> Default for PagePtr<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PagePtr<T> {
+    /// Creates an unallocated `PagePtr<T>`.
+    pub const fn new() -> Self {
+        Self { page: Page::new(), ptr: None }
+    }
+
+    /// Allocates a zero-filled wired page and initializes `T` in place via `init`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is already allocated (`self.ptr.is_some()`), preventing a live `T` from
+    /// being overwritten without dropping.
+    pub fn alloc_init(&mut self, init: impl Init<T>) -> Result<(), Status> {
+        const {
+            assert!(size_of::<T>() <= page::SIZE);
+            assert!(align_of::<T>() <= page::SIZE);
+        }
+        assert!(self.ptr.is_none());
+        self.page.alloc(0)?;
+
+        let raw = self.page.virtual_address::<T>();
+        let ptr = NonNull::new(raw).expect("physmap virtual address must be non-null");
+        // SAFETY: By the safety-usable invariants of `Page::alloc` and `Page::virtual_address`,
+        // `self.page.is_allocated()` is `true` after `self.page.alloc(0)` returns `Ok(())`, and
+        // `ptr.as_ptr()` is the non-null, `page::SIZE`-aligned (`align_of::<T>() <= page::SIZE`)
+        // physmap address of `page::SIZE` (`size_of::<T>() <= page::SIZE`) zero-initialized
+        // writable bytes exclusively owned by `self.page` for the duration of `__init`.
+        let Ok(()) = unsafe { init.__init(ptr.as_ptr()) };
+        self.ptr = Some(ptr);
+        Ok(())
+    }
+
+    /// Allocates a zero-filled wired page containing a zero-initialized `T`.
+    pub fn alloc(&mut self) -> Result<(), Status>
+    where
+        T: pin_init::Zeroable,
+    {
+        self.alloc_init(pin_init::init_zeroed())
+    }
+
+    /// Returns the physical address of the backing page.
+    #[inline]
+    pub fn physical_address(&self) -> PAddr {
+        self.page.physical_address()
+    }
+
+    /// Returns a const raw pointer to the contained `T`, or null if unallocated.
+    #[inline]
+    pub fn as_ptr(this: &Self) -> *const T {
+        this.ptr.map_or(ptr::null(), |p| p.as_ptr().cast_const())
+    }
+
+    /// Returns a mutable raw pointer to the contained `T`, or null if unallocated.
+    #[inline]
+    pub fn as_mut_ptr(this: &mut Self) -> *mut T {
+        this.ptr.map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+}
+
+impl<T> Deref for PagePtr<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: By `self.ptr`'s safety invariant, `ptr` is aligned and points to an initialized
+        // `T` exclusively owned by `self` in `self.page`, so shared borrow `&self` guarantees no
+        // mutable aliases exist for the returned reference's lifetime.
+        unsafe { self.ptr.expect("PagePtr::deref called before alloc").as_ref() }
+    }
+}
+
+impl<T> DerefMut for PagePtr<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: By `self.ptr`'s safety invariant, `ptr` is aligned and points to an initialized
+        // `T` exclusively owned by `self` in `self.page`, and `&mut self` guarantees exclusive
+        // access for the returned reference's lifetime.
+        unsafe { self.ptr.expect("PagePtr::deref_mut called before alloc").as_mut() }
+    }
+}
+
+impl<T> Drop for PagePtr<T> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.ptr.take() {
+            // SAFETY: By `self.ptr`'s safety invariant, `ptr` is aligned and points to an
+            // initialized `T` exclusively owned by `self`, and `self.page` is dropped only after
+            // `Drop::drop` returns.
+            unsafe {
+                ptr::drop_in_place(ptr.as_ptr());
+            }
+        }
+    }
+}
+
+/// Unit tests for `Page` and `PagePtr`.
 #[cfg(ktest)]
 #[unittest::suite(name = "hypervisor_page")]
 mod tests {
-    use super::Page;
-    use unittest::{assert_ok, expect_false, expect_ne, expect_true};
+    use super::{Page, PagePtr};
+    use unittest::{assert_ok, expect_eq, expect_false, expect_ne, expect_true};
+
+    #[repr(C)]
+    #[derive(pin_init::Zeroable)]
+    struct TestStruct {
+        a: u64,
+        b: u64,
+    }
 
     /// Verifies that a `Page` is only allocated after `alloc`, which fills it.
     #[test]
@@ -149,5 +285,26 @@ mod tests {
         let bytes =
             unsafe { core::slice::from_raw_parts(page.virtual_address::<u8>(), page::SIZE) };
         expect_true!(bytes.iter().all(|&b| b == FILL));
+    }
+
+    /// Verifies that `PagePtr::alloc` and `PagePtr::alloc_init` initialize `T` in place.
+    #[test]
+    fn page_ptr_alloc() {
+        let mut ptr = PagePtr::<TestStruct>::new();
+        expect_true!(PagePtr::as_ptr(&ptr).is_null());
+        assert_ok!(ptr.alloc());
+        expect_false!(PagePtr::as_ptr(&ptr).is_null());
+        expect_false!(PagePtr::as_mut_ptr(&mut ptr).is_null());
+        expect_eq!(ptr.a, 0);
+        expect_eq!(ptr.b, 0);
+        ptr.a = 42;
+        ptr.b = 99;
+        expect_eq!(ptr.a, 42);
+        expect_eq!(ptr.b, 99);
+
+        let mut init_ptr = PagePtr::<TestStruct>::new();
+        assert_ok!(init_ptr.alloc_init(pin_init::init!(TestStruct { a: 123, b: 456 })));
+        expect_eq!(init_ptr.a, 123);
+        expect_eq!(init_ptr.b, 456);
     }
 }

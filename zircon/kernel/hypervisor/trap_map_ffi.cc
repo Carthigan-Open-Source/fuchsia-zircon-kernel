@@ -10,7 +10,6 @@
 #include <new>
 
 #include <fbl/arena.h>
-#include <hypervisor/state_invalidator.h>
 #include <hypervisor/trap_map.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
@@ -37,11 +36,6 @@ zx_status_t rust_trap_map_insert_trap(hypervisor::TrapMap* trap_map, uint32_t ki
                                       uint64_t key);
 zx_status_t rust_trap_map_find_trap(const hypervisor::TrapMap* trap_map, uint32_t kind,
                                     zx_gpaddr_t addr, hypervisor::Trap** out);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_state_invalidator_invalidate(hypervisor::StateInvalidator* invalidator) {
-  invalidator->Invalidate();
-}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_port_packet_arena_init(
@@ -76,30 +70,22 @@ FFI_ALWAYS_INLINE void cpp_port_packet_arena_free(hypervisor::PortPacketArena* a
 
 namespace hypervisor {
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx::result<> Trap::Queue(const zx_port_packet_t& packet,
-                                           StateInvalidator* invalidator) const {
+zx::result<> Trap::Queue(const zx_port_packet_t& packet, StateInvalidator* invalidator) const {
   return zx::make_result(rust_trap_queue(this, &packet, invalidator));
 }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool Trap::HasPort() const { return rust_trap_has_port(this); }
+bool Trap::HasPort() const { return rust_trap_has_port(this); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint32_t Trap::kind() const { return rust_trap_kind(this); }
+uint32_t Trap::kind() const { return rust_trap_kind(this); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint64_t Trap::key() const { return rust_trap_key(this); }
+uint64_t Trap::key() const { return rust_trap_key(this); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE TrapMap::TrapMap() { rust_trap_map_new(this); }
+TrapMap::TrapMap() { rust_trap_map_new(this); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE TrapMap::~TrapMap() { rust_trap_map_destroy(this); }
+TrapMap::~TrapMap() { rust_trap_map_destroy(this); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx::result<> TrapMap::InsertTrap(uint32_t kind, zx_gpaddr_t addr, size_t len,
-                                                   fbl::RefPtr<PortDispatcher> port, uint64_t key) {
+zx::result<> TrapMap::InsertTrap(uint32_t kind, zx_gpaddr_t addr, size_t len,
+                                 fbl::RefPtr<PortDispatcher> port, uint64_t key) {
   return zx::make_result(
       rust_trap_map_insert_trap(this, kind, addr, len, fbl::ExportToRawPtr(&port), key));
 }

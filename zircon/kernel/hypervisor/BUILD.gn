@@ -13,6 +13,7 @@ source_set("hypervisor") {
 
   sources = [
     "guest_ffi.cc",
+    "state_invalidator_ffi.cc",
     "trap_map_ffi.cc",
     "vcpu_ffi.cc",
   ]
@@ -21,10 +22,7 @@ source_set("hypervisor") {
     "//zircon/kernel/arch/$zircon_cpu/hypervisor",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/object-constants",
-    "//zircon/kernel/lib/page",
-    "//zircon/system/ulib/bitmap",
   ]
 }
 
@@ -34,10 +32,13 @@ kernel_rust_mod("hypervisor-rs") {
     "aspace_ffi.rs",
     "cpu.rs",
     "cpu_ffi.rs",
+    "interrupt_tracker.rs",
+    "interrupt_tracker_ffi.rs",
     "ktrace.rs",
     "ktrace_ffi.rs",
     "mod.rs",
     "page.rs",
+    "page_ffi.rs",
     "state_invalidator.rs",
     "state_invalidator_ffi.rs",
     "trap_map.rs",
@@ -53,6 +54,7 @@ kernel_rust_mod("hypervisor-rs") {
     "//zircon/kernel/lib/object-constants:object-constants-rs",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/range_check:range_check_rs",
+    "//zircon/system/ulib/bitmap/rust:bitmap",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
@@ -64,15 +66,14 @@ library_headers("headers") {
     # <hypervisor/trap_map.h> has #include <object/port_dispatcher.h>.
     "//zircon/kernel/object:headers",
 
-    # <hypervisor/id_allocator.h> has #include <bitmap/raw-bitmap.h>.
-    "//zircon/system/ulib/bitmap:headers",
-
     # <hypervisor/aspace.h> has #include <vm/vm_aspace.h>.
     "//zircon/kernel/vm:headers",
-
-    # <hypervisor/page.h> has #include <lib/page/size.h>
-    "//zircon/kernel/lib/page:headers",
   ]
+  if (zircon_cpu == "arm64") {
+    # <arch/arm64/include/arch/hypervisor.h> includes <lib/id_allocator.h> and
+    # embeds bitmap::RawBitmapGeneric (`lr_tracker_`).
+    public_deps += [ "//zircon/system/ulib/bitmap" ]
+  }
 }
 
 source_set("tests") {
@@ -80,6 +81,7 @@ source_set("tests") {
   sources = [ "hypervisor_unittest.cc" ]
   deps = [
     ":hypervisor",
+    "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/unittest",
   ]
 }

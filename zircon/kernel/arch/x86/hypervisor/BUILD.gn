@@ -52,32 +52,24 @@ kernel_bindgen_crate("guest-bindings") {
     "hypervisor::Page",
     "hypervisor::GuestPhysicalAspace",
     "hypervisor::TrapMap",
-    "vm_page",
   ]
   opaque_types = [
     "VpidAllocator",
+    "hypervisor::Page",
     "hypervisor::GuestPhysicalAspace",
     "hypervisor::TrapMap",
-    "vm_page",
   ]
 
   # bindgen still emits nested types of allowlisted opaque classes.
-  type_blocklist = [
-    "hypervisor::TrapMap_LockType",
-    "vm_page_.*",
-  ]
+  type_blocklist = [ "hypervisor::TrapMap_LockType" ]
   function_blocklist = [ ".*" ]
   var_allowlist = [
     "Guest_kMaxGuestVcpus",
     "X86_MSR_IA32_VMX_CR[04]_FIXED[01]",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::zx_paddr_t;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_rust_mod("hypervisor-rs") {

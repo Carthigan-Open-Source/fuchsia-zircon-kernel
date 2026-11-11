@@ -195,9 +195,6 @@ static_assert!(align_of::<VmxPage>() == align_of::<bindings::VmxPage>());
 static_assert!(offset_of!(bindings::VmxPage, _base) == 0);
 static_assert!(size_of::<Page>() == size_of::<bindings::hypervisor_Page>());
 static_assert!(align_of::<Page>() == align_of::<bindings::hypervisor_Page>());
-// The offsets that `Page` asserts for its fields.
-static_assert!(offset_of!(bindings::hypervisor_Page, page_) == 0);
-static_assert!(offset_of!(bindings::hypervisor_Page, pa_) == 8);
 
 impl VmxPage {
     /// Allocates a page suitable for VMX, and fills it with `fill`.

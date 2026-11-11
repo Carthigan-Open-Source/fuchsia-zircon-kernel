@@ -119,7 +119,7 @@ pub extern "C" fn rust_trap_map_find_trap(
 ) -> zx_status_t {
     match trap_map.find_trap(kind, addr) {
         Ok(trap) => {
-            *out = core::ptr::from_ref(trap).cast_mut();
+            *out = trap.as_mut_ptr();
             ZX_OK
         }
         Err(status) => status.into_raw(),

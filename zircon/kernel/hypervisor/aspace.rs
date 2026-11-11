@@ -127,7 +127,7 @@ impl GuestPhysicalAspace {
     /// Maps the physical interrupt controller range `[host_paddr, host_paddr + len)` at
     /// `guest_paddr` in the guest physical address space.
     pub fn map_interrupt_controller(
-        &mut self,
+        &self,
         guest_paddr: zx_gpaddr_t,
         host_paddr: PAddr,
         len: usize,
@@ -163,7 +163,7 @@ impl GuestPhysicalAspace {
 
     /// Unmaps `[guest_paddr, guest_paddr + len)` from the deepest containing VMAR in the guest
     /// physical address space.
-    pub fn unmap_range(&mut self, guest_paddr: zx_gpaddr_t, len: usize) -> Result<(), Status> {
+    pub fn unmap_range(&self, guest_paddr: zx_gpaddr_t, len: usize) -> Result<(), Status> {
         // Walk from the root down through any child VMARs for this range so we can do an unmap.
         let mut vmar = self.root_vmar();
         while let Some(next) = vmar.find_region(VAddr(guest_paddr)) {
@@ -177,7 +177,7 @@ impl GuestPhysicalAspace {
     }
 
     /// Resolves a guest physical page fault at `guest_paddr`.
-    pub fn page_fault(&mut self, guest_paddr: zx_gpaddr_t) -> Result<(), Status> {
+    pub fn page_fault(&self, guest_paddr: zx_gpaddr_t) -> Result<(), Status> {
         pin_init::stack_pin_init!(let page_request = MultiPageRequest::new());
 
         let guest_paddr = page::round_down(guest_paddr);
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_unmap_range() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
 
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_unmap_range_outside_of_mapping() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
 
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_unmap_range_multiple_mappings() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
 
         let vmo1 = create_vmo(page::SIZE * 2).expect("Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo1, 0, MMU_FLAGS));
@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_unmap_range_sub_region() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         let root_vmar = gpa.root_vmar();
         // To test partial unmapping within sub-VMAR:
         // Sub-VMAR from [0, page::SIZE * 2).
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_page_fault() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo.clone(), 0, MMU_FLAGS));
         expect_ok!(create_mapping(
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn guest_physical_aspace_map_interrupt_controller() {
         // Setup.
-        let mut gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
         let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
 
