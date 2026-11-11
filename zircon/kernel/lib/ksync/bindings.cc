@@ -15,6 +15,7 @@
 #include <kernel/lock_validation_guard.h>
 #include <kernel/mutex.h>
 #include <kernel/spinlock.h>
+#include <ktl/utility.h>
 
 #ifdef WITH_LOCK_DEP
 constexpr bool kWithLockDep = true;
@@ -86,9 +87,29 @@ FFI_ALWAYS_INLINE void cpp_lock_dep_acquire(void* lock, const void* class_id, vo
         ZX_DEBUG_ASSERT(!assert_nestable ||
                         lockdep::ValidatorLockClassState::IsNestable(entry->id()));
         if (!lockdep::ValidatorLockClassState::IsTrackingDisabled(entry->id())) {
+          // `cpp_lock_dep_acquire` and `cpp_lock_dep_release` select `ThreadLockState` (`percpu`
+          // vs `Thread`) from `flags`, whereas `cpp_lock_dep_move` (`AcquiredLockEntry::Replace`)
+          // reads `ValidatorLockClassState::Get(id_)->flags()`. Enforce agreement on IRQ safety so
+          // moves always operate on the same intrusive `acquired_locks_` list.
+          ZX_ASSERT(lockdep::ValidatorLockClassState::IsIrqSafe(entry->id()) ==
+                    ((flags & lockdep::LockFlagsIrqSafe) != 0));
           lockdep::ThreadLockState::Get(flags)->Acquire(entry);
         }
       }
+    }
+  }
+#endif
+}
+
+FFI_ALWAYS_INLINE void cpp_lock_dep_move(void* src_entry_storage, void* dst_entry_storage) {
+#if WITH_LOCK_DEP
+  if constexpr (lockdep::kLockValidationEnabled) {
+    if (src_entry_storage != nullptr && dst_entry_storage != nullptr &&
+        src_entry_storage != dst_entry_storage) {
+      LockValidationGuard guard;
+      auto* src = static_cast<lockdep::AcquiredLockEntry*>(src_entry_storage);
+      new (dst_entry_storage) lockdep::AcquiredLockEntry(ktl::move(*src));
+      src->~AcquiredLockEntry();
     }
   }
 #endif

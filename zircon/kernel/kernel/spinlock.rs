@@ -20,8 +20,8 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::AtomicU32;
 use ksync::{
-    ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawAssertHeldLock, RawLock,
-    RawUntrackedIrqLock, RawUntrackedLock, SourceTag, TryLockPolicy,
+    AdoptableLockPolicy, ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked,
+    RawAssertHeldLock, RawLock, RawUntrackedIrqLock, RawUntrackedLock, SourceTag, TryLockPolicy,
     impl_lockdep_tracked_lock_policy,
 };
 use pin_init::{PinInit, pin_init_from_closure};
@@ -482,6 +482,12 @@ unsafe impl LockPolicy<SpinLock> for NoIrqSavePolicy {
 // SAFETY: `NoIrqSavePolicy` enforces exclusive mutual exclusion on `SpinLock`.
 unsafe impl ExclusiveLockPolicy<SpinLock> for NoIrqSavePolicy {}
 
+// SAFETY: `NoIrqSavePolicy` requires interrupts to remain disabled externally across the entire
+// critical section and neither saves nor restores CPU interrupt state on release, so relocating
+// its `GuardState` (`()`) and releasing multiple `NoIrqSavePolicy` spinlocks out of LIFO order
+// preserves interrupt-disabled invariants on the holding CPU.
+unsafe impl AdoptableLockPolicy<SpinLock> for NoIrqSavePolicy {}
+
 /// Saved interrupt state and source tag for a held [`TrackedMonitoredSpinlock`].
 #[derive(Copy, Clone, Default)]
 pub struct MonitoredSpinlockGuardState {
@@ -592,6 +598,11 @@ unsafe impl LockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {
 
 // SAFETY: `NoIrqSavePolicy` enforces exclusive mutual exclusion on `MonitoredSpinLock`.
 unsafe impl ExclusiveLockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {}
+
+// SAFETY: `NoIrqSavePolicy` requires interrupts to remain disabled externally across the entire
+// critical section and neither saves nor restores CPU interrupt state on release, and its
+// `GuardState` (`SourceTag`) is relocated by value via `core::mem::take`.
+unsafe impl AdoptableLockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {}
 
 // SAFETY: `MonitoredSpinLock::try_acquire` and `MonitoredSpinLock::release` establish exclusive
 // mutual exclusion on `MonitoredSpinLock` when `try_acquire` returns `Acquired` and interrupts are

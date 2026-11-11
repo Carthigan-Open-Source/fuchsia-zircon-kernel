@@ -26,8 +26,9 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use ksync::{
-    ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawAssertHeldLock, RawLock,
-    RawUntrackedLock, RawUntrackedStatefulLock, impl_lockdep_tracked_lock_policy,
+    AdoptableLockPolicy, ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked,
+    RawAssertHeldLock, RawLock, RawUntrackedLock, RawUntrackedStatefulLock,
+    impl_lockdep_tracked_lock_policy,
 };
 use mutex_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
@@ -1721,6 +1722,11 @@ unsafe impl LockPolicy<Mutex> for Mutex {
 // SAFETY: `Mutex::acquire` and `Mutex::release` enforce exclusive mutual exclusion on `Mutex`.
 unsafe impl ExclusiveLockPolicy<Mutex> for Mutex {}
 
+// SAFETY: `Mutex` has `GuardState = ()` and carries no stack-LIFO CPU or interrupt state, so
+// relocating acquisitions and releasing held mutexes in non-LIFO order on the acquiring thread
+// preserves all synchronization invariants.
+unsafe impl AdoptableLockPolicy<Mutex> for Mutex {}
+
 /// Lock policy for acquiring and releasing a `Mutex`, spinning for at most the given monotonic
 /// duration (in nanoseconds) before falling back to blocking.
 ///
@@ -1778,6 +1784,10 @@ unsafe impl LockPolicy<Mutex> for MutexSpinMaxDurationPolicy {
 
 // SAFETY: `Mutex::acquire` and `Mutex::release` enforce exclusive mutual exclusion on `Mutex`.
 unsafe impl ExclusiveLockPolicy<Mutex> for MutexSpinMaxDurationPolicy {}
+
+// SAFETY: `GuardState` stores only the `zx_duration_mono_t` spin timeout (relocated by value via
+// `core::mem::take`) and carries no stack-LIFO CPU or interrupt state.
+unsafe impl AdoptableLockPolicy<Mutex> for MutexSpinMaxDurationPolicy {}
 
 // Restricted to `TrackedMutex`, so that `TrackedCriticalMutex` cannot be acquired as a plain
 // `Mutex`.
@@ -1884,6 +1894,12 @@ unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
 // on the `Mutex`.
 unsafe impl ExclusiveLockPolicy<Mutex> for CriticalMutexPolicy {}
 
+// SAFETY: `GuardState` stores only `should_clear: bool` for the scheduler timeslice-extension
+// preemption hint (relocated by value via `core::mem::take`); releasing outer and inner
+// `CriticalMutex` acquisitions in non-LIFO order (e.g. hand-over-hand traversal) is a benign
+// scheduling hint with no synchronization or interrupt-state hazard.
+unsafe impl AdoptableLockPolicy<Mutex> for CriticalMutexPolicy {}
+
 // SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce mutual exclusion on
 // `CriticalMutex`.
 unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
@@ -1927,6 +1943,9 @@ unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
 // SAFETY: `CriticalMutex::acquire` and `CriticalMutex::release` enforce exclusive mutual exclusion
 // on `CriticalMutex`.
 unsafe impl ExclusiveLockPolicy<CriticalMutex> for CriticalMutex {}
+
+// SAFETY: As for `AdoptableLockPolicy<Mutex> for CriticalMutexPolicy`.
+unsafe impl AdoptableLockPolicy<CriticalMutex> for CriticalMutex {}
 
 // SAFETY: `CriticalMutex` is a physical kernel critical mutex with a unique storage address.
 unsafe impl RawLock for CriticalMutex {
