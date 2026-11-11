@@ -433,8 +433,11 @@ class VmObjectPaged final : public VmObject, public VmDeferredDeleter<VmObjectPa
   // Helper for the destructor as by default destructors do not require locks to be held under the
   // assumption the destructor runs when no other entities can see the object. This is not true here
   // and locking is still relevant, so having the cleanup logic in a separate method allows for full
-  // static analysis to happen.
-  void DestructorHelper();
+  // static analysis to happen while still inlining into ~VmObjectPaged() to avoid an extra frame.
+  __ALWAYS_INLINE void DestructorHelper();
+  __NO_INLINE void UnpinAlwaysPinnedOnDestroy();
+  __NO_INLINE void ClearOrMoveReferencesOnDestroyLocked() TA_REQ(lock());
+  __NO_INLINE void RehomeChildrenOnDestroy();
 
   zx_status_t CreateChildReferenceCommon(uint32_t options, VmCowRange range, bool allow_uncached,
                                          bool copy_name, bool* first_child,
