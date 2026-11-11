@@ -3239,25 +3239,20 @@ impl ThreadPtr {
         Ok(())
     }
 
-    /// Waits `deadline` time for a thread to complete execution then releases its memory
-    /// (`Thread::Join`).
+    /// Waits for the thread to reach [`ThreadStateKind::Death`], reads its return code, and
+    /// unlinks it from the global thread lists (`Thread::Join` wait phase).
     ///
-    /// Returns the thread's return code on success.
+    /// Outlined from [`ThreadPtr::join`] so its `ChainLockTransaction`, `SpinLock` guard, and
+    /// callee-saved register state are popped before synchronous thread and kernel-stack VMO
+    /// teardown runs in [`free_thread_resources`].
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    ///
-    /// * The thread has not been joined or forgotten, has not been detached (unless it is still in
-    ///   [`ThreadStateKind::Initial`] with nothing concurrently resuming it), and no other thread
-    ///   joins, detaches, or forgets it concurrently.
-    /// * The caller is not the thread itself.
-    /// * No `&Thread` references to `self` remain live across `join`, since `free_thread_resources`
-    ///   runs `~Thread()` and frees the allocation when `join` returns `Ok`.
-    /// * `self` is invalidated when `join` returns `Ok` and must not be used afterwards.
-    /// * The caller does not hold `self`'s lock or `Thread::get_list_lock()`, and is in a context
-    ///   where blocking is permitted with no active `ChainLockTransaction`.
-    pub unsafe fn join(self, deadline: InstantMono) -> Result<i32, Status> {
+    /// The caller must uphold the [`ThreadPtr::join`] preconditions. On `Ok`, the target thread is
+    /// in [`ThreadStateKind::Death`], has been unlinked from the global thread lists, and is ready
+    /// to be torn down by [`free_thread_resources`].
+    #[inline(never)]
+    unsafe fn join_wait_for_death(self, deadline: InstantMono) -> Result<i32, Status> {
         // SAFETY: The caller guarantees the thread has not been joined, forgotten, or freed.
         unsafe { Thread::assert_canary_ptr(self.as_raw()) };
 
@@ -3376,10 +3371,37 @@ impl ThreadPtr {
             }
         }
 
-        // SAFETY: The thread is dead, off the global lists, and only this joiner references it.
-        unsafe { free_thread_resources(self.as_raw()) };
+        Ok(retcode)
+    }
+
+    /// Waits `deadline` time for a thread to complete execution then releases its memory
+    /// (`Thread::Join`).
+    ///
+    /// Returns the thread's return code on success.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// * The thread has not been joined or forgotten, has not been detached (unless it is still in
+    ///   [`ThreadStateKind::Initial`] with nothing concurrently resuming it), and no other thread
+    ///   joins, detaches, or forgets it concurrently.
+    /// * The caller is not the thread itself.
+    /// * No `&Thread` references to `self` remain live across `join`, since `free_thread_resources`
+    ///   runs `~Thread()` and frees the allocation when `join` returns `Ok`.
+    /// * `self` is invalidated when `join` returns `Ok` and must not be used afterwards.
+    /// * The caller does not hold `self`'s lock or `Thread::get_list_lock()`, and is in a context
+    ///   where blocking is permitted with no active `ChainLockTransaction`.
+    pub unsafe fn join(self, deadline: InstantMono) -> Result<i32, Status> {
+        // SAFETY: Forwarded from the caller; no `&Thread` reference is held across this call or
+        // `free_thread_resources` below.
+        let retcode = unsafe { self.join_wait_for_death(deadline) }?;
 
         THREAD_JOIN_COUNT.add(1);
+
+        // SAFETY: `join_wait_for_death` returned `Ok`, so the thread is in `Death` and off the
+        // global lists, and only this joiner references it.
+        unsafe { free_thread_resources(self.as_raw()) };
 
         Ok(retcode)
     }
