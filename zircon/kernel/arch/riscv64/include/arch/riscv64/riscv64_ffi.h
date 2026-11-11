@@ -15,8 +15,6 @@ extern "C" {
 // Implemented in Rust (arch.rs); backs ArchIdlePowerThread::EnterIdleState().
 void arch_enter_idle_state();
 
-void cpp_print_current_thread_backtrace();
-
 }  // extern "C"
 
 #endif  // ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_RISCV64_FFI_H_

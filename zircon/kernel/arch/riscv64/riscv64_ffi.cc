@@ -14,7 +14,6 @@
 #include <arch/riscv64/riscv64_ffi.h>
 #include <dev/interrupt.h>
 #include <kernel/ffi.h>
-#include <kernel/thread.h>
 
 extern "C" {
 
@@ -26,12 +25,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_interrupt_send_ipi(cpu_mask_t cpu_mask, uint8_
 }
 
 FFI_ALWAYS_INLINE void cpp_interrupt_init_percpu() { interrupt_init_percpu(); }
-
-void cpp_print_current_thread_backtrace() {
-  Backtrace bt;
-  Thread::Current::GetBacktrace(bt);
-  bt.Print();
-}
 }  // extern "C"
 
 void ArchIdlePowerThread::EnterIdleState() { arch_enter_idle_state(); }

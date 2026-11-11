@@ -15,6 +15,7 @@ use crate::arch_rs::riscv64::mp::{
     riscv64_curr_hart_id, riscv64_start_cpu,
 };
 use crate::arch_rs::riscv64::sbi::sbi_get_cpu_state_impl;
+use crate::backtrace::Backtrace;
 #[cfg(console_enabled)]
 use crate::console::panic_shell_start;
 use crate::jtrace::{
@@ -22,6 +23,7 @@ use crate::jtrace::{
     TARGET_PERSISTENT_BUFFER_SIZE as JTRACE_TARGET_PERSISTENT_BUFFER_SIZE,
 };
 use crate::kernel::mp::{MpIpi, MpIpiTarget, SMP_MAX_CPUS};
+use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::types::cpu_num_t;
 use crate::object::ResourceDispatcher;
 use crate::pdev_interrupt::{interrupt_get_base_vector, interrupt_get_max_vector};
@@ -84,7 +86,6 @@ unsafe extern "C" {
     fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
-    fn cpp_print_current_thread_backtrace();
 }
 
 /// The console is compiled out, so the panic shell is a no-op like the
@@ -620,8 +621,9 @@ pub extern "C" fn rust_platform_specific_halt(
     }
 
     if reason == ZirconCrashReason::Panic {
-        // SAFETY: takes no arguments; prints the current thread's backtrace.
-        unsafe { cpp_print_current_thread_backtrace() };
+        let mut bt = Backtrace::new();
+        current_get_backtrace(&mut bt);
+        bt.print();
         if !halt_on_panic {
             power_reboot(PowerRebootFlags::Panic);
             kprint!("reboot failed\n");
