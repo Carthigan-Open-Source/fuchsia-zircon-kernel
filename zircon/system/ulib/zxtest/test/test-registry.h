@@ -164,6 +164,7 @@ void TestValuesBool();
 void TestValuesSimilarTypes();
 void TestValuesCombine();
 void TestTuplesCombine();
+void TestRangesCombine();
 void TestRange();
 
 // Fuchsia only tests.
@@ -262,6 +263,7 @@ static constexpr RegisteredTest kRegisteredTests[] = {
     RUN_TEST(TestValuesCombine),
     RUN_TEST(TestValuesSimilarTypes),
     RUN_TEST(TestTuplesCombine),
+    RUN_TEST(TestRangesCombine),
     RUN_TEST(TestRange),
 #ifdef __Fuchsia__
     RUN_TEST(DeathStatementCrash),
