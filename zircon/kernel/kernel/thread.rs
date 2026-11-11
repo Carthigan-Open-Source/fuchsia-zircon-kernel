@@ -1019,6 +1019,7 @@ impl PreemptionState {
     /// # Safety
     ///
     /// `self` must be the *current* thread's preemption state (see [`Self::preempt_reenable`]).
+    #[inline]
     pub unsafe fn clear_timeslice_extension(&self) {
         // Clear any present timeslice extension.
         let old_state = self.state.fetch_and(!Self::TIMESLICE_EXTENSION_FLAGS_MASK);
@@ -4210,6 +4211,7 @@ pub fn current_set_rseq(
 ///
 /// The calling CPU's current `Thread` pointer must have been initialized (i.e., after
 /// `ConstructFirstThread` on the calling CPU).
+#[inline]
 pub unsafe fn current_preemption_state() -> *const PreemptionState {
     let current = current_get();
     // SAFETY: Caller guarantees `current` is the valid, live current thread; projecting the field
@@ -4410,10 +4412,15 @@ pub fn preempt_set_timeslice_extension(duration: DurationMono) -> bool {
 /// Unconditionally clears any timeslice extension.
 ///
 /// This function must be called in normal thread context because it may trigger local preemption.
+#[inline]
 pub fn preempt_clear_timeslice_extension() {
     // SAFETY: As in `preempt_disable`, and `current_preemption_state()` is by construction the
-    // current thread's preemption state.
-    unsafe { (*current_preemption_state()).clear_timeslice_extension() }
+    // current thread's non-null, aligned preemption state.
+    unsafe {
+        NonNull::new_unchecked(current_preemption_state().cast_mut())
+            .as_ref()
+            .clear_timeslice_extension()
+    }
 }
 
 pub use super::auto_preempt_disabler::{
@@ -4646,6 +4653,7 @@ pub fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 }
 
 /// Returns the raw pointer to the current thread.
+#[inline]
 pub fn current_get() -> *mut Thread {
     unsafe { cpp_thread_current_get() }
 }

@@ -27,11 +27,12 @@
 #include <kernel/thread.h>
 #include <ktl/atomic.h>
 
+class CriticalMutex;
 class Mutex;
 
-// Rust implementations of the Mutex methods, in //zircon/kernel/kernel/mutex.rs. The Mutex
-// methods below and in //zircon/kernel/kernel/mutex.cc forward to these. Only the Mutex methods
-// may call them; see the `# Safety` sections in mutex.rs for their preconditions.
+// Rust implementations of the Mutex and CriticalMutex methods, in //zircon/kernel/kernel/mutex.rs.
+// The methods below forward to these. Only Mutex and CriticalMutex methods may call them; see the
+// `# Safety` sections in mutex.rs for their preconditions.
 extern "C" {
 void rust_mutex_destroy(Mutex* mutex);
 void rust_mutex_acquire_common(Mutex* mutex, zx_duration_t spin_max_duration)
@@ -39,7 +40,8 @@ void rust_mutex_acquire_common(Mutex* mutex, zx_duration_t spin_max_duration)
 [[nodiscard]] bool rust_mutex_acquire_common_with_timeslice_extension(
     Mutex* mutex, zx_duration_t spin_max_duration, zx_duration_t timeslice_extension)
     TA_EXCL(chainlock_transaction_token);
-void rust_mutex_release_contended(Mutex* mutex, Thread* current_thread, uintptr_t old_mutex_state)
+void rust_mutex_release(Mutex* mutex) TA_EXCL(chainlock_transaction_token);
+void rust_critical_mutex_release(CriticalMutex* mutex, bool should_clear)
     TA_EXCL(chainlock_transaction_token);
 }
 
@@ -54,7 +56,7 @@ class TA_CAP("mutex") Mutex
   explicit Mutex(const fxt::InternedString& name_stringref)
       : LockNameStorage(name_stringref.id()) {}
 
-  ~Mutex();
+  ~Mutex() { rust_mutex_destroy(this); }
 
   // No moving or copying allowed.
   DISALLOW_COPY_ASSIGN_AND_MOVE(Mutex);
@@ -74,20 +76,7 @@ class TA_CAP("mutex") Mutex
   inline void Acquire(zx_duration_t spin_max_duration = SPIN_MAX_DURATION) TA_ACQ();
 
   // Release the mutex. Must be held by the current thread.
-  //
-  // Note: that this simply thunks directly to ReleaseInternal, which does not
-  // have any annotations. Methods of capability objects (see TA_CAP, above)
-  // which are annotated with TA_ACQ/TA_REL effectively have static thread
-  // analysis disabled for them.  It is assumed that they will "do whatever it
-  // takes" to either acquire or release the capability.  By thunking to a
-  // non-annotated method, we can guarantee that the implementation of the
-  // release operation *is* subject to static analysis, helping to guarantee
-  // that we are holding (or not holding) all of the proper capabilities when
-  // interacting with things like threads, wait queues, and the scheduler.  The
-  // contended release operation is implemented in Rust
-  // (//zircon/kernel/kernel/mutex.rs), and so is not subject to clang's static
-  // thread safety analysis.
-  void Release() TA_REL() { ReleaseInternal(); }
+  void Release() TA_REL() { rust_mutex_release(this); }
 
   // does the current thread hold the mutex?
   bool IsHeld() const { return (holder() == Thread::Current::Get()); }
@@ -125,25 +114,6 @@ class TA_CAP("mutex") Mutex
  private:
   friend struct MutexLayout;
 
-  // The actual implementation of the Release operation.  See above for why this
-  // is separate from |Release()|.
-  //
-  // The uncontended fast path is implemented in C++, in mutex.cc, and only the
-  // contended slow path crosses into Rust.  ThinLTO inlines this C++ fast path
-  // into callers; it does not reliably inline the Rust implementation into C++
-  // callers.  It is deliberately not defined inline in this header: doing so
-  // makes callers such as lockdep::Guard<CriticalMutex>::Release too large to be
-  // inlined themselves.
-  //
-  // Rust callers use a copy of this fast path, Mutex::release in
-  // //zircon/kernel/kernel/mutex.rs, which must be kept identical to this one.
-  //
-  // Must stay in sync with the acquire paths in Mutex::acquire_common and
-  // Mutex::acquire_contended_mutex in //zircon/kernel/kernel/mutex.rs.  In
-  // particular, uncontended releases are not traced (see the static assertion on
-  // KERNEL_MUTEX_TRACING_LEVEL in mutex.rs).
-  void ReleaseInternal();
-
   static constexpr uint32_t MAGIC = 0x6D757478;  // 'mutx'
   static constexpr uintptr_t STATE_FREE = 0u;
   static constexpr uintptr_t STATE_FLAG_CONTESTED = 1u;
@@ -163,9 +133,9 @@ class TA_CAP("mutex") Mutex
   // //zircon/kernel/kernel/mutex.rs for details about this variable, and how it
   // affects the spin phase behavior of Mutex::acquire_contended_mutex
   ktl::atomic<cpu_num_t> maybe_acquired_on_cpu_{INVALID_CPU};
-  // Holds the owning Thread* bitwise-ORed with STATE_FLAG_CONTESTED, or STATE_FREE. C++ must only
-  // ever store STATE_FREE here: Rust types this word as AtomicPtr<Thread> and dereferences the
-  // holders it loads, which relies on every other value having been stored by Rust.
+  // Holds the owning Thread* bitwise-ORed with STATE_FLAG_CONTESTED, or STATE_FREE. C++ only
+  // initializes this to STATE_FREE and reads it; all mutations are performed by Rust, which types
+  // this word as AtomicPtr<Thread> and dereferences the holders it loads.
   ktl::atomic<uintptr_t> val_{STATE_FREE};
   LazyOwnedWaitQueue wait_;
 };
@@ -253,11 +223,7 @@ class TA_CAP("mutex") CriticalMutex : private Mutex {
   // Release the mutex. Must be held by the current thread. The |should_clear| parameter is the
   // return value of the matching |Acquire| call.
   void Release(ShouldClear should_clear) TA_REL() {
-    Mutex::Release();
-
-    if (should_clear == ShouldClear::Yes) {
-      Thread::Current::preemption_state().ClearTimesliceExtension();
-    }
+    rust_critical_mutex_release(this, should_clear == ShouldClear::Yes);
   }
 
   // See |Mutex::IsHeld|.

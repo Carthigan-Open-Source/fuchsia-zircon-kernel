@@ -11,11 +11,8 @@
 //! [`TrackedCriticalMutex`]) and their lock policies, which are re-exported from
 //! `crate::ksync_kernel`.
 //!
-//! The C++ `Mutex` methods `~Mutex` and `AcquireCommon`, and the contended slow path of
-//! `ReleaseInternal`, forward to the `rust_mutex_*` functions at the bottom of this file. The
-//! uncontended release fast path exists twice: in C++ (`Mutex::ReleaseInternal` in
-//! `zircon/kernel/kernel/mutex.cc`), so that ThinLTO can inline it into C++ callers, and in Rust
-//! ([`Mutex::release`]), so that it is inlined into Rust callers. The two must stay in sync.
+//! The C++ `Mutex` and `CriticalMutex` methods `~Mutex`, `AcquireCommon`, and `Release` forward
+//! to the `rust_*mutex_*` functions at the bottom of this file.
 
 use affine::Round;
 use core::cell::UnsafeCell;
@@ -95,7 +92,7 @@ enum KernelMutexTracingLevel {
     /// Trace events are generated for all mutex interactions.
     #[allow(
         dead_code,
-        reason = "unsupported while the uncontended release fast paths are untraced; see below"
+        reason = "unsupported while the uncontended release fast path is untraced; see below"
     )]
     All,
 }
@@ -103,10 +100,8 @@ enum KernelMutexTracingLevel {
 /// By default, kernel mutex tracing is disabled.
 const KERNEL_MUTEX_TRACING_LEVEL: KernelMutexTracingLevel = KernelMutexTracingLevel::None;
 
-// Neither uncontended release fast path emits trace events: the C++ `Mutex::ReleaseInternal` in
-// `zircon/kernel/kernel/mutex.cc` (kept in C++ so that ThinLTO can inline it into C++ callers),
-// nor its Rust copy, `Mutex::release`.
-// Tracing all mutex interactions requires adding uncontended release tracing to both.
+// The uncontended release fast path in `Mutex::release` does not emit trace events.
+// Tracing all mutex interactions requires adding uncontended release tracing there.
 static_assert!(!matches!(KERNEL_MUTEX_TRACING_LEVEL, KernelMutexTracingLevel::All));
 
 /// The duration, in ticks, given to the synthetic complete events emitted by [`KTracer`].
@@ -360,8 +355,7 @@ impl Mutex {
 
     /// Release the mutex. Must be held by the current thread.
     ///
-    /// This is the Rust equivalent of the C++ `Mutex::ReleaseInternal()`, and must stay in sync
-    /// with it. As there, uncontended releases are not traced (see the static assertion on
+    /// Uncontended releases are not traced (see the static assertion on
     /// [`KERNEL_MUTEX_TRACING_LEVEL`]).
     ///
     /// Takes a `NonNull` rather than `&self` because, once the release is published, another
@@ -376,9 +370,9 @@ impl Mutex {
     /// blockable thread context and have no `ChainLockTransaction` active. The storage of `this`
     /// must not be freed or reused until the mutex's destruction ([`Mutex::destroy`]) has
     /// returned, which waits for a contended release to stop accessing it.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn release(this: NonNull<Self>) {
-        {
+        let val_ptr = {
             // SAFETY: The caller guarantees `this` is live, and the release has not yet been
             // published. The reference does not outlive this scope.
             let mutex = unsafe { this.as_ref() };
@@ -390,7 +384,8 @@ impl Mutex {
             // Ordering: `Relaxed`, as `maybe_acquired_on_cpu` is only a best-effort hint for
             // spinners; see the comment near the start of `acquire_contended_mutex`.
             mutex.maybe_acquired_on_cpu.store(INVALID_CPU, Ordering::Relaxed);
-        }
+            NonNull::from(&mutex.val)
+        };
 
         let current_thread_ptr = thread::current_get();
 
@@ -403,7 +398,7 @@ impl Mutex {
         // SAFETY: The caller guarantees `this` is live until the release is published. No
         // reference to the whole `Mutex` is formed, and the reference to `val` is a temporary,
         // ending at this compare exchange, which publishes the release.
-        let result = unsafe { &(*this.as_ptr()).val }.compare_exchange(
+        let result = unsafe { val_ptr.as_ref() }.compare_exchange(
             Self::state_for_thread(current_thread_ptr),
             ptr::null_mut(),
             Ordering::Release,
@@ -416,7 +411,7 @@ impl Mutex {
             // whose state was observed to be the contested `old_mutex_state`. The remaining
             // requirements are forwarded from the caller.
             unsafe {
-                Self::release_contended_mutex(this, &*current_thread_ptr, old_mutex_state.addr())
+                Self::release_contended_mutex(this, current_thread_ptr, old_mutex_state.addr())
             };
         }
         // Otherwise we're done.  Since this mutex was uncontested, we know that we were not
@@ -1159,10 +1154,8 @@ impl Mutex {
 
     /// Release a lock contended by another thread.
     ///
-    /// This is the slowpath taken by the C++ `Mutex::ReleaseInternal()`, via
-    /// [`rust_mutex_release_contended`], and by [`Mutex::release`], when releasing a lock that is
-    /// being waited for by another thread. Each of those implements the uncontended fast path
-    /// itself, so that it can be inlined into callers in its own language.
+    /// This is the slowpath taken by [`Mutex::release`] when releasing a lock that is being
+    /// waited for by another thread.
     ///
     /// This function is deliberately kept out of line to keep the stack set up, tear down in the
     /// inlined release fastpath small.
@@ -1178,7 +1171,7 @@ impl Mutex {
     #[inline(never)]
     unsafe fn release_contended_mutex(
         this: NonNull<Self>,
-        current_thread: &Thread,
+        current_thread: *const Thread,
         old_mutex_state: usize,
     ) {
         lock_trace_duration!(
@@ -1253,11 +1246,12 @@ impl Mutex {
                     // SAFETY: `this` is live: the release has not been published and we hold the
                     // queue's lock. The reference to `val` is a temporary.
                     let current_state = unsafe { &*val_ptr }.load(Ordering::Relaxed);
-                    // SAFETY: `current_state` was loaded from the live `this.val`.
+                    // SAFETY: `current_state` was loaded from the live `this.val`, and the caller
+                    // guarantees `current_thread` points to the live current thread.
                     unsafe {
                         Self::panic_release_inconsistent_state(
                             this.as_ptr(),
-                            current_thread,
+                            &*current_thread,
                             expected_state,
                             old_mutex_state,
                             current_state,
@@ -1449,7 +1443,7 @@ impl Mutex {
         observed_state: usize,
         current_state: *mut Thread,
     ) -> ! {
-        // `observed_state` is passed as an integer (by C++, or by `Mutex::release`), so carries no
+        // `observed_state` is passed as an integer by `Mutex::release`, so carries no
         // provenance. Only name the other holder recorded in the reloaded state if it still
         // matches.
         let other_holder = if current_state.addr() == observed_state {
@@ -1640,7 +1634,7 @@ impl CriticalMutex {
     /// # Safety
     ///
     /// As for [`Mutex::release`].
-    #[inline]
+    #[inline(always)]
     pub unsafe fn release(this: NonNull<Self>, should_clear: bool) {
         // SAFETY: `CriticalMutex` is a `repr(transparent)` wrapper around a `Mutex`, so `this`
         // points to the underlying `Mutex`. The remaining requirements are forwarded from the
@@ -2090,29 +2084,40 @@ pub unsafe extern "C" fn rust_mutex_acquire_common_with_timeslice_extension(
     }
 }
 
-/// C++ FFI entry point for the contended slow path of `Mutex::ReleaseInternal()`.
+/// C++ FFI entry point for `Mutex::Release()`.
 ///
-/// Takes a `NonNull` rather than a reference because the mutex may be destroyed by another
-/// thread before this returns. C++ always passes `this`, which is never null.
+/// Takes a `NonNull` rather than a reference because, once the release is published, another
+/// thread may acquire, release and destroy the mutex before this returns. C++ always passes
+/// `this`, which is never null.
 ///
 /// # Safety
 ///
-/// `mutex` must point to a live `Mutex` held by `current_thread`, the current thread, whose state
-/// was observed to be the contested `old_mutex_state` by a failed uncontended release. The caller
-/// must be in blockable thread context and have no `ChainLockTransaction` active. The storage of
-/// `mutex` must not be freed or reused until `rust_mutex_destroy` has returned for it (which waits
-/// for this function to stop accessing it).
+/// `mutex` must point to a live `Mutex` held by the current thread. The caller must be in
+/// blockable thread context and have no `ChainLockTransaction` active. The storage of `mutex`
+/// must not be freed or reused until `rust_mutex_destroy` has returned for it (which waits for a
+/// contended release to stop accessing it).
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_release_contended(
-    mutex: NonNull<Mutex>,
-    current_thread: &Thread,
-    old_mutex_state: usize,
+pub unsafe extern "C" fn rust_mutex_release(mutex: NonNull<Mutex>) {
+    // SAFETY: Forwarded from the caller.
+    unsafe { Mutex::release(mutex) }
+}
+
+/// C++ FFI entry point for `CriticalMutex::Release()`.
+///
+/// # Safety
+///
+/// As for [`rust_mutex_release`].
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_critical_mutex_release(
+    mutex: NonNull<CriticalMutex>,
+    should_clear: bool,
 ) {
-    // SAFETY: Forwarded from the caller. `mutex` stays live until its inner `OwnedWaitQueue` lock
-    // is released or the queue is detached, as `Mutex::destroy` waits for that.
-    unsafe { Mutex::release_contended_mutex(mutex, current_thread, old_mutex_state) }
+    // SAFETY: Forwarded from the caller.
+    unsafe { CriticalMutex::release(mutex, should_clear) }
 }
 
 /// Mutex tests.
