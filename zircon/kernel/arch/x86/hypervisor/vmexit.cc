@@ -97,8 +97,13 @@ void handle_external_interrupt(AutoVmcs& vmcs) {
   const ExitInterruptionInfo int_info(vmcs);
   DEBUG_ASSERT(int_info.valid);
   DEBUG_ASSERT(int_info.interruption_type == InterruptionType::EXTERNAL_INTERRUPT);
-  vmcs.Invalidate();
+  // Clear blocking disallowed before invoking the interrupt handler (which
+  // asserts !arch_blocking_disallowed()), and dispatch the handler (which
+  // issues the Local APIC EOI) before invalidating the VMCS (which re-enables
+  // preemption).
+  arch_set_blocking_disallowed(false);
   x86_call_external_interrupt_handler(int_info.vector);
+  vmcs.Invalidate();
 }
 
 void handle_interrupt_window(AutoVmcs& vmcs) { vmcs.InterruptWindowExiting(false); }

@@ -14,6 +14,8 @@
 #include <arch/hypervisor.h>
 #include <hypervisor/aspace.h>
 #include <hypervisor/interrupt_tracker.h>
+#include <kernel/thread.h>
+#include <kernel/timer.h>
 #include <object/port_dispatcher.h>
 #include <vm/pmm.h>
 #include <vm/scanner.h>
@@ -632,6 +634,98 @@ static bool vcpu_enter() {
   END_TEST;
 }
 
+static bool vcpu_enter_preemption() {
+  BEGIN_TEST;
+
+  if (!hypervisor_supported()) {
+    return true;
+  }
+
+  auto guest = Guest::Create();
+  if (guest.status_value() == ZX_ERR_NOT_SUPPORTED) {
+    return true;
+  }
+  ASSERT_EQ(ZX_OK, guest.status_value(), "Failed to create Guest\n");
+
+  // Map 3 pages at GPA 0x0:
+  //   [0x0000, 0x1000): PML4 (on x86)
+  //   [0x1000, 0x2000): PDP (on x86)
+  //   [0x2000, 0x3000): Guest entry code
+  constexpr size_t kVmoPages = 3;
+  constexpr zx_gpaddr_t kEntryAddr = kPageSize * 2;
+
+  fbl::RefPtr<VmObjectPaged> vmo;
+  zx_status_t status = create_vmo(kPageSize * kVmoPages, &vmo);
+  ASSERT_EQ(ZX_OK, status, "Failed to create VMO\n");
+  status = commit_vmo(vmo);
+  ASSERT_EQ(ZX_OK, status, "Failed to commit VMO\n");
+
+#ifdef __x86_64__
+  // Set up a 1 GiB identity mapping in the first two pages for the guest's initial CR3 (0x0).
+  constexpr uint64_t kPml4Entry = kPageSize | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
+  status = vmo->Write(&kPml4Entry, 0, sizeof(kPml4Entry));
+  ASSERT_EQ(ZX_OK, status, "Failed to write PML4 entry\n");
+  constexpr uint64_t kPdpEntry = X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_U | X86_MMU_PG_RW;
+  status = vmo->Write(&kPdpEntry, kPageSize, sizeof(kPdpEntry));
+  ASSERT_EQ(ZX_OK, status, "Failed to write PDP entry\n");
+
+  // Guest code at kEntryAddr (0x2000):
+  //   jmp .                      (eb fe)
+  static constexpr uint8_t kGuestCode[] = {0xeb, 0xfe};
+#elif __aarch64__
+  // Guest code at kEntryAddr (0x2000):
+  //   b .                        (0x14000000)
+  static constexpr uint32_t kGuestCode[] = {0x14000000};
+#else
+  static constexpr uint8_t kGuestCode[] = {};
+#endif
+  status = vmo->Write(kGuestCode, kEntryAddr, sizeof(kGuestCode));
+  ASSERT_EQ(ZX_OK, status, "Failed to write guest code to VMO\n");
+
+  status = create_mapping((*guest)->RootVmar(), vmo, 0);
+  ASSERT_EQ(ZX_OK, status, "Failed to map guest code into GPA\n");
+
+  auto vcpu = Vcpu::Create(**guest, kEntryAddr);
+  if (vcpu.status_value() == ZX_ERR_NOT_SUPPORTED) {
+    return true;
+  }
+  ASSERT_EQ(ZX_OK, vcpu.status_value(), "Failed to create Vcpu\n");
+
+  // Install a 1ms timeslice extension. When timer1 fires at 1ms during guest
+  // execution, it sets preempts_pending_ and activates the extension without
+  // flushing, so the VCPU re-enters the guest with preempts_pending_ set. When
+  // timer2 fires at 3ms after the extension has expired, the VM exit handler
+  // must dispatch the interrupt and issue EOI before re-enabling preemption and
+  // flushing.
+  Thread::Current::preemption_state().SetTimesliceExtension(ZX_MSEC(1));
+
+  Timer timer1;
+  timer1.Set(
+      Deadline::after_mono(ZX_MSEC(1)),
+      [](Timer*, zx_instant_mono_t, void*) {
+        Thread::Current::preemption_state().PreemptSetPending();
+      },
+      nullptr);
+
+  Timer timer2;
+  timer2.Set(
+      Deadline::after_mono(ZX_MSEC(3)),
+      [](Timer*, zx_instant_mono_t, void* arg) {
+        Thread::Current::preemption_state().PreemptSetPending();
+        static_cast<Vcpu*>(arg)->Kick();
+      },
+      (*vcpu).get());
+
+  zx_port_packet_t packet = {};
+  auto enter_result = (*vcpu)->Enter(packet);
+  timer1.Cancel();
+  timer2.Cancel();
+  Thread::Current::preemption_state().ClearTimesliceExtension();
+  EXPECT_EQ(ZX_ERR_CANCELED, enter_result.status_value());
+
+  END_TEST;
+}
+
 // Use the function name as the test name
 #define HYPERVISOR_UNITTEST(fname) UNITTEST(#fname, fname)
 
@@ -650,4 +744,5 @@ HYPERVISOR_UNITTEST(guest_physical_aspace_protect)
 HYPERVISOR_UNITTEST(guest_physical_aspace_query)
 HYPERVISOR_UNITTEST(interrupt_bitmap)
 HYPERVISOR_UNITTEST(vcpu_enter)
+HYPERVISOR_UNITTEST(vcpu_enter_preemption)
 UNITTEST_END_TESTCASE(hypervisor, "hypervisor", "Hypervisor unit tests.")

@@ -565,6 +565,7 @@ AutoVmcs::AutoVmcs(paddr_t vmcs_address, bool clear) : vmcs_address_(vmcs_addres
   DEBUG_ASSERT(!arch_blocking_disallowed());
   int_state_ = arch_interrupt_save();
   arch_set_blocking_disallowed(true);
+  apd_.Disable();
   if (clear) {
     vmclear(vmcs_address_);
   }

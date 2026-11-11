@@ -107,7 +107,7 @@ class AutoGich {
   ~AutoGich();
 
  private:
-  AutoPreemptDisabler apd_;
+  AutoPreemptDisabler apd_{AutoPreemptDisabler::Defer};
   IchState* ich_state_;
   interrupt_saved_state_t int_state_;
 };

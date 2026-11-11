@@ -237,7 +237,7 @@ class AutoVmcs : public hypervisor::StateInvalidator {
                           uint32_t clear);
 
  private:
-  AutoPreemptDisabler apd_;
+  AutoPreemptDisabler apd_{AutoPreemptDisabler::Defer};
   paddr_t vmcs_address_;
   interrupt_saved_state_t int_state_;
 };
