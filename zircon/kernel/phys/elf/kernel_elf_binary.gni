@@ -6,7 +6,7 @@
 
 import("kernel_elf_image.gni")
 
-# Compile an ELF binary image to be loaded via <phys/elf-image.h>.
+# Compile an ELF binary image to be loaded via <phys/elf/image.h>.
 #
 # This defines a kernel_elf_image(target_name) main target that wraps an
 # executable() or similar target called "$target_name.binary".  See

@@ -24,7 +24,7 @@
 #include <phys/allocation/allocation.h>
 #include <phys/allocation/new.h>
 #include <phys/boot-options.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>

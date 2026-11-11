@@ -5,9 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 #include <phys/address-space/address-space.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 
-// This method is in a separate file so that users of the phys:elf-image
+// This method is in a separate file so that users of the phys/elf
 // static_library() need not link in phys/address-space if they don't use it.
 
 fit::result<AddressSpace::MapError> ElfImage::MapInto(MapSegmentFunction map_segment) const {

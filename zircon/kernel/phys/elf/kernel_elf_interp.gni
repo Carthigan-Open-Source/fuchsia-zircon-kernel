@@ -70,7 +70,7 @@ template("kernel_elf_interp") {
     visibility = [ ":$main_target" ]
     forward_variables_from(invoker, [ "testonly" ])
 
-    script = "//zircon/kernel/phys/kernel-elf-interp.sh"
+    script = "//zircon/kernel/phys/elf/kernel-elf-interp.sh"
     sources = [ interp_rspfile ]
     deps = [ ":$rspfile_target" ]
     outputs = [ interp_file ]

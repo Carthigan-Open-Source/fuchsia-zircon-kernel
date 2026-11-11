@@ -14,7 +14,6 @@ import("//build/zbi/kernel_cmdline.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_package.gni")
 import("//zircon/kernel/params.gni")
-import("kernel_elf_binary.gni")
 
 declare_args() {
   # Cause //zircon/kernel/phys:boot_tests to generate the phys boot tests
@@ -231,30 +230,6 @@ if (toolchain_environment == "kernel.phys" ||
       # allocation.h has #include <fbl/alloc_checker.h>.
       "//zircon/system/ulib/fbl",
     ]
-  }
-
-  static_library("elf-image") {
-    complete_static_lib = true
-
-    public = [ "include/phys/elf-image.h" ]
-    sources = [
-      "elf-image-mapinto.cc",
-      "elf-image.cc",
-    ]
-    public_configs = [ ":includes" ]
-    public_deps = [
-      "address-space:headers",
-      "allocation",
-      "//sdk/lib/fit",
-      "//src/lib/elfldltl",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-      "//zircon/system/ulib/zx",
-    ]
-    deps = [ "handoff" ]
   }
 
   # This is always in phys_config_deps, but it only does anything in a

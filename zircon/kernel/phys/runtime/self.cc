@@ -14,7 +14,7 @@
 #include <ktl/byte.h>
 #include <ktl/string_view.h>
 #include <ktl/variant.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 
 #include <ktl/enforce.h>
 

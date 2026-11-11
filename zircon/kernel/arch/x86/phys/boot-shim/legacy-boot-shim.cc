@@ -19,7 +19,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>

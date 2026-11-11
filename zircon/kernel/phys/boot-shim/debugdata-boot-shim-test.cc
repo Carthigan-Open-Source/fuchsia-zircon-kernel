@@ -13,7 +13,7 @@
 
 #include <ktl/iterator.h>
 #include <ktl/string_view.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 

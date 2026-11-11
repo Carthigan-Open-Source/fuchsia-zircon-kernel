@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ELF_IMAGE_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ELF_IMAGE_H_
+#ifndef ZIRCON_KERNEL_PHYS_ELF_INCLUDE_PHYS_ELF_IMAGE_H_
+#define ZIRCON_KERNEL_PHYS_ELF_INCLUDE_PHYS_ELF_IMAGE_H_
 
 #include <lib/arch/cache.h>
 #include <lib/arch/paging.h>
@@ -269,4 +269,4 @@ class ElfImage {
   ktl::optional<size_type> stack_size_;
 };
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_ELF_IMAGE_H_
+#endif  // ZIRCON_KERNEL_PHYS_ELF_INCLUDE_PHYS_ELF_IMAGE_H_

@@ -27,7 +27,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/new.h>
 #include <phys/allocation/zbitl.h>
-#include <phys/elf-image.h>
+#include <phys/elf/image.h>
 #include <phys/handoff/handoff.h>
 #include <phys/handoff/ptr.h>
 #include <phys/handoff/zircon-abi-spec.h>
