@@ -323,10 +323,10 @@ class BatchPQRemove {
   size_t freed_count() const { return freed_count_; }
 
  private:
-  // The value of 64 was chosen as there is minimal performance gains originally measured by using
+  // The value of 32 was chosen as there is minimal performance gains originally measured by using
   // higher values. There is an incentive on this being as small as possible due to this typically
   // being created on the stack, and our stack space is limited.
-  static constexpr size_t kMaxPages = 64;
+  static constexpr size_t kMaxPages = 32;
 
   size_t count_ = 0;
   size_t freed_count_ = 0;
