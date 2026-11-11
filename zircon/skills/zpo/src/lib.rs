@@ -10,6 +10,10 @@
 
 pub mod model;
 pub mod proc;
+pub mod profiles_file;
+pub mod roles;
+pub mod stats;
+pub mod topology;
 pub mod tp;
 
 /// The version reported by `zpo --version`.

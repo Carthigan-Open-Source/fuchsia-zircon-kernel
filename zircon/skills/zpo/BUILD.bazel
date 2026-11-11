@@ -17,6 +17,10 @@ _LIB_SRCS = [
     "src/lib.rs",
     "src/model.rs",
     "src/proc.rs",
+    "src/profiles_file.rs",
+    "src/roles.rs",
+    "src/stats.rs",
+    "src/topology.rs",
     "src/tp/client.rs",
     "src/tp/mod.rs",
     "src/tp/queries.rs",
@@ -28,6 +32,7 @@ _LIB_DEPS = [
     "//third_party/rust_crates/vendor:glob",
     "//third_party/rust_crates/vendor:indexmap",
     "//third_party/rust_crates/vendor:regex-lite",
+    "//third_party/rust_crates/vendor:serde",
     "//third_party/rust_crates/vendor:serde_json",
     "//third_party/rust_crates/vendor:sha2",
 ]
@@ -73,8 +78,10 @@ cipd_prebuilt_file(
     path = "//prebuilt/third_party/perfetto/trace_processor_shell/%s/trace_processor_shell" % build_config.host_tag,
 )
 
+# The rule and its output need different names, or Bazel warns that
+# zpo_trace_processor_shell is both a rule and a file.
 copy_file(
-    name = "zpo_trace_processor_shell",
+    name = "copy_zpo_trace_processor_shell",
     src = ":trace_processor_shell",
     out = "zpo_trace_processor_shell",
     is_executable = True,
@@ -84,8 +91,8 @@ copy_file(
 filegroup(
     name = "zpo_with_trace_processor",
     srcs = [
+        ":copy_zpo_trace_processor_shell",
         ":zpo",
-        ":zpo_trace_processor_shell",
     ],
 )
 
@@ -103,6 +110,7 @@ host_test_data_files(
 host_rustc_test(
     name = "e2e_test",
     srcs = [
+        "tests/core_tests.rs",
         "tests/e2e.rs",
         "tests/fxt_writer.rs",
     ],
@@ -111,6 +119,8 @@ host_rustc_test(
     test_data = [":e2e_test_data"],
     deps = [
         ":lib",
+        "//third_party/rust_crates/vendor:regex-lite",
+        "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )

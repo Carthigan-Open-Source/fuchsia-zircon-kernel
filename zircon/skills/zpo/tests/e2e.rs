@@ -10,6 +10,7 @@
 //! standard library, change how FXT is imported, or change the shell's
 //! command line output.
 
+mod core_tests;
 mod fxt_writer;
 
 use fxt_writer::{BLOCKED, IDLE, Writer};
