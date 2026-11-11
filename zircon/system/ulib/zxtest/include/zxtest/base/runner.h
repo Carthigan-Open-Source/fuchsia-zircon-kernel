@@ -74,6 +74,10 @@ class TestDriverImpl final : public TestDriver, public LifecycleObserver {
   // called concurrently from multiple threads.
   bool CurrentTestHasAnyFailures() const { return current_test_has_any_failures_; }
 
+  // Returns whether the current test has any fatal failures so far. May be
+  // called concurrently from multiple threads.
+  bool CurrentTestHasFatalFailures() const { return current_test_has_fatal_failures_; }
+
   // Returns whether any test driven by this instance had any test failure.
   // This is not cleared on |TestDriverImpl::Reset|.
   bool HadAnyFailures() const { return had_any_failures_; }
@@ -273,9 +277,8 @@ class Runner {
   // Returns true if the current test is skipped.
   bool IsSkipped() const { return test_driver_.IsSkipped(); }
 
-  // Returns true if the current test should be aborted. This happens as a result of a fatal
-  // failure.
-  bool CurrentTestHasFatalFailures() const { return !test_driver_.Continue(); }
+  // Returns true if the current test has had a fatal failure.  A skip is not a fatal failure.
+  bool CurrentTestHasFatalFailures() const { return test_driver_.CurrentTestHasFatalFailures(); }
 
   // Returns whether the current test has experienced any type of failure.
   bool CurrentTestHasFailures() const { return test_driver_.CurrentTestHasAnyFailures(); }

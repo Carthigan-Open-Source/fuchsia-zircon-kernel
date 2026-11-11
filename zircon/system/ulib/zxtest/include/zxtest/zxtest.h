@@ -225,6 +225,7 @@ static inline void unittest_fails(void) {}
 
 #define ADD_FATAL_FAILURE(...) LIB_ZXTEST_FAIL_NO_RETURN(true, "", ##__VA_ARGS__)
 
+// A skip in |statement| is not a failure, but ASSERT_NO_FATAL_FAILURE still ends the test after it.
 #define ASSERT_NO_FATAL_FAILURE(statement, ...)                                                  \
   do {                                                                                           \
     LIB_ZXTEST_ASSERT_ERROR(LIB_ZXTEST_ABORT_IF_ERROR, true,                                     \
@@ -232,6 +233,9 @@ static inline void unittest_fails(void) {}
     statement;                                                                                   \
     LIB_ZXTEST_ASSERT_ERROR(LIB_ZXTEST_ABORT_IF_ERROR, true,                                     \
                             "Test registered fatal failures in " #statement ".", ##__VA_ARGS__); \
+    if (LIB_ZXTEST_IS_SKIPPED) {                                                                 \
+      return;                                                                                    \
+    }                                                                                            \
   } while (0)
 
 #define EXPECT_NO_FATAL_FAILURE(statement, ...)                                                  \

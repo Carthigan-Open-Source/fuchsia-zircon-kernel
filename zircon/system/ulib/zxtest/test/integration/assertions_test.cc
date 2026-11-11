@@ -755,6 +755,24 @@ TEST(ZxTestAssertionTest, AssertNoFatalFailureWithFailure) {
   TEST_CHECKPOINT();
 }
 
+void HelperFnSkip() { ZXTEST_SKIP("Skipped in helper."); }
+
+TEST(ZxTestAssertionTest, AssertNoFatalFailureWithSkip) {
+  TEST_EXPECTATION(CHECKPOINT_NOT_REACHED, NO_ERRORS | SKIPPED,
+                   "Failed to end test execution without a failure on helper skip.");
+  ASSERT_NO_FATAL_FAILURE(HelperFnSkip());
+  TEST_CHECKPOINT();
+}
+
+TEST(ZxTestAssertionTest, ExpectNoFatalFailureWithSkip) {
+  TEST_EXPECTATION(CHECKPOINT_REACHED, NO_ERRORS | SKIPPED, "Helper skip was a failure.");
+  EXPECT_NO_FATAL_FAILURE(HelperFnSkip());
+  ZX_ASSERT_MSG(!CURRENT_TEST_HAS_FATAL_FAILURE(), "Helper skip was a fatal failure.");
+  EXPECT_NO_FATAL_FAILURE(HelperFnSkip());
+  EXPECT_NO_FAILURES(HelperFnSkip());
+  TEST_CHECKPOINT();
+}
+
 TEST(ZxTestAssertionTest, AssertTrueCoerceTypeToBoolFailure) {
   TEST_EXPECTATION(CHECKPOINT_NOT_REACHED, HAS_ERRORS, "Failed to identify false.");
   int a = 0;
