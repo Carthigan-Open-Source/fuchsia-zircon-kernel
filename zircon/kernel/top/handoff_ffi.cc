@@ -4,15 +4,55 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/arch/asm.h>
+#include <lib/boot-options/boot-options.h>
+#include <lib/elfldltl/init-fini.h>
+#include <lib/thread-stack/abi.h>
 #include <stdint.h>
 #include <zircon/assert.h>
 
 #include <memory>
 #include <span>
 
+#include <arch/kernel_aspace.h>
 #include <kernel/ffi.h>
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
+#include <phys/handoff/zircon-abi-spec.h>
+
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+extern arch::AsmLabel __text_start;  // Defined by the linker script.
+
+// Declared in `<phys/handoff/zircon-abi-spec.h>` as `extern constinit const`
+// inside `extern "C"`, so the compiler knows it needs to emit a real
+// definition here to satisfy link-time references (from `-e`). Defining it as
+// `constexpr` here still allows constant folding inside the kernel, though its
+// members are only read by physboot and not by the kernel anyway.
+extern "C" constexpr ZirconAbiSpec kZirconAbiSpec = {
+    .machine_stack = kMachineStack,
+#if __has_feature(shadow_call_stack)
+    .shadow_call_stack = kShadowCallStack,
+#endif
+#if __has_feature(safe_stack)
+    .unsafe_stack = kUnsafeStack,
+#endif
+
+    .boot_constants{kBootConstants},
+
+    .kernel_aspace_base = KERNEL_ASPACE_BASE,
+    .kernel_aspace_size = KERNEL_ASPACE_SIZE,
+
+#if LK_DEBUGLEVEL >= 2
+    // Without debug support, this stays nullptr and physboot will panic if the
+    // `kernel.debug.boot-spin` boot option is used.
+    .debug_boot_spin_ready{gDebugBootSpinReady},
+#endif
+
+    // This is just handy for physboot to be able to print out.
+    .text_start{__text_start[0]},
+};
+
+const BootOptions* BootOptions::Get() { return kBootConstants.boot_options.get(); }
 
 extern "C" {
 
@@ -48,13 +88,28 @@ FFI_ALWAYS_INLINE const uint8_t* cpp_boot_constants_system_version_string(size_t
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const PhysHandoff* cpp_phys_handoff_get() { return gPhysHandoff; }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const uint8_t* cpp_phys_handoff_crashlog(size_t* size) {
   std::string_view crashlog = gPhysHandoff->crashlog.get();
   *size = crashlog.size();
   return reinterpret_cast<const uint8_t*>(crashlog.data());
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_phys_vmo_log(const PhysVmo* vmo, const char* prefix) {
+  vmo->Log(prefix);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_phys_handoff_call_init_array(const PhysHandoff* handoff) {
+  elfldltl::InitFiniInfo<>{handoff->init_array.get()}.callable_init_no_legacy()();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const PhysVmo* cpp_phys_handoff_extra_vmos(const PhysHandoff* handoff,
+                                                             size_t* count) {
+  std::span<const PhysVmo> extra_vmos = handoff->extra_vmos.get();
+  *count = extra_vmos.size();
+  return extra_vmos.data();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

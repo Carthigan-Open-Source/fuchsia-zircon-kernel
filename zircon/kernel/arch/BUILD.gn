@@ -49,6 +49,7 @@ kernel_rust_mod("arch-rs") {
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/zr",
+    "//zircon/kernel/phys/handoff:handoff-rs",
   ]
   if (current_cpu == "arm64") {
     deps += [ "//zircon/kernel/arch/arm64:arch-arm64-rs" ]

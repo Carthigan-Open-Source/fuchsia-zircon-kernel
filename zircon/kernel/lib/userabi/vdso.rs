@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::userabi_ffi::{HandoffEndElf, ZERO_FILL};
+use super::elf::HandoffEndElf;
 use crate::arch_rs;
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::arm64::arch_quirks_needs_arm_erratum_858921_mitigation;
@@ -41,6 +41,7 @@ use core::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 use debug::dprintf;
 use debug::ltracef;
 use fbl::RefPtr;
+use handoff::PhysElfImage;
 use kalloc::Box;
 use ksync::LockToken;
 use page::SIZE as PAGE_SIZE;
@@ -699,7 +700,7 @@ impl VDso {
         // Check the ELF segments are valid for the vDSO.
         for segment in &*elf_image.mappings {
             assert!(
-                !segment.perms.writable() && segment.paddr != ZERO_FILL,
+                !segment.perms.writable() && segment.paddr != PhysElfImage::ZERO_FILL,
                 "vDSO cannot have writable segment [{:#x}, {:#x})",
                 segment.vaddr,
                 segment.vaddr + segment.size
@@ -716,7 +717,7 @@ impl VDso {
             }
         }
 
-        let vmo = elf_image.vmo.clone().expect("vDSO VMO missing");
+        let vmo = elf_image.vmo.clone();
         let mut vmo_kernel_handles: [Option<KernelHandle<VmObjectDispatcher>>;
             Self::NUM_VDSO_VARIANTS] = [const { None }; Self::NUM_VDSO_VARIANTS];
 

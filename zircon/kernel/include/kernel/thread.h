@@ -1487,8 +1487,8 @@ inline void Thread::DumpTidDuringPanic(zx_koid_t tid, bool full) TA_NO_THREAD_SA
 }
 
 // Other thread-system bringup functions.
-void thread_init_early();
-void thread_secondary_cpu_entry() __NO_RETURN;
+extern "C" void thread_init_early();
+extern "C" void thread_secondary_cpu_entry() __NO_RETURN;
 
 // Call the arch-specific signal handler.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);

@@ -81,10 +81,6 @@ EXPAND_PLATFORM_CURRENT_RAW_TICKS_SYNCHRONIZED(14);
 EXPAND_PLATFORM_CURRENT_RAW_TICKS_SYNCHRONIZED(15);
 #undef EXPAND_PLATFORM_CURRENT_RAW_TICKS_SYNCHRONIZED
 
-zx_ticks_t platform_convert_early_ticks(arch::EarlyTicks sample) {
-  return rust_platform_convert_early_ticks(sample);
-}
-
 zx_status_t platform_set_oneshot_timer(zx_ticks_t deadline) {
   return rust_platform_set_oneshot_timer(deadline);
 }

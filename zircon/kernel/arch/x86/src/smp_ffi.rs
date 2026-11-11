@@ -20,15 +20,6 @@ unsafe extern "C" {
     /// The caller must ensure that `apic_ids` points to a live allocation of `cpu_count` valid
     /// APIC IDs and that this function is called once during single-threaded boot.
     pub(super) fn x86_allocate_ap_structures(apic_ids: *mut u32, cpu_count: u8) -> zx_status_t;
-
-    /// Initializes the idle threads for `secondary_cpu_count` secondary CPUs
-    /// (`lk_init_secondary_cpus`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that this function is called once during single-threaded SMP
-    /// initialization before secondary CPUs are brought online.
-    pub(super) fn lk_init_secondary_cpus(secondary_cpu_count: u32);
 }
 
 /// FFI entry point for [`x86_bringup_aps`].

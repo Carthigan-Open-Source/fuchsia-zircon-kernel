@@ -12,10 +12,10 @@ use zx_types::zx_restricted_state_t;
 use super::{GeneralRegsSource, UserEntryState};
 
 // Function pointer type aliases for standard architecture functions.
-pub type ArchEarlyInitFn = extern "C" fn();
-pub type ArchPrevmInitFn = extern "C" fn();
-pub type ArchInitFn = extern "C" fn();
-pub type ArchLateInitPercpuFn = extern "C" fn();
+pub type ArchEarlyInitFn = unsafe fn();
+pub type ArchPrevmInitFn = unsafe fn();
+pub type ArchInitFn = unsafe fn();
+pub type ArchLateInitPercpuFn = unsafe fn();
 pub type ArchEnterIdleStateFn = extern "C" fn();
 
 pub type ArchPrepareUspaceFn<Iframe> = unsafe extern "C" fn(&UserEntryState, *mut Iframe);

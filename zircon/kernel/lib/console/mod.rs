@@ -1298,14 +1298,6 @@ pub unsafe extern "C" fn rust_console_run_script_locked(string: *const c_char) -
 
 /// # Safety
 ///
-/// No special safety requirements, but marked unsafe to match C ABI export.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_shell_init() {
-    kernel_shell_init();
-}
-
-/// # Safety
-///
 /// This is unsafe because it calls FFI methods.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_panic_shell_start() {

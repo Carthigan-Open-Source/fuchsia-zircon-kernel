@@ -17,13 +17,10 @@ use super::vm::is_user_accessible;
 use crate::kernel::thread::ThreadLockGuard;
 use core::pin::Pin;
 use debug::{dprintf, ltracef};
-use zx_types::zx_restricted_state_t;
+use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET, zx_restricted_state_t};
 
 #[allow(dead_code)]
 const LOCAL_TRACE: u32 = 0;
-
-const ZX_TLS_STACK_GUARD_OFFSET: isize = -0x10;
-const ZX_TLS_UNSAFE_SP_OFFSET: isize = -0x8;
 
 pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
 

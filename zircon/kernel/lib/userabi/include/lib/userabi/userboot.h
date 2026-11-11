@@ -15,14 +15,10 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <vm/handoff-end.h>
 
-// Called at the end of the boot process in the main kernel initialization sequence.
-void userboot_init(HandoffEnd handoff_end);
+class VmObject;
 
 __BEGIN_CDECLS
-
-void rust_userboot_init(HandoffEnd* handoff_end);
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_boot_options_show(bool defaults, FILE* out);

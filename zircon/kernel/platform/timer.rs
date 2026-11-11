@@ -553,6 +553,24 @@ pub fn platform_shutdown_timer() {
     }
 }
 
+/// Convert a sample taken early on to a proper `zx_ticks_t`, if possible.
+/// This returns 0 if early samples are not convertible.
+#[inline]
+pub fn platform_convert_early_ticks(sample: libarch::EarlyTicks) -> zx_types::zx_ticks_t {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm_generic_timer::platform_convert_early_ticks(sample)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::timer::platform_convert_early_ticks(sample)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::timer::platform_convert_early_ticks(sample)
+    }
+}
+
 /// Platform timer tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "platform_timer")]

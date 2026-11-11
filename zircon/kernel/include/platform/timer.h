@@ -166,10 +166,6 @@ class Ratio;  // Fwd decl.
 void timer_set_ticks_to_time_ratio(const affine::Ratio& ticks_to_time);
 const affine::Ratio& timer_get_ticks_to_time_ratio();
 
-// Convert a sample taken early on to a proper zx_ticks_t, if possible.
-// This returns 0 if early samples are not convertible.
-zx_ticks_t platform_convert_early_ticks(arch::EarlyTicks sample);
-
 // A special version of `current_ticks` which is explicitly synchronized with
 // memory loads/stores in an architecture/timer specific way.  For example, when
 // using TSC as the ticks reference on an x64 system, there is nothing

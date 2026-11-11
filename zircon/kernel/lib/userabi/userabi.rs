@@ -9,7 +9,7 @@ pub mod resource;
 pub mod userabi_ffi;
 pub mod vdso;
 
-pub use userabi_ffi::HandoffEnd;
+pub use elf::{HandoffEnd, HandoffEndElf};
 pub use vdso::{VDso, valid_syscall_pc};
 
 use crate::counters::{
@@ -41,7 +41,7 @@ use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
 #[cfg(all(target_arch = "aarch64", debug_assertions))]
 use userabi_ffi::arm64_print_midr_cpu_name;
-use userabi_ffi::{HandoffEndElf, boot_options_show};
+use userabi_ffi::boot_options_show;
 #[cfg(enable_entropy_collector_test)]
 use userabi_ffi::{entropy_vmo, entropy_vmo_stream_size, entropy_was_lost};
 use zr::{defer, slice_from_raw_parts_mut};
@@ -337,9 +337,7 @@ fn bootstrap_vmos(
     };
 
     // ZBI VMO
-    if let Some(zbi) = handoff_end.zbi {
-        push_handle(zbi);
-    }
+    push_handle(handoff_end.zbi);
 
     // vDSO VMOs & TimeValues
     let (vdso, mut vdso_kernel_handles, time_values_handle) = VDso::create(&handoff_end.vdso);
@@ -427,7 +425,7 @@ fn bootstrap_vmos(
     }
 
     // Extra phys VMOs
-    for extra_vmo in handoff_end.extra_phys_vmos.into_iter().flatten() {
+    for extra_vmo in handoff_end.extra_phys_vmos {
         push_handle(extra_vmo);
     }
 

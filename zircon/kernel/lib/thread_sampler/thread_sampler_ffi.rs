@@ -11,19 +11,8 @@ use core::ffi::c_void;
 use zx_status::Status;
 use zx_types::{zx_koid_t, zx_status_t};
 
-use super::{THREAD_SAMPLER, sampler_percpu_init, sampler_percpu_shutdown};
+use super::{THREAD_SAMPLER, sampler_percpu_shutdown};
 use crate::arch_rs::GeneralRegsSource;
-
-/// Joins the active sampling session on the current CPU (`sampler::sampler_percpu_init`).
-///
-/// # Safety
-///
-/// The caller must ensure that interrupts are disabled on the current CPU (`ints_disabled()`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_sampler_percpu_init() {
-    // SAFETY: The caller guarantees interrupts are disabled on the current CPU.
-    unsafe { sampler_percpu_init() };
-}
 
 /// Exits the active sampling session on the current CPU (`sampler::sampler_percpu_shutdown`).
 ///

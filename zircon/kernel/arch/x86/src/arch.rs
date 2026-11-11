@@ -16,9 +16,8 @@ use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitFlags, LkInitL
 use kprint::kprintln;
 
 use super::arch_ffi::{
-    lk_secondary_cpu_entry, x86_cpu_feature_init, x86_cpu_feature_late_init_percpu,
-    x86_feature_debug, x86_mmu_early_init, x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init,
-    x86_uspace_entry,
+    x86_cpu_feature_init, x86_cpu_feature_late_init_percpu, x86_feature_debug, x86_mmu_early_init,
+    x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
 };
 use super::handoff::ZX_TLS_STACK_GUARD_OFFSET;
 #[cfg(sanitize = "safestack")]
@@ -32,6 +31,7 @@ use super::x86::{read_msr, write_msr, x86_cli, x86_get_cr0, x86_hlt};
 use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState};
 use crate::kernel::mp;
 use crate::kernel::thread::{self, Thread};
+use crate::top::main::lk_secondary_cpu_entry;
 
 const LOCAL_TRACE: u32 = 0;
 

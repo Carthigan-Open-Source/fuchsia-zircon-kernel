@@ -507,7 +507,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
       .vmar = {.size = elf.vaddr_size()},
       .info = {
           .relative_entry_point = elf.entry(),
-          .stack_size = elf.stack_size(),
+          .stack_size = stdbind::optional<size_t>{elf.stack_size()},
       }};
 
   fbl::AllocChecker ac;

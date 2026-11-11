@@ -7,6 +7,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_INIT_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_INIT_H_
 
-void kernel_init();
+extern "C" void kernel_init();
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_INIT_H_

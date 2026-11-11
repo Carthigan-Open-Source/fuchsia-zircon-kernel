@@ -70,6 +70,8 @@ FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Back
 FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full);
 FFI_ALWAYS_INLINE zx_duration_mono_t cpp_thread_runtime(const Thread* thread);
+FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() __NO_RETURN;
+FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_soft_cpu_affinity(const Thread* thread);
 FFI_ALWAYS_INLINE cpu_num_t cpp_thread_last_cpu(const Thread* thread);

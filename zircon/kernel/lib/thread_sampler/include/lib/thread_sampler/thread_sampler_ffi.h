@@ -13,7 +13,6 @@
 
 extern "C" {
 
-void rust_sampler_percpu_init();
 void rust_sampler_percpu_shutdown();
 void rust_thread_sampler_reschedule_marking();
 zx_status_t rust_thread_sampler_sample_thread(zx_koid_t pid, zx_koid_t tid,

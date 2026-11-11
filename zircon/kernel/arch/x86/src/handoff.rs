@@ -5,17 +5,13 @@
 // https://opensource.org/licenses/MIT
 
 use core::mem::size_of;
-use zr::{OpaqueBytes, OpaqueFacade};
+use zr::OpaqueBytes;
 
 use super::handoff_ffi::{InitializeBootCpuid, load_startup_gdt, load_startup_idt};
 use super::idt::_idt_startup;
 use super::mp_ffi::x86_init_percpu;
 use super::registers::X86_MSR_IA32_GS_BASE;
 use super::x86::{write_msr, x86_read_gs_offset64};
-
-/// Opaque facade for the C++ `ArchPhysHandoff` structure (`phys/handoff/arch-handoff.h`).
-#[repr(C)]
-pub struct ArchPhysHandoff(OpaqueFacade);
 
 /// Opaque facade covering the TLS prefix of the C++ `x86_percpu` structure (`arch/x86/mp.h`).
 #[repr(C, align(8))]
@@ -31,16 +27,17 @@ impl X86Percpu {
 
 /// Offset of `stack_guard` within `x86_percpu` (`ZX_TLS_STACK_GUARD_OFFSET` in `zircon/tls.h`,
 /// verified by `static_assert` in `arch/x86/mp.h`).
-pub const ZX_TLS_STACK_GUARD_OFFSET: usize = 0x10;
+pub const ZX_TLS_STACK_GUARD_OFFSET: usize = zx_types::ZX_TLS_STACK_GUARD_OFFSET as usize;
+zr::static_assert!(zx_types::ZX_TLS_STACK_GUARD_OFFSET >= 0);
 zr::static_assert!(ZX_TLS_STACK_GUARD_OFFSET + size_of::<usize>() <= size_of::<X86Percpu>());
 
 /// Offset of `kernel_unsafe_sp` within `x86_percpu` (`ZX_TLS_UNSAFE_SP_OFFSET` in `zircon/tls.h`,
 /// verified by `static_assert` in `arch/x86/mp.h`).
-pub const ZX_TLS_UNSAFE_SP_OFFSET: usize = 0x18;
+pub const ZX_TLS_UNSAFE_SP_OFFSET: usize = zx_types::ZX_TLS_UNSAFE_SP_OFFSET as usize;
+zr::static_assert!(zx_types::ZX_TLS_UNSAFE_SP_OFFSET >= 0);
 zr::static_assert!(ZX_TLS_UNSAFE_SP_OFFSET + size_of::<usize>() <= size_of::<X86Percpu>());
 
-/// Bootstraps the x86 boot CPU (CPU 0) immediately after physboot handoff
-/// (`ArchPostHandoffBootstrap`).
+/// Bootstraps the x86 boot CPU (CPU 0) immediately after physboot handoff.
 ///
 /// # Safety
 ///

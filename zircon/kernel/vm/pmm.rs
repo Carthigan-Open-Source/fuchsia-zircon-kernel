@@ -250,12 +250,16 @@ pub unsafe fn init(ranges: &[memalloc::Range]) -> Result<(), Status> {
 }
 
 /// Ends the PMM's role within the context of phys handoff: it frees all physical
-/// memory temporarily used for the hand-off from physboot.
+/// memory temporarily used for the hand-off from physboot. Since this memory
+/// includes that backing the hand-off struct itself (accessible via
+/// `gPhysHandoff`), this call is intended to be the last thing done in the process
+/// of ending the hand-off.
 ///
 /// # Safety
 ///
-/// Must be called at most once after hand-off from physboot completes, and not
-/// concurrently with [`init`].
+/// Must be called at most once after hand-off from physboot completes, after
+/// temporary hand-off memory has been unmapped and no pointers or references into
+/// temporary hand-off memory remain live, and not concurrently with [`init`].
 pub unsafe fn end_handoff() {
     // SAFETY: The caller guarantees the hand-off preconditions of `PmmNode::end_handoff`.
     unsafe { node().end_handoff() };
@@ -352,18 +356,6 @@ pub fn get_page_compression() -> Option<&'static crate::vm::compression::VmCompr
 #[unsafe(no_mangle)]
 extern "C" fn rust_pmm_node() -> *mut PmmNode {
     PMM_NODE.as_ptr()
-}
-
-/// C++ entry point for [`end_handoff`].
-///
-/// # Safety
-///
-/// Must be called at most once after hand-off from physboot completes, and not
-/// concurrently with [`init`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pmm_end_handoff() {
-    // SAFETY: The caller guarantees the hand-off preconditions of `end_handoff`.
-    unsafe { end_handoff() };
 }
 
 #[unsafe(no_mangle)]

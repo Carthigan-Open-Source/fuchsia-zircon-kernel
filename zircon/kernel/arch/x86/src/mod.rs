@@ -20,7 +20,7 @@ mod descriptor_ffi;
 pub mod fake_msr_access;
 pub mod feature;
 mod feature_ffi;
-mod handoff;
+pub mod handoff;
 mod handoff_ffi;
 pub mod hwp;
 mod hwp_ffi;
@@ -60,10 +60,11 @@ mod timer_freq;
 pub mod vm;
 pub mod x86;
 
-pub use arch_ffi::{
-    arch_early_init, arch_enter_uspace, arch_init, arch_late_init_percpu, arch_prepare_uspace,
-    arch_prevm_init,
+pub use arch::{
+    early_init as arch_early_init, init as arch_init, late_init_percpu as arch_late_init_percpu,
+    prevm_init as arch_prevm_init,
 };
+pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
 pub use ioport::IoBitmap;
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,

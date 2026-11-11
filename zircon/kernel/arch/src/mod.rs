@@ -453,6 +453,40 @@ pub fn set_blocking_disallowed(value: bool) {
     unsafe { cpp_arch_set_blocking_disallowed(value) }
 }
 
+pub use zx_types::ZX_TLS_STACK_GUARD_OFFSET;
+
+/// Returns the current compiler thread pointer (`tpidr_el1` on arm64, `tp` on riscv64, per-CPU
+/// `x86_percpu` pointer via `%gs:0` on x86_64).
+///
+/// Reads the register via inline assembly rather than `__builtin_thread_pointer()` because
+/// `llvm.thread.pointer` is `memory(none)` and would be CSE'd across `thread_init_early()` when
+/// `lk_main` updates the early-boot stack guard before installing the initial `Thread`.
+///
+/// On `x86_64`, because this returns the current CPU's per-CPU pointer rather than a per-thread
+/// pointer, dereferencing the returned pointer requires interrupts or preemption/CPU migration to
+/// be disabled.
+#[inline(always)]
+pub fn get_current_compiler_thread_pointer() -> *mut u8 {
+    let tp: usize;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Reads `tpidr_el1`, the kernel compiler thread-pointer register on arm64.
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el1", out(reg) tp, options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: Reads `tp`, the kernel compiler thread-pointer register on riscv64.
+    unsafe {
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: In kernel mode on x86_64, `%gs:0` (`x86_percpu::direct`) is a valid 64-bit self
+    // pointer once `post_handoff_bootstrap` / secondary per-CPU setup has initialized `%gs.base`.
+    unsafe {
+        tp = x86::x86::x86_read_gs_offset64::<0>() as usize;
+    }
+    core::ptr::with_exposed_provenance_mut(tp)
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod sys {
     unsafe extern "C" {
@@ -476,6 +510,36 @@ mod sys {
         pub fn platform_mp_cpu_unplug(
             cpu_id: crate::kernel::types::cpu_num_t,
         ) -> zx_types::zx_status_t;
+    }
+}
+
+/// Performs minimal architecture-specific boot CPU setup right after taking over from physboot.
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU during `post_handoff_bootstrap` with interrupts disabled,
+/// before per-CPU state or the trampoline mapping is torn down/used, and with a valid
+/// `arch_handoff` pointer from physboot.
+#[inline(always)]
+pub unsafe fn post_handoff_bootstrap(arch_handoff: *const ::handoff::ArchPhysHandoff) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = arch_handoff;
+        // SAFETY: Forwarded from `post_handoff_bootstrap` on the boot CPU.
+        unsafe { arm64::arch::post_handoff_bootstrap() };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Forwarded from `post_handoff_bootstrap` on the boot CPU with a valid
+        // `arch_handoff`.
+        unsafe { riscv64::arch::post_handoff_bootstrap(arch_handoff.cast()) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = arch_handoff;
+        // SAFETY: Forwarded from `post_handoff_bootstrap` on CPU 0 at CPL 0 before `%gs.base` is
+        // switched from physboot's temporary per-CPU ABI region.
+        unsafe { x86::handoff::post_handoff_bootstrap() };
     }
 }
 

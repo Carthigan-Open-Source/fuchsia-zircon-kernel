@@ -90,10 +90,6 @@ extern char _end[];
 
 __BEGIN_CDECLS
 
-// Ends the VM's role within the context of phys handoff: it destroys the VMAR
-// containing the mappings backing temporary hand-off data.
-void vm_end_handoff();
-
 // return a pointer to the zero page
 __CONST vm_page_t* vm_get_zero_page();
 

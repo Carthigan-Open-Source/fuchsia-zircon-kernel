@@ -17,7 +17,7 @@
 //
 // This should be called once on the boot CPU (|BOOT_CPU_ID|), before we've gone SMP, but after the
 // platform timer has been initialized since it needs to perform ticks to time conversion.
-void lockup_init();
+extern "C" void lockup_init();
 
 // Initialize the lockup detector for the calling CPU.
 //

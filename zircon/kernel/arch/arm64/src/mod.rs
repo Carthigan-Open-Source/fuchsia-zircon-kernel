@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-mod arch;
+pub mod arch;
 mod asid_allocator;
 pub mod cache;
 pub mod crashlog;

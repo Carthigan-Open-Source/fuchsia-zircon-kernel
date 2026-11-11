@@ -64,7 +64,7 @@ constexpr uint64_t kHandoffVirtualAddress = 0xffff'ffff'0000'0000;
 class PhysBootTimes {
  public:
   // These are various time points sampled during physboot's work.
-  // kernel/top/handoff.cc has a kcounter corresponding to each of these.
+  // kernel/top/handoff.rs has a kcounter corresponding to each of these.
   // When a new time point is added here, a new kcounter must be added
   // there to make that sample visible anywhere.
   enum Index : size_t {
@@ -119,8 +119,11 @@ struct PhysVmo : public PhysVmObject {
   }
 
   void Log(const char* prefix) const {
-    printf("%s: | [0x%016" PRIx64 ", 0x%016" PRIx64 ") | VMO  | %-*s|\n",  //
-           prefix, addr, addr + stream_size, static_cast<int>(name.size() - 3), name.data());
+    std::string_view vmo_name{name.data(), name.size()};
+    vmo_name = vmo_name.substr(0, vmo_name.find('\0'));
+    printf("%s: | [0x%016" PRIx64 ", 0x%016" PRIx64 ") | VMO  | %-*.*s|\n",  //
+           prefix, addr, addr + stream_size, static_cast<int>(name.size() - 3),
+           static_cast<int>(vmo_name.size()), vmo_name.data());
   }
 
   // The physical address of the memory.
@@ -287,7 +290,7 @@ static_assert(std::is_default_constructible_v<PhysVmar>);
 struct PhysElfImage {
   struct Info {
     uintptr_t relative_entry_point = 0;  // Add to VMAR base address.
-    std::optional<size_t> stack_size;
+    stdbind::optional<size_t> stack_size;
   };
 
   // This value in .vmar.mappings[n].paddr indicates the mapping is for
@@ -449,7 +452,9 @@ static_assert(std::is_default_constructible_v<PhysHandoff>);
 
 extern "C" {
 
-const PhysHandoff* cpp_phys_handoff_get();
+void cpp_phys_vmo_log(const PhysVmo* vmo, const char* prefix);
+void cpp_phys_handoff_call_init_array(const PhysHandoff* handoff);
+const PhysVmo* cpp_phys_handoff_extra_vmos(const PhysHandoff* handoff, size_t* count);
 
 // Accessors for individual PhysHandoff fields, for Rust callers that cannot see
 // through the PhysHandoffSpan and stdbind::optional templates.

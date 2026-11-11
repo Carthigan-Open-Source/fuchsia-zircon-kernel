@@ -186,13 +186,7 @@ fn read_cntvct() -> u64 {
     TIMER_REG_CNTVCT.read()
 }
 
-/// Early tick sample delivered by the assembly macro `sample_ticks`.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct EarlyTicks {
-    pub cntpct_el0: u64,
-    pub cntvct_el0: u64,
-}
+pub use libarch::EarlyTicks;
 
 zr::static_assert_size_and_align!(EarlyTicks, 16, 8);
 zr::static_assert_size_and_align!(DcfgArmGenericTimerDriver, 16, 4);
@@ -857,12 +851,6 @@ init::lk_init_hook!(
 );
 
 // C FFI entrypoints for callers in C++.
-
-/// FFI entry point for [`platform_convert_early_ticks`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_convert_early_ticks(sample: EarlyTicks) -> zx_ticks_t {
-    platform_convert_early_ticks(sample)
-}
 
 /// FFI entry point for [`platform_set_oneshot_timer`].
 #[unsafe(no_mangle)]

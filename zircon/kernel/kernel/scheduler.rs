@@ -14956,15 +14956,6 @@ pub unsafe extern "C" fn rust_scheduler_set_curr_cpu_active(is_active: bool) {
     unsafe { Scheduler::set_curr_cpu_active(is_active) };
 }
 
-/// Returns true if new wakeup accounting is enabled. See `enable_new_wakeup_accounting`.
-///
-/// # Safety
-/// No preconditions beyond boot options having been initialized.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_enable_new_wakeup_accounting() -> bool {
-    enable_new_wakeup_accounting()
-}
-
 /// # Safety
 /// `sched` must be valid and its `queue_lock_` must be held.
 #[unsafe(no_mangle)]

@@ -13,12 +13,10 @@
 #include <vm/arch_vm_aspace.h>
 #include <vm/arch_vm_aspace_ffi.h>
 #include <vm/fault.h>
-#include <vm/handoff-end.h>
 
 #include <ktl/enforce.h>
 
 extern "C" {
-paddr_t cpp_kernel_physical_address_of(uintptr_t va);
 zx_status_t cpp_vmm_page_fault_handler(uint64_t tval, uint32_t flags);
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations below once
@@ -108,10 +106,6 @@ FFI_ALWAYS_INLINE vaddr_t cpp_arch_vm_aspace_next_user_page_table_offset(vaddr_t
 FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(
     VmPageDoublyLinkedList* mmu_pages) {
   ArchVmAspace::HandoffPageTablesFromPhysboot(mmu_pages);
-}
-
-FFI_ALWAYS_INLINE paddr_t cpp_kernel_physical_address_of(uintptr_t va) {
-  return KernelPhysicalAddressOf(va);
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vmm_page_fault_handler(uint64_t tval, uint32_t flags) {

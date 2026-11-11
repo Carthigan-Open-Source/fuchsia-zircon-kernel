@@ -30,9 +30,6 @@ class ThreadSampler {
 
 inline ThreadSampler gThreadSampler{};
 
-// Joins the sampling session on the current cpu if one exists.
-inline void sampler_percpu_init() { rust_sampler_percpu_init(); }
-
 // Exit the sampling session on the current cpu if one exists.
 inline void sampler_percpu_shutdown() { rust_sampler_percpu_shutdown(); }
 

@@ -36,13 +36,13 @@ struct PlatformCpuResumeState {
 };
 
 /* super early platform initialization, before almost everything */
-void platform_early_init();
+extern "C" void platform_early_init();
 
 /* Perform any set up required before virtual memory is enabled, or the heap is set up. */
-void platform_prevm_init();
+extern "C" void platform_prevm_init();
 
 /* later init, after the kernel has come up */
-void platform_init();
+extern "C" void platform_init();
 
 /* platform_halt halts the system and performs the |suggested_action|.
  *

@@ -81,14 +81,6 @@ unsafe extern "C" {
     /// `rsp0` are initialized, and `iframe` points to a valid user-space [`Iframe`].
     #[cfg(not(sanitize = "safestack"))]
     pub fn x86_uspace_entry(iframe: *const Iframe) -> !;
-
-    /// Kernel secondary CPU entry point (`lk_secondary_cpu_entry` in `top/main.cc`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that early secondary CPU initialization has completed on the calling
-    /// CPU.
-    pub fn lk_secondary_cpu_entry();
 }
 
 #[cfg(console_enabled)]
@@ -111,57 +103,6 @@ pub mod console {
             context: *mut CpuContext,
         ) -> zx_status_t;
     }
-}
-
-/// FFI entry point for [`super::arch::early_init`].
-///
-/// # Safety
-///
-/// The caller must ensure that this function is called once on CPU 0 during early boot before the
-/// VM and heap are initialized.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_early_init() {
-    // SAFETY: Caller guarantees single-CPU early boot context on CPU 0.
-    unsafe { super::arch::early_init() };
-}
-
-/// FFI entry point for [`super::arch::prevm_init`].
-///
-/// # Safety
-///
-/// The caller must ensure that this function is called once on CPU 0 during pre-VM boot.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_prevm_init() {
-    // SAFETY: Caller guarantees single-CPU pre-VM boot context on CPU 0.
-    unsafe { super::arch::prevm_init() };
-}
-
-/// FFI entry point for [`super::arch::init`].
-///
-/// # Safety
-///
-/// The caller must ensure that this function is called once on CPU 0 while only CPU 0 is online
-/// and after early feature, kernel address space, and VM initialization have completed.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_init() {
-    // SAFETY: Caller guarantees single-CPU `arch_init` context on CPU 0.
-    unsafe { super::arch::init() };
-}
-
-/// FFI entry point for [`super::arch::late_init_percpu`].
-///
-/// # Safety
-///
-/// The caller must ensure that this function is called on CPU 0 during late arch initialization
-/// after topology and platform initialization have completed.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_late_init_percpu() {
-    // SAFETY: Caller guarantees late arch initialization context on CPU 0.
-    unsafe { super::arch::late_init_percpu() };
 }
 
 /// FFI entry point for [`super::arch::prepare_uspace`].

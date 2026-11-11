@@ -32,6 +32,7 @@ use crate::pdev_power::{
 use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
+use crate::top::main::lk_init_secondary_cpus;
 use crate::vm::pmm;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
 use boot_options::BootOptions;
@@ -84,7 +85,6 @@ unsafe extern "C" {
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
     fn cpp_print_current_thread_backtrace();
-    fn lk_init_secondary_cpus(secondary_cpu_count: u32);
 }
 
 /// The console is compiled out, so the panic shell is a no-op like the

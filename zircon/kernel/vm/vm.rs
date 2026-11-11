@@ -32,7 +32,6 @@ const LOCAL_TRACE: u32 = 0;
 
 unsafe extern "C" {
     static __executable_start: [c_char; 0];
-    fn cpp_kernel_physical_address_of(va: usize) -> u64;
 }
 
 #[repr(transparent)]
@@ -187,8 +186,7 @@ unsafe fn register_vmar(phys_vmar: &PhysVmar) -> RefPtr<VmAddressRegion> {
 /// `va` must be in `[__executable_start, __data_end)`, the physically contiguous part of the image.
 /// The bss pages are not necessarily contiguous with it.
 pub unsafe fn kernel_physical_address_of(va: usize) -> PAddr {
-    // SAFETY: The caller guarantees the range that `KernelPhysicalAddressOf` requires.
-    PAddr::from(unsafe { cpp_kernel_physical_address_of(va) })
+    PAddr(crate::top::handoff::KernelPhysicalAddressOf(va))
 }
 
 /// Whether the virtual heap is enabled.
@@ -251,8 +249,7 @@ extern "C" fn rust_vm_get_kernel_heap_size() -> usize {
 ///
 /// Must be called at most once during single-threaded early boot before `heap_init` or `vm_init`,
 /// while `gPhysHandoff` is valid.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn vm_init_preheap() {
+pub(crate) unsafe fn vm_init_preheap() {
     // Initialize VMM data structures.
     // SAFETY: The caller guarantees single-threaded early-boot execution at most once.
     unsafe { VmAspace::kernel_aspace_init_pre_heap() };
@@ -311,8 +308,7 @@ unsafe extern "C" fn vm_init_preheap() {
 ///
 /// Must be called at most once during single-threaded early boot after `vm_init_preheap` and
 /// `heap_init`, while `gPhysHandoff` is valid.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn vm_init() {
+pub(crate) unsafe fn vm_init() {
     ltrace_entry!();
 
     // grab a page and mark it as the zero page
@@ -373,8 +369,7 @@ unsafe extern "C" fn vm_init() {
 ///
 /// Must be called at most once sequentially after `vm_init` (with no concurrent access), when
 /// ending hand-off from physboot.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn vm_end_handoff() {
+pub(crate) unsafe fn vm_end_handoff() {
     // SAFETY: The caller guarantees `vm_end_handoff` is called at most once sequentially after
     // `vm_init` with no concurrent access to `TEMPORARY_HANDOFF_VMAR`.
     let temporary_handoff_vmar = unsafe { (*TEMPORARY_HANDOFF_VMAR.0.get()).take() };

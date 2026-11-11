@@ -161,6 +161,8 @@ unsafe extern "C" {
         vmo_paged_raw: *mut crate::vm::vm_object_paged::VmObjectPaged,
         offset: u64,
     ) -> zx_status_t;
+    fn cpp_thread_current_become_idle() -> !;
+    fn cpp_thread_create_idle_thread(cpu_num: cpu_num_t) -> *mut Thread;
 }
 
 /// Stage at which a migration function may be executed (`Thread::MigrateStage`).
@@ -4226,6 +4228,31 @@ pub unsafe fn current_preemption_state() -> *const PreemptionState {
     // SAFETY: Caller guarantees `current` is the valid, live current thread; projecting the field
     // through the raw pointer forms no reference.
     unsafe { &raw const (*current).preemption_state }
+}
+
+/// Creates an idle thread for the specified secondary CPU.
+///
+/// # Safety
+///
+/// `cpu_num` must be in `1..SMP_MAX_CPUS`, and this function must be called at most once per
+/// secondary CPU before that CPU starts executing.
+#[inline]
+pub unsafe fn create_idle_thread(cpu_num: cpu_num_t) -> Option<ThreadPtr> {
+    // SAFETY: Caller guarantees `cpu_num` is a valid secondary CPU ID with uninitialized per-CPU
+    // idle thread storage, and `cpp_thread_create_idle_thread` returns a valid `Thread*` or null.
+    unsafe { ThreadPtr::from_raw(cpp_thread_create_idle_thread(cpu_num)) }
+}
+
+/// Transitions the current boot thread into the idle thread and enables interrupts to start the
+/// scheduler. Never returns.
+///
+/// # Safety
+///
+/// Interrupts must be disabled and the caller must be the current CPU's initial bootstrap thread.
+#[inline]
+pub unsafe fn current_become_idle() -> ! {
+    // SAFETY: Caller guarantees interrupts are disabled on the CPU's initial bootstrap thread.
+    unsafe { cpp_thread_current_become_idle() }
 }
 
 /// Increments the preempt disable counter for the current thread.

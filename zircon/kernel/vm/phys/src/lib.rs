@@ -346,9 +346,9 @@ where
                 // No need to backtrack on the next call to `next()`.
                 self.ranges = inner_iter;
             }
-            return Some(result);
+            Some(result)
         } else {
-            return Some(Err(SelectionError::NoBookKeepingSpace(start_of_arena)));
+            Some(Err(SelectionError::NoBookKeepingSpace(start_of_arena)))
         }
     }
 }

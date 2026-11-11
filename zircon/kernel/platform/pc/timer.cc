@@ -44,7 +44,6 @@ void rust_platform_stop_timer();
 void rust_platform_shutdown_timer();
 zx_status_t rust_platform_suspend_timer_curr_cpu();
 zx_status_t rust_platform_resume_timer_curr_cpu();
-zx_instant_mono_ticks_t rust_platform_convert_early_ticks(arch::EarlyTicks sample);
 bool rust_platform_usermode_can_access_tick_registers();
 
 }  // extern "C"
@@ -130,10 +129,6 @@ void platform_shutdown_timer() { rust_platform_shutdown_timer(); }
 zx_status_t platform_suspend_timer_curr_cpu() { return rust_platform_suspend_timer_curr_cpu(); }
 
 zx_status_t platform_resume_timer_curr_cpu() { return rust_platform_resume_timer_curr_cpu(); }
-
-zx_instant_mono_ticks_t platform_convert_early_ticks(arch::EarlyTicks sample) {
-  return rust_platform_convert_early_ticks(sample);
-}
 
 bool platform_usermode_can_access_tick_registers() {
   return rust_platform_usermode_can_access_tick_registers();

@@ -35,7 +35,7 @@ void dlog_panic_start();
 void dlog_bluescreen_init();
 
 // Initialize the debuglog subsystem. Called once at extremely early boot.
-void dlog_init_early();
+extern "C" void dlog_init_early();
 
 // Accessor to quickly determine if the debuglog bypass is enabled.
 bool dlog_bypass();

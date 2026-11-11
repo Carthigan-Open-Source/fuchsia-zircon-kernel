@@ -14,6 +14,7 @@ use super::vm::is_kernel_address;
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
 use crate::counters;
 use crate::kernel::types::PAddr;
+use crate::top::handoff::{KernelPhysicalAddressOf, physmap_base, physmap_size};
 use crate::vm::arch_vm_aspace::*;
 use crate::vm::page::VmPageDoublyLinkedList;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -469,14 +470,6 @@ fn riscv64_current_asid() -> u16 {
     Satp::read().asid()
 }
 
-// C FFI imports
-
-unsafe extern "C" {
-    fn cpp_kernel_physical_address_of(va: usize) -> u64;
-    static gPhysmapBase: usize;
-    static gPhysmapSize: usize;
-}
-
 /// Marks `paddr`'s page accessed, returning whether it has a `vm_page_t` at all.
 ///
 /// Mappings for physical VMOs do not, and so have no accessed state to update --
@@ -502,18 +495,16 @@ fn free_page_table_page(paddr: u64) {
     }
 }
 
+// `gPhysmapBase` and `gPhysmapSize` are set once during handoff, before any of this code runs.
 #[inline(always)]
 fn paddr_to_physmap(pa: u64) -> *mut u8 {
-    // SAFETY: `gPhysmapBase` is a C++ global fixed before any of this code runs, and
-    // the arithmetic only forms an address without accessing memory.
-    unsafe { (gPhysmapBase + (pa as usize)) as *mut u8 }
+    debug_assert!((pa as usize) < physmap_size());
+    core::ptr::with_exposed_provenance_mut(physmap_base().wrapping_add(pa as usize))
 }
 
 #[inline(always)]
 fn physmap_to_paddr(ptr: *const u8) -> u64 {
-    // SAFETY: `gPhysmapBase` is a C++ global fixed before any of this code runs, and
-    // the arithmetic only forms an address without accessing memory.
-    unsafe { (ptr as usize - gPhysmapBase) as u64 }
+    (ptr.addr() - physmap_base()) as u64
 }
 
 /// Argument to SfenceVma.  Used to perform TLB invalidation on an optional range
@@ -1024,9 +1015,8 @@ pub(crate) fn riscv64_mmu_early_init() {
             MMU_PT_KERNEL_ENTRIES,
         );
 
-        KERNEL_TRANSLATION_TABLE_PHYS.init(cpp_kernel_physical_address_of(core::ptr::addr_of!(
-            KERNEL_TRANSLATION_TABLE.0
-        ) as usize));
+        KERNEL_TRANSLATION_TABLE_PHYS
+            .init(KernelPhysicalAddressOf((&raw const KERNEL_TRANSLATION_TABLE).addr()) as u64);
     }
 
     // Make sure it's visible to the cpu.
@@ -1091,11 +1081,8 @@ pub(crate) fn riscv64_mmu_init() {
 
 /// Returns the physical address of the bootstrap translation table for secondary CPU boot.
 fn riscv64_get_bootstrap_translation_table() -> u64 {
-    // SAFETY: taking the address of `BOOTSTRAP_TRANSLATION_TABLE` accesses nothing. The table is a
-    // kernel-lifetime static, mutated only during early MMU init before secondaries run.
-    unsafe {
-        cpp_kernel_physical_address_of(core::ptr::addr_of!(BOOTSTRAP_TRANSLATION_TABLE.0) as usize)
-    }
+    let va = (&raw const BOOTSTRAP_TRANSLATION_TABLE).addr();
+    KernelPhysicalAddressOf(va) as u64
 }
 
 /// Finds the index of the first valid entry in a page table.
@@ -2903,8 +2890,7 @@ impl Riscv64ArchVmAspace {
             }
         };
 
-        // SAFETY: `gPhysmapSize` is a C++ global initialized before MMU operations run.
-        debug_assert!((paddr as usize) < unsafe { gPhysmapSize });
+        debug_assert!((paddr as usize) < physmap_size());
 
         // Upstream `AllocPageTable()` does both of these.  The count is what lets
         // teardown tell whether the address space handed every page table back.

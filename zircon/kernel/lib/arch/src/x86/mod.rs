@@ -12,6 +12,7 @@ mod feature;
 mod intrin;
 mod speculation;
 mod system;
+mod ticks;
 
 pub use apic_id::*;
 pub use bug::*;
@@ -22,6 +23,7 @@ pub use feature::*;
 pub use intrin::*;
 pub use speculation::*;
 pub use system::*;
+pub use ticks::*;
 
 /// Enumeration of vendors.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

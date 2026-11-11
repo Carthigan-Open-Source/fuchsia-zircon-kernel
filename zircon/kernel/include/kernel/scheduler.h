@@ -177,7 +177,6 @@ void rust_scheduler_reschedule_internal(Thread* current_thread);
 cpu_mask_t rust_scheduler_peek_active_mask();
 void rust_scheduler_set_idle(const Scheduler* sched, bool is_idle);
 void rust_scheduler_set_curr_cpu_active(bool is_active);
-bool rust_scheduler_enable_new_wakeup_accounting();
 void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessingRate active_rate,
                                                 SchedProcessingRate max_rate, bool has_domain);
 zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
@@ -229,10 +228,6 @@ class Scheduler {
  public:
   class RunQueue;
   using Affine = sched::Affine<10>;
-
-  // Returns true if new scheduler wakeup accounting is enabled either by boot
-  // option or gn arg.
-  static bool EnableNewWakeupAccounting() { return rust_scheduler_enable_new_wakeup_accounting(); }
 
   // Minimum fair time slice. Set to avoid excessive reschedule overhead.
   // TODO(eieio): This needs to be revised and/or scaled for lower OPPs.

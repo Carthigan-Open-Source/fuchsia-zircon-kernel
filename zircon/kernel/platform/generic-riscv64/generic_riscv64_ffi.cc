@@ -61,10 +61,6 @@ void platform_specific_halt(platform_halt_action suggested_action, zircon_crash_
 
 // <platform/timer.h>
 
-zx_instant_mono_ticks_t platform_convert_early_ticks(arch::EarlyTicks sample) {
-  return rust_platform_convert_early_ticks(sample.time);
-}
-
 zx_status_t platform_set_oneshot_timer(zx_ticks_t deadline) {
   return rust_platform_set_oneshot_timer(deadline);
 }

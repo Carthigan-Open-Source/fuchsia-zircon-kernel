@@ -132,12 +132,11 @@ define_raw_ticks_exports! {
         | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES;
 }
 
-/// Converts an `arch::EarlyTicks` sample (its `time` field, a raw `rdtime`
+/// Converts an [`libarch::EarlyTicks`] sample (its `time` field, a raw `rdtime`
 /// value) to monotonic ticks.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_convert_early_ticks(sample_time: u64) -> zx_instant_mono_ticks_t {
-    // The C++ adds a uint64_t and a zx_ticks_t, so the sum wraps.
-    (sample_time as zx_ticks_t).wrapping_add(timer_get_mono_ticks_offset())
+pub fn platform_convert_early_ticks(sample: libarch::EarlyTicks) -> zx_instant_mono_ticks_t {
+    // Sum wraps modulo 2^64 to apply a signed monotonic offset to the raw u64 counter.
+    (sample.time as zx_ticks_t).wrapping_add(timer_get_mono_ticks_offset())
 }
 
 /// Arms the oneshot timer of the current CPU to fire at `deadline` raw ticks.

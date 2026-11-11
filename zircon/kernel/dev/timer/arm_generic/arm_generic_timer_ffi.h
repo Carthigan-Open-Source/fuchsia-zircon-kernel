@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_DEV_TIMER_ARM_GENERIC_ARM_GENERIC_TIMER_FFI_H_
 #define ZIRCON_KERNEL_DEV_TIMER_ARM_GENERIC_ARM_GENERIC_TIMER_FFI_H_
 
-#include <lib/arch/ticks.h>
 #include <lib/zbi-format/driver-config.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
@@ -30,7 +29,6 @@ zx_ticks_t rust_platform_current_raw_ticks_synchronized_12();
 zx_ticks_t rust_platform_current_raw_ticks_synchronized_13();
 zx_ticks_t rust_platform_current_raw_ticks_synchronized_14();
 zx_ticks_t rust_platform_current_raw_ticks_synchronized_15();
-zx_ticks_t rust_platform_convert_early_ticks(arch::EarlyTicks sample);
 zx_status_t rust_platform_set_oneshot_timer(zx_ticks_t deadline);
 void rust_platform_stop_timer();
 void rust_platform_shutdown_timer();

@@ -1091,13 +1091,7 @@ pub fn platform_resume_timer_curr_cpu() -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
-/// Represents a raw early tick sample collected before the platform timer is initialized.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EarlyTicks {
-    /// Raw TSC value sampled during early boot.
-    pub tsc: u64,
-}
+pub use libarch::EarlyTicks;
 
 zr::static_assert_size_and_align!(EarlyTicks, 8, 8);
 
@@ -1180,12 +1174,6 @@ pub extern "C" fn rust_platform_suspend_timer_curr_cpu() -> Result<(), Status> {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_platform_resume_timer_curr_cpu() -> Result<(), Status> {
     platform_resume_timer_curr_cpu()
-}
-
-/// FFI entry point for [`platform_convert_early_ticks`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_convert_early_ticks(sample: EarlyTicks) -> zx_instant_mono_ticks_t {
-    platform_convert_early_ticks(sample)
 }
 
 /// FFI entry point for [`platform_usermode_can_access_tick_registers`].

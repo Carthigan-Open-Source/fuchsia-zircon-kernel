@@ -75,6 +75,7 @@ rustc_bindgen("handoff-rs.bindgen") {
 
   cpp = true
   headers = [
+    "include/phys/handoff/boot-constants.h",
     "include/phys/handoff/handoff.h",
     "include/phys/handoff/zircon-abi-spec.h",
   ]
@@ -91,6 +92,7 @@ rustc_bindgen("handoff-rs.bindgen") {
   function_blocklist = [ ".*" ]
 
   type_allowlist = [
+    "BootConstants",
     "PhysHandoff",
 
     # ZirconAbiSpec::Stack is used by //zircon/kernel/lib/thread-stack, whose
@@ -99,6 +101,7 @@ rustc_bindgen("handoff-rs.bindgen") {
     "ZirconAbiSpec::Stack",
   ]
   type_blocklist = [
+    "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
     "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
   ]
 
@@ -115,9 +118,46 @@ rustc_bindgen("handoff-rs.bindgen") {
   # Always better.
   rustified_enum = [ ".*" ]
 
-  raw_lines = [ "use stdbind::Optional as stdbind_optional;" ]
+  auto_derive_traits = [ [
+        "PhysElfImage_Info",
+        [
+          "Debug",
+          "Copy",
+          "Clone",
+        ],
+      ] ]
+
+  raw_lines = [
+    "use libarch::EarlyTicks as arch_EarlyTicks;",
+    "use stdbind::Optional as stdbind_optional;",
+  ]
 
   replacements = [
+    # PhysVmObject::Name is zero-initialized on construction (`Name name{};`).
+    [
+      "pub type PhysVmObject_Name = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>;",
+      "pub type PhysVmObject_Name = [u8; \\1];",
+    ],
+
+    # Wrap opaque C++ blobs (such as std::optional unions and padding) in
+    # MaybeUninit so forming shared references is sound even when trailing or
+    # disengaged bytes are uninitialized.
+    [
+      "#\\[derive\\(PartialEq, Eq, Copy, Clone, Debug, Hash\\)\\]\n#\\[repr\\(([^\n]+)\\)\\]\npub struct (__BindgenOpaqueArray[0-9]*)<T>\\(pub T\\);\nimpl<T: Copy \\+ Default, const N: usize> Default for __BindgenOpaqueArray[0-9]*<\\[T; N\\]> \\{\n    fn default\\(\\) -> Self \\{\n        Self\\(\\[<T as Default>::default\\(\\); N\\]\\)\n    \\}\n\\}",
+      "#[derive(Debug, Copy, Clone)]\n#[repr(\\1)]\npub struct \\2<T: ::core::marker::Copy>(::core::mem::MaybeUninit<T>);\nimpl<T: ::core::marker::Copy> Default for \\2<T> {\n    fn default() -> Self {\n        Self(::core::mem::MaybeUninit::zeroed())\n    }\n}",
+    ],
+    [
+      "pub _bindgen_opaque_blob: \\[([^;]+); ([0-9]+usize)\\],",
+      "pub _bindgen_opaque_blob: [::core::mem::MaybeUninit<\\1>; \\2],",
+    ],
+
+    # `crypto::global_prng::EarlyBootSeed` moves out of `entropy_pool` in place
+    # during early boot.
+    [
+      "pub entropy_pool: (__BindgenOpaqueArray[0-9]*<[^>]+>),",
+      "pub entropy_pool: ::core::cell::UnsafeCell<\\1>,",
+    ],
+
     # Drop "k" prefixes since that's a C++-ism that doesn't help with
     # readability on the Rust side.
     [
@@ -140,5 +180,6 @@ kernel_rust_crate("handoff-rs") {
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",
+    "//zircon/kernel/lib/arch:arch-rs",
   ]
 }

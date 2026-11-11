@@ -297,11 +297,11 @@ fn is_size_in_range(size: usize) -> bool {
 ///
 /// The caller must ensure this is called once during early boot before concurrent heap operations.
 #[inline(always)]
-pub(crate) unsafe fn rust_heap_init() {
+pub unsafe fn heap_init() {
     #[cfg(not(kernel_memory_profiler))]
     {
         // Initialize the LazyInit static since DoublyLinkedList::new() returns impl PinInit.
-        // SAFETY: rust_heap_init is called once during early boot.
+        // SAFETY: heap_init is called once during early boot.
         unsafe {
             core::pin::Pin::static_ref(&STAT_STATE)
                 .init_pin(KCell::pin_init(pin_init::pin_init!(StatState {

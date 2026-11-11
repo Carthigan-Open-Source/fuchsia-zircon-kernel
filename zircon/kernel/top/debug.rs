@@ -248,9 +248,8 @@ pub unsafe extern "C" fn assert_fail(
 }
 
 /// Chooses a stack guard value from hardware entropy if available.
-#[unsafe(no_mangle)]
 #[sanitize(safestack = "off")]
-pub extern "C" fn choose_stack_guard() -> usize {
+pub fn choose_stack_guard() -> usize {
     let mut guard: usize = 0;
     if hw_rng_get_entropy(guard.as_mut_bytes()) != size_of_val(&guard) {
         // We can't get a random value, so use a randomish value.

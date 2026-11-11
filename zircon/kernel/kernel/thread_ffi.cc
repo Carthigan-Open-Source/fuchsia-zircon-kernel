@@ -506,6 +506,15 @@ FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread) {
   thread->SetContextSwitchFn(nullptr);
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+__NO_RETURN FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() {
+  Thread::Current::BecomeIdle();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num) {
+  return Thread::CreateIdleThread(cpu_num);
+}
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
 

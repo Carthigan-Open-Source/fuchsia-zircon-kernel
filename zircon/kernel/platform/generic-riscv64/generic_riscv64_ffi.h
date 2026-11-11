@@ -35,7 +35,6 @@ zx_status_t rust_platform_get_cpu_state(cpu_num_t cpu_id, power_cpu_state* out_s
 void rust_platform_specific_halt(uint32_t suggested_action, uint32_t reason,
                                  bool halt_on_panic) __NO_RETURN;
 
-zx_instant_mono_ticks_t rust_platform_convert_early_ticks(uint64_t sample_time);
 zx_status_t rust_platform_set_oneshot_timer(zx_ticks_t deadline);
 void rust_platform_stop_timer(void);
 void rust_platform_shutdown_timer(void);

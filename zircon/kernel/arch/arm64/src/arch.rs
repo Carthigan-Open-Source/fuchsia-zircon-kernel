@@ -14,7 +14,7 @@ use arm64_mp_bindings::ARM64_MPIDR_MASK;
 use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
 use boot_options::{Arm64AlternateVbar as BootOptionsAlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
-use handoff::{ArchPhysHandoff, Arm64AlternateVbar, PhysHandoff};
+use handoff::{Arm64AlternateVbar, PhysHandoff};
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use libarch::arm64::{
@@ -42,6 +42,7 @@ use super::user_copy::arm64_enable_pan;
 use super::vm::is_valid_user_pc;
 use super::{Iframe, UserEntryState, arm64_feature_test, device_memory_barrier, isb, wfi};
 use crate::kernel::thread::{self, get_shadow_call_base, get_stack_top};
+use crate::top::main::lk_init_secondary_cpus;
 
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -66,11 +67,6 @@ unsafe extern "C" {
     static arm64_el1_exception: [u8; 0];
     static arm64_el1_exception_smccc11_workaround: [u8; 0];
     static arm64_el1_exception_smccc10_workaround: [u8; 0];
-}
-
-unsafe extern "C" {
-    fn cpp_phys_handoff_get() -> *const PhysHandoff;
-    fn lk_init_secondary_cpus(secondary_cpu_count: u32);
 }
 
 const CNTKCTL_EL1: SysReg<spec::CNTKCTL_EL1, u64> = SysReg::new();
@@ -289,7 +285,7 @@ fn arm64_get_boot_el() -> u64 {
 ///
 /// Each CPU calls this as it starts. Its mpid is registered with `arch_register_mpid`, and
 /// nothing uses per-CPU state through x20 before the CPU's first `arm64_init_percpu_early`
-/// returns: on the boot CPU, `ArchPostHandoffBootstrap` made that call. The boot CPU calls this
+/// returns: on the boot CPU, `post_handoff_bootstrap` made that call. The boot CPU calls this
 /// before any other CPU starts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arm64_cpu_early_init() {
@@ -422,31 +418,43 @@ pub unsafe extern "C" fn arm64_cpu_early_init() {
 }
 
 /// Early platform initialization, before UART, MMU, kernel command line args, etc.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_early_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU with interrupts disabled after `post_handoff_bootstrap`
+/// and while `gPhysHandoff` is valid, before any secondary CPUs start.
+pub unsafe fn arch_early_init() {
     // Collect the setting that physboot determined.  arch_late_init_percpu()
     // will call arm64_select_vbar to use it later, when gPhysHandoff may no
     // longer be available.
-    // SAFETY: `cpp_phys_handoff_get` takes no arguments and only reads `gPhysHandoff`.
-    debug_assert!(!unsafe { cpp_phys_handoff_get() }.is_null());
+    // SAFETY: `arch_early_init` runs between `post_handoff_bootstrap` and `end_handoff` without
+    // concurrent mutation of `gPhysHandoff`.
+    debug_assert!(!unsafe { PhysHandoff::as_ptr() }.is_null());
     // SAFETY: The kernel calls `arch_early_init` once, on the boot CPU, before any other CPU
-    // starts and before `EndHandoff()`, so `gPhysHandoff` is valid and nothing reads
-    // `ALTERNATE_VBAR` concurrently. Physboot stored a valid `Arm64AlternateVbar` in the hand-off.
+    // starts, so nothing reads `ALTERNATE_VBAR` concurrently. Physboot stored a valid
+    // `Arm64AlternateVbar` in the hand-off, which remains live until `end_handoff`.
     unsafe { ALTERNATE_VBAR.init(PhysHandoff::get().arch_handoff.alternate_vbar) };
 
     // put the cpu in a working state and read the feature flags
-    // SAFETY: `ArchPostHandoffBootstrap` registered the boot CPU's mpid and made its first
+    // SAFETY: `post_handoff_bootstrap` registered the boot CPU's mpid and made its first
     // `arm64_init_percpu_early` call, and no other CPU has started.
     unsafe { arm64_cpu_early_init() };
 }
 
 /// Perform any set up required before virtual memory is enabled, or the heap is set up.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_prevm_init() {}
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU during early boot before VM initialization.
+pub unsafe fn arch_prevm_init() {}
 
 /// Perform any set up required after heap/MMU is available.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU after `arch_early_init` and VM/heap initialization, before
+/// secondary CPUs are booted.
+pub unsafe fn arch_init() {
     arch_mp_init_percpu();
 
     dprintf!(INFO, "ARM boot EL{}\n", arm64_get_boot_el());
@@ -467,8 +475,12 @@ pub extern "C" fn arch_init() {
 }
 
 /// Perform any per-CPU set up required.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_late_init_percpu() {
+///
+/// # Safety
+///
+/// Must be called on the target CPU after its per-CPU pointer (`x20`) and `ALTERNATE_VBAR` have
+/// been initialized, with interrupts disabled or thread migration prevented.
+pub unsafe fn arch_late_init_percpu() {
     let need_spectre_v2_mitigation = !BootOptions::get().arm64_disable_spec_mitigations
         && arm64_uarch_needs_spectre_v2_mitigation();
 
@@ -611,9 +623,8 @@ pub extern "C" fn arm64_allow_pct_in_el0() {
 /// # Safety
 ///
 /// The kernel calls this once, on the boot CPU, before anything uses per-CPU state or runs from
-/// the TTBR0 trampoline mapping. `_arch_handoff` is not read.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ArchPostHandoffBootstrap(_arch_handoff: *const ArchPhysHandoff) {
+/// the TTBR0 trampoline mapping.
+pub(crate) unsafe fn post_handoff_bootstrap() {
     // Clear any phys exception handlers.
     VBAR_EL1.write(VectorBaseAddressRegister::from(0));
 
