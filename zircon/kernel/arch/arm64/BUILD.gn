@@ -99,7 +99,6 @@ if (toolchain_environment == "kernel.phys" ||
       "secondary.S",
       "secondary.cc",
       "smccc.S",
-      "spinlock.cc",
       "uspace_entry.S",
     ]
     deps = [

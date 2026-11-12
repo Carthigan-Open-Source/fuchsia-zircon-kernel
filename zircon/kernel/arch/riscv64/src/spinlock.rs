@@ -9,26 +9,18 @@
 //! Simple spinning lock, using LR/SC CAS instructions.  Stores the current cpu
 //! number + 1 for debugging purposes, so that 0 means unheld.
 //!
-//! The `arch_spin_*` functions below are the `extern "C"` entry points declared
-//! in `<arch/spinlock.h>`, which also carries their thread safety annotations
-//! for C++ callers, and are also called directly from Rust via
-//! `crate::arch_rs::spinlock`.
-//!
-//! The lock-acquisition entry points take the `value` of an `arch_spin_lock_t`
-//! as `&AtomicU32`: callers always pass the address of a live lock's `value`,
-//! which is non-null and 4-byte aligned (`<arch/spinlock.h>` asserts the size
-//! and alignment), so a reference is sound and needs no cast or null check.
-//! `arch_spin_unlock` takes `*const AtomicU32` because another CPU can acquire
-//! the lock and free the containing object as soon as the release store
-//! completes, before `arch_spin_unlock` returns.
+//! The `arch_spin_*` functions below are the architecture half of `SpinLockBase`
+//! in `crate::kernel::spinlock`, which holds the lock word and calls them with
+//! interrupts disabled.
 
 // TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #![coverage(off)]
 
 use super::arch::arch_yield;
-use super::mp::{arch_curr_cpu_num, percpu_dec_num_spinlocks, percpu_inc_num_spinlocks};
+use super::mp::{percpu_dec_num_spinlocks, percpu_inc_num_spinlocks};
 use crate::kernel::spin_tracing::{EncodedLockId, FinishType, Tracer};
+use crate::kernel::types::cpu_num_t;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Counts a spinlock the calling CPU has just acquired in its `num_spinlocks`.
@@ -62,11 +54,10 @@ fn arch_spin_lock_contended(lock: &AtomicU32, new_val: u32) {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `s11` points to the current CPU's initialized `Riscv64Percpu` and
-/// interrupts are disabled on the calling CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
-    let new_val = arch_curr_cpu_num().wrapping_add(1);
+/// Interrupts are disabled on the calling CPU, and `cpu` equals `curr_cpu_num()`.
+#[inline(always)]
+pub unsafe fn arch_spin_lock_non_instrumented(lock: &AtomicU32, cpu: cpu_num_t) {
+    let new_val = cpu.wrapping_add(1);
     if lock.compare_exchange_weak(0, new_val, Ordering::Acquire, Ordering::Relaxed).is_err() {
         arch_spin_lock_contended(lock, new_val);
     }
@@ -77,14 +68,14 @@ pub unsafe extern "C" fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `s11` points to the current CPU's initialized `Riscv64Percpu` and
-/// interrupts are disabled on the calling CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_spin_lock_trace_instrumented(
+/// Interrupts are disabled on the calling CPU, and `cpu` equals `curr_cpu_num()`.
+#[inline(always)]
+pub unsafe fn arch_spin_lock_trace_instrumented(
     lock: &AtomicU32,
+    cpu: cpu_num_t,
     encoded_lock_id: EncodedLockId,
 ) {
-    let new_val = arch_curr_cpu_num().wrapping_add(1);
+    let new_val = cpu.wrapping_add(1);
 
     if lock.compare_exchange(0, new_val, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         on_lock_acquired();
@@ -110,8 +101,7 @@ fn arch_spin_lock_trace_instrumented_contended(
 }
 
 /// Tries to acquire `lock` without waiting for its holder. Returns false if the lock was
-/// acquired and true otherwise, the `TA_TRY_ACQ(false, lock)` contract of `arch_spin_trylock()`
-/// in `<arch/spinlock.h>`.
+/// acquired and true otherwise.
 ///
 /// Note: trylock operations are not permitted to fail spuriously, even on
 /// architectures with weak memory ordering.  If a trylock operation fails, it
@@ -120,11 +110,10 @@ fn arch_spin_lock_trace_instrumented_contended(
 ///
 /// # Safety
 ///
-/// The caller must ensure that `s11` points to the current CPU's initialized `Riscv64Percpu` and
-/// interrupts are disabled on the calling CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_spin_trylock(lock: &AtomicU32) -> bool {
-    let new_val = arch_curr_cpu_num().wrapping_add(1);
+/// Interrupts are disabled on the calling CPU, and `cpu` equals `curr_cpu_num()`.
+#[inline(always)]
+pub unsafe fn arch_spin_trylock(lock: &AtomicU32, cpu: cpu_num_t) -> bool {
+    let new_val = cpu.wrapping_add(1);
     let failed = lock.compare_exchange(0, new_val, Ordering::Acquire, Ordering::Relaxed).is_err();
     if !failed {
         on_lock_acquired();
@@ -140,14 +129,23 @@ pub unsafe extern "C" fn arch_spin_trylock(lock: &AtomicU32) -> bool {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `lock` points to a live, 4-byte-aligned `AtomicU32` currently held
-/// by the calling CPU, `s11` points to the current CPU's initialized `Riscv64Percpu`, and
-/// interrupts are disabled on the calling CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_spin_unlock(lock: *const AtomicU32) {
+/// `lock` points to a live, 4-byte-aligned `AtomicU32` that the calling CPU holds, and interrupts
+/// are disabled on the calling CPU.
+#[inline(always)]
+pub unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
     percpu_dec_num_spinlocks();
-    // SAFETY: The caller guarantees `lock` is live and held by this CPU until this store.
-    unsafe { (*lock).store(0, Ordering::Release) };
+    // SAFETY: The caller guarantees `lock` is live, 4-byte aligned, and held by this CPU until
+    // this store. Using an inline RVWMO release store (`fence rw, w; sw`) avoids forming
+    // `&AtomicU32` across the release store and avoids `ub_checks` branches on the raw pointer in
+    // debug-assertion builds.
+    unsafe {
+        core::arch::asm!(
+            "fence rw, w",
+            "sw zero, 0({lock})",
+            lock = in(reg) lock,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 zr::static_assert!(core::mem::size_of::<AtomicU32>() == 4);

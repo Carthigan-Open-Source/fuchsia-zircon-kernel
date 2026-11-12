@@ -44,8 +44,6 @@ pub use exception::{
 pub mod ops;
 pub use ops::{enter_idle_state, flush_state_and_halt};
 
-pub mod spinlock;
-
 #[cfg(target_arch = "aarch64")]
 assert_arch_signatures!(arm64);
 
@@ -66,7 +64,6 @@ unsafe extern "C" {
     fn cpp_arch_enable_ints();
     fn cpp_arch_interrupt_save() -> InterruptSavedState;
     fn cpp_arch_interrupt_restore(state: InterruptSavedState);
-    fn cpp_arch_curr_cpu_num() -> u32;
     fn cpp_arch_max_num_cpus() -> u32;
     fn cpp_arch_set_blocking_disallowed(value: bool);
     fn cpp_arch_set_restricted_flag(restricted: bool);
@@ -127,12 +124,14 @@ pub fn enable_ints() {
 
 /// The saved interrupt state, representing architecture-specific interrupt flags.
 #[cfg(target_arch = "x86_64")]
+#[must_use = "saved interrupt state must be passed to a matching restore"]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterruptSavedState(usize);
 
 /// The saved interrupt state, representing architecture-specific interrupt flags.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[must_use = "saved interrupt state must be passed to a matching restore"]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterruptSavedState(bool);
@@ -178,9 +177,12 @@ impl Drop for InterruptDisableGuard {
 }
 
 /// Returns the CPU number of the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn curr_cpu_num() -> u32 {
-    unsafe { cpp_arch_curr_cpu_num() }
+    arch_curr_cpu_num()
 }
 
 /// Returns the maximum number of CPUs in the system.

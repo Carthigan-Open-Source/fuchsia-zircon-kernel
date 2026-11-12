@@ -6,11 +6,15 @@
 
 //! Cross-architecture API definitions, types, and signature validation.
 
+use core::sync::atomic::AtomicU32;
+
 use zx_status::Status;
 use zx_types::zx_restricted_state_t;
 
 use super::{GeneralRegsSource, UserEntryState};
+use crate::kernel::spin_tracing::EncodedLockId;
 use crate::kernel::thread::Thread;
+use crate::kernel::types::cpu_num_t;
 
 // Function pointer type aliases for standard architecture functions.
 pub type ArchEarlyInitFn = unsafe fn();
@@ -32,6 +36,13 @@ pub type ArchThreadGetBlockedFpFn = unsafe extern "C" fn(*mut core::ffi::c_void)
 pub type ArchSetSuspendedGeneralRegsFn =
     unsafe extern "C" fn(*mut core::ffi::c_void, GeneralRegsSource, *mut core::ffi::c_void);
 pub type ArchResetSuspendedGeneralRegsFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+
+// Per-CPU state and spinlock function pointer type aliases (see kernel/spinlock.rs).
+pub type ArchCurrCpuNumFn = fn() -> cpu_num_t;
+pub type ArchSpinLockNonInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t);
+pub type ArchSpinLockTraceInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t, EncodedLockId);
+pub type ArchSpinTrylockFn = unsafe fn(&AtomicU32, cpu_num_t) -> bool;
+pub type ArchSpinUnlockFn = unsafe fn(*const AtomicU32);
 
 // Restricted mode function pointer type aliases.
 pub type ArchValidateStatePreRestrictedEntryFn = fn(&zx_restricted_state_t) -> Result<(), Status>;
@@ -70,6 +81,13 @@ macro_rules! assert_arch_signatures {
             let _: ArchThreadGetBlockedFpFn = $arch::arch_thread_get_blocked_fp;
             let _: ArchSetSuspendedGeneralRegsFn = $arch::arch_set_suspended_general_regs;
             let _: ArchResetSuspendedGeneralRegsFn = $arch::arch_reset_suspended_general_regs;
+
+            // Per-CPU state and spinlock signatures
+            let _: ArchCurrCpuNumFn = $arch::arch_curr_cpu_num;
+            let _: ArchSpinLockNonInstrumentedFn = $arch::arch_spin_lock_non_instrumented;
+            let _: ArchSpinLockTraceInstrumentedFn = $arch::arch_spin_lock_trace_instrumented;
+            let _: ArchSpinTrylockFn = $arch::arch_spin_trylock;
+            let _: ArchSpinUnlockFn = $arch::arch_spin_unlock;
 
             // Restricted mode signatures
             let _: ArchValidateStatePreRestrictedEntryFn =

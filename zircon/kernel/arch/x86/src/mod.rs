@@ -52,8 +52,7 @@ mod registers_ffi;
 pub mod restricted;
 pub mod smp;
 mod smp_ffi;
-pub(crate) mod spinlock;
-mod spinlock_ffi;
+mod spinlock;
 pub mod system_topology;
 pub mod thread;
 mod thread_ffi;
@@ -69,11 +68,16 @@ pub use arch::{
 };
 pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
 pub use ioport::IoBitmap;
+pub use mp::arch_curr_cpu_num;
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
     redirect_restricted_exception_to_normal, save_restricted_exception_state,
     save_restricted_iframe_state, save_restricted_syscall_state, save_state_pre_restricted_entry,
     validate_state_pre_restricted_entry,
+};
+pub use spinlock::{
+    arch_spin_lock_non_instrumented, arch_spin_lock_trace_instrumented, arch_spin_trylock,
+    arch_spin_unlock,
 };
 pub use thread::context_switch as arch_context_switch;
 pub use thread_ffi::{

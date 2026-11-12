@@ -8,18 +8,20 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SPINLOCK_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SPINLOCK_H_
 
+#include <assert.h>
 #include <lib/fxt/interned_string.h>
-#include <lib/lockup_detector.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <zircon/compiler.h>
 
 #include <arch/arch_ops.h>
 #include <arch/interrupt.h>
-#include <arch/spinlock.h>
+#include <arch/ops.h>
 #include <fbl/enum_bits.h>
+#include <kernel/cpu.h>
 #include <kernel/lockdep.h>
 #include <kernel/spin_tracing_config.h>
 #include <kernel/spin_tracing_storage.h>
+#include <ktl/atomic.h>
 
 enum class SpinLockOptions : uint32_t {
   None = 0,
@@ -32,15 +34,59 @@ enum class SpinLockOptions : uint32_t {
 };
 FBL_ENABLE_ENUM_BITS(SpinLockOptions)
 
-// Rust code uses its own implementation of SpinLockBase, in
-// //zircon/kernel/kernel/spinlock.rs, which has the same size, alignment, and
-// field offsets as this one so that a lock may be acquired and released from
-// either language, and must be kept in sync with it.
+template <SpinLockOptions Options>
+class TA_CAP("mutex") SpinLockBase;
+
+using SpinLock = SpinLockBase<SpinLockOptions::None>;
+
+// MonitoredSpinLock is a SpinLock variant that's integrated with the lockup_detector.
+//
+// When used with |Guard|, the last argument passed to Guard's constructor should be a const char*
+// C-string with static lifetime that describes the critical section protected by the guard.
+//
+// Example usage:
+//
+// DECLARE_SINGLETON_SPINLOCK_WITH_TYPE(MonitoredSpinLock) gLock;
+// ...
+// {
+//   Guard<MonitoredSpinLock, IrqSave> guard{gLock::Get(), SOURCE_TAG};
+//   ...
+// }
+//
+using MonitoredSpinLock = SpinLockBase<SpinLockOptions::Monitored>;
+using TraceDisabledSpinLock = SpinLockBase<SpinLockOptions::TraceDisabled>;
+
+// Rust implementations of SpinLockBase's methods (see kernel/spinlock.rs); the C++ methods of the
+// same name below are thin forwarders to these that carry the thread safety annotations. Each
+// requires what the C++ method requires of its callers, in particular that interrupts are disabled
+// on the calling CPU. The predicates take the lock word, as they do not depend on the lock's
+// options.
+extern "C" {
+void rust_spinlock_acquire(SpinLock& lock);
+void rust_trace_disabled_spinlock_acquire(TraceDisabledSpinLock& lock);
+// |name| must be a non-null C string with static lifetime.
+void rust_monitored_spinlock_acquire(MonitoredSpinLock& lock, const char* name) __NONNULL((2));
+// Return false when the lock is acquired, and true when the lock is not acquired.
+bool rust_spinlock_try_acquire(SpinLock& lock);
+bool rust_trace_disabled_spinlock_try_acquire(TraceDisabledSpinLock& lock);
+// |name| must be a non-null C string with static lifetime.
+bool rust_monitored_spinlock_try_acquire(MonitoredSpinLock& lock, const char* name) __NONNULL((2));
+void rust_spinlock_release(SpinLock* lock) __NONNULL((1));
+void rust_trace_disabled_spinlock_release(TraceDisabledSpinLock* lock) __NONNULL((1));
+void rust_monitored_spinlock_release(MonitoredSpinLock* lock) __NONNULL((1));
+}  // extern "C"
+
 template <SpinLockOptions Options>
 class TA_CAP("mutex") alignas(8) SpinLockBase
     : public spin_tracing::LockNameStorage<spin_tracing::LockType::kSpinlock,
                                            kSchedulerLockSpinTracingEnabled> {
  public:
+  // kernel/spinlock.rs implements exactly the SpinLock, MonitoredSpinLock, and
+  // TraceDisabledSpinLock instantiations.
+  static_assert(Options == SpinLockOptions::None || Options == SpinLockOptions::Monitored ||
+                    Options == SpinLockOptions::TraceDisabled,
+                "unsupported SpinLockOptions combination");
+
   constexpr SpinLockBase() = default;
   explicit SpinLockBase(const fxt::InternedString& lock_name_string_ref)
       : LockNameStorage{lock_name_string_ref.id()} {}
@@ -50,13 +96,10 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   // Interrupts must already be disabled.
   void Acquire() TA_ACQ() {
     static_assert(!kIsMonitored, "spinlock is monitored, use Acquire(const char* name) instead");
-    DEBUG_ASSERT(arch_ints_disabled());
-    DEBUG_ASSERT(!arch_spin_lock_held(&spinlock_));
-
-    if constexpr (kIsTraceDisabled) {
-      arch_spin_lock_non_instrumented(&spinlock_);
+    if constexpr (Options == SpinLockOptions::TraceDisabled) {
+      rust_trace_disabled_spinlock_acquire(*this);
     } else {
-      arch_spin_lock_trace_instrumented(&spinlock_, this->encoded_lock_id());
+      rust_spinlock_acquire(*this);
     }
   }
   // See |Acquire| above.
@@ -65,14 +108,7 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   // must have static lifetime.
   void Acquire(const char* name) TA_ACQ() {
     static_assert(kIsMonitored, "spinlock is unmonitored, use Acquire() instead");
-    DEBUG_ASSERT(arch_ints_disabled());
-    DEBUG_ASSERT(!arch_spin_lock_held(&spinlock_));
-    LOCKUP_BEGIN(name);
-    if constexpr (kIsTraceDisabled) {
-      arch_spin_lock_non_instrumented(&spinlock_);
-    } else {
-      arch_spin_lock_trace_instrumented(&spinlock_, this->encoded_lock_id());
-    }
+    rust_monitored_spinlock_acquire(*this, name);
   }
 
   // Attempt to acquire the spinlock without waiting.
@@ -88,25 +124,28 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   // thread during the attempt.
   bool TryAcquire() TA_TRY_ACQ(false) {
     static_assert(!kIsMonitored, "spinlock is monitored, use TryAcquire(const char* name) instead");
-    return arch_spin_trylock(&spinlock_);
+    if constexpr (Options == SpinLockOptions::TraceDisabled) {
+      return rust_trace_disabled_spinlock_try_acquire(*this);
+    } else {
+      return rust_spinlock_try_acquire(*this);
+    }
   }
   // See |TryAcquire| above.
   bool TryAcquire(const char* name) TA_TRY_ACQ(false) {
     static_assert(kIsMonitored, "spinlock is unmonitored, use TryAcquire() instead");
-    bool failed_to_acquire = arch_spin_trylock(&spinlock_);
-    if (!failed_to_acquire) {
-      LOCKUP_BEGIN(name);
-    }
-    return failed_to_acquire;
+    return rust_monitored_spinlock_try_acquire(*this, name);
   }
 
   // Release the spinlock
   //
   // Interrupts must already be disabled.
   void Release() TA_REL() {
-    arch_spin_unlock(&spinlock_);
     if constexpr (kIsMonitored) {
-      LOCKUP_END();
+      rust_monitored_spinlock_release(this);
+    } else if constexpr (Options == SpinLockOptions::TraceDisabled) {
+      rust_trace_disabled_spinlock_release(this);
+    } else {
+      rust_spinlock_release(this);
     }
   }
 
@@ -116,16 +155,16 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   // should return false.
   bool IsHeld() const {
     DEBUG_ASSERT(arch_ints_disabled());
-    return arch_spin_lock_held(&spinlock_);
+    return HolderCpu() == arch_curr_cpu_num();
   }
 
-  // Returns true if unlocked (i.e. not held by any CPU). Primarity useful for
+  // Returns true if unlocked (i.e. not held by any CPU). Primarily useful for
   // asserting that locks are not being accessed incorrectly in destructors and
   // cleanup paths.
   //
   // Note that this predicate does not synchronize other memory operations (i.e.
   // it has relaxed atomic semantics).
-  bool IsUnlocked() const { return arch_spin_lock_unlocked(&spinlock_); }
+  bool IsUnlocked() const { return spinlock_.load(ktl::memory_order_relaxed) == 0; }
 
   // Just like |Acquire|, but saves interrupt state and disables interrupts.
   void AcquireIrqSave(interrupt_saved_state_t& state) TA_ACQ() {
@@ -146,7 +185,10 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   void AssertHeld() const TA_ASSERT() { DEBUG_ASSERT(IsHeld()); }
 
   // Returns which cpu currently holds the spin lock, or INVALID_CPU if not held.
-  cpu_num_t HolderCpu() const { return arch_spin_lock_holder_cpu(&spinlock_); }
+  //
+  // Note that this predicate does not synchronize other memory operations (i.e.
+  // it has relaxed atomic semantics).
+  cpu_num_t HolderCpu() const { return spinlock_.load(ktl::memory_order_relaxed) - 1; }
 
   // SpinLocks cannot be copied or moved.
   SpinLockBase(const SpinLockBase& am) = delete;
@@ -158,31 +200,21 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   static constexpr bool kIsMonitored =
       (Options & SpinLockOptions::Monitored) != SpinLockOptions::None;
 
-  static constexpr bool kIsTraceDisabled =
-      !kSchedulerLockSpinTracingEnabled ||
-      (Options & SpinLockOptions::TraceDisabled) != SpinLockOptions::None;
-
-  arch_spin_lock_t spinlock_;
+  // The lock word: the number of the holding CPU plus one, so that 0 means unheld. Only the Rust
+  // implementation writes it; C++ only performs the relaxed reads in the predicates above.
+  ktl::atomic<cpu_num_t> spinlock_;
 };
 
-using SpinLock = SpinLockBase<SpinLockOptions::None>;
-
-// MonitoredSpinLock in a SpinLock variant that's integrated with the lockup_detector.
-//
-// When used with |Guard|, the last argument passed to Guard's constructor should be a const char*
-// C-string with static lifetime that describes the critical section protected by the guard.
-//
-// Example usage:
-//
-// DECLARE_SINGLETON_SPINLOCK_WITH_TYPE(MonitoredSpinLock) gLock;
-// ...
-// {
-//   Guard<MonitoredSpinLock, IrqSave> guard{gLock::Get(), SOURCE_TAG};
-//   ...
-// }
-//
-using MonitoredSpinLock = SpinLockBase<SpinLockOptions::Monitored>;
-using TraceDisabledSpinLock = SpinLockBase<SpinLockOptions::TraceDisabled>;
+// kernel/spinlock.rs asserts the same layout for its SpinLockBase, which the trampolines above
+// receive these objects as.
+static_assert(sizeof(ktl::atomic<cpu_num_t>) == sizeof(cpu_num_t));
+static_assert(alignof(ktl::atomic<cpu_num_t>) == alignof(cpu_num_t));
+static_assert(sizeof(SpinLock) == (kSchedulerLockSpinTracingEnabled ? 16 : 8));
+static_assert(alignof(SpinLock) == 8);
+static_assert(sizeof(MonitoredSpinLock) == sizeof(SpinLock));
+static_assert(alignof(MonitoredSpinLock) == alignof(SpinLock));
+static_assert(sizeof(TraceDisabledSpinLock) == sizeof(SpinLock));
+static_assert(alignof(TraceDisabledSpinLock) == alignof(SpinLock));
 
 // Declares a member of type |spinlock_type| in the struct or class |containing_type| with
 // instrumentation for runtime lock validation.

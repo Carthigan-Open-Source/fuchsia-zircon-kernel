@@ -44,7 +44,8 @@ use super::registers::{
 };
 use super::x86::{
     read_msr, wbinvd, write_msr, x86_cli, x86_enable_ints_and_mwait, x86_get_cr4, x86_hlt,
-    x86_ras_fill, x86_read_gs_offset64, x86_restore_flags, x86_save_flags, x86_set_cr4,
+    x86_ras_fill, x86_read_gs_offset32, x86_read_gs_offset64, x86_restore_flags, x86_save_flags,
+    x86_set_cr4,
 };
 use super::{CODE_64_SELECTOR, MAX_CACHE_LINE, USER_CODE_SELECTOR, idt};
 
@@ -1050,6 +1051,18 @@ pub unsafe fn ipi_halt_handler() -> ! {
             x86_hlt();
         }
     }
+}
+
+/// Returns the number of the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_curr_cpu_num() -> cpu_num_t {
+    // SAFETY: `%gs.base` points at the calling CPU's `x86_percpu` from before any C++ or Rust code
+    // runs on that CPU (the stack protector and safe-stack depend on it too), and
+    // `PERCPU_CPU_NUM_OFFSET` is the 4-byte aligned offset of its `cpu_num` field.
+    unsafe { x86_read_gs_offset32::<PERCPU_CPU_NUM_OFFSET>() }
 }
 
 /// Forcibly stops all other CPUs except the current one and the BSP (which is cpu 0).

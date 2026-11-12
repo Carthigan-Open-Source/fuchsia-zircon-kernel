@@ -128,6 +128,10 @@ pub use restricted::{
     save_restricted_iframe_state, save_restricted_syscall_state, save_state_pre_restricted_entry,
     validate_state_pre_restricted_entry,
 };
+pub use spinlock::{
+    arch_spin_lock_non_instrumented, arch_spin_lock_trace_instrumented, arch_spin_trylock,
+    arch_spin_unlock,
+};
 pub use thread::{
     arch_context_switch, arch_dump_thread, arch_enter_uspace, arch_prepare_uspace,
     arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,

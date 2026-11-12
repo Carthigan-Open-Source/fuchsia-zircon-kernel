@@ -20,7 +20,7 @@ mod periphmap;
 mod registers;
 pub mod restricted;
 pub mod smccc;
-pub(crate) mod spinlock;
+mod spinlock;
 #[cfg(console_enabled)]
 mod sysreg;
 mod thread;
@@ -169,6 +169,10 @@ pub use restricted::{
     redirect_restricted_exception_to_normal, save_restricted_exception_state,
     save_restricted_iframe_state, save_restricted_syscall_state, save_state_pre_restricted_entry,
     validate_state_pre_restricted_entry,
+};
+pub use spinlock::{
+    arch_spin_lock_non_instrumented, arch_spin_lock_trace_instrumented, arch_spin_trylock,
+    arch_spin_unlock,
 };
 pub use thread::{
     arch_context_switch, arch_dump_thread, arch_reset_suspended_general_regs,

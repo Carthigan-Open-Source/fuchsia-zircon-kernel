@@ -119,7 +119,7 @@ struct percpu {
   // This field is not a member of LockupDetectorState because Timer depends on
   // SpinLock, which depends on lockup_detector.  By pulling it out of
   // LockupDetectorState we can inline performance critical lockup_detector
-  // functions.  See also gLockupDetectorPerCpuState.
+  // functions.  See also LOCKUP_DETECTOR_PER_CPU_STATE.
   Timer lockup_detector_timer{ZX_CLOCK_BOOT};
 
   // When thread sampling is enabled, we use this timer to periodically mark that the active
