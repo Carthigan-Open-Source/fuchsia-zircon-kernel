@@ -33,7 +33,6 @@ class VmObject;
 
 class VmAspace;
 extern "C" void cpp_vm_aspace_free(VmAspace* aspace);
-extern "C" void cpp_vm_aspace_change_high_priority_count_locked(VmAspace* aspace, int64_t delta);
 extern "C" void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 extern "C" void* cpp_vm_aspace_state(VmAspace* aspace);
 extern "C" void* cpp_vm_aspace_canary(VmAspace* aspace);
@@ -142,11 +141,7 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // accessor for singleton kernel address space
   static VmAspace* kernel_aspace() { return kernel_aspace_; }
 
-  // set the per thread aspace pointer to this
-  void AttachToThread(Thread* t);
-
   void Dump(bool verbose) const;
-  void DumpLocked(bool verbose) const TA_REQ(region_lock()) TA_REQ(lock());
 
   static void DropAllUserPageTables();
   void DropUserPageTables();
@@ -242,7 +237,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
                                 size_t size, void** ptr, uint8_t align_pow2, uint vmm_flags,
                                 arch_mmu_flags_t arch_mmu_flags);
 
-  uintptr_t vdso_base_address() const;
   uintptr_t vdso_code_address() const;
 
   // Returns whether this aspace is currently set to be a high memory priority.
@@ -284,7 +278,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   ~VmAspace();
   friend fbl::RefPtr<VmAspace>;
   friend void ::cpp_vm_aspace_free(VmAspace* aspace);
-  friend void ::cpp_vm_aspace_change_high_priority_count_locked(VmAspace* aspace, int64_t delta);
   friend void* ::cpp_vm_aspace_state(VmAspace* aspace);
   friend void* ::cpp_vm_aspace_canary(VmAspace* aspace);
 
@@ -295,19 +288,9 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
 
   static AslrConfig CreateAslrConfig(Type type);
 
-  // Increments or decrements the priority count of this aspace. The high priority count is used to
-  // control active page table reclamation, and applies to the whole aspace. The count is never
-  // allowed to go negative and so callers must only subtract what they have already added. Further,
-  // callers are required to remove any additions before the aspace is destroyed.
-  void ChangeHighPriorityCountLocked(int64_t delta) TA_REQ(lock());
-
   // Returns whether this aspace is a guest physical address space.
   // TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
   bool is_guest_physical() const;
-
-  using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;
-
-  fbl::RefPtr<VmAddressRegion> RootVmarLocked() TA_REQ(lock());
 
   // Internal helper for resolving page faults. Takes an aligned va.
   zx_status_t PageFaultInternal(vaddr_t va, uint flags, size_t additional_pages);
@@ -318,10 +301,8 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   void set_aspace_destroyed_locked() TA_REQ(lock());
   const uint8_t* aslr_seed() const;
   fbl::RefPtr<VmAddressRegion>& root_vmar_locked() TA_REQ(lock());
-  const fbl::RefPtr<VmAddressRegion>& root_vmar_locked() const TA_REQ(lock());
   VmMapping*& last_fault_locked() TA_REQ(lock());
   fbl::RefPtr<VmMapping>& vdso_code_mapping_locked() TA_REQ(lock());
-  const fbl::RefPtr<VmMapping>& vdso_code_mapping_locked() const TA_REQ(lock());
 
   // Rust canary, first so that it fills the hole after the reference count.
   OpaqueStorage<kVmAspaceCanarySize, kVmAspaceCanaryAlign> canary_storage_;
@@ -364,12 +345,17 @@ const uint8_t* rust_vm_aspace_aslr_seed(const VmAspace* aspace);
 bool rust_vm_aspace_aspace_destroyed_locked(const VmAspace* aspace);
 void rust_vm_aspace_set_aspace_destroyed_locked(VmAspace* aspace);
 uint8_t* rust_vm_aspace_pt_harvest_since_active_locked(VmAspace* aspace);
-bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
-int64_t rust_vm_aspace_high_priority_count_fetch_add(const VmAspace* aspace, int64_t delta);
-fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(const VmAspace* aspace);
+fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
 VmMapping** rust_vm_aspace_last_fault_ptr_locked(VmAspace* aspace);
-fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(const VmAspace* aspace);
+fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
 bool rust_vm_aspace_is_guest_physical(const VmAspace* aspace);
+bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
+uintptr_t rust_vm_aspace_vdso_code_address(const VmAspace* aspace);
+VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
+void rust_vm_aspace_drop_user_page_tables(VmAspace* aspace);
+void rust_vm_aspace_dump(const VmAspace* aspace, bool verbose);
+bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
+VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
 }
 
 inline vaddr_t VmAspace::base() const { return rust_vm_aspace_base(this); }
@@ -380,9 +366,6 @@ inline VmMapping*& VmAspace::last_fault_locked() {
   return *rust_vm_aspace_last_fault_ptr_locked(this);
 }
 inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
-  return *rust_vm_aspace_vdso_code_mapping_ptr_locked(this);
-}
-inline const fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() const {
   return *rust_vm_aspace_vdso_code_mapping_ptr_locked(this);
 }
 inline bool VmAspace::is_guest_physical() const { return rust_vm_aspace_is_guest_physical(this); }
@@ -399,9 +382,6 @@ inline uint8_t& VmAspace::pt_harvest_since_active_locked() {
 }
 inline const uint8_t* VmAspace::aslr_seed() const { return rust_vm_aspace_aslr_seed(this); }
 inline fbl::RefPtr<VmAddressRegion>& VmAspace::root_vmar_locked() {
-  return *rust_vm_aspace_root_vmar_ptr_locked(this);
-}
-inline const fbl::RefPtr<VmAddressRegion>& VmAspace::root_vmar_locked() const {
   return *rust_vm_aspace_root_vmar_ptr_locked(this);
 }
 

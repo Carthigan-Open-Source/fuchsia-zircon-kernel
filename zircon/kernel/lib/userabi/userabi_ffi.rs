@@ -5,14 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 use super::VDso;
-use crate::vm::vm_aspace::VmAspaceLockClass;
-use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::VmObject;
 #[cfg(enable_entropy_collector_test)]
 use core::ffi::c_void;
 #[cfg(enable_entropy_collector_test)]
 use fbl::RefPtr;
-use ksync::LockToken;
 use libc::stdio::FILE;
 use zx_types::zx_ticks_t;
 
@@ -66,20 +63,6 @@ pub extern "C" fn rust_vdso_vmo_is_vdso(vmo: &VmObject) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vdso_valid_code_mapping(vmo_offset: u64, size: usize) -> bool {
     VDso::valid_code_mapping(vmo_offset, size)
-}
-
-/// FFI entry point for [`VDso::base_address`].
-///
-/// # Safety
-///
-/// `code_mapping` must be a valid reference, and the caller must hold `code_mapping`'s `VmAspace`
-/// lock (`code_mapping->lock()`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vdso_base_address(code_mapping: &VmMapping) -> usize {
-    // SAFETY: The caller guarantees `code_mapping`'s `VmAspace` lock (`code_mapping->lock()`) is
-    // held (`TA_REQ(code_mapping->lock())` on `VDso::base_address` in `vdso.h`).
-    let token: LockToken<'_, VmAspaceLockClass> = unsafe { LockToken::new() };
-    VDso::base_address(code_mapping, &token)
 }
 
 /// FFI entry point for [`VDso::set_monotonic_ticks_offset`].

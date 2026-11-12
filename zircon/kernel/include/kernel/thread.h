@@ -1135,7 +1135,7 @@ struct Thread : public ChainLockable {
   //     address space, or the kernel address space.
   // 2) Only the current thread is permitted to mutate its own aspace_ member.
   //    The only exception to this is during initialization, before the thread
-  //    is running, by VmAspace::AttachToThread.
+  //    is running, by VmAspace::attach_to_thread.
   // 3) The currently running thread is allowed to access its own currently
   //    assigned aspace without needing any locks.
   // 4) Any other thread who wishes to access a thread's aspace must do so via

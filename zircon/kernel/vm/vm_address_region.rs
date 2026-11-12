@@ -349,6 +349,22 @@ impl VmAddressRegionOrMapping {
         self.as_vm_mapping_ptr().map(RefPtr::from_ref)
     }
 
+    pub(super) fn into_vm_address_region(this: RefPtr<Self>) -> Option<RefPtr<VmAddressRegion>> {
+        this.state().canary.assert();
+        match Self::into_downcast(this) {
+            OwnedRegionOrMapping::Region(region) => Some(region),
+            OwnedRegionOrMapping::Mapping(_) => None,
+        }
+    }
+
+    pub(super) fn into_vm_mapping(this: RefPtr<Self>) -> Option<RefPtr<VmMapping>> {
+        this.state().canary.assert();
+        match Self::into_downcast(this) {
+            OwnedRegionOrMapping::Mapping(mapping) => Some(mapping),
+            OwnedRegionOrMapping::Region(_) => None,
+        }
+    }
+
     pub fn as_vm_mapping_ptr(&self) -> Option<&VmMapping> {
         self.state().canary.assert();
         match self.downcast() {
@@ -679,8 +695,13 @@ impl Deref for VmAddressRegion {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `VmAddressRegionOrMapping` is the first base of `VmAddressRegion`.
-        unsafe { &*core::ptr::from_ref(self).cast() }
+        let raw = core::ptr::from_ref(self).cast_mut().cast::<bindings::VmAddressRegion>();
+        // SAFETY: `raw` points to a live `VmAddressRegion`.
+        let region_or_mapping =
+            unsafe { bindings::cpp_vm_address_region_as_vm_address_region_or_mapping(raw) };
+        // SAFETY: `region_or_mapping` points to the `VmAddressRegionOrMapping` base of `self` and
+        // is valid for reads for the lifetime of `self`.
+        unsafe { &*region_or_mapping.cast() }
     }
 }
 
@@ -690,6 +711,17 @@ unsafe impl Send for VmAddressRegion {}
 unsafe impl Sync for VmAddressRegion {}
 
 impl VmAddressRegion {
+    #[inline]
+    pub(super) fn into_region_or_mapping(this: RefPtr<Self>) -> RefPtr<VmAddressRegionOrMapping> {
+        let raw = RefPtr::into_raw(this).cast_mut().cast::<bindings::VmAddressRegion>();
+        // SAFETY: `raw` points to a live `VmAddressRegion`.
+        let region_or_mapping =
+            unsafe { bindings::cpp_vm_address_region_as_vm_address_region_or_mapping(raw) };
+        // SAFETY: `region_or_mapping` is the object `raw` points to, and its reference is owned by
+        // the result.
+        unsafe { RefPtr::from_raw(region_or_mapping.cast()) }
+    }
+
     fn new_root(
         aspace: &VmAspace,
         base: usize,

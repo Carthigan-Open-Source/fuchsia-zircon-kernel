@@ -77,8 +77,7 @@ library_headers("headers") {
   ]
   if (is_kernel) {
     public_deps = [
-      # <lib/userabi/vdso.h> has #include <vm/vm_address_region.h> and
-      # #include <vm/vm_object.h>.
+      # <lib/userabi/vdso.h> has #include <vm/vm_object.h>.
       "//zircon/kernel/vm:headers",
     ]
   } else {

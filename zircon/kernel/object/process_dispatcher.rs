@@ -641,8 +641,17 @@ impl ProcessDispatcher {
     }
 
     /// Attaches the normal address space of this process to `core_thread`.
-    pub fn attach_normal_aspace_to_thread(&self, core_thread: ThreadPtr) {
-        self.normal_aspace().attach_to_thread(core_thread);
+    ///
+    /// # Safety
+    ///
+    /// `core_thread` points to a live `Thread` that has not started running, no chain lock
+    /// transaction is active on this CPU, and this process stays alive while its normal address
+    /// space is assigned to the thread.
+    pub unsafe fn attach_normal_aspace_to_thread(&self, core_thread: ThreadPtr) {
+        // SAFETY: `core_thread` points to a live `Thread` that has not started running, no chain
+        // lock transaction is active on this CPU, and while the normal address space is assigned
+        // to the thread, this process holds a reference to it.
+        unsafe { self.normal_aspace().attach_to_thread(core_thread) };
     }
 
     /// Transitions `thread` from the initialized state to a runnable state and adds it to the

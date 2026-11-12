@@ -546,7 +546,10 @@ mod aspace_rs {
         // SAFETY: `thread_body` and `arg` are safe to execute on a new thread.
         let thread =
             unwrap_ok!(unsafe { thread::create(c"test-thread".as_ptr(), thread_body, arg) });
-        aspace.attach_to_thread(thread);
+        // SAFETY: `thread` points to a live `Thread` that has not started running, no chain lock
+        // transaction is active on this CPU, and a reference to `aspace` is held elsewhere while it
+        // is assigned to the thread.
+        unsafe { aspace.attach_to_thread(thread) };
         // SAFETY: `thread` is valid and not yet joined.
         unsafe { thread.resume() };
 
@@ -621,6 +624,44 @@ mod aspace_rs {
             Status::ALREADY_EXISTS
         );
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+    }
+
+    /// Drop all user page tables while a unified aspace is in the aspace list.
+    #[test]
+    fn vmaspace_drop_all_user_page_tables_unified_test() {
+        let private_aspace_base = USER_ASPACE_BASE;
+        let private_aspace_size = USER_RESTRICTED_ASPACE_SIZE;
+        let shared_aspace_base = private_aspace_base + private_aspace_size + PAGE_SIZE_USIZE;
+        let shared_aspace_size = USER_ASPACE_BASE + USER_ASPACE_SIZE - shared_aspace_base;
+        let restricted_aspace = unwrap_some!(VmAspace::create_with_opts(
+            private_aspace_base,
+            private_aspace_size,
+            Type::User,
+            b"test restricted aspace",
+            ShareOpt::Restricted,
+        ));
+        let shared_aspace = unwrap_some!(VmAspace::create_with_opts(
+            shared_aspace_base,
+            shared_aspace_size,
+            Type::User,
+            b"test shared aspace",
+            ShareOpt::Shared,
+        ));
+        // SAFETY: `shared_aspace` and `restricted_aspace` are valid and were created as shared and
+        // restricted respectively.
+        let unified_aspace = unwrap_some!(unsafe {
+            VmAspace::create_unified(
+                (*shared_aspace).to_mut_ptr(),
+                (*restricted_aspace).to_mut_ptr(),
+                b"test unified aspace",
+            )
+        });
+        let _cleanup_aspace = zr::defer(|| {
+            let _ = unified_aspace.destroy();
+            let _ = restricted_aspace.destroy();
+            let _ = shared_aspace.destroy();
+        });
+        VmAspace::drop_all_user_page_tables();
     }
 
     /// Touch mappings in a unified aspace and ensure accessed bits are correctly harvested.

@@ -12,11 +12,9 @@
 #include <lib/counters.h>
 #include <lib/crypto/global_prng.h>
 #include <lib/crypto/prng.h>
-#include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
 #include <lib/lazy_init/lazy_init.h>
 #include <lib/page/size.h>
-#include <lib/userabi/vdso.h>
 #include <lib/zircon-internal/macros.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +27,6 @@
 #include <fbl/intrusive_double_list.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
-#include <kernel/thread.h>
 #include <ktl/algorithm.h>
 #include <vm/fault.h>
 #include <vm/vm.h>
@@ -60,7 +57,6 @@ fbl::DoublyLinkedList<VmAspace*> VmAspace::aspaces_list_ = {};
 
 namespace {
 
-KCOUNTER(vm_aspace_high_priority, "vm.aspace.high_priority")
 KCOUNTER(vm_aspace_accessed_harvests_performed, "vm.aspace.accessed_harvest.performed")
 KCOUNTER(vm_aspace_accessed_harvests_skipped, "vm.aspace.accessed_harvest.skipped")
 KCOUNTER(vm_aspace_last_fault_hit, "vm.aspace.last_fault.hit")
@@ -290,11 +286,8 @@ VmAspace::~VmAspace() {
 }
 
 fbl::RefPtr<VmAddressRegion> VmAspace::RootVmar() {
-  Guard<CriticalMutex> guard{lock()};
-  return RootVmarLocked();
+  return fbl::ImportFromRawPtr(rust_vm_aspace_root_vmar(this));
 }
-
-fbl::RefPtr<VmAddressRegion> VmAspace::RootVmarLocked() { return root_vmar_locked(); }
 
 zx_status_t VmAspace::Destroy() {
   AssertCanary();
@@ -329,10 +322,7 @@ zx_status_t VmAspace::Destroy() {
   return ZX_OK;
 }
 
-bool VmAspace::is_destroyed() const {
-  Guard<CriticalMutex> guard{lock()};
-  return aspace_destroyed_locked();
-}
+bool VmAspace::is_destroyed() const { return rust_vm_aspace_is_destroyed(this); }
 
 zx_status_t VmAspace::MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* name,
                                         uint64_t offset, size_t size, void** ptr,
@@ -511,39 +501,7 @@ zx_status_t VmAspace::FreeRegion(vaddr_t va) {
 }
 
 fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
-  fbl::RefPtr<VmAddressRegion> vmar(RootVmar());
-  if (!vmar) {
-    return nullptr;
-  }
-  while (1) {
-    fbl::RefPtr<VmAddressRegionOrMapping> next(vmar->FindRegion(va));
-    if (!next) {
-      return fbl::RefPtr<VmAddressRegionOrMapping>(vmar.get());
-    }
-
-    if (next->is_mapping()) {
-      return next;
-    }
-
-    vmar = next->as_vm_address_region();
-  }
-}
-
-void VmAspace::AttachToThread(Thread* t) {
-  AssertCanary();
-  DEBUG_ASSERT(t);
-
-  // Attach to thread is the one place where a different thread is allowed to
-  // set a thread's address space.  This is only permitted because the thread
-  // cannot be running yet.  Once the thread starts, only it will be allowed to
-  // change its address space.
-  SingleChainLockGuard guard{IrqSaveOption, t->get_lock(), CLT_TAG("VmAspace::AttachToThread")};
-
-  // not prepared to handle setting a new address space or one on a running thread
-  DEBUG_ASSERT(!t->GetAspaceRefLocked());
-  DEBUG_ASSERT(t->state() != THREAD_RUNNING);
-
-  [&]() TA_NO_THREAD_SAFETY_ANALYSIS { t->switch_aspace(this); }();
+  return fbl::ImportFromRawPtr(rust_vm_aspace_find_region(this, va));
 }
 
 zx_status_t VmAspace::PageFault(vaddr_t va, uint flags) {
@@ -681,24 +639,7 @@ zx_status_t VmAspace::AccessedFault(vaddr_t va) {
   return arch_aspace().MarkAccessed(va, 1);
 }
 
-void VmAspace::Dump(bool verbose) const {
-  Guard<CriticalMutex> region_guard{region_lock()};
-  Guard<CriticalMutex> guard{lock()};
-  DumpLocked(verbose);
-}
-
-void VmAspace::DumpLocked(bool verbose) const {
-  AssertCanary();
-  printf("as %p [%#" PRIxPTR " %#" PRIxPTR "] sz %#zx typ %u ref %d '%s' destroyed %d\n", this,
-         base(), base() + size() - 1, size(), static_cast<uint>(type()), ref_count_debug(), name(),
-         aspace_destroyed_locked());
-
-  if (verbose && root_vmar_locked()) {
-    AssertHeld(root_vmar_locked()->lock_ref());
-    AssertHeld(root_vmar_locked()->region_lock_ref());
-    root_vmar_locked()->DumpLocked(1, verbose);
-  }
-}
+void VmAspace::Dump(bool verbose) const { rust_vm_aspace_dump(this, verbose); }
 
 void VmAspace::DumpAllAspaces(bool verbose) {
   Guard<Mutex> guard{AspaceListLock::Get()};
@@ -730,22 +671,7 @@ void VmAspace::InitializeAslr() {
   aslr_prng().AddEntropy(aslr_seed(), sizeof(AslrConfig::seed));
 }
 
-uintptr_t VmAspace::vdso_base_address() const {
-  Guard<CriticalMutex> guard{lock()};
-  if (vdso_code_mapping_locked()) {
-    AssertHeld(vdso_code_mapping_locked()->lock_ref());
-    return VDso::base_address(vdso_code_mapping_locked());
-  }
-  return 0;
-}
-
-uintptr_t VmAspace::vdso_code_address() const {
-  Guard<CriticalMutex> guard{lock()};
-  if (vdso_code_mapping_locked()) {
-    return vdso_code_mapping_locked()->base();
-  }
-  return 0;
-}
+uintptr_t VmAspace::vdso_code_address() const { return rust_vm_aspace_vdso_code_address(this); }
 
 void VmAspace::DropAllUserPageTables() {
   Guard<Mutex> guard{AspaceListLock::Get()};
@@ -755,24 +681,7 @@ void VmAspace::DropAllUserPageTables() {
   }
 }
 
-void VmAspace::DropUserPageTables() {
-  if (!is_user())
-    return;
-  Guard<CriticalMutex> guard{lock()};
-  arch_aspace().Unmap(base(), size() / kPageSize, ArchUnmapOptions::Enlarge);
-}
-
-void VmAspace::ChangeHighPriorityCountLocked(int64_t delta) {
-  DEBUG_ASSERT(!aspace_destroyed_locked());
-
-  int64_t old = rust_vm_aspace_high_priority_count_fetch_add(this, delta);
-  if (old == 0) {
-    vm_aspace_high_priority.Add(1);
-  } else if (delta + old == 0) {
-    vm_aspace_high_priority.Add(-1);
-  }
-  DEBUG_ASSERT(delta + old >= 0);
-}
+void VmAspace::DropUserPageTables() { rust_vm_aspace_drop_user_page_tables(this); }
 
 void VmAspace::HarvestAllUserAccessedBits(NonTerminalAction non_terminal_action,
                                           TerminalAction terminal_action) {

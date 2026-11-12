@@ -488,11 +488,14 @@ fn make_thread(
     process: RefPtr<ProcessDispatcher>,
 ) -> Result<(RefPtr<ThreadDispatcher>, HandleOwner), Status> {
     let (thread_handle, thread_rights) = ThreadDispatcher::create(process, 0, b"userboot")?;
-    thread_handle.dispatcher().initialize()?;
+    // SAFETY: The thread has not started running, and no chain lock transaction is active on this
+    // CPU.
+    unsafe { thread_handle.dispatcher().initialize() }?;
     let thread = thread_handle.dispatcher().clone();
     Ok((thread, HandleOwner::make(thread_handle, thread_rights).ok_or(Status::NO_MEMORY)?))
 }
 
+#[inline(never)]
 fn try_userboot_init(handoff_end: HandoffEnd) -> Result<(), Status> {
     // Create process.
     let status = ProcessDispatcher::create(get_root_job_dispatcher().clone(), b"userboot", 0);

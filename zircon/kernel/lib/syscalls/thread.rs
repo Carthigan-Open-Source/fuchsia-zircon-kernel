@@ -59,7 +59,9 @@ pub fn sys_thread_create(
     })?;
     // create the thread dispatcher
     let (handle, rights) = ThreadDispatcher::create(process, options, slice)?;
-    handle.dispatcher().initialize()?;
+    // SAFETY: The thread has not started running, and no chain lock transaction is active on this
+    // CPU.
+    unsafe { handle.dispatcher().initialize() }?;
 
     *out = ProcessDispatcher::with_current(|up| up.make_and_add_handle(handle, rights))?;
     Ok(())

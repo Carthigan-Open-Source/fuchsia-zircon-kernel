@@ -178,6 +178,7 @@ impl<'a, W: VmarMapsInfoWriter> AspaceEnumerator<'a, W> {
 }
 
 impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
+    #[inline(never)]
     fn on_vm_mapping(
         &mut self,
         map: &VmMapping,
@@ -342,6 +343,7 @@ impl<'a, W: VmoInfoWriter> AspaceVmoEnumerator<'a, W> {
 }
 
 impl<W: VmoInfoWriter> VmEnumerator for AspaceVmoEnumerator<'_, W> {
+    #[inline(never)]
     fn on_vm_mapping(
         &mut self,
         map: &VmMapping,

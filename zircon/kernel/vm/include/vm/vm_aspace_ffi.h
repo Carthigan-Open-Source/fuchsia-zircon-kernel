@@ -9,10 +9,7 @@
 
 #include <zircon/types.h>
 
-#include <vm/vm_address_region.h>
 #include <vm/vm_object.h>
-#include <vm/vm_object_paged.h>
-#include <vm/vm_object_physical.h>
 
 #include "vm/vm_aspace.h"
 
@@ -28,16 +25,11 @@ VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted, c
 VmAspace* cpp_vm_aspace_kernel_aspace();
 void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
-void cpp_vm_aspace_dump(VmAspace* aspace, bool verbose);
-void cpp_vm_aspace_attach_to_thread(VmAspace* aspace, Thread* thread);
-uintptr_t cpp_vm_aspace_vdso_base_address(VmAspace* aspace);
-uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace, VmAspace::vm_usage_t* usage);
 zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
 zx_status_t cpp_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);
 zx_status_t cpp_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
 zx_status_t cpp_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va, uint flags, size_t len);
-void cpp_vm_aspace_drop_user_page_tables(VmAspace* aspace);
 void cpp_vm_aspace_drop_all_user_page_tables();
 void cpp_vm_aspace_dump_all_aspaces(bool verbose);
 void cpp_vm_aspace_harvest_all_user_accessed_bits(
@@ -54,8 +46,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_map_object_internal(
     uint8_t align_pow2, uint32_t vmm_flags, arch_mmu_flags_t arch_mmu_flags);
 zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_t va);
 void cpp_vm_aspace_free(VmAspace* aspace);
-VmMapping* cpp_vm_aspace_find_mapping(VmAspace* aspace, zx_vaddr_t vaddr);
-void cpp_vm_aspace_change_high_priority_count_locked(VmAspace* aspace, int64_t delta);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_FFI_H_

@@ -334,7 +334,9 @@ mod tests {
             ThreadDispatcher::create(parent_process, 0, b"unittest_thread")
                 .expect("failed to create thread");
         let thread = thread_handle.dispatcher();
-        thread.initialize().expect("failed to initialize thread");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        unsafe { thread.initialize() }.expect("failed to initialize thread");
         thread.suspend().expect("failed to suspend thread");
         let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
         thread.start(entry, true).expect("failed to start thread");

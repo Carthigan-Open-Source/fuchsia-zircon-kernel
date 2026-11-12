@@ -56,6 +56,8 @@ VmAddressRegion* cpp_vm_address_region_or_mapping_as_vm_address_region(
     VmAddressRegionOrMapping* region_or_mapping);
 VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
     VmAddressRegionOrMapping* region_or_mapping);
+VmAddressRegionOrMapping* cpp_vm_address_region_as_vm_address_region_or_mapping(
+    VmAddressRegion* vmar);
 zx_status_t cpp_vm_address_region_reserve_space(VmAddressRegion* vmar, const char* name,
                                                 size_t base, size_t size,
                                                 arch_mmu_flags_t arch_mmu_flags);

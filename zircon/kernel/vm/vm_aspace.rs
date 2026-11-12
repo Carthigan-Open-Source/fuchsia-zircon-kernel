@@ -10,19 +10,25 @@ use super::arch_vm_aspace::{
 };
 use super::attribution::FractionalBytes;
 use super::name::name_to_c_buf;
-use super::vm_address_region::VmAddressRegion;
+use super::vm_address_region::{VmAddressRegion, VmAddressRegionOrMapping};
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
+use crate::counters::define_kcounter;
 use crate::crypto::Prng;
-use crate::kernel::thread::ThreadPtr;
+use crate::kconcurrent::clt_tag;
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::thread::{ThreadLockGuard, ThreadPtr};
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
+use crate::userabi::vdso::VDso;
+use ::page as kernel_page;
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, HasRefCount, RefPtr};
+use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::{PinInit, pin_init};
@@ -31,6 +37,8 @@ use vm_constants_rs as constants;
 use zr::Opaque;
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
+
+define_kcounter!(VM_ASPACE_HIGH_PRIORITY, "vm.aspace.high_priority", Sum);
 
 /// For region creation routines
 pub mod vmm_flag {
@@ -651,13 +659,15 @@ impl VmAspace {
         unsafe { &*(bindings::cpp_vm_aspace_kernel_aspace() as *const VmAspace) }
     }
 
-    /// Returns the root address region (`RootVmar`) for this address space.
+    /// Gets the root VMAR (briefly acquires the aspace lock).
+    ///
+    /// May return `None` if the aspace has been destroyed or is not yet initialized.
     pub fn root_vmar(&self) -> Option<RefPtr<VmAddressRegion>> {
         ksync::lock!(let guard = self.lock().lock());
         self.root_vmar_locked(guard.token())
     }
 
-    /// Returns the root address region (`RootVmarLocked`) while holding the aspace lock.
+    /// Returns the root address region while holding the aspace lock.
     pub fn root_vmar_locked(
         &self,
         token: &LockToken<'_, VmAspaceLockClass>,
@@ -667,29 +677,107 @@ impl VmAspace {
     }
 
     /// Sets the per-thread address space pointer to this address space.
-    pub fn attach_to_thread(&self, thread: ThreadPtr) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace` and `thread.as_raw()` points to
-        // a live `Thread`.
-        unsafe {
-            bindings::cpp_vm_aspace_attach_to_thread(self.as_ffi_ptr(), thread.as_raw().cast())
+    ///
+    /// # Safety
+    ///
+    /// `thread` points to a live `Thread` that has not started running, no chain lock transaction
+    /// is active on this CPU, and while this aspace is assigned to the thread, it is statically
+    /// allocated or a reference to it is held elsewhere.
+    pub unsafe fn attach_to_thread(&self, thread: ThreadPtr) {
+        self.canary().assert();
+        let t = thread.as_raw();
+
+        // Attach to thread is the one place where a different thread is allowed to
+        // set a thread's address space.  This is only permitted because the thread
+        // cannot be running yet.  Once the thread starts, only it will be allowed to
+        // change its address space.
+        // SAFETY: `t` is non-null and points to a valid `Thread` for as long as the guard lives,
+        // this CPU is not in a chain lock transaction and none starts while the guard lives, and
+        // the guard is a `ksync::lock!` local dropped on this CPU at the end of this function, with
+        // nothing in between that can block.
+        ksync::lock!(let mut guard = unsafe {
+            ThreadLockGuard::lock(t, clt_tag!("VmAspace::AttachToThread"))
+        });
+        let mut proof = guard.as_mut().proof();
+
+        // not prepared to handle setting a new address space or one on a running thread
+        debug_assert!(proof.get_aspace_ref_locked().is_none());
+        debug_assert!(proof.state() != ThreadStateKind::Running);
+
+        // SAFETY: The thread has not started running. Until this aspace is replaced, or the thread
+        // is destroyed or has context-switched for the last time, it is statically allocated or a
+        // reference to it is held elsewhere.
+        unsafe { proof.switch_aspace(self) };
+    }
+
+    /// Dumps information about this address space to the kernel console.
+    pub fn dump(&self, verbose: bool) {
+        ksync::lock!(let region_guard = self.region_lock().lock());
+        ksync::lock!(let guard = self.lock().lock());
+        self.dump_locked(region_guard.token(), guard.token(), verbose);
+    }
+
+    /// Dumps information about this address space while holding the region and aspace locks.
+    fn dump_locked(
+        &self,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        token: &LockToken<'_, VmAspaceLockClass>,
+        verbose: bool,
+    ) {
+        self.canary().assert();
+        kprintln!(
+            "as {:p} [{:#x} {:#x}] sz {:#x} typ {:u} ref {:d} '{:cs}' destroyed {:d}",
+            self,
+            self.base(),
+            self.base().wrapping_add(self.size()).wrapping_sub(1),
+            self.size(),
+            self.state().type_ as u32,
+            self.ref_count().ref_count_debug(),
+            self.name_raw(),
+            // SAFETY: The aspace lock is held.
+            *unsafe { self.state().aspace_destroyed.get(token) } as i32
+        );
+
+        // SAFETY: The aspace lock is held.
+        if verbose && let Some(root_vmar) = unsafe { self.state().root_vmar.get(token) }.as_ref() {
+            root_vmar.dump_locked(region_token, token, 1, verbose);
         }
     }
 
-    pub fn dump(&self, verbose: bool) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_dump(self.as_ffi_ptr(), verbose) }
-    }
-
+    /// Drops hardware page tables across all user address spaces.
     pub fn drop_all_user_page_tables() {
         // SAFETY: Dropping all user page tables has no safety preconditions.
         unsafe { bindings::cpp_vm_aspace_drop_all_user_page_tables() }
     }
 
-    pub fn drop_user_page_tables(&self) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_drop_user_page_tables(self.as_ffi_ptr()) }
+    /// Drops hardware page tables for this address space if it is a non-unified user address
+    /// space.
+    ///
+    /// # Safety
+    ///
+    /// If this is a user aspace, its arch aspace is initialized, nothing accesses its range, or the
+    /// rest of any large page the range partly covers, in a way that relies on them staying
+    /// mapped, and no Rust reference into them is live.
+    pub unsafe fn drop_user_page_tables(&self) {
+        // Unified aspaces have a size of 0 and manage no mappings themselves.
+        if !self.is_user() || self.size() == 0 {
+            return;
+        }
+        ksync::lock!(let _guard = self.lock().lock());
+        // SAFETY: The arch aspace is initialized, not unified (a unified aspace has a size of 0)
+        // and was created with this aspace's range, nothing accesses that range, or the rest of
+        // any large page the range partly covers, in a way that relies on them staying mapped, and
+        // no Rust reference into them is live.
+        let _ = unsafe {
+            self.arch_aspace().unmap(
+                self.base(),
+                self.size() / kernel_page::SIZE,
+                ARCH_UNMAP_OPTION_ENLARGE,
+            )
+        };
     }
 
+    /// Dumps information about all address spaces in the system to the kernel console.
     pub fn dump_all_aspaces(verbose: bool) {
         // SAFETY: Dumping all address spaces has no safety preconditions.
         unsafe { bindings::cpp_vm_aspace_dump_all_aspaces(verbose) }
@@ -843,6 +931,26 @@ impl VmAspace {
         Status::ok(unsafe { bindings::cpp_vm_aspace_free_region(self.as_ffi_ptr(), va) })
     }
 
+    /// Convenience method for traversing the tree of VMARs to find the deepest
+    /// VMAR in the tree that includes `va`.
+    ///
+    /// Returns `None` if the aspace has been destroyed or is not yet initialized.
+    pub fn find_region(&self, va: usize) -> Option<RefPtr<VmAddressRegionOrMapping>> {
+        let mut vmar = self.root_vmar()?;
+        loop {
+            let Some(next) = vmar.find_region(VAddr(va)) else {
+                return Some(VmAddressRegion::into_region_or_mapping(vmar));
+            };
+
+            if next.is_mapping() {
+                return Some(next);
+            }
+
+            vmar = VmAddressRegionOrMapping::into_vm_address_region(next)
+                .expect("region is not a vmar");
+        }
+    }
+
     /// Internal use function for mapping VMOs.  Do not use.  This is exposed in
     /// the public API purely for tests.
     ///
@@ -882,14 +990,14 @@ impl VmAspace {
 
     /// Returns the vDSO base address for this address space.
     pub fn vdso_base_address(&self) -> usize {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_vdso_base_address(self.as_ffi_ptr()) }
+        ksync::lock!(let guard = self.state().lock_lock());
+        guard.vdso_code_mapping().as_ref().map_or(0, |m| VDso::base_address(m, guard.token()))
     }
 
     /// Returns the vDSO code address for this address space.
     pub fn vdso_code_address(&self) -> usize {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_vdso_code_address(self.as_ffi_ptr()) }
+        ksync::lock!(let guard = self.state().lock_lock());
+        guard.vdso_code_mapping().as_ref().map_or(0, |m| m.base().0)
     }
 
     /// Counts memory usage under the VmAspace.
@@ -909,6 +1017,8 @@ impl VmAspace {
 
     /// Returns whether this address space is currently set to be a high memory priority.
     pub fn is_high_memory_priority(&self) -> bool {
+        // Relaxed ordering is sufficient because this counter is only used as a standalone
+        // heuristic and does not synchronize access to any other state.
         let val = self.state().high_priority_count.load(Ordering::Relaxed);
         debug_assert!(val >= 0);
         val != 0
@@ -918,23 +1028,31 @@ impl VmAspace {
     /// to control active page table reclamation, and applies to the whole aspace. The count is
     /// never allowed to go negative and so callers must only subtract what they have already added.
     /// Further, callers are required to remove any additions before the aspace is destroyed.
+    #[inline(always)]
     pub(super) fn change_high_priority_count_locked(
         &self,
-        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        token: &mut LockToken<'_, VmAspaceLockClass>,
         delta: i64,
     ) {
-        // SAFETY: `self` is a live `VmAspace` and the aspace lock is held, proven by `_token`.
-        unsafe {
-            bindings::cpp_vm_aspace_change_high_priority_count_locked(self.as_ffi_ptr(), delta)
+        // SAFETY: The aspace lock is held.
+        debug_assert!(!*unsafe { self.state().aspace_destroyed.get(token) });
+        self.change_high_priority_count(delta);
+    }
+
+    #[inline(never)]
+    fn change_high_priority_count(&self, delta: i64) {
+        let old = self.state().high_priority_count.fetch_add(delta, Ordering::SeqCst);
+        if old == 0 {
+            VM_ASPACE_HIGH_PRIORITY.add(1);
+        } else if delta + old == 0 {
+            VM_ASPACE_HIGH_PRIORITY.add(-1);
         }
+        debug_assert!(delta + old >= 0);
     }
 
     /// Finds the memory mapping for `vaddr` in this address space.
     pub fn find_mapping(&self, vaddr: usize) -> Option<RefPtr<VmMapping>> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        let ptr = unsafe { bindings::cpp_vm_aspace_find_mapping(self.as_ffi_ptr(), vaddr) };
-        // SAFETY: `ptr` is null or points to a live `VmMapping` with an acquired refcount.
-        unsafe { RefPtr::try_from_raw(ptr.cast()) }
+        VmAddressRegionOrMapping::into_vm_mapping(self.find_region(vaddr)?)
     }
 }
 
@@ -1058,6 +1176,52 @@ extern "C" fn rust_vm_aspace_is_user(this: &VmAspace) -> bool {
     this.is_user()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_root_vmar(this: &VmAspace) -> Option<RefPtr<VmAddressRegion>> {
+    this.root_vmar()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
+    this.is_destroyed()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_dump(this: &VmAspace, verbose: bool) {
+    this.dump(verbose);
+}
+
+/// # Safety
+///
+/// If `this` is a user aspace, its arch aspace is initialized, nothing accesses its range, or the
+/// rest of any large page the range partly covers, in a way that relies on them staying mapped,
+/// and no Rust reference into them is live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_drop_user_page_tables(this: &VmAspace) {
+    // SAFETY: If `this` is a user aspace, its arch aspace is initialized, nothing accesses its
+    // range, or the rest of any large page the range partly covers, in a way that relies on them
+    // staying mapped, and no Rust reference into them is live.
+    unsafe { this.drop_user_page_tables() };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_find_region(
+    this: &VmAspace,
+    va: usize,
+) -> Option<RefPtr<VmAddressRegionOrMapping>> {
+    this.find_region(va)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_vdso_code_address(this: &VmAspace) -> usize {
+    this.vdso_code_address()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_is_high_memory_priority(this: &VmAspace) -> bool {
+    this.is_high_memory_priority()
+}
+
 /// # Safety
 ///
 /// The aspace lock is held by the calling thread during the call and while the returned pointer is
@@ -1136,16 +1300,6 @@ unsafe extern "C" fn rust_vm_aspace_pt_harvest_since_active_locked(this: &VmAspa
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_aslr_seed(this: &VmAspace) -> *const u8 {
     this.state().aslr_config.seed.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_is_high_memory_priority(this: &VmAspace) -> bool {
-    this.is_high_memory_priority()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_high_priority_count_fetch_add(this: &VmAspace, delta: i64) -> i64 {
-    this.state().high_priority_count.fetch_add(delta, Ordering::SeqCst)
 }
 
 /// # Safety

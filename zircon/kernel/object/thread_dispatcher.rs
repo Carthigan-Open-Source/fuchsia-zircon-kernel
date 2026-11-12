@@ -593,7 +593,11 @@ impl ThreadDispatcher {
     /// constructor. If this fails, the object is invalid and should be dropped.
     ///
     /// The caller must not hold this thread's dispatcher lock.
-    pub fn initialize(&self) -> Result<(), Status> {
+    ///
+    /// # Safety
+    ///
+    /// The thread has not started running, and no chain lock transaction is active on this CPU.
+    pub unsafe fn initialize(&self) -> Result<(), Status> {
         self.state().canary.assert();
         ltrace_entry_obj!(self);
 
@@ -605,7 +609,10 @@ impl ThreadDispatcher {
         // normal address space as their active aspace.
         // SAFETY: `guard` holds `self`'s state lock.
         let core_thread = unsafe { self.core_thread_locked(guard.token()) };
-        self.process().attach_normal_aspace_to_thread(core_thread);
+        // SAFETY: `core_thread` points to a live `Thread` that has not started running, no chain
+        // lock transaction is active on this CPU, and the process stays alive while its normal
+        // address space is assigned to the thread.
+        unsafe { self.process().attach_normal_aspace_to_thread(core_thread) };
         // we've entered the initialized state
         // SAFETY: `guard` holds `self`'s state lock.
         unsafe {
@@ -2009,7 +2016,9 @@ mod tests {
         );
         expect_eq!(rights, ThreadDispatcher::default_rights());
 
-        assert_ok!(thread.dispatcher().initialize(), "thread init");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread.dispatcher().initialize() }, "thread init");
         expect_eq!(thread.dispatcher().has_started(), false);
         expect_eq!(thread.dispatcher().is_dying_or_dead(), false);
 
@@ -2127,7 +2136,9 @@ mod tests {
             ThreadDispatcher::create(process.dispatcher().clone(), 0, b"k-ut-t5"),
             "thread created"
         );
-        assert_ok!(thread.dispatcher().initialize(), "thread init");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread.dispatcher().initialize() }, "thread init");
 
         let topics: [(u32, usize); 5] = [
             (zx_types::ZX_THREAD_STATE_GENERAL_REGS, object_constants::kThreadStateGeneralRegsSize),
@@ -2268,7 +2279,9 @@ mod tests {
             ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-t6")
                 .expect("thread created");
         let thread = thread_handle.dispatcher();
-        assert_ok!(thread.initialize(), "thread init");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread.initialize() }, "thread init");
 
         let expected_core_thread = {
             ksync::lock!(let mut guard = thread.state().lock_lock());
@@ -2535,7 +2548,9 @@ mod tests {
                 .expect("thread created");
         let thread = thread_handle.dispatcher();
 
-        expect_ok!(thread.initialize());
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        expect_ok!(unsafe { thread.initialize() });
 
         let report = zx_types::zx_exception_report_t {
             header: zx_types::zx_exception_header_t {
@@ -2717,8 +2732,12 @@ mod tests {
             unwrap_ok!(ThreadDispatcher::create(process.clone(), 0, b"k-ut-tl2"));
         let thread1 = thread1_handle.dispatcher().clone();
         let thread2 = thread2_handle.dispatcher().clone();
-        assert_ok!(thread1.initialize(), "thread1 init");
-        assert_ok!(thread2.initialize(), "thread2 init");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread1.initialize() }, "thread1 init");
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread2.initialize() }, "thread2 init");
 
         let koid1 = thread1.get_koid();
         let koid2 = thread2.get_koid();
@@ -2823,7 +2842,9 @@ mod tests {
             ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-orig")
                 .expect("thread created");
         let disp = thread_handle.dispatcher();
-        expect_ok!(disp.initialize());
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        expect_ok!(unsafe { disp.initialize() });
 
         // The name passed to create() is visible through get_name().
         let mut name_buf = [0xffu8; zx_types::ZX_MAX_NAME_LEN];
@@ -2887,7 +2908,9 @@ mod tests {
             ThreadDispatcher::create(proc_handle.dispatcher().clone(), 0, b"k-ut-t-susp")
                 .expect("thread created");
         let disp = thread_handle.dispatcher();
-        expect_ok!(disp.initialize());
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        expect_ok!(unsafe { disp.initialize() });
 
         // Move the thread to Running so suspending() and resuming() drive real state transitions.
         {

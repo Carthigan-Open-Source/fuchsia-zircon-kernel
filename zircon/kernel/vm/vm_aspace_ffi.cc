@@ -44,20 +44,6 @@ FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace) { return aspace->Destroy(); }
 
-FFI_ALWAYS_INLINE void cpp_vm_aspace_dump(VmAspace* aspace, bool verbose) { aspace->Dump(verbose); }
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_attach_to_thread(VmAspace* aspace, Thread* thread) {
-  aspace->AttachToThread(thread);
-}
-
-FFI_ALWAYS_INLINE uintptr_t cpp_vm_aspace_vdso_base_address(VmAspace* aspace) {
-  return aspace->vdso_base_address();
-}
-
-FFI_ALWAYS_INLINE uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace) {
-  return aspace->vdso_code_address();
-}
-
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace,
                                                              VmAspace::vm_usage_t* usage) {
   return aspace->GetMemoryUsage(usage);
@@ -78,10 +64,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va,
                                                                 uint flags, size_t len) {
   return aspace->SoftFaultInRange(va, flags, len);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_drop_user_page_tables(VmAspace* aspace) {
-  aspace->DropUserPageTables();
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_aspace_drop_all_user_page_tables() {
@@ -126,23 +108,4 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_aspace_free(VmAspace* aspace) { delete aspace; }
-
-FFI_ALWAYS_INLINE VmMapping* cpp_vm_aspace_find_mapping(VmAspace* aspace, zx_vaddr_t vaddr) {
-  if (!aspace) {
-    return nullptr;
-  }
-  auto region = aspace->FindRegion(vaddr);
-  if (!region) {
-    return nullptr;
-  }
-  auto vm_mapping = region->as_vm_mapping();
-  if (!vm_mapping) {
-    return nullptr;
-  }
-  return fbl::ExportToRawPtr(&vm_mapping);
-}
-FFI_ALWAYS_INLINE void cpp_vm_aspace_change_high_priority_count_locked(
-    VmAspace* aspace, int64_t delta) TA_NO_THREAD_SAFETY_ANALYSIS {
-  aspace->ChangeHighPriorityCountLocked(delta);
-}
 }
