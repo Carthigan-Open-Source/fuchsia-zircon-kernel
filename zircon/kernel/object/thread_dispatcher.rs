@@ -12,12 +12,11 @@ use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher_ffi::{
     cpp_sys_thread_raise_exception, cpp_thread_dispatcher_alloc,
-    cpp_thread_dispatcher_attach_to_core_thread, cpp_thread_dispatcher_current,
-    cpp_thread_dispatcher_get_core_thread, cpp_thread_dispatcher_is_current,
-    cpp_thread_dispatcher_lock_acquire, cpp_thread_dispatcher_lock_release,
-    cpp_thread_dispatcher_release_core_thread_observation, cpp_thread_dispatcher_reset_core_thread,
-    cpp_thread_dispatcher_set_core_thread, cpp_thread_dispatcher_set_user_entry,
-    cpp_thread_handle_single_shot_exiting, cpp_thread_start_routine_entry,
+    cpp_thread_dispatcher_get_core_thread, cpp_thread_dispatcher_lock_acquire,
+    cpp_thread_dispatcher_lock_release, cpp_thread_dispatcher_release_core_thread_observation,
+    cpp_thread_dispatcher_reset_core_thread, cpp_thread_dispatcher_set_core_thread,
+    cpp_thread_dispatcher_set_user_entry, cpp_thread_handle_single_shot_exiting,
+    cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
@@ -343,9 +342,9 @@ impl ThreadDispatcher {
     /// Returns a wrapper that dereferences to the current [`ThreadDispatcher`].
     #[inline]
     pub fn get_current() -> CurrentThreadDispatcher {
-        // SAFETY: Calling `cpp_thread_dispatcher_current` is safe when executing in a valid user
-        // thread context.
-        let ptr = unsafe { cpp_thread_dispatcher_current() };
+        // SAFETY: Calling `current_user_thread` is safe when executing in a valid user thread
+        // context.
+        let ptr = unsafe { crate::kernel::thread::current_user_thread() };
         debug_assert!(!ptr.is_null());
         CurrentThreadDispatcher { ptr }
     }
@@ -354,9 +353,9 @@ impl ThreadDispatcher {
     /// current thread is not a user thread (i.e., not associated with a `ThreadDispatcher`).
     #[inline]
     pub fn try_get_current() -> Option<CurrentThreadDispatcher> {
-        // SAFETY: `cpp_thread_dispatcher_current` returns the current thread's `user_thread()`, or
-        // null when executing on a kernel-only thread.
-        let ptr = unsafe { cpp_thread_dispatcher_current() };
+        // SAFETY: `current_user_thread` returns the current thread's `user_thread`, or null when
+        // executing on a kernel-only thread.
+        let ptr = unsafe { crate::kernel::thread::current_user_thread() };
         if ptr.is_null() { None } else { Some(CurrentThreadDispatcher { ptr }) }
     }
 
@@ -664,13 +663,9 @@ impl ThreadDispatcher {
 
         // Attach the ThreadDispatcher to the core thread. This takes out an additional
         // reference on the ThreadDispatcher.
-        // SAFETY: `self` is a valid `ThreadDispatcher` and `core_thread` a live kernel thread.
-        unsafe {
-            cpp_thread_dispatcher_attach_to_core_thread(
-                self as *const _ as *mut _,
-                core_thread.as_raw(),
-            )
-        };
+        // SAFETY: `self` is a valid `ThreadDispatcher` and `core_thread` is a live kernel thread
+        // in the `Initial` state with no `user_thread` yet attached.
+        unsafe { core_thread.set_usermode_thread(RefPtr::from_ref(self)) };
 
         // start the thread in Running state, if we're starting suspended it will transition to
         // Suspended when it checks thread signals before executing any user code
@@ -681,8 +676,9 @@ impl ThreadDispatcher {
 
         // Given this is no longer a kernel-only thread, start memory stall accounting
         // by entering the Inactive state.
-        // SAFETY: `core_thread` is live and, having never been started, is still in the
-        // `IgnoredKernelOnly` stall state.
+        // SAFETY: `core_thread` is live and in the `Initial` state prior to `resume()` below, so it
+        // has never been scheduled, is still in the `IgnoredKernelOnly` stall state, and this
+        // caller has exclusive access to its `memory_stall_state`.
         unsafe { core_thread.set_memory_stall_state_inactive() };
 
         if *guard.fields().suspend_count == 0 {
@@ -826,8 +822,8 @@ impl ThreadDispatcher {
     /// Returns whether this `ThreadDispatcher` is the current thread.
     #[inline]
     pub fn is_current(&self) -> bool {
-        // SAFETY: `self` is a valid `ThreadDispatcher` reference.
-        unsafe { cpp_thread_dispatcher_is_current(self as *const _) }
+        // SAFETY: Calling `current_user_thread` is safe when executing in a valid thread context.
+        core::ptr::eq(self, unsafe { crate::kernel::thread::current_user_thread() })
     }
 
     /// Suspends the thread.
@@ -1321,11 +1317,15 @@ impl ThreadDispatcher {
         // SAFETY: `guard` holds `self`'s state lock.
         let core_thread =
             unsafe { self.try_core_thread_locked(guard.token()) }.ok_or(Status::BAD_STATE)?;
-        // SAFETY: `core_thread` is non-null and points to a valid kernel Thread.
-        let total_runtime = unsafe { core_thread.runtime() }.0;
-        // SAFETY: `core_thread` is non-null and points to a valid kernel Thread.
-        let last_scheduled_cpu = unsafe { core_thread.last_cpu() };
-        Ok(zx_info_thread_stats_t { total_runtime, last_scheduled_cpu, ..Default::default() })
+        // SAFETY: `core_thread` is non-null and points to a valid kernel Thread, and only `self`'s
+        // dispatcher lock (`KMutex`) is held here (no `ChainLockTransaction` or `core_thread`'s
+        // lock is held).
+        let (runtime, last_scheduled_cpu) = unsafe { core_thread.runtime_and_last_cpu() };
+        Ok(zx_info_thread_stats_t {
+            total_runtime: runtime.0,
+            last_scheduled_cpu,
+            ..Default::default()
+        })
     }
 
     /// This is called from Thread as it is exiting, just before it stops for good.
@@ -1494,9 +1494,9 @@ impl ThreadDispatcher {
     /// exception, where that already holds.
     #[inline]
     pub fn with_current<R>(f: impl FnOnce(&ThreadDispatcher) -> R) -> R {
-        // SAFETY: Foreign call to query the current user thread; it returns null (checked below)
-        // rather than faulting when the caller is a kernel thread.
-        let thread = unsafe { cpp_thread_dispatcher_current() };
+        // SAFETY: `current_user_thread` returns the current thread's `user_thread`, or null
+        // (checked below) when executing on a kernel-only thread.
+        let thread = unsafe { crate::kernel::thread::current_user_thread() };
         let thread = core::ptr::NonNull::new(thread)
             .expect("ThreadDispatcher::with_current called on a non-user thread");
         // SAFETY: `thread` is non-null, so the calling thread is a user thread and `thread`

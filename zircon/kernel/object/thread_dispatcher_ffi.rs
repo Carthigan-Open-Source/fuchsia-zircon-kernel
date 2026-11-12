@@ -18,25 +18,10 @@ use super::thread_dispatcher::{
     Blocked, CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState,
 };
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
-use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::kernel::thread::Thread;
 
 unsafe extern "C" {
-    /// Returns a raw pointer to the current thread dispatcher.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called when executing within a valid user thread context.
-    pub(crate) fn cpp_thread_dispatcher_current() -> *mut ThreadDispatcher;
-
-    /// Checks if the given ThreadDispatcher is the current thread.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher`.
-    pub(crate) fn cpp_thread_dispatcher_is_current(thread: *const ThreadDispatcher) -> bool;
-
     /// Acquires `thread`'s critical mutex and returns whether the timeslice extension should be
     /// cleared on release.
     ///
@@ -107,18 +92,6 @@ unsafe extern "C" {
     pub(crate) fn cpp_thread_dispatcher_set_user_entry(
         thread: *mut ThreadDispatcher,
         entry: *const UserEntryState,
-    );
-
-    /// Attaches a ThreadDispatcher to its lower level kernel thread, taking out an additional
-    /// reference on the dispatcher which the kernel thread holds until it exits.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must point to a valid `ThreadDispatcher` and `core_thread` must be that
-    /// dispatcher's live kernel thread.
-    pub(crate) fn cpp_thread_dispatcher_attach_to_core_thread(
-        thread: *mut ThreadDispatcher,
-        core_thread: *mut Thread,
     );
 
     /// Enters userspace on a newly created thread. Does not return.
@@ -266,18 +239,6 @@ pub unsafe extern "C" fn rust_thread_dispatcher_get_compensated_task_runtime_sta
     unsafe {
         out_stats.write(stats);
     }
-}
-
-/// Updates the runtime stats for this thread/process when changing thread state.
-///
-/// Must be called with interrupts disabled.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_update_runtime_stats(
-    thread: &ThreadDispatcher,
-    new_state: u8,
-) {
-    let new_state = ThreadStateKind::try_from(new_state).expect("invalid thread_state");
-    thread.update_runtime_stats(new_state);
 }
 
 /// Called when the current thread is exiting.

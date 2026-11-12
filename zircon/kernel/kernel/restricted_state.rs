@@ -110,8 +110,24 @@ impl RestrictedState {
     }
 
     /// Return whether the thread is currently in restricted mode.
+    #[inline]
     pub fn in_restricted(&self) -> bool {
         self.in_restricted
+    }
+
+    /// Return whether the thread is currently in restricted mode from a raw pointer without
+    /// forming a `&RestrictedState` reference.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`RestrictedState`] whose `in_restricted` field is not
+    /// concurrently mutated.
+    #[inline]
+    pub unsafe fn in_restricted_ptr(this: *const Self) -> bool {
+        // SAFETY: Caller guarantees `this` points to a valid `RestrictedState` with no concurrent
+        // mutation of `in_restricted`; projecting only `in_restricted` avoids forming a reference
+        // to the whole `RestrictedState`.
+        unsafe { (*this).in_restricted }
     }
 
     /// Set whether the thread is currently in restricted mode.
@@ -214,10 +230,15 @@ pub unsafe extern "C" fn rust_restricted_state_destroy(ptr: *mut RestrictedState
 ///
 /// # Safety
 ///
-/// `state` must be a valid, non-null reference to a `RestrictedState`.
+/// `state` must point to a valid, live [`RestrictedState`] whose `in_restricted` field is not
+/// concurrently mutated.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_restricted_state_in_restricted(state: &RestrictedState) -> bool {
-    state.in_restricted()
+pub unsafe extern "C" fn rust_restricted_state_in_restricted(
+    state: *const RestrictedState,
+) -> bool {
+    // SAFETY: Caller guarantees `state` points to a valid `RestrictedState` with no concurrent
+    // mutation of `in_restricted`.
+    unsafe { RestrictedState::in_restricted_ptr(state) }
 }
 
 /// Restricted state kernel unit tests.
@@ -274,7 +295,7 @@ mod tests {
 
         // SAFETY: raw_ptr points to a valid, initialized RestrictedState returned by create.
         unsafe {
-            unittest::expect_false!(rust_restricted_state_in_restricted(&*raw_ptr));
+            unittest::expect_false!(rust_restricted_state_in_restricted(raw_ptr));
         }
 
         // SAFETY: raw_ptr was returned by rust_restricted_state_create and has not been destroyed.

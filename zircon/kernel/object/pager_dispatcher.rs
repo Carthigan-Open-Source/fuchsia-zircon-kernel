@@ -450,7 +450,9 @@ impl PagerDispatcher {
                 Ok(()) => break,
                 Err(Status::SHOULD_WAIT) => {
                     debug_assert!(info.captured_fault_info);
-                    if thread::soft_fault(info.pf_va, info.pf_flags).is_err() {
+                    // SAFETY: Called in user thread context with no locks held
+                    // (`lockdep::assert_no_locks_held()` checked on entry).
+                    if unsafe { thread::soft_fault(info.pf_va, info.pf_flags) }.is_err() {
                         return Err(Status::INVALID_ARGS);
                     }
                     // Reset |captured_fault_info| so that a future page fault can set it again.
@@ -511,7 +513,9 @@ impl PagerDispatcher {
             let Some(fault_info) = copy_err.fault_info else {
                 return Err(copy_err.status);
             };
-            if thread::soft_fault(fault_info.pf_va, fault_info.pf_flags).is_err() {
+            // SAFETY: Called in user thread context with no locks held
+            // (`lockdep::assert_no_locks_held()` checked on entry).
+            if unsafe { thread::soft_fault(fault_info.pf_va, fault_info.pf_flags) }.is_err() {
                 return Err(Status::INVALID_ARGS);
             }
         }

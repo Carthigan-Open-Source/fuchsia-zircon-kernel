@@ -51,7 +51,6 @@ zx_status_t cpp_thread_dispatcher_alloc(
 void cpp_thread_dispatcher_set_core_thread(ThreadDispatcher* thread, Thread* core_thread);
 Thread* cpp_thread_dispatcher_get_core_thread(const ThreadDispatcher* thread);
 void cpp_thread_dispatcher_set_user_entry(ThreadDispatcher* thread, const UserEntryState* entry);
-void cpp_thread_dispatcher_attach_to_core_thread(ThreadDispatcher* thread, Thread* core_thread);
 int cpp_thread_start_routine_entry(void* thread);
 
 // Rust FFI prototypes:
@@ -83,7 +82,6 @@ void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 
 void rust_thread_dispatcher_get_compensated_task_runtime_stats(const ThreadDispatcher* thread,
                                                                TaskRuntimeStats* out_stats);
-void rust_thread_dispatcher_update_runtime_stats(const ThreadDispatcher* thread, uint8_t new_state);
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
 
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
@@ -135,7 +133,7 @@ class ThreadDispatcher final : public Dispatcher {
 
   ~ThreadDispatcher();
 
-  static ThreadDispatcher* GetCurrent() { return Thread::Current::Get()->user_thread(); }
+  static ThreadDispatcher* GetCurrent() { return rust_thread_current_user_thread(); }
 
   // Terminates the current thread. Does not return.
   static void ExitCurrent() __NO_RETURN { Thread::Current::Exit(0); }
@@ -251,15 +249,6 @@ class ThreadDispatcher final : public Dispatcher {
   void Suspending() { rust_thread_dispatcher_suspending(this); }
   // callback from kernel when thread is resuming
   void Resuming() { rust_thread_dispatcher_resuming(this); }
-
-  // Update the runtime stats for this thread/process. This is called by
-  // Scheduler to update the runtime stats of the thread as it changes thread
-  // state.
-  //
-  // Must be called with interrupts disabled.
-  void UpdateRuntimeStats(thread_state new_state) {
-    rust_thread_dispatcher_update_runtime_stats(this, static_cast<uint8_t>(new_state));
-  }
 
   class CoreThreadObservation {
    public:
@@ -405,8 +394,6 @@ class ThreadDispatcher final : public Dispatcher {
 };
 
 extern "C" {
-ThreadDispatcher* cpp_thread_dispatcher_current();
-bool cpp_thread_dispatcher_is_current(const ThreadDispatcher* thread);
 uintptr_t cpp_thread_dispatcher_blocking_futex_id(const ThreadDispatcher* thread);
 void cpp_thread_dispatcher_set_blocking_futex_id(ThreadDispatcher* thread, uintptr_t id);
 bool cpp_thread_dispatcher_lock_acquire(ThreadDispatcher* thread);

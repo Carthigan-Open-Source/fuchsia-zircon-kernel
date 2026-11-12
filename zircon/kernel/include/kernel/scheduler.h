@@ -108,7 +108,6 @@ void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-void cpp_thread_update_runtime_stats(Thread* thread, int32_t state);
 void rust_kernel_scheduler_block(Thread* current_thread);
 int32_t cpp_thread_get_disposition(const Thread* thread);
 bool cpp_thread_has_migrate_fn(const Thread* thread);
@@ -186,8 +185,6 @@ void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
 void rust_kernel_scheduler_initialize_first_thread(Thread* thread);
 void rust_kernel_scheduler_remove_first_thread(Thread* thread);
-cpu_mask_t rust_kernel_scheduler_set_cpu_affinity(Thread* thread, cpu_mask_t affinity,
-                                                  int32_t affinity_type);
 void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
 
 void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(const Thread* upstream,
@@ -499,14 +496,6 @@ class Scheduler {
   // Requires limits.size() <= num CPUs.
   static void UpdateProcessingLimits(ktl::span<zx_cpu_perf_limit_t> limits) TA_EXCL(queue_lock_) {
     rust_scheduler_update_processing_limits(limits.data(), limits.size());
-  }
-
-  // Get the mask of valid CPUs that thread may run on. If a new mask
-  // is set, the thread will be migrated to satisfy the new constraint.
-  static cpu_mask_t SetCpuAffinity(Thread& thread, cpu_mask_t affinity, AffinityType affinity_type)
-      TA_EXCL(chainlock_transaction_token, thread.get_lock()) {
-    return rust_kernel_scheduler_set_cpu_affinity(&thread, affinity,
-                                                  static_cast<int32_t>(affinity_type));
   }
 
   // Run the passed callable while holding the current CPU's scheduler's lock.

@@ -319,7 +319,8 @@ impl IoBufferSharedRegionDispatcher {
             };
 
             // Handle the fault and then retry.
-            soft_fault(fault.pf_va, fault.pf_flags)?;
+            // SAFETY: Called in user thread context after dropping the shared region lock.
+            unsafe { soft_fault(fault.pf_va, fault.pf_flags) }?;
         }
     }
 }

@@ -69,7 +69,8 @@ impl UserMemory {
         // active_aspace should always return the normal aspace as this is only run in the
         // unittests, which do not run threads in restricted mode. We assert this to be true by
         // checking that the restricted state is not set on this thread.
-        debug_assert!(thread::current_restricted_state().is_null());
+        // SAFETY: Unit tests run on an initialized kernel thread.
+        debug_assert!(unsafe { thread::current_restricted_state() }.is_null());
         // SAFETY: The current thread's active aspace reference is valid for the duration of this
         // call.
         let aspace = unsafe { thread::current_active_aspace() };

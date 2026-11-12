@@ -72,11 +72,6 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
   // owned wait queues that they own.
   SchedulerState::EffectiveProfile GetEffectiveProfile() const TA_REQ(get_lock());
 
-  // Change a thread's base profile and deal with profile propagation side effects.
-  static void SetThreadBaseProfileAndPropagate(Thread& thread,
-                                               const SchedulerState::BaseProfile& profile)
-      TA_EXCL(chainlock_transaction_token, thread.get_lock());
-
   // Attempt to lock the rest of a PI chain, starting from the (already locked)
   // node given by |start|.
   static ChainLock::Result LockPiChain(Thread& start)
@@ -166,8 +161,6 @@ void rust_owned_wait_queue_destroy(OwnedWaitQueue* wait_queue);
 void rust_owned_wait_queue_disown_all_queues(Thread* t);
 void rust_owned_wait_queue_get_effective_profile(const OwnedWaitQueue* wait_queue,
                                                  SchedulerState::EffectiveProfile* out_profile);
-void rust_owned_wait_queue_set_thread_base_profile_and_propagate(
-    Thread* thread, const SchedulerState::BaseProfile* profile);
 }  // extern "C"
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_OWNED_WAIT_QUEUE_H_

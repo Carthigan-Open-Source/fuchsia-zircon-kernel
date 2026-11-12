@@ -38,16 +38,6 @@ static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::PAGER) == 9);
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ThreadDispatcher* cpp_thread_dispatcher_current() {
-  return ThreadDispatcher::GetCurrent();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_thread_dispatcher_is_current(const ThreadDispatcher* thread) {
-  return thread == ThreadDispatcher::GetCurrent();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE uintptr_t
 cpp_thread_dispatcher_blocking_futex_id(const ThreadDispatcher* thread) {
   return thread->blocking_futex_id().get();
@@ -119,19 +109,6 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_dispatcher_get_core_thread(const ThreadDisp
 FFI_ALWAYS_INLINE void cpp_thread_dispatcher_set_user_entry(ThreadDispatcher* thread,
                                                             const UserEntryState* entry) {
   thread->set_user_entry(*entry);
-}
-
-// Attaches |thread| to its lower level kernel thread. This takes out an additional reference on
-// the ThreadDispatcher, which the kernel Thread holds until it exits.
-//
-// Thread::SetUsermodeThread() is a Thread method, so this would otherwise belong beside the
-// other Thread shims in kernel/thread_ffi.cc. It lives here because it names a ThreadDispatcher,
-// and the Rust `kernel` module must not depend on the `object` module.
-//
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dispatcher_attach_to_core_thread(ThreadDispatcher* thread,
-                                                                   Thread* core_thread) {
-  core_thread->SetUsermodeThread(fbl::RefPtr<ThreadDispatcher>(thread));
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

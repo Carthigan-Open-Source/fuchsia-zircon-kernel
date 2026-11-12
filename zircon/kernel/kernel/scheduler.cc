@@ -152,11 +152,6 @@ FFI_ALWAYS_INLINE void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, 
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_update_runtime_stats(Thread* thread, int32_t state) {
-  thread->UpdateRuntimeStats(static_cast<thread_state>(state));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE int32_t cpp_thread_get_disposition(const Thread* thread)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return static_cast<int32_t>(thread->disposition());

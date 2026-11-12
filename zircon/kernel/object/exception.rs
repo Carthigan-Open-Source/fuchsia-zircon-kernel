@@ -119,21 +119,20 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     self.next_job = Some(self.thread.process().job());
                 }
                 ExceptionDeliveryMethod::RestrictedModeVectoredException => {
-                    let rs_ptr = crate::kernel::thread::current_restricted_state();
-                    let mut rs_ptr = NonNull::new(rs_ptr)
+                    // SAFETY: Exception delivery runs on an initialized user thread.
+                    let rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
+                    let rs_ptr = NonNull::new(rs_ptr)
                         .expect("restricted exception without bound RestrictedState");
-                    // SAFETY: `rs_ptr` is owned exclusively by the current thread.
-                    let rs = unsafe { rs_ptr.as_mut() };
 
                     let report =
                         self.exception.fill_report().expect("failed to fill exception report");
                     // SAFETY: `has_restricted_in_thread_handler()` verified that the current user
-                    // thread is in restricted mode, `rs` is its bound `RestrictedState`, and
-                    // `dispatch_user_exception` installed the thread's exception context for the
-                    // duration of `exception_handler_worker`.
+                    // thread is in restricted mode, `rs_ptr` is its bound `RestrictedState` with
+                    // exclusive access, and `dispatch_user_exception` installed the thread's
+                    // exception context for the duration of `exception_handler_worker`.
                     unsafe {
                         crate::kernel::restricted::redirect_restricted_exception_to_normal_mode(
-                            rs, &report,
+                            rs_ptr, &report,
                         );
                     }
 

@@ -116,6 +116,7 @@ struct ThreadLayout {
   // Members that Rust models as plain pointers / integers must be exactly that wide.
   static_assert(sizeof(RestrictedStatePtr) == sizeof(void*));
   static_assert(sizeof(fbl::RefPtr<ThreadDispatcher>) == sizeof(void*));
+  static_assert(alignof(fbl::RefPtr<ThreadDispatcher>) == alignof(void*));
   static_assert(sizeof(fbl::DoublyLinkedList<OwnedWaitQueue*>) == sizeof(void*));
   static_assert(sizeof(Thread::Canary) == sizeof(uint32_t));
   static_assert(sizeof(RelaxedAtomic<VmAspace*>) == sizeof(void*));

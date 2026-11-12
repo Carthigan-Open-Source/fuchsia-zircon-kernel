@@ -5892,31 +5892,6 @@ pub unsafe extern "C" fn rust_owned_wait_queue_get_effective_profile(
     unsafe { out_profile.cast::<EffectiveProfile>().write(proof.get_effective_profile()) };
 }
 
-/// C++ FFI entry point for `OwnedWaitQueue::SetThreadBaseProfileAndPropagate()`.
-///
-/// # Safety
-///
-/// `thread` and `profile` must point to a live [`Thread`] and [`BaseProfile`], and no
-/// [`ChainLockTransaction`] may be active on the current CPU.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_set_thread_base_profile_and_propagate(
-    thread: *mut bindings::Thread,
-    profile: *const bindings::SchedulerState_BaseProfile,
-) {
-    debug_assert!(!thread.is_null());
-    debug_assert!(!profile.is_null());
-    // SAFETY: C++ passes a non-null reference (`Thread& thread`) to a live `Thread`.
-    let thread: &Thread = unsafe { &*thread.cast::<Thread>() };
-    // SAFETY: C++ passes a non-null reference to a live `SchedulerState::BaseProfile`, which has
-    // the same layout as `BaseProfile`.
-    let profile: &BaseProfile = unsafe { &*profile.cast::<BaseProfile>() };
-    // `set_thread_base_profile_and_propagate` is safe; it asserts that no transaction is active
-    // (`TA_EXCL(chainlock_transaction_token, thread.get_lock())` in C++).
-    OwnedWaitQueue::set_thread_base_profile_and_propagate(thread, profile);
-}
-
 /// Unit tests for the Rust `OwnedWaitQueue` implementation.
 #[cfg(ktest)]
 #[unittest::suite(name = "owned_wait_queue_rust")]

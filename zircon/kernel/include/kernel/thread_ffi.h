@@ -42,10 +42,7 @@ FFI_ALWAYS_INLINE void cpp_thread_lock_guard_init(ffi::Uninitialized<ThreadLockG
                                                   Thread* thread, const fxt::InternedString* label,
                                                   uint32_t line);
 FFI_ALWAYS_INLINE void cpp_thread_lock_guard_destroy(ThreadLockGuard* guard);
-FFI_ALWAYS_INLINE void cpp_thread_current_migrate_to_cpu(cpu_num_t target_cpu);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
-FFI_ALWAYS_INLINE void cpp_thread_set_base_profile(Thread* thread,
-                                                   const SchedulerState::BaseProfile* profile);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock();
 // The global thread list (Thread::List), which stays a C++ object, for the Rust lifecycle methods.
@@ -62,19 +59,14 @@ void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* s
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
 
 FFI_ALWAYS_INLINE zx_status_t cpp_thread_restricted_kick(Thread* thread);
-FFI_ALWAYS_INLINE void cpp_thread_set_memory_stall_state_inactive(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) __NO_RETURN;
 FFI_ALWAYS_INLINE void cpp_thread_current_kill();
 FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace(Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt);
 FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full);
-FFI_ALWAYS_INLINE zx_duration_mono_t cpp_thread_runtime(const Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() __NO_RETURN;
 FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num);
-FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
-FFI_ALWAYS_INLINE cpu_mask_t cpp_thread_get_soft_cpu_affinity(const Thread* thread);
-FFI_ALWAYS_INLINE cpu_num_t cpp_thread_last_cpu(const Thread* thread);
 void rust_thread_invoke_migrate_fn(void* ctx, Thread* thread, Thread::MigrateStage stage);
 FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx);
 FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread);

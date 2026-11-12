@@ -2515,8 +2515,6 @@ unsafe extern "C" {
     fn cpp_scheduler_lock_queue_irq_save(sched: *mut Scheduler) -> u64;
     fn cpp_scheduler_unlock_queue_irq_restore(sched: *mut Scheduler, state: u64);
 
-    fn cpp_thread_update_runtime_stats(thread: *mut Thread, state: i32);
-
     fn cpp_thread_get_disposition(thread: *const Thread) -> i32;
     fn cpp_stall_accumulator_apply_context_switch(
         current_thread: *const Thread,
@@ -7638,7 +7636,7 @@ impl Scheduler {
             // SAFETY: `current_thread` is valid and both `current_thread`'s lock and
             // `queue_lock_` are held.
             unsafe {
-                cpp_thread_update_runtime_stats(current_thread, (*current_state).state as i32);
+                Thread::update_runtime_stats_ptr(current_thread, (*current_state).state);
             }
         }
 
@@ -9992,7 +9990,7 @@ impl Scheduler {
                 // Update the incoming thread's runtime stats to record the amount of time
                 // that it spent in the run queue when switching to a different thread.
                 if current_thread != next_thread {
-                    cpp_thread_update_runtime_stats(next_thread, (*next_state_ptr).state as i32);
+                    Thread::update_runtime_stats_ptr(next_thread, (*next_state_ptr).state);
                 }
                 (*next_state_ptr).last_started_running = now;
                 self.set_start_of_current_time_slice_ns(now);
@@ -10803,7 +10801,7 @@ pub unsafe fn unblock_common(
             unsafe {
                 sched_trace_wakeup(thread, target_cpu);
                 cpp_thread_set_ready(thread);
-                cpp_thread_update_runtime_stats(thread, (*state_ptr).state as i32);
+                Thread::update_runtime_stats_ptr(thread, (*state_ptr).state);
                 if needs_migration {
                     cpp_scheduler_save_state_list_push_front(target, thread);
                 } else {
@@ -13716,29 +13714,6 @@ fn set_affinity(
         }
     }
     affinity
-}
-
-/// Sets the mask of valid CPUs that `thread` may run on. If a new mask
-/// is set, the thread will be migrated to satisfy the new constraint.
-///
-/// # Safety
-/// The caller must ensure `thread` points to a valid, initialized `Thread`, that
-/// no `ChainLockTransaction` is active, that `thread`'s lock is not held
-/// (`TA_EXCL(chainlock_transaction_token, thread.get_lock())`), and that no
-/// scheduler `queue_lock_` is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_set_cpu_affinity(
-    thread: *mut Thread,
-    affinity: CpuMask,
-    affinity_type: i32,
-) -> CpuMask {
-    let affinity_type = match affinity_type {
-        0 => AffinityType::Hard,
-        1 => AffinityType::Soft,
-        _ => panic!("invalid affinity type"),
-    };
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::set_cpu_affinity(thread, affinity, affinity_type) }
 }
 
 /// Indicates the type of preemption for diagnostic/tracing purposes.

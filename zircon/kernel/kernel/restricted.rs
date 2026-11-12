@@ -25,7 +25,13 @@ const LOCAL_TRACE: u32 = 0;
 ///
 /// Disables restricted mode flags, saves register state from `restricted_state_source` using `save_fn`,
 /// switches the address space back to normal mode, and vectors into normal user space via `enter_full`.
-pub fn restricted_leave<T>(
+///
+/// # Safety
+///
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   (`in_restricted() == true`) with a bound [`RestrictedState`] and exclusive access to it.
+/// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+pub unsafe fn restricted_leave<T>(
     restricted_state_source: &T,
     save_fn: fn(&mut zx_restricted_state_t, &T),
     reason: zx_restricted_reason_t,
@@ -34,20 +40,33 @@ pub fn restricted_leave<T>(
 
     debug_assert!(crate::arch_rs::ints_disabled());
 
-    let rs_ptr = crate::kernel::thread::current_restricted_state();
+    // SAFETY: Caller guarantees `restricted_leave` is called on an initialized user thread.
+    let rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
     let mut rs_ptr =
         NonNull::new(rs_ptr).expect("restricted_leave called without bound RestrictedState");
-    // SAFETY: rs_ptr is guaranteed non-null and valid for current thread.
-    let rs = unsafe { rs_ptr.as_mut() };
 
-    debug_assert!(rs.in_restricted());
-    debug_assert!(crate::arch_rs::vm::is_user_accessible(rs.vector_ptr()));
+    let state_ptr = {
+        // SAFETY: Caller guarantees `rs_ptr` is the current thread's exclusively owned
+        // `RestrictedState`. This mutable borrow ends before `save_fn` is invoked so no
+        // `&mut RestrictedState` is held live across the callback.
+        let rs = unsafe { rs_ptr.as_mut() };
 
-    rs.set_in_restricted(false);
-    crate::arch_rs::set_restricted_flag(false);
+        debug_assert!(rs.in_restricted());
+        debug_assert!(crate::arch_rs::vm::is_user_accessible(rs.vector_ptr()));
 
-    let state = rs.state_mut();
-    save_fn(state, restricted_state_source);
+        rs.set_in_restricted(false);
+        crate::arch_rs::set_restricted_flag(false);
+
+        rs.state_ptr()
+    };
+
+    // SAFETY: By `RestrictedState` invariant, `state_ptr` points to the current thread's valid,
+    // exclusively accessed mapped `zx_restricted_state_t` buffer.
+    save_fn(unsafe { &mut *state_ptr }, restricted_state_source);
+
+    // SAFETY: Caller guarantees `rs_ptr` is the current thread's bound `RestrictedState` and
+    // `save_fn` has completed.
+    let rs = unsafe { rs_ptr.as_ref() };
 
     ltracef!(
         "returning to normal mode at vector {:#x}, context {:#x}\n",
@@ -65,13 +84,27 @@ pub fn restricted_leave<T>(
 }
 
 /// Leave restricted mode from an interrupt or exception frame (`Iframe`).
-pub fn restricted_leave_iframe(iframe: &Iframe, reason: zx_restricted_reason_t) -> ! {
-    restricted_leave(iframe, crate::arch_rs::save_restricted_iframe_state, reason);
+///
+/// # Safety
+///
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   with a bound [`RestrictedState`] and exclusive access to it.
+/// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+pub unsafe fn restricted_leave_iframe(iframe: &Iframe, reason: zx_restricted_reason_t) -> ! {
+    // SAFETY: Upheld by the caller.
+    unsafe { restricted_leave(iframe, crate::arch_rs::save_restricted_iframe_state, reason) }
 }
 
 /// Leave restricted mode from a syscall register frame (`SyscallRegs`).
-pub fn restricted_leave_syscall(regs: &SyscallRegs, reason: zx_restricted_reason_t) -> ! {
-    restricted_leave(regs, crate::arch_rs::save_restricted_syscall_state, reason);
+///
+/// # Safety
+///
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   with a bound [`RestrictedState`] and exclusive access to it.
+/// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+pub unsafe fn restricted_leave_syscall(regs: &SyscallRegs, reason: zx_restricted_reason_t) -> ! {
+    // SAFETY: Upheld by the caller.
+    unsafe { restricted_leave(regs, crate::arch_rs::save_restricted_syscall_state, reason) }
 }
 
 /// Enter restricted mode on the current thread using the specified vector table pointer and context.
@@ -80,22 +113,34 @@ pub fn restricted_leave_syscall(regs: &SyscallRegs, reason: zx_restricted_reason
 /// - `Status::INVALID_ARGS`: `vector_table_ptr` is not a valid user-accessible address.
 /// - `Status::BAD_STATE`: No `RestrictedState` is bound to the current thread, or state is invalid.
 /// - `Status::INTERRUPTED_RETRY`: Current thread has pending signals that must be processed.
-pub fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
+///
+/// # Safety
+///
+/// * The calling thread must be an initialized thread not currently in restricted mode, with
+///   exclusive access to its bound [`RestrictedState`] (if any) and no live references to it.
+/// * If a [`RestrictedState`] is bound, the calling thread must belong to a user process
+///   ([`ProcessDispatcher::get_current`]).
+pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
     ltracef!("vector {:#x} context {:#x}\n", vector_table_ptr, context);
 
     if !crate::arch_rs::vm::is_user_accessible(vector_table_ptr) {
         return Err(Status::INVALID_ARGS);
     }
 
-    let rs_ptr = crate::kernel::thread::current_restricted_state();
+    // SAFETY: Caller guarantees `restricted_enter` is called on an initialized thread.
+    let rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
     if rs_ptr.is_null() {
         return Err(Status::BAD_STATE);
     }
-    // SAFETY: rs_ptr was verified non-null and is owned by current thread.
-    let rs = unsafe { &mut *rs_ptr };
-    debug_assert!(!rs.in_restricted());
-
-    let state_buffer = rs.state_ptr();
+    let state_buffer = {
+        // SAFETY: `rs_ptr` is non-null and owned by the current thread with no live mutable
+        // references. This shared borrow is confined to this block before `disable_ints()` so no
+        // reference to `RestrictedState` is held across a preemption point (where context switch
+        // inspects `in_restricted`).
+        let rs = unsafe { &*rs_ptr };
+        debug_assert!(!rs.in_restricted());
+        rs.state_ptr()
+    };
     if state_buffer.is_null() {
         return Err(Status::BAD_STATE);
     }
@@ -120,6 +165,9 @@ pub fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), S
         return Err(Status::INTERRUPTED_RETRY);
     }
 
+    // SAFETY: Interrupts are now disabled so the thread cannot be preempted, and the caller
+    // guarantees exclusive access to the current thread's `RestrictedState`.
+    let rs = unsafe { &mut *rs_ptr };
     crate::arch_rs::save_state_pre_restricted_entry(rs.arch_normal_state_mut());
 
     rs.set_vector_ptr(vector_table_ptr);
@@ -152,12 +200,19 @@ pub fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), S
 }
 
 /// Sets or clears the current thread's restricted mode state.
-pub fn thread_current_set_restricted_state(state: Option<Box<RestrictedState>>) {
+///
+/// # Safety
+///
+/// The calling thread must be an initialized thread not currently in restricted mode, with no
+/// live references to its current [`RestrictedState`] (if any).
+pub unsafe fn thread_current_set_restricted_state(state: Option<Box<RestrictedState>>) {
     let raw_ptr = match state {
         Some(s) => Box::into_raw(s),
         None => core::ptr::null_mut(),
     };
-    // SAFETY: thread_current_set_restricted_state takes ownership of the raw pointer.
+    // SAFETY: Caller guarantees the current thread is initialized and no references to the
+    // previous `RestrictedState` are live; `current_set_restricted_state` takes ownership of
+    // `raw_ptr`.
     unsafe { crate::kernel::thread::current_set_restricted_state(raw_ptr) };
 }
 
@@ -174,31 +229,41 @@ pub fn thread_current_set_restricted_state(state: Option<Box<RestrictedState>>) 
 ///
 /// # Safety
 ///
-/// * The calling thread must be a user thread currently in restricted mode (`rs.in_restricted()`),
-///   and `rs` must be the calling thread's bound [`RestrictedState`].
+/// * The calling thread must be a user thread currently in restricted mode
+///   (`rs_ptr.as_ref().in_restricted()`), and `rs_ptr` must point to the calling thread's bound
+///   [`RestrictedState`] with exclusive access (no live references to it).
 /// * The calling thread must have an installed exception context
 ///   ([`crate::kernel::thread::with_exception_context`]) with valid `suspended_general_regs` for
 ///   the synchronous restricted-mode exception frame.
 pub unsafe fn redirect_restricted_exception_to_normal_mode(
-    rs: &mut RestrictedState,
+    mut rs_ptr: NonNull<RestrictedState>,
     report: &zx_exception_report_t,
 ) {
-    assert!(rs.in_restricted());
-    let state = rs.state_mut();
+    let exception_report_ptr = {
+        // SAFETY: Caller guarantees `rs_ptr` is the current thread's exclusively owned
+        // `RestrictedState`. This mutable borrow ends before `copy_slice_to_user` below so that a
+        // re-entrant page fault on the user exception report buffer can safely inspect
+        // `in_restricted` via `RestrictedState::in_restricted_ptr` without aliasing a live
+        // `&mut RestrictedState`.
+        let rs = unsafe { rs_ptr.as_mut() };
+        assert!(rs.in_restricted());
+        let state = rs.state_mut();
 
-    ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => zx_types::ZX_RESTRICTED_REASON_EXCEPTION);
+        ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => zx_types::ZX_RESTRICTED_REASON_EXCEPTION);
 
-    crate::arch_rs::save_restricted_exception_state(state);
+        crate::arch_rs::save_restricted_exception_state(state);
 
-    rs.set_in_restricted(false);
-    crate::arch_rs::set_restricted_flag(false);
+        rs.set_in_restricted(false);
+        crate::arch_rs::set_restricted_flag(false);
+
+        rs.exception_report_ptr()
+    };
 
     let up = ProcessDispatcher::get_current();
     // SAFETY: The process normal aspace remains valid for the current thread.
     unsafe { vmm::set_active_aspace(Some(up.normal_aspace())) };
 
     let mut reason = zx_types::ZX_RESTRICTED_REASON_EXCEPTION;
-    let exception_report_ptr = rs.exception_report_ptr();
     if let Some(report_ptr) = exception_report_ptr {
         let user_out = UserOutPtr::<u8>::new(report_ptr.as_ptr().cast::<u8>());
         // SAFETY: report points to a valid zx_exception_report_t instance of size_of::<zx_exception_report_t>() bytes.
@@ -213,15 +278,22 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
             reason = zx_types::ZX_RESTRICTED_REASON_EXCEPTION_LOST;
         }
     } else {
-        // SAFETY: Casts mapped state buffer to zx_restricted_exception_t and writes report.
+        // SAFETY: `rs_ptr` is the current thread's bound `RestrictedState` and no user copy is
+        // performed in this branch. Casts mapped state buffer to `zx_restricted_exception_t` and
+        // writes `report`.
         let restricted_exception = unsafe {
-            rs.state_ptr_as::<zx_restricted_exception_t>()
+            rs_ptr
+                .as_mut()
+                .state_ptr_as::<zx_restricted_exception_t>()
                 .as_mut()
                 .expect("state_ptr must be non-null")
         };
         restricted_exception.exception = *report;
     }
 
+    // SAFETY: `rs_ptr` is the current thread's bound `RestrictedState` and any user copy (and
+    // potential page fault) has completed.
+    let rs = unsafe { rs_ptr.as_ref() };
     crate::arch_rs::redirect_restricted_exception_to_normal(
         rs.arch_normal_state(),
         rs.vector_ptr(),
@@ -235,36 +307,47 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
 /// Entry point called directly from hardware exception / syscall assembly vectors.
 ///
 /// # Safety
-/// Caller must ensure `regs` is a valid pointer to saved syscall registers.
+/// * `regs` must be a valid pointer to saved syscall registers.
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_from_restricted(regs: *const SyscallRegs) -> ! {
-    // SAFETY: regs is guaranteed non-null and valid by assembly caller.
-    let regs_ref = unsafe { &*regs };
-    restricted_leave_syscall(regs_ref, zx_types::ZX_RESTRICTED_REASON_SYSCALL);
+    // SAFETY: Caller guarantees `regs` is non-null and valid, and the current user thread is in
+    // restricted mode with interrupts disabled and exclusive access to its `RestrictedState`.
+    unsafe {
+        let regs_ref = &*regs;
+        restricted_leave_syscall(regs_ref, zx_types::ZX_RESTRICTED_REASON_SYSCALL)
+    }
 }
 
 /// FFI trampoline for `restricted_leave_iframe`.
 ///
 /// # Safety
-/// Caller must pass valid references to `Iframe`.
+/// * `iframe` must be a valid reference to `Iframe`.
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_restricted_leave_iframe(
     iframe: &Iframe,
     reason: zx_restricted_reason_t,
 ) -> ! {
-    restricted_leave_iframe(iframe, reason);
+    // SAFETY: Upheld by the caller.
+    unsafe { restricted_leave_iframe(iframe, reason) }
 }
 
 /// FFI trampoline for `restricted_leave_syscall`.
 ///
 /// # Safety
-/// Caller must pass valid references to `SyscallRegs`.
+/// * `regs` must be a valid reference to `SyscallRegs`.
+/// * The calling thread must be an initialized user thread currently executing in restricted mode
+///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_restricted_leave_syscall(
     regs: &SyscallRegs,
     reason: zx_restricted_reason_t,
 ) -> ! {
-    restricted_leave_syscall(regs, reason);
+    // SAFETY: Upheld by the caller.
+    unsafe { restricted_leave_syscall(regs, reason) }
 }
 
 /// Restricted mode kernel unit tests.
@@ -278,7 +361,8 @@ mod tests {
     #[test]
     fn test_restricted_enter_invalid_args() {
         let invalid_vector = 0xffff_8000_0000_0000usize;
-        let res = restricted_enter(invalid_vector, 0);
+        // SAFETY: Unit tests run on an initialized kernel thread not in restricted mode.
+        let res = unsafe { restricted_enter(invalid_vector, 0) };
         unittest::expect_true!(res.unwrap_err() == Status::INVALID_ARGS);
     }
 
@@ -286,10 +370,12 @@ mod tests {
     #[test]
     fn test_restricted_enter_bad_state_no_restricted_state() {
         // Ensure no RestrictedState is bound to the current thread during this test.
-        let prev_rs_ptr = crate::kernel::thread::current_restricted_state();
+        // SAFETY: Unit tests run on an initialized kernel thread not in restricted mode.
+        let prev_rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
         unsafe { crate::kernel::thread::current_set_restricted_state(core::ptr::null_mut()) };
 
-        let res = restricted_enter(0x1000, 0);
+        // SAFETY: Unit tests run on an initialized kernel thread with no `RestrictedState` bound.
+        let res = unsafe { restricted_enter(0x1000, 0) };
         unittest::expect_true!(res.unwrap_err() == Status::BAD_STATE);
 
         // Restore previous RestrictedState pointer.

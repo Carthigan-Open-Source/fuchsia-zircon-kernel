@@ -13,7 +13,6 @@
 #include <lib/backtrace.h>
 #include <lib/concurrent/capability_token.h>
 #include <lib/fit/function.h>
-#include <lib/flow_id.h>
 #include <lib/fxt/thread_ref.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/page-map/accessor.h>
@@ -36,6 +35,7 @@
 #include <fbl/intrusive_single_list.h>
 #include <fbl/macros.h>
 #include <fbl/null_lock.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
 #include <kernel/deadline.h>
 #include <kernel/koid.h>
@@ -69,13 +69,7 @@ class ThreadDumper;  // A class which is a friend of the various internal thread
 static inline Thread* arch_get_current_thread();
 static inline void arch_set_current_thread(Thread*);
 
-// The types of affinity the scheduler understands.
-enum class AffinityType : bool { Hard, Soft };
-
 static inline fbl::NullLock is_current_thread_token;
-
-// Returns a string constant for the given thread state.
-const char* ToString(enum thread_state state);
 
 // TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
 // CFI between Clang C++ and rustc is supported in the kernel.
@@ -628,6 +622,17 @@ zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t
 void rust_thread_forget(Thread* thread);
 void rust_thread_erase_from_lists_locked(Thread* thread);
 void rust_thread_free_dpc(const Dpc& dpc);
+void rust_thread_set_base_profile(Thread* thread, const SchedulerState::BaseProfile& profile);
+ThreadDispatcher* rust_thread_user_thread(const Thread* thread);
+ThreadDispatcher* rust_thread_current_user_thread();
+cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
+cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
+cpu_mask_t rust_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
+cpu_num_t rust_thread_last_cpu(const Thread* thread);
+cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
+VmAspace* rust_thread_get_aspace_ref_locked(const Thread* thread);
+zx_status_t rust_thread_current_page_fault(vaddr_t va, uint flags);
+zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
 
 // Thread::migrate_list_ (Thread::MigrateList), which stays a C++ object, for the Rust lifecycle
 // methods above. It is guarded by Thread::get_list_lock(). Declared here rather than in
@@ -699,9 +704,6 @@ struct Thread : public ChainLockable {
   // Internal initialization routines. Eventually, these should be private.
   void SecondaryCpuInitEarly();
 
-  // Associate this Thread to the given ThreadDispatcher.
-  void SetUsermodeThread(fbl::RefPtr<ThreadDispatcher> user_thread) TA_EXCL(get_lock());
-
   void AssertIsCurrentThread() const TA_ASSERT(is_current_thread_token) {
     DEBUG_ASSERT(this == Thread::Current::Get());
   }
@@ -714,8 +716,7 @@ struct Thread : public ChainLockable {
   static auto& get_list_lock() TA_RET_CAP(list_lock_) { return list_lock_; }
 
   // Get the associated ThreadDispatcher.
-  ThreadDispatcher* user_thread() { return user_thread_.get(); }
-  const ThreadDispatcher* user_thread() const { return user_thread_.get(); }
+  ThreadDispatcher* user_thread() const { return rust_thread_user_thread(this); }
 
   // Returns the koid of the associated ProcessDispatcher for user threads or
   // ZX_KOID_INVLID for kernel threads.
@@ -768,7 +769,9 @@ struct Thread : public ChainLockable {
    *
    * @param params The weight to apply to the thread.
    */
-  void SetBaseProfile(const SchedulerState::BaseProfile& profile) TA_EXCL(get_lock());
+  void SetBaseProfile(const SchedulerState::BaseProfile& profile) TA_EXCL(get_lock()) {
+    rust_thread_set_base_profile(this, profile);
+  }
 
   void* recursive_object_deletion_list() { return recursive_object_deletion_list_; }
   void set_recursive_object_deletion_list(void* ptr) { recursive_object_deletion_list_ = ptr; }
@@ -790,13 +793,15 @@ struct Thread : public ChainLockable {
   //
   // Setting the affinity mask returns the previous value to make pinning and
   // restoring operations simpler and more efficient.
-  //
-  // See scheduler.h for the declaration of the affinity setters.
-
-  cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock());
-  cpu_mask_t GetCpuAffinity() const TA_EXCL(get_lock());
-  cpu_mask_t SetSoftCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock());
-  cpu_mask_t GetSoftCpuAffinity() const TA_EXCL(get_lock());
+  cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock()) {
+    return rust_thread_set_cpu_affinity(this, affinity);
+  }
+  cpu_mask_t GetCpuAffinity() const TA_EXCL(get_lock()) {
+    return rust_thread_get_cpu_affinity(this);
+  }
+  cpu_mask_t SetSoftCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock()) {
+    return rust_thread_set_soft_cpu_affinity(this, affinity);
+  }
 
   enum class MigrateStage {
     // The stage before the thread has migrated. Called from the old CPU to save state.
@@ -866,12 +871,12 @@ struct Thread : public ChainLockable {
   void CheckRestartableSequence(GeneralRegsSource source, void* gregs);
 
   void OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const;
-  // Return the number of nanoseconds a thread has been running for.
-  zx_duration_mono_t Runtime() const TA_EXCL(get_lock());
 
   // Last cpu this thread was running on, or INVALID_CPU if it has never run.
-  cpu_num_t LastCpu() const TA_EXCL(get_lock());
-  cpu_num_t LastCpuLocked() const TA_REQ_SHARED(get_lock());
+  cpu_num_t LastCpu() const TA_EXCL(get_lock()) { return rust_thread_last_cpu(this); }
+  cpu_num_t LastCpuLocked() const TA_REQ_SHARED(get_lock()) {
+    return rust_thread_last_cpu_locked(this);
+  }
 
   // Return true if thread has been signaled.
   bool IsSignaled() { return signals() != 0; }
@@ -941,9 +946,9 @@ struct Thread : public ChainLockable {
     static void ProcessPendingSignals(GeneralRegsSource source, void* gregs);
 
     // Migrates the current thread to the CPU identified by target_cpu.
-    static void MigrateToCpu(cpu_num_t target_cpuid);
+    static void MigrateToCpu(cpu_num_t target_cpu) { SetCpuAffinity(cpu_num_to_mask(target_cpu)); }
 
-    static void SetName(const char* name);
+    static void SetName(const char* name) { Thread::Current::Get()->set_name(name); }
 
     static PreemptionState& preemption_state() {
       return Thread::Current::Get()->preemption_state();
@@ -972,16 +977,18 @@ struct Thread : public ChainLockable {
       return Thread::Current::Get()->switch_aspace(aspace);
     }
 
-    // These three functions handle faults on the address space containing va. If there is no
+    // These functions handle faults on the address space containing va. If there is no
     // aspace that contains va, or we don't have access to it, a ZX_ERR_NOT_FOUND is returned.
     //
     // Calling any of these methods on a pure kernel thread (i.e. one without an associated
     // `ThreadDispatcher`) is a programming error.
     // May block on page requests and must be called without locks held.
-    static zx_status_t PageFault(vaddr_t va, uint flags);
-    static zx_status_t SoftFault(vaddr_t va, uint flags);
-    static zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len);
-    static zx_status_t AccessedFault(vaddr_t va);
+    static zx_status_t PageFault(vaddr_t va, uint flags) {
+      return rust_thread_current_page_fault(va, flags);
+    }
+    static zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
+      return rust_thread_current_soft_fault_in_range(va, flags, len);
+    }
 
     // Generate a backtrace for the calling thread.
     //
@@ -999,12 +1006,6 @@ struct Thread : public ChainLockable {
     static void DumpDuringPanic(bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
       Thread::Current::Get()->DumpDuringPanic(full);
     }
-
-   private:
-    // Handles a virtual memory fault in the address space that contains va. If there is no aspace
-    // that contains va, or we don't have access to it, a ZX_ERR_NOT_FOUND is returned.
-    template <typename F>
-    static zx_status_t Fault(vaddr_t va, F resolve_fault);
   };  // struct Current;
 
   // Trait for the global Thread list.
@@ -1035,9 +1036,6 @@ struct Thread : public ChainLockable {
     size_t pos = 0;
     ktl::array<char, 128> buffer{};
   };
-
-  // Called by the scheduler to update runtime stats.
-  void UpdateRuntimeStats(thread_state new_state);
 
   // Accessors into Thread state. When the conversion to all-private
   // members is complete (bug 54383), we can revisit the overall
@@ -1119,8 +1117,6 @@ struct Thread : public ChainLockable {
 #endif
 
   RestrictedState* restricted_state() { return restricted_state_.get(); }
-  const RestrictedState* restricted_state() const { return restricted_state_.get(); }
-  void set_restricted_state(RestrictedState* raw_rs) { restricted_state_.reset(raw_rs); }
   bool in_restricted() const {
     return restricted_state_ ? rust_restricted_state_in_restricted(restricted_state_.get()) : false;
   }
@@ -1148,10 +1144,9 @@ struct Thread : public ChainLockable {
   // 3) The currently running thread is allowed to access its own currently
   //    assigned aspace without needing any locks.
   // 4) Any other thread who wishes to access a thread's aspace must do so via
-  //    either GetAspaceRef or GetAspaceRefLocked, which will return a RefPtr to
-  //    the thread's current aspace as long as the thread has not entered the
-  //    THREAD_DEATH state.
-  // 5) Other threads who access a thread's aspace via GetAspaceRef cannot
+  //    GetAspaceRefLocked, which will return a RefPtr to the thread's current
+  //    aspace as long as the thread has not entered the THREAD_DEATH state.
+  // 5) Other threads who access a thread's aspace via GetAspaceRefLocked cannot
   //    assume that either the thread or the aspace is still alive after the
   //    thread's lock is dropped.  At best, they know that the RefPtr is keeping
   //    the VmAspace object alive from a C++ perspective, nothing more.
@@ -1164,8 +1159,10 @@ struct Thread : public ChainLockable {
   //    switch is in the process of dying, but we know that its process cannot
   //    exit (destroying its aspace in the process) until after it has context
   //    switched for the last time.
-  fbl::RefPtr<VmAspace> GetAspaceRef() const TA_EXCL(get_lock());
-  fbl::RefPtr<VmAspace> GetAspaceRefLocked() const TA_REQ_SHARED(get_lock());
+  template <typename T = VmAspace>
+  fbl::RefPtr<T> GetAspaceRefLocked() const TA_REQ_SHARED(get_lock()) {
+    return fbl::ImportFromRawPtr<T>(rust_thread_get_aspace_ref_locked(this));
+  }
   VmAspace* aspace() TA_REQ(is_current_thread_token) { return aspace_; }
   const VmAspace* aspace() const TA_REQ(is_current_thread_token) { return aspace_; }
   VmAspace* switch_aspace(VmAspace* aspace) TA_REQ(is_current_thread_token) {
@@ -1210,38 +1207,8 @@ struct Thread : public ChainLockable {
   // obtained, it will be left empty.
   void GetBacktrace(Backtrace& out_bt) TA_EXCL(get_lock());
 
-  // Returns the last flow id allocated by TakeNextLockFlowId() for this thread.
-  uint64_t lock_flow_id() const { return lock_flow_id_; }
-
-  // Returns a unique flow id for lock contention tracing. The same value is
-  // returned by lock_flow_id() until another id is allocated for this thread
-  // by calling this method again.
-  uint64_t TakeNextLockFlowId() { return lock_flow_id_ = flow_id_generate(); }
-
   void RecomputeEffectiveProfile() TA_REQ(get_lock()) {
     scheduler_state_.RecomputeEffectiveProfile();
-  }
-
-  SchedulerState::EffectiveProfile SnapshotEffectiveProfileLocked() const
-      TA_REQ_SHARED(get_lock()) {
-    return scheduler_state_.effective_profile_;
-  }
-
-  SchedulerState::EffectiveProfile SnapshotEffectiveProfile() const
-      TA_EXCL(chainlock_transaction_token, get_lock());
-
-  SchedulerState::BaseProfile SnapshotBaseProfileLocked() const TA_REQ_SHARED(get_lock()) {
-    return scheduler_state_.base_profile_;
-  }
-
-  SchedulerState::BaseProfile SnapshotBaseProfile() const
-      TA_EXCL(chainlock_transaction_token, get_lock());
-
-  ThreadStallState memory_stall_state() const TA_REQ(preempt_disabled_token) {
-    return memory_stall_state_;
-  }
-  void set_memory_stall_state(ThreadStallState value) TA_REQ(preempt_disabled_token) {
-    memory_stall_state_ = value;
   }
 
  private:
@@ -1369,6 +1336,9 @@ struct Thread : public ChainLockable {
   // Strong reference to user thread if one exists for this thread.
   // In the common case freeing Thread will also free ThreadDispatcher when this
   // reference is dropped.
+  //
+  // Stored once by Rust (Thread::set_usermode_thread) during user-thread
+  // setup and read lock-free via rust_thread_user_thread / Thread::user_thread.
   fbl::RefPtr<ThreadDispatcher> user_thread_;
 
   // When user_thread_ is set, these values are copied from ThreadDispatcher and
@@ -1644,13 +1614,5 @@ class ScopedMemoryStall {
   ScopedMemoryStall& operator=(const ScopedMemoryStall&) = delete;
   ScopedMemoryStall& operator=(ScopedMemoryStall&&) = delete;
 };
-
-extern "C" {
-cpu_mask_t cpp_thread_get_cpu_affinity(const Thread* thread);
-cpu_mask_t cpp_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
-ThreadDispatcher* cpp_thread_user_thread(Thread* thread);
-uint64_t cpp_thread_lock_flow_id(const Thread* thread);
-uint64_t cpp_thread_take_next_lock_flow_id(Thread* thread);
-}
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_

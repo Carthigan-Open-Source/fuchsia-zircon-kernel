@@ -192,29 +192,6 @@ FFI_ALWAYS_INLINE void* cpp_thread_get_migrate_list() TA_NO_THREAD_SAFETY_ANALYS
   return &Thread::migrate_list_;
 }
 
-const char* ToString(enum thread_state state) {
-  switch (state) {
-    case THREAD_INITIAL:
-      return "initial";
-    case THREAD_READY:
-      return "ready";
-    case THREAD_RUNNING:
-      return "running";
-    case THREAD_BLOCKED:
-      return "blocked";
-    case THREAD_BLOCKED_READ_LOCK:
-      return "blocked read lock";
-    case THREAD_SLEEPING:
-      return "sleeping";
-    case THREAD_SUSPENDED:
-      return "suspended";
-    case THREAD_DEATH:
-      return "death";
-    default:
-      return "[unknown]";
-  }
-}
-
 void WaitQueueCollection::ThreadState::Block(Thread* const current_thread,
                                              Interruptible interruptible, zx_status_t status) {
   blocked_status_ = status;
@@ -250,50 +227,6 @@ Thread::Thread(ktl::string_view name) {
 #if WITH_LOCK_DEP
   lockdep::SystemInitThreadLockState(&lock_state());
 #endif
-}
-
-template <typename F>
-zx_status_t Thread::Current::Fault(vaddr_t va, F resolve_fault) {
-  if (is_kernel_address(va)) {
-    // Kernel addresses should never fault.
-    return ZX_ERR_NOT_FOUND;
-  }
-
-  // If this thread is a kernel thread, then it must be running a unit test that set `aspace_`
-  // explicitly, so use `aspace_` to resolve the fault.
-  //
-  // If this is a user thread in restricted mode, then `aspace_` is set to the restricted address
-  // space and should be used to resolve the fault.
-  //
-  // Otherwise, this is a user thread running in normal mode. Therefore, we must consult the
-  // process' aspace_at function to resolve the fault.
-  Thread* t = Thread::Current::Get();
-  VmAspace* containing_aspace;
-  if (!t->user_thread_ || t->in_restricted()) {
-    containing_aspace = t->aspace_;
-  } else {
-    containing_aspace = t->user_thread_->process()->aspace_at(va);
-  }
-
-  // Call the appropriate fault function on the containing address space.
-  return resolve_fault(containing_aspace);
-}
-
-zx_status_t Thread::Current::PageFault(vaddr_t va, uint flags) {
-  return Fault(va, [va, flags](VmAspace* aspace) { return aspace->PageFault(va, flags); });
-}
-
-zx_status_t Thread::Current::SoftFault(vaddr_t va, uint flags) {
-  return Fault(va, [va, flags](VmAspace* aspace) { return aspace->SoftFault(va, flags); });
-}
-
-zx_status_t Thread::Current::SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
-  return Fault(
-      va, [va, flags, len](VmAspace* aspace) { return aspace->SoftFaultInRange(va, flags, len); });
-}
-
-zx_status_t Thread::Current::AccessedFault(vaddr_t va) {
-  return Fault(va, [va](VmAspace* aspace) { return aspace->AccessedFault(va); });
 }
 
 /**
@@ -525,9 +458,9 @@ __NO_RETURN void Thread::Current::Exit(int retcode) {
   current_thread->canary_.Assert();
   DEBUG_ASSERT(!current_thread->IsIdle());
 
-  if (current_thread->user_thread_) {
+  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
     DEBUG_ASSERT(!arch_ints_disabled());
-    current_thread->user_thread_->ExitingCurrent();
+    user_thread->ExitingCurrent();
   }
 
   // Start by locking this thread, and setting the flag which indicates that it
@@ -700,32 +633,6 @@ void Thread::Current::Kill() {
   current_thread->Kill();
 }
 
-cpu_mask_t Thread::SetCpuAffinity(cpu_mask_t affinity) {
-  canary_.Assert();
-  return Scheduler::SetCpuAffinity(*this, affinity, AffinityType::Hard);
-}
-
-cpu_mask_t Thread::GetCpuAffinity() const {
-  canary_.Assert();
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::GetCpuAffinity")};
-  return scheduler_state_.hard_affinity();
-}
-
-cpu_mask_t Thread::SetSoftCpuAffinity(cpu_mask_t affinity) {
-  canary_.Assert();
-  return Scheduler::SetCpuAffinity(*this, affinity, AffinityType::Soft);
-}
-
-cpu_mask_t Thread::GetSoftCpuAffinity() const {
-  canary_.Assert();
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::GetSoftCpuAffinity")};
-  return scheduler_state_.soft_affinity_;
-}
-
-void Thread::Current::MigrateToCpu(const cpu_num_t target_cpu) {
-  Thread::Current::Get()->SetCpuAffinity(cpu_num_to_mask(target_cpu));
-}
-
 void Thread::SetMigrateFn(MigrateFn migrate_fn) {
   Guard<SpinLock, IrqSave> list_guard{&get_list_lock()};
   SingleChainLockGuard thread_guard{NoIrqSaveOption, get_lock(), CLT_TAG("Thread::SetMigrateFn")};
@@ -843,9 +750,9 @@ void Thread::Current::DoSuspend() {
   // because those callbacks act as barriers which control when it is
   // safe for the zx_thread_read_state()/zx_thread_write_state()
   // syscalls to access the userland register state kept by Thread.
-  if (current_thread->user_thread_) {
+  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
     DEBUG_ASSERT(!arch_ints_disabled());
-    current_thread->user_thread_->Suspending();
+    user_thread->Suspending();
   }
 
   bool do_exit{false};
@@ -891,9 +798,9 @@ void Thread::Current::DoSuspend() {
     Thread::Current::Exit(0);
   }
 
-  if (current_thread->user_thread_) {
+  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
     DEBUG_ASSERT(!arch_ints_disabled());
-    current_thread->user_thread_->Resuming();
+    user_thread->Resuming();
   }
 }
 
@@ -940,7 +847,7 @@ void Thread::Current::DoSampleStack(GeneralRegsSource source, void* gregs) {
 
 bool Thread::SaveUserStateLocked() {
   DEBUG_ASSERT(this == Thread::Current::Get());
-  DEBUG_ASSERT(user_thread_ != nullptr);
+  DEBUG_ASSERT(user_thread() != nullptr);
 
   if (user_state_saved_) {
     return false;
@@ -952,7 +859,7 @@ bool Thread::SaveUserStateLocked() {
 
 void Thread::RestoreUserStateLocked() {
   DEBUG_ASSERT(this == Thread::Current::Get());
-  DEBUG_ASSERT(user_thread_ != nullptr);
+  DEBUG_ASSERT(user_thread() != nullptr);
 
   DEBUG_ASSERT(user_state_saved_);
   user_state_saved_ = false;
@@ -1012,7 +919,7 @@ void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* greg
       // We're going to call Exit, which generates a user-visible exception on user threads.  If
       // this thread has user mode component, call arch_set_suspended_general_regs() to make the
       // general registers available to a debugger during the exception.
-      if (current_thread->user_thread_) {
+      if (current_thread->user_thread() != nullptr) {
         // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
         SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
                                    CLT_TAG("Thread::Current::ProcessPendingSignals")};
@@ -1028,7 +935,7 @@ void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* greg
       __UNREACHABLE;
     }
 
-    const bool has_user_thread = current_thread->user_thread_ != nullptr;
+    const bool has_user_thread = current_thread->user_thread() != nullptr;
 
     // THREAD_SIGNAL_POLICY_EXCEPTION
     //
@@ -1406,40 +1313,6 @@ zx_status_t Thread::Current::SleepInterruptible(zx_instant_mono_t deadline) {
 }
 
 /**
- * @brief Return the number of nanoseconds a thread has been running for.
- *
- * This takes the thread's lock to ensure there are no races while calculating
- * the runtime of the thread.
- */
-zx_duration_mono_t Thread::Runtime() const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::Runtime")};
-
-  zx_duration_mono_t runtime = scheduler_state_.runtime_ns();
-  if (state() == THREAD_RUNNING) {
-    zx_duration_mono_t recent =
-        zx_time_sub_time(current_mono_time(), scheduler_state_.last_started_running());
-    runtime = zx_duration_add_duration(runtime, recent);
-  }
-
-  return runtime;
-}
-
-/**
- * @brief Get the last CPU the given thread was run on, or INVALID_CPU if the
- * thread has never run.
- */
-cpu_num_t Thread::LastCpu() const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::LastCpu")};
-  return scheduler_state_.last_cpu_;
-}
-
-/**
- * @brief Get the last CPU the given thread was run on, or INVALID_CPU if the
- * thread has never run.
- */
-cpu_num_t Thread::LastCpuLocked() const { return scheduler_state_.last_cpu_; }
-
-/**
  * @brief  Initialize threading system
  *
  * This function is called once, from kmain()
@@ -1457,49 +1330,6 @@ void thread_init_early() {
   // create a thread to cover the current running state
   Thread* t = &percpu::Get(0).idle_power_thread.thread();
   ConstructFirstThread<ConstructFirstThreadBootCpu>(t, "bootstrap");
-}
-
-/**
- * @brief Change name of current thread
- */
-void Thread::Current::SetName(const char* name) { Thread::Current::Get()->set_name(name); }
-
-/**
- * @brief Change the base profile of current thread
- *
- * Changes the base profile of the thread to the base profile supplied by the
- * users, dealing with any side effects in the process.
- *
- * @param profile The base profile to apply to the thread.
- */
-void Thread::SetBaseProfile(const SchedulerState::BaseProfile& profile) {
-  canary_.Assert();
-  OwnedWaitQueue::SetThreadBaseProfileAndPropagate(*this, profile);
-}
-
-/**
- * @brief Set the pointer to the user-mode thread, this will receive callbacks:
- * ThreadDispatcher::Exiting()
- * ThreadDispatcher::Suspending() / Resuming()
- *
- * This also caches the assocatiated koids of the thread and process
- * dispatchers associated with the given ThreadDispatcher.
- */
-void Thread::SetUsermodeThread(fbl::RefPtr<ThreadDispatcher> user_thread) {
-  canary_.Assert();
-
-  SingleChainLockGuard thread_guard{IrqSaveOption, get_lock(),
-                                    CLT_TAG("Thread::SetUsermodeThread")};
-  DEBUG_ASSERT(state() == THREAD_INITIAL);
-  DEBUG_ASSERT(!user_thread_);
-
-  user_thread_ = ktl::move(user_thread);
-  tid_.store(user_thread_->get_koid(), ktl::memory_order_relaxed);
-  pid_.store(user_thread_->process()->get_koid(), ktl::memory_order_relaxed);
-
-  // All user mode threads are detached since they are responsible for cleaning themselves up.
-  // We can set this directly because we've checked that we are in the initial state.
-  flags_.fetch_or(THREAD_FLAG_DETACHED, ktl::memory_order_relaxed);
 }
 
 /**
@@ -1714,8 +1544,8 @@ void Thread::CheckRestartableSequence(GeneralRegsSource source, void* gregs) {
  */
 
 void Thread::OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const {
-  if (user_thread_) {
-    [[maybe_unused]] zx_status_t status = user_thread_->process()->get_name(out_name);
+  if (const ThreadDispatcher* ut = user_thread(); ut != nullptr) {
+    [[maybe_unused]] zx_status_t status = ut->process()->get_name(out_name);
     DEBUG_ASSERT(status == ZX_OK);
     return;
   }
@@ -1799,7 +1629,7 @@ void ThreadDumper::DumpLocked(const Thread* t, const char* match_owner, bool ful
             t->owned_wait_queues_.is_empty() ? "no" : "yes");
 
     dprintf(INFO, "\taspace %p\n", t->GetAspaceRefLocked().get());
-    dprintf(INFO, "\tuser_thread %p, pid %" PRIu64 ", tid %" PRIu64 "\n", t->user_thread_.get(),
+    dprintf(INFO, "\tuser_thread %p, pid %" PRIu64 ", tid %" PRIu64 "\n", t->user_thread(),
             t->pid(), t->tid());
     arch_dump_thread(t);
   } else {
@@ -1879,32 +1709,12 @@ void ktrace_report_live_threads() {
   Guard<SpinLock, IrqSave> guard{&Thread::get_list_lock()};
   for (Thread& t : thread_list.Get()) {
     t.canary().Assert();
-    const zx_koid_t job_koid = t.user_thread() ? t.user_thread()->process()->job()->get_koid() : 0u;
+    const ThreadDispatcher* ut = t.user_thread();
+    const zx_koid_t job_koid = ut ? ut->process()->job()->get_koid() : 0u;
     KTRACE_KERNEL_OBJECT_ALWAYS(t.tid(), ZX_OBJ_TYPE_THREAD, t.name(),
                                 ("process", ktrace::Koid(t.pid())),
                                 ("job", ktrace::Koid(job_koid)));
   }
-}
-
-void Thread::UpdateRuntimeStats(thread_state new_state) {
-  if (user_thread_) {
-    user_thread_->UpdateRuntimeStats(new_state);
-  }
-}
-
-fbl::RefPtr<VmAspace> Thread::GetAspaceRef() const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::GetAspaceRef")};
-  return GetAspaceRefLocked();
-}
-
-fbl::RefPtr<VmAspace> Thread::GetAspaceRefLocked() const {
-  VmAspace* const cur_aspace = aspace_;
-  if (!cur_aspace || scheduler_state().state() == THREAD_DEATH) {
-    return nullptr;
-  }
-
-  cur_aspace->AddRef();
-  return fbl::ImportFromRawPtr(cur_aspace);
 }
 
 namespace {
@@ -1999,19 +1809,6 @@ void Thread::GetBacktrace(Backtrace& out_bt) {
   }
 
   GetBacktraceCommon(this, fp, out_bt);
-}
-
-SchedulerState::EffectiveProfile Thread::SnapshotEffectiveProfile() const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(),
-                             CLT_TAG("Thread::SnapshotEffectiveeProfile")};
-  SchedulerState::EffectiveProfile ret = SnapshotEffectiveProfileLocked();
-  return ret;
-}
-
-SchedulerState::BaseProfile Thread::SnapshotBaseProfile() const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::SnapshotBaseProfile")};
-  SchedulerState::BaseProfile ret = SnapshotBaseProfileLocked();
-  return ret;
 }
 
 ScopedMemoryStall::ScopedMemoryStall() { rust_scoped_memory_stall_enter(); }

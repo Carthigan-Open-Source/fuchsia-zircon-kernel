@@ -15,7 +15,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr,
     SinglyLinkedListContainable, SinglyLinkedListNode,
 };
 use ksync::{KCell, LockToken};
@@ -68,15 +68,12 @@ unsafe extern "C" {
     fn cpp_thread_destroy(thread: *mut Thread);
     fn cpp_thread_get_thread_list() -> *mut ThreadList;
     fn cpp_thread_get_migrate_list() -> *mut MigrateList;
-    fn cpp_thread_set_base_profile(thread: *mut Thread, profile: *const SchedulerStateBaseProfile);
     fn cpp_thread_current_yield();
     fn cpp_thread_kill(thread: *mut Thread);
     fn cpp_thread_suspend(thread: *mut Thread) -> zx_status_t;
     fn cpp_thread_restricted_kick(thread: *mut Thread) -> zx_status_t;
-    fn cpp_thread_set_memory_stall_state_inactive(thread: *mut Thread);
     fn cpp_thread_current_exit(retcode: i32) -> !;
     fn cpp_thread_current_kill();
-    fn cpp_thread_is_blocked(thread: *mut Thread) -> bool;
     fn cpp_thread_lock_guard_init(
         guard: *mut lock_guard_bindings::ThreadLockGuard,
         thread: *mut Thread,
@@ -85,7 +82,6 @@ unsafe extern "C" {
     );
     fn cpp_thread_lock_guard_destroy(guard: *mut lock_guard_bindings::ThreadLockGuard);
     fn cpp_thread_current_get() -> *mut Thread;
-    fn cpp_thread_current_active_aspace() -> *mut VmAspace;
     fn cpp_thread_current_switch_aspace(aspace: *mut VmAspace) -> *mut VmAspace;
     pub fn cpp_thread_signal_sample_stack(
         timer: *mut super::timer::Timer,
@@ -101,39 +97,20 @@ unsafe extern "C" {
     fn cpp_thread_current_sleep(deadline: InstantMono) -> zx_status_t;
     fn cpp_thread_current_sleep_relative(duration: DurationMono) -> zx_status_t;
     fn cpp_thread_current_sleep_interruptible(deadline: InstantMono) -> zx_status_t;
-    fn cpp_thread_current_soft_fault(va: usize, flags: u32) -> zx_status_t;
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
-    fn cpp_thread_is_running(thread: *const Thread) -> bool;
     fn cpp_thread_process_pending_signals(frame: *mut c_void);
-    fn cpp_thread_in_restricted(thread: *mut Thread) -> bool;
-    fn cpp_thread_is_user_thread(thread: *const Thread) -> bool;
-    fn cpp_thread_active_aspace(thread: *mut Thread) -> *mut VmAspace;
-    fn cpp_thread_current_restricted_state() -> *mut RestrictedState;
-    fn cpp_thread_current_set_restricted_state(raw_rs: *mut RestrictedState);
     fn cpp_thread_current_check_for_restricted_kick() -> bool;
     fn cpp_thread_current_signal_policy_exception(
         policy_exception_code: u32,
         policy_exception_data: u32,
     );
     fn cpp_thread_current_signal_policy_kill();
-    fn cpp_thread_memory_stall_state(thread: *const Thread) -> ThreadStallState;
-    fn cpp_thread_set_memory_stall_state(thread: *mut Thread, value: ThreadStallState);
-    fn cpp_thread_get_cpu_affinity(thread: *const Thread) -> cpu_mask_t;
-    fn cpp_thread_set_cpu_affinity(thread: *mut Thread, affinity: cpu_mask_t) -> cpu_mask_t;
-    fn cpp_thread_get_soft_cpu_affinity(thread: *const Thread) -> cpu_mask_t;
-    fn cpp_thread_set_soft_cpu_affinity(thread: *mut Thread, affinity: cpu_mask_t) -> cpu_mask_t;
-    fn cpp_thread_last_cpu(thread: *const Thread) -> cpu_num_t;
-    fn cpp_thread_current_migrate_to_cpu(target_cpu: cpu_num_t);
-    fn cpp_thread_user_thread(thread: *mut Thread) -> *mut crate::object::ThreadDispatcher;
-    fn cpp_thread_lock_flow_id(thread: *const Thread) -> u64;
-    fn cpp_thread_take_next_lock_flow_id(thread: *mut Thread) -> u64;
     fn cpp_thread_get_list_lock() -> *mut crate::ksync_kernel::KSpinlock<ThreadListLockClass>;
     fn cpp_thread_id_to_thread_slow(tid: zx_koid_t) -> *mut Thread;
     fn cpp_thread_get_backtrace(thread: *mut Thread, out_bt: *mut Backtrace);
     fn cpp_thread_current_get_backtrace(out_bt: *mut Backtrace);
     fn cpp_thread_current_get_backtrace_with_fp(fp: usize, out_bt: *mut Backtrace);
     fn cpp_thread_dump(thread: *const Thread, full: bool);
-    fn cpp_thread_runtime(thread: *const Thread) -> DurationMono;
     fn cpp_thread_dump_tid(tid: zx_koid_t, full: bool);
     fn cpp_thread_dump_tid_during_panic(tid: zx_koid_t, full: bool);
     fn cpp_thread_dump_all(match_owner: *const c_char, full: bool);
@@ -349,19 +326,25 @@ pub enum ThreadStallState {
 zr::static_assert!(core::mem::size_of::<ThreadStallState>() == 4);
 zr::static_assert!(core::mem::align_of::<ThreadStallState>() == 4);
 
+// A thread's `memory_stall_state` is guarded by `preempt_disabled_token`. The accessors below do
+// not take a `PreemptDisabledToken` because the scheduler, their only caller, does not formally
+// disable preemption when it switches threads, but in fact it is disabled, because the scheduler
+// does not preempt itself.
+
 /// Returns `thread`'s stall accounting state.
 ///
 /// # Safety
 ///
 /// `thread` must point to a valid, initialized `Thread` that remains alive for the duration of the
-/// call, with no concurrent writes to its `memory_stall_state_`. The state is guarded by
+/// call, with no concurrent writes to its `memory_stall_state`. The state is guarded by
 /// `preempt_disabled_token`, so the caller must have preemption (or interrupts, as during a
 /// scheduler context switch) disabled on the current CPU.
 #[inline]
 pub unsafe fn memory_stall_state(thread: *const Thread) -> ThreadStallState {
-    // SAFETY: The caller guarantees `thread` is a valid, live `Thread` and that preemption or
-    // interrupts are disabled with no concurrent writes to `memory_stall_state_`.
-    unsafe { cpp_thread_memory_stall_state(thread) }
+    // SAFETY: `thread` points to a valid `Thread` per the caller, projecting the
+    // `memory_stall_state` field place without forming a reference to the whole `Thread`, and
+    // preemption or interrupts are disabled with no concurrent writes.
+    unsafe { *(*thread).memory_stall_state.get() }
 }
 
 /// Sets `thread`'s stall accounting state.
@@ -377,9 +360,10 @@ pub unsafe fn memory_stall_state(thread: *const Thread) -> ThreadStallState {
 /// `< PerCpu::processor_count()`, to uphold the safety invariant on [`ThreadStallState`].
 #[inline]
 pub unsafe fn set_memory_stall_state(thread: *mut Thread, value: ThreadStallState) {
-    // SAFETY: The caller guarantees `thread` is a valid, live `Thread` and that preemption or
-    // interrupts are disabled with exclusive access to `memory_stall_state_`.
-    unsafe { cpp_thread_set_memory_stall_state(thread, value) }
+    // SAFETY: `thread` points to a valid `Thread` per the caller, projecting the
+    // `memory_stall_state` field place without forming a reference to the whole `Thread`, and
+    // preemption or interrupts are disabled with exclusive access to `memory_stall_state`.
+    unsafe { *(*thread).memory_stall_state.get() = value }
 }
 
 /// Returns a reference to `thread`'s [`SchedulerState`].
@@ -1679,9 +1663,12 @@ pub struct Thread {
     /// Strong reference to user thread if one exists for this thread.
     /// In the common case freeing Thread will also free ThreadDispatcher when this
     /// reference is dropped.
-    // `RefPtr<ThreadDispatcher>` storage; set once during user-thread setup and read lock-free
-    // afterwards.
-    user_thread: UnsafeCell<*mut c_void>,
+    // `RefPtr<ThreadDispatcher>` storage; stored once with `Release` ordering during user-thread
+    // setup (`set_usermode_thread`) and loaded lock-free afterwards (`Acquire` by cross-thread
+    // `thread_list` readers via `Thread::user_thread`, or `Relaxed` on self-thread and scheduler
+    // paths via `Thread::user_thread_ptr` where `set_usermode_thread` + `resume()` under the
+    // thread lock already establishes happens-before).
+    user_thread: AtomicPtr<c_void>,
 
     /// When user_thread_ is set, these values are copied from ThreadDispatcher and
     /// its parent ProcessDispatcher. Kernel threads maintain an independent tid.
@@ -2433,7 +2420,6 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its base profile
     /// (`Thread::SnapshotBaseProfile`).
-    #[inline]
     pub fn snapshot_base_profile(&self) -> scheduler::BaseProfile {
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
@@ -2446,15 +2432,276 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its effective profile
     /// (`Thread::SnapshotEffectiveProfile`).
-    #[inline]
     pub fn snapshot_effective_profile(&self) -> scheduler::EffectiveProfile {
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
             crate::kconcurrent::IRQ_SAVE_OPTION,
-            crate::kconcurrent::clt_tag!("Thread::SnapshotEffectiveeProfile")
+            crate::kconcurrent::clt_tag!("Thread::SnapshotEffectiveProfile")
         );
         *guard.proof().effective_profile()
+    }
+
+    /// Returns the hard CPU affinity mask of this thread (`Thread::GetCpuAffinity`).
+    ///
+    /// Hard affinity will always be respected by the scheduler; the scheduler will panic if it
+    /// cannot satisfy this affinity.
+    pub fn get_cpu_affinity(&self) -> cpu_mask_t {
+        self.assert_canary();
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::GetCpuAffinity")
+        );
+        guard.proof().hard_affinity()
+    }
+
+    /// Returns the soft CPU affinity mask of this thread (`Thread::GetSoftCpuAffinity`).
+    ///
+    /// Soft affinity indicates where the thread should ideally be scheduled. The scheduler will
+    /// respect the mask unless there are no other options (e.g., the soft affinity and hard
+    /// affinity don't contain any common CPUs). If the two masks conflict, the hard affinity wins.
+    pub fn get_soft_cpu_affinity(&self) -> cpu_mask_t {
+        self.assert_canary();
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::GetSoftCpuAffinity")
+        );
+        guard.proof().soft_affinity()
+    }
+
+    /// Returns the number of nanoseconds a thread has been running for (`Thread::Runtime`).
+    ///
+    /// This takes the thread's lock to ensure there are no races while calculating
+    /// the runtime of the thread.
+    pub fn runtime(&self) -> DurationMono {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Runtime")
+        );
+        guard.proof().runtime()
+    }
+
+    /// Returns the last CPU the given thread was run on, or `INVALID_CPU` if the
+    /// thread has never run (`Thread::LastCpu`).
+    pub fn last_cpu(&self) -> cpu_num_t {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::LastCpu")
+        );
+        guard.proof().last_cpu()
+    }
+
+    /// Returns both the thread's total runtime and the last CPU it was run on under a single
+    /// acquisition of the thread's lock.
+    pub fn runtime_and_last_cpu(&self) -> (DurationMono, cpu_num_t) {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::RuntimeAndLastCpu")
+        );
+        let proof = guard.proof();
+        (proof.runtime(), proof.last_cpu())
+    }
+
+    /// Set the pointer to the user-mode thread, this will receive callbacks:
+    /// `ThreadDispatcher::Exiting()`
+    /// `ThreadDispatcher::Suspending()` / `Resuming()`
+    ///
+    /// This also caches the associated koids of the thread and process
+    /// dispatchers associated with the given `ThreadDispatcher` (`Thread::SetUsermodeThread`).
+    ///
+    /// # Safety
+    ///
+    /// - `self` must be in the [`ThreadStateKind::Initial`] state with no `user_thread` attached
+    ///   yet, and must never be joined (as ownership of thread termination and cleanup is
+    ///   transferred to `ThreadDispatcher`).
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    pub unsafe fn set_usermode_thread(
+        &self,
+        user_thread: fbl::RefPtr<crate::object::ThreadDispatcher>,
+    ) {
+        self.assert_canary();
+
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            thread_guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::SetUsermodeThread")
+        );
+
+        debug_assert!(thread_guard.proof().state() == ThreadStateKind::Initial);
+        debug_assert!(self.user_thread().is_null());
+
+        self.tid.store(user_thread.get_koid());
+        self.pid.store(user_thread.process().get_koid());
+        // Ownership of the `RefPtr` reference is transferred to `self.user_thread` (released by
+        // `~Thread()`).
+        self.user_thread
+            .store(fbl::RefPtr::into_raw(user_thread).cast_mut().cast(), Ordering::Release);
+
+        // All user mode threads are detached since they are responsible for cleaning themselves up.
+        // We can set this directly because we've checked that we are in the initial state.
+        // SAFETY: By caller's `# Safety` contract, `self` is in `ThreadStateKind::Initial` (under
+        // `thread_guard`) and is a usermode thread that cleans itself up on exit and is never
+        // joined.
+        unsafe { self.set_detached(true) };
+    }
+
+    /// Returns the associated `ThreadDispatcher`, or null if this is a kernel-only thread
+    /// (`Thread::user_thread`).
+    ///
+    /// Uses `Acquire` ordering to synchronize with [`Self::set_usermode_thread`]'s `Release` store
+    /// when called from cross-thread `thread_list` readers that hold only `list_lock_` (such as
+    /// `ktrace_report_live_threads`) without acquiring `self.get_lock()`.
+    #[inline]
+    pub fn user_thread(&self) -> *mut crate::object::ThreadDispatcher {
+        self.user_thread.load(Ordering::Acquire).cast()
+    }
+
+    /// Like [`Self::user_thread`], for a raw pointer on self-thread or scheduler hot paths,
+    /// without forming a `&Thread`.
+    ///
+    /// Uses `Relaxed` ordering: callers are either inspecting the currently running thread
+    /// (`current_fault`) or an already-scheduled thread from the scheduler (`is_user_thread`,
+    /// `update_runtime_stats_ptr`), for which [`Self::set_usermode_thread`] + `resume()` under
+    /// `self.get_lock()` has already established a happens-before relationship. Cross-thread
+    /// `thread_list` walkers that inspect threads which may still be in `Initial` must use
+    /// [`Self::user_thread`] (which loads with `Acquire` ordering).
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn user_thread_ptr(this: *const Self) -> *mut crate::object::ThreadDispatcher {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `user_thread` field place without forming a reference to the whole `Thread`. `Relaxed`
+        // ordering suffices because `set_usermode_thread` runs once under `self.get_lock()` while
+        // in `Initial` before `resume()` (synchronizing with the thread's own execution and all
+        // scheduler callers).
+        let user_thread = unsafe { &raw const (*this).user_thread };
+        // SAFETY: `user_thread` is the live `Thread`'s `user_thread` field (see above).
+        unsafe { (*user_thread).load(Ordering::Relaxed).cast() }
+    }
+
+    /// Called by the scheduler to update runtime stats (`Thread::UpdateRuntimeStats`).
+    ///
+    /// # Safety
+    ///
+    /// Interrupts must be disabled on the current CPU (`ThreadDispatcher::update_runtime_stats`
+    /// asserts `ints_disabled()` and acquires its spinlock with `NO_IRQ_SAVE`).
+    #[inline]
+    pub unsafe fn update_runtime_stats(&self, new_state: ThreadStateKind) {
+        // SAFETY: `self` is a valid, live `Thread`, and the caller guarantees interrupts are
+        // disabled on the current CPU.
+        unsafe { Self::update_runtime_stats_ptr(core::ptr::from_ref(self), new_state) };
+    }
+
+    /// Like [`Self::update_runtime_stats`], for a raw pointer, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// - `this` must point to a valid, live [`Thread`].
+    /// - Interrupts must be disabled on the current CPU (`ThreadDispatcher::update_runtime_stats`
+    ///   asserts `ints_disabled()` and acquires its spinlock with `NO_IRQ_SAVE`).
+    #[inline]
+    pub unsafe fn update_runtime_stats_ptr(this: *const Self, new_state: ThreadStateKind) {
+        // SAFETY: `this` points to a valid, live `Thread` per the caller.
+        let user_thread = unsafe { Self::user_thread_ptr(this) };
+        if !user_thread.is_null() {
+            // SAFETY: `this`'s `user_thread` holds a strong `RefPtr<ThreadDispatcher>` for the
+            // lifetime of `this`, so `user_thread` is valid while `this` is live, and the caller
+            // guarantees interrupts are disabled on the current CPU.
+            unsafe { (*user_thread).update_runtime_stats(new_state) };
+        }
+    }
+
+    /// Returns a `RefPtr` to this thread's current address space as long as the thread has not
+    /// entered the [`ThreadStateKind::Death`] state (`Thread::GetAspaceRef`).
+    ///
+    /// Rules for the `aspace` member:
+    ///
+    /// 1) Raw `VmAspace` pointers held by a `Thread` object are guaranteed to always be "alive"
+    ///    (the object has not been destructed, and the memory is still alive). The actual
+    ///    `VmAspace` object is a ref-counted object which is guaranteed to be alive because:
+    ///    - 1a) It is a member of a thread's process (the main aspace, as well as the restricted
+    ///      mode aspace), and a thread's process object cannot be destroyed while the thread is
+    ///      still alive. Or --
+    ///    - 1b) It is a special statically allocated aspace object, such as the EFI address space,
+    ///      or the kernel address space.
+    /// 2) Only the current thread is permitted to mutate its own `aspace` member. The only
+    ///    exception to this is during initialization, before the thread is running, by
+    ///    `VmAspace::attach_to_thread`.
+    /// 3) The currently running thread is allowed to access its own currently assigned aspace
+    ///    without needing any locks.
+    /// 4) Any other thread who wishes to access a thread's aspace must do so via either
+    ///    [`Thread::get_aspace_ref`] or [`ChainLockProof::get_aspace_ref_locked`], which will
+    ///    return a `RefPtr` to the thread's current aspace as long as the thread has not entered
+    ///    the [`ThreadStateKind::Death`] state.
+    /// 5) Other threads who access a thread's aspace via [`Thread::get_aspace_ref`] cannot assume
+    ///    that either the thread or the aspace is still alive after the thread's lock is dropped.
+    ///    At best, they know that the `RefPtr` is keeping the `VmAspace` object alive, nothing
+    ///    more.
+    /// 6) The scheduler and low level context switch routines are allowed to directly access the
+    ///    `aspace` of both the old and new threads involved in the context switch. Neither one is
+    ///    currently really running (the `aspace` members cannot change), and both threads have to
+    ///    be alive enough that their process is still alive, and therefore so is their `aspace`
+    ///    (see #1). Note; it is possible that the old thread involved in a context switch is in
+    ///    the process of dying, but we know that its process cannot exit (destroying its aspace in
+    ///    the process) until after it has context switched for the last time.
+    #[inline]
+    pub fn get_aspace_ref(&self) -> Option<fbl::RefPtr<VmAspace>> {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::GetAspaceRef")
+        );
+        guard.proof().get_aspace_ref_locked()
+    }
+
+    /// Returns the last flow id allocated by [`Self::take_next_lock_flow_id_ptr`] for `this`
+    /// (`Thread::lock_flow_id`), without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn lock_flow_id_ptr(this: *const Self) -> u64 {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `lock_flow_id` field place without forming a reference to the whole `Thread`.
+        let lock_flow_id = unsafe { &raw const (*this).lock_flow_id };
+        // SAFETY: `lock_flow_id` is the live `Thread`'s `lock_flow_id` field (see above).
+        unsafe { (*lock_flow_id).load() }
+    }
+
+    /// Returns a unique flow id for lock contention tracing (`Thread::TakeNextLockFlowId`),
+    /// without forming a `&Thread`.
+    ///
+    /// The same value is returned by [`Self::lock_flow_id_ptr`] until another id is allocated for
+    /// this thread by calling this method again.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn take_next_lock_flow_id_ptr(this: *mut Self) -> u64 {
+        let id = flow_id::generate();
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `lock_flow_id` field place without forming a reference to the whole `Thread`.
+        let lock_flow_id = unsafe { &raw const (*this).lock_flow_id };
+        // SAFETY: `lock_flow_id` is the live `Thread`'s `lock_flow_id` field (see above).
+        unsafe { (*lock_flow_id).store(id) };
+        id
     }
 
     /// Erase this thread from all global lists, where applicable.
@@ -2795,6 +3042,85 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { (*ss).last_started_running }
     }
 
+    /// Returns this thread's accumulated runtime in nanoseconds (`runtime_ns()`).
+    #[inline]
+    fn runtime_ns(&self) -> scheduler::SchedDuration {
+        let ss = self.scheduler_state_ptr();
+        // SAFETY: `ss` points to `self.owner()`'s live `SchedulerState`, holding `self.owner()`'s
+        // `ChainLock` (`self`) prevents concurrent scheduler writes to `runtime_ns`, and reading by
+        // value through the raw pointer avoids forming a reference to the whole struct.
+        unsafe { (*ss).runtime_ns }
+    }
+
+    /// Returns the CPU this thread last ran on, or `INVALID_CPU` if it has never run
+    /// (`Thread::LastCpuLocked`).
+    #[inline]
+    pub fn last_cpu(&self) -> cpu_num_t {
+        let ss = self.scheduler_state_ptr();
+        // SAFETY: `ss` points to `self.owner()`'s live `SchedulerState`, holding `self.owner()`'s
+        // `ChainLock` (`self`) prevents concurrent scheduler writes to `last_cpu`, and reading by
+        // value through the raw pointer avoids forming a reference to the whole struct.
+        unsafe { (*ss).last_cpu }
+    }
+
+    /// Returns the hard CPU affinity mask of this thread (`hard_affinity()`).
+    #[inline]
+    fn hard_affinity(&self) -> cpu_mask_t {
+        let ss = self.scheduler_state_ptr();
+        // SAFETY: `ss` points to `self.owner()`'s live `SchedulerState`, holding `self.owner()`'s
+        // `ChainLock` (`self`) prevents concurrent scheduler writes to `hard_affinity`, and reading
+        // by value through the raw pointer avoids forming a reference to the whole struct.
+        unsafe { (*ss).hard_affinity }
+    }
+
+    /// Returns the soft CPU affinity mask of this thread (`soft_affinity()`).
+    #[inline]
+    fn soft_affinity(&self) -> cpu_mask_t {
+        let ss = self.scheduler_state_ptr();
+        // SAFETY: `ss` points to `self.owner()`'s live `SchedulerState`, holding `self.owner()`'s
+        // `ChainLock` (`self`) prevents concurrent scheduler writes to `soft_affinity`, and reading
+        // by value through the raw pointer avoids forming a reference to the whole struct.
+        unsafe { (*ss).soft_affinity }
+    }
+
+    /// Returns a `RefPtr` to this thread's current address space as long as the thread has not
+    /// Computes the total time the thread has spent running on a CPU while holding its lock.
+    #[inline]
+    pub fn runtime(&self) -> DurationMono {
+        let mut runtime = DurationMono(self.runtime_ns().raw_value());
+        if self.state() == ThreadStateKind::Running {
+            let recent = crate::platform_rs::timer::current_mono_time()
+                - InstantMono(self.last_started_running().raw_value());
+            runtime = runtime + recent;
+        }
+        runtime
+    }
+
+    /// Returns a strong reference to this thread's address space, or `None` if it has no address
+    /// space or has entered the [`ThreadStateKind::Death`] state (`Thread::GetAspaceRefLocked`).
+    #[inline]
+    pub fn get_aspace_ref_locked(&self) -> Option<fbl::RefPtr<VmAspace>> {
+        // `Relaxed` ordering suffices because holding `self.owner()`'s lock (`self`) while checking
+        // `self.state() != ThreadStateKind::Death` synchronizes with `Thread::Current::Exit`
+        // clearing `aspace` and transitioning the thread to `Death` under the thread lock.
+        let cur_aspace = self.owner().aspace.load(Ordering::Relaxed);
+        if cur_aspace.is_null() || self.state() == ThreadStateKind::Death {
+            return None;
+        }
+
+        // SAFETY: Per rule #1 for `aspace` in `Thread::get_aspace_ref`, holding `self.owner()`'s
+        // lock while `self.state() != ThreadStateKind::Death` guarantees that `cur_aspace` points
+        // to a live, ref-counted `VmAspace` (`VmAspace: Recyclable`, kept alive by the thread's
+        // process or static storage) for the duration of `RefPtr::add_ref` incrementing its
+        // reference count. Constructing the `RefPtr` via `from_raw(cur_aspace)` rather than
+        // `from_ref` preserves `cur_aspace`'s mutable provenance for FFI callers
+        // (`rust_thread_get_aspace_ref_locked`).
+        Some(unsafe {
+            fbl::RefPtr::add_ref(&*cur_aspace);
+            fbl::RefPtr::from_raw(cur_aspace)
+        })
+    }
+
     /// Returns a reference to this thread's [`ThreadState`].
     #[inline]
     pub fn wait_queue_state(&self) -> &'p ThreadState {
@@ -2900,8 +3226,16 @@ impl<'p> ChainLockProof<'p, Thread> {
 /// - `Status::INVALID_ARGS`: `vector_table_ptr` is not a valid user-accessible address.
 /// - `Status::BAD_STATE`: No `RestrictedState` is bound to the current thread, or state is invalid.
 /// - `Status::INTERRUPTED_RETRY`: Current thread has pending signals that must be processed.
-pub fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
-    crate::kernel::restricted::restricted_enter(vector_table_ptr, context)
+///
+/// # Safety
+///
+/// * The calling thread must be an initialized thread not currently in restricted mode, with
+///   exclusive access to its bound [`RestrictedState`] (if any) and no live references to it.
+/// * If a [`RestrictedState`] is bound, the calling thread must belong to a user process
+///   ([`crate::object::ProcessDispatcher::get_current`]).
+pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
+    // SAFETY: Upheld by the caller.
+    unsafe { crate::kernel::restricted::restricted_enter(vector_table_ptr, context) }
 }
 
 /// Type-safe wrapper around a raw pointer to a Zircon kernel Thread.
@@ -3470,27 +3804,43 @@ impl ThreadPtr {
     }
 
     /// Starts memory stall accounting for the thread by moving it out of the
-    /// `IgnoredKernelOnly` stall state and into `Inactive`. Preemption is disabled for the
-    /// duration of the update inside the shim.
+    /// `IgnoredKernelOnly` stall state and into `Inactive`.
     ///
     /// # Safety
     ///
-    /// The caller must ensure the thread is still valid and is currently in the
-    /// `IgnoredKernelOnly` stall state, which the shim asserts.
+    /// - The caller must ensure `self` points to a valid, live kernel [`Thread`] in the
+    ///   [`ThreadStateKind::Initial`] state prior to [`Self::resume`].
+    /// - The thread must currently be in the [`ThreadStallState::IgnoredKernelOnly`] stall state,
+    ///   and the caller must have exclusive access to its `memory_stall_state` (guaranteed while
+    ///   the thread is unstarted in `Initial` before `resume()`).
+    #[inline]
     pub unsafe fn set_memory_stall_state_inactive(self) {
-        // SAFETY: The caller guarantees self.as_raw() points to a valid, live kernel thread that is
-        // currently in the IgnoredKernelOnly stall state.
-        unsafe { cpp_thread_set_memory_stall_state_inactive(self.as_raw()) }
+        let ptr = self.as_raw();
+        // SAFETY: The caller guarantees `self` points to a valid, unstarted `Thread` in `Initial`
+        // with exclusive access to `memory_stall_state`.
+        debug_assert!(unsafe { memory_stall_state(ptr) } == ThreadStallState::IgnoredKernelOnly);
+        // SAFETY: As above.
+        unsafe { set_memory_stall_state(ptr, ThreadStallState::Inactive) };
     }
 
     /// Checks if the thread is currently blocked.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed or joined.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed or joined.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
     pub unsafe fn is_blocked(self) -> bool {
-        unsafe { cpp_thread_is_blocked(self.as_raw()) }
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+        let thread = unsafe { self.as_ref() };
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            thread,
+            IRQ_SAVE_OPTION,
+            clt_tag!("ThreadPtr::is_blocked")
+        );
+        matches!(guard.proof().state(), ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock)
     }
 
     /// Returns a snapshot of the thread's name (`Thread::name`), which is at most
@@ -3549,78 +3899,158 @@ impl ThreadPtr {
     /// - The thread pointer is still valid and the underlying thread has not been destroyed.
     /// - This function is called from normal thread context with no spinlocks, `self`'s lock, or
     ///   active `ChainLockTransaction` held on the current CPU.
+    #[inline]
     pub unsafe fn set_base_profile(self, profile: &SchedulerStateBaseProfile) {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread` and that the calling
         // context is a normal thread context with no active `ChainLockTransaction` or spinlocks
         // held.
-        unsafe { cpp_thread_set_base_profile(self.as_raw(), profile) }
+        unsafe { self.as_ref() }.set_base_profile(profile);
     }
 
-    /// Returns the current CPU affinity mask of the thread.
+    /// Returns the current hard CPU affinity mask of the thread (`Thread::GetCpuAffinity`).
+    ///
+    /// Affinity comes in two flavours:
+    /// - **hard affinity**, which will always be respected by the scheduler. The scheduler will
+    ///   panic if it can't satisfy this affinity.
+    /// - **soft affinity**, indicating where the thread should ideally be scheduled. The scheduler
+    ///   will respect the mask unless there are no other options (e.g., the soft affinity and hard
+    ///   affinity don't contain any common CPUs).
+    ///
+    /// If the two masks conflict, the hard affinity wins.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn get_cpu_affinity(self) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_get_cpu_affinity(self.as_ptr()) }
+        unsafe { self.as_ref() }.get_cpu_affinity()
     }
 
-    /// Sets the CPU affinity mask of the thread and returns its previous affinity mask.
+    /// Sets the hard CPU affinity mask of the thread and returns its previous affinity mask
+    /// (`Thread::SetCpuAffinity`).
+    ///
+    /// If a new mask is set, the thread will be migrated to satisfy the new constraint. Hard
+    /// affinity will always be respected by the scheduler; the scheduler will panic if it cannot
+    /// satisfy this affinity. Setting the affinity mask returns the previous value to make pinning
+    /// and restoring operations simpler and more efficient.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
+    ///   `ChainLockTransaction` on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn set_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
-        // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_set_cpu_affinity(self.as_raw(), affinity) }
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`
+        // does not form a `&Thread` that would live across `Scheduler::set_cpu_affinity`.
+        unsafe { Thread::assert_canary_ptr(self.as_ptr()) };
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with no active
+        // `ChainLockTransaction` or `self`'s lock held.
+        unsafe {
+            scheduler::Scheduler::set_cpu_affinity(
+                self.as_raw(),
+                affinity,
+                scheduler::AffinityType::Hard,
+            )
+        }
     }
 
-    /// Returns the current soft CPU affinity mask of the thread (`GetSoftCpuAffinity`).
+    /// Returns the current soft CPU affinity mask of the thread (`Thread::GetSoftCpuAffinity`).
+    ///
+    /// Soft affinity indicates where the thread should ideally be scheduled. The scheduler will
+    /// respect the mask unless there are no other options (e.g., the soft affinity and hard
+    /// affinity don't contain any common CPUs). If the two masks conflict, the hard affinity wins.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn get_soft_cpu_affinity(self) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_get_soft_cpu_affinity(self.as_ptr()) }
+        unsafe { self.as_ref() }.get_soft_cpu_affinity()
     }
 
     /// Sets the soft CPU affinity mask of the thread and returns its previous soft affinity mask
-    /// (`SetSoftCpuAffinity`).
+    /// (`Thread::SetSoftCpuAffinity`).
+    ///
+    /// If a new mask is set, the thread will be migrated to satisfy the new constraint if possible.
+    /// Soft affinity indicates where the thread should ideally be scheduled; the scheduler will
+    /// respect the mask unless there are no other options (e.g., the soft affinity and hard
+    /// affinity don't contain any common CPUs). If the two masks conflict, the hard affinity wins.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
+    ///   `ChainLockTransaction` on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn set_soft_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
-        // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_set_soft_cpu_affinity(self.as_raw(), affinity) }
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`
+        // does not form a `&Thread` that would live across `Scheduler::set_cpu_affinity`.
+        unsafe { Thread::assert_canary_ptr(self.as_ptr()) };
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with no active
+        // `ChainLockTransaction` or `self`'s lock held.
+        unsafe {
+            scheduler::Scheduler::set_cpu_affinity(
+                self.as_raw(),
+                affinity,
+                scheduler::AffinityType::Soft,
+            )
+        }
     }
 
     /// Returns the total time the thread has spent running on a CPU (`Runtime`).
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn runtime(self) -> DurationMono {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_runtime(self.as_ptr()) }
+        unsafe { self.as_ref() }.runtime()
     }
 
     /// Returns the CPU the thread was last scheduled on (`LastCpu`).
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the thread pointer is still valid and the
-    /// underlying thread has not been destroyed.
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn last_cpu(self) -> cpu_num_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
-        unsafe { cpp_thread_last_cpu(self.as_ptr()) }
+        unsafe { self.as_ref() }.last_cpu()
+    }
+
+    /// Returns both the thread's total runtime and the last CPU it was scheduled on under a single
+    /// acquisition of the thread's lock.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure that the thread pointer is still valid and the underlying thread
+    ///   has not been destroyed.
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
+    pub unsafe fn runtime_and_last_cpu(self) -> (DurationMono, cpu_num_t) {
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread`.
+        unsafe { self.as_ref() }.runtime_and_last_cpu()
     }
 
     /// Returns a reference to this thread's [`ChainLock`].
@@ -3640,6 +4070,24 @@ impl ThreadPtr {
         unsafe { self.as_ref().lock().as_chain_lock() }
     }
 
+    /// Associates this thread with the given `ThreadDispatcher` (`Thread::SetUsermodeThread`).
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure that `self` points to a valid `Thread` in the
+    ///   [`ThreadStateKind::Initial`] state with no `user_thread` attached yet, and that `self` is
+    ///   never joined (as ownership of thread termination is transferred to `ThreadDispatcher`).
+    /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
+    ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
+    pub unsafe fn set_usermode_thread(
+        self,
+        user_thread: fbl::RefPtr<crate::object::ThreadDispatcher>,
+    ) {
+        // SAFETY: Caller upholds `Thread::set_usermode_thread`'s preconditions on `self`.
+        unsafe { self.as_ref().set_usermode_thread(user_thread) };
+    }
+
     /// Returns the associated `ThreadDispatcher`, or null if this is a kernel-only thread.
     ///
     /// # Safety
@@ -3648,7 +4096,7 @@ impl ThreadPtr {
     #[inline]
     pub unsafe fn user_thread_raw(self) -> *mut crate::object::ThreadDispatcher {
         // SAFETY: `self` points to a valid `Thread`.
-        unsafe { cpp_thread_user_thread(self.as_raw()) }
+        unsafe { Thread::user_thread_ptr(self.as_ptr()) }
     }
 
     /// Returns the koid of the associated `ThreadDispatcher` for user threads or an independent
@@ -3683,7 +4131,7 @@ impl ThreadPtr {
     #[inline]
     pub unsafe fn lock_flow_id(self) -> u64 {
         // SAFETY: `self` points to a valid `Thread`.
-        unsafe { cpp_thread_lock_flow_id(self.as_ptr()) }
+        unsafe { Thread::lock_flow_id_ptr(self.as_ptr()) }
     }
 
     /// Returns a unique flow id for lock contention tracing (`TakeNextLockFlowId()`).
@@ -3697,7 +4145,7 @@ impl ThreadPtr {
     #[inline]
     pub unsafe fn take_next_lock_flow_id(self) -> u64 {
         // SAFETY: `self` points to a valid `Thread`.
-        unsafe { cpp_thread_take_next_lock_flow_id(self.as_raw()) }
+        unsafe { Thread::take_next_lock_flow_id_ptr(self.as_raw()) }
     }
 
     /// Generate a backtrace for the calling thread.
@@ -4479,14 +4927,12 @@ impl ScopedMemoryStall {
 
         // SAFETY: `current_thread` is the running thread, so it is alive, and preemption is
         // disabled by `_preempt_disable`, which guards its `memory_stall_state_`.
-        if unsafe { memory_stall_state(current_thread) } == ThreadStallState::IgnoredKernelOnly {
+        let state = unsafe { memory_stall_state(current_thread) };
+        if state == ThreadStallState::IgnoredKernelOnly {
             return Self { _not_send_sync: PhantomData };
         }
 
-        debug_assert!(
-            // SAFETY: As above.
-            unsafe { memory_stall_state(current_thread) } == ThreadStallState::Progressing
-        );
+        debug_assert!(state == ThreadStallState::Progressing);
         // SAFETY: As above, and only the current thread writes its own stall state while
         // preemption is disabled. `current_thread` is running on this CPU, so its `last_cpu` is
         // this CPU's number, as required when entering `ThreadStallState::Stalling`.
@@ -4504,14 +4950,12 @@ impl Drop for ScopedMemoryStall {
 
         // SAFETY: `current_thread` is the running thread, so it is alive, and preemption is
         // disabled by `_preempt_disable`, which guards its `memory_stall_state_`.
-        if unsafe { memory_stall_state(current_thread) } == ThreadStallState::IgnoredKernelOnly {
+        let state = unsafe { memory_stall_state(current_thread) };
+        if state == ThreadStallState::IgnoredKernelOnly {
             return;
         }
 
-        debug_assert!(
-            // SAFETY: As above.
-            unsafe { memory_stall_state(current_thread) } == ThreadStallState::Stalling
-        );
+        debug_assert!(state == ThreadStallState::Stalling);
         // SAFETY: As above, and only the current thread writes its own stall state while
         // preemption is disabled.
         unsafe { set_memory_stall_state(current_thread, ThreadStallState::Progressing) };
@@ -4646,17 +5090,138 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
     Status::ok(status)
 }
 
+/// Handles a virtual memory fault in the address space that contains `va`. If there is no aspace
+/// that contains `va`, or we don't have access to it, `Status::NOT_FOUND` is returned.
+///
+/// # Safety
+///
+/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
+///   that has explicitly attached a user `VmAspace` (e.g. in unit tests via
+///   [`current_switch_aspace`]).
+/// * The caller must not hold any locks that disallow blocking on page requests.
+#[inline]
+unsafe fn current_fault(
+    va: usize,
+    resolve_fault: impl FnOnce(&VmAspace) -> Result<(), Status>,
+) -> Result<(), Status> {
+    if crate::arch_rs::vm::is_kernel_address(va) {
+        core::hint::cold_path();
+        // Kernel addresses should never fault.
+        return Err(Status::NOT_FOUND);
+    }
+
+    // If this thread is a kernel thread, then it must be running a unit test that set `aspace`
+    // explicitly, so use `aspace` to resolve the fault.
+    //
+    // If this is a user thread in restricted mode, then `aspace` is set to the restricted address
+    // space and should be used to resolve the fault.
+    //
+    // Otherwise, this is a user thread running in normal mode. Therefore, we must consult the
+    // process' `aspace_at` function to resolve the fault.
+    let t = current_get();
+    debug_assert!(!t.is_null());
+    // SAFETY: Caller guarantees fault resolution is invoked from thread context on a valid,
+    // running `Thread` that cannot be concurrently torn down.
+    let t_ref = unsafe { &*t };
+    // `Relaxed` ordering suffices because `set_usermode_thread` runs once under `t.get_lock()`
+    // while in `Initial` before `resume()`, establishing happens-before with the thread's own
+    // execution.
+    let user_thread =
+        t_ref.user_thread.load(Ordering::Relaxed).cast::<crate::object::ThreadDispatcher>();
+    // SAFETY: `t` is the running current thread on this CPU, and only the current thread mutates
+    // its own `restricted_state` and `in_restricted` flag.
+    let containing_aspace: *const VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) }
+    {
+        t_ref.aspace.load(Ordering::Relaxed).cast_const()
+    } else {
+        // SAFETY: `user_thread` is non-null and holds a strong `RefPtr<ThreadDispatcher>` owned by
+        // the running current thread `t` for the duration of this call.
+        let user_thread = unsafe { &*user_thread };
+        user_thread.process().aspace_at(va).map_or(core::ptr::null(), core::ptr::from_ref)
+    };
+    debug_assert!(!containing_aspace.is_null(), "fault on pure kernel thread with no aspace");
+    // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on `Thread::get_aspace_ref`),
+    // `containing_aspace` is non-null and kept alive by the thread's process (or the caller that
+    // attached a test address space via `current_switch_aspace`) for the duration of this fault
+    // call.
+    let containing_aspace = unsafe { &*containing_aspace };
+
+    // Call the appropriate fault function on the containing address space.
+    resolve_fault(containing_aspace)
+}
+
+/// Handles a page fault on the address space containing `va` for the current thread.
+///
+/// If there is no address space that contains `va`, or we don't have access to it,
+/// `Status::NOT_FOUND` is returned.
+///
+/// # Safety
+///
+/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
+///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
+///   user address is undefined behavior).
+/// * May block on page requests and must be called without locks held.
+#[inline]
+pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
+    // SAFETY: Upheld by the caller.
+    unsafe { current_fault(va, |aspace| aspace.page_fault(va, flags)) }
+}
+
 /// Handles a soft fault on the address space containing `va` for the current thread.
 ///
 /// If there is no address space that contains `va`, or the thread does not have access to it,
 /// `Status::NOT_FOUND` is returned.
 ///
-/// Calling this method on a pure kernel thread (i.e. one without an associated `ThreadDispatcher`)
-/// is a programming error. May block on page requests and must be called without locks held.
-pub fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
-    // SAFETY: cpp_thread_current_soft_fault is safe to call from thread context.
-    let status = unsafe { cpp_thread_current_soft_fault(va, flags) };
-    Status::ok(status)
+/// # Safety
+///
+/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
+///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
+///   user address is undefined behavior).
+/// * May block on page requests and must be called without locks held.
+#[cold]
+pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
+    // SAFETY: Upheld by the caller.
+    unsafe { current_fault(va, |aspace| aspace.soft_fault(va, flags)) }
+}
+
+/// Handles a soft fault in `[va, va + len)` on the address space containing `va` for the current
+/// thread.
+///
+/// If there is no address space that contains `va`, or we don't have access to it,
+/// `Status::NOT_FOUND` is returned.
+///
+/// # Safety
+///
+/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
+///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
+///   user address is undefined behavior).
+/// * May block on page requests and must be called without locks held.
+#[inline]
+pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(), Status> {
+    // SAFETY: Upheld by the caller.
+    unsafe { current_fault(va, |aspace| aspace.soft_fault_in_range(va, flags, len)) }
+}
+
+/// Handles an accessed fault on the address space containing `va` for the current thread.
+///
+/// If there is no address space that contains `va`, or we don't have access to it,
+/// `Status::NOT_FOUND` is returned.
+///
+/// # Safety
+///
+/// * Must be called from thread context (`current_get()` non-null and initialized).
+/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
+///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
+///   user address is undefined behavior).
+/// * May block on page requests and must be called without locks held.
+#[inline]
+pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
+    // SAFETY: Upheld by the caller.
+    unsafe { current_fault(va, |aspace| aspace.accessed_fault(va)) }
 }
 
 /// Returns the raw pointer to the current thread.
@@ -4665,18 +5230,38 @@ pub fn current_get() -> *mut Thread {
     unsafe { cpp_thread_current_get() }
 }
 
+/// Returns the current thread's associated `ThreadDispatcher`, or null if the current thread
+/// is a kernel-only thread.
+///
+/// Uses `Relaxed` ordering via [`Thread::user_thread_ptr`] because
+/// [`Thread::set_usermode_thread`] and `resume()` under the thread's lock already
+/// happened-before the thread's own execution.
+///
+/// # Safety
+///
+/// The calling CPU must have a valid, initialized current [`Thread`].
+#[inline]
+pub unsafe fn current_user_thread() -> *mut crate::object::ThreadDispatcher {
+    let t = current_get();
+    debug_assert!(!t.is_null());
+    // SAFETY: Caller guarantees `t` is the valid, live current `Thread` on this CPU.
+    unsafe { Thread::user_thread_ptr(t) }
+}
+
 /// Returns the total runtime of the current thread.
 ///
 /// # Safety
 ///
-/// The caller must not hold the current thread's lock or have an active chain lock transaction on
-/// the current CPU. `Thread::Runtime` starts its own chain lock transaction, and nesting it inside
-/// an active transaction is only checked by debug assertions.
+/// - The calling CPU must have a valid, initialized current [`Thread`].
+/// - The caller must not hold the current thread's lock or have an active chain lock transaction on
+///   the current CPU (`Thread::runtime` acquires the thread's lock via
+///   `single_chain_lock_guard_owned!`, which panics if a `ChainLockTransaction` is already active).
 #[inline]
 pub unsafe fn current_runtime() -> DurationMono {
-    // SAFETY: `cpp_thread_current_get` returns a valid pointer to the running thread, and the
-    // caller upholds the locking preconditions of `cpp_thread_runtime`.
-    unsafe { cpp_thread_runtime(cpp_thread_current_get()) }
+    // SAFETY: Caller guarantees `current_get` returns a valid pointer to the running thread, which
+    // cannot exit while executing this call, and upholds the locking preconditions of
+    // `Thread::runtime`.
+    unsafe { (*current_get()).runtime() }
 }
 
 /// Initializes early CPU state for a secondary CPU.
@@ -4818,29 +5403,47 @@ pub unsafe fn is_user_state_saved_locked(thread: *const Thread) -> bool {
 /// Checks whether `thread` is currently running.
 ///
 /// # Safety
-/// Caller must ensure `thread` points to a valid C++ `Thread` instance.
+///
+/// Caller must ensure `thread` points to a valid `Thread` instance whose `state` is not being
+/// concurrently mutated.
+#[inline]
 pub unsafe fn is_running(thread: *const Thread) -> bool {
-    // SAFETY: Forwarded to C++ Thread::state() with caller-verified pointer.
-    unsafe { cpp_thread_is_running(thread) }
+    debug_assert!(!thread.is_null());
+    // SAFETY: Caller guarantees `thread` points to a valid `Thread`. Projecting the `state` field
+    // through raw pointers avoids forming a `&SchedulerState` reference.
+    let state =
+        unsafe { (*(*thread).scheduler_state.get().cast::<scheduler::SchedulerState>()).state };
+    state == ThreadStateKind::Running
 }
 
 /// Checks whether `thread` is executing in restricted mode.
 ///
 /// # Safety
-/// Caller must ensure `thread` points to a valid C++ `Thread` instance.
+///
+/// Caller must ensure `thread` points to a valid `Thread` instance whose `restricted_state` is not
+/// concurrently mutated.
 #[inline(always)]
 pub unsafe fn in_restricted(thread: *mut Thread) -> bool {
-    // SAFETY: Forwarded to C++ Thread::in_restricted() with caller-verified pointer.
-    unsafe { cpp_thread_in_restricted(thread) }
+    debug_assert!(!thread.is_null());
+    // SAFETY: Caller guarantees `thread` points to a valid `Thread` with no concurrent mutation of
+    // `restricted_state`.
+    let rs = unsafe { (*(*thread).restricted_state.get()).cast::<RestrictedState>() };
+    // SAFETY: If non-null, `rs` points to the valid `RestrictedState` owned by `thread`, and
+    // `in_restricted_ptr` reads `in_restricted` without forming a `&RestrictedState` reference that
+    // could alias a live `&mut RestrictedState` during a restricted exception report user copy.
+    !rs.is_null() && unsafe { RestrictedState::in_restricted_ptr(rs) }
 }
 
 /// Checks whether `thread` is a user thread, i.e. has an associated `ThreadDispatcher`.
 ///
 /// # Safety
-/// Caller must ensure `thread` points to a valid C++ `Thread` instance.
+///
+/// Caller must ensure `thread` points to a valid, live `Thread` instance.
+#[inline]
 pub unsafe fn is_user_thread(thread: *const Thread) -> bool {
-    // SAFETY: Forwarded to C++ Thread::user_thread() with caller-verified pointer.
-    unsafe { cpp_thread_is_user_thread(thread) }
+    debug_assert!(!thread.is_null());
+    // SAFETY: Caller guarantees `thread` points to a valid, live `Thread`.
+    !unsafe { Thread::user_thread_ptr(thread) }.is_null()
 }
 
 /// Returns the currently active address space of `thread`, which is the address space currently
@@ -4861,21 +5464,34 @@ pub unsafe fn is_user_thread(thread: *const Thread) -> bool {
 ///
 /// Only the thread itself, or the context switch path for the two threads it is switching
 /// between, may read a thread's active aspace without holding a reference to it; see the rules for
-/// `Thread::aspace_` in `kernel/thread.h`.
+/// `Thread::aspace` on [`Thread::get_aspace_ref`].
 ///
 /// # Safety
-/// Caller must ensure `thread` points to a valid C++ `Thread` instance that is either the current
+///
+/// Caller must ensure `thread` points to a valid `Thread` instance that is either the current
 /// thread or one of the two threads of a context switch in progress.
 #[inline(always)]
 pub unsafe fn active_aspace(thread: *mut Thread) -> *mut VmAspace {
-    // SAFETY: Forwarded to C++ Thread::active_aspace() with caller-verified pointer.
-    unsafe { cpp_thread_active_aspace(thread) }
+    debug_assert!(!thread.is_null());
+    // SAFETY: Caller guarantees `thread` points to a valid `Thread` that is either the current
+    // thread or one of the two threads of a context switch in progress. Relaxed ordering suffices
+    // because only the thread itself mutates `aspace` (`switch_aspace`), or the thread lock is held
+    // during context switch.
+    unsafe { (*thread).aspace.load(Ordering::Relaxed) }
 }
 
 /// Returns the current thread's restricted mode state pointer.
-pub fn current_restricted_state() -> *mut RestrictedState {
-    // SAFETY: Foreign function wrapper for Thread::Current::restricted_state().
-    unsafe { cpp_thread_current_restricted_state() }
+///
+/// # Safety
+///
+/// The calling CPU must have a valid, initialized current [`Thread`].
+#[inline]
+pub unsafe fn current_restricted_state() -> *mut RestrictedState {
+    let t = current_get();
+    debug_assert!(!t.is_null());
+    // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
+    // `restricted_state` is only mutated by the current thread itself.
+    unsafe { (*(*t).restricted_state.get()).cast::<RestrictedState>() }
 }
 
 /// Returns the currently active address space, which is the address space currently hosting page
@@ -4896,12 +5512,14 @@ pub fn current_restricted_state() -> *mut RestrictedState {
 ///
 /// # Safety
 ///
-/// The caller must ensure that the returned address space reference remains valid for lifetime
-/// `'a`.
+/// - The calling CPU must have a valid, initialized current [`Thread`].
+/// - The caller must ensure that the returned address space reference remains valid for lifetime
+///   `'a`.
+#[inline]
 pub unsafe fn current_active_aspace<'a>() -> Option<&'a VmAspace> {
-    // SAFETY: `cpp_thread_current_active_aspace` returns the active `VmAspace*` pointer, which
-    // is guaranteed by the caller to remain valid for `'a`.
-    unsafe { cpp_thread_current_active_aspace().as_ref() }
+    // SAFETY: Caller guarantees `current_get()` is a valid current thread and that the returned
+    // address space reference remains valid for `'a`.
+    unsafe { active_aspace(current_get()).as_ref() }
 }
 
 /// Switches the current thread's address space pointer without performing a hardware context
@@ -4910,6 +5528,7 @@ pub unsafe fn current_active_aspace<'a>() -> Option<&'a VmAspace> {
 /// # Safety
 ///
 /// The caller must ensure `aspace` remains valid while attached to the current thread.
+#[inline]
 pub unsafe fn current_switch_aspace(aspace: &VmAspace) -> *mut VmAspace {
     let ptr = core::ptr::from_ref(aspace).cast_mut();
     // SAFETY: Caller guarantees `aspace` remains valid while attached to the current thread.
@@ -4926,6 +5545,7 @@ pub unsafe fn current_switch_aspace(aspace: &VmAspace) -> *mut VmAspace {
 ///
 /// The caller must ensure the current thread can safely run without an attached user address
 /// space.
+#[inline]
 pub unsafe fn current_clear_aspace() -> *mut VmAspace {
     // SAFETY: Caller guarantees clearing the current thread's address space pointer is valid.
     unsafe { cpp_thread_current_switch_aspace(core::ptr::null_mut()) }
@@ -4934,10 +5554,29 @@ pub unsafe fn current_clear_aspace() -> *mut VmAspace {
 /// Sets the current thread's restricted mode state pointer.
 ///
 /// # Safety
-/// Caller must pass a valid `RestrictedState` raw pointer or null pointer.
+///
+/// - The calling CPU must have a valid, initialized current [`Thread`].
+/// - `raw_rs` must be null or a valid `RestrictedState` raw pointer allocated by
+///   `RestrictedState::create` (via `Box::into_raw`), and there must be no live references to the
+///   current thread's existing `RestrictedState` (if any).
+#[inline]
 pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
-    // SAFETY: Forwarded to C++ Thread::Current::Get()->set_restricted_state.
-    unsafe { cpp_thread_current_set_restricted_state(raw_rs) }
+    let t = current_get();
+    debug_assert!(!t.is_null());
+    // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
+    // `restricted_state` is only mutated by the current thread itself. Replacing the pointer before
+    // dropping `old` matches `ktl::unique_ptr::reset`.
+    let old = unsafe {
+        core::ptr::replace((*t).restricted_state.get(), raw_rs.cast::<c_void>())
+            .cast::<RestrictedState>()
+    };
+    if !old.is_null() {
+        // SAFETY: `old` was previously installed via `current_set_restricted_state` from a
+        // `Box<RestrictedState>` and is no longer referenced.
+        unsafe {
+            let _ = kalloc::Box::from_raw(old);
+        }
+    }
 }
 
 /// Returns `true` if the current thread has been signaled.
@@ -5017,10 +5656,14 @@ pub fn signal_policy_kill() {
 /// - `target_cpu` is a valid, currently active CPU.
 /// - This function is called from normal thread context where blocking/rescheduling is allowed,
 ///   with no spinlocks or active `ChainLockTransaction` held on the current CPU.
+#[inline]
 pub unsafe fn migrate_to_cpu(target_cpu: cpu_num_t) {
-    // SAFETY: The caller guarantees `target_cpu` is active and that the calling context is a
-    // normal thread context with no active `ChainLockTransaction` or spinlocks held.
-    unsafe { cpp_thread_current_migrate_to_cpu(target_cpu) }
+    // SAFETY: `ThreadPtr::current()` is the running current thread, and the caller guarantees
+    // `target_cpu` is active and that the calling context is a normal thread context with no active
+    // `ChainLockTransaction` or spinlocks held.
+    let _ = unsafe {
+        ThreadPtr::current().set_cpu_affinity(crate::kernel::types::cpu_num_to_mask(target_cpu))
+    };
 }
 
 /// Generate a backtrace for the calling thread.
@@ -5317,6 +5960,134 @@ pub unsafe extern "C" fn rust_thread_free_dpc(dpc: &Dpc) {
     unsafe { Thread::free_dpc(dpc) };
 }
 
+/// Forwards C++ `Thread::user_thread`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_user_thread(thread: &Thread) -> *mut crate::object::ThreadDispatcher {
+    thread.user_thread()
+}
+
+/// Forwards C++ `ThreadDispatcher::GetCurrent`.
+///
+/// # Safety
+///
+/// The calling CPU must have a valid, initialized current [`Thread`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_current_user_thread() -> *mut crate::object::ThreadDispatcher {
+    // SAFETY: Forwarded from C++ caller in thread context.
+    unsafe { current_user_thread() }
+}
+
+/// Forwards C++ `Thread::SetBaseProfile`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_set_base_profile(
+    thread: &Thread,
+    profile: &SchedulerStateBaseProfile,
+) {
+    thread.set_base_profile(profile);
+}
+
+/// Forwards C++ `Thread::SetCpuAffinity`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::set_cpu_affinity`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_set_cpu_affinity(
+    thread: *mut Thread,
+    affinity: cpu_mask_t,
+) -> cpu_mask_t {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { thread.set_cpu_affinity(affinity) }
+}
+
+/// Forwards C++ `Thread::GetCpuAffinity`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_get_cpu_affinity(thread: &Thread) -> cpu_mask_t {
+    thread.get_cpu_affinity()
+}
+
+/// Forwards C++ `Thread::SetSoftCpuAffinity`.
+///
+/// # Safety
+///
+/// Callers must uphold the [`ThreadPtr::set_soft_cpu_affinity`] preconditions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_set_soft_cpu_affinity(
+    thread: *mut Thread,
+    affinity: cpu_mask_t,
+) -> cpu_mask_t {
+    // SAFETY: C++ passes `this`, which is never null.
+    let thread = unsafe { thread_ptr_from_ffi(thread) };
+    // SAFETY: Forwarded from the C++ caller.
+    unsafe { thread.set_soft_cpu_affinity(affinity) }
+}
+
+/// Forwards C++ `Thread::LastCpu`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_last_cpu(thread: &Thread) -> cpu_num_t {
+    thread.last_cpu()
+}
+
+/// Forwards C++ `Thread::LastCpuLocked`.
+///
+/// # Safety
+///
+/// The caller must hold shared or exclusive synchronization satisfying
+/// `TA_REQ_SHARED(get_lock())` for the duration of the call, such that no concurrent writes or
+/// live mutable references to `thread`'s `SchedulerState` exist.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_last_cpu_locked(thread: &Thread) -> cpu_num_t {
+    // SAFETY: The caller guarantees read-only synchronization with no concurrent writes or live
+    // mutable references to `thread`'s `SchedulerState`, and the temporary proof does not escape
+    // this call.
+    unsafe { ChainLockProof::assume_synchronized_read_only(thread) }.last_cpu()
+}
+
+/// Forwards C++ `Thread::GetAspaceRefLocked`.
+///
+/// # Safety
+///
+/// The caller must hold shared or exclusive synchronization satisfying
+/// `TA_REQ_SHARED(get_lock())` for the duration of the call, such that no concurrent writes or
+/// live mutable references to `thread`'s `aspace` field exist.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_get_aspace_ref_locked(thread: &Thread) -> *mut VmAspace {
+    // SAFETY: The caller guarantees read-only synchronization with no concurrent writes or live
+    // mutable references to `thread`'s `aspace`, and the temporary proof does not escape this
+    // call.
+    unsafe { ChainLockProof::assume_synchronized_read_only(thread) }
+        .get_aspace_ref_locked()
+        .map_or(core::ptr::null_mut(), |aspace| RefPtr::into_raw(aspace).cast_mut())
+}
+
+/// Forwards C++ `Thread::Current::PageFault`.
+///
+/// # Safety
+///
+/// Same requirements as [`page_fault`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_current_page_fault(va: usize, flags: u32) -> zx_status_t {
+    // SAFETY: Upheld by the caller.
+    Status::result_into_raw(unsafe { page_fault(va, flags) })
+}
+
+/// Forwards C++ `Thread::Current::SoftFaultInRange`.
+///
+/// # Safety
+///
+/// Same requirements as [`soft_fault_in_range`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_current_soft_fault_in_range(
+    va: usize,
+    flags: u32,
+    len: usize,
+) -> zx_status_t {
+    // SAFETY: Upheld by the caller.
+    Status::result_into_raw(unsafe { soft_fault_in_range(va, flags, len) })
+}
+
 /// Forwards C++ `TaskState::Init`.
 ///
 /// # Safety
@@ -5581,10 +6352,11 @@ mod tests {
         AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
         ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY, MigrateFn,
         MigrateStage, SchedulerStateBaseProfile, ScopedMemoryAllocationDisabled, ScopedMemoryStall,
-        Thread, ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, create_etc,
-        create_with_priority, current_exit, current_get, current_get_backtrace,
-        current_get_backtrace_with_fp, current_memory_allocation_state,
-        eager_resched_disable_count, layout, sleep_relative, r#yield,
+        Thread, ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, accessed_fault,
+        create_etc, create_with_priority, current_exit, current_get, current_get_backtrace,
+        current_get_backtrace_with_fp, current_memory_allocation_state, current_runtime,
+        eager_resched_disable_count, layout, page_fault, sleep_relative, soft_fault,
+        soft_fault_in_range, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -5596,7 +6368,9 @@ mod tests {
     use crate::kernel::event::Event;
     use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
-    use crate::kernel::types::{cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set};
+    use crate::kernel::types::{
+        BOOT_CPU_ID, cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set,
+    };
     use crate::kernel::wait_queue::{
         BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
     };
@@ -5611,7 +6385,7 @@ mod tests {
     use pin_init::{PinInit, pin_data, pinned_drop};
     use unittest::{
         assert_eq, assert_gt, assert_ne, assert_true, expect_eq, expect_err, expect_false,
-        expect_ge, expect_ok, expect_true, unwrap_ok,
+        expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::{ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK};
@@ -7715,6 +8489,78 @@ mod tests {
             // concurrent writes to `memory_stall_state` occur.
             let state = unsafe { super::memory_stall_state(current_thread) };
             assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
+        }
+    }
+
+    /// Verify CPU affinity, runtime, last CPU, aspace ref, lock flow ID, and kernel fault checks.
+    #[test]
+    fn test_phase1_queries_and_accessors() {
+        // SAFETY: Threading is initialized when unit tests run.
+        let current = unsafe { ThreadPtr::current() };
+
+        // CPU affinity and soft affinity round-trip.
+        // SAFETY: Current thread is alive and no locks are held.
+        let orig_hard = unsafe { current.get_cpu_affinity() };
+        // SAFETY: Same as above.
+        let orig_soft = unsafe { current.get_soft_cpu_affinity() };
+        let boot_mask = cpu_num_to_mask(BOOT_CPU_ID);
+        // SAFETY: Restoring soft affinity on the current thread.
+        let prev_soft = unsafe { current.set_soft_cpu_affinity(boot_mask) };
+        expect_eq!(prev_soft, orig_soft);
+        // SAFETY: Reading soft affinity on the current thread.
+        expect_eq!(unsafe { current.get_soft_cpu_affinity() }, boot_mask);
+        // SAFETY: Restoring original soft affinity on the current thread.
+        expect_eq!(unsafe { current.set_soft_cpu_affinity(orig_soft) }, boot_mask);
+        // SAFETY: Reading hard affinity on the current thread.
+        expect_eq!(unsafe { current.get_cpu_affinity() }, orig_hard);
+
+        // Runtime and LastCpu queries.
+        // SAFETY: Current thread is alive and no locks are held.
+        let rt1 = unsafe { current.runtime() };
+        // SAFETY: Same as above.
+        let rt2 = unsafe { current_runtime() };
+        expect_ge!(rt1.0, 0);
+        expect_ge!(rt2.0, rt1.0);
+        // SAFETY: Current thread is alive and no locks are held.
+        let last = unsafe { current.last_cpu() };
+        expect_ne!(last, INVALID_CPU);
+
+        // The unittest runner thread has a user address space attached, while a freshly created
+        // kernel thread has none.
+        // SAFETY: Current thread is alive and no locks are held.
+        expect_true!(unsafe { current.as_ref().get_aspace_ref() }.is_some());
+        let empty = unwrap_some!(Thread::create_empty());
+        // SAFETY: `empty` is a valid, unscheduled `Thread` owned exclusively here.
+        expect_true!(unsafe { empty.as_ref().get_aspace_ref() }.is_none());
+        // SAFETY: `empty` was allocated by `create_empty` and never scheduled or added to lists.
+        unsafe { Thread::delete(empty.as_ptr()) };
+
+        // Lock flow ID allocation.
+        // SAFETY: Current thread is alive.
+        let prev_flow = unsafe { current.lock_flow_id() };
+        // SAFETY: Same as above.
+        let next1 = unsafe { current.take_next_lock_flow_id() };
+        expect_ne!(next1, 0);
+        // SAFETY: Same as above.
+        expect_eq!(unsafe { current.lock_flow_id() }, next1);
+        // SAFETY: Same as above.
+        let next2 = unsafe { current.take_next_lock_flow_id() };
+        expect_ne!(next2, next1);
+        // SAFETY: Same as above.
+        expect_eq!(unsafe { current.lock_flow_id() }, next2);
+        // Restore previous flow ID.
+        // SAFETY: Current thread is alive.
+        unsafe { current.as_ref() }.lock_flow_id.store(prev_flow);
+
+        // Faults on kernel addresses always return ZX_ERR_NOT_FOUND.
+        let kernel_va = core::ptr::from_ref(&prev_flow) as usize;
+        // SAFETY: Called from an initialized thread context with no locks held; `kernel_va` is a
+        // kernel address.
+        unsafe {
+            expect_err!(page_fault(kernel_va, 0), Status::NOT_FOUND);
+            expect_err!(soft_fault(kernel_va, 0), Status::NOT_FOUND);
+            expect_err!(soft_fault_in_range(kernel_va, 0, 1), Status::NOT_FOUND);
+            expect_err!(accessed_fault(kernel_va), Status::NOT_FOUND);
         }
     }
 }
