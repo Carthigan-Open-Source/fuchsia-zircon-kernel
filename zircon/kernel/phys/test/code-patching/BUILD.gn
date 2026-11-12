@@ -10,7 +10,7 @@ import("//zircon/kernel/kernel_package.gni")
 import("//zircon/kernel/lib/code-patching/code-patching.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_interp.gni")
-import("//zircon/kernel/phys/zbi_executable.gni")
+import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 code_patching_hermetic_alternative("multiply_by_two") {
   visibility = [ ":*" ]
@@ -160,11 +160,11 @@ zbi_executable("zbi-self-code-patching-test.executable") {
     "//zircon/kernel/lib/code-patching",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:zbi-memory",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/lib/memalloc",
+    "//zircon/kernel/phys/zbi-runtime",
     "//zircon/system/ulib/fbl",
   ]
 
@@ -202,12 +202,12 @@ zbi_executable("elf-code-patching-test.executable") {
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
-    "//zircon/kernel/phys:zbi-memory",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
     "//zircon/kernel/phys/runtime",
+    "//zircon/kernel/phys/zbi-runtime",
     "//zircon/system/ulib/fbl",
   ]
 }

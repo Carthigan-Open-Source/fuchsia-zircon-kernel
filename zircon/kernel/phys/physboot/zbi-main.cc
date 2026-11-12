@@ -35,6 +35,7 @@
 #include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>
+#include <phys/zbi-runtime/main.h>
 
 #include "before-init-memory.h"
 

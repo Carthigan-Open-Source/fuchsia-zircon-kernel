@@ -37,9 +37,10 @@ template("zbi_executable") {
     forward_variables_from(invoker, [ "visibility" ])
 
     # zbi-header.S needs this linker script.
-    ldflags += [ "-Wl,-T," + rebase_path("//zircon/kernel/phys/zbi-header.ld",
-                                         root_build_dir) ]
-    deps += [ "//zircon/kernel/phys:zbi_executable.deps" ]
+    ldflags += [ "-Wl,-T," +
+                 rebase_path("//zircon/kernel/phys/zbi-runtime/zbi-header.ld",
+                             root_build_dir) ]
+    deps += [ "//zircon/kernel/phys/zbi-runtime" ]
 
     if (!defined(output_dir)) {
       output_dir = target_out_dir

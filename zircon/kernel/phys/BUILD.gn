@@ -133,25 +133,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [ "//zircon/kernel/phys/runtime" ]
   }
 
-  # This is used implicitly by zbi_executable() targets.
-  source_set("zbi_executable.deps") {
-    sources = [
-      "zbi-header.S",
-      "zbi-main.cc",
-    ]
-    deps = [
-      ":boot-options",
-      ":stdout",
-      ":zbi-memory",
-      "runtime",
-      "uart",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/crypto:crypto-entropy-src",
-      "//zircon/system/ulib/uart",
-    ]
-  }
-
   library_headers("stdout.headers") {
     headers = [ "phys/stdout.h" ]
     include_dir = "./include/"
@@ -201,35 +182,6 @@ if (toolchain_environment == "kernel.phys" ||
 
   source_set("raw-header") {
     sources = [ "raw-header.S" ]
-  }
-
-  # This is a little library instead of a source_set() so it can be included
-  # implicitly by zbi_executable() without adding bloat to the tiny tests that
-  # don't use it.
-  static_library("zbi-memory") {
-    complete_static_lib = true
-
-    sources = [
-      "zbi-init-memory.cc",
-      "zbi-memory.cc",
-    ]
-    deps = [
-      "address-space",
-      "allocation",
-      "runtime",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/phys/lib/memalloc",
-    ]
-    public_deps = [
-      "//sdk/lib/zbi-format",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-
-      # allocation.h has #include <fbl/alloc_checker.h>.
-      "//zircon/system/ulib/fbl",
-    ]
   }
 
   # This is always in phys_config_deps, but it only does anything in a

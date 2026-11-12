@@ -11,6 +11,8 @@
  * headers zbi-header.S generates.
  */
 
+EXTERN(kZbiKernelHeader)
+
 SECTIONS {
   .boot.header.zbi_kernel_t : ALIGN(8) {
     /*

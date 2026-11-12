@@ -14,7 +14,7 @@ import("//zircon/kernel/phys/phys_executable.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
 import("//zircon/kernel/phys/test/turducken_zbi_test.gni")
-import("//zircon/kernel/phys/zbi_executable.gni")
+import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 group("boot-shim") {
   deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim" ]

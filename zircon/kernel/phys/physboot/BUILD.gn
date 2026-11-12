@@ -14,7 +14,7 @@ import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_package.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_interp.gni")
-import("//zircon/kernel/phys/zbi_executable.gni")
+import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 zbi_executable("physboot") {
   sources = [

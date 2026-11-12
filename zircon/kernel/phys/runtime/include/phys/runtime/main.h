@@ -50,11 +50,6 @@ constexpr Type kInstance;
 // is the earliest possible time sample at entry.
 extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
-// In ZBI executables, CppPhysMain is defined to set up the console on stdout
-// and then hand off to ZbiMain.  So ZbiMain is the main entry point that a ZBI
-// executable defines.  It can use printf (and stdout generally) freely.
-[[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks) PHYS_SINGLETHREAD;
-
 // Read the boot loader data to initialize memory for "allocation.h" APIs.
 // The argument is the pointer to the ZBI, Multiboot info, Device Tree, etc.
 // depending on the particular phys environment.  This panics if no memory is

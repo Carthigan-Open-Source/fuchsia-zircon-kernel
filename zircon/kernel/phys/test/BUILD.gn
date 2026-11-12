@@ -16,7 +16,7 @@ import("//zircon/kernel/phys/devicetree_boot_test.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/qemu_kernel_test.gni")
-import("//zircon/kernel/phys/zbi_executable.gni")
+import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 import("phys_zbi_test.gni")
 import("turducken_zbi_test.gni")
 
@@ -86,7 +86,10 @@ source_set("zbi-test-main") {
   sources = [ "zbi-test-main.cc" ]
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   public_deps = [ ":test-main" ]
-  deps = [ "//zircon/kernel/lib/libc" ]
+  deps = [
+    "../zbi-runtime:headers",
+    "//zircon/kernel/lib/libc",
+  ]
 }
 
 source_set("test-main") {
@@ -233,9 +236,9 @@ phys_zbi_test("zbi-decompress-test") {
   sources = [ "decompress-test.cc" ]
   deps = [
     ":test-main",
-    "..:zbi-memory",
     "../address-space",
     "../allocation",
+    "../zbi-runtime",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -253,10 +256,10 @@ zbi_executable("boot-zbi-load-test") {
     #":physboot-test-data.zbi",
     ":test-main",
     ":turducken",
-    "..:zbi-memory",
     "../address-space",
     "../allocation",
     "../boot-zbi",
+    "../zbi-runtime",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -294,8 +297,8 @@ source_set("turducken") {
   sources = [ "turducken.cc" ]
   deps = [
     ":zbi-test-main",
-    "..:zbi-memory",
     "../address-space",
+    "../zbi-runtime",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
