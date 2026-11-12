@@ -2886,22 +2886,6 @@ pub extern "C" fn rust_vm_address_region_get_attributed_memory(
 
 /// # Safety
 ///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_find_mapping_locked(
-    this: &VmAddressRegion,
-    va: usize,
-) -> *mut bindings::VmMapping {
-    // SAFETY: The aspace lock is held by the caller.
-    let token = unsafe { LockToken::new() };
-    match this.find_mapping_locked(&token, VAddr(va)) {
-        Some(mapping) => core::ptr::from_ref(mapping).cast_mut().cast(),
-        None => core::ptr::null_mut(),
-    }
-}
-
-/// # Safety
-///
 /// The region lock is held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_alloc_spot_locked_region(

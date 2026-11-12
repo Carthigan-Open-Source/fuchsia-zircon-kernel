@@ -291,7 +291,7 @@ impl GuestPhysicalAspace {
         token: &LockToken<'_, VmAspaceLockClass>,
         guest_paddr: zx_gpaddr_t,
     ) -> Option<RefPtr<VmMapping>> {
-        let mut region = self.physical_aspace().root_vmar_locked(token)?;
+        let mut region = RefPtr::from_ref(self.physical_aspace().root_vmar_locked(token)?);
         while let Some(next) = region.find_region_locked(token, VAddr(guest_paddr)) {
             if let Some(mapping) = next.as_vm_mapping() {
                 return Some(mapping);

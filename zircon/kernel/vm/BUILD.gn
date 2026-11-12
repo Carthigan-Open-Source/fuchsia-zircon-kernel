@@ -451,7 +451,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   function_blocklist = [ "VmAspace_.*" ]
   function_allowlist = [
     "cpp_arch_vm_aspace_accessed_since_last_check",
-    "cpp_vm_aspace_accessed_fault",
     "cpp_vm_aspace_alloc_contiguous",
     "cpp_vm_aspace_alloc_physical",
     "cpp_vm_aspace_canary",
@@ -469,9 +468,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "cpp_vm_aspace_kernel_aspace",
     "cpp_vm_aspace_kernel_aspace_init_pre_heap",
     "cpp_vm_aspace_map_object_internal",
-    "cpp_vm_aspace_page_fault",
-    "cpp_vm_aspace_soft_fault",
-    "cpp_vm_aspace_soft_fault_in_range",
     "cpp_vm_aspace_state",
     "cpp_vmm_page_fault_handler",
     "cpp_vmm_set_active_aspace",

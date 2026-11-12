@@ -49,23 +49,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace,
   return aspace->GetMemoryUsage(usage);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va) {
-  return aspace->AccessedFault(va);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags) {
-  return aspace->PageFault(va, flags);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags) {
-  return aspace->SoftFault(va, flags);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va,
-                                                                uint flags, size_t len) {
-  return aspace->SoftFaultInRange(va, flags, len);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_aspace_drop_all_user_page_tables() {
   VmAspace::DropAllUserPageTables();
 }

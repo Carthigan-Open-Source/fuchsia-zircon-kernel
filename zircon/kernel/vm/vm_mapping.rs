@@ -2682,7 +2682,7 @@ impl VmMapping {
         // If this is the `last_fault` then clear it before removing from the VMAR tree.
         // Even if this destroy fails, it's always safe to clear `last_fault`, so we preference
         // doing it upfront for clarity.
-        if core::ptr::eq(this.aspace().last_fault_locked(aspace_token), this) {
+        if this.aspace().last_fault_locked(aspace_token).is_some_and(|m| ptr::eq(m, this)) {
             this.aspace().clear_last_fault_locked(aspace_token);
         }
 
@@ -4345,32 +4345,6 @@ pub extern "C" fn rust_vm_mapping_map_range(
     ignore_existing: bool,
 ) -> zx_status_t {
     Status::result_into_raw(this.map_range(offset, len, commit, ignore_existing))
-}
-
-/// # Safety
-///
-/// `object` is the mapping's object, or was until the mapping's object was reset, stays alive for
-/// the duration of the call, and its lock is not held. `va` is page-aligned and within the mapping,
-/// `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
-/// request. `this.aspace()` is a user or guest-physical aspace.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_page_fault(
-    this: &VmMapping,
-    va: usize,
-    pf_flags: u32,
-    additional_pages: usize,
-    object: &VmObject,
-    page_request: Pin<&mut MultiPageRequest>,
-    out_mapped: &mut MaybeUninit<u32>,
-) -> zx_status_t {
-    // SAFETY: `object` is the mapping's object, or was until the mapping's object was reset, and
-    // the object lock is not held. `va` is page-aligned and within the mapping, `additional_pages`
-    // is less than `usize::MAX`, and `page_request` does not hold an active request. The mapping's
-    // aspace is a user or guest-physical aspace.
-    let (status, mapped) =
-        unsafe { this.page_fault(VAddr(va), pf_flags, additional_pages, object, page_request) };
-    out_mapped.write(mapped);
-    Status::result_into_raw(status)
 }
 
 /// # Safety

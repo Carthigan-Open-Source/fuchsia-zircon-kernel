@@ -26,10 +26,6 @@ VmAspace* cpp_vm_aspace_kernel_aspace();
 void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace, VmAspace::vm_usage_t* usage);
-zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
-zx_status_t cpp_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);
-zx_status_t cpp_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
-zx_status_t cpp_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va, uint flags, size_t len);
 void cpp_vm_aspace_drop_all_user_page_tables();
 void cpp_vm_aspace_dump_all_aspaces(bool verbose);
 void cpp_vm_aspace_harvest_all_user_accessed_bits(

@@ -411,10 +411,6 @@ VmObject::AttributionCounts VmAddressRegion::GetAttributedMemory() const {
   return counts;
 }
 
-VmMapping* VmAddressRegion::FindMappingLocked(vaddr_t va) {
-  return rust_vm_address_region_find_mapping_locked(this, va);
-}
-
 zx_status_t VmAddressRegion::EnumerateChildren(VmEnumerator* ve) {
   AssertCanary();
   DEBUG_ASSERT(ve != nullptr);

@@ -28,7 +28,6 @@
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/algorithm.h>
-#include <vm/fault.h>
 #include <vm/vm.h>
 #include <vm/vm_address_region.h>
 #include <vm/vm_object.h>
@@ -59,8 +58,6 @@ namespace {
 
 KCOUNTER(vm_aspace_accessed_harvests_performed, "vm.aspace.accessed_harvest.performed")
 KCOUNTER(vm_aspace_accessed_harvests_skipped, "vm.aspace.accessed_harvest.skipped")
-KCOUNTER(vm_aspace_last_fault_hit, "vm.aspace.last_fault.hit")
-KCOUNTER(vm_aspace_last_fault_miss, "vm.aspace.last_fault.miss")
 
 // the singleton kernel address space
 lazy_init::LazyInit<VmAspace, lazy_init::CheckType::None, lazy_init::Destructor::Disabled>
@@ -505,139 +502,18 @@ fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
 }
 
 zx_status_t VmAspace::PageFault(vaddr_t va, uint flags) {
-  // If the fault was actually an access fault, handle that and return.
-  if (flags & VMM_PF_FLAG_ACCESS) {
-    // Assert that the translation bit is not set.
-    DEBUG_ASSERT((flags & VMM_PF_FLAG_NOT_PRESENT) == 0);
-    return AccessedFault(va);
-  }
-
-  VM_KTRACE_DURATION(2, "VmAspace::PageFault", ("va", va), ("flags", flags));
-
-  // With the original va logged in the traces can now convert to a page aligned address suitable
-  // for passing to PageFaultLocked.
-  va = RoundDownPageSize(va);
-
-  return PageFaultInternal(va, flags, 0);
-}
-
-zx_status_t VmAspace::PageFaultInternal(vaddr_t va, uint flags, size_t additional_pages) {
-  // As page fault resolution may take arbitrary locks and wait on page requests, ensure our caller
-  // is not holding any locks.
-  lockdep::AssertNoLocksHeld();
-
-  AssertCanary();
-  DEBUG_ASSERT((flags & VMM_PF_FLAG_ACCESS) == 0);
-  if (type() == Type::GuestPhysical) {
-    flags &= ~VMM_PF_FLAG_USER;
-    flags |= VMM_PF_FLAG_GUEST;
-  }
-
-  zx_status_t status = ZX_OK;
-  __UNINITIALIZED MultiPageRequest page_request;
-  do {
-    fbl::RefPtr<VmObject> object;
-    fbl::RefPtr<VmMapping> mapping;
-    {
-      Guard<CriticalMutex> guard{lock()};
-      DEBUG_ASSERT(!aspace_destroyed_locked());
-      // First check if we're faulting on the same mapping as last time to short-circuit the vmar
-      // walk.
-      bool found = false;
-      if (likely(last_fault_locked())) {
-        if (last_fault_locked()->is_in_range(va, 1)) {
-          vm_aspace_last_fault_hit.Add(1);
-          found = true;
-        }
-      }
-      if (!found) {
-        vm_aspace_last_fault_miss.Add(1);
-        AssertHeld(root_vmar_locked()->lock_ref());
-        // Stash the mapping we found as the most recent fault. As we just found this mapping in the
-        // VMAR tree we know it's in the ALIVE state (or is a nullptr), satisfying that requirement
-        // that allows us to record this as a raw pointer.
-        last_fault_locked() = root_vmar_locked()->FindMappingLocked(va);
-        if (unlikely(!last_fault_locked())) {
-          return ZX_ERR_NOT_FOUND;
-        }
-      }
-      DEBUG_ASSERT(last_fault_locked());
-      AssertHeld(last_fault_locked()->lock_ref());
-      object = last_fault_locked()->vmo_locked();
-      mapping = fbl::RefPtr(last_fault_locked());
-    }
-
-    auto [fault_status, mapped] =
-        mapping->PageFault(va, flags, additional_pages, object.get(), &page_request);
-    status = fault_status;
-
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      // If the page fault originated in kernel mode (usercopy), we cannot safely suspend the thread
-      // without potential data loss. See https://fxbug.dev/42084841 for details.
-      zx_status_t st = page_request.Wait(/*suspendable=*/flags & VMM_PF_FLAG_USER);
-      if (st != ZX_OK) {
-        if (st == ZX_ERR_TIMED_OUT) {
-          Guard<CriticalMutex> region_guard{region_lock()};
-          Guard<CriticalMutex> guard{lock()};
-          AssertHeld(root_vmar_locked()->lock_ref());
-          AssertHeld(root_vmar_locked()->region_lock_ref());
-          root_vmar_locked()->DumpLocked(0, false);
-        }
-        return st;
-      }
-      // Before retrying the page fault, take into account how many pages got mapped on the previous
-      // attempt (if any).
-      if (mapped > 0) {
-        va += kPageSize * mapped;
-        // For mapped to be non-zero and we were able to have an error then we must have requested
-        // a non-zero amount of additional pages, and not all of them were able to be mapped.
-        DEBUG_ASSERT(mapped <= additional_pages);
-        additional_pages -= mapped;
-      }
-    }
-    // Need to retry the fault if we had to wait on a page request, or if our previous attempt at
-    // resolving the fault raced with the mapping being deleted.
-  } while (status == ZX_ERR_SHOULD_WAIT || status == ZX_ERR_UNAVAILABLE);
-
-  return status;
+  return rust_vm_aspace_page_fault(this, va, flags);
 }
 
 zx_status_t VmAspace::SoftFault(vaddr_t va, uint flags) {
-  // With the current implementation we can just reuse the internal PageFault mechanism.
-  return PageFault(va, flags | VMM_PF_FLAG_SW_FAULT);
+  return rust_vm_aspace_soft_fault(this, va, flags);
 }
 
 zx_status_t VmAspace::SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
-  // If the fault was actually an access fault, handle that and return.
-  if (flags & VMM_PF_FLAG_ACCESS) {
-    // Assert that the translation bit is not set.
-    DEBUG_ASSERT((flags & VMM_PF_FLAG_NOT_PRESENT) == 0);
-    return AccessedFault(va);
-  }
-
-  VM_KTRACE_DURATION(2, "VmAspace::SoftFaultInRange", ("va", va), ("flags", flags), ("len", len));
-
-  DEBUG_ASSERT(len > 0);
-  uint64_t range_end;
-  bool overflow = add_overflow(va, len - 1, &range_end);
-  if (unlikely(overflow)) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-  DEBUG_ASSERT(va <= range_end);
-
-  const uint64_t va_page_base = RoundDownPageSize(va);
-  const uint64_t last_page_base = RoundDownPageSize(range_end);
-  const uint64_t extra_pages = (last_page_base - va_page_base) / kPageSize;
-  return PageFaultInternal(va_page_base, flags, extra_pages);
+  return rust_vm_aspace_soft_fault_in_range(this, va, flags, len);
 }
 
-zx_status_t VmAspace::AccessedFault(vaddr_t va) {
-  VM_KTRACE_DURATION(2, "VmAspace::AccessedFault", ("va", ktrace::Pointer{va}));
-  // There are no permissions etc associated with accessed bits so we can skip any vmar walking and
-  // just let the hardware aspace walk for the virtual address.
-  va = RoundDownPageSize(va);
-  return arch_aspace().MarkAccessed(va, 1);
-}
+zx_status_t VmAspace::AccessedFault(vaddr_t va) { return rust_vm_aspace_accessed_fault(this, va); }
 
 void VmAspace::Dump(bool verbose) const { rust_vm_aspace_dump(this, verbose); }
 

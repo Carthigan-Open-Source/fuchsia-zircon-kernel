@@ -197,20 +197,20 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   //  * May be invoked spuriously in situations where the hardware mappings would have prevented a
   //    real PageFault from occurring.
   // May block on page requests and must be called without locks held.
-  zx_status_t SoftFault(vaddr_t va, uint flags);
+  zx_status_t SoftFault(vaddr_t va, uint flags) TA_EXCL(lock());
   // Similar to SoftFault, but additionally takes a length indicating that the range of [va, va+len)
   // is expected to be accessed with |flags| after resolving this fault. The aspace can take this
   // range as a hint to attempt to preemptively avoid future faults.
   // There are no alignment restrictions on |va| or |len|, although it is assumed that |len| is
   // greater than zero.
-  zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len);
+  zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) TA_EXCL(lock());
 
   // Generates an accessed flag fault against this aspace. This is a specialized version of
   // SoftFault that will only resolve a potential missing access flag and nothing else.
   zx_status_t AccessedFault(vaddr_t va);
 
   // Page fault routine. Should only be called by the hypervisor or by Thread::Current::Fault.
-  zx_status_t PageFault(vaddr_t va, uint flags);
+  zx_status_t PageFault(vaddr_t va, uint flags) TA_EXCL(lock());
 
   // Convenience method for traversing the tree of VMARs to find the deepest
   // VMAR in the tree that includes *va*.
@@ -292,16 +292,10 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
   bool is_guest_physical() const;
 
-  // Internal helper for resolving page faults. Takes an aligned va.
-  zx_status_t PageFaultInternal(vaddr_t va, uint flags, size_t additional_pages);
-
   void AssertCanary() const;
-  Type type() const;
-  bool aspace_destroyed_locked() const TA_REQ(lock());
   void set_aspace_destroyed_locked() TA_REQ(lock());
   const uint8_t* aslr_seed() const;
   fbl::RefPtr<VmAddressRegion>& root_vmar_locked() TA_REQ(lock());
-  VmMapping*& last_fault_locked() TA_REQ(lock());
   fbl::RefPtr<VmMapping>& vdso_code_mapping_locked() TA_REQ(lock());
 
   // Rust canary, first so that it fills the hole after the reference count.
@@ -339,16 +333,18 @@ void rust_vm_aspace_assert_canary(const VmAspace* aspace);
 vaddr_t rust_vm_aspace_base(const VmAspace* aspace);
 size_t rust_vm_aspace_size(const VmAspace* aspace);
 const char* rust_vm_aspace_name(const VmAspace* aspace);
-VmAspace::Type rust_vm_aspace_type(const VmAspace* aspace);
 bool rust_vm_aspace_is_user(const VmAspace* aspace);
 const uint8_t* rust_vm_aspace_aslr_seed(const VmAspace* aspace);
-bool rust_vm_aspace_aspace_destroyed_locked(const VmAspace* aspace);
 void rust_vm_aspace_set_aspace_destroyed_locked(VmAspace* aspace);
 uint8_t* rust_vm_aspace_pt_harvest_since_active_locked(VmAspace* aspace);
 fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
-VmMapping** rust_vm_aspace_last_fault_ptr_locked(VmAspace* aspace);
 fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
 bool rust_vm_aspace_is_guest_physical(const VmAspace* aspace);
+zx_status_t rust_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
+zx_status_t rust_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va, uint flags,
+                                               size_t len);
+zx_status_t rust_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
+zx_status_t rust_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);
 bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
 uintptr_t rust_vm_aspace_vdso_code_address(const VmAspace* aspace);
 VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
@@ -362,18 +358,11 @@ inline vaddr_t VmAspace::base() const { return rust_vm_aspace_base(this); }
 inline size_t VmAspace::size() const { return rust_vm_aspace_size(this); }
 inline const char* VmAspace::name() const { return rust_vm_aspace_name(this); }
 inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
-inline VmMapping*& VmAspace::last_fault_locked() {
-  return *rust_vm_aspace_last_fault_ptr_locked(this);
-}
 inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
   return *rust_vm_aspace_vdso_code_mapping_ptr_locked(this);
 }
 inline bool VmAspace::is_guest_physical() const { return rust_vm_aspace_is_guest_physical(this); }
 inline void VmAspace::AssertCanary() const { rust_vm_aspace_assert_canary(this); }
-inline VmAspace::Type VmAspace::type() const { return rust_vm_aspace_type(this); }
-inline bool VmAspace::aspace_destroyed_locked() const {
-  return rust_vm_aspace_aspace_destroyed_locked(this);
-}
 inline void VmAspace::set_aspace_destroyed_locked() {
   rust_vm_aspace_set_aspace_destroyed_locked(this);
 }

@@ -9,7 +9,10 @@ use super::arch_vm_aspace::{
     ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
 };
 use super::attribution::FractionalBytes;
+use super::fault::flag as pf_flag;
 use super::name::name_to_c_buf;
+use super::page_source::MultiPageRequest;
+use super::vm::vm_ktrace_duration;
 use super::vm_address_region::{VmAddressRegion, VmAddressRegionOrMapping};
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
@@ -20,9 +23,11 @@ use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::{ThreadLockGuard, ThreadPtr};
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
+use crate::ktrace_rs::ArgValue;
 use crate::userabi::vdso::VDso;
 use ::page as kernel_page;
 use core::ffi::{CStr, c_char, c_void};
+use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -31,7 +36,7 @@ use fbl::{Canary, HasRefCount, RefPtr};
 use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
-use pin_init::{PinInit, pin_init};
+use pin_init::{PinInit, pin_init, stack_pin_init};
 use vm_aspace_bindings as bindings;
 use vm_constants_rs as constants;
 use zr::Opaque;
@@ -39,6 +44,8 @@ use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
 define_kcounter!(VM_ASPACE_HIGH_PRIORITY, "vm.aspace.high_priority", Sum);
+define_kcounter!(VM_ASPACE_LAST_FAULT_HIT, "vm.aspace.last_fault.hit", Sum);
+define_kcounter!(VM_ASPACE_LAST_FAULT_MISS, "vm.aspace.last_fault.miss", Sum);
 
 /// For region creation routines
 pub mod vmm_flag {
@@ -211,14 +218,16 @@ struct VmAspaceState {
     lock: KMutex<TrackedCriticalMutex>,
 
     /// Keep a cache of the `VmMapping` of the last page fault that occurred. On a page fault this
-    /// can be checked to see if it matches more quickly than walking the full vmar tree. Mappings
-    /// that are stored here must be in the `Alive` state, implying that they are in the VMAR tree.
-    /// It is then the responsibility of the `VmMapping` to remove itself from here should it
-    /// transition out of `Alive`, and remove itself from the VMAR tree. A raw pointer is stored
-    /// here since the `VmMapping` must be alive and in tree anyway and if it were a `RefPtr` we
-    /// would not be able to handle being the one to drop the last ref and perform destruction.
+    /// can be checked to see if it matches more quickly than walking the full vmar tree. A raw
+    /// pointer is stored here since the `VmMapping` must be alive and in tree anyway and if it
+    /// were a `RefPtr` we would not be able to handle being the one to drop the last ref and
+    /// perform destruction.
+    ///
+    /// Safety invariant: Mappings that are stored here must be in the `Alive` state, implying that
+    /// they are in the VMAR tree. It is then the responsibility of the `VmMapping` to remove itself
+    /// from here should it transition out of `Alive`, and remove itself from the VMAR tree.
     #[guarded_by(lock)]
-    last_fault: *mut VmMapping,
+    last_fault: Option<NonNull<VmMapping>>,
 
     name: [u8; ZX_MAX_NAME_LEN],
 
@@ -348,7 +357,7 @@ impl VmAspaceState {
             pt_harvest_since_active: KCell::new(0),
             aslr_config,
             high_priority_count: AtomicI64::new(0),
-            last_fault: KCell::new(ptr::null_mut()),
+            last_fault: KCell::new(None),
             root_vmar: KCell::new(ManuallyDrop::new(None)),
             vdso_code_mapping: KCell::new(ManuallyDrop::new(None)),
         })
@@ -583,17 +592,21 @@ impl VmAspace {
         }
     }
 
-    pub(super) fn last_fault_locked(
-        &self,
-        token: &LockToken<'_, VmAspaceLockClass>,
-    ) -> *const VmMapping {
+    pub(super) fn last_fault_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
+    ) -> Option<&'a VmMapping> {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().last_fault.get(token) }
+        let last_fault = *unsafe { self.state().last_fault.get(token) };
+        // SAFETY: The aspace lock is held for `'a`, so by the `last_fault` invariant `last_fault`
+        // points to an `Alive` `VmMapping` in the VMAR tree that stays allocated for `'a`.
+        // `VmMapping` is only accessed through shared references.
+        last_fault.map(|last_fault| unsafe { last_fault.as_ref() })
     }
 
     pub(super) fn clear_last_fault_locked(&self, token: &mut LockToken<'_, VmAspaceLockClass>) {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().last_fault.get_mut(token) } = ptr::null_mut();
+        *unsafe { self.state().last_fault.get_mut(token) } = None;
     }
 
     pub(super) fn vdso_code_mapping_locked(
@@ -664,16 +677,16 @@ impl VmAspace {
     /// May return `None` if the aspace has been destroyed or is not yet initialized.
     pub fn root_vmar(&self) -> Option<RefPtr<VmAddressRegion>> {
         ksync::lock!(let guard = self.lock().lock());
-        self.root_vmar_locked(guard.token())
+        self.root_vmar_locked(guard.token()).map(RefPtr::from_ref)
     }
 
     /// Returns the root address region while holding the aspace lock.
-    pub fn root_vmar_locked(
-        &self,
-        token: &LockToken<'_, VmAspaceLockClass>,
-    ) -> Option<RefPtr<VmAddressRegion>> {
+    pub fn root_vmar_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
+    ) -> Option<&'a VmAddressRegion> {
         // SAFETY: The aspace lock is held.
-        unsafe { self.state().root_vmar.get(token) }.as_deref().map(RefPtr::from_ref)
+        unsafe { self.state().root_vmar.get(token) }.as_deref()
     }
 
     /// Sets the per-thread address space pointer to this address space.
@@ -812,9 +825,18 @@ impl VmAspace {
     ///   real `page_fault` from occurring.
     ///
     /// May block on page requests and must be called without locks held.
-    pub fn soft_fault(&self, va: usize, flags: u32) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        Status::ok(unsafe { bindings::cpp_vm_aspace_soft_fault(self.as_ffi_ptr(), va, flags) })
+    ///
+    /// # Safety
+    ///
+    /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
+    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
+    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    pub unsafe fn soft_fault(&self, va: usize, flags: u32) -> Result<(), Status> {
+        // With the current implementation we can just reuse the internal `page_fault` mechanism.
+        // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace is initialized and this
+        // aspace is not unified. Otherwise the calling thread holds no `VmObject` lock, and this is
+        // a user or guest-physical aspace.
+        unsafe { self.page_fault(va, flags | pf_flag::SW_FAULT) }
     }
 
     /// Similar to `soft_fault`, but additionally takes a length indicating that the range of
@@ -823,28 +845,220 @@ impl VmAspace {
     ///
     /// There are no alignment restrictions on `va` or `len`, although it is assumed that `len` is
     /// greater than zero.
-    pub fn soft_fault_in_range(&self, va: usize, flags: u32, len: usize) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_aspace_soft_fault_in_range(self.as_ffi_ptr(), va, flags, len)
-        })
+    ///
+    /// # Safety
+    ///
+    /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
+    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
+    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    pub unsafe fn soft_fault_in_range(
+        &self,
+        va: usize,
+        flags: u32,
+        len: usize,
+    ) -> Result<(), Status> {
+        // If the fault was actually an access fault, handle that and return.
+        if flags & pf_flag::ACCESS != 0 {
+            // Assert that the translation bit is not set.
+            debug_assert!((flags & pf_flag::NOT_PRESENT) == 0);
+            // SAFETY: The arch aspace is initialized and this aspace is not unified.
+            return unsafe { self.accessed_fault(va) };
+        }
+
+        vm_ktrace_duration!(
+            2,
+            "VmAspace::SoftFaultInRange",
+            "va" => va as u64,
+            "flags" => flags,
+            "len" => len as u64
+        );
+
+        debug_assert!(len > 0);
+        let (range_end, overflow) = len.wrapping_sub(1).overflowing_add(va);
+        if overflow {
+            hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+        debug_assert!(va <= range_end);
+
+        let va_page_base = kernel_page::round_down(va);
+        let last_page_base = kernel_page::round_down(range_end);
+        let extra_pages = last_page_base.wrapping_sub(va_page_base) / kernel_page::SIZE;
+        // SAFETY: The calling thread holds no `VmObject` lock, `va_page_base` is page-aligned and
+        // `extra_pages` is less than `usize::MAX`. This is a user or guest-physical aspace.
+        unsafe { self.page_fault_internal(va_page_base, flags, extra_pages) }
     }
 
     /// Generates an accessed flag fault against this address space.
     ///
     /// This is a specialized version of `soft_fault` that will only resolve a potential missing
     /// access flag and nothing else.
-    pub fn accessed_fault(&self, va: usize) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        Status::ok(unsafe { bindings::cpp_vm_aspace_accessed_fault(self.as_ffi_ptr(), va) })
+    ///
+    /// # Safety
+    ///
+    /// The arch aspace is initialized and this aspace is not unified.
+    pub unsafe fn accessed_fault(&self, va: usize) -> Result<(), Status> {
+        vm_ktrace_duration!(2, "VmAspace::AccessedFault", "va" => ArgValue::Pointer(va));
+        // There are no permissions etc associated with accessed bits so we can skip any vmar
+        // walking and just let the hardware aspace walk for the virtual address.
+        let va = kernel_page::round_down(va);
+        // SAFETY: The arch aspace is initialized and not unified. `destroy` is not called
+        // concurrently: only the `VmAspace` destructor calls it, and `self` is live.
+        unsafe { self.arch_aspace().mark_accessed(va, 1) }
     }
 
     /// Page fault routine.
     ///
     /// Should only be called by the hypervisor or by `Thread::Current::Fault`.
-    pub fn page_fault(&self, va: usize, flags: u32) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        Status::ok(unsafe { bindings::cpp_vm_aspace_page_fault(self.as_ffi_ptr(), va, flags) })
+    ///
+    /// # Safety
+    ///
+    /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
+    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
+    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    pub unsafe fn page_fault(&self, mut va: usize, flags: u32) -> Result<(), Status> {
+        // If the fault was actually an access fault, handle that and return.
+        if flags & pf_flag::ACCESS != 0 {
+            // Assert that the translation bit is not set.
+            debug_assert!((flags & pf_flag::NOT_PRESENT) == 0);
+            // SAFETY: The arch aspace is initialized and this aspace is not unified.
+            return unsafe { self.accessed_fault(va) };
+        }
+
+        vm_ktrace_duration!(2, "VmAspace::PageFault", "va" => va as u64, "flags" => flags);
+
+        // With the original va logged in the traces can now convert to a page aligned address
+        // suitable for passing to `page_fault_internal`.
+        va = kernel_page::round_down(va);
+
+        // SAFETY: The calling thread holds no `VmObject` lock, `va` is page-aligned and
+        // `additional_pages` is 0. This is a user or guest-physical aspace.
+        unsafe { self.page_fault_internal(va, flags, 0) }
+    }
+
+    /// Internal helper for resolving page faults. Takes an aligned va.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread holds no `VmObject` lock, `va` is page-aligned and `additional_pages` is
+    /// less than `usize::MAX`. This is a user or guest-physical aspace.
+    #[inline(never)]
+    unsafe fn page_fault_internal(
+        &self,
+        mut va: usize,
+        mut flags: u32,
+        mut additional_pages: usize,
+    ) -> Result<(), Status> {
+        // As page fault resolution may take arbitrary locks and wait on page requests, ensure our
+        // caller is not holding any locks.
+        lockdep::assert_no_locks_held();
+
+        self.canary().assert();
+        debug_assert!((flags & pf_flag::ACCESS) == 0);
+        if self.is_guest_physical() {
+            flags &= !pf_flag::USER;
+            flags |= pf_flag::GUEST;
+        }
+
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        loop {
+            let locked = {
+                ksync::lock!(let mut guard = self.lock().lock());
+                let token = guard.token();
+                // SAFETY: The aspace lock is held.
+                debug_assert!(!*unsafe { self.state().aspace_destroyed.get(token) });
+                // First check if we're faulting on the same mapping as last time to short-circuit
+                // the vmar walk.
+                let last_fault = match self.last_fault_locked(token) {
+                    Some(last_fault) if last_fault.is_in_range(VAddr(va), 1) => {
+                        VM_ASPACE_LAST_FAULT_HIT.add(1);
+                        Some((last_fault, token))
+                    }
+                    _ => {
+                        hint::cold_path();
+                        VM_ASPACE_LAST_FAULT_MISS.add(1);
+                        let root_vmar =
+                            self.root_vmar_locked(guard.token()).expect("root vmar is null");
+                        // Stash the mapping we found as the most recent fault. As we just found
+                        // this mapping in the VMAR tree we know it's in the `Alive` state (or is
+                        // null), satisfying that requirement that allows us to record this as a raw
+                        // pointer.
+                        let found_mapping = root_vmar
+                            .find_mapping_locked(guard.token(), VAddr(va))
+                            .map(NonNull::from);
+                        // SAFETY: The aspace lock is held.
+                        *unsafe { self.state().last_fault.get_mut(guard.as_mut().token_mut()) } =
+                            found_mapping;
+                        let token = guard.token();
+                        self.last_fault_locked(token).map(|mapping| (mapping, token))
+                    }
+                };
+                last_fault.map(|(last_fault, token)| {
+                    let object = last_fault.vmo_locked(token).expect("mapping has no object");
+                    (object, RefPtr::from_ref(last_fault))
+                })
+            };
+            let Some((object, mapping)) = locked else {
+                hint::cold_path();
+                return Err(Status::NOT_FOUND);
+            };
+
+            // SAFETY: `object` is the mapping's object, or was until the mapping's object was
+            // reset, and the object lock is not held. `va` is page-aligned and within the mapping,
+            // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an
+            // active request. The mapping's aspace, `self`, is a user or guest-physical aspace.
+            let (status, mapped) = unsafe {
+                mapping.page_fault(
+                    VAddr(va),
+                    flags,
+                    additional_pages,
+                    &object,
+                    page_request.as_mut(),
+                )
+            };
+            if status == Err(Status::SHOULD_WAIT) {
+                hint::cold_path();
+                // If the page fault originated in kernel mode (usercopy), we cannot safely suspend
+                // the thread without potential data loss. See https://fxbug.dev/42084841 for
+                // details.
+                let suspendable = flags & pf_flag::USER != 0;
+                let st = page_request.as_mut().wait(suspendable);
+                if let Err(st) = st {
+                    hint::cold_path();
+                    if st == Status::TIMED_OUT {
+                        self.dump_root_vmar_after_timeout();
+                    }
+                    return Err(st);
+                }
+                // Before retrying the page fault, take into account how many pages got mapped on
+                // the previous attempt (if any).
+                if mapped > 0 {
+                    va += kernel_page::SIZE * mapped as usize;
+                    // For mapped to be non-zero and we were able to have an error then we must have
+                    // requested a non-zero amount of additional pages, and not all of them were
+                    // able to be mapped.
+                    debug_assert!(mapped as usize <= additional_pages);
+                    additional_pages -= mapped as usize;
+                }
+            }
+            // Need to retry the fault if we had to wait on a page request, or if our previous
+            // attempt at resolving the fault raced with the mapping being deleted.
+            if !(status == Err(Status::SHOULD_WAIT) || status == Err(Status::UNAVAILABLE)) {
+                return status;
+            }
+            hint::cold_path();
+        }
+    }
+
+    /// Dumps the root VMAR after a page request timed out. Outlined and marked cold so its two lock
+    /// guards stay out of `page_fault_internal`'s frame.
+    #[cold]
+    #[inline(never)]
+    fn dump_root_vmar_after_timeout(&self) {
+        ksync::lock!(let region_guard = self.region_lock().lock());
+        ksync::lock!(let guard = self.lock().lock());
+        let root_vmar = self.root_vmar_locked(guard.token()).expect("root vmar is null");
+        root_vmar.dump_locked(region_guard.token(), guard.token(), 0, false);
     }
 
     /// Legacy function to assist in the transition to VMARs.
@@ -1204,6 +1418,70 @@ unsafe extern "C" fn rust_vm_aspace_drop_user_page_tables(this: &VmAspace) {
     unsafe { this.drop_user_page_tables() };
 }
 
+/// # Safety
+///
+/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
+/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
+/// `VmObject` lock, and `this` is a user or guest-physical aspace.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_soft_fault(
+    this: &VmAspace,
+    va: usize,
+    flags: u32,
+) -> Result<(), Status> {
+    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
+    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
+    // user or guest-physical aspace.
+    unsafe { this.soft_fault(va, flags) }
+}
+
+/// # Safety
+///
+/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
+/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
+/// `VmObject` lock, and `this` is a user or guest-physical aspace.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_soft_fault_in_range(
+    this: &VmAspace,
+    va: usize,
+    flags: u32,
+    len: usize,
+) -> Result<(), Status> {
+    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
+    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
+    // user or guest-physical aspace.
+    unsafe { this.soft_fault_in_range(va, flags, len) }
+}
+
+/// # Safety
+///
+/// The arch aspace of `this` is initialized and `this` is not unified.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_accessed_fault(
+    this: &VmAspace,
+    va: usize,
+) -> Result<(), Status> {
+    // SAFETY: The arch aspace of `this` is initialized and `this` is not unified.
+    unsafe { this.accessed_fault(va) }
+}
+
+/// # Safety
+///
+/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
+/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
+/// `VmObject` lock, and `this` is a user or guest-physical aspace.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_page_fault(
+    this: &VmAspace,
+    va: usize,
+    flags: u32,
+) -> Result<(), Status> {
+    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
+    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
+    // user or guest-physical aspace.
+    unsafe { this.page_fault(va, flags) }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_find_region(
     this: &VmAspace,
@@ -1220,18 +1498,6 @@ extern "C" fn rust_vm_aspace_vdso_code_address(this: &VmAspace) -> usize {
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_is_high_memory_priority(this: &VmAspace) -> bool {
     this.is_high_memory_priority()
-}
-
-/// # Safety
-///
-/// The aspace lock is held by the calling thread during the call and while the returned pointer is
-/// used.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_last_fault_ptr_locked(this: &VmAspace) -> *mut *mut VmMapping {
-    // SAFETY: The aspace lock is held by the calling thread.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held.
-    unsafe { this.state().last_fault.as_mut_ptr(&mut token) }
 }
 
 /// # Safety
@@ -1256,22 +1522,6 @@ extern "C" fn rust_vm_aspace_is_guest_physical(this: &VmAspace) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_assert_canary(this: &VmAspace) {
     this.canary().assert();
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_type(this: &VmAspace) -> Type {
-    this.state().type_
-}
-
-/// # Safety
-///
-/// The aspace lock is held by the calling thread.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_aspace_destroyed_locked(this: &VmAspace) -> bool {
-    // SAFETY: The aspace lock is held by the calling thread.
-    let token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held.
-    *unsafe { this.state().aspace_destroyed.get(&token) }
 }
 
 /// # Safety

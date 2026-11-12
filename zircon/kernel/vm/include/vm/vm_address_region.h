@@ -774,11 +774,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   const char* name() const;
   bool has_parent() const;
 
-  // Recursively traverses the regions for a given virtual address and returns a raw pointer to a
-  // mapping if one is found. The returned pointer is only valid as long as the aspace lock remains
-  // held.
-  VmMapping* FindMappingLocked(vaddr_t va) TA_REQ(lock());
-
   // Apply a memory priority to this VMAR and all of its subregions.
   zx_status_t SetMemoryPriority(MemoryPriority priority);
 
@@ -919,7 +914,6 @@ zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, 
 VmAddressRegion* rust_vm_address_region_kernel_root_init(VmAspace* kernel_aspace);
 VmAddressRegionOrMapping* rust_vm_address_region_find_region(const VmAddressRegion* vmar,
                                                              vaddr_t addr);
-VmMapping* rust_vm_address_region_find_mapping_locked(const VmAddressRegion* vmar, vaddr_t va);
 void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
                                                   VmObject::AttributionCounts* out_counts);
 zx_status_t rust_vm_address_region_set_memory_priority(
@@ -982,30 +976,8 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_EXCL(lock());
 
-  // Page fault in an address within the mapping. The requested address must be paged aligned. If
-  // |additional_pages| is non-zero, then up to that many additional pages may be resolved using the
-  // same |pf_flags|. It is not an error for the |additional_pages| to span beyond the mapping or
-  // underlying VMO, although the range will get truncated internally. As such only the page
-  // containing va is required to be resolved, and this method may return ZX_OK if any number,
-  // including zero, of the additional pages are resolved.
-  // |object| is required to be this mapping's object, with the requirement that if the aspace
-  // lock() is not held over the call to this function, then the caller is required to ensure that
-  // |object| will remain alive for the duration of the call.
-  // As the |additional_pages| are resolved with the same |pf_flags| they may trigger copy-on-write
-  // or other allocations in the underlying VMO.
-  // If this returns ZX_ERR_SHOULD_WAIT, then the caller should wait on |page_request|
-  // and try again. In addition to a status this returns how many pages got mapped in.
-  // This may return ZX_ERR_UNAVAILABLE if the aspace lock() is not held and means that the mapping
-  // was destroyed before the page fault could be handled.
-  // If ZX_OK is returned then the number of pages mapped in is guaranteed to be >0.
-  // If |additional_pages| was non-zero, then the maximum number of pages that will be mapped is
-  // |additional_pages + 1|. Otherwise the maximum number of pages that will be mapped is
-  // kPageFaultMaxOptimisticPages.
-  ktl::pair<zx_status_t, uint32_t> PageFault(vaddr_t va, uint pf_flags, size_t additional_pages,
-                                             VmObject* object, MultiPageRequest* page_request);
-
-  // Convenience wrapper around PageFault that can be called with the aspace lock held and will
-  // never return ZX_ERR_UNAVAILABLE.
+  // Convenience wrapper around `VmMapping::page_fault` that can be called with the aspace lock
+  // held and will never return ZX_ERR_UNAVAILABLE.
   ktl::pair<zx_status_t, uint32_t> PageFaultLocked(vaddr_t va, uint pf_flags,
                                                    size_t additional_pages,
                                                    MultiPageRequest* page_request) TA_REQ(lock());
@@ -1144,9 +1116,6 @@ void rust_vm_mapping_set_mem_priority_locked(VmMapping* mapping,
                                              VmAddressRegion::MemoryPriority priority);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
                                       bool ignore_existing);
-zx_status_t rust_vm_mapping_page_fault(VmMapping* mapping, vaddr_t va, uint pf_flags,
-                                       size_t additional_pages, VmObject* object,
-                                       MultiPageRequest* page_request, uint32_t* out_mapped);
 zx_status_t rust_vm_mapping_page_fault_locked(VmMapping* mapping, vaddr_t va, uint pf_flags,
                                               size_t additional_pages,
                                               MultiPageRequest* page_request, uint32_t* out_mapped);
@@ -1171,15 +1140,6 @@ inline const fbl::RefPtr<VmObject>& VmMapping::object_locked() const {
 inline uint64_t VmMapping::object_offset() const { return rust_vm_mapping_object_offset(this); }
 inline arch_mmu_flags_t VmMapping::arch_mmu_flags_locked(vaddr_t offset) const {
   return rust_vm_mapping_arch_mmu_flags_locked(this, offset);
-}
-inline ktl::pair<zx_status_t, uint32_t> VmMapping::PageFault(vaddr_t va, uint pf_flags,
-                                                             size_t additional_pages,
-                                                             VmObject* object,
-                                                             MultiPageRequest* page_request) {
-  __UNINITIALIZED uint32_t mapped;
-  zx_status_t status = rust_vm_mapping_page_fault(this, va, pf_flags, additional_pages, object,
-                                                  page_request, &mapped);
-  return {status, mapped};
 }
 inline ktl::pair<zx_status_t, uint32_t> VmMapping::PageFaultLocked(vaddr_t va, uint pf_flags,
                                                                    size_t additional_pages,
