@@ -26,7 +26,7 @@ use super::x86::{
     get_gs, read_fsbase, read_msr, set_ds, set_es, set_fs, set_gs, write_fsbase, write_msr,
     x86_ras_fill, x86_read_gs_offset64, x86_write_gs_offset32, x86_write_gs_offset64,
 };
-use super::{GeneralRegsSource, feature};
+use super::{GeneralRegsSource, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, feature};
 #[cfg(sanitize = "safestack")]
 use crate::kernel::thread::get_unsafe_stack_top;
 use crate::kernel::thread::{
@@ -34,6 +34,17 @@ use crate::kernel::thread::{
     is_user_state_saved_locked,
 };
 use x86_registers_bindings::arch_thread;
+
+/// Bit 63 of `page_fault_resume` indicates whether a data fault should first handle the fault, or
+/// immediately return the resume location. The 63rd bit is selected as this bit is invariant over
+/// all kernel addresses.
+pub(super) const X86_PFR_RUN_FAULT_HANDLER_BIT: u64 = 63;
+
+// Check that the fault handler bit would always be 1 for a kernel address.
+zr::static_assert!(
+    ((KERNEL_ASPACE_BASE as u64 >> X86_PFR_RUN_FAULT_HANDLER_BIT) & 1) == 1
+        && ((KERNEL_ASPACE_SIZE - 1) & KERNEL_ASPACE_BASE) == 0
+);
 
 /// Register state layout used by `x86_64_context_switch` in `asm.S`.
 #[repr(C)]

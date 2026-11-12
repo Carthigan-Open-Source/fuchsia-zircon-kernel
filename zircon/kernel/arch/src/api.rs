@@ -17,7 +17,7 @@ pub type ArchEarlyInitFn = unsafe fn();
 pub type ArchPrevmInitFn = unsafe fn();
 pub type ArchInitFn = unsafe fn();
 pub type ArchLateInitPercpuFn = unsafe fn();
-pub type ArchEnterIdleStateFn = extern "C" fn();
+pub type ArchEnterIdleStateFn = unsafe extern "C" fn();
 
 pub type ArchPrepareUspaceFn<Iframe> = unsafe extern "C" fn(&UserEntryState, *mut Iframe);
 pub type ArchEnterUspaceFn<Iframe> = unsafe extern "C" fn(*const Iframe) -> !;
@@ -58,9 +58,6 @@ macro_rules! assert_arch_signatures {
             let _: ArchPrevmInitFn = $arch::arch_prevm_init;
             let _: ArchInitFn = $arch::arch_init;
             let _: ArchLateInitPercpuFn = $arch::arch_late_init_percpu;
-            // TODO(https://fxbug.dev/540178114): Enable on x86_64 once arch/x86/mp.cc is ported to
-            // Rust.
-            #[cfg(not(target_arch = "x86_64"))]
             let _: ArchEnterIdleStateFn = $arch::arch_enter_idle_state;
             let _: ArchPrepareUspaceFn<$arch::Iframe> = $arch::arch_prepare_uspace;
             let _: ArchEnterUspaceFn<$arch::Iframe> = $arch::arch_enter_uspace;

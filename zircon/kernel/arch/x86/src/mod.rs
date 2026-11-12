@@ -57,6 +57,8 @@ pub mod system_topology;
 pub mod thread;
 mod thread_ffi;
 mod timer_freq;
+mod user_copy;
+mod user_copy_ffi;
 pub mod vm;
 pub mod x86;
 
@@ -77,6 +79,10 @@ pub use thread_ffi::{
     arch_dump_thread, arch_reset_suspended_general_regs, arch_restore_user_state,
     arch_save_user_state, arch_set_suspended_general_regs, arch_thread_construct_first,
     arch_thread_get_blocked_fp, arch_thread_initialize,
+};
+pub use user_copy::{
+    arch_copy_from_user, arch_copy_from_user_capture_faults, arch_copy_to_user,
+    arch_copy_to_user_capture_faults,
 };
 
 #[cfg(ktest)]

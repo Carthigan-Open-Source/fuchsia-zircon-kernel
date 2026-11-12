@@ -193,11 +193,15 @@ pub unsafe fn enter_idle_state() {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        super::arm64::arch_enter_idle_state()
+        // SAFETY: Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled
+        // invariants.
+        unsafe { super::arm64::arch_enter_idle_state() }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        super::riscv64::arch_enter_idle_state()
+        // SAFETY: Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled
+        // invariants.
+        unsafe { super::riscv64::arch_enter_idle_state() }
     }
 }
 

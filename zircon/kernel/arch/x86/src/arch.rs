@@ -552,7 +552,6 @@ pub mod console {
         CMD_AVAIL_NORMAL
     );
 }
-
 pub use super::mp::{
     enter_idle_state as arch_enter_idle_state, flush_state_and_halt as arch_flush_state_and_halt,
 };

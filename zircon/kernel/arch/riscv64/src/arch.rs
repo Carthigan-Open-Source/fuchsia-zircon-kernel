@@ -323,8 +323,12 @@ pub unsafe fn arch_late_init_percpu() {
 }
 
 /// Places the CPU in a low-power idle state waiting for an interrupt.
+///
+/// # Safety
+///
+/// Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled invariants.
 #[unsafe(no_mangle)]
-pub extern "C" fn arch_enter_idle_state() {
+pub unsafe extern "C" fn arch_enter_idle_state() {
     // SAFETY: WFI puts the CPU in low power wait-for-interrupt state.
     // Omit `nomem` so this serves as a compiler barrier against memory reordering across idle.
     unsafe {

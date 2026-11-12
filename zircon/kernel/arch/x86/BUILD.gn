@@ -428,6 +428,22 @@ kernel_bindgen_crate("x86-registers-bindings") {
   notice_year = 2026
 }
 
+kernel_bindgen_crate("x86-user-copy-bindings") {
+  visibility = [ ":*" ]
+  headers = [ "include/arch/x86/user_copy_ffi.h" ]
+  cpp = true
+  non_rust_deps = [ ":headers" ]
+  raw_lines = [ "#![no_std]" ]
+  expect_lints = [ "non_camel_case_types" ]
+  type_allowlist = [ "X64CopyToFromUserRet" ]
+  std_derives = [
+    "default",
+    "eq",
+    "partialeq",
+  ]
+  notice_year = 2026
+}
+
 kernel_rust_mod("arch-x86-rs") {
   output_name = "arch_x86"
   source_root = "src/mod.rs"
@@ -482,6 +498,8 @@ kernel_rust_mod("arch-x86-rs") {
     "src/thread.rs",
     "src/thread_ffi.rs",
     "src/timer_freq.rs",
+    "src/user_copy.rs",
+    "src/user_copy_ffi.rs",
     "src/vm.rs",
     "src/x86.rs",
   ]
@@ -492,6 +510,7 @@ kernel_rust_mod("arch-x86-rs") {
     ":x86-feature-bindings",
     ":x86-idle-states-bindings",
     ":x86-registers-bindings",
+    ":x86-user-copy-bindings",
     "hypervisor:hypervisor-rs",
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",

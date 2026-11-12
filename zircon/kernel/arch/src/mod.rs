@@ -51,7 +51,6 @@ assert_arch_signatures!(arm64);
 
 #[cfg(target_arch = "riscv64")]
 assert_arch_signatures!(riscv64);
-
 #[cfg(target_arch = "x86_64")]
 assert_arch_signatures!(x86);
 
@@ -79,36 +78,6 @@ unsafe extern "C" {
     fn cpp_with_frame_pointers() -> bool;
     #[cfg(target_arch = "x86_64")]
     fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    fn cpp_arch_copy_from_user(
-        dst: *mut core::ffi::c_void,
-        src: *const core::ffi::c_void,
-        len: usize,
-    ) -> i32;
-    fn cpp_arch_copy_to_user(
-        dst: *mut core::ffi::c_void,
-        src: *const core::ffi::c_void,
-        len: usize,
-    ) -> i32;
-    fn cpp_arch_copy_from_user_capture_faults(
-        dst: *mut core::ffi::c_void,
-        src: *const core::ffi::c_void,
-        len: usize,
-        context: CopyContext,
-        fault_va: *mut usize,
-        fault_flags: *mut u32,
-    ) -> i32;
-    fn cpp_arch_copy_to_user_capture_faults(
-        dst: *mut core::ffi::c_void,
-        src: *const core::ffi::c_void,
-        len: usize,
-        context: CopyContext,
-        fault_va: *mut usize,
-        fault_flags: *mut u32,
-    ) -> i32;
 }
 
 /// Sets the architecture-specific restricted mode flag on the current CPU.
@@ -261,9 +230,15 @@ pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
 
 /// Copies `len` bytes from user memory at `src` into kernel memory at `dst`.
 ///
+/// # Panics
+///
+/// Panics if any `lockdep`-tracked locks are held.
+///
 /// # Safety
-/// Caller must ensure `dst` points to at least `len` bytes of valid memory
-/// and `src` is a user pointer.
+///
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, blocking is
+/// allowed, no spinlocks are held, and `dst` is valid for writes of `len` bytes in kernel memory
+/// without concurrent conflicting accesses.
 #[inline(always)]
 pub unsafe fn arch_copy_from_user(
     dst: *mut core::ffi::c_void,
@@ -277,21 +252,27 @@ pub unsafe fn arch_copy_from_user(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
+        // SAFETY: Caller upholds the `arch_copy_from_user` safety preconditions.
         unsafe { riscv64::arch_copy_from_user(dst, src, len) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
-        Status::ok(unsafe { cpp_arch_copy_from_user(dst, src, len) })
+        // SAFETY: Caller upholds the `arch_copy_from_user` safety preconditions.
+        unsafe { x86::arch_copy_from_user(dst, src, len) }
     }
 }
 
 /// Copies `len` bytes from kernel memory at `src` into user memory at `dst`.
 ///
+/// # Panics
+///
+/// Panics if any `lockdep`-tracked locks are held.
+///
 /// # Safety
-/// Caller must ensure `src` points to at least `len` bytes of valid memory
-/// and `dst` is a user pointer.
+///
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, blocking is
+/// allowed, no spinlocks are held, and `src` is valid for reads of `len` initialized bytes in
+/// kernel memory without concurrent conflicting mutations.
 #[inline(always)]
 pub unsafe fn arch_copy_to_user(
     dst: *mut core::ffi::c_void,
@@ -305,13 +286,13 @@ pub unsafe fn arch_copy_to_user(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
+        // SAFETY: Caller upholds the `arch_copy_to_user` safety preconditions.
         unsafe { riscv64::arch_copy_to_user(dst, src, len) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
-        Status::ok(unsafe { cpp_arch_copy_to_user(dst, src, len) })
+        // SAFETY: Caller upholds the `arch_copy_to_user` safety preconditions.
+        unsafe { x86::arch_copy_to_user(dst, src, len) }
     }
 }
 
@@ -330,27 +311,9 @@ pub struct UserCopyCaptureFaultsError {
 }
 
 impl From<Status> for UserCopyCaptureFaultsError {
+    #[inline(always)]
     fn from(status: Status) -> Self {
         Self { status, fault_info: None }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn capture_faults_result(
-    status: i32,
-    fault_va: usize,
-    fault_flags: u32,
-) -> Result<(), UserCopyCaptureFaultsError> {
-    if let Err(status) = Status::ok(status) {
-        let fault_info = if fault_va != 0 || fault_flags != 0 {
-            Some(FaultInfo { pf_va: fault_va, pf_flags: fault_flags })
-        } else {
-            None
-        };
-        Err(UserCopyCaptureFaultsError { status, fault_info })
-    } else {
-        Ok(())
     }
 }
 
@@ -378,8 +341,10 @@ pub enum CopyContext {
 /// faults.
 ///
 /// # Safety
-/// Caller must ensure `dst` points to at least `len` bytes of valid memory, `src` is a user
-/// pointer, and `context` is not [`CopyContext::BlockingAllowed`] while holding a spinlock.
+///
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, `dst`
+/// is valid for writes of `len` bytes in kernel memory without concurrent conflicting
+/// accesses, and `context` is not [`CopyContext::BlockingAllowed`] while holding a spinlock.
 #[inline(always)]
 pub unsafe fn arch_copy_from_user_capture_faults(
     dst: *mut core::ffi::c_void,
@@ -394,26 +359,13 @@ pub unsafe fn arch_copy_from_user_capture_faults(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        let _ = context;
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
-        unsafe { riscv64::arch_copy_from_user_capture_faults(dst, src, len) }
+        // SAFETY: Caller upholds the `arch_copy_from_user_capture_faults` safety preconditions.
+        unsafe { riscv64::arch_copy_from_user_capture_faults(dst, src, len, context) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut fault_va = 0usize;
-        let mut fault_flags = 0u32;
-        // SAFETY: Foreign function call with valid pointer arguments.
-        let status = unsafe {
-            cpp_arch_copy_from_user_capture_faults(
-                dst,
-                src,
-                len,
-                context,
-                &raw mut fault_va,
-                &raw mut fault_flags,
-            )
-        };
-        capture_faults_result(status, fault_va, fault_flags)
+        // SAFETY: Caller upholds the `arch_copy_from_user_capture_faults` safety preconditions.
+        unsafe { x86::arch_copy_from_user_capture_faults(dst, src, len, context) }
     }
 }
 
@@ -421,8 +373,11 @@ pub unsafe fn arch_copy_from_user_capture_faults(
 /// faults.
 ///
 /// # Safety
-/// Caller must ensure `src` points to at least `len` bytes of valid memory, `dst` is a user
-/// pointer, and `context` is not [`CopyContext::BlockingAllowed`] while holding a spinlock.
+///
+/// Caller must ensure that the current CPU per-CPU and thread context are initialized, `src`
+/// is valid for reads of `len` initialized bytes in kernel memory without concurrent
+/// conflicting mutations, and `context` is not [`CopyContext::BlockingAllowed`] while holding a
+/// spinlock.
 #[inline(always)]
 pub unsafe fn arch_copy_to_user_capture_faults(
     dst: *mut core::ffi::c_void,
@@ -437,26 +392,13 @@ pub unsafe fn arch_copy_to_user_capture_faults(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        let _ = context;
-        // SAFETY: Caller guarantees valid pointers and safety invariants.
-        unsafe { riscv64::arch_copy_to_user_capture_faults(dst, src, len) }
+        // SAFETY: Caller upholds the `arch_copy_to_user_capture_faults` safety preconditions.
+        unsafe { riscv64::arch_copy_to_user_capture_faults(dst, src, len, context) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut fault_va = 0usize;
-        let mut fault_flags = 0u32;
-        // SAFETY: Foreign function call with valid pointer arguments.
-        let status = unsafe {
-            cpp_arch_copy_to_user_capture_faults(
-                dst,
-                src,
-                len,
-                context,
-                &raw mut fault_va,
-                &raw mut fault_flags,
-            )
-        };
-        capture_faults_result(status, fault_va, fault_flags)
+        // SAFETY: Caller upholds the `arch_copy_to_user_capture_faults` safety preconditions.
+        unsafe { x86::arch_copy_to_user_capture_faults(dst, src, len, context) }
     }
 }
 
