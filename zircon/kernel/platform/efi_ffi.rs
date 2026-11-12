@@ -9,8 +9,6 @@ use memalloc::Range;
 unsafe extern "C" {
     pub(super) fn cpp_phys_handoff_memory(count: &mut usize) -> *const Range;
     pub(super) fn cpp_phys_handoff_efi_memory_attributes(size: &mut usize) -> *const u8;
-    #[link_name = "IsEfiExpected"]
-    pub(super) fn is_efi_expected() -> bool;
 }
 
 /// FFI entry point for [`super::efi_bootbyte::efi_bootbyte_set_reason`].

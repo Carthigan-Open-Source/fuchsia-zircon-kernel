@@ -381,10 +381,7 @@ pub unsafe extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(),
     unsafe { crate::arch_rs::x86::mp::mp_cpu_unplug(cpu_id) }
 }
 
-/// Global C-string pointer wrapper for SMBIOS strings shared with C++ (`extern const char*`).
-///
-/// `#[repr(transparent)]` over [`zr::AtomicConstPtr<c_char>`] has the exact ABI layout of a C
-/// `const char*` global variable while satisfying Rust `Sync` requirements without `static mut`.
+/// Global C-string pointer wrapper for SMBIOS strings.
 #[repr(transparent)]
 struct GlobalCStr(zr::AtomicConstPtr<c_char>);
 
@@ -412,17 +409,38 @@ impl GlobalCStr {
 /// in the case where these aren't matchable or the table isn't walk-able, `"<null>"` if the table
 /// specifies there isn't a value provided, or `"<missing string>"` if the table specifies a string
 /// index that doesn't match the string table.
-#[unsafe(export_name = "manufacturer")]
 static MANUFACTURER: GlobalCStr = GlobalCStr::new(c"unknown");
 
 /// System product name pointer specified in the SMBIOS table (see [`MANUFACTURER`]).
-#[unsafe(export_name = "product")]
 static PRODUCT: GlobalCStr = GlobalCStr::new(c"unknown");
 
 /// Manufacturer information, fetched from SMBIOS during system startup.
 #[inline]
 pub fn manufacturer() -> &'static CStr {
     MANUFACTURER.as_c_str()
+}
+
+/// Returns true if `needle` is a substring of `haystack`.
+fn cstr_contains(haystack: &CStr, needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.to_bytes().windows(needle.len()).any(|window| window == needle)
+}
+
+/// Returns true if `manufacturer` and `product` identify a platform expected to have functioning
+/// EFI support.
+fn is_efi_expected_for(manufacturer: &CStr, product: &CStr) -> bool {
+    // All Intel NUCs are expected to have functioning EFI support.
+    cstr_contains(manufacturer, b"Intel") && cstr_contains(product, b"NUC")
+}
+
+/// Return true if the platform/manufacturer provided by SMBIOS is expected to have functioning
+/// EFI support.
+///
+/// Return false if no EFI is expected or unknown.
+///
+/// While most x86_64 platforms _will_ have EFI support, some platforms (in particular, QEMU and
+/// Chromebooks) don't have EFI support, and this is fine.
+pub fn platform_is_efi_expected() -> bool {
+    is_efi_expected_for(MANUFACTURER.as_c_str(), PRODUCT.as_c_str())
 }
 
 /// Updates `manufacturer` and `product` if `hdr` describes an SMBIOS v2.0+ System Information
@@ -568,5 +586,16 @@ mod tests {
         );
         assert_eq!(mfr.as_c_str(), c"Google");
         assert_eq!(prod.as_c_str(), c"PC");
+    }
+
+    /// Verifies `is_efi_expected_for` matches Intel NUC SMBIOS manufacturer and product strings.
+    #[test]
+    fn test_is_efi_expected_for() {
+        assert!(is_efi_expected_for(c"Intel(R) Client Systems", c"NUC11TNHi5"));
+        assert!(is_efi_expected_for(c"Intel Corporation", c"NUC7i5DNHE"));
+        assert!(!is_efi_expected_for(c"QEMU", c"Standard PC (Q35 + ICH9, 2009)"));
+        assert!(!is_efi_expected_for(c"Intel Corporation", c"Other"));
+        assert!(!is_efi_expected_for(c"Other", c"NUC"));
+        assert!(!is_efi_expected_for(c"unknown", c"unknown"));
     }
 }

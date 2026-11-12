@@ -118,6 +118,11 @@ static CONTROL_REGION: LazyInit<ControlRegion, NoCheck> = LazyInit::uninit();
 /// that `allocate_persistent_ram` carves out for it.
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 
+/// Whether EFI services are expected on this platform.
+pub fn platform_is_efi_expected() -> bool {
+    false
+}
+
 /// Returns [`CONTROL_REGION`].
 ///
 /// # Safety

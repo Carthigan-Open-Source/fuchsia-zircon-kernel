@@ -101,8 +101,7 @@ static HALTED: AtomicBool = AtomicBool::new(false);
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 
 /// Whether EFI services are expected on this platform.
-#[unsafe(export_name = "IsEfiExpected")]
-pub extern "C" fn is_efi_expected() -> bool {
+pub fn platform_is_efi_expected() -> bool {
     false
 }
 
