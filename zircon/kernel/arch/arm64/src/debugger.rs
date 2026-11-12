@@ -6,9 +6,8 @@
 
 //! Debugger access to the saved user registers, single step and hardware debug state of a thread.
 //!
-//! The thread accessors take `thread` as the `Thread*` that `<arch/debugger.h>` declares, and
-//! require of their callers what it does: the thread is in an exception or is suspended, and stays
-//! so.
+//! The thread accessors take `thread` as `*mut Thread` and require of their callers that the
+//! thread is in an exception or is suspended, and stays so.
 
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};

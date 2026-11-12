@@ -206,15 +206,21 @@ pub fn save_restricted_iframe_state(state: &mut zx_restricted_state_t, frame: &I
 /// Reads the current thread's general registers via `arch_get_general_regs` and stores them in
 /// `state`.
 ///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling thread (`current_get()`) is a live user `Thread` stopped in an exception with
+///   saved user state (and any non-null `suspended_general_regs` frame valid, writable, and
+///   unaliased for the duration of the call), making none of its lock-free `arch_thread` writes
+///   during the call.
+/// - No chain lock transaction is active on the calling CPU.
+///
 /// [arm/sysreg]: TPIDR_EL0
-pub fn save_restricted_exception_state(state: &mut zx_restricted_state_t) {
+pub unsafe fn save_restricted_exception_state(state: &mut zx_restricted_state_t) {
     let mut regs = zx_thread_state_general_regs_t::default();
-    // SAFETY: `regs` is a local. `current_get()` is the calling thread, so it is live and makes
-    // none of its lock-free `arch_thread` writes during the call. This runs only from the
-    // `kRestrictedModeVectoredException` case of `ExceptionHandlerIterator::Next`, inside the
-    // `ScopedThreadExceptionContext` that `dispatch_user_exception` sets up. That context saved
-    // this thread's user state, and its constructor took and released the thread lock, so no chain
-    // lock transaction is active.
+    // SAFETY: Caller guarantees `current_get()` is a live `Thread` stopped in an exception with
+    // saved user state, making none of its lock-free `arch_thread` writes during the call, with no
+    // active chain lock transaction, and `regs` is a stack local disjoint from the thread's state.
     let status = unsafe { arch_get_general_regs(current_get(), &mut regs) };
     debug_assert_eq!(status, Ok(()));
 
@@ -243,8 +249,17 @@ pub fn save_restricted_exception_state(state: &mut zx_restricted_state_t) {
 /// Sets up the normal mode general registers with `context` and `reason` in `r[0]` and `r[1]`,
 /// restores `TPIDR_EL0` and `TPIDRRO_EL0`, and points the program counter `pc` to `vector_table`.
 ///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling thread (`current_get()`) is a live user `Thread` stopped in an exception with
+///   saved user state (and any non-null `suspended_general_regs` frame valid, writable, and
+///   unaliased for the duration of the call), making none of its lock-free `arch_thread` writes
+///   during the call.
+/// - No chain lock transaction is active on the calling CPU.
+///
 /// [arm/sysreg]: TPIDR_EL0 / TPIDRRO_EL0
-pub fn redirect_restricted_exception_to_normal(
+pub unsafe fn redirect_restricted_exception_to_normal(
     arch_state: &ArchSavedNormalState,
     vector_table: usize,
     context: usize,
@@ -258,7 +273,8 @@ pub fn redirect_restricted_exception_to_normal(
     // Set the PC such that we return to the vector_table after entering normal mode.
     regs.pc = vector_table as u64;
 
-    // SAFETY: As for `save_restricted_exception_state`; `regs` is a local.
+    // SAFETY: Caller upholds the same preconditions as `save_restricted_exception_state`, and
+    // `regs` is a stack local disjoint from the thread's state.
     let status = unsafe { arch_set_general_regs(current_get(), &regs) };
     debug_assert_eq!(status, Ok(()));
 

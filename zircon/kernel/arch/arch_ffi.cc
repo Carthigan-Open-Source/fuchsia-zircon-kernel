@@ -10,7 +10,6 @@
 #include <zircon/types.h>
 
 #include <arch/arch_ops.h>
-#include <arch/debugger.h>
 #include <arch/exception.h>
 #include <arch/interrupt.h>
 #include <arch/ops.h>

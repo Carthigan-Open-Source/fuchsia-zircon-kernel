@@ -414,45 +414,6 @@ void x86_write_debug_status(uint64_t dr6);
 /* Read from the CPU registers into |debug_state|. */
 void x86_read_hw_debug_regs(x86_debug_state_t* debug_state);
 
-// TODO(https://fxbug.dev/540178114): Remove once debugger.cc is ported to Rust in a
-// subsequent CL.
-/* Returns the address within the given xsave area of the requested state component. The state
- * component indexes formats are described in section 13.4 of the Intel Software Developer's manual.
- * Use the X86_XSAVE_STATE_INDEX_* macros above for the component indices.
- *
- * The given register state must have previously been filled with the variant of XSAVE that the
- * system is using. Since the save area can be compressed, the offset of each component can vary
- * depending on the contents.
- *
- * The components 0 and 1 are special and refer to the legacy area. In both cases a pointer to the
- * x86_xsave_legacy_area will be returned. Note that "mark_present=true" will only affect the
- * requested component, so if you're writing to both x87 and SSE states, make two separate calls
- * even though the returned pointer will be the same.
- *
- * Some parts of the xsave area are can be marked as unused to optimize. If you plan on
- * writing to the area, set mark_present = true which will ensure that the corresponding area is
- * marked used. Without this, the registers might not be restored when the thread is resumed. This
- * is not currently supported for components >= 2. This means that to set AVX registers, for
- * example, AVX needed to have been previously used by the thread in question. This capability can
- * be added in the future if required.
- *
- * The size of the component will be placed in *size.
- *
- * This function will return null and fill 0 into *size if the component is not present. */
-void* x86_get_extended_register_state_component(void* register_state, uint32_t component,
-                                                bool mark_present, uint32_t* size);
-/* Checks whether the given state is valid to install on a running thread.
- * Will mask out reserved values on DR6 and DR7. This is for the caller convenience, considering
- * that we don't have a good mechanism to communicate back to the user what went wrong with the
- * call. */
-bool x86_validate_debug_state(x86_debug_state_t* debug_state);
-/* Write from the |debug_state| into the CPU registers.
- *
- * IMPORTANT: This function is used in the context switch, so no validation is done, just writing.
- *            In any other context (eg. setting debug values from a syscall), you *MUST* call
- *            x86_validate_debug_state first. */
-void x86_write_hw_debug_regs(const x86_debug_state_t* debug_state);
-
 __END_CDECLS
 
 #endif  // !__ASSEMBLER__

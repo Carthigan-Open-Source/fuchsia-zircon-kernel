@@ -76,3 +76,12 @@ pub const fn is_kernel_address(va: usize) -> bool {
 pub const fn is_valid_user_pc(pc: usize) -> bool {
     (pc == 0) || (is_user_accessible(pc) && is_vaddr_canonical(pc))
 }
+
+/// Returns whether the instruction pointer `ip` is canonical and in userspace
+/// (`x86_is_ip_canonical`).
+///
+/// See docs/concepts/kernel/sysret_problem.md for more information.
+#[inline]
+pub const fn is_ip_canonical(ip: usize) -> bool {
+    is_vaddr_canonical(ip) && !is_kernel_address(ip)
+}

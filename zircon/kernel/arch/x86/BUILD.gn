@@ -186,7 +186,6 @@ config("kernel") {
 source_set("x86") {
   sources = [
     "asm.S",
-    "debugger.cc",
     "exceptions.S",
     "exceptions_c.cc",
     "gdt.S",
@@ -398,6 +397,7 @@ kernel_bindgen_crate("x86-registers-bindings") {
   headers = [
     "include/arch/arch_thread.h",
     "include/arch/x86/registers.h",
+    "//zircon/system/public/zircon/syscalls/debug.h",
   ]
   cpp = true
   non_rust_deps = [
@@ -416,6 +416,9 @@ kernel_bindgen_crate("x86-registers-bindings") {
     "x86_extended_register_feature",
     "x86_xsave_legacy_area",
     "x86_xsave_area",
+    "zx_thread_state_debug_regs_t",
+    "zx_thread_state_fp_regs_t",
+    "zx_thread_state_vector_regs_t",
   ]
   type_blocklist = [ "GeneralRegsSource" ]
   std_derives = [
@@ -458,6 +461,8 @@ kernel_rust_mod("arch-x86-rs") {
     "src/cache_ffi.rs",
     "src/cpuid.rs",
     "src/crashlog.rs",
+    "src/debugger.rs",
+    "src/debugger_ffi.rs",
     "src/descriptor.rs",
     "src/descriptor_ffi.rs",
     "src/fake_msr_access.rs",
@@ -489,7 +494,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/registers.rs",
     "src/registers_ffi.rs",
     "src/restricted.rs",
-    "src/restricted_ffi.rs",
     "src/smp.rs",
     "src/smp_ffi.rs",
     "src/spinlock.rs",

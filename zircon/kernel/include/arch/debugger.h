@@ -8,38 +8,10 @@
 #define ZIRCON_KERNEL_INCLUDE_ARCH_DEBUGGER_H_
 
 #include <arch.h>
-#include <stdbool.h>
 #include <sys/types.h>
-#include <zircon/compiler.h>
-#include <zircon/syscalls/debug.h>
 #include <zircon/types.h>
 
-struct Thread;
-
 extern "C" {
-// The caller is responsible for making sure the thread is in an exception
-// or is suspended, and stays so.
-zx_status_t arch_get_general_regs(Thread* thread, zx_thread_state_general_regs_t* out);
-zx_status_t arch_set_general_regs(Thread* thread, const zx_thread_state_general_regs_t* in);
-
-zx_status_t arch_get_fp_regs(Thread* thread, zx_thread_state_fp_regs_t* out);
-zx_status_t arch_set_fp_regs(Thread* thread, const zx_thread_state_fp_regs_t* in);
-
-zx_status_t arch_get_vector_regs(Thread* thread, zx_thread_state_vector_regs_t* out);
-zx_status_t arch_set_vector_regs(Thread* thread, const zx_thread_state_vector_regs_t* in);
-
-zx_status_t arch_get_debug_regs(Thread* thread, zx_thread_state_debug_regs_t* out);
-zx_status_t arch_set_debug_regs(Thread* thread, const zx_thread_state_debug_regs_t* in);
-
-zx_status_t arch_get_single_step(Thread* thread, zx_thread_state_single_step_t* out);
-zx_status_t arch_set_single_step(Thread* thread, const zx_thread_state_single_step_t* in);
-
-#ifdef __aarch64__
-bool arch_arm64_sve_supported();
-zx_status_t arch_get_arm64_sve(Thread* thread, zx_arm64_thread_state_sve_regs_t* out);
-zx_status_t arch_set_arm64_sve(Thread* thread, const zx_arm64_thread_state_sve_regs_t* in);
-#endif
-
 vaddr_t arch_get_instruction_pointer(GeneralRegsSource source, void* gregs);
 zx_status_t arch_set_return_instruction_pointer(GeneralRegsSource source, void* gregs, vaddr_t ip);
 }

@@ -24,8 +24,6 @@ unsafe extern "C" {
 // These are implemented in C++ on x86; arm64 and riscv64 call the Rust implementations directly.
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    fn arch_get_hw_breakpoint_count() -> u8;
-    fn arch_get_hw_watchpoint_count() -> u8;
     fn arch_address_tagging_features() -> u32;
 }
 
@@ -65,9 +63,7 @@ pub fn cpu_sve_features() -> u32 {
 pub fn get_hw_breakpoint_count() -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: The declaration matches the C++ `uint8_t arch_get_hw_breakpoint_count()`,
-        // which has no preconditions.
-        unsafe { arch_get_hw_breakpoint_count() }
+        super::x86::debugger::get_hw_breakpoint_count()
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -84,9 +80,7 @@ pub fn get_hw_breakpoint_count() -> u8 {
 pub fn get_hw_watchpoint_count() -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: The declaration matches the C++ `uint8_t arch_get_hw_watchpoint_count()`,
-        // which has no preconditions.
-        unsafe { arch_get_hw_watchpoint_count() }
+        super::x86::debugger::get_hw_watchpoint_count()
     }
     #[cfg(target_arch = "aarch64")]
     {

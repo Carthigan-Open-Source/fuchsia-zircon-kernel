@@ -1020,9 +1020,11 @@ impl ThreadDispatcher {
         match state_kind {
             zx_types::ZX_THREAD_STATE_GENERAL_REGS => {
                 self.read_state_generic::<{ object_constants::kThreadStateGeneralRegsSize }, _>(
-                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `out` is
-                    // 16-byte aligned for `zx_thread_state_general_regs_t`.
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active) with its saved user register frame valid and only
+                    // accessed under its lock, and `out` is a uniquely accessed 16-byte-aligned
+                    // stack buffer disjoint from `thread`'s state.
                     |thread, out| unsafe { arch_get_general_regs(thread, out.as_mut_ptr()) },
                     buffer,
                     buffer_size,
@@ -1030,9 +1032,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_FP_REGS => {
                 self.read_state_generic::<{ object_constants::kThreadStateFpRegsSize }, _>(
-                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `out` is
-                    // 16-byte aligned for `zx_thread_state_fp_regs_t`.
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is a
+                    // live, initialized user `Thread` (created after early CPU 0 extended-register
+                    // init) kept suspended or in an exception with no chain lock transaction
+                    // active, and `out` is a uniquely accessed 16-byte-aligned stack buffer
+                    // disjoint from `thread`'s state.
                     |thread, out| unsafe { arch_get_fp_regs(thread, out.as_mut_ptr()) },
                     buffer,
                     buffer_size,
@@ -1040,9 +1044,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_VECTOR_REGS => {
                 self.read_state_generic::<{ object_constants::kThreadStateVectorRegsSize }, _>(
-                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `out` is
-                    // 16-byte aligned for `zx_thread_state_vector_regs_t`.
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is a
+                    // live, initialized user `Thread` (created after early CPU 0 extended-register
+                    // init) kept suspended or in an exception with no chain lock transaction
+                    // active, and `out` is a uniquely accessed 16-byte-aligned stack buffer
+                    // disjoint from `thread`'s state.
                     |thread, out| unsafe { arch_get_vector_regs(thread, out.as_mut_ptr()) },
                     buffer,
                     buffer_size,
@@ -1050,9 +1056,10 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_DEBUG_REGS => {
                 self.read_state_generic::<{ object_constants::kThreadStateDebugRegsSize }, _>(
-                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `out` is
-                    // 16-byte aligned for `zx_thread_state_debug_regs_t`.
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active), and `out` is a uniquely accessed 16-byte-aligned stack
+                    // buffer disjoint from `thread`'s state.
                     |thread, out| unsafe { arch_get_debug_regs(thread, out.as_mut_ptr()) },
                     buffer,
                     buffer_size,
@@ -1060,9 +1067,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_SINGLE_STEP => {
                 self.read_state_generic::<{ object_constants::kThreadStateSingleStepSize }, _>(
-                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `out` is
-                    // 16-byte aligned for `zx_thread_state_single_step_t`.
+                    // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active) with its saved user register frame valid and only
+                    // accessed under its lock, and `out` is a uniquely accessed 16-byte-aligned
+                    // stack buffer disjoint from `thread`'s state.
                     |thread, out| unsafe { arch_get_single_step(thread, out.as_mut_ptr()) },
                     buffer,
                     buffer_size,
@@ -1079,8 +1088,9 @@ impl ThreadDispatcher {
                         _,
                     >(
                         // SAFETY: `read_state_generic` holds `self.state().lock` while `thread` is
-                        // suspended or in an exception (no chain lock transaction active) and
-                        // `out` is 16-byte aligned for `zx_arm64_thread_state_sve_regs_t`.
+                        // a live user `Thread` kept suspended or in an exception (no chain lock
+                        // transaction active), and `out` is a uniquely accessed 16-byte-aligned
+                        // stack buffer disjoint from `thread`'s state.
                         |thread, out| unsafe { arch_get_arm64_sve(thread, out.as_mut_ptr()) },
                         buffer,
                         buffer_size,
@@ -1141,9 +1151,11 @@ impl ThreadDispatcher {
         match state_kind {
             zx_types::ZX_THREAD_STATE_GENERAL_REGS => {
                 self.write_state_generic::<{ object_constants::kThreadStateGeneralRegsSize }, _>(
-                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `in_` is
-                    // 16-byte aligned and initialized for `zx_thread_state_general_regs_t`.
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active) with its saved user register frame valid and only
+                    // accessed under its lock, and `in_` is an unmutated, initialized
+                    // 16-byte-aligned stack buffer disjoint from `thread`'s state.
                     |thread, in_| unsafe { arch_set_general_regs(thread, in_.as_ptr()) },
                     buffer,
                     buffer_size,
@@ -1151,9 +1163,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_FP_REGS => {
                 self.write_state_generic::<{ object_constants::kThreadStateFpRegsSize }, _>(
-                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `in_` is
-                    // 16-byte aligned and initialized for `zx_thread_state_fp_regs_t`.
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is a
+                    // live, initialized user `Thread` (created after early CPU 0 extended-register
+                    // init) kept suspended or in an exception with no chain lock transaction
+                    // active, and `in_` is an unmutated, initialized 16-byte-aligned stack buffer
+                    // disjoint from `thread`'s state.
                     |thread, in_| unsafe { arch_set_fp_regs(thread, in_.as_ptr()) },
                     buffer,
                     buffer_size,
@@ -1161,9 +1175,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_VECTOR_REGS => {
                 self.write_state_generic::<{ object_constants::kThreadStateVectorRegsSize }, _>(
-                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `in_` is
-                    // 16-byte aligned and initialized for `zx_thread_state_vector_regs_t`.
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is a
+                    // live, initialized user `Thread` (created after early CPU 0 extended-register
+                    // init) kept suspended or in an exception with no chain lock transaction
+                    // active, and `in_` is an unmutated, initialized 16-byte-aligned stack buffer
+                    // disjoint from `thread`'s state.
                     |thread, in_| unsafe { arch_set_vector_regs(thread, in_.as_ptr()) },
                     buffer,
                     buffer_size,
@@ -1171,9 +1187,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_DEBUG_REGS => {
                 self.write_state_generic::<{ object_constants::kThreadStateDebugRegsSize }, _>(
-                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `in_` is
-                    // 16-byte aligned and initialized for `zx_thread_state_debug_regs_t`.
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active) in kernel mode (CPL 0, `DR7.GD == 0`), and `in_` is an
+                    // unmutated, initialized 16-byte-aligned stack buffer disjoint from `thread`'s
+                    // state.
                     |thread, in_| unsafe { arch_set_debug_regs(thread, in_.as_ptr()) },
                     buffer,
                     buffer_size,
@@ -1181,9 +1199,11 @@ impl ThreadDispatcher {
             }
             zx_types::ZX_THREAD_STATE_SINGLE_STEP => {
                 self.write_state_generic::<{ object_constants::kThreadStateSingleStepSize }, _>(
-                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is
-                    // suspended or in an exception (no chain lock transaction active) and `in_` is
-                    // 16-byte aligned and initialized for `zx_thread_state_single_step_t`.
+                    // SAFETY: `write_state_generic` holds `self.state().lock` while `thread` is a
+                    // live user `Thread` kept suspended or in an exception (no chain lock
+                    // transaction active) with its saved user register frame valid and only
+                    // accessed under its lock, and `in_` is an unmutated, initialized
+                    // 16-byte-aligned stack buffer disjoint from `thread`'s state.
                     |thread, in_| unsafe { arch_set_single_step(thread, in_.as_ptr()) },
                     buffer,
                     buffer_size,
@@ -1200,9 +1220,9 @@ impl ThreadDispatcher {
                         _,
                     >(
                         // SAFETY: `write_state_generic` holds `self.state().lock` while `thread`
-                        // is suspended or in an exception (no chain lock transaction active) and
-                        // `in_` is 16-byte aligned and initialized for
-                        // `zx_arm64_thread_state_sve_regs_t`.
+                        // is a live user `Thread` kept suspended or in an exception (no chain lock
+                        // transaction active), and `in_` is an unmutated, initialized
+                        // 16-byte-aligned stack buffer disjoint from `thread`'s state.
                         |thread, in_| unsafe { arch_set_arm64_sve(thread, in_.as_ptr()) },
                         buffer,
                         buffer_size,

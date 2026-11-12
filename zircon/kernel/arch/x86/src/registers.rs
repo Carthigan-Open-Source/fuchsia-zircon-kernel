@@ -549,6 +549,20 @@ fn set_sse_initial_state(legacy_area: &mut X86XsaveLegacyArea) {
     legacy_area.xmm = Default::default();
 }
 
+/// Sets legacy-area `component` (0 for x87, otherwise SSE) to its initial configuration.
+///
+/// This is only needed when a thread has not used the component yet, so it is kept out of line to
+/// keep the inlined fast path of [`get_xsave_legacy_area`] small.
+#[cold]
+#[inline(never)]
+fn set_legacy_component_initial_state(legacy_area: &mut X86XsaveLegacyArea, component: u32) {
+    if component == 0 {
+        set_x87_initial_state(legacy_area);
+    } else {
+        set_sse_initial_state(legacy_area);
+    }
+}
+
 /// Figure out what forms of register saving this machine supports and
 /// select the best one.
 ///
@@ -1323,6 +1337,52 @@ pub unsafe fn xsetbv(reg: u32, val: u64) {
     }
 }
 
+/// Returns a pointer to the [`X86XsaveLegacyArea`] within the given xsave area, which holds the
+/// x87 (`component == 0`) and SSE (`component == 1`) state components. These two components are
+/// always present, so unlike [`get_extended_register_state_component`] this cannot fail.
+///
+/// If the requested component was not written because its registers were in the initial
+/// configuration, its initial values are filled in. If you plan on writing to the area, set
+/// `mark_present = true` so the component is marked used and restored when the thread resumes.
+/// `mark_present` only affects the requested component, so when writing both x87 and SSE state,
+/// make two separate calls.
+///
+/// The returned pointer is non-null, 64-byte aligned, derived from `register_state`, and points
+/// to an initialized [`X86XsaveLegacyArea`] occupying the first
+/// `size_of::<X86XsaveLegacyArea>()` bytes of `register_state`.
+///
+/// # Safety
+///
+/// The caller must ensure that `component <= 1` and that `register_state` is 64-byte aligned,
+/// valid and uniquely writable for [`X86_MAX_EXTENDED_REGISTER_SIZE`] (`1024`) bytes, and holds a
+/// valid extended register state image: one initialized by [`extended_register_init_state`] or
+/// [`extended_register_init_state_from_bv`], and optionally since updated by
+/// [`extended_register_save_state`].
+pub unsafe fn get_xsave_legacy_area(
+    register_state: *mut u8,
+    component: u32,
+    mark_present: bool,
+) -> *mut X86XsaveLegacyArea {
+    debug_assert!(component <= 1);
+    let area = register_state.cast::<XsaveArea>();
+    let state_component_bit = 1u64 << component;
+
+    // SAFETY: Caller guarantees `register_state` (`area`) is 64-byte aligned, uniquely writable
+    // for `X86_MAX_EXTENDED_REGISTER_SIZE` (`1024 >= size_of::<XsaveArea>()`) bytes, and holds a
+    // valid extended register state image, so its legacy area and header are initialized.
+    unsafe {
+        if ((*area).xstate_bv & state_component_bit) == 0 {
+            // Component not written because registers were in the initial configuration. Set it
+            // so the caller sees the correct initial values.
+            set_legacy_component_initial_state(&mut (*area).legacy, component);
+            if mark_present {
+                (*area).xstate_bv |= state_component_bit;
+            }
+        }
+        &raw mut (*area).legacy
+    }
+}
+
 /// Returns the address within the given xsave area of the requested state component. The state
 /// component indexes formats are described in section 13.4 of the Intel Software Developer's
 /// manual. Use the `X86_XSAVE_STATE_INDEX_*` constants for the component indices.
@@ -1344,13 +1404,19 @@ pub unsafe fn xsetbv(reg: u32, val: u64) {
 /// be added in the future if required.
 ///
 /// Returns `Some(*mut [u8])` containing a slice of the requested component if present,
-/// or `None` if the component is not present or invalid.
+/// or `None` if the component is not present or invalid. A returned slice is non-null, derived
+/// from `register_state`, lies within its first [`X86_MAX_EXTENDED_REGISTER_SIZE`] bytes, and is
+/// initialized. For components 0 and 1 it covers the 64-byte aligned [`X86XsaveLegacyArea`] at the
+/// start of `register_state` (see [`get_xsave_legacy_area`]).
 ///
 /// # Safety
 ///
 /// The caller must ensure that [`extended_register_init`] has completed on CPU 0, and that
 /// `register_state` is 64-byte aligned, valid and uniquely writable for
-/// [`X86_MAX_EXTENDED_REGISTER_SIZE`] (`1024`) bytes, and has an initialized [`XsaveArea`] header.
+/// [`X86_MAX_EXTENDED_REGISTER_SIZE`] (`1024`) bytes, and holds a valid extended register state
+/// image: one initialized by [`extended_register_init_state`] or
+/// [`extended_register_init_state_from_bv`], and optionally since updated by
+/// [`extended_register_save_state`].
 pub unsafe fn get_extended_register_state_component(
     register_state: *mut u8,
     component: u32,
@@ -1361,31 +1427,17 @@ pub unsafe fn get_extended_register_state_component(
         return None;
     }
 
-    let area = register_state.cast::<XsaveArea>();
-    let state_component_bit = 1u64 << component;
-
     // Components 0 and 1 are special and are always present in the legacy area.
     if component <= 1 {
-        // SAFETY: Caller guarantees `register_state` (`area`) is 64-byte aligned, uniquely writable
-        // for `X86_MAX_EXTENDED_REGISTER_SIZE` (`1024 >= size_of::<XsaveArea>()`) bytes, and has an
-        // initialized `XsaveArea` header.
-        unsafe {
-            if ((*area).xstate_bv & state_component_bit) == 0 {
-                // Component not written because registers were in the initial configuration. Set it
-                // so the caller sees the correct initial values.
-                if component == 0 {
-                    set_x87_initial_state(&mut (*area).legacy);
-                } else {
-                    set_sse_initial_state(&mut (*area).legacy);
-                }
-                if mark_present {
-                    (*area).xstate_bv |= state_component_bit;
-                }
-            }
-        }
+        // SAFETY: Caller upholds the same preconditions as `get_xsave_legacy_area`, and
+        // `component <= 1`.
+        let legacy = unsafe { get_xsave_legacy_area(register_state, component, mark_present) };
         let size = size_of::<X86XsaveLegacyArea>();
-        return Some(core::ptr::slice_from_raw_parts_mut(register_state, size));
+        return Some(core::ptr::slice_from_raw_parts_mut(legacy.cast::<u8>(), size));
     }
+
+    let area = register_state.cast::<XsaveArea>();
+    let state_component_bit = 1u64 << component;
 
     // SAFETY: `area` points to the initialized `XsaveArea` header of `register_state`.
     let xcomp_bv = unsafe { (*area).xcomp_bv };

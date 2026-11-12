@@ -94,7 +94,14 @@ impl<'a> ExceptionHandlerIterator<'a> {
     /// `false` if there are no more to try (retaining the last non-`NEXT` delivery error in
     /// `result` if sending to a valid channel failed). Do not call this function again after it
     /// returns `false`.
-    fn next(&mut self, result: &mut Result<(), Status>) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// * `self.thread` must be the current user thread, stopped inside [`with_exception_context`]
+    ///   with saved user state (and any non-null `suspended_general_regs` frame valid, writable,
+    ///   and unaliased for the duration of the call).
+    /// * No thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` may be held.
+    unsafe fn next(&mut self, result: &mut Result<(), Status>) -> bool {
         loop {
             let sent;
 
@@ -128,8 +135,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.exception.fill_report().expect("failed to fill exception report");
                     // SAFETY: `has_restricted_in_thread_handler()` verified that the current user
                     // thread is in restricted mode, `rs_ptr` is its bound `RestrictedState` with
-                    // exclusive access, and `dispatch_user_exception` installed the thread's
-                    // exception context for the duration of `exception_handler_worker`.
+                    // exclusive access, and caller guarantees the current thread is stopped inside
+                    // `with_exception_context` with saved user state and no thread lock, spinlock,
+                    // or active `ChainLockTransaction` held (`handle_exception` releases all locks
+                    // before returning).
                     unsafe {
                         crate::kernel::restricted::redirect_restricted_exception_to_normal_mode(
                             rs_ptr, &report,
@@ -195,7 +204,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
 ///
 /// # Safety
 ///
-/// `context` must point to a valid, initialized `arch_exception_context_t` for the current thread.
+/// * `thread` must be the current user thread, stopped inside [`with_exception_context`] for
+///   `context`, which must point to a valid, initialized `arch_exception_context_t` outliving this
+///   call (with any non-null `(*context).frame` valid, writable, and unaliased).
+/// * No thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` may be held.
 unsafe fn exception_handler_worker(
     exception_type: u32,
     context: *const ArchExceptionContext,
@@ -236,7 +248,10 @@ unsafe fn exception_handler_worker(
 
     let mut iter = ExceptionHandlerIterator::new(thread, exception.clone());
     let mut result: Result<(), Status> = Err(Status::NEXT);
-    while iter.next(&mut result) {
+    // SAFETY: Caller guarantees `thread` (`iter.thread`) is the current user thread stopped inside
+    // `with_exception_context` with saved user state and no thread lock, dispatcher lock, spinlock,
+    // or active `ChainLockTransaction` held (preserved across each `iter.next` iteration).
+    while unsafe { iter.next(&mut result) } {
         ltracef!("handler returned {}\n", Status::result_into_raw(result));
 
         // ZX_ERR_NEXT means the handler wants to pass it up to the next in the
@@ -364,9 +379,11 @@ pub unsafe fn dispatch_user_exception(
     // its user register state available to debuggers and exception handlers while the thread is
     // "in exception".
     // SAFETY: `thread` was obtained from `ThreadDispatcher::try_get_current()` above so the
-    // current thread is a user thread, and the caller guarantees `arch_context` (and any non-null
+    // current thread is a user thread, the caller guarantees `arch_context` (and any non-null
     // `(*arch_context).frame`) is valid for the current thread without conflicting references and
-    // that no thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` is held.
+    // that no thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` is held,
+    // and `with_exception_context` saves user state and releases the thread lock before invoking
+    // `exception_handler_worker`.
     let (result, processed) = unsafe {
         with_exception_context(arch_context, || {
             exception_handler_worker(exception_type, arch_context, &thread)

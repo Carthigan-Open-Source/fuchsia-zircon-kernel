@@ -40,9 +40,9 @@ pub type ArchEnterRestrictedFn = fn(&zx_restricted_state_t) -> !;
 pub type ArchSaveRestrictedSyscallStateFn<SyscallRegs> =
     fn(&mut zx_restricted_state_t, &SyscallRegs);
 pub type ArchSaveRestrictedIframeStateFn<Iframe> = fn(&mut zx_restricted_state_t, &Iframe);
-pub type ArchSaveRestrictedExceptionStateFn = fn(&mut zx_restricted_state_t);
+pub type ArchSaveRestrictedExceptionStateFn = unsafe fn(&mut zx_restricted_state_t);
 pub type ArchRedirectRestrictedExceptionToNormalFn<NormalState> =
-    fn(&NormalState, usize, usize, u64);
+    unsafe fn(&NormalState, usize, usize, u64);
 pub type ArchEnterFullFn<NormalState> = fn(&NormalState, usize, usize, u64) -> !;
 pub type ArchDumpFn = fn(&zx_restricted_state_t);
 

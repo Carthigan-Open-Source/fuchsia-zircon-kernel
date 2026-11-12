@@ -190,7 +190,7 @@ pub unsafe extern "C" fn x86_write_debug_status(dr6: u64) {
 /// Reads hardware debug registers into `*debug_state` (`x86_read_hw_debug_regs`).
 ///
 /// Note: `debug_state` is taken as `&mut MaybeUninit<X86DebugState>` (`#[repr(transparent)]`)
-/// because C++ callers (`debugger.cc`) pass an uninitialized `x86_debug_state_t` out-parameter.
+/// because `registers.h` declares a raw C out-pointer without requiring initialization.
 ///
 /// # Safety
 ///
@@ -225,64 +225,4 @@ pub unsafe extern "C" fn rust_x86_print_frame(file: &libc::stdio::FILE, iframe: 
     let mut writer = SharedFile(file);
     // SAFETY: Caller guarantees CPL 0 and `iframe` points to a readable `Iframe` structure.
     unsafe { registers::print_frame(iframe, &mut writer) };
-}
-
-/// Returns the address within `register_state` of the requested state `component`
-/// (`x86_get_extended_register_state_component`).
-///
-/// # Safety
-///
-/// The caller must ensure that [`registers::extended_register_init`] has completed on CPU 0, and
-/// `register_state` points to a 64-byte aligned extended register buffer of
-/// [`registers::X86_MAX_EXTENDED_REGISTER_SIZE`] (`1024`) bytes with an initialized XSAVE header.
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_get_extended_register_state_component(
-    register_state: *mut c_void,
-    component: u32,
-    mark_present: bool,
-    size: &mut u32,
-) -> *mut c_void {
-    let state_array = register_state.cast::<u8>();
-    // SAFETY: Caller guarantees `extended_register_init()` has completed and `register_state`
-    // meets safety preconditions.
-    let result = unsafe {
-        registers::get_extended_register_state_component(state_array, component, mark_present)
-    };
-    match result {
-        Some(slice) => {
-            *size = slice.len() as u32;
-            slice.cast::<c_void>()
-        }
-        None => {
-            *size = 0;
-            core::ptr::null_mut()
-        }
-    }
-}
-
-/// Validates the given debug state, masking reserved values on DR6 and DR7
-/// (`x86_validate_debug_state`).
-///
-/// # Safety
-///
-/// `debug_state` must point to a valid, mutable `x86_debug_state_t`.
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_validate_debug_state(debug_state: &mut X86DebugState) -> bool {
-    registers::validate_debug_state(debug_state)
-}
-
-/// Writes `debug_state` into the CPU debug registers (`x86_write_hw_debug_regs`).
-///
-/// # Safety
-///
-/// The caller must ensure that CPL is 0, `DR7.GD == 0`, and `debug_state` was previously validated
-/// by [`registers::validate_debug_state`] (or saved directly from hardware via
-/// [`registers::read_hw_debug_regs`]).
-// SAFETY: Unique symbol name and C ABI signature matches registers.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_write_hw_debug_regs(debug_state: &X86DebugState) {
-    // SAFETY: Caller guarantees CPL 0, `DR7.GD == 0`, and `debug_state` is pre-validated.
-    unsafe { registers::write_hw_debug_regs(debug_state) };
 }

@@ -233,8 +233,9 @@ pub unsafe fn thread_current_set_restricted_state(state: Option<Box<RestrictedSt
 ///   (`rs_ptr.as_ref().in_restricted()`), and `rs_ptr` must point to the calling thread's bound
 ///   [`RestrictedState`] with exclusive access (no live references to it).
 /// * The calling thread must have an installed exception context
-///   ([`crate::kernel::thread::with_exception_context`]) with valid `suspended_general_regs` for
-///   the synchronous restricted-mode exception frame.
+///   ([`crate::kernel::thread::with_exception_context`]) with saved user state (and any non-null
+///   `suspended_general_regs` frame valid, writable, and unaliased for the duration of the call).
+/// * No thread lock, spinlock, or active `ChainLockTransaction` may be held on the calling CPU.
 pub unsafe fn redirect_restricted_exception_to_normal_mode(
     mut rs_ptr: NonNull<RestrictedState>,
     report: &zx_exception_report_t,
@@ -251,7 +252,9 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
 
         ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => zx_types::ZX_RESTRICTED_REASON_EXCEPTION);
 
-        crate::arch_rs::save_restricted_exception_state(state);
+        // SAFETY: Caller guarantees the current user thread is stopped inside
+        // `with_exception_context` with saved user state and no active chain lock transaction.
+        unsafe { crate::arch_rs::save_restricted_exception_state(state) };
 
         rs.set_in_restricted(false);
         crate::arch_rs::set_restricted_flag(false);
@@ -294,12 +297,16 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
     // SAFETY: `rs_ptr` is the current thread's bound `RestrictedState` and any user copy (and
     // potential page fault) has completed.
     let rs = unsafe { rs_ptr.as_ref() };
-    crate::arch_rs::redirect_restricted_exception_to_normal(
-        rs.arch_normal_state(),
-        rs.vector_ptr(),
-        rs.context(),
-        reason,
-    );
+    // SAFETY: Caller guarantees the current user thread stays stopped in a synchronous exception
+    // with saved user state, and no chain lock transaction is active on this CPU.
+    unsafe {
+        crate::arch_rs::redirect_restricted_exception_to_normal(
+            rs.arch_normal_state(),
+            rs.vector_ptr(),
+            rs.context(),
+            reason,
+        );
+    }
 }
 
 // FFI Export Wrappers
