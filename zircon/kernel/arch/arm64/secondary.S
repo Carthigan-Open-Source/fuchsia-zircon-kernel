@@ -8,10 +8,6 @@
 #include <arch/arm64/mmu.h>
 #include <lib/arch/asm.h>
 
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
-
 //
 // Register use:
 //   x0-x3   Arguments
@@ -148,9 +144,7 @@ resume_context          .req x24
 
   // We're booting up rather than resuming from suspend.
   // x0 points to the arm64_sp_info struct for this CPU, passed through PSCI_CPU_ON.
-#if __has_feature(shadow_call_stack)
   ldr shadow_call_sp, [x0] // arm64_sp_info.shadow_call_sp
-#endif
   add x1, x0, #32 // compute the top of the structure for TPIDR (see secondary.cc)
   msr tpidr_el1, x1
 

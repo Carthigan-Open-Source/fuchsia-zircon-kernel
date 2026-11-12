@@ -14,10 +14,6 @@
 #include <lib/crypto/entropy/quality_test.h>
 #endif
 
-#ifdef __aarch64__
-#include <arch/arm64/feature.h>
-#endif
-
 static_assert(sizeof(FILE) == 16 && alignof(FILE) == 8);
 static_assert(sizeof(vdso_constants) == 56 && alignof(vdso_constants) == 8);
 static_assert(offsetof(vdso_constants, max_num_cpus) == 0);
@@ -69,10 +65,6 @@ FFI_ALWAYS_INLINE VmObject* cpp_entropy_vmo() {
 FFI_ALWAYS_INLINE size_t cpp_entropy_vmo_stream_size() {
   return crypto::entropy::entropy_vmo_stream_size;
 }
-#endif
-
-#if defined(__aarch64__) && ZX_DEBUG_ASSERT_IMPLEMENTED
-FFI_ALWAYS_INLINE void cpp_arm64_print_midr_cpu_name(FILE* out) { arm64_print_midr_cpu_name(out); }
 #endif
 
 }  // extern "C"

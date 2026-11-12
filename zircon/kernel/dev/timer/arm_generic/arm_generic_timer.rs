@@ -5,7 +5,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::arch_rs::arm64::arch_quirks_needs_arm_erratum_858921_mitigation;
+use crate::arch_rs::arm64::{
+    arch_quirks_needs_arm_erratum_858921_mitigation, arm64_allow_pct_in_el0,
+};
 use crate::arch_rs::{curr_cpu_num, ints_disabled};
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::{Deadline, InstantUnknown};
@@ -80,10 +82,6 @@ static EVENT_STREAM_SHIFT: AtomicU32 = AtomicU32::new(0);
 // Definition of the function signature we use to fetch the value of the chosen
 // reference counter.
 type ReadArmCounterFunc = fn() -> u64;
-
-unsafe extern "C" {
-    fn arm64_allow_pct_in_el0();
-}
 
 fn read_cntp_ctl() -> u32 {
     if libarch::arm64::CURRENT_EL.read().el() == 2 {
@@ -704,20 +702,14 @@ pub unsafe fn arm_generic_timer_init(config: &DcfgArmGenericTimerDriver) {
         TIMER_IRQ.store(timer_irq, Ordering::Relaxed);
         TIMER_ASSIGNMENT.store(TimerIrqAssignment::Phys as u8, Ordering::Relaxed);
         READ_ARM_COUNTER.store(read_cntpct_a73, Ordering::Relaxed);
-        // SAFETY: FFI call with no preconditions; declared in <arch/arm64.h>.
-        unsafe {
-            arm64_allow_pct_in_el0();
-        }
+        arm64_allow_pct_in_el0();
     } else if irq_sphys != 0 {
         timer_str = "sphys";
         timer_irq = irq_sphys;
         TIMER_IRQ.store(timer_irq, Ordering::Relaxed);
         TIMER_ASSIGNMENT.store(TimerIrqAssignment::Sphys as u8, Ordering::Relaxed);
         READ_ARM_COUNTER.store(read_cntpct_a73, Ordering::Relaxed);
-        // SAFETY: FFI call with no preconditions; declared in <arch/arm64.h>.
-        unsafe {
-            arm64_allow_pct_in_el0();
-        }
+        arm64_allow_pct_in_el0();
     } else {
         panic!("no irqs set in arm_generic_timer_pdev_init\n");
     }

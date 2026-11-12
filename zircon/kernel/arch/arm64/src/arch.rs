@@ -28,8 +28,8 @@ use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_ARM64_FEATURE_ISA_MOPS, ZX_ARM64_FEATURE_ISA_SVE};
 
 use super::feature::{
-    MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init, arm64_isa_features, arm64_mmu_features,
-    feat_pmuv3_enabled,
+    FEAT_PMUV3_ENABLED, MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init, arm64_isa_features,
+    arm64_mmu_features,
 };
 use super::mp::{
     arch_curr_cpu_num, arch_max_num_cpus, arch_mp_init_percpu, arch_register_mpid,
@@ -55,8 +55,7 @@ use zx_types::ZX_OK;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Kernel Rust always has the shadow call stack on, so only the form of `arm64_uspace_entry` that
-// takes the shadow call stack base is declared.
+// Kernel Rust always has the shadow call stack on. `arm64_uspace_entry` takes its base.
 zr::static_assert!(cfg!(sanitize = "shadow-call-stack"));
 
 // Implemented in or called from assembly.
@@ -392,9 +391,9 @@ pub unsafe extern "C" fn arm64_cpu_early_init() {
     }
 
     // Enable cycle counter, if FEAT_PMUv3 is enabled.
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `feat_pmuv3_enabled`, before any
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `FEAT_PMUV3_ENABLED`, before any
     // other CPU starts. On the boot CPU, that call just returned.
-    if unsafe { feat_pmuv3_enabled } {
+    if unsafe { FEAT_PMUV3_ENABLED } {
         PMCR_EL0.write(PMCR_EL0_ENABLE_BIT | PMCR_EL0_LONG_COUNTER_BIT);
         isb();
         PMCNTENSET_EL0.write(PMCNTENSET_EL0_ENABLE);
@@ -593,8 +592,8 @@ pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
         iframe_ref.usp,
         iframe_ref.elr
     );
-    // Kernel Rust always has the shadow call stack, as asserted at the top of this file, so this
-    // and the entry below are the C++ `__has_feature(shadow_call_stack)` paths.
+    // Kernel Rust always has the shadow call stack, as asserted at the top of this file, so the
+    // entry below takes its base.
     // SAFETY: As above.
     let scsp_base = unsafe { get_shadow_call_base(ct) };
     ltracef!(
@@ -614,8 +613,7 @@ pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
 
 /// Called during clock selection (if it is called at all) before secondary CPUs
 /// have started.
-#[unsafe(no_mangle)]
-pub extern "C" fn arm64_allow_pct_in_el0() {
+pub fn arm64_allow_pct_in_el0() {
     ALLOW_PCT_IN_EL0.store(true, Ordering::Relaxed);
     setup_cntkctl_el1();
 }

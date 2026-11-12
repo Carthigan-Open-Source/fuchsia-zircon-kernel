@@ -12,6 +12,8 @@
 #ifndef __ASSEMBLER__
 
 #include <align.h>
+#include <assert.h>
+#include <sys/types.h>
 #include <zircon/compiler.h>
 
 #include <arch/arm64.h>
@@ -74,8 +76,6 @@ struct arm64_percpu {
 } __CPU_ALIGN;
 static_assert(offsetof(struct arm64_percpu, in_restricted_mode) == PERCPU_IN_RESTRICTED_MODE,
               "in_restricted mode is at the wrong offset");
-
-extern "C" void arm64_init_percpu_early();
 
 // The cold start-up routine for secondary CPUs when starting from an OFF state.
 //

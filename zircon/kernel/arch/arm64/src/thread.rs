@@ -36,10 +36,9 @@ const LOCAL_TRACE: u32 = 0;
 /// Architecture-specific thread state (`struct arch_thread`).
 type ArchThread = arm64_thread_bindings::arch_thread;
 
-// `arch_thread` has `shadow_call_sp` only when the shadow call stack is on, as it is for kernel
-// Rust. CURRENT_MDSCR_OFFSET is 56 only with that field, so bindgen's libclang saw it on too.
+// `arch_thread` holds the `shadow_call_sp` that the assembly loads into x18, so kernel Rust must
+// have the shadow call stack on.
 zr::static_assert!(cfg!(sanitize = "shadow-call-stack"));
-zr::static_assert!(CURRENT_MDSCR_OFFSET == 56);
 
 // The assembly offsets are relative to `thread_pointer_location`, where TPIDR_EL1 points.
 zr::static_assert!(

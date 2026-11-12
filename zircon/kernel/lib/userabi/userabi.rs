@@ -39,8 +39,6 @@ use elf::{initial_stack_pointer, map_handoff_elf};
 use fbl::{RefPtr, Vector};
 use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
-#[cfg(all(target_arch = "aarch64", debug_assertions))]
-use userabi_ffi::arm64_print_midr_cpu_name;
 use userabi_ffi::boot_options_show;
 #[cfg(enable_entropy_collector_test)]
 use userabi_ffi::{entropy_vmo, entropy_vmo_stream_size, entropy_was_lost};
@@ -402,11 +400,11 @@ fn bootstrap_vmos(
     {
         const MIDR_TXT: &[u8] = b"midr.txt";
         let mut midr_txt = VmoBuffer::new()?;
-        let midr_txt_file = File::new(&mut midr_txt);
+        let mut midr_txt_file = File::new(&mut midr_txt);
         #[cfg(all(target_arch = "aarch64", debug_assertions))]
-        arm64_print_midr_cpu_name(&midr_txt_file);
+        crate::arch_rs::arm64::arm64_print_midr_cpu_name(&mut midr_txt_file.file);
         #[cfg(not(all(target_arch = "aarch64", debug_assertions)))]
-        let _ = &midr_txt_file;
+        let _ = &mut midr_txt_file;
         if midr_txt.stream_size() > 0 {
             let _ = midr_txt.vmo().set_name(MIDR_TXT);
         }

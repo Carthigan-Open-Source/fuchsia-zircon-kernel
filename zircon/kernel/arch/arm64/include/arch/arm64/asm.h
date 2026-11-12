@@ -16,7 +16,7 @@
 percpu_ptr .req x20
 
 // This register is permanently reserved by the ABI in the compiler.
-// #if __has_feature(shadow_call_stack) it's used for the SCSP.
+// It's used for the SCSP.
 shadow_call_sp .req x18
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_ASM_H_

@@ -68,12 +68,9 @@ zx_status_t arm64_create_secondary_stack(cpu_num_t cpu_num, uintptr_t* out) {
   // Get the stack pointers.
   uintptr_t sp = static_cast<uintptr_t>(stack->top());
   DEBUG_ASSERT(sp % 16 == 0);
-  uintptr_t* shadow_call_sp = nullptr;
-#if __has_feature(shadow_call_stack)
   DEBUG_ASSERT(stack->shadow_call_base() != 0);
   // The shadow call stack grows up.
-  shadow_call_sp = reinterpret_cast<uintptr_t*>(stack->shadow_call_base());
-#endif
+  uintptr_t* shadow_call_sp = reinterpret_cast<uintptr_t*>(stack->shadow_call_base());
 
   // Place the secondary bootstrap structure at the top of the stack.
   arm64_sp_info* cpu = reinterpret_cast<arm64_sp_info*>(sp);

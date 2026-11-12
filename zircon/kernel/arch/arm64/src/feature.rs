@@ -68,8 +68,7 @@ pub static mut arm64_isa_features: u32 = 0;
 pub static arm64_sve_features: AtomicU32 = AtomicU32::new(0);
 
 /// Whether FEAT_PMUv3 is implemented.
-#[unsafe(no_mangle)]
-pub static mut feat_pmuv3_enabled: bool = false;
+pub(super) static mut FEAT_PMUV3_ENABLED: bool = false;
 
 /// MMU features.
 #[unsafe(no_mangle)]
@@ -304,8 +303,7 @@ unsafe fn arm64_dump_cache_info(cpu: cpu_num_t) {
 }
 
 /// Returns the microarchitecture that a MIDR_EL1 value names.
-#[unsafe(no_mangle)]
-pub extern "C" fn midr_to_microarch(midr: u64) -> arm64_microarch {
+pub(super) fn midr_to_microarch(midr: u64) -> arm64_microarch {
     let midr = MainIdRegister::from(midr);
     let implementer = midr.implementer();
     let partnum = midr.part_num();
@@ -536,8 +534,7 @@ pub extern "C" fn arm64_feature_current_is_first_in_cluster() -> bool {
 ///
 /// Each CPU calls this as it starts, before anything reads its cache info, and CPU 0 calls it
 /// before any other CPU starts.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arm64_feature_init() {
+pub(super) unsafe fn arm64_feature_init() {
     // set up some global constants based on the boot cpu
     let cpu = arch_curr_cpu_num();
     if cpu == 0 {
@@ -765,7 +762,7 @@ pub unsafe extern "C" fn arm64_feature_init() {
         // Check if FEAT_PMUv3 is enabled.
         let pmu_version = ID_AA64DFR0_EL1.read().pmu_ver();
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        unsafe { feat_pmuv3_enabled = pmu_version > 0b0000 && pmu_version < 0b1111 };
+        unsafe { FEAT_PMUV3_ENABLED = pmu_version > 0b0000 && pmu_version < 0b1111 };
 
         let mmfr4 = ID_AA64MMFR4_EL1.read();
 
@@ -974,8 +971,7 @@ pub unsafe extern "C" fn arm64_feature_debug(full: bool) {
 }
 
 /// Writes the name of the calling CPU's core to `stream`.
-#[unsafe(no_mangle)]
-pub extern "C" fn arm64_print_midr_cpu_name(stream: &mut FILE) {
+pub fn arm64_print_midr_cpu_name(stream: &mut FILE) {
     let midr = MIDR_EL1.read().bits();
     let _ = midr_to_core_string(midr, stream);
 }

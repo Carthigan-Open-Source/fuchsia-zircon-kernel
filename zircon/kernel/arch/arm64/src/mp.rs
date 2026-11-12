@@ -447,8 +447,7 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut mask: cpu_mask_t, ip
 /// CPU must not read or write per-CPU state through x20 before the first call on that CPU
 /// returns. A later call rewrites the same x20 value and `microarch`. No call may overlap
 /// `arch_quirks_needs_arm_erratum_858921_mitigation`, which reads every CPU's `microarch`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arm64_init_percpu_early() {
+pub(super) unsafe fn arm64_init_percpu_early() {
     // slow lookup the current cpu id and setup the percpu structure
     let mpidr = MPIDR_EL1_RAW.read();
     let cpu = arm64_mpidr_to_cpu_num(mpidr);
@@ -579,8 +578,7 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), St
 /// chance to identify themselves.  Use mp_wait_for_all_cpus_ready
 /// (kernel/mp.h) to establish this if needed. No CPU may be running
 /// `arm64_init_percpu_early` meanwhile, as one does when it comes back up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_quirks_needs_arm_erratum_858921_mitigation() -> bool {
+pub unsafe fn arch_quirks_needs_arm_erratum_858921_mitigation() -> bool {
     // If there are any A73 cores in this system, then we need the clock read
     // mitigation.
     debug_assert!(SMP_MAX_CPUS >= arch_max_num_cpus() as usize);

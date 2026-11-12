@@ -35,8 +35,9 @@ pub const MAX_CACHE_LINE: usize = 64;
 #[repr(align(64))]
 pub struct CpuAlignMarker;
 
+pub use arch::arm64_allow_pct_in_el0;
 pub use cache::clean_dcache_range;
-pub use feature::MPIDR_EL1_RAW;
+pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
 pub use mmu::{arm64_mmu_early_init, arm64_mmu_translate};

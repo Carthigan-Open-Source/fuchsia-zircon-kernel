@@ -481,7 +481,8 @@ fn set_time_values(vmo: &RefPtr<VmObject>) {
             // the alternative if it is not needed, but at least it will read correctly
             // on all cores.
             //
-            // see arch/quirks.h for details about the quirk itself.
+            // see `arch_quirks_needs_arm_erratum_858921_mitigation` for details about the
+            // quirk itself.
             let wait_status = mp::wait_for_all_cpus_ready(Deadline::no_slack(InstantUnknown(0)));
             if wait_status.is_err()
                 // SAFETY: Only evaluated when `mp::wait_for_all_cpus_ready` succeeded, i.e. every

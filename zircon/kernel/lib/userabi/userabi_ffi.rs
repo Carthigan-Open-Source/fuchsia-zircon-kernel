@@ -36,12 +36,6 @@ pub fn entropy_vmo_stream_size() -> u64 {
     unsafe { cpp_entropy_vmo_stream_size() as u64 }
 }
 
-#[cfg(all(target_arch = "aarch64", debug_assertions))]
-pub fn arm64_print_midr_cpu_name(out: &FILE) {
-    // SAFETY: `out` points to a valid `FILE` for the duration of the call.
-    unsafe { cpp_arm64_print_midr_cpu_name(out) }
-}
-
 unsafe extern "C" {
     fn cpp_boot_options_show(defaults: bool, out: *const FILE);
     #[cfg(enable_entropy_collector_test)]
@@ -50,8 +44,6 @@ unsafe extern "C" {
     fn cpp_entropy_vmo() -> *mut c_void;
     #[cfg(enable_entropy_collector_test)]
     fn cpp_entropy_vmo_stream_size() -> usize;
-    #[cfg(all(target_arch = "aarch64", debug_assertions))]
-    fn cpp_arm64_print_midr_cpu_name(out: *const FILE);
 }
 /// FFI entry point for [`VDso::vmo_is_vdso`]. C++ passes a non-null `const VmObject*`.
 #[unsafe(no_mangle)]

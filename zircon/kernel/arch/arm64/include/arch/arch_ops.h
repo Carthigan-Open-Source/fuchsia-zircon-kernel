@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include <arch/arm64.h>
 #include <arch/arm64/feature.h>
@@ -32,9 +33,6 @@ inline uint32_t arch_dcache_line_size() { return arm64_cache_features.dcache_siz
 inline uint32_t arch_icache_line_size() { return arm64_cache_features.icache_size; }
 
 constexpr uint32_t arch_vm_features() { return 0; }
-
-// Implemented in assembly.
-extern "C" void arm64_clean_cache_range_pou(vaddr_t start, size_t len);
 
 // Log architecture-specific data for process creation.
 // This can only be called after the process has been created and before

@@ -429,11 +429,6 @@ static_assert(((USER_ASPACE_BASE + USER_RESTRICTED_ASPACE_SIZE) &
 const uint16_t MMU_ARM64_MAX_USER_ASID_8 = (1u << 8) - 1;
 const uint16_t MMU_ARM64_MAX_USER_ASID_16 = (1u << 16) - 1;
 
-// Physical addresses of the kernel(/upper) and lower root page tables,
-// saved in start.S.
-extern paddr_t root_kernel_page_table_phys;
-extern paddr_t root_lower_page_table_phys;
-
 // use built-in virtual to physical translation instructions to query
 // the physical address of a virtual address
 extern "C" zx_status_t arm64_mmu_translate(vaddr_t va, paddr_t* pa, bool user, bool write);

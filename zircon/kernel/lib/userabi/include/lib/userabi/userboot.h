@@ -29,10 +29,6 @@ FFI_ALWAYS_INLINE VmObject* cpp_entropy_vmo();
 FFI_ALWAYS_INLINE size_t cpp_entropy_vmo_stream_size();
 #endif
 
-#if defined(__aarch64__) && ZX_DEBUG_ASSERT_IMPLEMENTED
-FFI_ALWAYS_INLINE void cpp_arm64_print_midr_cpu_name(FILE* out);
-#endif
-
 __END_CDECLS
 
 #endif  // _KERNEL
