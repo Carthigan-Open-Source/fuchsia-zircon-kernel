@@ -17,7 +17,6 @@
 #include <type_traits>
 
 #include <arch/arch_interrupt.h>
-#include <dev/init.h>
 #include <kernel/event.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
@@ -34,9 +33,6 @@ bool rust_uart_is_tx_irq_enabled();
 void rust_uart_irq_provider_set_interrupts_enabled(uint32_t irq_num, bool enabled);
 bool rust_uart_rx_queue_full();
 void rust_uart_rx_queue_write_char(uint8_t c);
-void rust_uart_driver_handoff_early(const uart::all::Driver* serial);
-void rust_uart_driver_handoff_post_vm(const uart::all::Driver* serial);
-void rust_uart_driver_handoff_late(const uart::all::Driver* serial);
 
 enum class UartDriverKind : uint32_t {
   kNull = 0,
@@ -285,18 +281,6 @@ void WriteUartPanicChar(char c) {
 }
 
 }  // namespace
-
-void UartDriverHandoffEarly(const uart::all::Driver& serial) {
-  rust_uart_driver_handoff_early(&serial);
-}
-
-void UartDriverHandoffPostVm(const uart::all::Driver& serial) {
-  rust_uart_driver_handoff_post_vm(&serial);
-}
-
-void UartDriverHandoffLate(const uart::all::Driver& serial) {
-  rust_uart_driver_handoff_late(&serial);
-}
 
 extern "C" {
 

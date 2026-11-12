@@ -4,6 +4,28 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::ffi::{c_char, c_int, c_void};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use core::{ptr, slice};
+
+use boot_options::BootOptions;
+use debug::dprintf;
+use debug::dprintf::{INFO, dprintf_enabled};
+use handoff::uart_all_Driver;
+#[cfg(any(console_enabled, ktest))]
+use kprint::kprint;
+use lazy_init::LazyInit;
+use pin_init::{pin_data, pin_init};
+use zbi::KernelDriverIrqFlags;
+use zx_status::Status;
+#[cfg(console_enabled)]
+use zx_types::ZX_ERR_INTERNAL;
+use zx_types::{
+    ZX_OK, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_MMIO, zx_instant_boot_t, zx_instant_mono_t,
+    zx_status_t,
+};
+
 use crate::arch_rs::InterruptDisableGuard;
 use crate::cbuf::Cbuf;
 #[cfg(console_enabled)]
@@ -25,37 +47,12 @@ use crate::platform_rs::timer::{
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::{zx_nsec, zx_sec};
 use crate::root_resource_filter::root_resource_filter_add_deny_region;
-use boot_options::BootOptions;
-use core::ffi::{c_char, c_int, c_void};
-use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use core::{ptr, slice};
-use debug::dprintf;
-use debug::dprintf::{INFO, dprintf_enabled};
-#[cfg(any(console_enabled, ktest))]
-use kprint::kprint;
-use lazy_init::LazyInit;
-use pin_init::{pin_data, pin_init};
-use zbi::KernelDriverIrqFlags;
-use zx_status::Status;
-#[cfg(console_enabled)]
-use zx_types::ZX_ERR_INTERNAL;
-use zx_types::{
-    ZX_OK, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_MMIO, zx_instant_boot_t, zx_instant_mono_t,
-    zx_status_t,
-};
 
 const ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED: u32 = KernelDriverIrqFlags::EDGE_TRIGGERED.bits();
 const ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED: u32 =
     KernelDriverIrqFlags::LEVEL_TRIGGERED.bits();
 const ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_LOW: u32 = KernelDriverIrqFlags::POLARITY_LOW.bits();
 const ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH: u32 = KernelDriverIrqFlags::POLARITY_HIGH.bits();
-
-/// Opaque C++ `uart::all::Driver` type.
-#[repr(C)]
-pub struct UartDriver {
-    _opaque: [u8; 0],
-}
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,7 +80,7 @@ zr::static_assert_size_and_align!(UartDriverInfo, 40, 8);
 
 unsafe extern "C" {
     fn cpp_uart_enabled() -> bool;
-    fn cpp_uart_set_driver(serial: *const UartDriver);
+    fn cpp_uart_set_driver(serial: *const uart_all_Driver);
     fn cpp_uart_unparse(buf: *mut c_char, len: usize) -> usize;
     fn cpp_uart_get_driver_info(out: *mut UartDriverInfo);
     fn cpp_uart_init_interrupt(uart_irq: u32);
@@ -813,8 +810,8 @@ pub fn platform_serial_suspended_at() -> InstantBoot {
 ///
 /// # Safety
 ///
-/// Must be called once during single-threaded early boot with a valid pointer to `serial`.
-pub unsafe fn uart_driver_handoff_early(serial: *const UartDriver) {
+/// Must be called once during single-threaded early boot.
+pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
     // SAFETY: Called once during single-threaded early boot before any UART operations wait on
     // events or use the RX queue or poll timer.
     unsafe {
@@ -839,7 +836,7 @@ pub unsafe fn uart_driver_handoff_early(serial: *const UartDriver) {
 }
 
 /// Post-VM handoff for the UART driver.
-pub fn uart_driver_handoff_post_vm(_serial: *const UartDriver) {}
+pub fn uart_driver_handoff_post_vm(_serial: &uart_all_Driver) {}
 
 /// Late handoff for the UART driver (allocates RX buffer and configures interrupts or polling).
 ///
@@ -848,7 +845,7 @@ pub fn uart_driver_handoff_post_vm(_serial: *const UartDriver) {}
 /// Must be called once, after `uart_driver_handoff_early` and after the heap is initialized, and
 /// before anything reads `G_UART_IRQ`, the poll timer, or `RX_QUEUE`. The IRQ handler or poll
 /// timer this function starts is the first such reader.
-pub unsafe fn uart_driver_handoff_late(_serial: *const UartDriver) {
+pub unsafe fn uart_driver_handoff_late(_serial: &uart_all_Driver) {
     // This buffer is needed even when serial is disabled, to prevent uninitialized
     // access to it.
     let layout = core::alloc::Layout::from_size_align(RX_QUEUE_SIZE, 1).unwrap();
@@ -1235,34 +1232,6 @@ pub extern "C" fn rust_uart_rx_queue_write_char(c: u8) {
     RX_QUEUE.write_char(c);
 }
 
-/// FFI trampoline for [`uart_driver_handoff_early`].
-///
-/// # Safety
-///
-/// Same as [`uart_driver_handoff_early`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_uart_driver_handoff_early(serial: *const UartDriver) {
-    // SAFETY: Caller upholds the safety contract of `uart_driver_handoff_early`.
-    unsafe { uart_driver_handoff_early(serial) };
-}
-
-/// FFI trampoline for [`uart_driver_handoff_post_vm`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_uart_driver_handoff_post_vm(serial: *const UartDriver) {
-    uart_driver_handoff_post_vm(serial);
-}
-
-/// FFI trampoline for [`uart_driver_handoff_late`].
-///
-/// # Safety
-///
-/// Same as [`uart_driver_handoff_late`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_uart_driver_handoff_late(serial: *const UartDriver) {
-    // SAFETY: Caller upholds the safety contract of `uart_driver_handoff_late`.
-    unsafe { uart_driver_handoff_late(serial) };
-}
-
 /// FFI trampoline for [`platform_serial_enabled`].
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_platform_serial_enabled() -> bool {
@@ -1388,16 +1357,18 @@ pub extern "C" fn rust_platform_pputc(c: c_char) {
 #[cfg(ktest)]
 #[unittest::suite(name = "platform_debug")]
 mod tests {
+    use core::cell::Cell;
+    use core::sync::atomic::AtomicI32;
+
+    use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true};
+    use zr::defer;
+    use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
+
     use crate::debuglog_rs::{dlog_serial_write, dlog_serial_write_interruptible, serial_write};
     use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
     use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr};
     use crate::platform_rs::timer::InstantMono;
-    use core::cell::Cell;
-    use core::sync::atomic::AtomicI32;
-    use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true};
-    use zr::defer;
-    use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
     /// Wait until `thread` has blocked.
     fn wait_until_blocked(thread: ThreadPtr) {

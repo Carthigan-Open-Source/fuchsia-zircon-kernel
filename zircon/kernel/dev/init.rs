@@ -6,7 +6,11 @@
 
 //! Kernel driver handoff initialization stages, mirroring `<dev/init.h>`.
 
-use handoff::{ArchPhysHandoff, PhysHandoff, uart_all_Driver};
+use handoff::{ArchPhysHandoff, PhysHandoff};
+
+use crate::platform_rs::debug::{
+    uart_driver_handoff_early, uart_driver_handoff_late, uart_driver_handoff_post_vm,
+};
 
 /// These routines initialize the kernel's drivers, as a function of the
 /// configurations described in the physboot hand-off, at two stages:
@@ -24,7 +28,7 @@ use handoff::{ArchPhysHandoff, PhysHandoff, uart_all_Driver};
 pub unsafe extern "C" fn DriverHandoffEarly(handoff: &PhysHandoff) {
     // SAFETY: `handoff` is the valid physboot handoff structure for the early handoff stage.
     unsafe {
-        UartDriverHandoffEarly(&handoff.uart);
+        uart_driver_handoff_early(&handoff.uart);
         PlatformDriverHandoffEarly(&handoff.arch_handoff);
     }
 }
@@ -38,9 +42,9 @@ pub unsafe extern "C" fn DriverHandoffEarly(handoff: &PhysHandoff) {
 /// Must be called once during post-VM kernel boot with the valid physboot `handoff` reference.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DriverHandoffPostVm(handoff: &PhysHandoff) {
+    uart_driver_handoff_post_vm(&handoff.uart);
     // SAFETY: `handoff` is the valid physboot handoff structure for the post-VM handoff stage.
     unsafe {
-        UartDriverHandoffPostVm(&handoff.uart);
         PlatformDriverHandoffPostVm(&handoff.arch_handoff);
     }
 }
@@ -56,19 +60,12 @@ pub unsafe extern "C" fn DriverHandoffPostVm(handoff: &PhysHandoff) {
 pub unsafe extern "C" fn DriverHandoffLate(handoff: &PhysHandoff) {
     // SAFETY: `handoff` is the valid physboot handoff structure for the late handoff stage.
     unsafe {
-        UartDriverHandoffLate(&handoff.uart);
+        uart_driver_handoff_late(&handoff.uart);
         PlatformDriverHandoffLate(&handoff.arch_handoff);
     }
 }
 
 unsafe extern "C" {
-    /// Early UART initialization routine.
-    fn UartDriverHandoffEarly(serial: &uart_all_Driver);
-    /// Post-VM UART initialization routine.
-    fn UartDriverHandoffPostVm(serial: &uart_all_Driver);
-    /// Late UART initialization routine.
-    fn UartDriverHandoffLate(serial: &uart_all_Driver);
-
     /// Early platform-specific driver initialization routine.
     fn PlatformDriverHandoffEarly(arch_handoff: &ArchPhysHandoff);
     /// Post-VM platform-specific driver initialization routine.

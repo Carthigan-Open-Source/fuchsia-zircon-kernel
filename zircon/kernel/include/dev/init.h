@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_DEV_INIT_H_
 #define ZIRCON_KERNEL_INCLUDE_DEV_INIT_H_
 
-#include <lib/uart/all.h>
 #include <zircon/compiler.h>
 
 // Forward-declared; fully declared in <phys/handoff/handoff.h>
@@ -31,11 +30,6 @@ __BEGIN_CDECLS
 void DriverHandoffEarly(const PhysHandoff& handoff);
 void DriverHandoffPostVm(const PhysHandoff& handoff);
 void DriverHandoffLate(const PhysHandoff& handoff);
-
-// Uart initialization routines.
-void UartDriverHandoffEarly(const uart::all::Driver& serial);
-void UartDriverHandoffPostVm(const uart::all::Driver& serial);
-void UartDriverHandoffLate(const uart::all::Driver& serial);
 
 // Platform-specific subroutines of the above functions, respectively.
 //
