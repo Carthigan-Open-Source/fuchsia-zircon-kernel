@@ -13,6 +13,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//zircon/system/ulib/affine/test:tests",
+        "//zircon/system/ulib/bitmap/test:tests",
         "//zircon/system/ulib/concurrent/tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/fzl/tests",
