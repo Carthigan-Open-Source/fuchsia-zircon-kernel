@@ -213,8 +213,8 @@ impl LazyPageRequest {
 
 /// Opaque client handle to a `PageRequest` owned by a `MultiPageRequest` or `LazyPageRequest`.
 ///
-/// Unlike [`PageRequest`], which represents a provider-owned request view with `PageProvider`
-/// accessors (`request_type`, `offset`, `len`) and intrusive list membership, `PageRequestRef`
+/// Unlike [`PageRequest`], which represents a provider-owned request view read through the
+/// `PageProvider::get_request_*` accessors and with intrusive list membership, `PageRequestRef`
 /// is used by requestors (`VmCowPages` / `VmObject`) solely to initialize a request via
 /// [`PageSource::get_pages`] or [`PageSource::request_dirty_transition`].
 #[repr(C)]
@@ -238,8 +238,9 @@ impl PageRequestRef {
 /// references or pointers handed over the FFI boundary while the request is owned by the provider
 /// (i.e. from `SendAsyncRequest` or `SwapAsyncRequest` until `ClearAsyncRequest` or
 /// `SwapAsyncRequest` returns). During that window C++ `PageSource` sets `provider_owned_` and
-/// holds the request's `type_`, `offset_`, and `len_` fields constant so the provider can read
-/// them. A `PageRequest` can appear in intrusive containers, so it must never be moved by Rust.
+/// holds the request's `type_`, `offset_`, `len_` and `vmo_debug_info_` fields constant so the
+/// provider can read them through the `PageProvider::get_request_*` accessors. A `PageRequest` can
+/// appear in intrusive containers, so it must never be moved by Rust.
 #[repr(C)]
 pub struct PageRequest {
     raw: Opaque<bindings::PageRequest>,
@@ -250,46 +251,6 @@ impl PageRequest {
     /// Domain-specific conversion: returns raw pointer for `PageRequest`.
     pub fn as_raw(&self) -> *mut bindings::PageRequest {
         self.raw.get()
-    }
-
-    /// Returns the type of this request.
-    ///
-    /// This mirrors the `PageProvider::GetRequestType` accessor that a page provider
-    /// implementation can use to retrieve fields from a `PageRequest`. The underlying C++
-    /// accessor `DEBUG_ASSERT`s `provider_owned_` and relies on `PageSource` holding `type_`
-    /// constant while the request is owned by the provider.
-    pub fn request_type(&self) -> PageRequestType {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageRequest` that is currently
-        // owned by a `PageProvider`, so `type_` is initialized and not concurrently modified.
-        let raw = unsafe { bindings::cpp_page_request_get_type(self.as_raw()) };
-        PageRequestType::try_from(raw).expect("invalid page request type")
-    }
-
-    /// Returns the offset of this request.
-    ///
-    /// This mirrors the `PageProvider::GetRequestOffset` accessor that a page provider
-    /// implementation can use to retrieve fields from a `PageRequest`. The underlying C++
-    /// accessor `DEBUG_ASSERT`s `provider_owned_` and relies on `PageSource` holding `offset_`
-    /// constant while the request is owned by the provider.
-    pub fn offset(&self) -> u64 {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageRequest` that is currently
-        // owned by a `PageProvider`, so `offset_` is initialized and not concurrently modified.
-        unsafe { bindings::cpp_page_request_get_offset(self.as_raw()) }
-    }
-
-    /// Returns the length of this request.
-    ///
-    /// This mirrors the `PageProvider::GetRequestLen` accessor that a page provider
-    /// implementation can use to retrieve fields from a `PageRequest`. The underlying C++
-    /// accessor `DEBUG_ASSERT`s `provider_owned_` and relies on `PageSource` holding `len_`
-    /// constant while the request is owned by the provider.
-    // A `PageRequest` is never zero-length, so an `is_empty` companion would always return false
-    // and would be meaningless to callers.
-    #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> u64 {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageRequest` that is currently
-        // owned by a `PageProvider`, so `len_` is initialized and not concurrently modified.
-        unsafe { bindings::cpp_page_request_get_len(self.as_raw()) }
     }
 
     /// Returns whether this request is currently in a `PageProviderTag` list.
@@ -385,6 +346,64 @@ impl PageProvider {
         // SAFETY: Caller guarantees `ptr` is null or a valid `PageProvider` with an owned
         // reference.
         unsafe { RefPtr::try_from_raw(ptr.cast::<Self>()) }
+    }
+
+    // Methods a PageProvider implementation can use to retrieve fields from a PageRequest.
+
+    /// Returns the type of `request`.
+    ///
+    /// # Safety
+    ///
+    /// `request` must currently be owned by the calling provider. `PageSource` hands a request to
+    /// the provider before calling `send_async_request(request)` (or `swap_async_request` with it
+    /// as `new_req`) and takes it back once `clear_async_request(request)` (or `swap_async_request`
+    /// with it as `old`) returns, and only modifies a request's type, offset, length and VMO debug
+    /// info while it is not owned by the provider.
+    #[inline]
+    pub unsafe fn get_request_type(request: &PageRequest) -> PageRequestType {
+        // SAFETY: The caller guarantees `request` is owned by the provider, so its `type_` is
+        // initialized and not concurrently modified.
+        let raw = unsafe { bindings::cpp_page_provider_get_request_type(request.as_raw()) };
+        PageRequestType::try_from(raw).expect("invalid page request type")
+    }
+
+    /// Returns the offset of `request`.
+    ///
+    /// # Safety
+    ///
+    /// `request` must currently be owned by the calling provider, as for
+    /// [`PageProvider::get_request_type`].
+    #[inline]
+    pub unsafe fn get_request_offset(request: &PageRequest) -> u64 {
+        // SAFETY: The caller guarantees `request` is owned by the provider, so its `offset_` is
+        // initialized and not concurrently modified.
+        unsafe { bindings::cpp_page_provider_get_request_offset(request.as_raw()) }
+    }
+
+    /// Returns the length of `request`.
+    ///
+    /// # Safety
+    ///
+    /// `request` must currently be owned by the calling provider, as for
+    /// [`PageProvider::get_request_type`].
+    #[inline]
+    pub unsafe fn get_request_len(request: &PageRequest) -> u64 {
+        // SAFETY: The caller guarantees `request` is owned by the provider, so its `len_` is
+        // initialized and not concurrently modified.
+        unsafe { bindings::cpp_page_provider_get_request_len(request.as_raw()) }
+    }
+
+    /// Returns the id of the VMO `request` is for.
+    ///
+    /// # Safety
+    ///
+    /// `request` must currently be owned by the calling provider, as for
+    /// [`PageProvider::get_request_type`].
+    #[inline]
+    pub unsafe fn get_request_vmo_id(request: &PageRequest) -> u64 {
+        // SAFETY: The caller guarantees `request` is owned by the provider, so its
+        // `vmo_debug_info_` is initialized and not concurrently modified.
+        unsafe { bindings::cpp_page_provider_get_request_vmo_id(request.as_raw()) }
     }
 
     /// The returned properties can assumed to be const and never change. As such the caller may
@@ -625,6 +644,22 @@ impl PageSource {
         unsafe {
             bindings::cpp_page_source_dump(self.as_raw(), depth, max_items);
         }
+    }
+
+    /// Similar to `dump`, but only dumps information about this exact object, and will not forward
+    /// the `dump` request to the related PageProvider.
+    pub fn dump_self(&self, depth: u32, max_items: u32) {
+        // SAFETY: `self.as_raw()` points to an initialized C++ `PageSource`.
+        unsafe {
+            bindings::cpp_page_source_dump_self(self.as_raw(), depth, max_items);
+        }
+    }
+
+    /// Closes the source. Will call `Detach()` if the source is not already detached. All pending
+    /// transactions will be aborted and all future calls will fail.
+    pub fn close(&self) {
+        // SAFETY: `self.as_raw()` points to an initialized C++ `PageSource`.
+        unsafe { bindings::cpp_page_source_close(self.as_raw()) }
     }
 
     /// The returned properties can be assumed to be const and never change. As such the caller may

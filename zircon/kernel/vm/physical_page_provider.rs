@@ -16,7 +16,7 @@ use crate::platform_rs::timer::DurationMono;
 use crate::vm::anonymous_page_request::AnonymousPageRequest;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_source::{
-    PageProviderTag, PageRequest, PageRequestType, PageSource, PageSourceProperties,
+    PageProvider, PageProviderTag, PageRequest, PageRequestType, PageSource, PageSourceProperties,
 };
 use crate::vm::page_state::VmPageState;
 use crate::vm::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
@@ -181,7 +181,9 @@ impl PhysicalPageProvider {
     /// at the start of `wait_on_event`.
     fn send_async_request(&self, request: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(request.request_type(), PageRequestType::Read);
+        // SAFETY: `PageSource` hands `request` to this provider before calling
+        // `send_async_request`, so it is owned by this provider.
+        debug_assert_eq!(unsafe { PageProvider::get_request_type(request) }, PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -207,7 +209,9 @@ impl PhysicalPageProvider {
     /// Removes a previously queued asynchronous request.
     fn clear_async_request(&self, request: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(request.request_type(), PageRequestType::Read);
+        // SAFETY: `PageSource` only takes `request` back from this provider once
+        // `clear_async_request` returns, so it is still owned by this provider.
+        debug_assert_eq!(unsafe { PageProvider::get_request_type(request) }, PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -226,8 +230,12 @@ impl PhysicalPageProvider {
     /// Swaps an old request node with a new request node in the pending queue.
     fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(old.request_type(), PageRequestType::Read);
-        debug_assert_eq!(new_req.request_type(), PageRequestType::Read);
+        // SAFETY: `PageSource` hands `new_req` to this provider before calling
+        // `swap_async_request` and only takes `old` back once it returns, so both are owned by this
+        // provider.
+        debug_assert_eq!(unsafe { PageProvider::get_request_type(old) }, PageRequestType::Read);
+        // SAFETY: As above.
+        debug_assert_eq!(unsafe { PageProvider::get_request_type(new_req) }, PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -375,9 +383,14 @@ impl PhysicalPageProvider {
         // C++ keeps alive at least until it is cleared from the queue, which cannot happen while
         // we hold `mtx`.
         let request = unsafe { request.as_ref() };
-        debug_assert_eq!(request.request_type(), PageRequestType::Read);
-        let offset = request.offset();
-        let length = request.len();
+        // SAFETY: `request` was in `pending_requests`, which only holds requests owned by this
+        // provider, and it cannot be handed back to `PageSource` through `clear_async_request` or
+        // `swap_async_request` while we hold `mtx`.
+        debug_assert_eq!(unsafe { PageProvider::get_request_type(request) }, PageRequestType::Read);
+        // SAFETY: As above.
+        let offset = unsafe { PageProvider::get_request_offset(request) };
+        // SAFETY: As above.
+        let length = unsafe { PageProvider::get_request_len(request) };
         debug_assert!(range_check::in_range_max(offset, length, self.size));
         Some((offset, length))
     }
@@ -811,8 +824,15 @@ impl PhysicalPageProvider {
         );
         printer.begin_list(max_items as usize);
         for req in fields.pending_requests.iter() {
-            debug_assert_eq!(req.request_type(), PageRequestType::Read);
-            dump::emit!(printer, "  pending req [0x{:x}, 0x{:x})", req.offset(), req.len());
+            // SAFETY: `pending_requests` only holds requests owned by this provider, and none can
+            // be handed back to `PageSource` through `clear_async_request` or `swap_async_request`
+            // while we hold `mtx`.
+            debug_assert_eq!(unsafe { PageProvider::get_request_type(req) }, PageRequestType::Read);
+            // SAFETY: As above.
+            let offset = unsafe { PageProvider::get_request_offset(req) };
+            // SAFETY: As above.
+            let len = unsafe { PageProvider::get_request_len(req) };
+            dump::emit!(printer, "  pending req [0x{:x}, 0x{:x})", offset, len);
         }
         printer.end_list();
     }

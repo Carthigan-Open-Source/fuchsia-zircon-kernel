@@ -15,16 +15,6 @@
 
 #include "vm/page_source.h"
 
-namespace {
-// `PageProviderHelper` gives local access to the static protected methods of `PageProvider`.
-struct PageProviderHelper : public PageProvider {
-  using PageProvider::GetRequestLen;
-  using PageProvider::GetRequestOffset;
-  using PageProvider::GetRequestType;
-  using PageProvider::GetRequestVmoId;
-};
-}  // namespace
-
 // Rust views a `PageProviderTag` node state as an `fbl::DoublyLinkedListNode`, which is a
 // `#[repr(C)]` pair of `next` and `prev` pointers.
 using PageProviderNodeState = fbl::DoublyLinkedListNodeState<PageRequest*>;
@@ -36,10 +26,25 @@ static_assert(ktl::is_standard_layout_v<PageProviderNodeState>);
 static_assert(sizeof(PageProviderNodeState) == 2 * sizeof(void*));
 static_assert(alignof(PageProviderNodeState) == alignof(void*));
 
-// `PageProviderFfi` forwards the private `PageProvider` virtual interface to the
-// `cpp_page_provider_*` shims below. Friendship does not follow Rust callers across the FFI
-// boundary, so this one struct is `PageProvider`'s friend instead of each shim.
+// `PageProviderFfi` forwards the private `PageProvider` virtual interface and the protected
+// `GetRequest*` accessors to the `cpp_page_provider_*` shims below. Friendship does not follow
+// Rust callers across the FFI boundary, so this one struct is `PageProvider`'s friend instead of
+// each shim.
 struct PageProviderFfi {
+  // Methods a PageProvider implementation can use to retrieve fields from a PageRequest.
+  static page_request_type GetRequestType(const PageRequest* request) {
+    return PageProvider::GetRequestType(request);
+  }
+  static uint64_t GetRequestOffset(const PageRequest* request) {
+    return PageProvider::GetRequestOffset(request);
+  }
+  static uint64_t GetRequestLen(const PageRequest* request) {
+    return PageProvider::GetRequestLen(request);
+  }
+  static uint64_t GetRequestVmoId(const PageRequest* request) {
+    return PageProvider::GetRequestVmoId(request);
+  }
+
   static PageSourceProperties properties(const PageProvider* provider) {
     return provider->properties();
   }
@@ -95,17 +100,21 @@ FFI_ALWAYS_INLINE zx_status_t cpp_multi_page_request_wait(MultiPageRequest* req,
   return req->Wait(suspendable);
 }
 
-// PageRequest accessors
-FFI_ALWAYS_INLINE uint32_t cpp_page_request_get_type(const PageRequest* request) {
-  return static_cast<uint32_t>(PageProviderHelper::GetRequestType(request));
+// PageProvider request accessors
+FFI_ALWAYS_INLINE uint32_t cpp_page_provider_get_request_type(const PageRequest* request) {
+  return static_cast<uint32_t>(PageProviderFfi::GetRequestType(request));
 }
 
-FFI_ALWAYS_INLINE uint64_t cpp_page_request_get_offset(const PageRequest* request) {
-  return PageProviderHelper::GetRequestOffset(request);
+FFI_ALWAYS_INLINE uint64_t cpp_page_provider_get_request_offset(const PageRequest* request) {
+  return PageProviderFfi::GetRequestOffset(request);
 }
 
-FFI_ALWAYS_INLINE uint64_t cpp_page_request_get_len(const PageRequest* request) {
-  return PageProviderHelper::GetRequestLen(request);
+FFI_ALWAYS_INLINE uint64_t cpp_page_provider_get_request_len(const PageRequest* request) {
+  return PageProviderFfi::GetRequestLen(request);
+}
+
+FFI_ALWAYS_INLINE uint64_t cpp_page_provider_get_request_vmo_id(const PageRequest* request) {
+  return PageProviderFfi::GetRequestVmoId(request);
 }
 
 FFI_ALWAYS_INLINE void* cpp_page_request_provider_node(PageRequest* request) {
@@ -139,6 +148,12 @@ FFI_ALWAYS_INLINE bool cpp_page_source_paged_vmo_lock_is_held(PageSource* page_s
 void cpp_page_source_dump(const PageSource* page_source, uint32_t depth, uint32_t max_items) {
   page_source->Dump(depth, max_items);
 }
+
+void cpp_page_source_dump_self(const PageSource* page_source, uint32_t depth, uint32_t max_items) {
+  page_source->DumpSelf(depth, max_items);
+}
+
+FFI_ALWAYS_INLINE void cpp_page_source_close(PageSource* page_source) { page_source->Close(); }
 
 FFI_ALWAYS_INLINE AnonymousPageRequest* cpp_multi_page_request_get_anonymous(
     MultiPageRequest* req) {

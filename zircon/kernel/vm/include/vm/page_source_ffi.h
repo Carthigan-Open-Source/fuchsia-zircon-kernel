@@ -21,10 +21,11 @@ void cpp_multi_page_request_destroy(MultiPageRequest* req);
 void cpp_multi_page_request_cancel_requests(MultiPageRequest* req);
 zx_status_t cpp_multi_page_request_wait(MultiPageRequest* req, bool suspendable);
 
-// PageRequest helpers
-uint32_t cpp_page_request_get_type(const PageRequest* request);
-uint64_t cpp_page_request_get_offset(const PageRequest* request);
-uint64_t cpp_page_request_get_len(const PageRequest* request);
+// PageProvider request accessors
+uint32_t cpp_page_provider_get_request_type(const PageRequest* request);
+uint64_t cpp_page_provider_get_request_offset(const PageRequest* request);
+uint64_t cpp_page_provider_get_request_len(const PageRequest* request);
+uint64_t cpp_page_provider_get_request_vmo_id(const PageRequest* request);
 // Returns a pointer to the `PageProviderTag` list node state of |request|, allowing Rust page
 // providers to link requests into a Rust `fbl::DoublyLinkedList`.
 void* cpp_page_request_provider_node(PageRequest* request);
@@ -40,6 +41,8 @@ bool cpp_page_source_is_valid_internal_failure_code(zx_status_t status);
 // assertions in callers that are required to hold that lock.
 bool cpp_page_source_paged_vmo_lock_is_held(PageSource* page_source);
 void cpp_page_source_dump(const PageSource* page_source, uint32_t depth, uint32_t max_items);
+void cpp_page_source_dump_self(const PageSource* page_source, uint32_t depth, uint32_t max_items);
+void cpp_page_source_close(PageSource* page_source);
 
 AnonymousPageRequest* cpp_multi_page_request_get_anonymous(MultiPageRequest* req);
 PageRequest* cpp_multi_page_request_get_read_request(MultiPageRequest* req);
