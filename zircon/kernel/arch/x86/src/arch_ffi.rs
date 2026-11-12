@@ -60,28 +60,6 @@ unsafe extern "C" {
     pub fn x86_uspace_entry(iframe: *const Iframe) -> !;
 }
 
-#[cfg(console_enabled)]
-pub mod console {
-    use super::super::arch::console::CpuContext;
-    use crate::kernel::types::cpu_num_t;
-    use zx_types::{zx_duration_mono_t, zx_status_t};
-
-    unsafe extern "C" {
-        /// Requests the execution context of `target_cpu`, waiting up to `timeout`.
-        ///
-        /// # Safety
-        ///
-        /// The caller must ensure that interrupts are disabled on the calling CPU, `target_cpu` is
-        /// a valid CPU number, and `context` points to a valid, mutable `CpuContext`.
-        #[link_name = "cpp_x86_request_context"]
-        pub fn x86_request_context(
-            target_cpu: cpu_num_t,
-            timeout: zx_duration_mono_t,
-            context: *mut CpuContext,
-        ) -> zx_status_t;
-    }
-}
-
 /// FFI entry point for [`super::arch::prepare_uspace`].
 ///
 /// # Safety

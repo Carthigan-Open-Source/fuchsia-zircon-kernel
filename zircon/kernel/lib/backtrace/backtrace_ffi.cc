@@ -10,6 +10,12 @@
 
 #include <ktl/type_traits.h>
 
+#if defined(__x86_64__)
+#include <lib/backtrace/global_cpu_context_exchange.h>
+
+#include <kernel/ffi.h>
+#endif
+
 // The layout is shared with the Rust `Backtrace` in //zircon/kernel/lib/backtrace/src/mod.rs.
 struct BacktraceLayoutCheck {
   static_assert(ktl::is_standard_layout_v<Backtrace>);
@@ -25,3 +31,22 @@ struct BacktraceLayoutCheck {
   static_assert(Backtrace::FrameType::ReturnAddress == 0);
   static_assert(Backtrace::FrameType::PreciseLocation == 1);
 };
+
+#if defined(__x86_64__)
+
+static_assert(sizeof(CpuContext) == 448);
+static_assert(alignof(CpuContext) == 8);
+static_assert(offsetof(CpuContext, frame) == 0);
+static_assert(offsetof(CpuContext, backtrace) == 176);
+
+extern "C" {
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_global_cpu_context_exchange_request_context(
+    cpu_num_t target_cpu, zx_duration_mono_t timeout, CpuContext* context) {
+  return g_cpu_context_exchange.RequestContext(target_cpu, timeout, *context);
+}
+
+}  // extern "C"
+
+#endif  // defined(__x86_64__)

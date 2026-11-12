@@ -7,32 +7,32 @@
 #ifndef ZIRCON_KERNEL_LIB_LOCKUP_DETECTOR_INCLUDE_LIB_LOCKUP_DETECTOR_H_
 #define ZIRCON_KERNEL_LIB_LOCKUP_DETECTOR_INCLUDE_LIB_LOCKUP_DETECTOR_H_
 
-#include <assert.h>
-#include <lib/lockup_detector/inline_impl.h>
-#include <zircon/time.h>
+#include <zircon/compiler.h>
 
 // Documentation for this library can be found in kernel/lib/lockup_detector/README.md.
-
-// Initialize the lockup detector subsystem.
 //
-// This should be called once on the boot CPU (|BOOT_CPU_ID|), before we've gone SMP, but after the
-// platform timer has been initialized since it needs to perform ticks to time conversion.
-extern "C" void lockup_init();
+// The lockup detector is implemented in Rust; see lockup_detector.rs in this library's directory.
 
-// Initialize the lockup detector for the calling CPU.
+extern "C" {
+
+// Used to indicate the CPU is entering a critical section with name |name| where it might appear to
+// be locked up.
 //
-// This should be called once on each CPU after the platform timer has been initialized and after
-// the boot CPU has called |lockup_init|.
-extern "C" void lockup_percpu_init();
-
-// Shutdown the lockup detector for the calling CPU.
+// |name| must be a non-null NUL-terminated C string with static lifetime.
 //
-// This should be called once on each CPU prior to suspending or taking it offline.
-void lockup_percpu_shutdown();
+// Must be called with preemption disabled or interrupts disabled.
+//
+// Do not use directly.  Use |LOCKUP_BEGIN| macro instead.
+void lockup_begin(const char* name) __NONNULL((1));
 
-// Accessors exposed for testing.
-zx_ticks_t lockup_get_cs_threshold_ticks();
-void lockup_set_cs_threshold_ticks(zx_ticks_t ticks);
+// Used to indicate the CPU has left a critical section.
+//
+// Must be called with preemption disabled or interrupts disabled.
+//
+// Do not use directly.  Use |LOCKUP_END| macro instead.
+void lockup_end();
+
+}  // extern "C"
 
 #define LOCKUP_CRITICAL_SECTION_ENALBED 1
 
@@ -45,61 +45,9 @@ void lockup_set_cs_threshold_ticks(zx_ticks_t ticks);
   do {               \
     lockup_end();    \
   } while (false)
-#define LOCKUP_TIMED_BEGIN(name) \
-  do {                           \
-    lockup_timed_begin(name);    \
-  } while (false)
-#define LOCKUP_TIMED_END() \
-  do {                     \
-    lockup_timed_end();    \
-  } while (false)
 #else
 #define LOCKUP_BEGIN(name)
 #define LOCKUP_END()
-#define LOCKUP_TIMED_BEGIN(name)
-#define LOCKUP_TIMED_END()
 #endif
-
-// Used to indicate the CPU is entering a critical section with name |name| where it might appear to
-// be locked up.
-//
-// |name| must have static lifetime.
-//
-// Must be called with preemption disabled or interrupts disabled.
-//
-// Do not use directly.  Use |LOCKUP_BEGIN| macro instead.
-inline void lockup_begin(const char* name);
-
-// Used to indicate the CPU has left a critical section.
-//
-// Must be called with preemption disabled or interrupts disabled.
-//
-// Do not use directly.  Use |LOCKUP_END| macro instead.
-inline void lockup_end();
-
-// Same as lockup_begin except the critical section is timed.
-void lockup_timed_begin(const char* name);
-
-// Same as lockup_end except the critical section is timed.
-void lockup_timed_end();
-
-// Returns the number of times a "critical section threshold exceeded" oops was triggered.
-int64_t lockup_get_critical_section_oops_count();
-
-// Returns the number of times a "no heartbeat" oops was triggered.
-int64_t lockup_get_no_heartbeat_oops_count();
-
-extern "C" {
-zx_duration_boot_ticks_t cpp_lockup_get_cs_threshold_ticks();
-zx_duration_boot_t cpp_lockup_get_hb_period();
-zx_duration_boot_t cpp_lockup_get_hb_threshold();
-void cpp_lockup_timed_begin(const char* name);
-void cpp_lockup_timed_end();
-int64_t cpp_lockup_get_critical_section_oops_count();
-int64_t cpp_lockup_get_no_heartbeat_oops_count();
-void cpp_lockup_percpu_shutdown();
-bool cpp_can_dump_registers_and_backtrace();
-zx_status_t cpp_dump_registers_and_backtrace_stdout(uint32_t cpu);
-}
 
 #endif  // ZIRCON_KERNEL_LIB_LOCKUP_DETECTOR_INCLUDE_LIB_LOCKUP_DETECTOR_H_

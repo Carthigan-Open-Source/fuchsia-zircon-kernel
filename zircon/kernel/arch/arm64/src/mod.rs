@@ -8,6 +8,7 @@ pub mod arch;
 mod asid_allocator;
 pub mod cache;
 pub mod crashlog;
+pub mod dap;
 pub mod debugger;
 mod exceptions;
 mod feature;
@@ -38,7 +39,7 @@ pub use cache::clean_dcache_range;
 pub use feature::MPIDR_EL1_RAW;
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
-pub use mmu::arm64_mmu_early_init;
+pub use mmu::{arm64_mmu_early_init, arm64_mmu_translate};
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{

@@ -4,487 +4,932 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Lockup detector diagnostics and console commands.
+//! The lockup detector: per-CPU heartbeats and timed critical sections that let CPUs notice when
+//! one of their peers has stopped making progress.
+//!
+//! Documentation for this library can be found in kernel/lib/lockup_detector/README.md.
 
-use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char};
-use core::mem::offset_of;
+#[path = "diagnostics.rs"]
+mod diagnostics;
+#[path = "inline_impl.rs"]
+mod inline_impl;
+#[path = "state.rs"]
+mod state;
+#[cfg(ktest)]
+#[path = "tests.rs"]
+mod tests;
+
+pub use diagnostics::{can_dump_registers_and_backtrace, dump_registers_and_backtrace};
+pub use inline_impl::{lockup_begin, lockup_begin_raw, lockup_begin_raw_on_cpu, lockup_end};
+pub use state::LockupDetectorState;
+
+use core::ffi::{CStr, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering, compiler_fence};
-use zx_types::{zx_duration_boot_t, zx_duration_boot_ticks_t, zx_instant_boot_ticks_t};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE, curr_cpu_num};
-use crate::kernel::event_limiter::EventLimiter;
-use crate::kernel::mp::SMP_MAX_CPUS;
-use crate::platform_rs::timer::{timer_get_ticks_to_time_ratio, zx_sec};
+use affine::{Ratio, Round};
+use boot_options::BootOptions;
+use debug::{dprintf, kernel_oops};
+use kprint::kprintln;
+use lazy_init::{LazyInit, NoCheck};
+use libc::stdio::{fprintf, stdout};
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
+use zx_types::{
+    zx_duration_boot_t, zx_duration_boot_ticks_t, zx_instant_boot_t, zx_instant_boot_ticks_t,
+};
 
-/// Per-CPU lockup detector state used for detecting the "heartbeat" condition.
-#[repr(C)]
-struct HeartbeatState {
-    /// A flag used to indicate that this CPU is participating in the heartbeat
-    /// mechanism. IOW - it is periodically recording that it is still running in
-    /// the `last_heartbeat` field, and after doing so it is checking on its peer
-    /// CPUs.
-    ///
-    /// TODO(johngro): Should we merge this field with `last_heartbeat`? Seems
-    /// like we should be able to use a sentinel value, such as 0, or
-    /// `ZX_TIME_INFINITE` to indicate that the mechanism is disabled.
-    active: AtomicBool,
+use diagnostics::{FailureSeverity, dump_common_diagnostics};
+use inline_impl::{call_if_outer_and_leave, enter};
 
-    /// The last time at which this CPU checked in.
-    last_heartbeat: AtomicI64,
+use crate::arch_rs::curr_cpu_num as arch_curr_cpu_num;
+use crate::counters::{Counter, define_kcounter};
+use crate::crashlog::STDOUT_PANIC_BUFFER;
+use crate::kernel::deadline::{Deadline, TimerSlack};
+use crate::kernel::mp::is_cpu_online;
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
+use crate::kernel::scheduler;
+use crate::kernel::timer::Timer;
+use crate::kernel::types::{INVALID_CPU, cpu_num_t};
+use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_suppress_petting};
+use crate::platform_rs::power::{
+    PanicStartHaltOtherCpus, PlatformHaltAction, ZirconCrashReason, platform_halt,
+    platform_panic_start_with_option,
+};
+use crate::platform_rs::timer::{
+    DurationBoot, current_boot_time, timer_current_boot_ticks, timer_get_ticks_to_time_ratio,
+    zx_msec, zx_usec,
+};
 
-    /// The largest gap between `last_heartbeat` and now ever observed by a checker.
-    /// Note that writes to the field are "protected" by the exclusive role of
-    /// "checker".
-    max_gap: AtomicI64,
-
-    /// Limiter for the rate at which heartbeat failures are reported. "Protected"
-    /// by the exclusive role of "checker".
-    alert_limiter: EventLimiter<{ zx_sec(1) }>,
-}
-
-/// Per-CPU lockup detector state used for detecting the "critical section"
-/// condition.
-#[repr(C)]
-struct CriticalSectionState {
-    /// Critical sections may be nested, so `lockup_timed_begin` and
-    /// `lockup_timed_end` (called as code enters and exits critical sections) must
-    /// keep track of the depth. This variable is only ever accessed by the code
-    /// entering and exiting the CS, and always on the same CPU, so there is no
-    /// need for it to be atomic. However, because an interrupt may fire as a
-    /// thread enters a critical section and the interrupt handler itself may
-    /// enter a critical section, compiler fences must be used when accessing to
-    /// ensure that compiler reordering does not lead to problem.
-    ///
-    /// Accessed only by this CPU. Wrapped in `UnsafeCell` as it is mutated through the shared
-    /// `LOCKUP_DETECTOR_PER_CPU_STATE` static (see [`lockup_begin`] and [`lockup_end`]).
-    depth: UnsafeCell<u32>,
-
-    /// The name of the active critical section, if any. May be nullptr.
-    ///
-    /// Accessed by both this CPU and observers.
-    name: AtomicPtr<c_char>,
-
-    /// The worst case CS time ever observed by the critical section thread as it
-    /// exits the critical section. This variable is written only by the CPU
-    /// exiting the critical section, but is read by other CPUs during the
-    /// heartbeat sanity checks. While the thread exiting the critical section
-    /// reports the worst case time via this variable, only the threads
-    /// performing heartbeat sanity checks will ever report issues (via an OOPS)
-    /// as a result of a new worst case value.
-    ///
-    /// Accessed by both this CPU and observers.
-    worst_case_ticks: AtomicI64,
-
-    /// The time (tick count) at which the CPU entered the critical section.
-    ///
-    /// This field is used to establish Release-Acquire ordering of changes made
-    /// by critical section threads and observed by observers.
-    ///
-    /// Accessed by both this CPU and observers.
-    begin_ticks: AtomicI64,
-
-    /// State variable used to de-dupe the critical section lockup events for the
-    /// purposes of updating kcounters.
-    ///
-    /// Accessed only by observers. Wrapped in `UnsafeCell` as observers mutate it through the
-    /// shared `LOCKUP_DETECTOR_PER_CPU_STATE` static.
-    last_counted_begin_ticks: UnsafeCell<zx_instant_boot_ticks_t>,
-
-    /// The largest worst case value ever _reported_ by a heartbeat checker.
-    /// This variable is only ever used by the current checker, and the
-    /// acquire/release semantics of the `current_checker_id` variable should
-    /// ensure that it is coherent on architectures with weak memory ordering.
-    ///
-    /// Accessed only by observers. Wrapped in `UnsafeCell` as observers mutate it through the
-    /// shared `LOCKUP_DETECTOR_PER_CPU_STATE` static.
-    reported_worst_case_ticks: UnsafeCell<zx_duration_boot_ticks_t>,
-
-    /// The alert limiter used to rate limit warnings printed for ongoing
-    /// critical section times (eg; CPUs which enter critical sections, but don't
-    /// exit them for so long that a heartbeat checker notices them).
-    ///
-    /// Accessed only by observers.
-    ongoing_call_alert_limiter: EventLimiter<{ zx_sec(1) }>,
-
-    /// The alert limiter used to rate limit warnings printed when the heartbeat
-    /// monitor notices new, unreported, worst case values.
-    ///
-    /// Accessed only by observers.
-    worst_case_alert_limiter: EventLimiter<{ zx_sec(1) }>,
-}
-
-/// Per-CPU state for lockup detector (`struct LockupDetectorState`).
-#[repr(C)]
-struct LockupDetectorState {
-    _align: CpuAlignMarker,
-
-    /// The ID of CPU who is currently performing a check of this CPUs conditions,
-    /// or `INVALID_CPU` if no CPU currently is. Used to prevent multiple CPUs from
-    /// recognizing and reporting the same condition on the same CPU concurrently.
-    ///
-    /// TODO(johngro): This really should just be a spinlock which is only ever
-    /// try-locked during the check. If spinlocks had a trylock operation which
-    /// was compatible with clang static analysis, we could make use of it here
-    /// along with static annotations to catch mistakes.
-    current_checker_id: AtomicU32,
-
-    /// Per-CPU lockup detector state used for detecting the "heartbeat" condition.
-    heartbeat: HeartbeatState,
-
-    /// Per-CPU lockup detector state used for detecting the "critical section" condition.
-    critical_section: CriticalSectionState,
-}
-
-zr::static_assert!(size_of::<LockupDetectorState>() == 2 * MAX_CACHE_LINE);
-zr::static_assert!(align_of::<LockupDetectorState>() == MAX_CACHE_LINE);
-zr::static_assert!(offset_of!(LockupDetectorState, current_checker_id) == 0);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat) == 8);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.active) == 8);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.last_heartbeat) == 16);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.max_gap) == 24);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.alert_limiter) == 32);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section) == 40);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.depth) == 40);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.name) == 48);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.worst_case_ticks) == 56);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.begin_ticks) == 64);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.last_counted_begin_ticks) == 72
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.reported_worst_case_ticks) == 80
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.ongoing_call_alert_limiter) == 88
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.worst_case_alert_limiter) == 96
-);
-
-#[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// Per-CPU lockup detector state array defined in `lockup_detector.cc`.
-    ///
-    /// Although this static is immutable, every field of `LockupDetectorState` that is mutated
-    /// (by Rust or C++) is atomic or wrapped in `UnsafeCell`, as mutating any other byte of an
-    /// immutable static is undefined behavior.
-    #[link_name = "gLockupDetectorPerCpuState"]
-    static LOCKUP_DETECTOR_PER_CPU_STATE: [LockupDetectorState; SMP_MAX_CPUS];
-
-    /// Returns the critical section lockup threshold in ticks.
-    ///
-    /// # Safety
-    ///
-    /// Always safe to call; performs a relaxed atomic load of the critical section threshold.
-    fn cpp_lockup_get_cs_threshold_ticks() -> zx_duration_boot_ticks_t;
-    /// Returns the heartbeat period in nanoseconds.
-    ///
-    /// # Safety
-    ///
-    /// Always safe to call; performs a relaxed atomic load of the heartbeat period.
-    fn cpp_lockup_get_hb_period() -> zx_duration_boot_t;
-    /// Returns the heartbeat age threshold in nanoseconds.
-    ///
-    /// # Safety
-    ///
-    /// Always safe to call; performs a relaxed atomic load of the heartbeat threshold.
-    fn cpp_lockup_get_hb_threshold() -> zx_duration_boot_t;
-    /// Enters a named timed critical section on the current CPU.
-    ///
-    /// # Safety
-    ///
-    /// `name` must be a valid `'static` null-terminated C string, and preemption or interrupts
-    /// must be disabled on the current CPU.
-    fn cpp_lockup_timed_begin(name: *const c_char);
-    /// Exits a timed critical section on the current CPU.
-    ///
-    /// # Safety
-    ///
-    /// Must balance a preceding `cpp_lockup_timed_begin` call on the same CPU with preemption or
-    /// interrupts disabled.
-    fn cpp_lockup_timed_end();
-    /// Returns the number of times a "critical section threshold exceeded" oops was triggered.
-    fn cpp_lockup_get_critical_section_oops_count() -> i64;
-    /// Returns the number of times a "no heartbeat" oops was triggered.
-    fn cpp_lockup_get_no_heartbeat_oops_count() -> i64;
-    fn cpp_lockup_percpu_shutdown();
-    fn cpp_can_dump_registers_and_backtrace() -> bool;
-    fn cpp_dump_registers_and_backtrace_stdout(cpu: u32) -> zx_types::zx_status_t;
-
-    /// Initialize the lockup detector for the calling CPU.
-    ///
-    /// This should be called once on each CPU after the platform timer has been initialized and
-    /// after the boot CPU has called `lockup_init`.
-    ///
-    /// # Safety
-    ///
-    /// - The calling CPU's `percpu` must be installed, by `percpu::InitializeBoot()` on the boot
-    ///   CPU and `percpu::InitializeSecondaryFinish()` on a secondary: this dereferences
-    ///   `arch_get_curr_percpu()`, which is null until then.
-    /// - The caller must stay on the calling CPU for the whole call. This reads the CPU number and
-    ///   the `percpu` pointer separately, and [`Timer::set_deadline`]'s requirement that nothing
-    ///   sets or cancels the CPU's heartbeat timer concurrently rests on that.
-    /// - `lockup_init` must have returned, on this CPU or before it started: this reads the
-    ///   non-atomic heartbeat period `lockup_init` writes.
-    ///
-    /// [`Timer::set_deadline`]: crate::kernel::timer::Timer::set_deadline
-    pub fn lockup_percpu_init();
+    // Defined in //zircon/kernel/lib/crypto/global_prng.cc.
+    fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
 }
+
+/// Whether critical section instrumentation is compiled in (`LOCKUP_CRITICAL_SECTION_ENALBED`).
+const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
+
+// Counter for the number of lockups detected.
+define_kcounter!(COUNTER_LOCKUP_CS_COUNT, "lockup_detector.critical_section.count", Sum);
+
+// Counters for number of lockups exceeding a given duration.
+define_kcounter!(
+    COUNTER_LOCKUP_CS_EXCEEDING_10MS,
+    "lockup_detector.critical_section.exceeding_ms.10",
+    Sum
+);
+define_kcounter!(
+    COUNTER_LOCKUP_CS_EXCEEDING_1000MS,
+    "lockup_detector.critical_section.exceeding_ms.1000",
+    Sum
+);
+define_kcounter!(
+    COUNTER_LOCKUP_CS_EXCEEDING_100000MS,
+    "lockup_detector.critical_section.exceeding_ms.100000",
+    Sum
+);
+
+// Counts the number of times the lockup detector has emitted a "no heartbeat" oops.
+define_kcounter!(COUNTER_LOCKUP_NO_HEARTBEAT_OOPS, "lockup_detector.no_heartbeat_oops", Sum);
 
 #[inline]
 fn ticks_to_duration(ticks: zx_duration_boot_ticks_t) -> zx_duration_boot_t {
-    timer_get_ticks_to_time_ratio().scale::<0>(ticks)
+    timer_get_ticks_to_time_ratio().scale::<{ Round::DOWN }>(ticks)
 }
 
-/// Accessors for `CriticalSectionLockupChecker`.
-pub struct CriticalSectionLockupChecker;
+#[inline]
+fn duration_to_ticks(duration: zx_duration_boot_t) -> zx_duration_boot_ticks_t {
+    timer_get_ticks_to_time_ratio().inverse().scale::<{ Round::DOWN }>(duration)
+}
 
-impl CriticalSectionLockupChecker {
-    /// Returns the critical section lockup threshold in ticks.
-    #[inline]
-    pub fn threshold_ticks() -> zx_duration_boot_ticks_t {
-        // SAFETY: Safe FFI call into `CriticalSectionLockupChecker::threshold_ticks()`.
-        unsafe { cpp_lockup_get_cs_threshold_ticks() }
+/// The exclusive role of reporting a fatal condition and rebooting the system.  It is acquired
+/// like a try-lock and never released.
+struct FatalConditionReporterRole {
+    reporter_id: AtomicU32,
+}
+
+impl FatalConditionReporterRole {
+    const fn new() -> Self {
+        Self { reporter_id: AtomicU32::new(INVALID_CPU) }
+    }
+
+    fn acquire(&self) -> bool {
+        // A fatal condition has been observed and we are on the road to rebooting.
+        // Attempt to pet the watchdog one last time, then suppress all future pets.
+        // If anything goes wrong from here on out which prevents us from reporting
+        // the fatal condition, we want the HW WDT (if present) to reboot us.
+        // SAFETY: The watchdog driver, if any, is registered once during single-threaded early
+        // boot, before the timer callbacks that perform checks can run, so the registered driver
+        // is valid.
+        unsafe {
+            hw_watchdog_pet();
+            hw_watchdog_suppress_petting(true);
+        }
+
+        // Now that the WDT is armed, attempt to assume the role of the fatal
+        // condition reporter.  If we fail, then someone else is already in the
+        // process of reporting the fatal condition.  We will just leave them to
+        // their task.  If they hang while attempting to write a crashlog and reboot
+        // the system, the HW WDT will end up rebooting the system for them (if
+        // present).
+        let current_cpu = arch_curr_cpu_num();
+        self.reporter_id
+            .compare_exchange(INVALID_CPU, current_cpu, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// No one should ever actually release the role of the fatal condition
+    /// reporter.  Even so, we need to have a call to "release" in place in order
+    /// to balance the acquire.  If we ever _do_ actually make it to this function,
+    /// it means that the CPU which was assigned the role of fatal condition
+    /// reporter failed to reboot the system for some bizarre reason.  Do our best
+    /// to panic the system in this case.
+    fn release(&self) -> ! {
+        panic!("Fatal condition reporter failed to reboot!");
     }
 }
 
-/// Accessors for `HeartbeatLockupChecker`.
-pub struct HeartbeatLockupChecker;
+static FATAL_CONDITION_REPORTER_ROLE: FatalConditionReporterRole =
+    FatalConditionReporterRole::new();
+
+/// Checks that each CPU keeps emitting heartbeats.
+struct HeartbeatLockupChecker;
+
+// Note that the following static parameters are non-atomic because they are
+// currently setup only once by the primary CPU before any other CPUs have
+// started, and because they cannot change after setup. If we ever turn these
+// into dynamic properties which can be adjusted while the system is running,
+// we need to come back here and make them atomics with proper memory order
+// semantics.
+
+/// The period at which CPUs emit heartbeats.  0 means heartbeats are disabled.
+static HEARTBEAT_PERIOD: LazyInit<zx_duration_boot_t, NoCheck> = LazyInit::uninit();
+
+/// If a CPU's most recent heartbeat is older than this threshold, it is
+/// considered to be locked up and a KERNEL OOPS will be triggered.
+static HEARTBEAT_THRESHOLD: LazyInit<zx_duration_boot_t, NoCheck> = LazyInit::uninit();
+
+/// If a CPU's most recent heartbeat is older than this threshold, it is
+/// considered to be locked up and crashlog will be generated followed by a
+/// reboot.
+static HEARTBEAT_FATAL_THRESHOLD: LazyInit<zx_duration_boot_t, NoCheck> = LazyInit::uninit();
 
 impl HeartbeatLockupChecker {
-    /// Returns the period at which CPUs emit heartbeats.
     #[inline]
-    pub fn period() -> zx_duration_boot_t {
-        // SAFETY: Safe FFI call into `HeartbeatLockupChecker::period()`.
-        unsafe { cpp_lockup_get_hb_period() }
+    fn period() -> zx_duration_boot_t {
+        // SAFETY: Initialized once on the boot CPU in `lockup_init()` before any reader runs.
+        unsafe { *HEARTBEAT_PERIOD.get_unchecked() }
     }
 
-    /// Returns the heartbeat age threshold.
     #[inline]
-    pub fn threshold() -> zx_duration_boot_t {
-        // SAFETY: Safe FFI call into `HeartbeatLockupChecker::threshold()`.
-        unsafe { cpp_lockup_get_hb_threshold() }
+    fn threshold() -> zx_duration_boot_t {
+        // SAFETY: Initialized once on the boot CPU in `lockup_init()` before any reader runs.
+        unsafe { *HEARTBEAT_THRESHOLD.get_unchecked() }
+    }
+
+    #[inline]
+    fn fatal_threshold() -> zx_duration_boot_t {
+        // SAFETY: Initialized once on the boot CPU in `lockup_init()` before any reader runs.
+        unsafe { *HEARTBEAT_FATAL_THRESHOLD.get_unchecked() }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called at most once on the boot CPU before secondary CPUs start and before
+    /// `period`, `threshold`, or `fatal_threshold` are read.
+    unsafe fn init_static_params() {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            HEARTBEAT_PERIOD
+                .init(zx_msec(BootOptions::get().lockup_detector_heartbeat_period_ms as i64));
+            HEARTBEAT_THRESHOLD.init(zx_msec(
+                BootOptions::get().lockup_detector_heartbeat_age_threshold_ms as i64,
+            ));
+            HEARTBEAT_FATAL_THRESHOLD
+                .init(zx_msec(BootOptions::get().lockup_detector_age_fatal_threshold_ms as i64));
+        }
+    }
+
+    // TODO(johngro): once state.current_checker_id becomes a more formal
+    // spinlock, come back here and require its token.
+    fn perform_check(state: &LockupDetectorState, cpu: cpu_num_t, now_boot: zx_instant_boot_t) {
+        // If the heartbeat mechanism is currently not active for this CPU, just skip
+        // all of the checks.
+        let hb_state = &state.heartbeat;
+        if !hb_state.active.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // Observe each of the details we need to know to make a determination of
+        // whether or not we should report a failure.
+        let observed_last_heartbeat = hb_state.last_heartbeat.load(Ordering::SeqCst);
+        let observed_age: zx_duration_boot_t = now_boot.saturating_sub(observed_last_heartbeat);
+        let cs_state = &state.critical_section;
+        // Note, we're loading name with relaxed semantics so there is nothing
+        // ensuring that we see the "lastest value".  Idealy we'd use
+        // Ordering::Acquire when reading name and Ordering::Release when
+        // writing.  However, doing so has a measusrable performance impact and it's
+        // crucial to minimize lockup_detector overhead.  We tolerate stale values
+        // because we're only using name to help us find the point where the lockup
+        // occurred.
+        let observed_name = cs_state.name.load(Ordering::Relaxed);
+
+        // If this is the worst gap we have ever seen, record that fact now.
+        if observed_age > hb_state.max_gap.load(Ordering::SeqCst) {
+            hb_state.max_gap.store(observed_age, Ordering::SeqCst);
+        }
+
+        // A shared closure used to report errors in a consistent fashion, either to
+        // just stdout, or to the stdout_panic buffer in the case that this is a fatal
+        // condition.
+        let report_failure = |severity: FailureSeverity| {
+            let output_target = if severity == FailureSeverity::Fatal {
+                STDOUT_PANIC_BUFFER.as_mut_ptr()
+            } else {
+                stdout()
+            };
+
+            // Print an OOPS header so that we properly trigger tefmo checks, but only
+            // send it to stdout.  If this a fatal failure, we don't want to waste any
+            // bytes saying "OOPS" in the crashlog.  It should be pretty clear from the
+            // fact that we are filing a crashlog that things went pretty seriously
+            // wrong.
+            kernel_oops!("");
+            // SAFETY: `output_target` is one of the two `'static` `FILE`s, the format string's
+            // conversions match the arguments, `observed_name` is null or a `'static` C string,
+            // and the timer callback runs with interrupts disabled.
+            unsafe {
+                fprintf(
+                    output_target,
+                    c"lockup_detector: no heartbeat from CPU-%u in %ld ms, last_heartbeat=%ld \
+                      observed now=%ld name=%s.\nReported by [CPU-%u] (message rate limited)\n"
+                        .as_ptr(),
+                    cpu,
+                    observed_age / zx_msec(1),
+                    observed_last_heartbeat,
+                    now_boot,
+                    if observed_name.is_null() {
+                        c"unknown".as_ptr()
+                    } else {
+                        observed_name.cast_const()
+                    },
+                    arch_curr_cpu_num(),
+                );
+                dump_common_diagnostics(cpu, output_target, severity);
+            }
+        };
+
+        // If we have a fatal threshold configured, and we have exceeded that
+        // threshold, then it is time to file a crashlog and reboot the system.
+        if Self::fatal_threshold() > 0
+            && observed_age > Self::fatal_threshold()
+            && FATAL_CONDITION_REPORTER_ROLE.acquire()
+        {
+            // Leave the other CPUs running so we can gather diagnostics.
+            platform_panic_start_with_option(PanicStartHaltOtherCpus::No);
+            report_failure(FailureSeverity::Fatal);
+            platform_halt(PlatformHaltAction::Reboot, ZirconCrashReason::SoftwareWatchdog);
+            #[allow(unreachable_code)]
+            FATAL_CONDITION_REPORTER_ROLE.release();
+        }
+
+        if Self::threshold() > 0
+            && observed_age > Self::threshold()
+            && hb_state.alert_limiter.ready()
+        {
+            COUNTER_LOCKUP_NO_HEARTBEAT_OOPS.add(1);
+            report_failure(FailureSeverity::Oops);
+        }
     }
 }
 
-/// Must match `LOCKUP_CRITICAL_SECTION_ENALBED` in `<lib/lockup_detector.h>`, which, when 0,
-/// compiles the C++ `lockup_begin()` and `lockup_end()` calls out of `LOCKUP_BEGIN` and
-/// `LOCKUP_END`.
-const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
+/// Checks that no CPU spends too long in a timed critical section.
+struct CriticalSectionLockupChecker;
 
-/// Returns the critical section state of the calling CPU.
-///
-/// Only a raw pointer is returned, as other CPUs concurrently access the state.
-#[inline(always)]
-fn current_critical_section_state() -> *const CriticalSectionState {
-    let cpu = curr_cpu_num() as usize;
-    // As for the C++ `gLockupDetectorPerCpuState[arch_curr_cpu_num()]`, the index is not bounds
-    // checked outside of debug builds, as these accesses are on the monitored spinlock hot path.
-    debug_assert!(cpu < SMP_MAX_CPUS);
-    // SAFETY: `LOCKUP_DETECTOR_PER_CPU_STATE` is a valid static array of `SMP_MAX_CPUS` elements,
-    // and the number of the calling CPU is always less than `SMP_MAX_CPUS`, so `cpu` indexes an
-    // element of it. Only raw pointers to the element and its field are formed.
-    unsafe {
-        let state = (&raw const LOCKUP_DETECTOR_PER_CPU_STATE).cast::<LockupDetectorState>();
-        &raw const (*state.add(cpu)).critical_section
-    }
+/// Provides histogram-like kcounter functionality.
+struct CounterBucket {
+    exceeding: zx_duration_boot_t,
+    counter: Counter,
 }
 
-/// Indicates that the calling CPU is entering a critical section named `name`, where it might
-/// appear to be locked up (`LOCKUP_BEGIN`).
-///
-/// This is the Rust equivalent of the C++ `lockup_begin()` in
-/// `<lib/lockup_detector/inline_impl.h>`, and must stay in sync with it.
-///
-/// # Safety
-///
-/// The caller must have preemption or interrupts disabled on the calling CPU, and must balance
-/// this call with a [`lockup_end`] on the same CPU (including before returning from an interrupt
-/// handler if called from interrupt context). Also, any interrupt handler on the same CPU that
-/// calls [`lockup_begin`] must balance its own [`lockup_begin`] / [`lockup_end`] calls before
-/// returning.
-#[inline]
-pub unsafe fn lockup_begin(name: &'static CStr) {
-    if !LOCKUP_CRITICAL_SECTION_ENABLED {
-        return;
-    }
-    let cs_state = current_critical_section_state();
-    // SAFETY: `cs_state` points to the calling CPU's live `CriticalSectionState`, whose `depth` is
-    // only accessed by that CPU, which the caller keeps this thread on. An interrupt handler on
-    // this CPU may enter and leave a critical section of its own, but restores `depth` before
-    // returning.
-    let depth = unsafe { (*cs_state).depth.get() };
+const COUNTER_BUCKETS: [CounterBucket; 3] = [
+    CounterBucket { exceeding: zx_msec(10), counter: COUNTER_LOCKUP_CS_EXCEEDING_10MS },
+    CounterBucket { exceeding: zx_msec(1000), counter: COUNTER_LOCKUP_CS_EXCEEDING_1000MS },
+    CounterBucket { exceeding: zx_msec(100000), counter: COUNTER_LOCKUP_CS_EXCEEDING_100000MS },
+];
 
-    // We must maintain the invariant that if a call to `lockup_begin` increments the depth, the
-    // matching call to `lockup_end` decrements it. The most reliable way to accomplish that is to
-    // always increment and always decrement.
-    //
-    // SAFETY: As above, `depth` is valid and only accessed by this CPU. Raw pointer `read` and
-    // `write` avoid materializing a `&mut u32` reference across the read-modify-write when
-    // interrupts are enabled.
-    let new_depth = unsafe {
-        let new_depth = depth.read().wrapping_add(1);
-        depth.write(new_depth);
-        new_depth
-    };
-    if new_depth != 1 {
-        // Matches the C++ `likely(outermost)`: nested critical sections are rare.
+/// These thresholds control whether critical section checking is enabled and how long is "too
+/// long".
+///
+/// A non-zero `CS_THRESHOLD_TICKS` enables critical section checking with a non-fatal action (log,
+/// but don't reboot).
+///
+/// A non-zero `CS_FATAL_THRESHOLD_TICKS` enables critical section checking with a fatal action
+/// (reboot).
+///
+/// These values are expressed in units of ticks rather than nanoseconds because it is faster to
+/// read the platform timer's tick count than to get current_boot_time().
+///
+/// These variables are atomic because, although set early during lockup detector initialization,
+/// their values may change to facilitate testing (see `lockup_set_cs_threshold_ticks`).  Use
+/// relaxed operations because these fields are accessed within the critical section and must be
+/// fast.
+static CS_THRESHOLD_TICKS: RelaxedAtomicI64 = RelaxedAtomicI64::new(0);
+/// See [`CS_THRESHOLD_TICKS`].
+static CS_FATAL_THRESHOLD_TICKS: RelaxedAtomicI64 = RelaxedAtomicI64::new(0);
+
+/// The smallest bucket threshold in ticks; initialized once on the boot CPU in `lockup_init()`
+/// before secondary CPUs start and never modified afterwards.
+static CS_WORST_CASE_THRESHOLD_TICKS: LazyInit<zx_duration_boot_ticks_t, NoCheck> =
+    LazyInit::uninit();
+
+impl CriticalSectionLockupChecker {
+    #[inline]
+    fn threshold_ticks() -> zx_duration_boot_ticks_t {
+        CS_THRESHOLD_TICKS.load()
+    }
+
+    #[inline]
+    fn set_threshold_ticks(val: zx_duration_boot_ticks_t) {
+        CS_THRESHOLD_TICKS.store(val)
+    }
+
+    #[inline]
+    fn fatal_threshold_ticks() -> zx_duration_boot_ticks_t {
+        CS_FATAL_THRESHOLD_TICKS.load()
+    }
+
+    #[inline]
+    fn worst_case_threshold_ticks() -> zx_duration_boot_ticks_t {
+        // SAFETY: Initialized once on the boot CPU in `lockup_init()` before any reader runs.
+        unsafe { *CS_WORST_CASE_THRESHOLD_TICKS.get_unchecked() }
+    }
+
+    #[inline]
+    fn is_enabled() -> bool {
+        Self::threshold_ticks() > 0 || Self::fatal_threshold_ticks() > 0
+    }
+
+    /// # Safety
+    ///
+    /// Must be called at most once on the boot CPU before secondary CPUs start and before
+    /// `worst_case_threshold_ticks` is read (mutually exclusive with [`Self::init_disabled`]).
+    unsafe fn init_static_params() {
+        let threshold_duration =
+            zx_msec(BootOptions::get().lockup_detector_critical_section_threshold_ms as i64);
+        CS_THRESHOLD_TICKS.store(duration_to_ticks(threshold_duration));
+
+        let fatal_threshold_duration =
+            zx_msec(BootOptions::get().lockup_detector_critical_section_fatal_threshold_ms as i64);
+        CS_FATAL_THRESHOLD_TICKS.store(duration_to_ticks(fatal_threshold_duration));
+
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            CS_WORST_CASE_THRESHOLD_TICKS.init(duration_to_ticks(COUNTER_BUCKETS[0].exceeding));
+        }
+    }
+
+    /// Initializes `CS_WORST_CASE_THRESHOLD_TICKS` to its disabled sentinel (`MAX`, matching C++)
+    /// when critical section checking is disabled in `lockup_init()`, so tests that temporarily
+    /// override `CS_THRESHOLD_TICKS` still read an initialized threshold.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once on the boot CPU before secondary CPUs start and before
+    /// `worst_case_threshold_ticks` is read (mutually exclusive with [`Self::init_static_params`]).
+    unsafe fn init_disabled() {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            CS_WORST_CASE_THRESHOLD_TICKS.init(zx_duration_boot_ticks_t::MAX);
+        }
+    }
+
+    #[inline]
+    fn record_critical_section_bucket_counters(lockup_ticks: zx_duration_boot_ticks_t) {
+        // Fast abort if the time spent in the critical sections is less than the
+        // minimum bucket threshold.
+        if lockup_ticks < Self::worst_case_threshold_ticks() {
+            return;
+        }
         core::hint::cold_path();
-        return;
+
+        let lockup_duration = ticks_to_duration(lockup_ticks);
+        for bucket in COUNTER_BUCKETS.iter().rev() {
+            if lockup_duration >= bucket.exceeding {
+                bucket.counter.add(1);
+                break;
+            }
+        }
     }
 
-    // This is the outermost critical section. However, we may be racing with an interrupt handler
-    // that may call into `lockup_begin`. Use a compiler fence to ensure that the compiler cannot
-    // reorder upcoming stores to precede the depth=1 store above. If the compiler were to make
-    // such a reordering, the `lockup_begin` call made by the interrupt handler may incorrectly
-    // believe its critical section is the outermost critical section because it has not seen our
-    // depth=1 store.
-    //
-    // Note, there is a small gap here where the `CriticalSectionLockupChecker` may fail to notice
-    // a lockup (though the `HeartbeatLockupChecker` may still detect it). Consider the following:
-    //
-    //   1. We have stored depth=1, but not yet stored `begin_ticks`.
-    //   2. An interrupt fires and the handler calls `lockup_begin`.
-    //   3. The handler sees that depth is 1 so it does nothing.
-    //   4. The CPU enters an infinite loop.
-    //   5. `CriticalSectionLockupChecker` sees that `begin_ticks` has not been set so it assumes
-    //      the CPU is not in a critical section.
-    //
-    // If interrupts are enabled at the time of the infinite loop in step 4, the system may never
-    // detect the problem. If instead of an infinite loop we just spend a lot of time in the
-    // interrupt handler, we may never know it because `begin_ticks` would only get set by the
-    // outer critical section *after* returning from the handler.
-    //
-    // One way to close the gap would be to use `begin_ticks` rather than depth to determine if
-    // we're already in a critical section. Instead of storing `begin_ticks` when depth=1, we would
-    // store `begin_ticks` only if it's currently unset (i.e. use an atomic compare and exchange
-    // with an expected value of 0). However, this would increase the cost of critical section
-    // instrumentation. Because the gap is small and we have heartbeats we have chosen to live
-    // with it rather than pay the price of atomic compare and exchange.
-    compiler_fence(Ordering::SeqCst);
+    fn perform_check(
+        state: &LockupDetectorState,
+        cpu: cpu_num_t,
+        now_ticks: zx_instant_boot_ticks_t,
+    ) {
+        let cs_state = &state.critical_section;
 
-    // `Relaxed` rather than `Release` to minimize the performance impact. As a result,
-    // `HeartbeatLockupChecker` and `CriticalSectionLockupChecker` may see stale name values
-    // because there is nothing for them to synchronize-with.
-    //
-    // SAFETY: `cs_state` points to the calling CPU's live `CriticalSectionState`, and `name` is
-    // atomic.
-    unsafe { (*cs_state).name.store(name.as_ptr().cast_mut(), Ordering::Relaxed) };
-}
+        // Observe all of the info we need to make a decision as to whether or not there
+        // has been a condition violation.
+        let observed_threshold_ticks = Self::threshold_ticks();
+        // Use Acquire semantics to ensure that if we observe a previously stored `begin_ticks`
+        // value we will also observe stores to other fields that were issued prior to a Release on
+        // `begin_ticks`.
+        let observed_begin_ticks = cs_state.begin_ticks.load(Ordering::Acquire);
+        // See `HeartbeatLockupChecker::perform_check` for why `name` is loaded relaxed.
+        let observed_name = cs_state.name.load(Ordering::Relaxed);
+        // `worst_case_ticks` is a monotonic statistic that the Acquire above already orders behind
+        // the critical section's stores, so a relaxed load suffices.
+        let observed_worst_case_ticks = cs_state.worst_case_ticks.load(Ordering::Relaxed);
 
-/// Indicates that the calling CPU has left the critical section entered by the matching
-/// [`lockup_begin`] (`LOCKUP_END`).
-///
-/// This is the Rust equivalent of the C++ `lockup_end()` in
-/// `<lib/lockup_detector/inline_impl.h>`, and must stay in sync with it.
-///
-/// # Safety
-///
-/// The caller must have preemption or interrupts disabled on the calling CPU, and must balance a
-/// preceding [`lockup_begin`] call on the same CPU (including before returning from an interrupt
-/// handler if the matching [`lockup_begin`] was called in that interrupt handler). Also, any
-/// interrupt handler on the same CPU that calls [`lockup_begin`] must balance its own
-/// [`lockup_begin`] / [`lockup_end`] calls before returning.
-#[inline]
-pub unsafe fn lockup_end() {
-    if !LOCKUP_CRITICAL_SECTION_ENABLED {
-        return;
-    }
-    let cs_state = current_critical_section_state();
-    // SAFETY: As in `lockup_begin`.
-    let depth = unsafe { (*cs_state).depth.get() };
-    // SAFETY: As in `lockup_begin`, `depth` is valid and only accessed by this CPU.
-    if unsafe { depth.read() } == 1 {
-        // This is the outermost critical section. However, we may be racing with an interrupt
-        // handler that may call into `lockup_begin`. Use a compiler fence to ensure that the store
-        // below cannot be compiler reordered to precede the depth operations above.
-        compiler_fence(Ordering::SeqCst);
-        // See the comment in `lockup_begin` at the point where the name is stored.
+        // If observed_begin_ticks is non-zero, then the CPU we are checking is currently in a
+        // critical section.  Compute how long it has been in the CS and check to see
+        // if it exceeds any of our configured thresholds.
+        if observed_begin_ticks > 0 {
+            let age_ticks: zx_duration_boot_ticks_t =
+                now_ticks.saturating_sub(observed_begin_ticks);
+
+            // A shared closure used to report errors in a consistent fashion, either to
+            // just stdout, or to the stdout_panic buffer in the case that this is a fatal
+            // condition.
+            let report_failure = |severity: FailureSeverity| {
+                let output_target = if severity == FailureSeverity::Fatal {
+                    STDOUT_PANIC_BUFFER.as_mut_ptr()
+                } else {
+                    stdout()
+                };
+
+                // See the comment in HeartbeatLockupChecker::perform_check for an explanation of
+                // why this curious empty-string OOPS is here.
+                kernel_oops!("");
+                // SAFETY: `output_target` is one of the two `'static` `FILE`s, the format string's
+                // conversions match the arguments, `observed_name` is null or a `'static` C
+                // string, and the timer callback runs with interrupts disabled.
+                unsafe {
+                    fprintf(
+                        output_target,
+                        c"lockup_detector: CPU-%u in critical section for %ld ms, threshold=%ld \
+                          ms start=%ld now=%ld name=%s.\n\
+                          Reported by [CPU-%u] (message rate limited)\n"
+                            .as_ptr(),
+                        cpu,
+                        ticks_to_duration(age_ticks) / zx_msec(1),
+                        ticks_to_duration(observed_threshold_ticks) / zx_msec(1),
+                        ticks_to_duration(observed_begin_ticks),
+                        ticks_to_duration(now_ticks),
+                        if observed_name.is_null() {
+                            c"unknown".as_ptr()
+                        } else {
+                            observed_name.cast_const()
+                        },
+                        arch_curr_cpu_num(),
+                    );
+
+                    dump_common_diagnostics(cpu, output_target, severity);
+                }
+            };
+
+            // Check the fatal condition first.
+            if Self::fatal_threshold_ticks() > 0
+                && age_ticks >= Self::fatal_threshold_ticks()
+                && FATAL_CONDITION_REPORTER_ROLE.acquire()
+            {
+                // Leave the other CPUs running so we can gather diagnostics.
+                platform_panic_start_with_option(PanicStartHaltOtherCpus::No);
+                report_failure(FailureSeverity::Fatal);
+                platform_halt(PlatformHaltAction::Reboot, ZirconCrashReason::SoftwareWatchdog);
+                #[allow(unreachable_code)]
+                FATAL_CONDITION_REPORTER_ROLE.release();
+            }
+
+            // Next, check to see if our "oops" threshold was exceeded.
+            if observed_threshold_ticks > 0 && age_ticks >= observed_threshold_ticks {
+                // Threshold exceeded.  Record this in the kcounters if this is the first time
+                // we have seen this event, and then decide whether or not to print out an
+                // oops based on our rate limiter.
+                //
+                // `last_counted_begin_ticks` is only accessed by the current checker, whose
+                // exclusive role `current_checker_id` orders, so relaxed accesses suffice.
+                if cs_state.last_counted_begin_ticks.load(Ordering::Relaxed) != observed_begin_ticks
+                {
+                    COUNTER_LOCKUP_CS_COUNT.add(1);
+                    cs_state
+                        .last_counted_begin_ticks
+                        .store(observed_begin_ticks, Ordering::Relaxed);
+                }
+
+                if cs_state.ongoing_call_alert_limiter.ready() {
+                    report_failure(FailureSeverity::Oops);
+                }
+            }
+        }
+
+        // Next check to see if we have a new worst case time spent in a critical
+        // section to report.
         //
-        // SAFETY: `cs_state` points to the calling CPU's live `CriticalSectionState`, and `name`
-        // is atomic.
-        unsafe { (*cs_state).name.store(ptr::null_mut(), Ordering::Relaxed) };
-    } else {
-        // Matches the C++ `likely(outermost)`: nested critical sections are rare.
-        core::hint::cold_path();
-    }
-    // SAFETY: As above. Raw pointer `read` and `write` avoid materializing a `&mut u32` reference
-    // across the read-modify-write when interrupts are enabled.
-    unsafe {
-        debug_assert!(depth.read() > 0);
-        depth.write(depth.read().wrapping_sub(1));
+        // `reported_worst_case_ticks` is only accessed by the current checker, whose exclusive
+        // role `current_checker_id` orders, so relaxed accesses suffice.
+        if observed_worst_case_ticks > Self::worst_case_threshold_ticks()
+            && observed_worst_case_ticks
+                > cs_state.reported_worst_case_ticks.load(Ordering::Relaxed)
+            && cs_state.worst_case_alert_limiter.ready()
+        {
+            // Remember the last worst case we reported, so we don't report it multiple
+            // times.
+            cs_state.reported_worst_case_ticks.store(observed_worst_case_ticks, Ordering::Relaxed);
+
+            // Now go ahead and report the new worst case.
+            let duration = ticks_to_duration(observed_worst_case_ticks);
+            kprintln!(
+                "lockup_detector: CPU-{} encountered a new worst case critical section section \
+                 time of {} usec. Reported by [CPU-{}] (message rate limited)",
+                cpu,
+                duration / zx_usec(1),
+                arch_curr_cpu_num()
+            );
+        }
     }
 }
 
-/// Enters a timed critical section (`LOCKUP_TIMED_BEGIN`).
+/// Return an absolute deadline `duration` nanoseconds from now with positive jitter up to
+/// `percent`% of `duration`.
+fn deadline_with_jitter_after(duration: zx_duration_boot_t, percent: u32) -> Deadline {
+    debug_assert!(percent <= 100);
+    let max_delta = Ratio::new(percent, 100).scale::<{ Round::DOWN }>(duration);
+    let delta = if max_delta > 0 {
+        let mut seed = [0u8; 32];
+        // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
+        unsafe { cpp_global_prng_draw(seed.as_mut_ptr(), seed.len()) };
+        let mut rng = SmallRng::from_seed(seed);
+        rng.random_range(0..=max_delta)
+    } else {
+        0
+    };
+    Deadline::after_boot(DurationBoot(duration.saturating_add(delta)), TimerSlack::none())
+}
+
+/// Record that the current CPU is still alive by having it update its last
+/// heartbeat.  Then, check all of current CPU's peers to see if they have
+/// tripped any of our low level lockup detectors. This currently consists of:
+///
+/// 1) The heartbeat detector (verifies that CPU timers are working)
+/// 2) The critical section detector (verifies that no CPU spends too long in a
+///    critical section of code, such as an SMC call).
 ///
 /// # Safety
 ///
-/// `name` must be a valid `'static` null-terminated C string, and the caller must have preemption
-/// or interrupts disabled on the current CPU.
+/// `timer` must be the current CPU's `lockup_detector_timer`, which is firing, and `arg` must be
+/// the current CPU's `'static` [`LockupDetectorState`], as [`start_heartbeats`] passes them.
+unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
+    timer: *mut Timer,
+    now_boot: zx_instant_boot_t,
+    arg: *mut c_void,
+) {
+    let now_ticks = timer_current_boot_ticks().0;
+    let current_cpu = arch_curr_cpu_num();
+
+    // Record that we are still alive.
+    // SAFETY: The caller passes the `'static` `LockupDetectorState` that `start_heartbeats`
+    // scheduled this callback with.
+    let checker_state = unsafe { &*arg.cast_const().cast::<LockupDetectorState>() };
+    checker_state.heartbeat.last_heartbeat.store(now_boot, Ordering::SeqCst);
+
+    // Pet the HW WDT, but only if we have a fatal heartbeat threshold
+    // configured. We don't want the heartbeat checkers to be petting the dog if
+    // they don't plan to reboot the system if things start to get really bad.
+    if HeartbeatLockupChecker::fatal_threshold() > 0 {
+        // SAFETY: The watchdog driver, if any, is registered once during single-threaded early
+        // boot, before this timer callback can run, so the registered driver is valid.
+        unsafe { hw_watchdog_pet() };
+    }
+
+    // Now, check each of the lockup conditions for each of our peers.
+    for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
+        if cpu == current_cpu || !is_cpu_online(cpu) || !scheduler::peek_is_active(cpu) {
+            continue;
+        }
+        let state = LockupDetectorState::get(cpu);
+
+        // Attempt to claim the role of the "checker" for this CPU.  If we fail to
+        // do so, then another CPU is checking this CPU already, so we will just
+        // skip our checks this time.  Note that this leaves a small gap in
+        // detection ability.
+        //
+        // If the other checker has discovered no trouble and is just about to drop
+        // the role of checker, but time has progressed to the point where a failure
+        // would now be detected.  In this case, we would have reported the problem
+        // had we been able to assume the checker role, but since it had not been
+        // released yet, we will miss it.
+        //
+        // This gap is an acknowledged limitation.  Never stalling in these threads
+        // is a more important property to maintain then having perfect gap free
+        // coverage.  Presumably, some other core will check again in a short while
+        // (or, we will do so ourselves next time around).
+        //
+        // TODO(johngro): either just replace this with a spin-try-lock, or spend
+        // some time reviewing the memory order here.  CST seems like overkill, but
+        // then again, checks are currently only performed once per second, so I
+        // would rather be correct than fast for the time being.
+        if state
+            .current_checker_id
+            .compare_exchange(INVALID_CPU, current_cpu, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            // Now that we are the assigned "checker", perform the checks.  Start with
+            // the CriticalSection check.  If there is a fatal condition to be
+            // reported, we would rather start with the CriticalSection fatal
+            // condition as it will can provide more specific details about the lockup
+            // than the heartbeat checker can.
+            CriticalSectionLockupChecker::perform_check(state, cpu, now_ticks);
+            HeartbeatLockupChecker::perform_check(state, cpu, now_boot);
+
+            // Next, release our role as checker for this CPU.
+            state.current_checker_id.store(INVALID_CPU, Ordering::SeqCst);
+        }
+    }
+
+    // If heartbeats are still enabled for this core, schedule the next check.
+    if checker_state.heartbeat.active.load(Ordering::SeqCst) {
+        // SAFETY: `timer` is the current CPU's `lockup_detector_timer`, which lives in its
+        // `'static` `PerCpu` and is only ever set from its own callback or with heartbeats
+        // stopped, and `arg` is its `'static` `LockupDetectorState`.
+        unsafe {
+            core::pin::Pin::new_unchecked(&*timer).set_deadline(
+                &Deadline::after_boot(
+                    DurationBoot(HeartbeatLockupChecker::period()),
+                    TimerSlack::none(),
+                ),
+                do_heartbeat_and_check_peer_cpus,
+                arg,
+            );
+        }
+    }
+}
+
+/// Stop the process of having the current CPU recording heartbeats and checking
+/// in on other CPUs.
+///
+/// # Safety
+///
+/// The caller must not be able to migrate to another CPU during this call (e.g., interrupts or
+/// preemption disabled, or CPU-pinned prior to suspend/offline), and [`lockup_init`] must have
+/// completed.
+unsafe fn stop_heartbeats() {
+    let state = LockupDetectorState::get(arch_curr_cpu_num());
+    state.heartbeat.active.store(false, Ordering::SeqCst);
+    PerCpu::get_current().lockup_detector_timer.cancel();
+}
+
+/// Start the process of recording heartbeats and checking in on other CPUs on
+/// the current CPU.
+///
+/// # Safety
+///
+/// - [`lockup_init`] must have completed, and the global PRNG and platform timer must be
+///   initialized.
+/// - The caller must not be able to migrate to another CPU during this call.
+/// - The calling CPU's `lockup_detector_timer` must not currently be scheduled (heartbeats were
+///   never started on this CPU or were previously stopped with [`stop_heartbeats`]).
+unsafe fn start_heartbeats() {
+    if HeartbeatLockupChecker::period() <= 0 {
+        // SAFETY: Forwarded from the caller.
+        unsafe { stop_heartbeats() };
+        return;
+    }
+
+    // To be safe, make sure we have a recent last heartbeat before activating.
+    let state = LockupDetectorState::get(arch_curr_cpu_num());
+    let hb_state = &state.heartbeat;
+    let now = current_boot_time().0;
+    hb_state.last_heartbeat.store(now, Ordering::SeqCst);
+    hb_state.active.store(true, Ordering::SeqCst);
+
+    // Use a deadline with some jitter to avoid having all CPUs heartbeat at the same time.
+    let deadline = deadline_with_jitter_after(HeartbeatLockupChecker::period(), 10);
+    // SAFETY: The caller guarantees this thread cannot migrate CPUs and `lockup_detector_timer`
+    // in the current CPU's `'static` `PerCpu` is not already scheduled; `state` is `'static`.
+    unsafe {
+        core::pin::Pin::new_unchecked(&PerCpu::get_current().lockup_detector_timer).set_deadline(
+            &deadline,
+            do_heartbeat_and_check_peer_cpus,
+            ptr::from_ref(state).cast_mut().cast::<c_void>(),
+        );
+    }
+}
+
+/// Initialize the lockup detector subsystem.
+///
+/// This should be called once on the boot CPU (`BOOT_CPU_ID`), before we've gone SMP, but after
+/// the platform timer has been initialized since it needs to perform ticks to time conversion.
+///
+/// # Safety
+///
+/// The caller must ensure that this function is called once on the boot CPU before secondary CPUs
+/// start or [`lockup_percpu_init`] is called, and after boot options and the platform timer have
+/// been initialized.
+pub unsafe fn lockup_init() {
+    // Initialize parameters for the heartbeat checks.
+    // SAFETY: Caller guarantees single-CPU boot context on `BOOT_CPU_ID` prior to any reader.
+    unsafe { HeartbeatLockupChecker::init_static_params() };
+
+    dprintf!(
+        INFO,
+        "lockup_detector: heartbeats {}, period {} ms, threshold {} ms, fatal threshold {} ms, \
+         diags dump timeout {} ms\n",
+        if HeartbeatLockupChecker::period() > 0 { "enabled" } else { "disabled" },
+        HeartbeatLockupChecker::period() / zx_msec(1),
+        HeartbeatLockupChecker::threshold() / zx_msec(1),
+        HeartbeatLockupChecker::fatal_threshold() / zx_msec(1),
+        BootOptions::get().lockup_detector_diagnostic_query_timeout_ms
+    );
+
+    // Initialize parameters for the critical section checks, but only if the
+    // heartbeat mechanism is enabled.  If the heartbeat mechanism is disabled, no
+    // checks will ever be performed.
+    //
+    // TODO(johngro): relax this.  There is no strong reason to not do our
+    // periodic checking if any of the check conditions are enabled.
+    if LOCKUP_CRITICAL_SECTION_ENABLED {
+        if HeartbeatLockupChecker::period() > 0 {
+            // SAFETY: Caller guarantees single-CPU boot context on `BOOT_CPU_ID` prior to any
+            // reader.
+            unsafe { CriticalSectionLockupChecker::init_static_params() };
+
+            if CriticalSectionLockupChecker::is_enabled() {
+                dprintf!(
+                    INFO,
+                    "lockup_detector: critical section threshold {} ms, fatal threshold {} ms\n",
+                    ticks_to_duration(CriticalSectionLockupChecker::threshold_ticks()) / zx_msec(1),
+                    ticks_to_duration(CriticalSectionLockupChecker::fatal_threshold_ticks())
+                        / zx_msec(1)
+                );
+            } else {
+                dprintf!(
+                    INFO,
+                    "lockup_detector: critical section detection disabled by threshold\n"
+                );
+            }
+        } else {
+            // SAFETY: Caller guarantees single-CPU boot context on `BOOT_CPU_ID` prior to any
+            // reader.
+            unsafe { CriticalSectionLockupChecker::init_disabled() };
+            dprintf!(
+                INFO,
+                "lockup_detector: critical section detection disabled because heartbeats are \
+                 disabled\n"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees single-CPU boot context on `BOOT_CPU_ID` prior to any reader.
+        unsafe { CriticalSectionLockupChecker::init_disabled() };
+        dprintf!(INFO, "lockup_detector: critical section detection disabled by build\n");
+    }
+}
+
+/// Initialize the lockup detector for the calling CPU.
+///
+/// This should be called once on each CPU after the platform timer has been initialized and after
+/// the boot CPU has called [`lockup_init`].
+///
+/// # Safety
+///
+/// The caller must ensure that [`lockup_init`], the platform timer, and the global PRNG have been
+/// initialized, that the caller cannot migrate CPUs during this call, and that heartbeats are not
+/// already active on the calling CPU.
+pub unsafe fn lockup_percpu_init() {
+    // SAFETY: Forwarded from the caller.
+    unsafe { start_heartbeats() };
+}
+
+/// Shutdown the lockup detector for the calling CPU.
+///
+/// This should be called once on each CPU prior to suspending or taking it offline.
+///
+/// # Safety
+///
+/// The caller must ensure that [`lockup_init`] has completed and that the caller cannot migrate
+/// CPUs during this call.
+pub unsafe fn lockup_percpu_shutdown() {
+    // SAFETY: Forwarded from the caller.
+    unsafe { stop_heartbeats() };
+}
+
+// TODO(johngro): Make the definition of the various checkers available (perhaps
+// in a "lockup_detector" namespace) so that things like tests outside of this
+// translational unit can directly query stuff like this, instead of needing to
+// bound through a functions like this.
+/// Returns the critical section threshold in ticks.  Exposed for testing.
+pub fn lockup_get_cs_threshold_ticks() -> zx_duration_boot_ticks_t {
+    CriticalSectionLockupChecker::threshold_ticks()
+}
+
+/// Sets the critical section threshold in ticks.  Exposed for testing.
+pub fn lockup_set_cs_threshold_ticks(val: zx_duration_boot_ticks_t) {
+    CriticalSectionLockupChecker::set_threshold_ticks(val);
+}
+
+/// Same as [`lockup_begin`] except the critical section is timed.
+///
+/// # Safety
+///
+/// Preemption or interrupts must be disabled on the calling CPU, and the call must be balanced by
+/// a later call to [`lockup_timed_end`] on the same CPU.
 #[inline]
 pub unsafe fn lockup_timed_begin(name: &'static CStr) {
-    // SAFETY: Caller guarantees preemption/interrupts are disabled and `name` has static lifetime.
-    unsafe { cpp_lockup_timed_begin(name.as_ptr()) };
+    // SAFETY: `arch_curr_cpu_num()` is always `< SMP_MAX_CPUS`.
+    let state = unsafe { LockupDetectorState::get_unchecked(arch_curr_cpu_num()) };
+    let outermost = enter(state);
+    if outermost {
+        let cs_state = &state.critical_section;
+        // We're using Ordering::Relaxed instead of Ordering::Release to
+        // minimize performance impact.  As a result, HeartbeatLockupChecker may see
+        // stale name values because there is nothing for it to synchronize-with.
+        // However, if CriticalSectionLockupChecker is enabled, then the begin_ticks
+        // store with release semantics will ensure the CriticalSectionLockupChecker
+        // sees the latest value.
+        cs_state.name.store(name.as_ptr().cast_mut(), Ordering::Relaxed);
+        if CriticalSectionLockupChecker::is_enabled() {
+            let now = timer_current_boot_ticks().0;
+            // Use release semantics to ensure that if an observer sees this store to `begin_ticks`,
+            // they will also see the stores that preceded it.
+            cs_state.begin_ticks.store(now, Ordering::Release);
+        }
+    }
 }
 
-/// Exits a timed critical section (`LOCKUP_TIMED_END`).
+/// Same as [`lockup_end`] except the critical section is timed.
 ///
 /// # Safety
 ///
-/// Must match a preceding [`lockup_timed_begin`] call on the same CPU with preemption or
-/// interrupts disabled.
+/// Preemption or interrupts must be disabled on the calling CPU, and the call must balance an
+/// earlier call to [`lockup_timed_begin`] on the same CPU.
 #[inline]
 pub unsafe fn lockup_timed_end() {
-    // SAFETY: Caller guarantees this balances `lockup_timed_begin` on the current CPU.
-    unsafe { cpp_lockup_timed_end() };
+    // SAFETY: `arch_curr_cpu_num()` is always `< SMP_MAX_CPUS`.
+    let state = unsafe { LockupDetectorState::get_unchecked(arch_curr_cpu_num()) };
+    call_if_outer_and_leave(state, |state| {
+        let cs_state = &state.critical_section;
+        // Only this CPU writes `begin_ticks` and `worst_case_ticks`, so relaxed loads see its own
+        // stores; observers synchronize with the Release store of `begin_ticks` below.
+        let begin = cs_state.begin_ticks.load(Ordering::Relaxed);
+        if begin > 0 {
+            // Is this a new worst for us?
+            let now_ticks = timer_current_boot_ticks().0;
+            let delta: zx_duration_boot_ticks_t = now_ticks.saturating_sub(begin);
+
+            // Update our counters.
+            CriticalSectionLockupChecker::record_critical_section_bucket_counters(delta);
+
+            if delta > cs_state.worst_case_ticks.load(Ordering::Relaxed) {
+                core::hint::cold_path();
+                cs_state.worst_case_ticks.store(delta, Ordering::Relaxed);
+            }
+        }
+
+        // See comment in lockup_timed_begin at the point where name is stored.
+        cs_state.name.store(ptr::null_mut(), Ordering::Relaxed);
+
+        // We are done with the CS now.  Clear the begin time to indicate that we are not in any
+        // critical section.
+        //
+        // Use release semantics to ensure that if an observer sees this store to `begin_ticks`,
+        // they will also see any of our previous stores.
+        cs_state.begin_ticks.store(0, Ordering::Release);
+    });
 }
 
 /// Returns the number of times a "critical section threshold exceeded" oops was triggered.
-#[inline]
 pub fn lockup_get_critical_section_oops_count() -> i64 {
-    // SAFETY: Sums a kernel counter across CPUs with no preconditions.
-    unsafe { cpp_lockup_get_critical_section_oops_count() }
+    COUNTER_LOCKUP_CS_COUNT.sum_across_all_cpus()
 }
 
 /// Returns the number of times a "no heartbeat" oops was triggered.
-#[inline]
 pub fn lockup_get_no_heartbeat_oops_count() -> i64 {
-    // SAFETY: Sums a kernel counter across CPUs with no preconditions.
-    unsafe { cpp_lockup_get_no_heartbeat_oops_count() }
-}
-
-/// Shuts down the lockup detector for the calling CPU.
-#[inline]
-pub fn lockup_percpu_shutdown() {
-    // SAFETY: Shuts down the lockup detector on the calling CPU.
-    unsafe { cpp_lockup_percpu_shutdown() };
-}
-
-/// Returns `true` if the target architecture supports dumping registers and backtraces for a CPU.
-#[inline]
-pub fn can_dump_registers_and_backtrace() -> bool {
-    // SAFETY: Pure query function with no preconditions.
-    unsafe { cpp_can_dump_registers_and_backtrace() }
+    COUNTER_LOCKUP_NO_HEARTBEAT_OOPS.sum_across_all_cpus()
 }
 
 /// Dumps registers and backtrace for `cpu` to stdout.
+///
+/// # Safety
+///
+/// `cpu` must not be the calling CPU, the caller must not be able to migrate to `cpu` during the
+/// call, and this must only be called during a terminal kernel panic path.
 #[inline]
-pub fn dump_registers_and_backtrace_stdout(cpu: u32) -> Result<(), zx_status::Status> {
+pub unsafe fn dump_registers_and_backtrace_stdout(cpu: cpu_num_t) -> Result<(), zx_status::Status> {
     if !crate::kernel::types::is_valid_cpu_num(cpu) || cpu >= crate::arch_rs::max_num_cpus() {
         return Err(zx_status::Status::INVALID_ARGS);
     }
-    // SAFETY: `cpu` is a valid CPU index strictly less than both `SMP_MAX_CPUS` and
-    // `max_num_cpus()`, and `stdout` is passed internally in C++.
-    zx_status::Status::ok(unsafe { cpp_dump_registers_and_backtrace_stdout(cpu) })
+    // SAFETY: `cpu` was bounds-checked against `max_num_cpus()` above, `stdout()` points to a
+    // `'static` `FILE` valid for the lifetime of the kernel, and the caller upholds the non-self,
+    // no-migration, and terminal-panic preconditions.
+    unsafe { dump_registers_and_backtrace(cpu, stdout()) }
 }
 
 #[cfg(console_enabled)]
 mod console {
     use super::{
-        CriticalSectionLockupChecker, HeartbeatLockupChecker, LOCKUP_DETECTOR_PER_CPU_STATE,
+        CriticalSectionLockupChecker, HeartbeatLockupChecker, LockupDetectorState,
         lockup_timed_begin, lockup_timed_end, ticks_to_duration,
     };
     use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -519,25 +964,14 @@ mod console {
                     continue;
                 }
 
-                // SAFETY: `LOCKUP_DETECTOR_PER_CPU_STATE` is a valid static array of `SMP_MAX_CPUS`
-                // elements (`i < PerCpu::processor_count() <= SMP_MAX_CPUS`), and only the atomic
-                // fields (`begin_ticks`, `name`, `worst_case_ticks`) of `critical_section` are
-                // accessed through raw pointer projection.
-                let cs_state = unsafe {
-                    &raw const LOCKUP_DETECTOR_PER_CPU_STATE[i as usize].critical_section
-                };
-                // SAFETY: `cs_state` points to a valid `CriticalSectionState` with atomic
-                // `begin_ticks`.
+                let cs_state = &LockupDetectorState::get(i).critical_section;
                 let begin_ticks: zx_instant_boot_ticks_t =
-                    unsafe { (*cs_state).begin_ticks.load(Ordering::Acquire) };
-                // SAFETY: `cs_state` points to a valid `CriticalSectionState` with atomic `name`.
-                let name: *const c_char = unsafe { (*cs_state).name.load(Ordering::Relaxed) };
+                    cs_state.begin_ticks.load(Ordering::Acquire);
+                let name: *const c_char = cs_state.name.load(Ordering::Relaxed);
                 let now: zx_instant_boot_ticks_t = timer_current_boot_ticks().0;
-                // SAFETY: `cs_state` points to a valid `CriticalSectionState` with atomic
-                // `worst_case_ticks`.
-                let worst_case_usec: i64 = ticks_to_duration(unsafe {
-                    (*cs_state).worst_case_ticks.load(Ordering::Relaxed)
-                }) / zx_usec(1);
+                let worst_case_usec: i64 =
+                    ticks_to_duration(cs_state.worst_case_ticks.load(Ordering::Relaxed))
+                        / zx_usec(1);
                 if begin_ticks == 0 {
                     kprintln!(
                         "CPU-{} not in critical section (worst case {} uSec)",
@@ -574,10 +1008,7 @@ mod console {
                 continue;
             }
 
-            // SAFETY: `LOCKUP_DETECTOR_PER_CPU_STATE` is a valid static array of `SMP_MAX_CPUS`
-            // elements whose `heartbeat` fields are all atomic, and `cpu <
-            // PerCpu::processor_count() <= SMP_MAX_CPUS`.
-            let hb_state = unsafe { &LOCKUP_DETECTOR_PER_CPU_STATE[cpu as usize].heartbeat };
+            let hb_state = &LockupDetectorState::get(cpu).heartbeat;
             if !hb_state.active.load(Ordering::SeqCst) {
                 kprintln!("CPU-{} heartbeats disabled", cpu);
                 continue;
@@ -741,63 +1172,8 @@ mod console {
 ///
 /// Interrupts must be disabled, so that the values are not changed by an interrupt handler.
 #[cfg(ktest)]
-pub(crate) fn current_critical_section_depth_and_name() -> (u32, *const c_char) {
+pub(crate) fn current_critical_section_depth_and_name() -> (u32, *const core::ffi::c_char) {
     debug_assert!(crate::arch_rs::ints_disabled());
-    let cs_state = current_critical_section_state();
-    // SAFETY: `cs_state` points to the calling CPU's live `CriticalSectionState`. `depth` is only
-    // accessed by this CPU, which has interrupts disabled, and `name` is atomic.
-    unsafe { (*(*cs_state).depth.get(), (*cs_state).name.load(Ordering::Relaxed).cast_const()) }
-}
-
-/// Tests of the Rust `lockup_begin` and `lockup_end`.
-#[cfg(ktest)]
-#[unittest::suite(name = "lockup_detector_rs")]
-mod tests {
-    use super::{current_critical_section_depth_and_name, lockup_begin, lockup_end};
-    use crate::arch_rs::InterruptDisableGuard;
-    use core::ptr;
-    use unittest::expect_true;
-
-    /// Verifies that the depth tracks nesting and only the outermost section is named.
-    #[test]
-    fn nested_critical_section() {
-        // Mirrors the C++ `nested_critical_section` test.
-        let _interrupt_guard = InterruptDisableGuard::new();
-
-        expect_true!(
-            current_critical_section_depth_and_name() == (0, ptr::null()),
-            "critical section depth and name"
-        );
-
-        const OUTER: &core::ffi::CStr = c"NestedCriticalSectionTest-outer";
-        // SAFETY: Interrupts are disabled, and this is balanced by a `lockup_end` below.
-        unsafe { lockup_begin(OUTER) };
-        expect_true!(
-            current_critical_section_depth_and_name() == (1, OUTER.as_ptr()),
-            "critical section depth and name"
-        );
-
-        const INNER: &core::ffi::CStr = c"NestedCriticalSectionTest-inner";
-        // SAFETY: Interrupts are disabled, and this is balanced by a `lockup_end` below.
-        unsafe { lockup_begin(INNER) };
-        // No change to the name, because only the outermost critical section is tracked.
-        expect_true!(
-            current_critical_section_depth_and_name() == (2, OUTER.as_ptr()),
-            "critical section depth and name"
-        );
-
-        // SAFETY: Interrupts are disabled, and this balances the inner `lockup_begin`.
-        unsafe { lockup_end() };
-        expect_true!(
-            current_critical_section_depth_and_name() == (1, OUTER.as_ptr()),
-            "critical section depth and name"
-        );
-
-        // SAFETY: Interrupts are disabled, and this balances the outer `lockup_begin`.
-        unsafe { lockup_end() };
-        expect_true!(
-            current_critical_section_depth_and_name() == (0, ptr::null()),
-            "critical section depth and name"
-        );
-    }
+    let cs_state = &LockupDetectorState::get(arch_curr_cpu_num()).critical_section;
+    (cs_state.depth.load(Ordering::Relaxed), cs_state.name.load(Ordering::Relaxed).cast_const())
 }

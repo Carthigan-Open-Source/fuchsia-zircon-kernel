@@ -730,9 +730,12 @@ pub unsafe fn unplug_current_cpu() -> ! {
         debug_assert!(guard.proof().owned_wait_queues().is_empty());
     }
 
-    // SAFETY: The caller guarantees interrupts are disabled on the calling CPU.
-    unsafe { crate::thread_sampler::sampler_percpu_shutdown() };
-    lockup_percpu_shutdown();
+    // SAFETY: The caller guarantees interrupts are disabled on the calling CPU (preventing
+    // migration) and `lockup_init` has completed.
+    unsafe {
+        crate::thread_sampler::sampler_percpu_shutdown();
+        lockup_percpu_shutdown();
+    }
     // SAFETY: `PerCpu::get_current().scheduler` is the current CPU's initialized scheduler (whose
     // fields are wrapped in `UnsafeCell`), and the caller upholds the interrupt-disabled and
     // lock-exclusion preconditions.
@@ -1101,7 +1104,10 @@ fn mp_all_cpu_startup_sync_hook(_rl: init::LkInitLevel) {
             if target_cpu == INVALID_CPU {
                 break;
             }
-            if let Err(status) = dump_registers_and_backtrace_stdout(target_cpu) {
+            // SAFETY: `platform_panic_start_with_option` has disabled interrupts and entered a
+            // terminal panic path, and `target_cpu` did not check into `ready_mask` (whereas the
+            // calling CPU did), so `target_cpu != curr_cpu_num()`.
+            if let Err(status) = unsafe { dump_registers_and_backtrace_stdout(target_cpu) } {
                 kprint::kprintln!(
                     "failed to dump state for cpu-{}, status {}",
                     target_cpu,

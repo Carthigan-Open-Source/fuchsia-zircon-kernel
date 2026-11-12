@@ -28,6 +28,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::scheduler::{Scheduler, enable_new_wakeup_accounting};
 use crate::kernel::thread::{self, DEFAULT_PRIORITY};
 use crate::kernel::types::{BOOT_CPU_ID, SMP_MAX_CPUS, cpu_num_to_mask};
+use crate::lockup_detector::{lockup_init, lockup_percpu_init};
 use crate::platform_rs::timer::{platform_convert_early_ticks, timer_current_mono_ticks};
 use crate::top::handoff::{BootGlobal, end_handoff, post_handoff_bootstrap};
 use crate::top::init::{lk_init_level, lk_primary_cpu_init_level};
@@ -73,8 +74,6 @@ unsafe extern "C" {
     fn platform_early_init();
     fn platform_prevm_init();
     fn platform_init();
-    fn lockup_init();
-    fn lockup_percpu_init();
     fn topology_init();
     fn kernel_init();
 }

@@ -300,7 +300,9 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
     };
 
     if cpu_might_power_down {
-        lockup_percpu_shutdown();
+        // SAFETY: The caller has interrupts and preemption disabled (preventing migration), and
+        // `lockup_init` ran on the boot CPU before `platform_init` set `CPU_SUSPEND_SUPPORTED`.
+        unsafe { lockup_percpu_shutdown() };
         let _ = platform_suspend_timer_curr_cpu();
         // SAFETY: CPU suspend is enabled only by `platform_init`, which runs after
         // `DriverHandoffPostVm`, where the interrupt controller driver registers its ops.
@@ -457,7 +459,9 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
         }
     }
 
-    lockup_percpu_shutdown();
+    // SAFETY: The caller is pinned to the boot CPU by having interrupts and preemption disabled,
+    // and `lockup_init` ran on the boot CPU before `platform_init` set `SYSTEM_SUSPEND_SUPPORTED`.
+    unsafe { lockup_percpu_shutdown() };
     let _ = platform_suspend_timer_curr_cpu();
     // SAFETY: System suspend is enabled only by `platform_init`, which runs after
     // `DriverHandoffPostVm`, where the interrupt controller driver registers its ops.

@@ -290,22 +290,30 @@ fn threadload_callback() {
 }
 
 fn threadq_callback() {
+    let _irqd = InterruptDisableGuard::new();
     kprintln!("----------------------------------------------------");
     for (i, percpu) in PerCpu::iter() {
         if scheduler::peek_is_active(i) {
             kprintln!("thread queue cpu {:2}:", i);
-            percpu.scheduler.dump(false);
+            // SAFETY: Interrupts are disabled by `_irqd`, this callback holds no scheduler
+            // `queue_lock_`, and console recurring callbacks only run after `stdout()` is
+            // initialized.
+            unsafe { percpu.scheduler.dump(false) };
         }
     }
     kprintln!("");
 }
 
 fn threadq_stats_callback() {
+    let _irqd = InterruptDisableGuard::new();
     kprintln!("----------------------------------------------------");
     for (i, percpu) in PerCpu::iter() {
         if scheduler::peek_is_active(i) {
             kprintln!("thread queue cpu {:2}:", i);
-            percpu.scheduler.dump(true);
+            // SAFETY: Interrupts are disabled by `_irqd`, this callback holds no scheduler
+            // `queue_lock_`, and console recurring callbacks only run after `stdout()` is
+            // initialized.
+            unsafe { percpu.scheduler.dump(true) };
         }
     }
     kprintln!("");

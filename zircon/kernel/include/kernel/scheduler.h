@@ -101,8 +101,6 @@ cpu_stats* cpp_get_cpu_stats(cpu_num_t cpu_num);
 uint64_t cpp_scheduler_power_state_active_power_coefficient_nw(const Scheduler* sched);
 uint64_t cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(const Scheduler* sched);
 
-void rust_kernel_scheduler_dump(Scheduler* sched, FILE* output_target, bool queue_state_only);
-void rust_kernel_scheduler_dump_active_thread(Scheduler* sched, FILE* output_target);
 void cpp_thread_dump_active(const Thread* thread, FILE* output_target);
 void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
@@ -258,15 +256,6 @@ class Scheduler {
 
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
-
-  // Dumps the state of the run queue to the specified output target.  Note that
-  // interrupts must be disabled in order to call this method.
-  void Dump(FILE* output_target = stdout, bool queue_state_only = false) TA_EXCL(queue_lock_) {
-    rust_kernel_scheduler_dump(this, output_target, queue_state_only);
-  }
-  void DumpActiveThread(FILE* output_target = stdout) TA_EXCL(queue_lock_) {
-    rust_kernel_scheduler_dump_active_thread(this, output_target);
-  }
 
   // Returns the number of the CPU this scheduler instance is associated with.
   cpu_num_t this_cpu() const TA_NO_THREAD_SAFETY_ANALYSIS { return rust_state_.this_cpu; }
@@ -885,7 +874,6 @@ class Scheduler {
 
 extern "C" {
 void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
-void cpp_scheduler_dump(Scheduler* scheduler, bool queue_state_only);
 const void* cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
 void cpp_current_mono_time_and_boot_ticks(Scheduler::SchedMonoTimeAndBootTicks* out);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

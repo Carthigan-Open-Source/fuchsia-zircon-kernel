@@ -8,7 +8,12 @@
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_ARM64_FFI_H_
 
 #include <stdint.h>
+#include <stdio.h>
+#include <zircon/types.h>
 
+#include <kernel/cpu.h>
+
+struct arm64_dap_processor_state;
 struct iframe_t;
 
 extern "C" {
@@ -23,6 +28,9 @@ uint64_t cpp_arm64_get_tpidr_el0();
 void cpp_arm64_print_frame(const iframe_t* frame);
 void cpp_arm64_set_crashlog_regs(iframe_t* iframe, uint32_t esr, uint64_t far, uint64_t tpidr_el0,
                                  uint64_t tpidr_el1, uint64_t tpidrro_el0);
+bool cpp_arm64_dap_is_enabled();
+zx_status_t cpp_arm64_dap_read_processor_state(cpu_num_t victim, arm64_dap_processor_state* state);
+void cpp_arm64_dap_processor_state_dump(arm64_dap_processor_state* state, FILE* fp);
 
 }  // extern "C"
 

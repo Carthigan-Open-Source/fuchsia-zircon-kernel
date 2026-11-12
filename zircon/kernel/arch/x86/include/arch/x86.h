@@ -393,11 +393,4 @@ void x86_ras_fill();
 
 }  // extern C
 
-struct CpuContext;
-
-extern "C" {
-zx_status_t cpp_x86_request_context(cpu_num_t target_cpu, zx_duration_mono_t timeout,
-                                    CpuContext* context);
-}  // extern "C"
-
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_H_

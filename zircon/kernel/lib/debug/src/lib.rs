@@ -103,8 +103,8 @@ pub fn print_with_banner(banner: &str, args: core::fmt::Arguments<'_>) {
 /// ```
 #[macro_export]
 macro_rules! kernel_oops {
-    ($fmt:literal, $($arg:tt)*) => {
-        $crate::__kprint!(concat!("\nZIRCON KERNEL OOPS\n", $fmt), $($arg)*)
+    ($fmt:literal $(, $($arg:tt)*)?) => {
+        $crate::__kprint!(concat!("\nZIRCON KERNEL OOPS\n", $fmt) $(, $($arg)*)?)
     };
 }
 

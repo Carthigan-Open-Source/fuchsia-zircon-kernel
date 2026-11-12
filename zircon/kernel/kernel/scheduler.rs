@@ -589,7 +589,6 @@ unsafe extern "C" {
         arg: u64,
         out_mask: *mut CpuMask,
     ) -> Result<(), Status>;
-    fn cpp_scheduler_dump(scheduler: *mut Scheduler, queue_state_only: bool);
     fn cpp_scheduler_get_queue_lock(
         scheduler: *const Scheduler,
     ) -> *const crate::ksync_kernel::KMonitoredSpinlock<SchedulerQueueLockClass>;
@@ -12845,10 +12844,14 @@ impl Scheduler {
     }
 
     /// Dumps the state of the run queue to stdout.
+    ///
+    /// # Safety
+    /// Interrupts must be disabled, `queue_lock_` must not be held, and `stdout()` must be
+    /// initialized.
     #[inline]
-    pub fn dump(&self, queue_state_only: bool) {
-        // SAFETY: `self` is a valid `Scheduler` reference.
-        unsafe { cpp_scheduler_dump((self as *const Self).cast_mut(), queue_state_only) };
+    pub unsafe fn dump(&self, queue_state_only: bool) {
+        // SAFETY: Forwarded from the caller; `stdout()` points to `gStdout`.
+        unsafe { self.dump_to(libc::stdio::stdout(), queue_state_only) };
     }
 
     /// Returns a reference to this scheduler's queue lock (`queue_lock_`).
@@ -14401,6 +14404,23 @@ impl Scheduler {
     }
 }
 
+/// `fmt::Write` adapter around a `*mut libc::stdio::FILE` that invokes [`libc::stdio::FILE::write_raw`]
+/// without forming an exclusive `&mut FILE` reference over globally shared `FILE`s like `gStdout`.
+struct RawFileWriter(*mut libc::stdio::FILE);
+
+impl core::fmt::Write for RawFileWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        // SAFETY: Construction of `RawFileWriter` in `dump_header` and `dump_thread` requires
+        // `self.0` to point to a valid, initialized `FILE` whose `write` callback is sound to
+        // invoke for the duration of the call.
+        if unsafe { libc::stdio::FILE::write_raw(self.0, s.as_bytes()) } < 0 {
+            Err(core::fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Scheduler {
     /// Writes the diagnostic header for this scheduler's queue state to `output_target`.
     ///
@@ -14408,9 +14428,10 @@ impl Scheduler {
     /// caller's frame while the run queues are walked under `queue_lock_`.
     ///
     /// # Safety
-    /// The caller must hold `queue_lock_`.
+    /// The caller must hold `queue_lock_`, and `output_target` must point to a valid `FILE` for
+    /// the duration of the call.
     #[inline(never)]
-    unsafe fn dump_header(&self, output_target: &mut libc::stdio::FILE) {
+    unsafe fn dump_header(&self, output_target: *mut libc::stdio::FILE) {
         use core::fmt::Write;
         let state = self.state.get();
         let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
@@ -14475,8 +14496,9 @@ impl Scheduler {
         };
         // Fixed-point values are formatted through their `Display` impls so that the
         // formatting buffers live in the formatter's frame rather than here.
+        let mut writer = RawFileWriter(output_target);
         let _ = write!(
-            output_target,
+            writer,
             "\tw_sum={} w_min={} T_v={} count={} ema_sum={}\n\
              \tU_{{c,sum}}={} U_{{v,min}}={}\n\
              \tnow={} vnow={} eligible={} veligible={}\n\
@@ -14502,10 +14524,11 @@ impl Scheduler {
     ///
     /// # Safety
     /// `thread` must point to a valid `Thread` associated with this scheduler,
+    /// `output_target` must point to a valid `FILE` for the duration of the call,
     /// and the caller must hold `queue_lock_`.
     unsafe fn dump_thread(
         &self,
-        output_target: &mut libc::stdio::FILE,
+        output_target: *mut libc::stdio::FILE,
         thread: *const Thread,
         is_active: bool,
     ) {
@@ -14546,6 +14569,7 @@ impl Scheduler {
         // SAFETY: `thread` is a valid `Thread`.
         let name = unsafe { thread_name(thread) };
         let prefix = if is_active { "->" } else { "  " };
+        let mut writer = RawFileWriter(output_target);
         if discipline == SchedDiscipline::Fair {
             // A fair thread that is the active thread has start and finish
             // times on the monotonic timeline. All fair threads in run queues
@@ -14565,7 +14589,7 @@ impl Scheduler {
                 unsafe { self.variable_to_monotonic(raw_finish_time) }
             };
             let _ = writeln!(
-                output_target,
+                writer,
                 "\t{} name={} weight={} start={} finish={} ts={} ema={} T_e={}",
                 prefix,
                 name,
@@ -14586,7 +14610,7 @@ impl Scheduler {
             };
             let critical_str = if is_critical { "critical" } else { "" };
             let _ = writeln!(
-                output_target,
+                writer,
                 "\t{} name={} deadline=({}, {}) start= {} finish= {} ts= {} ema= {} T_e= {} {}",
                 prefix,
                 name,
@@ -14607,8 +14631,9 @@ impl Scheduler {
     /// Dumps the state of the run queue to `output_target`.
     ///
     /// # Safety
-    /// Interrupts must be disabled and `queue_lock_` must not be held.
-    unsafe fn dump_to(&self, output_target: &mut libc::stdio::FILE, queue_state_only: bool) {
+    /// Interrupts must be disabled, `queue_lock_` must not be held, and `output_target` must point
+    /// to a valid `FILE` for the duration of the call.
+    pub unsafe fn dump_to(&self, output_target: *mut libc::stdio::FILE, queue_state_only: bool) {
         // We're about to acquire the `queue_lock` and write some things.
         // Depending on the output target, writing may end up calling `DLog::write`,
         // which may call `Event::Signal`, which may re-enter the Scheduler. If that
@@ -14624,7 +14649,7 @@ impl Scheduler {
             NO_IRQ_SAVE_OPTION,
             clt_tag!("Scheduler::Dump"),
             |_token| {
-                let sched = self as *const Scheduler as *mut Scheduler;
+                let sched = core::ptr::from_ref(self).cast_mut();
                 // SAFETY: `self` is valid, interrupts are disabled by caller contract,
                 // and `queue_lock_` is not already held.
                 let _guard = unsafe { QueueLockGuard::acquire(sched) };
@@ -14664,57 +14689,37 @@ impl Scheduler {
             },
         );
     }
-}
 
-/// Dumps the state of the run queue to the specified output target. Note that
-/// interrupts must be disabled in order to call this function.
-///
-/// # Safety
-/// The caller must ensure `sched` and `output_target` are valid pointers and
-/// that `output_target` is not aliased for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_dump(
-    sched: *mut Scheduler,
-    output_target: *mut libc::stdio::FILE,
-    queue_state_only: bool,
-) {
-    // SAFETY: `sched` and `output_target` are valid and unaliased per the caller's
-    // contract; interrupts are disabled and `queue_lock_` is not held.
-    unsafe { (*sched).dump_to(&mut *output_target, queue_state_only) };
-}
-
-/// Dumps info about the currently active thread (if any). Note that
-/// interrupts must be disabled in order to call this function.
-///
-/// # Safety
-/// The caller must ensure `sched` and `output_target` are valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_dump_active_thread(
-    sched: *mut Scheduler,
-    output_target: *mut libc::stdio::FILE,
-) {
-    // See comment in `rust_kernel_scheduler_dump`.
-    //
-    // TODO(https://fxbug.dev/331847876): Remove this hack once we have a better
-    // solution to scheduler re-entrancy issues.
-    ChainLockTransaction::until_done(
-        NO_IRQ_SAVE_OPTION,
-        clt_tag!("Scheduler::DumpActiveThread"),
-        |_token| {
-            // SAFETY: `sched` is valid, interrupts are disabled by caller contract,
-            // and `queue_lock_` is not already held.
-            let _guard = unsafe { QueueLockGuard::acquire(sched) };
-            // SAFETY: `sched` and `output_target` are valid and `_guard` holds `queue_lock_`.
-            unsafe {
-                let active_thread = (*(*sched).state.get()).active_thread;
-                if !active_thread.is_null() {
-                    (*sched).assert_in_scheduler(active_thread);
-                    cpp_thread_dump_active(active_thread, output_target);
+    /// Dumps info about the currently active thread (if any) to `output_target`.
+    ///
+    /// # Safety
+    /// Interrupts must be disabled, `queue_lock_` must not be held, and `output_target` must point
+    /// to a valid `FILE` for the duration of the call.
+    pub unsafe fn dump_active_thread_to(&self, output_target: *mut libc::stdio::FILE) {
+        // See comment in `dump_to`.
+        //
+        // TODO(https://fxbug.dev/331847876): Remove this hack once we have a better
+        // solution to scheduler re-entrancy issues.
+        ChainLockTransaction::until_done(
+            NO_IRQ_SAVE_OPTION,
+            clt_tag!("Scheduler::DumpActiveThread"),
+            |_token| {
+                let sched = core::ptr::from_ref(self).cast_mut();
+                // SAFETY: `self` is valid, interrupts are disabled by caller contract,
+                // and `queue_lock_` is not already held.
+                let _guard = unsafe { QueueLockGuard::acquire(sched) };
+                // SAFETY: `output_target` is valid and `_guard` holds `queue_lock_`.
+                unsafe {
+                    let active_thread = (*self.state.get()).active_thread;
+                    if !active_thread.is_null() {
+                        self.assert_in_scheduler(active_thread);
+                        cpp_thread_dump_active(active_thread, output_target);
+                    }
                 }
-            }
-            DONE
-        },
-    );
+                DONE
+            },
+        );
+    }
 }
 
 /// Peeks at the active scheduler mask. See `peek_active_mask`.

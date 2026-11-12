@@ -10,6 +10,7 @@
 #include <kernel/lock_validation_guard.h>
 #include <kernel/spinlock.h>
 #include <lockdep/lockdep.h>
+#include <platform/timer.h>
 
 namespace internal {
 

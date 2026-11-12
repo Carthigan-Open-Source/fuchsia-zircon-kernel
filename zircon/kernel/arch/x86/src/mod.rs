@@ -6,7 +6,7 @@
 
 mod amd;
 pub mod apic;
-mod arch;
+pub mod arch;
 mod arch_ffi;
 pub mod bootstrap16;
 mod bootstrap16_ffi;

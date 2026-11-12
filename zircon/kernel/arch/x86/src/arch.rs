@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use debug::ltracef;
 use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitFlags, LkInitLevel};
 use kprint::kprintln;
+use libc::stdio::FILE;
 
 use super::arch_ffi::{
     x86_mmu_early_init, x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
@@ -359,6 +360,35 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
     }
 }
 
+/// Prints an x86 interrupt frame to `output_target` (`PrintFrame`).
+///
+/// # Safety
+///
+/// CPL must be 0, and `output_target` must be non-null, aligned, and point to an initialized `FILE`
+/// with a valid write callback for the duration of the call.
+pub unsafe fn print_frame_to(frame: &Iframe, output_target: *mut FILE) {
+    struct RawFile(*mut FILE);
+
+    impl core::fmt::Write for RawFile {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if s.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: `RawFile` is only constructed inside `print_frame_to`, whose caller
+            // guarantees `self.0` is a valid, aligned, initialized `FILE` for the duration of the
+            // call.
+            if unsafe { FILE::write_raw(self.0, s.as_bytes()) } < 0 {
+                Err(core::fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // SAFETY: `frame` is a valid `Iframe` reference, and the caller guarantees CPL 0.
+    unsafe { super::registers::print_frame(frame, &mut RawFile(output_target)) };
+}
+
 #[cfg(console_enabled)]
 pub mod console {
     use core::ffi::c_int;
@@ -367,10 +397,9 @@ pub mod console {
     use zx_types::ZX_OK;
 
     use crate::arch_rs::InterruptDisableGuard;
-    use crate::arch_rs::x86::arch_ffi::console::x86_request_context;
     use crate::arch_rs::x86::msr::{read_msr_safe_on_cpu, write_msr_safe_on_cpu};
     use crate::arch_rs::x86::{Iframe, feature};
-    use crate::backtrace::Backtrace;
+    use crate::backtrace::GLOBAL_CPU_CONTEXT_EXCHANGE;
     use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
     use crate::kernel::mp;
     use crate::kernel::percpu::PerCpu;
@@ -387,18 +416,6 @@ pub mod console {
             )
         };
     }
-
-    /// Context for a CPU, representing its state at a given point in time.
-    #[repr(C)]
-    pub struct CpuContext {
-        frame: Iframe,
-        backtrace: Backtrace,
-    }
-    zr::static_assert!(core::mem::offset_of!(CpuContext, frame) == 0);
-    zr::static_assert!(core::mem::offset_of!(CpuContext, backtrace) == 176);
-
-    zr::static_assert!(core::mem::size_of::<CpuContext>() == 448);
-    zr::static_assert!(core::mem::align_of::<CpuContext>() == 8);
 
     fn get_context(argv: &[CmdArgs], _flags: u32) -> c_int {
         let print_usage = || {
@@ -421,25 +438,22 @@ pub mod console {
         let timeout_ms = argv[3].arg_uint;
         kprintln!("requesting context of CPU-{target} with timeout {timeout_ms}ms");
 
-        let mut context = core::mem::MaybeUninit::<CpuContext>::zeroed();
-        let status = {
+        let result = {
             let _irqd = InterruptDisableGuard::new();
-            // SAFETY: Interrupts are disabled by `_irqd`, `target < PerCpu::processor_count()`, and
-            // `context.as_mut_ptr()` points to a zero-initialized `CpuContext` valid for writes.
+            // SAFETY: Interrupts are disabled by `_irqd` and
+            // `target < PerCpu::processor_count()`.
             unsafe {
-                x86_request_context(
-                    target,
-                    DurationMono::from_millis(timeout_ms as i64).0,
-                    context.as_mut_ptr(),
-                )
+                GLOBAL_CPU_CONTEXT_EXCHANGE
+                    .request_context(target, DurationMono::from_millis(timeout_ms as i64).0)
             }
         };
-        if status != ZX_OK {
-            kprintln!("error: {status}");
-            return 1;
-        }
-        // SAFETY: `context` was zero-initialized and populated by `x86_request_context`.
-        let context = unsafe { context.assume_init_ref() };
+        let context = match result {
+            Ok(context) => context,
+            Err(status) => {
+                kprintln!("error: {}", status.into_raw());
+                return 1;
+            }
+        };
         context.backtrace.print();
         print_frame(&context.frame);
 

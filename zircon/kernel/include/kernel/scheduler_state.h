@@ -6,6 +6,7 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 
+#include <inttypes.h>
 #include <lib/fxt/argument.h>
 #include <lib/power-management/energy-model.h>
 #include <lib/sched/time.h>
