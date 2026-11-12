@@ -16,10 +16,7 @@ test_suite(
 fx_cc_test_binary(
     name = "inspector",
     srcs = ["print_debug_info.cc"],
-    # GN sets -D_ALL_SOURCE via the //build/config:all_source config.
-    copts = [
-        "-D_ALL_SOURCE",
-    ],  # @bazel2gn:raw_overwrite:[ "//build/config:all_source" ]
+    build_flags = ["//build/config:all_source"],
     gn_output_name = "inspector-test",
     deps = [
         "//sdk/lib/fdio",

@@ -15,9 +15,7 @@ fx_cc_source_library_zx(
     hdrs = ["include/lib/sysmem-version/sysmem-version.h"],
     # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
     # rather than builders.
-    copts = [
-        "-DFIDL_WIRE_ALLOW_DEPRECATED_MUTABLE_TABLES",
-    ],  # @bazel2gn:raw_overwrite:[ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
     # Bazel bind C++ libraries use the `_cc` suffix, while GN `bind_library()` generates `_cpp`.
     implementation_deps = [
         "//sdk/lib/fidl",
