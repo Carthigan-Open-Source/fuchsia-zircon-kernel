@@ -346,6 +346,9 @@ bool cpp_job_dispatcher_enumerate_children_recursive(JobDispatcher* job, void* c
 bool cpp_job_dispatcher_enumerate_direct_children(JobDispatcher* job, void* ctx,
                                                   cpp_job_enumerator_on_job_fn on_job,
                                                   cpp_job_enumerator_on_process_fn on_process);
+bool cpp_job_dispatcher_add_child_process(JobDispatcher* job, ProcessDispatcher* process);
+void cpp_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatcher* process);
+void cpp_job_dispatcher_critical_process_kill(JobDispatcher* job, ProcessDispatcher* dead_process);
 }
 
 // Returns the job that is the ancestor of all other tasks.

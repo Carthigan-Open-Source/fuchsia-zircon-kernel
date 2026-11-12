@@ -7,7 +7,7 @@
 use core::ffi::c_char;
 use core::mem::MaybeUninit;
 
-use fbl::{DoublyLinkedListContainable, RefPtr};
+use fbl::RefPtr;
 use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_koid_t, zx_status_t};
 
@@ -18,7 +18,6 @@ use super::thread_dispatcher::{
     Blocked, CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState,
 };
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
-use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::kernel::thread::Thread;
 
 unsafe extern "C" {
@@ -122,6 +121,16 @@ unsafe extern "C" {
     /// dispatcher's state lock (`ThreadDispatcherState::lock`).
     pub(crate) fn cpp_thread_dispatcher_reset_core_thread(thread: *mut ThreadDispatcher);
 
+    /// Sets whether `thread` is the initial thread of its process.
+    ///
+    /// # Safety
+    ///
+    /// `thread` must point to a valid `ThreadDispatcher`.
+    pub(super) fn cpp_thread_dispatcher_set_is_initial_thread(
+        thread: *mut ThreadDispatcher,
+        is_initial_thread: bool,
+    );
+
     /// Raises an exception for job debugger.
     ///
     /// # Safety
@@ -177,16 +186,6 @@ pub extern "C" fn rust_thread_dispatcher_assert_canary(thread: &ThreadDispatcher
     thread.assert_canary();
 }
 
-/// Transitions a thread from the initialized state to either running or suspended.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_make_runnable(
-    thread: &ThreadDispatcher,
-    entry: &UserEntryState,
-    suspended: bool,
-) -> zx_status_t {
-    Status::result_into_raw(thread.make_runnable(*entry, suspended))
-}
-
 /// Kills this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_dispatcher_kill(thread: &ThreadDispatcher) {
@@ -216,30 +215,6 @@ pub extern "C" fn rust_thread_dispatcher_suspending(thread: &ThreadDispatcher) {
 pub extern "C" fn rust_thread_dispatcher_resuming(thread: &ThreadDispatcher) {
     thread.resuming();
 }
-/// Returns whether the thread is dying or dead.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_is_dying_or_dead(thread: &ThreadDispatcher) -> bool {
-    thread.is_dying_or_dead()
-}
-
-/// Fetches a consistent snapshot of the runtime stats, compensated for unaccumulated runtime in the
-/// ready or running state.
-///
-/// # Safety
-///
-/// `out_stats` must point to valid writable storage for a `TaskRuntimeStats`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_get_compensated_task_runtime_stats(
-    thread: &ThreadDispatcher,
-    out_stats: *mut TaskRuntimeStats,
-) {
-    let stats = thread.get_compensated_task_runtime_stats();
-    // SAFETY: Caller guarantees `out_stats` points to valid writable storage for a
-    // `TaskRuntimeStats`.
-    unsafe {
-        out_stats.write(stats);
-    }
-}
 
 /// Called when the current thread is exiting.
 ///
@@ -267,14 +242,6 @@ pub unsafe extern "C" fn rust_thread_dispatcher_exiting_current(thread: &ThreadD
 pub unsafe extern "C" fn rust_thread_dispatcher_set_blocked_reason(reason: u32) -> u32 {
     let reason = Blocked::from_raw(reason).expect("invalid ThreadDispatcher::Blocked");
     ThreadDispatcher::set_blocked_reason(reason).0
-}
-
-/// Returns a pointer to the thread's doubly linked list node in the process thread list.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_get_dll_node(
-    thread: &ThreadDispatcher,
-) -> *mut core::ffi::c_void {
-    core::ptr::from_ref(thread.get_node()).cast_mut().cast()
 }
 
 /// Returns a pointer to the thread's core thread spinlock, as a C++ `Lock<SpinLock>`.

@@ -51,6 +51,7 @@ zx_status_t cpp_thread_dispatcher_alloc(
 void cpp_thread_dispatcher_set_core_thread(ThreadDispatcher* thread, Thread* core_thread);
 Thread* cpp_thread_dispatcher_get_core_thread(const ThreadDispatcher* thread);
 void cpp_thread_dispatcher_set_user_entry(ThreadDispatcher* thread, const UserEntryState* entry);
+void cpp_thread_dispatcher_set_is_initial_thread(ThreadDispatcher* thread, bool is_initial_thread);
 int cpp_thread_start_routine_entry(void* thread);
 
 // Rust FFI prototypes:
@@ -61,13 +62,10 @@ Lock<CriticalMutex>* rust_thread_dispatcher_state_get_lock(const void* state);
 zx_koid_t rust_thread_dispatcher_get_related_koid(const ThreadDispatcher* thread);
 ProcessDispatcher* rust_thread_dispatcher_get_process(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_assert_canary(const ThreadDispatcher* thread);
-bool rust_thread_dispatcher_is_dying_or_dead(const ThreadDispatcher* thread);
 zx_status_t rust_thread_dispatcher_set_name(const ThreadDispatcher* thread, const char* name,
                                             size_t len);
 zx_status_t rust_thread_dispatcher_get_name(const ThreadDispatcher* thread,
                                             char (*out_name)[ZX_MAX_NAME_LEN]);
-zx_status_t rust_thread_dispatcher_make_runnable(const ThreadDispatcher* thread,
-                                                 const UserEntryState* entry, bool suspended);
 void rust_thread_dispatcher_kill(const ThreadDispatcher* thread);
 zx_status_t rust_thread_dispatcher_suspend(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_resume(const ThreadDispatcher* thread);
@@ -80,26 +78,10 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
 void cpp_thread_handle_single_shot_exiting(ProcessDispatcher* process, ThreadDispatcher* thread);
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 
-void rust_thread_dispatcher_get_compensated_task_runtime_stats(const ThreadDispatcher* thread,
-                                                               TaskRuntimeStats* out_stats);
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
 
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
-void* rust_thread_dispatcher_get_dll_node(ThreadDispatcher* thread);
 }
-
-struct ThreadDispatcherListTraits {
-  using NodeState = fbl::DoublyLinkedListNodeState<ThreadDispatcher*, fbl::NodeOptions::None>;
-  static_assert(sizeof(NodeState) == 2 * sizeof(uintptr_t));
-  static_assert(alignof(NodeState) == alignof(uintptr_t));
-
-  using PtrType = ThreadDispatcher*;
-  using TagType = fbl::DefaultObjectTag;
-  using PtrTraits = fbl::internal::ContainerPtrTraits<PtrType>;
-  static NodeState& node_state(ThreadDispatcher& obj) {
-    return *reinterpret_cast<NodeState*>(rust_thread_dispatcher_get_dll_node(&obj));
-  }
-};
 
 class ThreadDispatcher final : public Dispatcher {
  public:
@@ -162,12 +144,6 @@ class ThreadDispatcher final : public Dispatcher {
   // Should only be called by ProcessDispatcher upon adding the initialized thread.
   void set_is_initial_thread(bool is_initial_thread) { is_initial_thread_ = is_initial_thread; }
 
-  // Transitions a thread from the INITIALIZED state to either the RUNNING or SUSPENDED state.
-  // Is the caller's responsibility to ensure this thread is registered with the parent process,
-  // as such this is only expected to be called from the ProcessDispatcher.
-  zx_status_t MakeRunnable(const EntryState& entry, bool suspended) {
-    return rust_thread_dispatcher_make_runnable(this, &entry, suspended);
-  }
   void Kill() { rust_thread_dispatcher_kill(this); }
 
   // Suspends the thread.
@@ -185,11 +161,6 @@ class ThreadDispatcher final : public Dispatcher {
   // Stores the register values userspace will start executing with. Only meaningful before the
   // thread has started, so this is not guarded.
   void set_user_entry(const EntryState& entry) { user_entry_ = entry; }
-  // Returns true if the thread is dying or dead. Threads never return to a previous state
-  // from dying/dead so once this is true it will never flip back to false.
-  bool IsDyingOrDead() const TA_EXCL(get_lock()) {
-    return rust_thread_dispatcher_is_dying_or_dead(this);
-  }
 
   [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final __NONNULL((2))
       TA_EXCL(get_lock()) {
@@ -212,14 +183,6 @@ class ThreadDispatcher final : public Dispatcher {
                                  const arch_exception_context_t& context) TA_EXCL(get_lock()) {
     return rust_thread_dispatcher_handle_single_shot_exception(this, exceptionate, exception_type,
                                                                &context);
-  }
-
-  // Fetch a consistent snapshot of the runtime stats, compensated for unaccumulated runtime in the
-  // ready or running state.
-  TaskRuntimeStats GetCompensatedTaskRuntimeStats() const {
-    TaskRuntimeStats stats;
-    rust_thread_dispatcher_get_compensated_task_runtime_stats(this, &stats);
-    return stats;
   }
 
   // Blocking syscalls, once they commit to a path that will likely block the

@@ -188,7 +188,23 @@ FFI_ALWAYS_INLINE void cpp_job_dispatcher_get_policy(const JobDispatcher* job,
   out_policy->Initialize(job->GetPolicy());
 }
 
-}  // extern "C"
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_job_dispatcher_add_child_process(JobDispatcher* job,
+                                                            ProcessDispatcher* process) {
+  return job->AddChildProcess(fbl::RefPtr<ProcessDispatcher>(process));
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_job_dispatcher_remove_child_process(JobDispatcher* job,
+                                                               ProcessDispatcher* process) {
+  job->RemoveChildProcess(process);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_job_dispatcher_critical_process_kill(JobDispatcher* job,
+                                                                ProcessDispatcher* dead_process) {
+  job->CriticalProcessKill(fbl::ImportFromRawPtr(dead_process));
+}
 
 namespace {
 
@@ -211,16 +227,19 @@ class CallbackJobEnumerator final : public JobEnumerator {
 
 }  // namespace
 
-extern "C" bool cpp_job_dispatcher_enumerate_children_recursive(
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE bool cpp_job_dispatcher_enumerate_children_recursive(
     JobDispatcher* job, void* ctx, cpp_job_enumerator_on_job_fn on_job,
     cpp_job_enumerator_on_process_fn on_process) {
   CallbackJobEnumerator je(ctx, on_job, on_process);
   return job->EnumerateChildrenRecursive(&je);
 }
 
-extern "C" bool cpp_job_dispatcher_enumerate_direct_children(
-    JobDispatcher* job, void* ctx, cpp_job_enumerator_on_job_fn on_job,
-    cpp_job_enumerator_on_process_fn on_process) {
+bool cpp_job_dispatcher_enumerate_direct_children(JobDispatcher* job, void* ctx,
+                                                  cpp_job_enumerator_on_job_fn on_job,
+                                                  cpp_job_enumerator_on_process_fn on_process) {
   CallbackJobEnumerator je(ctx, on_job, on_process);
   return job->EnumerateChildren(&je);
 }
+
+}  // extern "C"

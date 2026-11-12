@@ -123,7 +123,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         &self.exception,
                     );
                     self.next_method = ExceptionDeliveryMethod::JobChannel;
-                    self.next_job = Some(self.thread.process().job());
+                    self.next_job = Some(self.thread.process().job().clone());
                 }
                 ExceptionDeliveryMethod::RestrictedModeVectoredException => {
                     // SAFETY: Exception delivery runs on an initialized user thread.
@@ -169,7 +169,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.next_method = ExceptionDeliveryMethod::SecondChanceDebugChannel;
                     } else {
                         self.next_method = ExceptionDeliveryMethod::JobChannel;
-                        self.next_job = Some(self.thread.process().job());
+                        self.next_job = Some(self.thread.process().job().clone());
                     }
                 }
                 ExceptionDeliveryMethod::JobChannel => {

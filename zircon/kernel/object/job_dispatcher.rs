@@ -16,15 +16,17 @@ use super::channel_dispatcher::ChannelDispatcher;
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::job_dispatcher_ffi::{
-    cpp_job_dispatcher_create, cpp_job_dispatcher_create_debug_exceptionate,
-    cpp_job_dispatcher_create_root_job, cpp_job_dispatcher_enumerate_children,
+    cpp_job_dispatcher_add_child_process, cpp_job_dispatcher_create,
+    cpp_job_dispatcher_create_debug_exceptionate, cpp_job_dispatcher_create_root_job,
+    cpp_job_dispatcher_critical_process_kill, cpp_job_dispatcher_enumerate_children,
     cpp_job_dispatcher_enumerate_children_recursive, cpp_job_dispatcher_exceptionate,
     cpp_job_dispatcher_get_info, cpp_job_dispatcher_get_policy,
     cpp_job_dispatcher_get_runtime_stats, cpp_job_dispatcher_kill,
     cpp_job_dispatcher_kill_job_with_kill_on_oom, cpp_job_dispatcher_lookup_job_by_id,
     cpp_job_dispatcher_lookup_process_by_id, cpp_job_dispatcher_parent,
-    cpp_job_dispatcher_set_basic_policy_v1, cpp_job_dispatcher_set_basic_policy_v2,
-    cpp_job_dispatcher_set_kill_on_oom, cpp_job_dispatcher_set_timer_slack_policy,
+    cpp_job_dispatcher_remove_child_process, cpp_job_dispatcher_set_basic_policy_v1,
+    cpp_job_dispatcher_set_basic_policy_v2, cpp_job_dispatcher_set_kill_on_oom,
+    cpp_job_dispatcher_set_timer_slack_policy,
 };
 use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
@@ -133,6 +135,44 @@ impl JobDispatcher {
             )
         };
         Status::ok(status)
+    }
+
+    /// Registers `process` as a child of this job. Returns false if the job no longer accepts
+    /// children (it is killing or dead).
+    pub fn add_child_process(&self, process: &fbl::RefPtr<ProcessDispatcher>) -> bool {
+        // SAFETY: `self` and `process` are valid references; the callee takes its own reference
+        // on `process`.
+        unsafe {
+            cpp_job_dispatcher_add_child_process(
+                core::ptr::from_ref(self).cast_mut(),
+                fbl::RefPtr::as_ptr(process).cast_mut(),
+            )
+        }
+    }
+
+    /// Removes `process` from this job's child list. Safe to call more than once for the same
+    /// process.
+    pub fn remove_child_process(&self, process: &ProcessDispatcher) {
+        // SAFETY: `self` and `process` are valid references.
+        unsafe {
+            cpp_job_dispatcher_remove_child_process(
+                core::ptr::from_ref(self).cast_mut(),
+                core::ptr::from_ref(process).cast_mut(),
+            )
+        }
+    }
+
+    /// Called instead of `kill(ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL)` for the case of
+    /// critical-to-job process death.
+    pub fn critical_process_kill(&self, dead_process: fbl::RefPtr<ProcessDispatcher>) {
+        // SAFETY: `self` is a valid reference, and `dead_process` transfers an acquired reference
+        // count into C++.
+        unsafe {
+            cpp_job_dispatcher_critical_process_kill(
+                core::ptr::from_ref(self).cast_mut(),
+                fbl::RefPtr::into_raw(dead_process).cast_mut(),
+            )
+        }
     }
 
     /// Creates and returns a new root job dispatcher.

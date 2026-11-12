@@ -4,91 +4,113 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <new>
+
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
+#include <ktl/string_view.h>
 #include <object/handle.h>
 #include <object/job_dispatcher.h>
 #include <object/process_dispatcher.h>
-#include <object/thread_dispatcher.h>
-#include <object/vm_address_region_dispatcher.h>
+#include <object/shareable_process_state.h>
+
+// The process state crosses the FFI as a raw uint32_t (rust_process_dispatcher_state, consumed by
+// ProcessDispatcher::state()), and the state machine lives on the Rust side, so the C++ enum is
+// held to the Rust numbering here.
+// LINT.IfChange(ProcessState)
+static_assert(static_cast<uint32_t>(ProcessDispatcher::State::INITIAL) == 0);
+static_assert(static_cast<uint32_t>(ProcessDispatcher::State::RUNNING) == 1);
+static_assert(static_cast<uint32_t>(ProcessDispatcher::State::DYING) == 2);
+static_assert(static_cast<uint32_t>(ProcessDispatcher::State::DEAD) == 3);
+// LINT.ThenChange(//zircon/kernel/object/process_dispatcher.rs:ProcessState)
 
 extern "C" {
 
-zx_status_t cpp_process_dispatcher_create(
-    JobDispatcher* job, const char* name_ptr, size_t name_len, uint32_t flags,
-    ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_handle,
-    ffi::Uninitialized<zx_rights_t>* out_rights,
-    ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* out_vmar_handle,
-    ffi::Uninitialized<zx_rights_t>* out_vmar_rights) {
-  KernelHandle<ProcessDispatcher> handle;
-  KernelHandle<VmAddressRegionDispatcher> vmar_handle;
-  zx_rights_t rights;
-  zx_rights_t vmar_rights;
-  zx_status_t status =
-      ProcessDispatcher::Create(fbl::ImportFromRawPtr(job), ktl::string_view(name_ptr, name_len),
-                                flags, &handle, &rights, &vmar_handle, &vmar_rights);
-  if (status == ZX_OK) {
-    out_handle->Initialize(ktl::move(handle));
-    out_rights->Initialize(rights);
-    out_vmar_handle->Initialize(ktl::move(vmar_handle));
-    out_vmar_rights->Initialize(vmar_rights);
+zx_status_t cpp_process_dispatcher_alloc(
+    ShareableProcessState* shareable_state, JobDispatcher* job, const char* name_ptr,
+    size_t name_len, uint32_t flags,
+    ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_handle) {
+  fbl::RefPtr<ShareableProcessState> shareable_state_ref = fbl::ImportFromRawPtr(shareable_state);
+  fbl::RefPtr<JobDispatcher> job_ref = fbl::ImportFromRawPtr(job);
+  fbl::AllocChecker ac;
+  auto process =
+      fbl::AdoptRef(new (&ac) ProcessDispatcher(ktl::move(shareable_state_ref), ktl::move(job_ref),
+                                                ktl::string_view(name_ptr, name_len), flags));
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
   }
-  return status;
-}
-
-zx_status_t cpp_process_dispatcher_create_shared(
-    ProcessDispatcher* shared_proc, const char* name_ptr, size_t name_len, uint32_t flags,
-    ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_proc_handle,
-    ffi::Uninitialized<zx_rights_t>* out_proc_rights,
-    ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* out_restricted_vmar_handle,
-    ffi::Uninitialized<zx_rights_t>* out_restricted_vmar_rights) {
-  ktl::string_view sp(name_ptr, name_len);
-  KernelHandle<ProcessDispatcher> proc_handle;
-  KernelHandle<VmAddressRegionDispatcher> restricted_vmar_handle;
-  zx_rights_t proc_rights;
-  zx_rights_t restricted_vmar_rights;
-  zx_status_t status = ProcessDispatcher::CreateShared(
-      fbl::ImportFromRawPtr(shared_proc), sp, flags, &proc_handle, &proc_rights,
-      &restricted_vmar_handle, &restricted_vmar_rights);
-  if (status != ZX_OK) {
-    return status;
-  }
-  out_proc_handle->Initialize(ktl::move(proc_handle));
-  out_restricted_vmar_handle->Initialize(ktl::move(restricted_vmar_handle));
-  out_proc_rights->Initialize(proc_rights);
-  out_restricted_vmar_rights->Initialize(restricted_vmar_rights);
+  out_handle->Initialize(KernelHandle<ProcessDispatcher>(ktl::move(process)));
   return ZX_OK;
 }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ProcessDispatcher* cpp_process_dispatcher_current() {
-  return ProcessDispatcher::GetCurrent();
+ShareableProcessState* cpp_shareable_process_state_create() {
+  fbl::AllocChecker ac;
+  fbl::RefPtr<ShareableProcessState> state = fbl::AdoptRef(new (&ac) ShareableProcessState);
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&state);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_process_dispatcher_is_current(const ProcessDispatcher* process) {
-  return process == ProcessDispatcher::GetCurrent();
+FFI_ALWAYS_INLINE void* cpp_shareable_process_state_get_ref_counted(ShareableProcessState* state) {
+  return static_cast<fbl::RefCounted<ShareableProcessState>*>(state);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_process_dispatcher_kill(ProcessDispatcher* process, int64_t retcode) {
-  process->Kill(retcode);
+FFI_ALWAYS_INLINE void cpp_shareable_process_state_free(ShareableProcessState* state) {
+  delete state;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_process_dispatcher_suspend(ProcessDispatcher* process) {
-  return process->Suspend();
+FFI_ALWAYS_INLINE bool cpp_shareable_process_state_increment_share_count(
+    ShareableProcessState* state) {
+  return state->IncrementShareCount();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_process_dispatcher_resume(ProcessDispatcher* process) {
-  process->Resume();
+FFI_ALWAYS_INLINE void cpp_shareable_process_state_decrement_share_count(
+    ShareableProcessState* state) {
+  state->DecrementShareCount();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const HandleTable* cpp_process_dispatcher_handle_table(
-    const ProcessDispatcher* process) {
-  return &process->handle_table();
+FFI_ALWAYS_INLINE bool cpp_shareable_process_state_initialize(ShareableProcessState* state,
+                                                              vaddr_t aspace_base,
+                                                              size_t aspace_size,
+                                                              const char* aspace_name,
+                                                              VmAspace::ShareOpt share_opt) {
+  return state->Initialize(aspace_base, aspace_size, aspace_name, share_opt);
 }
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE uint64_t
+cpp_shareable_process_state_share_count(const ShareableProcessState* state) {
+  return state->share_count();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const HandleTable* cpp_shareable_process_state_handle_table(
+    const ShareableProcessState* state) {
+  return &const_cast<ShareableProcessState*>(state)->handle_table();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void* cpp_shareable_process_state_futex_context(
+    const ShareableProcessState* state) {
+  return const_cast<ShareableProcessState*>(state)->futex_context().get();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const VmAspace* cpp_shareable_process_state_aspace(
+    const ShareableProcessState* state) {
+  return state->aspace();
+}
+
+// The shims below reach the fields that are still C++ members of ProcessDispatcher: the job
+// policy, the exceptionates and the debugger properties. They go away once those fields move into
+// the Rust ProcessDispatcherState.
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_status_t
@@ -100,93 +122,6 @@ cpp_process_dispatcher_enforce_basic_policy(ProcessDispatcher* process, uint32_t
 FFI_ALWAYS_INLINE void cpp_process_dispatcher_get_timer_slack_policy(
     const ProcessDispatcher* process, TimerSlack* out_slack) {
   *out_slack = process->GetTimerSlackPolicy();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_info_process_t
-cpp_process_dispatcher_get_info(const ProcessDispatcher* process) {
-  return process->GetInfo();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ProcessDispatcher::State cpp_process_dispatcher_state(
-    const ProcessDispatcher* process) {
-  return process->state();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_process_dispatcher_get_stats(const ProcessDispatcher* process,
-                                                               zx_info_task_stats_t* out_stats) {
-  return process->GetStats(out_stats);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_info_task_runtime_t
-cpp_process_dispatcher_get_runtime_stats(const ProcessDispatcher* process) {
-  return process->GetRuntimeStats();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_process_dispatcher_get_threads(const ProcessDispatcher* process,
-                                                                 zx_koid_t** out_threads,
-                                                                 size_t* out_count) {
-  fbl::Array<zx_koid_t> threads;
-  zx_status_t status = process->GetThreads(&threads);
-  *out_count = threads.size();
-  *out_threads = threads.release();
-  return status;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_process_dispatcher_set_critical_to_job(ProcessDispatcher* process,
-                                                                         JobDispatcher* job,
-                                                                         bool retcode_nonzero) {
-  return process->SetCriticalToJob(fbl::ImportFromRawPtr(job), retcode_nonzero);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_process_dispatcher_futex_context(const ProcessDispatcher* process) {
-  return const_cast<ProcessDispatcher*>(process)->futex_context().get();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-[[noreturn]] FFI_ALWAYS_INLINE void cpp_process_dispatcher_exit_current(int64_t retcode) {
-  ProcessDispatcher::ExitCurrent(retcode);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE JobDispatcher* cpp_process_dispatcher_job(ProcessDispatcher* process) {
-  fbl::RefPtr<JobDispatcher> job = process->job();
-  return fbl::ExportToRawPtr(&job);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE VmAspace* cpp_process_dispatcher_aspace_at(ProcessDispatcher* process,
-                                                             zx_vaddr_t va) {
-  return process->aspace_at(va);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE VmAspace* cpp_process_dispatcher_normal_aspace(ProcessDispatcher* process) {
-  return process->normal_aspace();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE VmAspace* cpp_process_dispatcher_restricted_aspace(
-    const ProcessDispatcher* process) {
-  return process->restricted_aspace();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const ShareableProcessState* cpp_process_dispatcher_shareable_state(
-    const ProcessDispatcher* process) {
-  return process->shareable_state_.get();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const VmAspace* cpp_shareable_process_state_aspace(
-    const ShareableProcessState* state) {
-  return state->aspace();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -213,28 +148,6 @@ cpp_process_dispatcher_set_dyn_break_on_load(ProcessDispatcher* process, uintptr
   return process->set_dyn_break_on_load(break_on_load);
 }
 
-#if ARCH_X86
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uintptr_t
-cpp_process_dispatcher_hw_trace_context_id(const ProcessDispatcher* process) {
-  return process->hw_trace_context_id();
-}
-#endif
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_process_add_initialized_thread(ProcessDispatcher* process,
-                                                                 ThreadDispatcher* thread,
-                                                                 bool ensure_initial_thread,
-                                                                 const UserEntryState* entry) {
-  return process->AddInitializedThread(thread, ensure_initial_thread, *entry);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_process_remove_thread(ProcessDispatcher* process,
-                                                 ThreadDispatcher* thread) {
-  process->RemoveThread(thread);
-}
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE Exceptionate* cpp_process_dispatcher_exceptionate(ProcessDispatcher* process) {
   return process->exceptionate();
@@ -244,69 +157,6 @@ FFI_ALWAYS_INLINE Exceptionate* cpp_process_dispatcher_exceptionate(ProcessDispa
 FFI_ALWAYS_INLINE Exceptionate* cpp_process_dispatcher_debug_exceptionate(
     ProcessDispatcher* process) {
   return process->debug_exceptionate();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ThreadDispatcher* cpp_process_dispatcher_lookup_thread_by_id(
-    ProcessDispatcher* process, zx_koid_t koid) {
-  fbl::RefPtr<ThreadDispatcher> thread = process->LookupThreadById(koid);
-  return fbl::ExportToRawPtr(&thread);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_process_dispatcher_critical_to_root_job(
-    const ProcessDispatcher* process) {
-  return process->CriticalToRootJob();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_process_dispatcher_get_attributed_memory(
-    const ProcessDispatcher* process, VmObject::AttributionCounts* out_counts) {
-  *out_counts = process->GetAttributedMemory();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ShareableProcessState* cpp_shareable_process_state_create() {
-  fbl::AllocChecker ac;
-  fbl::RefPtr<ShareableProcessState> state = fbl::MakeRefCountedChecked<ShareableProcessState>(&ac);
-  if (!ac.check()) {
-    return nullptr;
-  }
-  return fbl::ExportToRawPtr(&state);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_shareable_process_state_destroy(ShareableProcessState* state) {
-  [[maybe_unused]] fbl::RefPtr<ShareableProcessState> ptr = fbl::ImportFromRawPtr(state);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_shareable_process_state_increment_share_count(
-    ShareableProcessState* state) {
-  return state->IncrementShareCount();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_shareable_process_state_decrement_share_count(
-    ShareableProcessState* state) {
-  state->DecrementShareCount();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const HandleTable* cpp_shareable_process_state_handle_table(
-    ShareableProcessState* state) {
-  return &state->handle_table();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uintptr_t cpp_process_dispatcher_vdso_code_address(ProcessDispatcher* process) {
-  return process->vdso_code_address();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE ProcessDispatcher* cpp_process_dispatcher_lookup_process_by_id(zx_koid_t koid) {
-  fbl::RefPtr<ProcessDispatcher> process = ProcessDispatcher::LookupProcessById(koid);
-  return fbl::ExportToRawPtr(&process);
 }
 
 }  // extern "C"

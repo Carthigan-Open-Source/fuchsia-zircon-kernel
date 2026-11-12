@@ -224,6 +224,19 @@ constexpr size_t kThreadDispatcherStateSize = 344 + (4 * kLockClassIdSize);
 constexpr size_t kThreadDispatcherStateAlign = 8;
 constexpr size_t kThreadDispatcherStateOffset = 120;
 
+// Size, alignment, and offset for ProcessDispatcherState.
+//
+// The offset covers the Dispatcher base plus ProcessDispatcher's two intrusive job-list node
+// bases, which stay in C++ because JobDispatcher owns those lists. None of them contain a
+// lockdep-instrumented lock, so the offset does not vary with lockdep.
+//
+// The size does: the Rust state holds two lockdep-instrumented locks - its own mutex and the
+// spinlock inside the fbl::Name - and each grows by one lock class id when lockdep is enabled. The
+// base value is taken from the compiler, not computed by hand.
+constexpr size_t kProcessDispatcherStateSize = 216 + (2 * kLockClassIdSize);
+constexpr size_t kProcessDispatcherStateAlign = 8;
+constexpr size_t kProcessDispatcherStateOffset = 72;
+
 // Size and alignment for Backtrace.
 constexpr size_t kBacktraceSize = 272;
 constexpr size_t kBacktraceAlign = 8;

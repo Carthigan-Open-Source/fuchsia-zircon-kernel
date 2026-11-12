@@ -439,7 +439,7 @@ mod tests {
         let observer = RootJobObserver::new_with_callback(root_job.clone(), None, move || {
             // SAFETY: pointers are valid for the test duration.
             unsafe {
-                assert!((*proc_ptr.get()).state() == ProcessState::Dead);
+                assert!((*proc_ptr.get()).process_state() == ProcessState::Dead);
                 assert!((*thread_ptr.get()).is_dying_or_dead());
                 let evt = Event::from_raw_ref(event_ptr.get());
                 evt.signal();
@@ -448,7 +448,7 @@ mod tests {
         expect_true!(observer.is_ok());
 
         // Ensure everything is running.
-        expect_true!(child_process.dispatcher().state() == ProcessState::Running);
+        expect_true!(child_process.dispatcher().process_state() == ProcessState::Running);
         expect_true!(!child_thread.dispatcher().is_dying_or_dead());
 
         // Kill the parent job.
@@ -477,7 +477,7 @@ mod tests {
             let (event_ptr, proc_ptr, thread_ptr) = (event_ptr, proc_ptr, thread_ptr);
             // SAFETY: `event_ptr` points to the pinned `event` on the caller's stack frame.
             unsafe {
-                assert!((*proc_ptr.get()).state() == ProcessState::Dead);
+                assert!((*proc_ptr.get()).process_state() == ProcessState::Dead);
                 assert!((*thread_ptr.get()).is_dying_or_dead());
                 let evt = Event::from_raw_ref(event_ptr.get());
                 evt.signal();
@@ -486,7 +486,7 @@ mod tests {
         expect_true!(observer.is_ok());
 
         // Ensure everything is running.
-        expect_true!(child_process.dispatcher().state() == ProcessState::Running);
+        expect_true!(child_process.dispatcher().process_state() == ProcessState::Running);
         expect_true!(!child_thread.dispatcher().is_dying_or_dead());
 
         // Kill the process.

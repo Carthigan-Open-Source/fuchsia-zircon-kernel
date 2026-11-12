@@ -220,4 +220,35 @@ unsafe extern "C" {
         on_job: unsafe extern "C" fn(*mut c_void, *mut JobDispatcher) -> bool,
         on_process: unsafe extern "C" fn(*mut c_void, *mut ProcessDispatcher) -> bool,
     ) -> bool;
+
+    /// Registers `process` as a child of `job`.
+    ///
+    /// # Safety
+    ///
+    /// `job` and `process` must point to valid dispatchers.
+    pub(super) fn cpp_job_dispatcher_add_child_process(
+        job: *mut JobDispatcher,
+        process: *mut ProcessDispatcher,
+    ) -> bool;
+
+    /// Removes `process` from the child list of `job`.
+    ///
+    /// # Safety
+    ///
+    /// `job` and `process` must point to valid dispatchers.
+    pub(super) fn cpp_job_dispatcher_remove_child_process(
+        job: *mut JobDispatcher,
+        process: *mut ProcessDispatcher,
+    );
+
+    /// Handles the death of a process critical to `job`.
+    ///
+    /// # Safety
+    ///
+    /// `job` must point to a valid `JobDispatcher`, and `dead_process` must carry an acquired
+    /// reference count that is transferred to C++.
+    pub(super) fn cpp_job_dispatcher_critical_process_kill(
+        job: *mut JobDispatcher,
+        dead_process: *mut ProcessDispatcher,
+    );
 }

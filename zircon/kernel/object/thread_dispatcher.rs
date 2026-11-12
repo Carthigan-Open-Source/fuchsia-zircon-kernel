@@ -15,8 +15,8 @@ use super::thread_dispatcher_ffi::{
     cpp_thread_dispatcher_get_core_thread, cpp_thread_dispatcher_lock_acquire,
     cpp_thread_dispatcher_lock_release, cpp_thread_dispatcher_release_core_thread_observation,
     cpp_thread_dispatcher_reset_core_thread, cpp_thread_dispatcher_set_core_thread,
-    cpp_thread_dispatcher_set_user_entry, cpp_thread_handle_single_shot_exiting,
-    cpp_thread_start_routine_entry,
+    cpp_thread_dispatcher_set_is_initial_thread, cpp_thread_dispatcher_set_user_entry,
+    cpp_thread_handle_single_shot_exiting, cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
@@ -131,7 +131,9 @@ pub struct ThreadDispatcherState {
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
 
-    /// Node for membership in process thread list.
+    /// Node for membership in the owning process' thread list
+    /// (`ProcessDispatcherState::thread_list`). It is guarded by the process' dispatcher lock,
+    /// not by `lock`, so it carries no `#[guarded_by]` here.
     #[pin]
     dll_node: DoublyLinkedListNode<ThreadDispatcher>,
 }
@@ -170,8 +172,8 @@ impl ThreadDispatcherState {
             suspend_count: 0.into(),
             channel_waiter <- MessageWaiter::init(),
             core_thread_lock <- KMutex::init(),
-            dll_node: DoublyLinkedListNode::new(),
             lock <- KMutex::init(),
+            dll_node: DoublyLinkedListNode::new(),
         })
     }
 }
@@ -641,9 +643,14 @@ impl ThreadDispatcher {
     /// It is the caller's responsibility to ensure this thread is registered with the parent
     /// process, as such this is only expected to be called from the `ProcessDispatcher`.
     ///
-    /// `ProcessDispatcher::AddInitializedThread` depends on this being infallible once both
+    /// `ProcessDispatcher::add_initialized_thread` depends on this being infallible once both
     /// checks below have passed, so nothing after them may return an error.
-    pub fn make_runnable(&self, entry: UserEntryState, suspended: bool) -> Result<(), Status> {
+    pub(super) fn make_runnable(
+        &self,
+        entry: UserEntryState,
+        suspended: bool,
+        is_initial_thread: bool,
+    ) -> Result<(), Status> {
         self.state().canary.assert();
         if !crate::arch_rs::vm::is_valid_user_pc(entry.pc as usize) {
             return Err(Status::INVALID_ARGS);
@@ -656,9 +663,17 @@ impl ThreadDispatcher {
             return Err(Status::BAD_STATE);
         }
 
-        // save the user space entry state
-        // SAFETY: `self` is a valid `ThreadDispatcher` and `entry` is a live local.
-        unsafe { cpp_thread_dispatcher_set_user_entry(self as *const _ as *mut _, &entry) };
+        // save the user space entry state and whether this is the initial thread in its process
+        // SAFETY: `self` is a valid `ThreadDispatcher` in `Lifecycle::Initialized` (so its kernel
+        // thread has not started yet), `guard` holds `self`'s state lock, and `entry` is a live
+        // local.
+        unsafe {
+            cpp_thread_dispatcher_set_user_entry(core::ptr::from_ref(self).cast_mut(), &entry);
+            cpp_thread_dispatcher_set_is_initial_thread(
+                core::ptr::from_ref(self).cast_mut(),
+                is_initial_thread,
+            );
+        };
 
         // update our suspend count to account for our parent state
         if suspended {
@@ -2716,7 +2731,7 @@ mod tests {
         }
     }
 
-    /// Tests linking `ThreadDispatcher` nodes in Rust and C++ `ProcessDispatcher` thread lists.
+    /// Tests linking `ThreadDispatcher` nodes in standalone and `ProcessDispatcher` thread lists.
     #[test]
     fn test_thread_process_list_node() {
         let root_job = JobDispatcher::create_root_job();
@@ -2744,7 +2759,7 @@ mod tests {
         expect_true!(!thread1.get_node().in_container());
         expect_true!(!thread2.get_node().in_container());
 
-        // Exercise the `DoublyLinkedListContainable` implementation on a Rust list first.
+        // Exercise the `DoublyLinkedListContainable` implementation on a standalone list first.
         pin_init::stack_pin_init!(let list = DoublyLinkedList::<RefPtr<ThreadDispatcher>>::new());
         list.as_mut().push_back(thread1.clone());
         list.as_mut().push_back(thread2.clone());
@@ -2764,8 +2779,8 @@ mod tests {
         expect_true!(!thread2.get_node().in_container());
         expect_true!(list.is_empty());
 
-        // Pre-suspend both threads and start them on `process`, linking their Rust nodes into C++
-        // `ProcessDispatcher::thread_list_` via `rust_thread_dispatcher_get_dll_node`.
+        // Pre-suspend both threads and start them on `process`, linking their Rust nodes into
+        // `ProcessDispatcherState::thread_list`.
         assert_ok!(thread1.suspend(), "thread1 suspend");
         assert_ok!(thread2.suspend(), "thread2 suspend");
         let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
@@ -2783,7 +2798,7 @@ mod tests {
 
         // Watch `ZX_TASK_TERMINATED` from a separate handle table (`process` tears down its own
         // handle table before asserting `ZX_TASK_TERMINATED`) and kill `process` so both threads
-        // unlink from `ProcessDispatcher::thread_list_`.
+        // unlink from `ProcessDispatcherState::thread_list`.
         let proc_hv = unwrap_ok!(
             observer_proc.dispatcher().make_and_add_handle_from_ref(process.clone(), proc_rights)
         );
