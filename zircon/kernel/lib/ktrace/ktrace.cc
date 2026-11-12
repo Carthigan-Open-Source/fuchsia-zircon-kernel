@@ -42,6 +42,7 @@ zx_status_t rust_ktrace_init_cpu_buffer(void* ktrace_ptr, uint32_t cpu_num, void
 void rust_ktrace_clear_cpu_buffers(void* ktrace_ptr);
 void rust_ktrace_free(void* ktrace_ptr);
 void rust_ktrace_set_active(void* ktrace_ptr);
+void rust_ktrace_report_live_processes();
 
 #ifdef UNITTESTS_ENABLED
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -168,7 +169,7 @@ void KTrace::ReportMetadata() {
   // will be inserted into the buffer associated with the CPU we're running on, which may not be
   // the boot CPU. Fortunately for us, these process and thread names, unlike the other metadata
   // records, do not need to exist before any records that reference them are emitted.
-  ktrace_report_live_processes();
+  rust_ktrace_report_live_processes();
   ktrace_report_live_threads();
 }
 

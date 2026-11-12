@@ -5,8 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 use super::io_buffer_dispatcher::IoBufferDispatcher;
+use super::job_dispatcher::JobEnumerator;
 use super::process_dispatcher::ProcessDispatcher;
+use super::singleton::get_root_job_dispatcher;
 use super::vm_object_dispatcher::{VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
+use crate::ktrace_rs::{Koid, kernel_object_always};
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_INVALID, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
     ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
@@ -22,8 +25,8 @@ use fbl::RefPtr;
 use zx_status::Status;
 use zx_types::{
     ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR, ZX_MAX_NAME_LEN,
-    ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE, zx_info_maps_mapping_t, zx_info_maps_t,
-    zx_info_vmo_t,
+    ZX_OBJ_TYPE_PROCESS, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE,
+    zx_info_maps_mapping_t, zx_info_maps_t, zx_info_vmo_t,
 };
 
 #[cfg(console_enabled)]
@@ -36,9 +39,7 @@ use super::diagnostics_ffi::{
 #[cfg(console_enabled)]
 use super::handle::HandleTableArena;
 #[cfg(console_enabled)]
-use super::job_dispatcher::{JobDispatcher, JobEnumerator};
-#[cfg(console_enabled)]
-use super::singleton::get_root_job_dispatcher;
+use super::job_dispatcher::JobDispatcher;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 #[cfg(console_enabled)]
@@ -60,10 +61,10 @@ use zx_types::{
     ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT,
     ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST,
     ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_PAGER,
-    ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
-    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD,
-    ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_UPPER_BOUND, ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR,
-    ZX_OBJ_TYPE_VMO, ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY,
+    ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE,
+    ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER,
+    ZX_OBJ_TYPE_UPPER_BOUND, ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO,
+    ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY,
     ZX_POL_ACTION_DENY_EXCEPTION, ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX,
     ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_BAD_HANDLE, ZX_POL_MAX, ZX_POL_NEW_ANY,
     ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
@@ -104,7 +105,6 @@ fn copy_cstr_to_name(dst: &mut [u8; ZX_MAX_NAME_LEN], src: &CStr) {
 }
 
 /// Returns the NUL-terminated prefix of a `ZX_MAX_NAME_LEN` name buffer for printing.
-#[cfg(console_enabled)]
 fn c_name(name: &[u8]) -> &CStr {
     CStr::from_bytes_until_nul(name).unwrap_or(c"")
 }
@@ -441,12 +441,10 @@ pub fn get_process_vmos(
 }
 
 /// Machinery to walk over a job tree and run a callback on each process.
-#[cfg(console_enabled)]
 struct ProcessWalker<F: FnMut(&ProcessDispatcher)> {
     cb: F,
 }
 
-#[cfg(console_enabled)]
 impl<F: FnMut(&ProcessDispatcher)> JobEnumerator for ProcessWalker<F> {
     fn on_process(&mut self, process: &ProcessDispatcher) -> bool {
         (self.cb)(process);
@@ -454,7 +452,6 @@ impl<F: FnMut(&ProcessDispatcher)> JobEnumerator for ProcessWalker<F> {
     }
 }
 
-#[cfg(console_enabled)]
 fn make_process_walker<F: FnMut(&ProcessDispatcher)>(cb: F) -> ProcessWalker<F> {
     ProcessWalker { cb }
 }
@@ -671,6 +668,30 @@ fn dump_job_policies_by_koid(id: zx_koid_t) {
         }
 
         dump_job_policies(job);
+    });
+    get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+/// Emits a kernel object record for the kernel and every live process to the trace buffer.
+pub fn ktrace_report_live_processes() {
+    // PID 0 refers to the kernel.
+    kernel_object_always!(
+        /* koid */ 0u64,
+        ZX_OBJ_TYPE_PROCESS,
+        &b"kernel"[..],
+        "job" => Koid(0)
+    );
+
+    let mut walker = make_process_walker(|process: &ProcessDispatcher| {
+        let mut name = [0u8; ZX_MAX_NAME_LEN];
+        let status = process.get_name(&mut name);
+        debug_assert!(status.is_ok());
+        kernel_object_always!(
+            process.get_koid(),
+            ZX_OBJ_TYPE_PROCESS,
+            c_name(&name).to_bytes(),
+            "job" => Koid(process.job().get_koid())
+        );
     });
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
 }

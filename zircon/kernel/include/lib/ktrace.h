@@ -656,7 +656,6 @@ using fxt::operator""_category;
 using fxt::operator""_intern;
 
 void ktrace_report_live_threads();
-void ktrace_report_live_processes();
 
 class KTrace {
  public:

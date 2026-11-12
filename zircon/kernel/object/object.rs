@@ -17,7 +17,6 @@ mod counter_dispatcher;
 #[allow(improper_ctypes)]
 mod counter_dispatcher_ffi;
 pub mod diagnostics;
-#[cfg(console_enabled)]
 mod diagnostics_ffi;
 mod dispatcher;
 #[allow(improper_ctypes)]
@@ -139,7 +138,7 @@ pub use clock_dispatcher::{ClockDispatcher, ClockUpdateArgs};
 pub use counter_dispatcher::CounterDispatcher;
 pub use diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, get_process_vmos, get_vm_aspace_maps, get_vm_aspace_vmos,
-    get_vmar_maps,
+    get_vmar_maps, ktrace_report_live_processes,
 };
 pub use dispatcher::{Dispatcher, DispatcherOps};
 pub use event_dispatcher::EventDispatcher;

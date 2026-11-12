@@ -7,7 +7,6 @@
 #include "object/diagnostics.h"
 
 #include <inttypes.h>
-#include <lib/ktrace.h>
 #include <stdio.h>
 #include <string.h>
 #include <zircon/syscalls/object.h>
@@ -335,21 +334,6 @@ void DumpHandlesForKoid(zx_koid_t id) {
   } else {
     printf("no handles found for koid %" PRIu64 "\n", id);
   }
-}
-
-void ktrace_report_live_processes() {
-  // PID 0 refers to the kernel.
-  KTRACE_KERNEL_OBJECT_ALWAYS(/* koid */ 0, ZX_OBJ_TYPE_PROCESS, "kernel",
-                              ("job", ktrace::Koid(0)));
-
-  auto walker = MakeProcessWalker([](ProcessDispatcher* process) {
-    char name[ZX_MAX_NAME_LEN];
-    [[maybe_unused]] zx_status_t status = process->get_name(name);
-    DEBUG_ASSERT(status == ZX_OK);
-    KTRACE_KERNEL_OBJECT_ALWAYS(process->get_koid(), ZX_OBJ_TYPE_PROCESS, name,
-                                ("job", ktrace::Koid(process->job()->get_koid())));
-  });
-  GetRootJobDispatcher()->EnumerateChildrenRecursive(&walker);
 }
 
 namespace {
