@@ -12,7 +12,7 @@ use core::ffi::{CStr, c_char, c_void};
 use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr,
@@ -2935,48 +2935,6 @@ impl<'p> ChainLockProof<'p, Thread> {
         // SAFETY: `self` proves the thread lock is held, which is the only lock `state` is
         // written under, and no reference to the surrounding struct is formed.
         unsafe { *self.state_ptr() }
-    }
-
-    /// Returns a `RefPtr` to this thread's current address space, or `None` if the thread has no
-    /// address space or has entered [`ThreadStateKind::Death`].
-    #[inline]
-    pub fn get_aspace_ref_locked(&self) -> Option<RefPtr<VmAspace>> {
-        // `Relaxed` is enough: every aspace this can load, except ones tests and `vmm` commands
-        // install, was initialized at boot or process creation, before this lock was taken.
-        let cur_aspace = self.owner().aspace.load(Ordering::Relaxed);
-        if cur_aspace.is_null() || self.state() == ThreadStateKind::Death {
-            return None;
-        }
-
-        // SAFETY: The thread lock is held and this thread has not entered
-        // `ThreadStateKind::Death`, so under the rules for `Thread::aspace_` in kernel/thread.h
-        // `cur_aspace` points to a live, adopted `VmAspace`. `from_raw` adopts the reference
-        // taken by `add_ref`.
-        unsafe {
-            RefPtr::add_ref(&*cur_aspace);
-            Some(RefPtr::from_raw(cur_aspace))
-        }
-    }
-
-    /// Sets this thread's address space pointer to `aspace` and returns the previous one, without
-    /// switching the hardware address space. Only the current thread may change its own address
-    /// space pointer; the one exception is initialization, before the thread is running.
-    ///
-    /// # Safety
-    ///
-    /// This thread has not started running. Until `aspace` is replaced, or this thread is
-    /// destroyed or has context-switched for the last time, `aspace` is statically allocated or
-    /// a reference to it is held elsewhere (normally by this thread's process): other threads take
-    /// new references to it through [`Self::get_aspace_ref_locked`].
-    #[inline]
-    pub unsafe fn switch_aspace(&mut self, aspace: &VmAspace) -> Option<NonNull<VmAspace>> {
-        debug_assert!(self.state() == ThreadStateKind::Initial);
-        // `Relaxed` is enough: other threads read `aspace` only while holding the thread lock,
-        // which `self` proves is held, and this thread reads it only after it starts running, which
-        // takes that lock again.
-        let old_aspace = self.owner().aspace.load(Ordering::Relaxed);
-        self.owner().aspace.store(ptr::from_ref(aspace).cast_mut(), Ordering::Relaxed);
-        NonNull::new(old_aspace)
     }
 
     /// Sets the thread's state to `ThreadStateKind::Blocked`.
