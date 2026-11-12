@@ -15,6 +15,7 @@ test_suite(
         "//zircon/system/ulib/affine/test:tests",
         "//zircon/system/ulib/bitmap/test:tests",
         "//zircon/system/ulib/concurrent/tests",
+        "//zircon/system/ulib/debugdata/test:tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/fzl/tests",
         "//zircon/system/ulib/id_allocator/test:tests",
