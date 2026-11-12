@@ -5,12 +5,14 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
   headers = [
     "lib/crypto/global_prng.h",
     "lib/crypto/prng.h",
+    "lib/crypto/prng_ffi.h",
   ]
 
   public_deps = [
@@ -58,8 +60,10 @@ kernel_rust_mod("crypto-rs") {
     "entropy/mod.rs",
     "entropy/quality_test.rs",
     "mod.rs",
+    "prng.rs",
   ]
   deps = [
+    ":crypto-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kprint",
@@ -95,6 +99,22 @@ static_library("crypto") {
     "//zircon/kernel/phys/handoff",
     "//zircon/system/ulib/explicit-memory",
   ]
+}
+
+kernel_bindgen_crate("crypto-bindings") {
+  visibility = [ "//zircon/kernel/*" ]
+  headers = [ "include/lib/crypto/prng_ffi.h" ]
+  non_rust_deps = [ ":headers" ]
+  cpp = true
+
+  notice_year = 2026
+  type_allowlist = [ "crypto::Prng" ]
+  type_blocklist = [ "crypto::Prng::NonThreadSafeTag" ]
+  opaque_types = [ "crypto::Prng" ]
+  function_blocklist = [ "crypto::Prng_.*" ]
+  function_allowlist = [ "cpp_crypto_prng_rand_int" ]
+  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 group("tests") {

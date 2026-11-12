@@ -2561,6 +2561,271 @@ mod aspace_rs {
         expect_ok!(aspace.destroy());
     }
 
+    /// Tests `region_list::get_alloc_spot` deterministic gap selection when `prng` is `None`.
+    #[test]
+    fn region_list_get_alloc_spot_test() {
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let size = 16 * PAGE_SIZE_USIZE;
+        let vmar_flags =
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let base = test_vmar.base();
+        let align_pow2 = page::SHIFT as u8;
+
+        let get_spot = |alloc_size: usize| {
+            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
+            vmar::region_list::get_alloc_spot(
+                &test_vmar,
+                region_guard.token(),
+                align_pow2,
+                /*entropy=*/ 0,
+                alloc_size,
+                base,
+                size,
+                /*prng=*/ None,
+                VAddr(usize::MAX),
+            )
+        };
+        let insert_sub_vmar = |spot: VAddr, alloc_size: usize| {
+            test_vmar.create_sub_vmar(
+                spot.0 - base.0,
+                alloc_size,
+                0,
+                vmar::flag::SPECIFIC | vmar_flags,
+                b"sub vmar",
+            )
+        };
+
+        // Allocate 1 page, should be allocated at [+0, +PAGE_SIZE].
+        let alloc_size = PAGE_SIZE_USIZE;
+        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
+        expect_eq!(base.0, alloc_spot.0);
+        let _r0 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
+
+        // Manually insert a sub region at [+2*PAGE_SIZE, +3*PAGE_SIZE].
+        let r_mid =
+            unwrap_ok!(insert_sub_vmar(VAddr(base.0 + 2 * PAGE_SIZE_USIZE), PAGE_SIZE_USIZE));
+
+        // Try to allocate 2 pages; since the gap is too small, we allocate at
+        // [+3*PAGE_SIZE, +5*PAGE_SIZE].
+        let alloc_size = 2 * PAGE_SIZE_USIZE;
+        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
+        expect_eq!(base.0 + 3 * PAGE_SIZE_USIZE, alloc_spot.0);
+        let _r1 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
+
+        expect_ok!(r_mid.destroy());
+
+        // After removing the region, we now have a gap at [+PAGE_SIZE, +3*PAGE_SIZE].
+        let alloc_size = 2 * PAGE_SIZE_USIZE;
+        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
+        expect_eq!(base.0 + PAGE_SIZE_USIZE, alloc_spot.0);
+        let _r2 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
+
+        // Now that all earlier gaps are filled, the next region should start at +5*PAGE_SIZE.
+        let alloc_size = PAGE_SIZE_USIZE;
+        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
+        expect_eq!(base.0 + 5 * PAGE_SIZE_USIZE, alloc_spot.0);
+        let _r3 = unwrap_ok!(insert_sub_vmar(alloc_spot, alloc_size));
+
+        // Allocate all the remaining space from [+6*PAGE_SIZE, base + size).
+        let alloc_size = size - 6 * PAGE_SIZE_USIZE;
+        let alloc_spot = unwrap_ok!(get_spot(alloc_size));
+        expect_eq!(base.0 + 6 * PAGE_SIZE_USIZE, alloc_spot.0);
+
+        expect_ok!(aspace.destroy());
+    }
+
+    /// Tests `region_list::get_alloc_spot` returning `Status::NO_RESOURCES` when no gap fits.
+    #[test]
+    fn region_list_get_alloc_spot_no_memory_test() {
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let size = 4 * PAGE_SIZE_USIZE;
+        let vmar_flags =
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let base = test_vmar.base();
+        let align_pow2 = page::SHIFT as u8;
+
+        let _sub = unwrap_ok!(test_vmar.create_sub_vmar(
+            0,
+            size - PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC | vmar_flags,
+            b"sub vmar",
+        ));
+
+        // There is only a 1 page gap, and we are asking for two pages, so `Status::NO_RESOURCES`
+        // should be returned both without and with a PRNG.
+        let alloc_size = 2 * PAGE_SIZE_USIZE;
+        {
+            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
+            let res = vmar::region_list::get_alloc_spot(
+                &test_vmar,
+                region_guard.token(),
+                align_pow2,
+                /*entropy=*/ 0,
+                alloc_size,
+                base,
+                size,
+                /*prng=*/ None,
+                VAddr(usize::MAX),
+            );
+            expect_err!(res, Status::NO_RESOURCES);
+
+            let res_prng = vmar::region_list::get_alloc_spot(
+                &test_vmar,
+                region_guard.token(),
+                align_pow2,
+                /*entropy=*/ 8,
+                alloc_size,
+                base,
+                size,
+                Some(aspace.aslr_prng()),
+                VAddr(usize::MAX),
+            );
+            expect_err!(res_prng, Status::NO_RESOURCES);
+        }
+
+        expect_ok!(aspace.destroy());
+    }
+
+    /// Tests `region_list::get_alloc_spot` with a PRNG and VMAR spot allocation helpers.
+    #[test]
+    fn region_list_get_alloc_spot_prng_and_helpers_test() {
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let prng = aspace.aslr_prng();
+
+        // Exercise `crypto::Prng::rand_int` bounds directly.
+        expect_eq!(0, prng.rand_int(1));
+        for bound in [2u64, 3, 7, 64, 1 << 20] {
+            expect_true!(prng.rand_int(bound) < bound);
+        }
+
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let size = 4 * PAGE_SIZE_USIZE;
+        let vmar_flags =
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE;
+        let test_vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, size, 0, vmar_flags, b"test vmar"));
+        let base = test_vmar.base();
+        let align_pow2 = page::SHIFT as u8;
+
+        // Occupy [+PAGE_SIZE, +2*PAGE_SIZE), leaving 3 candidate 1-page spots:
+        // [+0, +PAGE_SIZE), [+2*PAGE_SIZE, +3*PAGE_SIZE), and [+3*PAGE_SIZE, +4*PAGE_SIZE).
+        let _occupied = unwrap_ok!(test_vmar.create_sub_vmar(
+            PAGE_SIZE_USIZE,
+            PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC | vmar_flags,
+            b"occupied",
+        ));
+
+        {
+            stack_pin_init!(let region_guard = test_vmar.region_lock().lock());
+            let token = region_guard.token();
+
+            // With `entropy = 36`, `max_candidate_spaces = 1 << 36` while
+            // `candidate_spot_count = 3`, exercising the two-pass retry path in `get_alloc_spot`
+            // when `selected_index >= 3`.
+            for _ in 0..8 {
+                let spot = unwrap_ok!(vmar::region_list::get_alloc_spot(
+                    &test_vmar,
+                    token,
+                    align_pow2,
+                    /*entropy=*/ 36,
+                    PAGE_SIZE_USIZE,
+                    base,
+                    size,
+                    Some(prng),
+                    VAddr(usize::MAX),
+                ));
+                expect_true!(
+                    spot == base
+                        || spot == VAddr(base.0 + 2 * PAGE_SIZE_USIZE)
+                        || spot == VAddr(base.0 + 3 * PAGE_SIZE_USIZE)
+                );
+            }
+
+            // Exercise `alloc_spot_locked_region` directly on `test_vmar`.
+            let spot = unwrap_ok!(test_vmar.alloc_spot_locked_region(
+                token,
+                2 * PAGE_SIZE_USIZE,
+                align_pow2,
+                ARCH_MMU_FLAG_PERM_READ,
+                VAddr(usize::MAX),
+            ));
+            expect_eq!(base.0 + 2 * PAGE_SIZE_USIZE, spot.0);
+
+            let no_res = test_vmar.alloc_spot_locked_region(
+                token,
+                3 * PAGE_SIZE_USIZE,
+                align_pow2,
+                ARCH_MMU_FLAG_PERM_READ,
+                VAddr(usize::MAX),
+            );
+            expect_err!(no_res, Status::NO_RESOURCES);
+
+            // Exercise `upper_bound_neighbours` and `check_gap_locked_region` directly on both
+            // the 1-page gap before `_occupied` and the 2-page gap after `_occupied`.
+            let (before_first, after_first) = vmar::region_list::upper_bound_neighbours(
+                &test_vmar,
+                token,
+                VAddr(base.0 + PAGE_SIZE_USIZE - 1),
+            );
+            expect_true!(before_first.is_none());
+            expect_true!(after_first.is_some());
+            expect_true!(
+                test_vmar.check_gap_locked_region(
+                    token,
+                    before_first,
+                    after_first,
+                    base,
+                    PAGE_SIZE_USIZE,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    ARCH_MMU_FLAG_PERM_READ,
+                ) == Some(base)
+            );
+            expect_true!(
+                test_vmar
+                    .check_gap_locked_region(
+                        token,
+                        before_first,
+                        after_first,
+                        base,
+                        PAGE_SIZE_USIZE,
+                        2 * PAGE_SIZE_USIZE,
+                        0,
+                        ARCH_MMU_FLAG_PERM_READ,
+                    )
+                    .is_none()
+            );
+
+            let (before_second, after_second) = vmar::region_list::upper_bound_neighbours(
+                &test_vmar,
+                token,
+                VAddr(base.0 + 2 * PAGE_SIZE_USIZE),
+            );
+            expect_true!(before_second.is_some());
+            expect_true!(after_second.is_none());
+            expect_true!(
+                test_vmar.check_gap_locked_region(
+                    token,
+                    before_second,
+                    after_second,
+                    VAddr(base.0 + 2 * PAGE_SIZE_USIZE),
+                    PAGE_SIZE_USIZE,
+                    2 * PAGE_SIZE_USIZE,
+                    0,
+                    ARCH_MMU_FLAG_PERM_READ,
+                ) == Some(VAddr(base.0 + 2 * PAGE_SIZE_USIZE))
+            );
+        }
+
+        expect_ok!(aspace.destroy());
+    }
+
     /// Check if a range of addresses is accessible to the user. If `spectre_validation` is true, this is
     /// done by checking if `validate_user_accessible_range` returns `{0,0}`. Otherwise, check using
     /// `is_user_accessible_range`.

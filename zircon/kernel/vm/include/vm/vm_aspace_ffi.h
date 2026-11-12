@@ -38,6 +38,8 @@ const VmMapping* cpp_vm_aspace_last_fault_locked(const VmAspace* aspace);
 void cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace);
 const VmMapping* cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace);
 bool cpp_vm_aspace_is_aslr_enabled(VmAspace* aspace);
+crypto::Prng* cpp_vm_aspace_aslr_prng(VmAspace* aspace);
+uint8_t cpp_vm_aspace_aslr_entropy_bits(const VmAspace* aspace, bool compact);
 bool cpp_vm_aspace_is_destroyed(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
 void cpp_vm_aspace_rename(VmAspace* aspace, const char* name);

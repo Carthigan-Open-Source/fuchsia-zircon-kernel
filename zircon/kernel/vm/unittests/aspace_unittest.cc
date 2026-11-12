@@ -1098,7 +1098,7 @@ Lock<CriticalMutex>& TestRegion::lock_ref() const TA_RET_CAP(list_.lock()) {
   return list_.lock_ref();
 }
 
-static bool region_list_get_alloc_spot_test() {
+static bool region_list_find_spot_at_index_test() {
   BEGIN_TEST;
 
   TestRegionList test_list;
@@ -1110,9 +1110,10 @@ static bool region_list_get_alloc_spot_test() {
   uint8_t align_pow2 = 12;
   // Allocate 1 page, should be allocated at [+0, +0x1000].
   size_t alloc_size = 0x1000;
-  zx_status_t status = regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size,
-                                             base, size, /*prng=*/nullptr);
-  EXPECT_EQ(ZX_OK, status);
+  auto result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                         ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_ok());
+  alloc_spot = result.value();
   EXPECT_EQ(base, alloc_spot);
 
   test_list.insert_region(alloc_spot, alloc_size);
@@ -1122,9 +1123,10 @@ static bool region_list_get_alloc_spot_test() {
 
   // Try to allocate 2 page, since the gap is too small, we would allocate at [0x3000, 0x5000].
   alloc_size = 0x2000;
-  status = regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size, base, size,
-                                 /*prng=*/nullptr);
-  EXPECT_EQ(ZX_OK, status);
+  result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                    ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_ok());
+  alloc_spot = result.value();
   EXPECT_EQ(base + 0x3000, alloc_spot);
   test_list.insert_region(alloc_spot, alloc_size);
 
@@ -1132,17 +1134,19 @@ static bool region_list_get_alloc_spot_test() {
 
   // After we remove the region, we now have a gap at [0x1000, 0x3000].
   alloc_size = 0x2000;
-  status = regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size, base, size,
-                                 /*prng=*/nullptr);
-  EXPECT_EQ(ZX_OK, status);
+  result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                    ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_ok());
+  alloc_spot = result.value();
   EXPECT_EQ(base + 0x1000, alloc_spot);
   test_list.insert_region(alloc_spot, alloc_size);
 
   // Now we have fill all the gaps, next region should start at 0x5000.
   alloc_size = 0x1000;
-  status = regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size, base, size,
-                                 /*prng=*/nullptr);
-  EXPECT_EQ(ZX_OK, status);
+  result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                    ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_ok());
+  alloc_spot = result.value();
   EXPECT_EQ(base + 0x5000, alloc_spot);
   test_list.insert_region(alloc_spot, alloc_size);
 
@@ -1150,15 +1154,16 @@ static bool region_list_get_alloc_spot_test() {
   // region should be from [0x6000, base + size - 1], we should be able to find this region and
   // allocate all the size from it.
   alloc_size = size - 0x6000;
-  status = regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size, base, size,
-                                 /*prng=*/nullptr);
-  EXPECT_EQ(ZX_OK, status);
+  result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                    ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_ok());
+  alloc_spot = result.value();
   EXPECT_EQ(base + 0x6000, alloc_spot);
 
   END_TEST;
 }
 
-static bool region_list_get_alloc_spot_no_memory_test() {
+static bool region_list_find_spot_at_index_no_memory_test() {
   BEGIN_TEST;
 
   TestRegionList test_list;
@@ -1171,13 +1176,12 @@ static bool region_list_get_alloc_spot_no_memory_test() {
   test_list.insert_region(base, size - 0x1000);
 
   size_t alloc_size = 0x2000;
-  vaddr_t alloc_spot = 0;
-  // There is only a 1 page gap, and we are asking for two pages, so ZX_ERR_NO_RESOURCES should be
-  // returned.
-  zx_status_t status =
-      regions->GetAllocSpot(&alloc_spot, align_pow2, /*entropy=*/0, alloc_size, base, size,
-                            /*prng=*/nullptr);
-  EXPECT_EQ(ZX_ERR_NO_RESOURCES, status);
+  // There is only a 1 page gap, and we are asking for two pages, so no candidate spot should be
+  // found.
+  auto result = regions->FindSpotAtIndex(/*target_index=*/0, align_pow2, alloc_size, base, size,
+                                         ktl::numeric_limits<vaddr_t>::max());
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(0u, result.error_value().candidate_spot_count);
 
   END_TEST;
 }
@@ -1285,8 +1289,8 @@ VM_UNITTEST(arch_noncontiguous_map_with_upgrade)
 VM_UNITTEST(arch_vm_aspace_protect_split_pages)
 VM_UNITTEST(arch_vm_aspace_protect_split_pages_out_of_memory)
 VM_UNITTEST(vm_kernel_region_test)
-VM_UNITTEST(region_list_get_alloc_spot_test)
-VM_UNITTEST(region_list_get_alloc_spot_no_memory_test)
+VM_UNITTEST(region_list_find_spot_at_index_test)
+VM_UNITTEST(region_list_find_spot_at_index_no_memory_test)
 VM_UNITTEST(region_list_find_region_test)
 VM_UNITTEST(region_list_include_or_higher_test)
 VM_UNITTEST(region_list_upper_bound_test)

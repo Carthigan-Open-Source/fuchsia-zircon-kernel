@@ -88,6 +88,14 @@ FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_aslr_enabled(VmAspace* aspace) {
   return aspace->is_aslr_enabled();
 }
 
+FFI_ALWAYS_INLINE crypto::Prng* cpp_vm_aspace_aslr_prng(VmAspace* aspace) {
+  return &aspace->AslrPrng();
+}
+
+FFI_ALWAYS_INLINE uint8_t cpp_vm_aspace_aslr_entropy_bits(const VmAspace* aspace, bool compact) {
+  return aspace->AslrEntropyBits(compact);
+}
+
 FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_destroyed(VmAspace* aspace) {
   return aspace->is_destroyed();
 }

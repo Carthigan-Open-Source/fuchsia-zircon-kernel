@@ -29,7 +29,7 @@ use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use debug::ltracef;
+use debug::{ltracef, ltracef_level};
 use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr};
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
@@ -1046,6 +1046,160 @@ impl VmAddressRegion {
         }
     }
 
+    /// If the allocation between the given children can be met this returns a virtual address of
+    /// the base address of that allocation, otherwise a `None` is returned.
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn check_gap_locked_region(
+        &self,
+        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        prev: Option<&VmAddressRegionOrMapping>,
+        next: Option<&VmAddressRegionOrMapping>,
+        search_base: VAddr,
+        align: usize,
+        region_size: usize,
+        min_gap: usize,
+        arch_mmu_flags: ArchMmuFlags,
+    ) -> Option<VAddr> {
+        let search_base = search_base.0;
+
+        // compute the starting address of the gap
+        // first byte of a gap
+        let mut gap_beg = if let Some(prev) = prev {
+            prev.base().0.checked_add(prev.size())?.checked_add(min_gap)?
+        } else {
+            self.base().0
+        };
+
+        // compute the ending address of the gap
+        // last byte of a gap
+        let gap_end = if let Some(next) = next {
+            if gap_beg == next.base().0 {
+                hint::cold_path();
+                return None; // no gap between regions
+            }
+            next.base().0.checked_sub(1)?.checked_sub(min_gap)?
+        } else {
+            if gap_beg.wrapping_sub(self.base().0) == self.size() {
+                hint::cold_path();
+                return None; // no gap at the end of address space.
+            }
+            self.base().0.checked_add(self.size() - 1)?
+        };
+
+        debug_assert!(gap_end > gap_beg);
+
+        // trim it to the search range
+        if gap_end <= search_base {
+            hint::cold_path();
+            return None;
+        }
+        if gap_beg < search_base {
+            gap_beg = search_base;
+        }
+
+        debug_assert!(gap_end > gap_beg);
+
+        ltracef_level!(
+            2,
+            "search base {:#x} gap_beg {:#x} end {:#x}\n",
+            search_base,
+            gap_beg,
+            gap_end
+        );
+
+        let va = self.aspace().arch_aspace().pick_spot(
+            gap_beg,
+            gap_end,
+            align,
+            region_size,
+            arch_mmu_flags,
+        );
+
+        if va < gap_beg {
+            hint::cold_path();
+            return None; // address wrapped around
+        }
+
+        if va >= gap_end || (gap_end - va).wrapping_add(1) < region_size {
+            hint::cold_path();
+            return None; // not enough room
+        }
+
+        Some(VAddr(va))
+    }
+
+    /// search for a spot to allocate for a region of a given size
+    ///
+    /// Perform allocations for VMARs. This allocator works by choosing uniformly at random from a
+    /// set of positions that could satisfy the allocation. The set of positions are the 'left'
+    /// most positions of the address space and are capped by the address entropy limit. The
+    /// entropy limit is retrieved from the address space, and can vary based on whether the user
+    /// has requested compact allocations or not.
+    pub(crate) fn alloc_spot_locked_region(
+        &self,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        size: usize,
+        mut align_pow2: u8,
+        arch_mmu_flags: ArchMmuFlags,
+        upper_limit: VAddr,
+    ) -> Result<VAddr, Status> {
+        ltracef!(
+            "size={} align_pow2={} arch_mmu_flags={:x} upper_limit={:x}\n",
+            size,
+            align_pow2,
+            arch_mmu_flags,
+            upper_limit.0
+        );
+        self.state().canary.assert();
+        debug_assert!(size > 0 && kernel_page::is_page_rounded(size));
+
+        ltracef_level!(
+            2,
+            "aspace {:p} size {:#x} align {} upper_limit {:#x}\n",
+            self,
+            size,
+            align_pow2,
+            upper_limit.0
+        );
+
+        align_pow2 = align_pow2.max(kernel_page::SHIFT as u8);
+        let entropy = self.aspace().aslr_entropy_bits(self.flags() & flag::COMPACT != 0);
+        let prng = self.aspace().is_aslr_enabled().then(|| self.aspace().aslr_prng());
+
+        let alloc_spot = region_list::get_alloc_spot(
+            self,
+            region_token,
+            align_pow2,
+            entropy,
+            size,
+            self.base(),
+            self.size(),
+            prng,
+            upper_limit,
+        )?;
+
+        // Sanity check that the allocation fits.
+        let (alloc_last_byte, overflowed) = alloc_spot.0.overflowing_add(size - 1);
+        assert!(!overflowed);
+        let (before, after) =
+            region_list::upper_bound_neighbours(self, region_token, VAddr(alloc_last_byte));
+
+        let align = 1usize << align_pow2;
+        Ok(self
+            .check_gap_locked_region(
+                region_token,
+                before,
+                after,
+                alloc_spot,
+                align,
+                size,
+                0,
+                arch_mmu_flags,
+            )
+            .expect("Unexpected allocation failure"))
+    }
+
     /// Transition from `NotReady` to `Alive`, and add references to `self` to related
     /// structures.
     /// On error no state is changed and no references are added.
@@ -1857,12 +2011,16 @@ pub trait VmEnumerator {
 /// of iterator focused, and this leads to a lot of theoretically redundant 'find' operations on the
 /// btree. These APIs, and the VMAR logic using them, should be re-designed to be more iterator
 /// based.
-pub(super) mod region_list {
+pub(crate) mod region_list {
     use super::super::vm_aspace::{VmAspaceLockClass, VmAspaceRegionLockClass};
     use super::{VmAddressRegion, VmAddressRegionOrMapping, bindings};
+    use crate::crypto::Prng;
+    use crate::kernel::align::is_rounded;
     use crate::kernel::types::VAddr;
     use core::ffi::c_void;
     use core::marker::PhantomData;
+    use core::mem::MaybeUninit;
+    use core::{hint, ptr};
     use ksync::LockToken;
     use zr::Opaque;
     use zx_status::Status;
@@ -1908,6 +2066,39 @@ pub(super) mod region_list {
         pub(in crate::vm) fn next(&mut self) {
             // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
             unsafe { bindings::cpp_vm_address_region_subregions_cursor_next(self.raw.get()) }
+        }
+
+        /// # Safety
+        ///
+        /// `self` is not before the first item.
+        #[inline]
+        unsafe fn prev(&mut self) {
+            // SAFETY: `self.raw` is a cursor into a live region list, is not stale, and is not
+            // before the first item.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_prev(self.raw.get()) }
+        }
+    }
+
+    impl Clone for Cursor<'_> {
+        #[inline]
+        fn clone(&self) -> Self {
+            // SAFETY: `self.raw` is a cursor into a live region list,
+            // `VmAddressRegionSubregionsCursor` is trivially copyable, and `out` is valid for
+            // writes.
+            unsafe { Self::new(|out| ptr::write(out, ptr::read(self.raw.get()))) }
+        }
+    }
+
+    impl PartialEq for Cursor<'_> {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool {
+            // SAFETY: `self.raw` and `other.raw` are cursors into live region lists.
+            unsafe {
+                bindings::cpp_vm_address_region_subregions_cursor_eq(
+                    self.raw.get(),
+                    other.raw.get(),
+                )
+            }
         }
     }
 
@@ -2110,6 +2301,77 @@ pub(super) mod region_list {
         unsafe { bindings::cpp_vm_address_region_subregions_size_slow(vmar.as_ffi_ptr()) }
     }
 
+    /// Returns a cursor to the first region with base strictly greater than `addr`, or an end
+    /// cursor if no such region exists.
+    #[inline]
+    fn upper_bound<'a>(
+        vmar: &'a VmAddressRegion,
+        _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
+        addr: VAddr,
+    ) -> Cursor<'a> {
+        // SAFETY: `vmar` is live, the region lock is held for `'a`, `out` is valid for writes, and
+        // the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_upper_bound(
+                    vmar.as_ffi_ptr(),
+                    addr.0,
+                    out.cast(),
+                )
+            })
+        }
+    }
+
+    /// Returns a cursor to the first region in the list, or an end cursor if the list is empty.
+    #[inline]
+    fn begin<'a>(
+        vmar: &'a VmAddressRegion,
+        _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
+    ) -> Cursor<'a> {
+        // SAFETY: `vmar` is live, the region lock is held for `'a`, `out` is valid for writes, and
+        // the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_begin(vmar.as_ffi_ptr(), out.cast())
+            })
+        }
+    }
+
+    /// Returns whether the region list is empty.
+    #[inline]
+    fn is_empty_locked_region(
+        vmar: &VmAddressRegion,
+        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+    ) -> bool {
+        // SAFETY: `vmar` is live and the region lock is held.
+        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(vmar.as_ffi_ptr()) }
+    }
+
+    /// Returns the regions immediately preceding and following the `upper_bound` of `addr` (i.e.,
+    /// the last region with `base <= addr` and the first region with `base > addr`), if present.
+    #[inline]
+    pub(crate) fn upper_bound_neighbours<'a>(
+        vmar: &'a VmAddressRegion,
+        region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
+        addr: VAddr,
+    ) -> (Option<&'a VmAddressRegionOrMapping>, Option<&'a VmAddressRegionOrMapping>) {
+        let after_iter = upper_bound(vmar, region_token, addr);
+        let before = if after_iter == begin(vmar, region_token)
+            || is_empty_locked_region(vmar, region_token)
+        {
+            None
+        } else {
+            let mut before_iter = after_iter.clone();
+            // SAFETY: `before_iter` is not at the beginning of the list or in an empty list, so
+            // it is not before the first item.
+            unsafe { before_iter.prev() };
+            let before = before_iter.get();
+            assert!(before.is_some());
+            before
+        };
+        (before, after_iter.get())
+    }
+
     #[inline]
     pub(in crate::vm) fn for_each<F: FnMut(&VmAddressRegionOrMapping)>(
         vmar: &VmAddressRegion,
@@ -2138,6 +2400,151 @@ pub(super) mod region_list {
                 (&raw mut f).cast(),
             )
         }
+    }
+
+    struct FindSpotAtIndexFailed {
+        candidate_spot_count: usize,
+    }
+
+    /// Returns the base address of an available spot in the address range that satisfies the given
+    /// entropy, alignment, size, and upper limit requirements. If no spot is found that satisfies
+    /// the given entropy (i.e. `target_index`), the number of candidate spots encountered is
+    /// returned.
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    fn find_spot_at_index(
+        vmar: &VmAddressRegion,
+        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        target_index: usize,
+        align_pow2: u8,
+        size: usize,
+        parent_base: VAddr,
+        parent_size: usize,
+        upper_limit: VAddr,
+    ) -> Result<VAddr, FindSpotAtIndexFailed> {
+        assert!(u32::from(align_pow2) < usize::BITS);
+        let mut spot = MaybeUninit::uninit();
+        let mut candidate_spot_count = MaybeUninit::uninit();
+        // SAFETY: `vmar` is live, the region lock is held, `align_pow2` is less than
+        // `usize::BITS`, and `spot` and `candidate_spot_count` are valid for writes.
+        let found = unsafe {
+            bindings::cpp_vm_address_region_subregions_find_spot_at_index(
+                vmar.as_ffi_ptr(),
+                target_index,
+                align_pow2,
+                size,
+                parent_base.0,
+                parent_size,
+                upper_limit.0,
+                spot.as_mut_ptr(),
+                candidate_spot_count.as_mut_ptr(),
+            )
+        };
+        if found {
+            // SAFETY: `spot` is initialized.
+            Ok(VAddr(unsafe { spot.assume_init() }))
+        } else {
+            // SAFETY: `candidate_spot_count` is initialized.
+            let candidate_spot_count = unsafe { candidate_spot_count.assume_init() };
+            Err(FindSpotAtIndexFailed { candidate_spot_count })
+        }
+    }
+
+    /// Get the allocation spot that is free and large enough for the aligned size.
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn get_alloc_spot(
+        vmar: &VmAddressRegion,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        align_pow2: u8,
+        entropy: u8,
+        size: usize,
+        parent_base: VAddr,
+        parent_size: usize,
+        prng: Option<&Prng>,
+        upper_limit: VAddr,
+    ) -> Result<VAddr, Status> {
+        // Ensure our candidate calculation shift will not overflow.
+        debug_assert!(u32::from(entropy) < usize::BITS);
+
+        // The number of addresses to consider based on the configured entropy.
+        let max_candidate_spaces = 1usize << entropy;
+
+        // We first pick an index in [0, max_candidate_spaces) and hope to find a spot there. If
+        // the number of available spots is less than the selected index, the attempt fails,
+        // returning the actual number of candidate spots found, and we try again in this smaller
+        // range.
+        //
+        // This is mathematically equivalent to randomly picking a spot within
+        // [0, candidate_spot_count) when selected_index < candidate_spot_count.
+        //
+        // Prove as following:
+        // Define M = candidate_spot_count
+        // Define N = max_candidate_spaces (M < N, otherwise we can randomly allocate any spot from
+        // [0, max_candidate_spaces), thus allocate a specific slot has (1 / N) probability).
+        // Define slot X0 where X0 belongs to [1, M].
+        // Define event A: randomly pick a slot X in [1, N], N = X0.
+        // Define event B: randomly pick a slot X in [1, N], N belongs to [1, M].
+        // Define event C: randomly pick a slot X in [1, N], N = X0 when N belongs to [1, M].
+        // P(C) = P(A | B)
+        // Since when A happens, B definitely happens, so P(AB) = P(A)
+        // P(C) = P(A) / P(B) = (1 / N) / (M / N) = (1 / M)
+        // which is equal to the probability of picking a specific spot in [0, M).
+        let (mut selected_index, prng_ptr) = if let Some(prng) = prng {
+            (prng.rand_int(max_candidate_spaces as u64) as usize, ptr::from_ref(prng))
+        } else {
+            (0, ptr::null())
+        };
+
+        let mut allocation_result = find_spot_at_index(
+            vmar,
+            region_token,
+            selected_index,
+            align_pow2,
+            size,
+            parent_base,
+            parent_size,
+            upper_limit,
+        );
+        if let Err(FindSpotAtIndexFailed { candidate_spot_count }) = allocation_result {
+            if candidate_spot_count == 0 {
+                hint::cold_path();
+                return Err(Status::NO_RESOURCES);
+            }
+
+            // If the number of available spaces is smaller than the selected index, pick again
+            // from the available range.
+            debug_assert!(candidate_spot_count < max_candidate_spaces);
+            debug_assert!(!prng_ptr.is_null());
+            // SAFETY: When `prng` is `None`, `selected_index` is 0, so `find_spot_at_index` can
+            // only fail when `candidate_spot_count == 0`, which returns above. Thus `prng_ptr`
+            // came from `Some(prng)` and is valid for the duration of this call.
+            let prng = unsafe { &*prng_ptr };
+            selected_index = prng.rand_int(candidate_spot_count as u64) as usize;
+            allocation_result = find_spot_at_index(
+                vmar,
+                region_token,
+                selected_index,
+                align_pow2,
+                size,
+                parent_base,
+                parent_size,
+                upper_limit,
+            );
+        }
+
+        let Ok(alloc_spot) = allocation_result else {
+            panic!("no spot at the selected index");
+        };
+        if !is_rounded(alloc_spot.0, 1usize << align_pow2) {
+            #[cold]
+            #[inline(never)]
+            fn panic_unaligned_spot(size: usize, align_pow2: u8, alloc_spot: usize) -> ! {
+                panic!("size={size} align_pow2={align_pow2} alloc_spot={alloc_spot:x}");
+            }
+            panic_unaligned_spot(size, align_pow2, alloc_spot.0);
+        }
+        Ok(alloc_spot)
     }
 }
 
@@ -2459,6 +2866,32 @@ pub unsafe extern "C" fn rust_vm_address_region_find_mapping_locked(
         Some(mapping) => core::ptr::from_ref(mapping).cast_mut().cast(),
         None => core::ptr::null_mut(),
     }
+}
+
+/// # Safety
+///
+/// The region lock is held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_alloc_spot_locked_region(
+    this: &VmAddressRegion,
+    size: usize,
+    align_pow2: u8,
+    arch_mmu_flags: ArchMmuFlags,
+    spot: &mut MaybeUninit<usize>,
+    upper_limit: usize,
+) -> zx_status_t {
+    // SAFETY: The region lock is held by the caller.
+    let region_token = unsafe { LockToken::new() };
+    let result = this.alloc_spot_locked_region(
+        &region_token,
+        size,
+        align_pow2,
+        arch_mmu_flags,
+        VAddr(upper_limit),
+    );
+    Status::result_into_raw(result.map(|va| {
+        spot.write(va.0);
+    }))
 }
 
 /// # Safety

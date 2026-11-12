@@ -9,7 +9,6 @@
 
 #include <assert.h>
 #include <lib/btree.h>
-#include <lib/crypto/prng.h>
 #include <lib/fit/function.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
@@ -24,7 +23,6 @@
 #include <ffl/saturating_arithmetic.h>
 #include <kernel/ffi.h>
 #include <ktl/limits.h>
-#include <ktl/optional.h>
 #include <vm/vm_address_region_observer.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_constants.h>
@@ -644,60 +642,6 @@ class RegionList final {
     return fit::error(FindSpotAtIndexFailed{candidate_spot_count});
   }
 
-  // Get the allocation spot that is free and large enough for the aligned size.
-  zx_status_t GetAllocSpot(vaddr_t* alloc_spot, uint8_t align_pow2, uint8_t entropy, size_t size,
-                           vaddr_t parent_base, size_t parent_size, crypto::Prng* prng,
-                           vaddr_t upper_limit = ktl::numeric_limits<vaddr_t>::max()) const {
-    DEBUG_ASSERT(entropy < sizeof(size_t) * 8);
-
-    // The number of addresses to consider based on the configured entropy.
-    const size_t max_candidate_spaces = 1ul << entropy;
-
-    // We first pick an index in [0, max_candidate_spaces] and hope to find a spot there. If the
-    // number of available spots is less than the selected index, the attempt fails, returning the
-    // actual number of candidate spots found, and we try again in this smaller range.
-    //
-    // This is mathematically equivalent to randomly picking a spot within [0, candidate_spot_count]
-    // when selected_index <= candidate_spot_count.
-    //
-    // Prove as following:
-    // Define M = candidate_spot_count
-    // Define N = max_candidate_spaces (M < N, otherwise we can randomly allocate any spot from
-    // [0, max_candidate_spaces], thus allocate a specific slot has (1 / N) probability).
-    // Define slot X0 where X0 belongs to [1, M].
-    // Define event A: randomly pick a slot X in [1, N], N = X0.
-    // Define event B: randomly pick a slot X in [1, N], N belongs to [1, M].
-    // Define event C: randomly pick a slot X in [1, N], N = X0 when N belongs to [1, M].
-    // P(C) = P(A | B)
-    // Since when A happens, B definitely happens, so P(AB) = P(A)
-    // P(C) = P(A) / P(B) = (1 / N) / (M / N) = (1 / M)
-    // which is equal to the probability of picking a specific spot in [0, M].
-    vaddr_t selected_index = prng != nullptr ? prng->RandInt(max_candidate_spaces) : 0;
-
-    fit::result allocation_result =
-        FindSpotAtIndex(selected_index, align_pow2, size, parent_base, parent_size, upper_limit);
-    if (allocation_result.is_error()) {
-      const size_t candidate_spot_count = allocation_result.error_value().candidate_spot_count;
-      if (candidate_spot_count == 0) {
-        return ZX_ERR_NO_RESOURCES;
-      }
-
-      // If the number of available spaces is smaller than the selected index, pick again from the
-      // available range.
-      DEBUG_ASSERT(candidate_spot_count < max_candidate_spaces);
-      DEBUG_ASSERT(prng);
-      selected_index = prng->RandInt(candidate_spot_count);
-      allocation_result =
-          FindSpotAtIndex(selected_index, align_pow2, size, parent_base, parent_size, upper_limit);
-    }
-
-    DEBUG_ASSERT(allocation_result.is_ok());
-    *alloc_spot = allocation_result.value();
-    ASSERT_MSG(IS_ROUNDED(*alloc_spot, 1UL << align_pow2), "size=%zu align_pow2=%u alloc_spot=%zx",
-               size, align_pow2, *alloc_spot);
-    return ZX_OK;
-  }
-
   // Returns whether the region list is empty.
   bool IsEmpty() const { return regions_.is_empty(); }
 
@@ -757,6 +701,20 @@ VmAddressRegionOrMapping* cpp_vm_address_region_subregions_front(VmAddressRegion
 void cpp_vm_address_region_subregions_for_each(const VmAddressRegion* vmar,
                                                void (*cb)(VmAddressRegionOrMapping*, void*),
                                                void* ctx);
+bool cpp_vm_address_region_subregions_find_spot_at_index(const VmAddressRegion* vmar,
+                                                         vaddr_t target_index, uint8_t align_pow2,
+                                                         size_t size, vaddr_t parent_base,
+                                                         size_t parent_size, vaddr_t upper_limit,
+                                                         vaddr_t* out_spot,
+                                                         size_t* out_candidate_spot_count);
+void cpp_vm_address_region_subregions_upper_bound(
+    VmAddressRegion* vmar, vaddr_t addr,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+void cpp_vm_address_region_subregions_begin(
+    VmAddressRegion* vmar, ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+bool cpp_vm_address_region_subregions_cursor_eq(const VmAddressRegionSubregionsCursor* cursor,
+                                                const VmAddressRegionSubregionsCursor* other);
+void cpp_vm_address_region_subregions_cursor_prev(VmAddressRegionSubregionsCursor* cursor);
 VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges(VmMapping* mapping);
 const VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges_const(
     const VmMapping* mapping);
@@ -875,6 +833,14 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   friend VmAddressRegionOrMapping* ::cpp_vm_address_region_subregions_front(VmAddressRegion*);
   friend void ::cpp_vm_address_region_subregions_for_each(
       const VmAddressRegion*, void (*)(VmAddressRegionOrMapping*, void*), void*);
+  friend bool ::cpp_vm_address_region_subregions_find_spot_at_index(const VmAddressRegion*, vaddr_t,
+                                                                    uint8_t, size_t, vaddr_t,
+                                                                    size_t, vaddr_t, vaddr_t*,
+                                                                    size_t*);
+  friend void ::cpp_vm_address_region_subregions_upper_bound(
+      VmAddressRegion*, vaddr_t, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
+  friend void ::cpp_vm_address_region_subregions_begin(
+      VmAddressRegion*, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
 
  private:
   friend class fbl::Recyclable<VmAddressRegion>;
@@ -911,15 +877,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   // VMARs that it completely covers.
   zx_status_t UnmapInternalLocked(vaddr_t base, size_t size, bool can_destroy_regions)
       TA_REQ(region_lock()) TA_REQ(lock());
-
-  // If the allocation between the given children can be met this returns a virtual address of the
-  // base address of that allocation, otherwise a nullopt is returned.
-  ktl::optional<vaddr_t> CheckGapLockedRegion(const VmAddressRegionOrMapping* prev,
-                                              const VmAddressRegionOrMapping* next,
-                                              vaddr_t search_base, vaddr_t align,
-                                              size_t region_size, size_t min_gap,
-                                              arch_mmu_flags_t arch_mmu_flags)
-      TA_REQ(region_lock());
 
   // search for a spot to allocate for a region of a given size
   zx_status_t AllocSpotLockedRegion(size_t size, uint8_t align_pow2,
@@ -969,11 +926,21 @@ zx_status_t rust_vm_address_region_set_memory_priority(
     VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
 zx_status_t rust_vm_address_region_set_memory_priority_locked(
     VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
+zx_status_t rust_vm_address_region_alloc_spot_locked_region(VmAddressRegion* vmar, size_t size,
+                                                            uint8_t align_pow2,
+                                                            arch_mmu_flags_t arch_mmu_flags,
+                                                            vaddr_t* spot, vaddr_t upper_limit);
 }
 
 inline const char* VmAddressRegion::name() const { return rust_vm_address_region_name(this); }
 inline void VmAddressRegion::AssertCanary() const { rust_vm_address_region_assert_canary(this); }
 inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_has_parent(this); }
+inline zx_status_t VmAddressRegion::AllocSpotLockedRegion(size_t size, uint8_t align_pow2,
+                                                          arch_mmu_flags_t arch_mmu_flags,
+                                                          vaddr_t* spot, vaddr_t upper_limit) {
+  return rust_vm_address_region_alloc_spot_locked_region(this, size, align_pow2, arch_mmu_flags,
+                                                         spot, upper_limit);
+}
 
 extern "C" {
 void cpp_vm_mapping_destruct(VmMapping* mapping);

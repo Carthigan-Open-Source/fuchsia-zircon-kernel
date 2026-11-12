@@ -444,7 +444,10 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "ArchVmAspace",
     "vm::FractionalBytes",
   ]
-  type_blocklist = [ "Thread" ]
+  type_blocklist = [
+    "Thread",
+    "crypto::Prng",
+  ]
   function_blocklist = [ "VmAspace_.*" ]
   function_allowlist = [
     "cpp_arch_vm_aspace_accessed_since_last_check",
@@ -452,6 +455,8 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "cpp_vm_aspace_alloc_contiguous",
     "cpp_vm_aspace_alloc_physical",
     "cpp_vm_aspace_arch_aspace",
+    "cpp_vm_aspace_aslr_entropy_bits",
+    "cpp_vm_aspace_aslr_prng",
     "cpp_vm_aspace_attach_to_thread",
     "cpp_vm_aspace_base",
     "cpp_vm_aspace_can_enlarge_arch_unmap",
@@ -514,12 +519,14 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     ":vm-address-region-bindings",
     ":vm-object-bindings",
     "//sdk/rust/zx-types",
+    "//zircon/kernel/lib/crypto:crypto-bindings",
   ]
 
   edition = "2024"
   raw_lines = [
     "#![no_std]",
 
+    "use crypto_bindings::crypto_Prng;",
     "use zx_types::zx_status_t;",
     "use vm_address_region_bindings::{VmAddressRegion, VmMapping};",
     "use vm_object_bindings::VmObject;",
@@ -587,10 +594,14 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_address_region_or_mapping_as_vm_mapping",
     "cpp_vm_address_region_reserve_space",
     "cpp_vm_address_region_state",
+    "cpp_vm_address_region_subregions_begin",
+    "cpp_vm_address_region_subregions_cursor_eq",
     "cpp_vm_address_region_subregions_cursor_get",
     "cpp_vm_address_region_subregions_cursor_is_valid",
     "cpp_vm_address_region_subregions_cursor_next",
+    "cpp_vm_address_region_subregions_cursor_prev",
     "cpp_vm_address_region_subregions_find_region",
+    "cpp_vm_address_region_subregions_find_spot_at_index",
     "cpp_vm_address_region_subregions_for_each",
     "cpp_vm_address_region_subregions_front",
     "cpp_vm_address_region_subregions_include_or_higher",
@@ -601,6 +612,7 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_address_region_subregions_replace_region",
     "cpp_vm_address_region_subregions_right_of",
     "cpp_vm_address_region_subregions_size_slow",
+    "cpp_vm_address_region_subregions_upper_bound",
     "cpp_vm_mapping_construct",
     "cpp_vm_mapping_construct_with_ranges",
     "cpp_vm_mapping_destruct",
@@ -1521,6 +1533,7 @@ kernel_rust_mod("vm-rs") {
     "//zircon/kernel/lib/backtrace:backtrace-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/counters:counters-rs",
+    "//zircon/kernel/lib/crypto:crypto-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/dump:dump-rs",
     "//zircon/kernel/lib/heap:heap-rs",

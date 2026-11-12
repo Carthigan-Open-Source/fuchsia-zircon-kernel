@@ -7,9 +7,7 @@
 
 #include <align.h>
 #include <assert.h>
-#include <inttypes.h>
 #include <lib/counters.h>
-#include <lib/crypto/prng.h>
 #include <lib/page/size.h>
 #include <lib/userabi/vdso.h>
 #include <pow2.h>
@@ -19,7 +17,6 @@
 
 #include <fbl/alloc_checker.h>
 #include <kernel/mp.h>
-#include <ktl/algorithm.h>
 #include <ktl/limits.h>
 #include <vm/fault.h>
 #include <vm/vm.h>
@@ -418,70 +415,6 @@ VmMapping* VmAddressRegion::FindMappingLocked(vaddr_t va) {
   return rust_vm_address_region_find_mapping_locked(this, va);
 }
 
-ktl::optional<vaddr_t> VmAddressRegion::CheckGapLockedRegion(const VmAddressRegionOrMapping* prev,
-                                                             const VmAddressRegionOrMapping* next,
-                                                             vaddr_t search_base, vaddr_t align,
-                                                             size_t region_size, size_t min_gap,
-                                                             arch_mmu_flags_t arch_mmu_flags) {
-  vaddr_t gap_beg;  // first byte of a gap
-  vaddr_t gap_end;  // last byte of a gap
-
-  // compute the starting address of the gap
-  if (prev != nullptr) {
-    if (add_overflow(prev->base(), prev->size(), &gap_beg) ||
-        add_overflow(gap_beg, min_gap, &gap_beg)) {
-      return ktl::nullopt;
-    }
-  } else {
-    gap_beg = base();
-  }
-
-  // compute the ending address of the gap
-  if (next != nullptr) {
-    if (gap_beg == next->base()) {
-      return ktl::nullopt;  // no gap between regions
-    }
-    if (sub_overflow(next->base(), 1, &gap_end) || sub_overflow(gap_end, min_gap, &gap_end)) {
-      return ktl::nullopt;
-    }
-  } else {
-    if (gap_beg - base() == size()) {
-      return ktl::nullopt;  // no gap at the end of address space.
-    }
-    if (add_overflow(base(), size() - 1, &gap_end)) {
-      return ktl::nullopt;
-    }
-  }
-
-  DEBUG_ASSERT(gap_end > gap_beg);
-
-  // trim it to the search range
-  if (gap_end <= search_base) {
-    return ktl::nullopt;
-  }
-  if (gap_beg < search_base) {
-    gap_beg = search_base;
-  }
-
-  DEBUG_ASSERT(gap_end > gap_beg);
-
-  LTRACEF_LEVEL(2, "search base %#" PRIxPTR " gap_beg %#" PRIxPTR " end %#" PRIxPTR "\n",
-                search_base, gap_beg, gap_end);
-
-  vaddr_t va =
-      aspace()->arch_aspace().PickSpot(gap_beg, gap_end, align, region_size, arch_mmu_flags);
-
-  if (va < gap_beg) {
-    return ktl::nullopt;  // address wrapped around
-  }
-
-  if (va >= gap_end || ((gap_end - va + 1) < region_size)) {
-    return ktl::nullopt;  // not enough room
-  }
-
-  return va;
-}
-
 zx_status_t VmAddressRegion::EnumerateChildren(VmEnumerator* ve) {
   AssertCanary();
   DEBUG_ASSERT(ve != nullptr);
@@ -535,69 +468,6 @@ zx_status_t VmAddressRegion::UnmapInternalLocked(vaddr_t base, size_t size,
 zx_status_t VmAddressRegion::Protect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags,
                                      VmAddressRegionOpChildren op_children) {
   return rust_vm_address_region_protect(this, base, size, new_arch_mmu_flags, op_children);
-}
-
-// Perform allocations for VMARs. This allocator works by choosing uniformly at random from a set of
-// positions that could satisfy the allocation. The set of positions are the 'left' most positions
-// of the address space and are capped by the address entropy limit. The entropy limit is retrieved
-// from the address space, and can vary based on whether the user has requested compact allocations
-// or not.
-zx_status_t VmAddressRegion::AllocSpotLockedRegion(size_t size, uint8_t align_pow2,
-                                                   arch_mmu_flags_t arch_mmu_flags, vaddr_t* spot,
-                                                   vaddr_t upper_limit) {
-  LTRACEF("size=%zu align_pow2=%u arch_mmu_flags=%x upper_limit=%zx\n", size, align_pow2,
-          arch_mmu_flags, upper_limit);
-  AssertCanary();
-  DEBUG_ASSERT(size > 0 && IsPageRounded(size));
-  DEBUG_ASSERT(spot);
-
-  LTRACEF_LEVEL(2, "aspace %p size 0x%zx align %hhu upper_limit 0x%lx\n", this, size, align_pow2,
-                upper_limit);
-
-  align_pow2 = ktl::max(align_pow2, static_cast<uint8_t>(kPageShift));
-  const vaddr_t align = 1UL << align_pow2;
-  // Ensure our candidate calculation shift will not overflow.
-  const uint8_t entropy = aspace()->AslrEntropyBits(flags() & VMAR_FLAG_COMPACT);
-  vaddr_t alloc_spot = 0;
-  crypto::Prng* prng = nullptr;
-  if (aspace()->is_aslr_enabled()) {
-    prng = &aspace()->AslrPrng();
-  }
-
-  zx_status_t status = subregions_locked_region().GetAllocSpot(
-      &alloc_spot, align_pow2, entropy, size, base(), this->size(), prng, upper_limit);
-
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  // Sanity check that the allocation fits.
-  vaddr_t alloc_last_byte;
-  bool overflowed = add_overflow(alloc_spot, size - 1, &alloc_last_byte);
-  ASSERT(!overflowed);
-  auto after_iter = subregions_locked_region().UpperBound(alloc_last_byte);
-  auto before_iter = after_iter;
-
-  if (after_iter == subregions_locked_region().begin() || subregions_locked_region().IsEmpty()) {
-    before_iter = subregions_locked_region().end();
-  } else {
-    --before_iter;
-  }
-
-  ASSERT(before_iter == subregions_locked_region().end() || before_iter.IsValid());
-  const VmAddressRegionOrMapping* before = nullptr;
-  if (before_iter.IsValid()) {
-    before = (*before_iter).second;
-  }
-  const VmAddressRegionOrMapping* after = nullptr;
-  if (after_iter.IsValid()) {
-    after = (*after_iter).second;
-  }
-  if (auto va = CheckGapLockedRegion(before, after, alloc_spot, align, size, 0, arch_mmu_flags)) {
-    *spot = *va;
-    return ZX_OK;
-  }
-  panic("Unexpected allocation failure\n");
 }
 
 using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;

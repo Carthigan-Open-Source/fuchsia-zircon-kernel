@@ -43,6 +43,8 @@ extern "C" const VmMapping* cpp_vm_aspace_last_fault_locked(const VmAspace* aspa
 extern "C" void cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace);
 extern "C" const VmMapping* cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace);
 extern "C" void cpp_vm_aspace_kernel_aspace_init_pre_heap();
+extern "C" crypto::Prng* cpp_vm_aspace_aslr_prng(VmAspace* aspace);
+extern "C" uint8_t cpp_vm_aspace_aslr_entropy_bits(const VmAspace* aspace, bool compact);
 
 class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCounted<VmAspace> {
  public:
@@ -283,6 +285,8 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   friend const VmMapping* ::cpp_vm_aspace_last_fault_locked(const VmAspace* aspace);
   friend void ::cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace);
   friend const VmMapping* ::cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace);
+  friend crypto::Prng* ::cpp_vm_aspace_aslr_prng(VmAspace* aspace);
+  friend uint8_t(::cpp_vm_aspace_aslr_entropy_bits)(const VmAspace* aspace, bool compact);
 
   // complete initialization, may fail in OOM cases
   zx_status_t Init(ShareOpt share_opt);

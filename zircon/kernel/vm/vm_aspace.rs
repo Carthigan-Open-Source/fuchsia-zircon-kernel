@@ -12,6 +12,7 @@ use super::name::name_to_c_buf;
 use super::vm_address_region::VmAddressRegion;
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
+use crate::crypto::Prng;
 use crate::kernel::thread::ThreadPtr;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -439,6 +440,21 @@ impl VmAspace {
     pub fn is_aslr_enabled(&self) -> bool {
         // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
         unsafe { bindings::cpp_vm_aspace_is_aslr_enabled(self.as_ffi_ptr()) }
+    }
+
+    /// Expose the PRNG for ASLR to `VmAddressRegion`.
+    #[inline]
+    pub(crate) fn aslr_prng(&self) -> &Prng {
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, and the returned PRNG is
+        // thread-safe and live for the lifetime of `self`.
+        unsafe { Prng::from_raw_ref(bindings::cpp_vm_aspace_aslr_prng(self.as_ffi_ptr())) }
+    }
+
+    /// Providing entropy bits for ASLR.
+    #[inline]
+    pub(crate) fn aslr_entropy_bits(&self, compact: bool) -> u8 {
+        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
+        unsafe { bindings::cpp_vm_aspace_aslr_entropy_bits(self.as_ffi_ptr(), compact) }
     }
 
     /// Returns true if this address space has been destroyed.

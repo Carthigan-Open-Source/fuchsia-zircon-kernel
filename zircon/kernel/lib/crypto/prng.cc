@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <lib/crypto/entropy_pool.h>
 #include <lib/crypto/prng.h>
+#include <lib/crypto/prng_ffi.h>
 #include <lib/fit/defer.h>
 #include <pow2.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <zircon/types.h>
 
 #include <explicit-memory/bytes.h>
+#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/atomic.h>
 #include <ktl/utility.h>
@@ -137,3 +139,11 @@ bool Prng::is_thread_safe() const {
 }
 
 }  // namespace crypto
+
+extern "C" {
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE uint64_t cpp_crypto_prng_rand_int(crypto::Prng* prng,
+                                                    uint64_t exclusive_upper_bound) {
+  return prng->RandInt(exclusive_upper_bound);
+}
+}
