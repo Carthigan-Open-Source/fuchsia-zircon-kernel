@@ -112,7 +112,13 @@ kernel_bindgen_crate("crypto-bindings") {
   type_blocklist = [ "crypto::Prng::NonThreadSafeTag" ]
   opaque_types = [ "crypto::Prng" ]
   function_blocklist = [ "crypto::Prng_.*" ]
-  function_allowlist = [ "cpp_crypto_prng_rand_int" ]
+  function_allowlist = [
+    "cpp_crypto_prng_construct",
+    "cpp_crypto_prng_destruct",
+    "cpp_crypto_prng_rand_int",
+  ]
+  var_allowlist = [ "kCryptoPrng.*" ]
+  expect_lints = [ "non_upper_case_globals" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
 }

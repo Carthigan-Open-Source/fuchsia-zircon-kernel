@@ -19,6 +19,7 @@
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/atomic.h>
+#include <ktl/memory.h>
 #include <ktl/utility.h>
 #include <openssl/chacha.h>
 #include <openssl/sha.h>
@@ -140,8 +141,18 @@ bool Prng::is_thread_safe() const {
 
 }  // namespace crypto
 
+static_assert(sizeof(ffi::Uninitialized<crypto::Prng>) == kCryptoPrngSize);
+static_assert(alignof(ffi::Uninitialized<crypto::Prng>) == kCryptoPrngAlign);
+
 extern "C" {
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_crypto_prng_construct(ffi::Uninitialized<crypto::Prng>* prng,
+                                                 const void* data, size_t size) {
+  prng->Initialize(data, size);
+}
+
+FFI_ALWAYS_INLINE void cpp_crypto_prng_destruct(crypto::Prng* prng) { ktl::destroy_at(prng); }
+
 FFI_ALWAYS_INLINE uint64_t cpp_crypto_prng_rand_int(crypto::Prng* prng,
                                                     uint64_t exclusive_upper_bound) {
   return prng->RandInt(exclusive_upper_bound);
