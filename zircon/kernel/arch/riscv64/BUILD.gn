@@ -102,7 +102,6 @@ if (toolchain_base_environment == "kernel") {
       "riscv64_context_switch.S",
       "riscv64_ffi.cc",
       "riscv64_user_copy.S",
-      "spinlock.cc",
       "stvec.S",
       "user_copy_c.cc",
       "vector_asm.S",

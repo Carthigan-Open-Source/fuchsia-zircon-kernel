@@ -5,12 +5,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_INCLUDE_ARCH_SPINLOCK_H_
-#define ZIRCON_KERNEL_ARCH_INCLUDE_ARCH_SPINLOCK_H_
+#ifndef ZIRCON_KERNEL_INCLUDE_ARCH_SPINLOCK_H_
+#define ZIRCON_KERNEL_INCLUDE_ARCH_SPINLOCK_H_
 
 #include <lib/fxt/interned_string.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include <arch/ops.h>
 #include <kernel/cpu.h>
@@ -21,9 +22,21 @@ struct TA_CAP("mutex") arch_spin_lock_t {
   ktl::atomic<cpu_num_t> value;
 };
 
+// Make sure the spin_lock is functionally a uint32_t since the Rust implementations operate on
+// its value as an AtomicU32.
+static_assert(sizeof(arch_spin_lock_t) == sizeof(cpu_num_t));
+static_assert(sizeof(arch_spin_lock_t) == sizeof(uint32_t));
+static_assert(alignof(arch_spin_lock_t) == alignof(uint32_t));
+
+// The arch_spin_* functions have C linkage so that an architecture may define them directly in
+// Rust; the thread safety annotations on these declarations cover their C++ callers.
+extern "C" {
+
 void arch_spin_lock_non_instrumented(arch_spin_lock_t* lock) TA_ACQ(lock);
 void arch_spin_lock_trace_instrumented(arch_spin_lock_t* lock,
                                        spin_tracing::EncodedLockId encoded_lock_id) TA_ACQ(lock);
+
+}  // extern "C"
 
 inline void arch_spin_lock(arch_spin_lock_t* lock) TA_ACQ(lock) {
   if constexpr (kSchedulerLockSpinTracingEnabled) {
@@ -41,12 +54,16 @@ inline void arch_spin_lock(arch_spin_lock_t* lock) TA_ACQ(lock) {
   }
 }
 
+extern "C" {
+
 // Note: trylock operations are not permitted to fail spuriously, even on
 // architectures with weak memory ordering.  If a trylock operation fails, it
 // must be because the lock was actually observed to be held by another thread
 // during the attempt.
 bool arch_spin_trylock(arch_spin_lock_t* lock) TA_TRY_ACQ(false, lock);
 void arch_spin_unlock(arch_spin_lock_t* lock) TA_REL(lock);
+
+}  // extern "C"
 
 inline cpu_num_t arch_spin_lock_holder_cpu(const arch_spin_lock_t* lock) {
   return lock->value.load(ktl::memory_order_relaxed) - 1;
@@ -72,4 +89,4 @@ inline bool arch_spin_lock_unlocked(const arch_spin_lock_t* lock) {
   return lock->value.load(ktl::memory_order_relaxed) == 0;
 }
 
-#endif  // ZIRCON_KERNEL_ARCH_INCLUDE_ARCH_SPINLOCK_H_
+#endif  // ZIRCON_KERNEL_INCLUDE_ARCH_SPINLOCK_H_

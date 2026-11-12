@@ -65,25 +65,16 @@ pub unsafe fn arch_spin_lock_trace_instrumented(lock: &AtomicU32, encoded_lock_i
 /// Interrupts must be disabled on the calling CPU.
 #[inline(always)]
 pub unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    {
-        // SAFETY: The caller has disabled interrupts.
-        unsafe { arch_spinlock::arch_spin_trylock(lock) }
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // The riscv64 implementation returns `true` if the lock was acquired.
-        //
-        // SAFETY: The caller has disabled interrupts.
-        !unsafe { arch_spinlock::arch_spin_trylock(lock) }
-    }
+    // SAFETY: The caller has disabled interrupts.
+    unsafe { arch_spinlock::arch_spin_trylock(lock) }
 }
 
 /// Releases `lock`.
 ///
-/// Takes a raw pointer rather than a reference, matching the x86 implementation, which accesses
-/// the lock word only through the pointer. A reference would also be sound, as every byte of an
-/// `AtomicU32` is interior-mutable, but the caller must still keep `lock` live until this returns.
+/// Takes a raw pointer rather than a reference, matching the riscv64 and x86 implementations,
+/// which access the lock word only through the pointer. A reference would also be sound, as every
+/// byte of an `AtomicU32` is interior-mutable, but the caller must still keep `lock` live until
+/// this returns.
 ///
 /// # Safety
 ///
@@ -91,7 +82,7 @@ pub unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
 /// remain live until `arch_spin_unlock` returns. Interrupts must be disabled on the calling CPU.
 #[inline(always)]
 pub unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "x86_64"))]
     {
         // SAFETY: The caller guarantees that `lock` is properly aligned, remains live until this
         // returns, and is held by the calling CPU, and that interrupts are disabled.
@@ -103,11 +94,6 @@ pub unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
         // returns, and is held by the calling CPU, and that interrupts are disabled. Every byte of
         // an `AtomicU32` is interior-mutable, so the reference makes no assertion that the lock is
         // unchanged once this call has released it.
-        unsafe { arch_spinlock::arch_spin_unlock(&*lock) };
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: As for aarch64.
         unsafe { arch_spinlock::arch_spin_unlock(&*lock) };
     }
 }
