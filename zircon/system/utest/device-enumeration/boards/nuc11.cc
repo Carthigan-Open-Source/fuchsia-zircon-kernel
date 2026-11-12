@@ -69,13 +69,13 @@ TEST_F(DeviceEnumerationTest, Nuc11TNBv5Test) {
   static const char* kNodeMonikers[] = {
       // keep-sorted start case=no sticky_prefixes=#ifdef group_prefixes=#endif by_regex=".*"
       "acpi._SB_.PC00.LPCB.RTC_.pt.RTC_-composite-spec.rtc",
-      "PC00.bus.00_02_0.intel-display-controller.display-coordinator",
-      "PC00.bus.00_02_0.intel-gpu-core",
-      "PC00.bus.00_14_0.xhci.usb-bus",
+      "PC00.bus.00_02_0.0000_00_02_0.intel-display-controller.display-coordinator",
+      "PC00.bus.00_02_0.0000_00_02_0.intel-gpu-core",
+      "PC00.bus.00_14_0.0000_00_14_0.xhci.usb-bus",
 #ifdef include_packaged_drivers
-      "PC00.bus.00_14_3.iwlwifi-wlanphy",
+      "PC00.bus.00_14_3.0000_00_14_3.iwlwifi-wlanphy",
 #endif
-      "PC00.bus.00_17_0.ahci",
+      "PC00.bus.00_17_0.0000_00_17_0.ahci",
       // keep-sorted end
   };
   VerifyNodes(kNodeMonikers);
