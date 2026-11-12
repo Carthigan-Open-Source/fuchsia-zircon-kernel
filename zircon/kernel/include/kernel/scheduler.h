@@ -108,7 +108,6 @@ void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-void rust_kernel_scheduler_block(Thread* current_thread);
 int32_t cpp_thread_get_disposition(const Thread* thread);
 bool cpp_thread_has_migrate_fn(const Thread* thread);
 bool cpp_thread_migrate_pending(const Thread* thread);
@@ -168,9 +167,6 @@ Thread* cpp_unblock_list_pop_back(Thread::UnblockList* list);
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);
 void rust_scheduler_unblock_idle(Thread* thread);
-void rust_scheduler_yield(Thread* current_thread);
-void rust_scheduler_preempt(uint8_t preempt_type);
-void rust_scheduler_reschedule(Thread* current_thread);
 void rust_scheduler_reschedule_internal(Thread* current_thread);
 cpu_mask_t rust_scheduler_peek_active_mask();
 void rust_scheduler_set_idle(const Scheduler* sched, bool is_idle);
@@ -386,34 +382,6 @@ class Scheduler {
   static void RemoveFirstThread(Thread* thread)
       TA_REQ(chainlock_transaction_token, thread->get_lock()) {
     rust_kernel_scheduler_remove_first_thread(thread);
-  }
-  static inline void Block(Thread* current_thread)
-      TA_REQ(chainlock_transaction_token, current_thread->get_lock()) {
-    rust_kernel_scheduler_block(current_thread);
-  }
-  static void Yield(Thread* current_thread)
-      TA_REQ(chainlock_transaction_token, current_thread->get_lock()) {
-    rust_scheduler_yield(current_thread);
-  }
-
-  // Indicates the type of preemption for diagnostic/tracing purposes.
-  enum class PreemptType : uint8_t {
-    Irq,
-    FlushPending,
-    Reschedule,
-  };
-  // No chainlocks should be held when calling preempt.  The thread's lock will
-  // be obtained unconditionally in the process.
-  //
-  // If holding a spinlock, the preemption will be deferred via self-IPI until
-  // all spinlock are released and interrupts are re-enabled.
-  static void Preempt(PreemptType preempt_type) TA_EXCL(chainlock_transaction_token) {
-    rust_scheduler_preempt(static_cast<uint8_t>(preempt_type));
-  }
-
-  static void Reschedule(Thread* current_thread)
-      TA_REQ(chainlock_transaction_token, current_thread->get_lock()) {
-    rust_scheduler_reschedule(current_thread);
   }
   static void RescheduleInternal(Thread* current_thread)
       TA_REQ(chainlock_transaction_token, current_thread->get_lock()) {

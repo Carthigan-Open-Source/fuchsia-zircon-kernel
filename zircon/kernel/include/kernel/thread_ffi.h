@@ -53,7 +53,6 @@ FFI_ALWAYS_INLINE void cpp_thread_dump_tid(zx_koid_t tid, bool full);
 FFI_ALWAYS_INLINE void cpp_thread_dump_tid_during_panic(zx_koid_t tid, bool full);
 FFI_ALWAYS_INLINE void cpp_thread_dump_all(const char* match_owner, bool full);
 FFI_ALWAYS_INLINE void cpp_thread_dump_all_during_panic(const char* match_owner, bool full);
-FFI_ALWAYS_INLINE void cpp_thread_current_reschedule();
 FFI_ALWAYS_INLINE zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
 void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id);
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);

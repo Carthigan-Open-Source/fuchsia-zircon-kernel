@@ -633,6 +633,10 @@ cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 VmAspace* rust_thread_get_aspace_ref_locked(const Thread* thread);
 zx_status_t rust_thread_current_page_fault(vaddr_t va, uint flags);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
+void rust_thread_current_yield();
+void rust_thread_current_preempt();
+zx_status_t rust_thread_current_sleep(zx_instant_mono_t deadline);
+zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
 
 // Thread::migrate_list_ (Thread::MigrateList), which stays a C++ object, for the Rust lifecycle
 // methods above. It is guarded by Thread::get_list_lock(). Declared here rather than in
@@ -887,10 +891,6 @@ struct Thread : public ChainLockable {
   // Caller must hold the thread's lock.
   bool IsUserStateSavedLocked() const TA_REQ(get_lock()) { return user_state_saved_; }
 
-  // Callback for the Timer used for SleepEtc.
-  static void SleepHandler(Timer* timer, zx_instant_mono_t now, void* arg);
-  void HandleSleep(Timer* timer, zx_instant_mono_t now);
-
   // Request a thread to check if it should sample its backtrace. When the thread returns to
   // usermode, it will take a sample of its userstack if sampling is enabled.
   static void SignalSampleStack(Timer* t, zx_instant_mono_t, void* session_id);
@@ -901,25 +901,20 @@ struct Thread : public ChainLockable {
     static inline Thread* Get();
 
     // Scheduler routines to be used by regular kernel code.
-    static void Yield();
-    static void Preempt();
-    static void Reschedule() TA_EXCL(chainlock_transaction_token);
+    static void Yield() { rust_thread_current_yield(); }
+    static void Preempt() { rust_thread_current_preempt(); }
     static void Exit(int retcode) __NO_RETURN;
     static void Kill();
     static void BecomeIdle() __NO_RETURN;
 
-    // Wait until the deadline has occurred.
-    //
-    // If interruptible, may return early with ZX_ERR_INTERNAL_INTR_KILLED if
-    // thread is signaled for kill.
-    static zx_status_t SleepEtc(const Deadline& deadline, Interruptible interruptible,
-                                zx_instant_mono_t now) TA_EXCL(chainlock_transaction_token);
-    // Non-interruptible version of SleepEtc.
-    static zx_status_t Sleep(zx_instant_mono_t deadline);
+    // Wait until the deadline has occurred (non-interruptible).
+    static zx_status_t Sleep(zx_instant_mono_t deadline) {
+      return rust_thread_current_sleep(deadline);
+    }
     // Non-interruptible relative delay version of Sleep.
-    static zx_status_t SleepRelative(zx_duration_mono_t delay);
-    // Interruptible version of Sleep.
-    static zx_status_t SleepInterruptible(zx_instant_mono_t deadline);
+    static zx_status_t SleepRelative(zx_duration_mono_t delay) {
+      return rust_thread_current_sleep_relative(delay);
+    }
 
     // Transition the current thread to the THREAD_SUSPENDED state.
     static void DoSuspend();
@@ -1054,8 +1049,6 @@ struct Thread : public ChainLockable {
   void set_blocked_read_lock() TA_REQ(get_lock()) {
     scheduler_state_.set_state(THREAD_BLOCKED_READ_LOCK);
   }
-  // The thread can set itself to be sleeping.
-  void set_sleeping() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_SLEEPING); }
   void set_death() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_DEATH); }
   void set_suspended() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_SUSPENDED); }
 

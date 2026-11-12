@@ -71,6 +71,8 @@ bool rust_wait_queue_wake_one_locked(WaitQueue* wait_queue, zx_status_t wait_que
 bool rust_wait_queue_wake_all_locked(WaitQueue* wait_queue, zx_status_t wait_queue_error,
                                      uint32_t* out_woken);
 void rust_wait_queue_move_thread(WaitQueue* source, WaitQueue* dest, Thread* t);
+void rust_wait_queue_thread_state_unsleep(Thread* thread, zx_status_t status)
+    TA_REQ(chainlock_transaction_token) TA_REL(ChainLockable::GetLock(*thread));
 }  // extern "C"
 
 // The collection of threads currently blocked in a wait queue.
@@ -98,13 +100,10 @@ class WaitQueueCollection {
 
     bool InWaitQueue() const { return blocked_threads_tree_node_.InContainer(); }
 
-    zx_status_t BlockedStatus() const { return blocked_status_; }
-
-    void Block(Thread* current_thread, Interruptible interruptible, zx_status_t status)
-        TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(*current_thread));
-
     void Unsleep(Thread* thread, zx_status_t status) TA_REQ(chainlock_transaction_token)
-        TA_REL(ChainLockable::GetLock(*thread));
+        TA_REL(ChainLockable::GetLock(*thread)) {
+      rust_wait_queue_thread_state_unsleep(thread, status);
+    }
 
     void AssertNoOwnedWaitQueues() const {}
 

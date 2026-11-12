@@ -6,7 +6,7 @@
 
 use crate::arch_rs::enable_ints;
 pub use crate::backtrace::Backtrace;
-use crate::platform_rs::timer::{DurationMono, InstantMono};
+use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_void};
 use core::marker::{PhantomData, PhantomPinned};
@@ -27,7 +27,7 @@ use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_status_t};
 
 use crate::kconcurrent::ChainLock;
-use crate::kernel::deadline::Deadline;
+use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::dpc::Dpc;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
@@ -35,6 +35,7 @@ use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32, RelaxedA
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
 use crate::kernel::scheduler_state::{SchedulerState, SchedulerStateBaseProfile, ThreadStateKind};
+use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
@@ -49,6 +50,7 @@ use crate::kconcurrent::{
     Action, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked,
     ClassedChainLock, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard,
     PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, acquire_both_or_backoff, clt_tag,
+    single_chain_lock_guard,
 };
 
 /// Lock class for data guarded by a [`Thread`]'s chain lock.
@@ -68,7 +70,6 @@ unsafe extern "C" {
     fn cpp_thread_destroy(thread: *mut Thread);
     fn cpp_thread_get_thread_list() -> *mut ThreadList;
     fn cpp_thread_get_migrate_list() -> *mut MigrateList;
-    fn cpp_thread_current_yield();
     fn cpp_thread_kill(thread: *mut Thread);
     fn cpp_thread_suspend(thread: *mut Thread) -> zx_status_t;
     fn cpp_thread_restricted_kick(thread: *mut Thread) -> zx_status_t;
@@ -88,15 +89,6 @@ unsafe extern "C" {
         now: zx_instant_mono_t,
         session_id: *mut c_void,
     );
-    fn cpp_thread_preempt();
-    fn cpp_thread_current_sleep_etc(
-        deadline: *const crate::kernel::deadline::Deadline,
-        interruptible: Interruptible,
-        now: zx_instant_mono_t,
-    ) -> zx_status_t;
-    fn cpp_thread_current_sleep(deadline: InstantMono) -> zx_status_t;
-    fn cpp_thread_current_sleep_relative(duration: DurationMono) -> zx_status_t;
-    fn cpp_thread_current_sleep_interruptible(deadline: InstantMono) -> zx_status_t;
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
     fn cpp_thread_process_pending_signals(frame: *mut c_void);
     fn cpp_thread_current_check_for_restricted_kick() -> bool;
@@ -115,7 +107,6 @@ unsafe extern "C" {
     fn cpp_thread_dump_tid_during_panic(tid: zx_koid_t, full: bool);
     fn cpp_thread_dump_all(match_owner: *const c_char, full: bool);
     fn cpp_thread_dump_all_during_panic(match_owner: *const c_char, full: bool);
-    fn cpp_thread_current_reschedule();
     fn cpp_thread_set_migrate_fn(thread: *mut Thread, ctx: *mut c_void);
     fn cpp_thread_clear_migrate_fn(thread: *mut Thread);
     fn cpp_thread_set_context_switch_fn(thread: *mut Thread, ctx: *mut c_void);
@@ -1208,7 +1199,7 @@ impl PreemptionState {
             crate::kernel::types::cpu_num_to_mask(crate::arch_rs::curr_cpu_num());
         if (pending_mask & current_cpu_mask) != 0 && flush.contains(Flush::LOCAL) {
             // Clear the local preempt pending flag before calling preempt.  Failure
-            // to do this can cause recursion during Scheduler::Preempt if any code
+            // to do this can cause recursion during scheduler::preempt if any code
             // (such as debug tracing code) attempts to disable and re-enable
             // preemption during the scheduling operation.
             self.preempts_pending.fetch_and(!current_cpu_mask);
@@ -1964,7 +1955,7 @@ impl Thread {
     ///
     /// `this` must point to a valid, live [`Thread`].
     #[inline]
-    pub(super) unsafe fn lock_ptr(this: *const Self) -> *const ClassedChainLock<ThreadLockClass> {
+    pub unsafe fn lock_ptr(this: *const Self) -> *const ClassedChainLock<ThreadLockClass> {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `lock` field place without forming a reference to the whole `Thread`.
         unsafe { &raw const (*this).lock }
@@ -2771,6 +2762,67 @@ impl Thread {
         // time (synchronized with by taking its lock above), so nothing else references it.
         unsafe { free_thread_resources(t.as_ptr()) };
     }
+
+    /// Handles expiration of a thread sleep timer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `timer` is in an active timer callback context.
+    /// - `this` points to the valid, live [`Thread`] associated with `timer`, which remains live
+    ///   until either `timer.trylock_or_cancel` observes cancellation or [`ThreadState::unsleep`]
+    ///   releases `this`'s lock.
+    /// - No [`ChainLockTransaction`] is currently active on the current CPU.
+    unsafe fn handle_sleep(this: ThreadPtr, timer: &Timer, _now: InstantMono) {
+        let try_lock_or_cancel = |lock: &ChainLock| -> bool {
+            // SAFETY: Called from `timer`'s timer callback within an active, unfinalized
+            // `ChainLockTransaction` that does not yet hold `lock`.
+            unsafe { timer.trylock_or_cancel(lock).is_ok() }
+        };
+
+        let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<()> {
+            {
+                // SAFETY: The caller guarantees `this` points to a valid, live `Thread` associated
+                // with `timer`; the thread cannot exit until either `try_lock_or_cancel` sees the
+                // timer was canceled or `ThreadState::unsleep` releases the thread's lock below.
+                // `thread` and `thread_guard` are scoped to this block so no `&Thread` remains
+                // live across `ThreadState::unsleep`.
+                let thread: &Thread = unsafe { this.as_ref() };
+                thread.assert_canary();
+                // SAFETY: `try_lock_or_cancel` calls `Timer::trylock_or_cancel(lock)` and returns
+                // `true` iff `lock` was acquired for the active transaction.
+                let Some(mut thread_guard) =
+                    (unsafe { OwnerGuard::try_acquire_with(thread, token, try_lock_or_cancel) })
+                else {
+                    core::hint::cold_path();
+                    return DONE.into();
+                };
+
+                // We only need to be holding the thread's lock in order "unsleep" it. It is not
+                // waiting in a wait queue, so there is no `WaitQueue` lock which needs to be held.
+                ChainLockTransaction::finalize(token);
+
+                if thread_guard.proof().state() != ThreadStateKind::Sleeping {
+                    core::hint::cold_path();
+                    thread_guard.release();
+                    return DONE.into();
+                }
+
+                let _ = thread_guard.into_unguarded();
+            }
+
+            // Unblock the thread, regardless of whether the sleep was interruptible. Note that
+            // calling `unsleep` will cause the scheduler to drop the thread's lock for us after it
+            // has been successfully assigned to a scheduler instance.
+            // SAFETY: `this` is a live, non-idle thread in `ThreadStateKind::Sleeping` (idle
+            // threads never sleep), its lock is held by the active, finalized transaction `token`
+            // with interrupts disabled by `IRQ_SAVE_OPTION`, no reference, guard, or proof for
+            // `this` is live, and `this` is not dereferenced after this call.
+            unsafe { ThreadState::unsleep(this, Ok(()), token) };
+            DONE.into()
+        };
+        ChainLockTransaction::until_done(IRQ_SAVE_OPTION, clt_tag!("HandleSleep"), do_transaction);
+    }
 }
 
 /// Returns the global thread list (`thread_list` in `thread.cc`).
@@ -2841,13 +2893,6 @@ pub unsafe fn thread_id_to_thread_slow(tid: zx_koid_t) -> Option<ThreadPtr> {
     unsafe { ThreadPtr::from_raw(cpp_thread_id_to_thread_slow(tid)) }
 }
 
-/// Reschedules the current CPU (`Thread::Current::Reschedule()`).
-#[inline]
-pub fn reschedule() {
-    // SAFETY: Safe FFI call into `Thread::Current::Reschedule`.
-    unsafe { cpp_thread_current_reschedule() };
-}
-
 /// Accessors and locked operations for a [`Thread`] guarded by its chain lock.
 impl<'p> ChainLockProof<'p, Thread> {
     /// Returns a shared reference to this thread's [`SchedulerState`].
@@ -2905,6 +2950,13 @@ impl<'p> ChainLockProof<'p, Thread> {
     pub fn set_blocked_read_lock(&mut self) {
         // SAFETY: As in `set_blocked`.
         unsafe { *self.state_ptr() = ThreadStateKind::BlockedReadLock };
+    }
+
+    /// Sets the thread's state to `ThreadStateKind::Sleeping`.
+    #[inline]
+    pub fn set_sleeping(&mut self) {
+        // SAFETY: As in `set_blocked`.
+        unsafe { *self.state_ptr() = ThreadStateKind::Sleeping };
     }
 
     /// Sets the thread's scheduling state (for unit tests).
@@ -4604,21 +4656,10 @@ pub unsafe fn spawn(
     Ok(thread)
 }
 
-/// Yields the CPU to another thread.
-///
-/// This function places the current thread at the end of the run queue and yields the CPU to
-/// another waiting thread (if any).
-///
-/// This function will return at some later time. Possibly immediately if no other threads are
-/// waiting to execute.
-pub fn r#yield() {
-    unsafe { cpp_thread_current_yield() }
-}
-
 /// Terminates the current thread with the given return code. Does not return.
 ///
 /// Nothing on the current stack is dropped, since control never comes back. That is a leak
-/// rather than unsoundness, so this is a safe function, matching `r#yield` above.
+/// rather than unsoundness, so this is a safe function, matching [`r#yield`].
 pub fn current_exit(retcode: i32) -> ! {
     // SAFETY: `Thread::Current::Exit` unwinds the kernel stack of the calling thread and never
     // returns, which is what the `!` return type on the declaration states.
@@ -5051,43 +5092,252 @@ pub unsafe fn with_exception_context<R>(
 
 pub use crate::kernel::wait_queue::Interruptible;
 
-/// Puts the current thread to sleep until the specified `deadline` has occurred.
+/// Yield the CPU to another thread (`Thread::Current::Yield`).
+///
+/// This function places the current thread at the end of the run queue and yields the CPU to
+/// another waiting thread (if any).
+///
+/// This function will return at some later time. Possibly immediately if no other threads are
+/// waiting to execute.
+///
+/// # Panics
+///
+/// Must be called from a non-idle thread context after threading is initialized, with blocking
+/// allowed (`!blocking_disallowed()`), no spinlocks held, and no active [`ChainLockTransaction`]
+/// on the current CPU.
+pub fn r#yield() {
+    let current_thread = current_get();
+
+    // SAFETY: `current_thread` is the valid, live thread currently executing on this CPU.
+    unsafe { Thread::assert_canary_ptr(current_thread) };
+    debug_assert!(!crate::arch_rs::blocking_disallowed());
+
+    // SAFETY: Project only the `lock` field without forming a whole-struct `&Thread` across the
+    // context switch inside `scheduler::yield_thread`.
+    let lock: &ChainLock = unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock() };
+    single_chain_lock_guard!(_guard, IRQ_SAVE_OPTION, lock, clt_tag!("Thread::Current::Yield"));
+    // SAFETY: `current_thread` is locked by `_guard`.
+    debug_assert!(unsafe { is_running(current_thread) });
+
+    crate::kernel::stats::inc_yields();
+    // SAFETY: `current_thread` is the running thread on this CPU with its lock held as the only
+    // chain lock in the active transaction, interrupts are disabled by `IRQ_SAVE_OPTION`, and no
+    // `&Thread` or `&mut Thread` is live across the call.
+    unsafe { scheduler::yield_thread(current_thread) };
+}
+
+/// Preempt the current thread from an interrupt (`Thread::Current::Preempt`).
+///
+/// This function places the current thread at the head of the run queue and then yields the CPU to
+/// another thread.
+///
+/// # Panics
+///
+/// Must be called from thread context after threading is initialized, with blocking allowed
+/// (`!blocking_disallowed()`) and no active [`ChainLockTransaction`] on the current CPU.
+pub fn preempt() {
+    let current_thread = current_get();
+
+    // SAFETY: `current_thread` is the valid, live thread currently executing on this CPU.
+    unsafe { Thread::assert_canary_ptr(current_thread) };
+    debug_assert!(!crate::arch_rs::blocking_disallowed());
+
+    // SAFETY: `current_thread` is valid and `flags` is an atomic field.
+    if !unsafe { Thread::is_idle_ptr(current_thread) } {
+        // only track when a meaningful preempt happens
+        crate::kernel::stats::inc_preempts();
+    }
+
+    // SAFETY: `current_thread` was verified above with blocking allowed, and no chain locks are
+    // held on the current CPU.
+    unsafe { scheduler::preempt(scheduler::PreemptType::Irq) };
+}
+
+/// Reevaluate the run queue on the current CPU.
+///
+/// This function places the current thread at the head of the run queue and then yields the CPU to
+/// another thread. Similar to [`preempt`], but intended to be used at non-interrupt context.
+///
+/// # Panics
+///
+/// Must be called from thread context after threading is initialized, with blocking allowed
+/// (`!blocking_disallowed()`) and no active [`ChainLockTransaction`] on the current CPU.
+pub fn reschedule() {
+    let current_thread = current_get();
+
+    // SAFETY: `current_thread` is the valid, live thread currently executing on this CPU.
+    unsafe { Thread::assert_canary_ptr(current_thread) };
+    debug_assert!(!crate::arch_rs::blocking_disallowed());
+
+    // SAFETY: Project only the `lock` field without forming a whole-struct `&Thread` across the
+    // context switch inside `scheduler::reschedule`.
+    let lock: &ChainLock = unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock() };
+    single_chain_lock_guard!(
+        _guard,
+        IRQ_SAVE_OPTION,
+        lock,
+        clt_tag!("Thread::Current::Reschedule")
+    );
+
+    // SAFETY: `current_thread` is locked by `_guard`.
+    debug_assert!(unsafe { is_running(current_thread) });
+    // SAFETY: `current_thread` is the running thread on this CPU with its lock held as the only
+    // chain lock in the active transaction, interrupts are disabled by `IRQ_SAVE_OPTION`, and no
+    // `&Thread` or `&mut Thread` is live across the call.
+    unsafe { scheduler::reschedule(current_thread) };
+}
+
+/// Timer callback to wake up a sleeping thread.
+///
+/// # Safety
+///
+/// `timer` must point to a valid [`Timer`] in an active timer callback context, `arg` must be a
+/// non-null pointer to the valid, live [`Thread`] associated with `timer` (which remains live
+/// until either `timer.trylock_or_cancel` observes cancellation or [`ThreadState::unsleep`]
+/// releases its lock), and no [`ChainLockTransaction`] may be active on the current CPU.
+unsafe extern "C" fn sleep_handler(timer: *mut Timer, now: zx_instant_mono_t, arg: *mut c_void) {
+    debug_assert!(!timer.is_null());
+    debug_assert!(!arg.is_null());
+    // SAFETY: The caller guarantees `timer` points to a valid `Timer` in an active timer
+    // callback, and all mutable `Timer` state uses interior mutability.
+    let timer = unsafe { &*timer };
+    // SAFETY: The caller guarantees `arg` is a non-null pointer to a valid, live `Thread`.
+    let t = unsafe { ThreadPtr::from_raw(arg.cast::<Thread>()).unwrap_unchecked() };
+    // SAFETY: Forwarded from the timer callback preconditions.
+    unsafe { Thread::handle_sleep(t, timer, InstantMono(now)) };
+}
+
+const MIN_SLEEP_SLACK: DurationMono = DurationMono::from_micros(1);
+const MAX_SLEEP_SLACK: DurationMono = DurationMono::from_seconds(1);
+const DIV_SLEEP_SLACK: i64 = 10;
+
+/// Computes the amount of slack the `thread_sleep` timer will use.
+fn sleep_slack(deadline: InstantMono, now: InstantMono) -> DurationMono {
+    if deadline < now {
+        return MIN_SLEEP_SLACK;
+    }
+    let slack = DurationMono((deadline - now).0 / DIV_SLEEP_SLACK);
+    MIN_SLEEP_SLACK.max(slack.min(MAX_SLEEP_SLACK))
+}
+
+/// Put thread to sleep; deadline specified in ns.
+///
+/// This function puts the current thread to sleep until the specified `deadline` has occurred.
 ///
 /// Note that this function could continue to sleep after the specified deadline if other threads
 /// are running. When the deadline occurs, this thread will be placed at the head of the run queue.
 ///
-/// If `interruptible` is [`Interruptible::YES`], this routine may return early with
-/// `Status::INTERNAL_INTR_KILLED` if the thread is signaled for kill, or
-/// `Status::INTERNAL_INTR_RETRY` if signaled for suspend.
+/// `interruptible` argument allows this routine to return early if the thread was signaled
+/// for something (`ZX_ERR_INTERNAL_INTR_RETRY`), or killed (`ZX_ERR_INTERNAL_INTR_KILLED`).
+///
+/// # Panics
+///
+/// Must be called from a non-idle thread context after threading is initialized, with blocking
+/// allowed (`!blocking_disallowed()`), no spinlocks held, and no active [`ChainLockTransaction`]
+/// on the current CPU.
 pub fn sleep_etc(
-    deadline: &crate::kernel::deadline::Deadline,
+    deadline: &Deadline,
     interruptible: Interruptible,
-    now: zx_instant_mono_t,
+    now: InstantMono,
 ) -> Result<(), Status> {
-    // SAFETY: `deadline` points to a valid `Deadline`.
-    let status = unsafe { cpp_thread_current_sleep_etc(deadline as *const _, interruptible, now) };
-    Status::ok(status)
+    let current_thread_ptr = current_get();
+    // SAFETY: `current_thread_ptr` is the valid, running `Thread` on this CPU and stays alive for
+    // the entire duration of `sleep_etc` (the current thread cannot exit while inside `sleep_etc`).
+    let current_thread = unsafe { &*current_thread_ptr };
+
+    current_thread.assert_canary();
+    debug_assert!(!current_thread.is_idle());
+    debug_assert!(!crate::arch_rs::blocking_disallowed());
+
+    // Skip all of the work if the deadline has already passed.
+    if deadline.when().0 <= now.0 {
+        return Ok(());
+    }
+
+    pin_init::stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+    let timer = timer.as_ref();
+    let final_blocked_status;
+    {
+        // SAFETY: `current_thread.lock()` is only acquired by `guard` here; no overlapping
+        // `OwnerGuard` or `ChainLockProof` for `current_thread` exists on the stack.
+        single_chain_lock_guard!(
+            guard,
+            IRQ_SAVE_OPTION,
+            unsafe { current_thread.lock().as_chain_lock() },
+            clt_tag!("Thread::Current::SleepEtc")
+        );
+        let clt_token = guard.token();
+        // SAFETY: `guard` just acquired `current_thread.lock()` for the active transaction, and no
+        // other guard or proof for `current_thread` is live.
+        let mut proof = unsafe { ChainLockProof::assume_held_unchecked(current_thread) };
+        debug_assert!(proof.state() == ThreadStateKind::Running);
+
+        // if we've been killed and going in interruptible, abort here
+        if interruptible == Interruptible::Yes {
+            let signals = current_thread.signals();
+            if signals != 0 {
+                core::hint::cold_path();
+                if signals & THREAD_SIGNAL_KILL != 0 {
+                    return Err(ZX_ERR_INTERNAL_INTR_KILLED);
+                } else {
+                    return Err(ZX_ERR_INTERNAL_INTR_RETRY);
+                }
+            }
+        }
+
+        // set a one shot timer to wake us up and reschedule
+        // SAFETY: `sleep_handler` is a valid timer callback for `current_thread_ptr`, `timer` is
+        // pinned on the stack, and `timer.cancel()` is called below before `timer` is dropped.
+        unsafe {
+            timer.set_deadline(deadline, sleep_handler, current_thread_ptr.cast::<c_void>());
+        }
+
+        proof.set_sleeping();
+        let wq_state = proof.wait_queue_state();
+        // SAFETY: `current_thread` is the currently executing thread on this CPU in
+        // `ThreadStateKind::Sleeping`, its lock is the only chain lock held by the finalized
+        // transaction `clt_token`, and blocking is permitted on the current CPU.
+        unsafe { wq_state.block(&mut proof, interruptible, Ok(()), clt_token) };
+
+        // Once we wake up again, we will be holding the current thread's lock once
+        // again. That said, the lock had been dropped, and was re-acquired while we
+        // were blocked. Stash our `blocked_status` while we are still holding our lock,
+        // but make sure to drop the lock before we call into `timer.cancel()`.
+        //
+        // When we call into `timer.cancel()`, if we discover a timer callback in
+        // flight, we are going to spin until the timer callback flags itself as
+        // completed, ensuring that it is safe for the `Timer` on our stack to be
+        // destroyed. The timer callback is going to need this lock as well, if it
+        // gets run, however. So, if we are still holding our lock when we call
+        // cancel, we risk deadlock.
+        //
+        // always cancel the timer, since we may be racing with the timer tick on
+        // other CPUs
+        final_blocked_status = wq_state.blocked_status(proof.token());
+    }
+    let _ = timer.cancel();
+    final_blocked_status
 }
 
-/// Non-interruptible version of [`sleep_etc`].
+/// Non-interruptible version of [`sleep_etc`] (`Thread::Current::Sleep`).
 pub fn sleep(deadline: InstantMono) -> Result<(), Status> {
-    // SAFETY: FFI function has no special safety requirements in thread context.
-    let status = unsafe { cpp_thread_current_sleep(deadline) };
-    Status::ok(status)
+    let now = current_mono_time();
+    sleep_etc(&Deadline::no_slack(deadline.into()), Interruptible::No, now)
 }
 
-/// Non-interruptible relative delay version of [`sleep`].
-pub fn sleep_relative(duration: DurationMono) -> Result<(), Status> {
-    // SAFETY: cpp_thread_current_sleep_relative is safe to call at any time in thread context.
-    let status = unsafe { cpp_thread_current_sleep_relative(duration) };
-    Status::ok(status)
+/// Non-interruptible relative delay version of [`sleep`] (`Thread::Current::SleepRelative`).
+pub fn sleep_relative(delay: DurationMono) -> Result<(), Status> {
+    let now = current_mono_time();
+    let deadline = Deadline::no_slack((now + delay).into());
+    sleep_etc(&deadline, Interruptible::No, now)
 }
 
 /// Interruptible version of [`sleep`].
 pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
-    // SAFETY: FFI function has no special safety requirements in thread context.
-    let status = unsafe { cpp_thread_current_sleep_interruptible(deadline) };
-    Status::ok(status)
+    let now = current_mono_time();
+    let slack = TimerSlack::new(sleep_slack(deadline, now).into(), SlackMode::Late);
+    let slack_deadline = Deadline::new(deadline.into(), slack);
+    sleep_etc(&slack_deadline, Interruptible::Yes, now)
 }
 
 /// Handles a virtual memory fault in the address space that contains `va`. If there is no aspace
@@ -5273,14 +5523,6 @@ pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
     debug_assert!(!thread.is_null());
     // SAFETY: The caller ensures that `thread` points to the calling AP's live bootstrap Thread.
     unsafe { cpp_thread_secondary_cpu_init_early(thread) }
-}
-
-/// Preempts the current thread from an interrupt.
-///
-/// This function places the current thread at the head of the run queue and then yields the CPU to
-/// another thread.
-pub fn preempt() {
-    unsafe { cpp_thread_preempt() }
 }
 
 /// Logs the relevant stack memory addresses of the current thread at the `CRITICAL` debug level.
@@ -6088,6 +6330,30 @@ pub unsafe extern "C" fn rust_thread_current_soft_fault_in_range(
     Status::result_into_raw(unsafe { soft_fault_in_range(va, flags, len) })
 }
 
+/// Forwards C++ `Thread::Current::Yield`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_current_yield() {
+    r#yield();
+}
+
+/// Forwards C++ `Thread::Current::Preempt`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_current_preempt() {
+    preempt();
+}
+
+/// Forwards C++ `Thread::Current::Sleep`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_current_sleep(deadline: InstantMono) -> zx_status_t {
+    Status::result_into_raw(sleep(deadline))
+}
+
+/// Forwards C++ `Thread::Current::SleepRelative`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_current_sleep_relative(delay: DurationMono) -> zx_status_t {
+    Status::result_into_raw(sleep_relative(delay))
+}
+
 /// Forwards C++ `TaskState::Init`.
 ///
 /// # Safety
@@ -6350,13 +6616,14 @@ pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &Preempti
 mod tests {
     use super::{
         AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
-        ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY, MigrateFn,
-        MigrateStage, SchedulerStateBaseProfile, ScopedMemoryAllocationDisabled, ScopedMemoryStall,
-        Thread, ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, accessed_fault,
-        create_etc, create_with_priority, current_exit, current_get, current_get_backtrace,
-        current_get_backtrace_with_fp, current_memory_allocation_state, current_runtime,
-        eager_resched_disable_count, layout, page_fault, sleep_relative, soft_fault,
-        soft_fault_in_range, r#yield,
+        ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY,
+        MAX_SLEEP_SLACK, MIN_SLEEP_SLACK, MigrateFn, MigrateStage, SchedulerStateBaseProfile,
+        ScopedMemoryAllocationDisabled, ScopedMemoryStall, Thread, ThreadLockGuard, ThreadPtr,
+        ThreadStallState, ThreadStateKind, accessed_fault, create_etc, create_with_priority,
+        current_exit, current_get, current_get_backtrace, current_get_backtrace_with_fp,
+        current_memory_allocation_state, current_runtime, eager_resched_disable_count, layout,
+        page_fault, reschedule, sleep, sleep_etc, sleep_interruptible, sleep_relative, sleep_slack,
+        soft_fault, soft_fault_in_range, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -6537,9 +6804,11 @@ mod tests {
                 let blocked_ok = proof.state() == ThreadStateKind::Blocked;
                 proof.set_blocked_read_lock();
                 let blocked_read_ok = proof.state() == ThreadStateKind::BlockedReadLock;
+                proof.set_sleeping();
+                let sleeping_ok = proof.state() == ThreadStateKind::Sleeping;
                 proof.set_state(orig_state);
                 state_transitions_match =
-                    blocked_ok && blocked_read_ok && proof.state() == orig_state;
+                    blocked_ok && blocked_read_ok && sleeping_ok && proof.state() == orig_state;
 
                 // `ThreadState` members (wait_queue.rs accessors).
                 let wq_state = proof.wait_queue_state();
@@ -8563,6 +8832,42 @@ mod tests {
             expect_err!(accessed_fault(kernel_va), Status::NOT_FOUND);
         }
     }
+
+    /// Verify `sleep_slack` clamping and 10% slack calculation.
+    #[test]
+    fn test_sleep_slack() {
+        let now = InstantMono(1_000_000_000);
+        // Past deadline clamps to MIN_SLEEP_SLACK.
+        expect_eq!(sleep_slack(InstantMono(500_000_000), now).0, MIN_SLEEP_SLACK.0);
+        // Equal deadline clamps to MIN_SLEEP_SLACK.
+        expect_eq!(sleep_slack(now, now).0, MIN_SLEEP_SLACK.0);
+        // Very small positive delta (5 us -> 0.5 us) clamps to MIN_SLEEP_SLACK (1 us).
+        expect_eq!(sleep_slack(now + DurationMono::from_micros(5), now).0, MIN_SLEEP_SLACK.0);
+        // 100 us delta -> 10 us slack.
+        expect_eq!(
+            sleep_slack(now + DurationMono::from_micros(100), now).0,
+            DurationMono::from_micros(10).0
+        );
+        // 20 s delta -> 2 s slack, clamped to MAX_SLEEP_SLACK (1 s).
+        expect_eq!(sleep_slack(now + DurationMono::from_seconds(20), now).0, MAX_SLEEP_SLACK.0);
+    }
+
+    /// Verify `yield`, `reschedule`, and `sleep*` entry points.
+    #[test]
+    fn test_sleep_and_scheduler_entrypoints() {
+        r#yield();
+        reschedule();
+
+        let now = current_mono_time();
+        // Past deadline returns immediately without blocking.
+        expect_true!(sleep_etc(&Deadline::no_slack(now.into()), Interruptible::No, now).is_ok());
+        expect_true!(sleep(InstantMono(0)).is_ok());
+        expect_true!(sleep_relative(DurationMono(0)).is_ok());
+        expect_true!(sleep_interruptible(InstantMono(0)).is_ok());
+
+        // Short real sleep to exercise timer setup, block, handle_sleep, and unsleep.
+        expect_true!(sleep_relative(DurationMono::from_micros(50)).is_ok());
+    }
 }
 
 /// Preemption disable and timeslice extension unit tests.
@@ -8644,7 +8949,7 @@ mod preempt_disable_tests {
         assert!(preemption_state.eager_resched_disable_count() > 0);
         let state = save_state(preemption_state);
 
-        // Test that Scheduler::Reschedule() sets the preempt_pending flag when
+        // Test that scheduler::reschedule sets the preempt_pending flag when
         // PreemptDisable is set.
         clear_pending(preemption_state);
         assert!(preemption_state.preempts_pending() == 0);

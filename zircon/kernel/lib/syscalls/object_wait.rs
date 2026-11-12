@@ -101,7 +101,7 @@ pub fn sys_object_wait_many(
         let now = crate::platform_rs::timer::current_mono_time();
         {
             let _blocked = AutoBlocked::new(Blocked::WAIT_MANY);
-            crate::kernel::thread::sleep_etc(&slack_deadline, Interruptible::YES, now.0)?;
+            crate::kernel::thread::sleep_etc(&slack_deadline, Interruptible::YES, now)?;
         }
         return Err(Status::TIMED_OUT);
     }

@@ -437,6 +437,78 @@ impl ThreadState {
         *unsafe { self.interruptible.get_mut(token) } = interruptible;
     }
 
+    /// Blocks `current_thread` in the scheduler after recording `status` and `interruptible` on
+    /// `self`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `self` is `current_thread.owner()`'s `wait_queue_state`.
+    /// - `current_thread.owner()` is the currently executing [`Thread`] on the current CPU in a
+    ///   blocked or sleeping state (`Blocked`, `BlockedReadLock`, or `Sleeping`), and blocking is
+    ///   permitted in the current context (no spinlocks held and blocking not disallowed).
+    /// - The active transaction `clt_token` is finalized with `current_thread.owner().lock()` as
+    ///   the only held chain lock.
+    #[inline]
+    pub unsafe fn block(
+        &self,
+        current_thread: &mut ChainLockProof<'_, Thread>,
+        interruptible: Interruptible,
+        status: Result<(), Status>,
+        clt_token: &ChainLockTransactionToken,
+    ) {
+        self.set_blocked_status(status, current_thread.token_mut());
+        self.set_interruptible(interruptible, current_thread.token_mut());
+        // SAFETY: Forwarded from the caller: `current_thread.owner()` is the currently executing
+        // thread in a blocked or sleeping state, blocking is permitted, and `clt_token` is
+        // finalized with `current_thread.owner().lock()` as the only held chain lock.
+        unsafe { scheduler::block(current_thread, clt_token) };
+        self.set_interruptible(Interruptible::No, current_thread.token_mut());
+    }
+
+    /// Unsleeps `thread` with `status` and unblocks it in the scheduler
+    /// (`WaitQueueCollection::ThreadState::Unsleep`).
+    ///
+    /// Takes `thread: ThreadPtr` so that no `&Thread` or `&ThreadState` reference remains live
+    /// across [`scheduler::unblock`], which releases `thread`'s lock (after which a detached
+    /// thread may wake on another CPU, exit, and free `thread` before `unblock` returns).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `thread` points to a live, non-idle [`Thread`] whose lock is held by the active,
+    ///   finalized transaction `clt_token`, with no `&mut Thread`, guard, or proof for it live,
+    ///   and no `&Thread` live unless the caller otherwise keeps the thread alive; this call takes
+    ///   over releasing `thread`'s lock.
+    /// - The thread is not running and is in no run queue or wait queue.
+    /// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
+    ///   alive.
+    /// - Interrupts are disabled, and either local preemption is disabled (`!preempt_is_enabled()`)
+    ///   or `thread`'s lock is the sole `ChainLock` held by the active transaction.
+    #[inline]
+    pub unsafe fn unsleep(
+        thread: ThreadPtr,
+        status: Result<(), Status>,
+        clt_token: &ChainLockTransactionToken,
+    ) {
+        {
+            // SAFETY: The caller guarantees `thread` is valid and live while its lock is held, and
+            // `t_ref` and `t_proof` are scoped to this block so no reference or proof remains live
+            // across `scheduler::unblock`.
+            let t_ref: &Thread = unsafe { thread.as_ref() };
+            #[cfg(debug_assertions)]
+            t_ref.lock().assert_held(clt_token);
+            // SAFETY: Guaranteed by caller (and verified by `assert_held` above in debug builds).
+            let mut t_proof = unsafe { ChainLockProof::assume_held_unchecked(t_ref) };
+            t_proof.wait_queue_state().set_blocked_status(status, t_proof.token_mut());
+        }
+        // SAFETY: Forwarded from the caller: `thread` is a live, non-idle thread not in any run
+        // queue or wait queue, its lock is held by the active, finalized transaction with no
+        // conflicting reference, guard, or proof live (`t_ref` and `t_proof` ended above), and
+        // interrupts are disabled.
+        unsafe { scheduler::unblock(thread, clt_token) };
+    }
+
     /// Returns a pointer to the storage used by an `OwnedWaitQueue`, but held within this thread,
     /// while the thread is blocked in the wait queue.
     #[inline]
@@ -3149,6 +3221,39 @@ pub unsafe extern "C" fn rust_wait_queue_move_thread(
         let mut dst_proof = ChainLockProof::assume_held_unchecked(dst_wq);
         let mut t_proof = ChainLockProof::assume_held_unchecked(thread);
         WaitQueue::move_thread(&mut src_proof, &mut dst_proof, &mut t_proof);
+    }
+}
+
+/// C++ FFI entry point for `WaitQueueCollection::ThreadState::Unsleep()`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `thread` is a valid non-null pointer to a live, non-idle [`Thread`] that is not currently
+///   running and is in no run queue or wait queue.
+/// - An active, finalized [`ChainLockTransaction`] is in progress on the current CPU with
+///   interrupts disabled, holding `thread`'s lock as the sole held chain lock (or with local
+///   preemption disabled), with no `&mut Thread`, guard, or proof for `thread` live, and no
+///   `&Thread` live unless the caller otherwise keeps the thread alive; this call takes over
+///   releasing `thread`'s lock.
+/// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
+///   alive.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/wait.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_wait_queue_thread_state_unsleep(
+    thread: *mut Thread,
+    status: zx_status_t,
+) {
+    debug_assert!(!thread.is_null());
+    // SAFETY: The caller guarantees `thread` is non-null and valid on entry (`from_raw` /
+    // `unwrap_unchecked`), and that an active, finalized transaction is in progress on the current
+    // CPU holding `thread`'s lock (`mark_active`), with all other `ThreadState::unsleep`
+    // preconditions satisfied.
+    unsafe {
+        let thread_ptr = ThreadPtr::from_raw(thread).unwrap_unchecked();
+        let token = ChainLockTransaction::mark_active();
+        ThreadState::unsleep(thread_ptr, Status::ok(status), &token);
     }
 }
 
