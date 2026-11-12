@@ -144,6 +144,7 @@ kernel_bindgen_crate("percpu-bindings") {
     "Timer",
     "StallAccumulator",
     "PlatformCpuResumeState",
+    "PerCpuStdoutState",
     "lockdep::ThreadLockState",
     "ChainLockTransaction",
   ]
@@ -158,6 +159,7 @@ kernel_bindgen_crate("percpu-bindings") {
     "Timer_.*",
     "StallAccumulator_.*",
     "PlatformCpuResumeState_.*",
+    "PerCpuStdoutState_.*",
     "ChainLockTransaction_.*",
   ]
   opaque_types = [
@@ -169,6 +171,7 @@ kernel_bindgen_crate("percpu-bindings") {
     "Timer",
     "StallAccumulator",
     "PlatformCpuResumeState",
+    "PerCpuStdoutState",
     "ktl::atomic",
     "std::atomic",
     "lockdep::ThreadLockState",

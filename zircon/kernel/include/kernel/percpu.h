@@ -18,7 +18,9 @@
 #include <kernel/idle_power_thread.h>
 #include <kernel/scheduler.h>
 #include <kernel/stats.h>
+#include <kernel/thread.h>
 #include <kernel/timer.h>
+#include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/forward.h>
 #include <ktl/type_traits.h>
@@ -28,6 +30,28 @@
 
 // Fwd decl.  Concrete definition is in lib/kconcurrent/chainlock_transaction.h
 class ChainLockTransaction;
+
+// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
+struct PerCpuStdoutState {
+  // Number of per-CPU staging buffers. Deeper nested flushes use the stack.
+  static constexpr size_t kNumFlushBuffers = 1;
+
+  // Maximum nested stdout flushes on one CPU before lines are dropped.
+  static constexpr size_t kMaxFlushDepth = 8;
+
+  static_assert(kNumFlushBuffers <= kMaxFlushDepth);
+
+  // Line buffer for stdout writes when blocking is disallowed (e.g. IRQ context).
+  Thread::Linebuffer irq_linebuffer;
+
+  // Staging buffers for flushing stdout lines without stack allocation.
+  // The holder of a slot must not be rescheduled while it holds the slot.
+  ktl::array<ktl::array<char, Thread::Linebuffer::kBufferSize>, kNumFlushBuffers> flush_buffers{};
+
+  // Nesting depth of active stdout flushes on this CPU. A flush is only counted
+  // while its holder cannot be rescheduled.
+  ktl::atomic<size_t> flush_depth{0};
+};
 
 struct percpu;
 
@@ -131,6 +155,9 @@ struct percpu {
 
   // See |PlatformResumeState| type declaration.
   PlatformCpuResumeState resume_state;
+
+  // Per-CPU line and flush staging buffers for kernel stdout.
+  PerCpuStdoutState stdout_state;
 
   // Returns a reference to the percpu instance for given CPU number.
   static percpu& Get(cpu_num_t cpu_num) {

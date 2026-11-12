@@ -1028,8 +1028,10 @@ struct Thread : public ChainLockable {
   using SaveStateList = fbl::SinglyLinkedListCustomTraits<Thread*, SaveStateListTrait>;
 
   struct Linebuffer {
+    static constexpr size_t kBufferSize = 128;
+
     size_t pos = 0;
-    ktl::array<char, 128> buffer{};
+    ktl::array<char, kBufferSize> buffer{};
   };
 
   // Accessors into Thread state. When the conversion to all-private

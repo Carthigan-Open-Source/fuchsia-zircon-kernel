@@ -13,6 +13,7 @@ source_set("io") {
 
   sources = [ "console.cc" ]
   deps = [
+    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/debuglog:headers",
     "//zircon/kernel/lib/persistent-debuglog",
     "//zircon/kernel/vm:headers",

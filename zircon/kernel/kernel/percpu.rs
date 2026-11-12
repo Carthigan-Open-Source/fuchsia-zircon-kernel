@@ -65,6 +65,18 @@ impl PlatformCpuResumeState {
     }
 }
 
+/// Per-CPU line and flush staging buffers for kernel stdout (`lib/io`).
+#[repr(C)]
+pub struct PerCpuStdoutState {
+    _opaque: bindings::PerCpuStdoutState,
+}
+
+impl PerCpuStdoutState {
+    fn new() -> Self {
+        Self { _opaque: bindings::PerCpuStdoutState::default() }
+    }
+}
+
 /// Rust representation of the C++ `struct percpu`.
 #[pin_data]
 #[repr(C)]
@@ -160,6 +172,9 @@ pub struct PerCpu {
     pub memory_stall_accumulator: StallAccumulator,
     /// See [`PlatformCpuResumeState`] type declaration.
     pub resume_state: PlatformCpuResumeState,
+    /// Per-CPU line and flush staging buffers for kernel stdout (`lib/io`),
+    /// mutated only on the local CPU with interrupts or preemption disabled.
+    pub stdout_state: UnsafeCell<PerCpuStdoutState>,
 }
 
 // SAFETY: `PerCpu` instances live for `'static` and are shared across CPUs via `&'static PerCpu`.
@@ -270,6 +285,7 @@ zr::static_assert!(
         == offset_of!(bindings::percpu, memory_stall_accumulator)
 );
 zr::static_assert!(offset_of!(PerCpu, resume_state) == offset_of!(bindings::percpu, resume_state));
+zr::static_assert!(offset_of!(PerCpu, stdout_state) == offset_of!(bindings::percpu, stdout_state));
 
 // Compile-time layout assertions for member types.
 zr::static_assert!(size_of::<TimerQueue>() == size_of::<bindings::TimerQueue>());
@@ -306,6 +322,9 @@ zr::static_assert!(
 zr::static_assert!(
     align_of::<PlatformCpuResumeState>() == align_of::<bindings::PlatformCpuResumeState>()
 );
+
+zr::static_assert!(size_of::<PerCpuStdoutState>() == size_of::<bindings::PerCpuStdoutState>());
+zr::static_assert!(align_of::<PerCpuStdoutState>() == align_of::<bindings::PerCpuStdoutState>());
 
 zr::static_assert!(
     size_of::<ChainLockTransaction>() == size_of::<bindings::ChainLockTransaction>()
@@ -344,6 +363,7 @@ impl PerCpu {
             sampling_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             memory_stall_accumulator <- StallAccumulator::init(),
             resume_state: PlatformCpuResumeState::new(),
+            stdout_state: UnsafeCell::new(PerCpuStdoutState::new()),
         });
         // SAFETY: `assert!` above guarantees `cpu_num < SMP_MAX_CPUS`, `base` initializes every
         // member field of `*slot` in declaration order, and the caller guarantees exclusive single-
