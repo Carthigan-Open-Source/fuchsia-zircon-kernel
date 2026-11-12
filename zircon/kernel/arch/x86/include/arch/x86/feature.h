@@ -365,8 +365,6 @@ static inline bool x86_cpu_has_enhanced_ibrs() { return g_has_enhanced_ibrs; }
 static inline bool x86_cpu_has_meltdown() { return g_has_meltdown; }
 
 // Vendor-specific per-cpu init functions, in src/amd.rs and src/intel.rs
-inline void x86_amd_init_percpu() { rust_x86_amd_init_percpu(); }
-inline void x86_intel_init_percpu() { rust_x86_intel_init_percpu(); }
 inline bool x86_intel_cpu_has_rsb_fallback() { return rust_x86_intel_cpu_has_rsb_fallback(); }
 inline uint32_t x86_amd_get_patch_level() { return rust_x86_amd_get_patch_level(); }
 inline uint32_t x86_intel_get_patch_level() { return rust_x86_intel_get_patch_level(); }
@@ -376,9 +374,6 @@ inline void x86_amd_zen2_retbleed_mitigation(const x86_model_info& model) {
 }
 
 const x86_microarch_config_t* get_microarch_config(const cpu_id::CpuId* cpuid);
-inline bool x86_intel_idle_state_may_empty_rsb(const X86IdleState* state) {
-  return rust_x86_intel_idle_state_may_empty_rsb(state);
-}
 
 // Called from assembly.
 extern "C" void x86_cpu_maybe_l1d_flush(zx_status_t syscall_return);

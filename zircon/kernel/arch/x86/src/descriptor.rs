@@ -9,11 +9,20 @@
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::x86::{
+use super::mp::{
     PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
-    PERCPU_INTERRUPT_STACKS_NMI_OFFSET, PERCPU_KERNEL_SP_OFFSET, x86_lgdt, x86_ltr,
-    x86_read_gs_offset64, x86_write_gs_offset64,
+    PERCPU_INTERRUPT_STACKS_NMI_OFFSET, PERCPU_KERNEL_SP_OFFSET,
 };
+
+pub const TEMP_GDT_SIZE: usize = 0x38 + crate::kernel::mp::SMP_MAX_CPUS * 16;
+
+#[repr(transparent)]
+pub(super) struct TempGdt(pub core::cell::UnsafeCell<[u8; TEMP_GDT_SIZE]>);
+// SAFETY: Mutated only during early boot on CPU 0 before APs start (`init_percpu(0)`, `gdt_setup`),
+// or per-CPU disjoint TSS slots.
+unsafe impl Sync for TempGdt {}
+
+use super::x86::{x86_lgdt, x86_ltr, x86_read_gs_offset64, x86_write_gs_offset64};
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
@@ -36,11 +45,25 @@ const fn tss_selector(i: u32) -> u16 {
     (0x38 + 16 * i) as u16
 }
 
+/// Disables the Local Descriptor Table (`LDT`) by loading a null selector into the
+/// `LDTR` (`arch::DisableLdt`).
+///
+/// # Safety
+///
+/// The caller must ensure that CPL is 0.
+#[inline(always)]
+pub unsafe fn disable_ldt() {
+    // SAFETY: `lldt` with a null selector (`0`) at CPL 0 disables the LDT.
+    unsafe {
+        core::arch::asm!("lldt {:x}", in(reg) 0u16, options(nostack, preserves_flags));
+    }
+}
+
 /// 64-bit Task State Segment (`tss_64_t` / `tss_t` in `arch/x86.h`).
 #[repr(C, packed)]
-struct Tss64 {
+pub struct Tss64 {
     rsvd0: u32,
-    rsp0: u64,
+    pub rsp0: u64,
     rsp1: u64,
     rsp2: u64,
     rsvd1: u32,
@@ -57,6 +80,31 @@ struct Tss64 {
     rsvd5: u16,
     iomap_base: u16,
     tss_bitmap: [u8; IO_BITMAP_BYTES + 1],
+}
+
+impl Tss64 {
+    pub const fn new() -> Self {
+        Self {
+            rsvd0: 0,
+            rsp0: 0,
+            rsp1: 0,
+            rsp2: 0,
+            rsvd1: 0,
+            rsvd2: 0,
+            ist1: 0,
+            ist2: 0,
+            ist3: 0,
+            ist4: 0,
+            ist5: 0,
+            ist6: 0,
+            ist7: 0,
+            rsvd3: 0,
+            rsvd4: 0,
+            rsvd5: 0,
+            iomap_base: 0,
+            tss_bitmap: [0; IO_BITMAP_BYTES + 1],
+        }
+    }
 }
 
 zr::static_assert!(TSS_BITMAP_OFFSET == 104);
@@ -101,7 +149,9 @@ pub(super) fn gdt_get() -> usize {
     if val != 0 {
         val
     } else {
-        (&raw mut super::descriptor_ffi::TEMP_GDT).cast::<u8>().expose_provenance()
+        // SAFETY: `TEMP_GDT` is an extern static symbol representing an assembly data structure.
+        // It is safe to take its address (`.get()`) without racing.
+        unsafe { super::descriptor_ffi::TEMP_GDT.0.get().cast::<u8>().expose_provenance() }
     }
 }
 
@@ -354,7 +404,7 @@ pub(super) unsafe fn gdt_setup() {
     let temp_gdt_start = (&raw const super::descriptor_ffi::TEMP_GDT).addr();
     let temp_gdt_end = (&raw const super::descriptor_ffi::TEMP_GDT_END).addr();
     let gdt_real_size = temp_gdt_end - temp_gdt_start;
-    assert!(gdt_real_size <= super::descriptor_ffi::TEMP_GDT_SIZE);
+    assert!(gdt_real_size <= TEMP_GDT_SIZE);
     const GDT_SIZE: usize = 0x10000;
 
     let vmo = VmObjectPaged::create(ALLOC_FLAG_ANY, VmObjectPaged::ALWAYS_PINNED, GDT_SIZE as u64)
@@ -365,7 +415,7 @@ pub(super) unsafe fn gdt_setup() {
     // `gdt_real_size <= TEMP_GDT_SIZE`, and no other CPU or thread is mutating `_temp_gdt`.
     let temp_gdt_slice = unsafe {
         core::slice::from_raw_parts(
-            (&raw const super::descriptor_ffi::TEMP_GDT).cast::<u8>(),
+            super::descriptor_ffi::TEMP_GDT.0.get().cast::<u8>(),
             gdt_real_size,
         )
     };

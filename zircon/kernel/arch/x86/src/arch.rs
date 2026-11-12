@@ -19,10 +19,11 @@ use super::arch_ffi::{
     x86_cpu_feature_init, x86_cpu_feature_late_init_percpu, x86_feature_debug, x86_mmu_early_init,
     x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
 };
-use super::handoff::ZX_TLS_STACK_GUARD_OFFSET;
 #[cfg(sanitize = "safestack")]
-use super::handoff::ZX_TLS_UNSAFE_SP_OFFSET;
-use super::mp_ffi::{x86_apic_id_to_cpu_num, x86_init_percpu, x86_percpu_for};
+use super::mp::ZX_TLS_UNSAFE_SP_OFFSET;
+use super::mp::{
+    BP_PERCPU, ZX_TLS_STACK_GUARD_OFFSET, apic_id_to_cpu_num, init_percpu, percpu_for,
+};
 use super::registers::{
     X86_CR0_CD, X86_FLAGS_IF, X86_FLAGS_IOPL_SHIFT, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE,
 };
@@ -297,8 +298,7 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
     super::lapic::apic_local_init();
 
     let local_apic_id = super::lapic::apic_local_id() as u32;
-    // SAFETY: `x86_apic_id_to_cpu_num` reads the APIC ID table initialized before AP bringup.
-    let cpu_num = unsafe { x86_apic_id_to_cpu_num(local_apic_id) };
+    let cpu_num = apic_id_to_cpu_num(local_apic_id);
     if cpu_num <= 0 {
         // If we could not find our CPU number, do not proceed further.
         // SAFETY: Disables interrupts and halts the unrecognized AP at CPL 0.
@@ -313,14 +313,16 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
 
     let cpu_num = cpu_num as u32;
 
-    // Set %gs.base to our percpu struct.
+    // Set %gs.base to our percpu struct. This has to be done before
+    // calling init_percpu, which initializes most of that struct, so
+    // that init_percpu can use safe-stack and/or stack-protector code.
     // SAFETY: `cpu_num > 0` is a valid allocated AP CPU number, and `BP_PERCPU` was initialized on
     // CPU 0 before AP bringup (`ZX_TLS_STACK_GUARD_OFFSET` lies within `size_of::<X86Percpu>()`).
     unsafe {
-        let percpu = x86_percpu_for(cpu_num).cast::<u8>();
+        let percpu = percpu_for(cpu_num).cast::<u8>();
 
         // Copy the stack-guard value from the boot CPU's percpu.
-        let bp_percpu = super::mp_ffi::BP_PERCPU.as_mut_ptr().cast_const();
+        let bp_percpu = BP_PERCPU.get().cast_const().cast::<u8>();
         let stack_guard = *bp_percpu.add(ZX_TLS_STACK_GUARD_OFFSET).cast::<usize>();
         *percpu.add(ZX_TLS_STACK_GUARD_OFFSET).cast::<usize>() = stack_guard;
 
@@ -342,7 +344,7 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
 
     // SAFETY: `%gs.base`, `stack_guard`, and `kernel_unsafe_sp` are initialized for `cpu_num`.
     unsafe {
-        x86_init_percpu(cpu_num);
+        init_percpu(cpu_num);
 
         // Now do the rest of the work, in a function that is free to
         // use %gs in its code.
@@ -551,3 +553,7 @@ pub mod console {
         CMD_AVAIL_NORMAL
     );
 }
+
+pub use super::mp::{
+    enter_idle_state as arch_enter_idle_state, flush_state_and_halt as arch_flush_state_and_halt,
+};

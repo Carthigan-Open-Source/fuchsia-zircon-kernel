@@ -137,9 +137,6 @@ pub const LVT_MASKED: u32 = 1 << 16;
 
 unsafe extern "C" {
     fn root_resource_filter_add_deny_region(paddr: usize, len: usize, kind: u32);
-    fn x86_set_local_apic_id(apic_id: u32);
-    fn cpp_x86_percpu_get_apic_id(cpu_num: u32) -> u32;
-    fn cpp_x86_curr_percpu_get_apic_id() -> u32;
     fn platform_handle_apic_timer_tick();
 }
 
@@ -265,7 +262,7 @@ pub extern "C" fn apic_local_init() {
         unsafe {
             BSP_APIC_ID = id;
             BSP_APIC_ID_VALID = true;
-            x86_set_local_apic_id(id as u32);
+            super::mp::set_local_apic_id(id as u32);
         }
     }
 
@@ -348,7 +345,7 @@ pub extern "C" fn apic_send_self_ipi(vector: u8, dm: ApicInterruptDeliveryMode) 
     let mut request = ICR_LEVEL_ASSERT | icr_delivery_mode(dm as u32) | icr_vector(vector as u32);
     if feature::x86_hypervisor_has_pv_ipi() {
         // SAFETY: Retrieves APIC ID of current CPU.
-        let apic_id = unsafe { cpp_x86_curr_percpu_get_apic_id() };
+        let apic_id = unsafe { super::mp::curr_percpu_get_apic_id() };
         let ret = pv::pv_ipi(1, 0, apic_id as u64, request as u64);
         debug_assert!(ret >= 0);
         return;
@@ -383,8 +380,8 @@ fn pv_mask_ipi(mask: u32, request: u32) {
     let num_cpus = core::cmp::min(crate::arch_rs::max_num_cpus(), highest_cpu_set(mask) + 1);
     for cpu_id in lowest_cpu_set(mask)..num_cpus {
         if ((mask >> cpu_id) & 1) != 0 {
-            // SAFETY: FFI to get APIC ID for cpu_id.
-            let apic_id = unsafe { cpp_x86_percpu_get_apic_id(cpu_id) };
+            // SAFETY: Reads APIC ID for `cpu_id`.
+            let apic_id = unsafe { super::mp::percpu_get_apic_id(cpu_id) };
             if apic_id != INVALID_APIC_ID {
                 let apic_id = apic_id as u64;
                 masks[(apic_id / MASK_SIZE) as usize] |= 1u64 << (apic_id % MASK_SIZE);
@@ -464,8 +461,8 @@ pub extern "C" fn apic_send_mask_ipi(vector: u8, mask: u32, dm: ApicInterruptDel
     let num_cpus = core::cmp::min(crate::arch_rs::max_num_cpus(), highest_cpu_set(mask) + 1);
     for cpu_id in lowest_cpu_set(mask)..num_cpus {
         if ((mask >> cpu_id) & 1) != 0 {
-            // SAFETY: FFI to get APIC ID for cpu_id.
-            let apic_id = unsafe { cpp_x86_percpu_get_apic_id(cpu_id) };
+            // SAFETY: Reads APIC ID for `cpu_id`.
+            let apic_id = unsafe { super::mp::percpu_get_apic_id(cpu_id) };
             if apic_id != INVALID_APIC_ID {
                 apic_send_ipi(vector, apic_id, dm);
             }

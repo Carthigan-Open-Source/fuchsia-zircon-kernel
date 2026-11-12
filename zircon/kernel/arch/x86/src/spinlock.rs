@@ -14,9 +14,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::x86::{
-    PERCPU_CPU_NUM_OFFSET, PERCPU_NUM_SPINLOCKS_OFFSET, x86_add_gs_offset32, x86_read_gs_offset32,
-};
+use super::mp::{PERCPU_CPU_NUM_OFFSET, PERCPU_NUM_SPINLOCKS_OFFSET};
+use super::x86::{x86_add_gs_offset32, x86_read_gs_offset32};
 use crate::kernel::spin_tracing::{EncodedLockId, FinishType, Tracer};
 
 /// Returns the spinlock value for the calling CPU (`cpu_num + 1`).
@@ -69,7 +68,7 @@ pub(crate) unsafe fn arch_spin_lock_non_instrumented(lock: &AtomicU32) {
     let val = unsafe { current_cpu_spinlock_value() };
     arch_spin_lock_core(lock, val);
     // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
-    unsafe { x86_add_gs_offset32::<PERCPU_NUM_SPINLOCKS_OFFSET, 1>() };
+    unsafe { x86_add_gs_offset32::<{ PERCPU_NUM_SPINLOCKS_OFFSET }, 1>() };
 }
 
 /// Acquires `lock` with lock trace instrumentation.
@@ -93,7 +92,7 @@ pub(crate) unsafe fn arch_spin_lock_trace_instrumented(
     }
 
     // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
-    unsafe { x86_add_gs_offset32::<PERCPU_NUM_SPINLOCKS_OFFSET, 1>() };
+    unsafe { x86_add_gs_offset32::<{ PERCPU_NUM_SPINLOCKS_OFFSET }, 1>() };
 }
 
 /// Contended spin and trace path of [`arch_spin_lock_trace_instrumented`], outlined so the
@@ -127,7 +126,7 @@ pub(crate) unsafe fn arch_spin_trylock(lock: &AtomicU32) -> bool {
     let failed = lock.compare_exchange(0, val, Ordering::Acquire, Ordering::Relaxed).is_err();
     if !failed {
         // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
-        unsafe { x86_add_gs_offset32::<PERCPU_NUM_SPINLOCKS_OFFSET, 1>() };
+        unsafe { x86_add_gs_offset32::<{ PERCPU_NUM_SPINLOCKS_OFFSET }, 1>() };
     }
     failed
 }
@@ -148,7 +147,7 @@ pub(crate) unsafe fn arch_spin_unlock(lock: *const AtomicU32) {
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and the
     // current CPU holds the live `lock`.
     unsafe {
-        x86_add_gs_offset32::<PERCPU_NUM_SPINLOCKS_OFFSET, -1>();
+        x86_add_gs_offset32::<{ PERCPU_NUM_SPINLOCKS_OFFSET }, -1>();
         (*lock).store(0, Ordering::Release);
     }
 }

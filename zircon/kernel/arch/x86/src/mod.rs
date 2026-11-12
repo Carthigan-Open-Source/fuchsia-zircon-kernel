@@ -45,6 +45,7 @@ mod mp_ffi;
 mod msr;
 #[cfg(console_enabled)]
 mod msr_bench;
+mod mwait_monitor;
 pub mod platform_access;
 pub mod pv;
 pub mod registers;
@@ -63,8 +64,8 @@ pub mod vm;
 pub mod x86;
 
 pub use arch::{
-    early_init as arch_early_init, init as arch_init, late_init_percpu as arch_late_init_percpu,
-    prevm_init as arch_prevm_init,
+    arch_enter_idle_state, arch_flush_state_and_halt, early_init as arch_early_init,
+    init as arch_init, late_init_percpu as arch_late_init_percpu, prevm_init as arch_prevm_init,
 };
 pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
 pub use ioport::IoBitmap;
@@ -89,6 +90,13 @@ use arch_x86_aspace_bindings as aspace_bindings;
 pub const MAX_CACHE_LINE: usize = 64;
 #[repr(align(64))]
 pub struct CpuAlignMarker;
+
+/// Kernel 64-bit code segment selector (GDT index 2: `2 << 3 = 0x10`).
+pub const CODE_64_SELECTOR: u16 = 0x10;
+
+/// 32-bit compatibility user code selector (GDT index 4 with Requested Privilege Level 3:
+/// `(4 << 3) | 3 = 0x23`), used as the `IA32_STAR[63:48]` base.
+pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 
 /// User 64-bit code segment selector (GDT index 6 with Requested Privilege Level 3:
 /// `(6 << 3) | 3 = 0x33`).

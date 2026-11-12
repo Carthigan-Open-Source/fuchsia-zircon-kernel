@@ -173,8 +173,8 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
 
     ltracef!("bootstrap_phys_addr {:#x}\n", bootstrap_phys_addr);
 
-    let start_addr = core::ptr::addr_of!(X86_BOOTSTRAP16_START).addr();
-    let end_addr = core::ptr::addr_of!(X86_BOOTSTRAP16_END).addr();
+    let start_addr = (&raw const X86_BOOTSTRAP16_START).addr();
+    let end_addr = (&raw const X86_BOOTSTRAP16_END).addr();
     // Make sure the entrypoint code is in the bootstrap code that will be loaded.
     if entry64 < start_addr || entry64 >= end_addr {
         core::hint::cold_path();
@@ -279,8 +279,8 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     assert!(bootstrap_code_len <= page::SIZE - 8);
     let temp_gdt_offset = (bootstrap_code_len + 7) & !7;
 
-    let temp_gdt_start = core::ptr::addr_of!(super::descriptor_ffi::TEMP_GDT).cast::<u8>();
-    let temp_gdt_end = core::ptr::addr_of!(super::descriptor_ffi::TEMP_GDT_END).cast::<u8>();
+    let temp_gdt_start = core::ptr::addr_of!(super::descriptor_ffi::TEMP_GDT) as *const u8;
+    let temp_gdt_end = core::ptr::addr_of!(super::descriptor_ffi::TEMP_GDT_END);
     let temp_gdt_len = temp_gdt_end.addr() - temp_gdt_start.addr();
     assert!(temp_gdt_len > 0 && temp_gdt_len < u16::MAX as usize);
 
@@ -295,7 +295,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     // points to `bootstrap_code_len` bytes of `.text.bootstrap16`.
     unsafe {
         core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(X86_BOOTSTRAP16_START),
+            (&raw const X86_BOOTSTRAP16_START).cast::<u8>(),
             bootstrap_virt_u8,
             bootstrap_code_len,
         );
@@ -365,7 +365,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     assert!(phys_kernel_pml4 <= u32::MAX as usize);
 
     let virt_long_mode_high_entry =
-        core::ptr::addr_of!(X86_SECONDARY_CPU_LONG_MODE_HIGH_ENTRY).addr() as u64;
+        (&raw const X86_SECONDARY_CPU_LONG_MODE_HIGH_ENTRY).addr() as u64;
 
     // SAFETY: `bootstrap_data` points to the 2nd page of the mapped `bootstrap_virt_u8`
     // aperture, which is page-aligned and writable.

@@ -27,10 +27,6 @@ unsafe extern "C" {
     fn arch_get_hw_breakpoint_count() -> u8;
     fn arch_get_hw_watchpoint_count() -> u8;
     fn arch_address_tagging_features() -> u32;
-    /// Enters the architecture-specific processor idle state.
-    fn cpp_arch_enter_idle_state();
-    /// Flushes architectural CPU state and halts the calling CPU, signaling `flush_done`.
-    fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> !;
 }
 
 /// Arch optimized version of a page zero routine against a page aligned buffer.
@@ -193,7 +189,7 @@ pub unsafe fn enter_idle_state() {
     {
         // SAFETY: Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled
         // invariants.
-        unsafe { cpp_arch_enter_idle_state() }
+        unsafe { super::x86::arch_enter_idle_state() }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -220,7 +216,7 @@ pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
     {
         // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
         // `flush_done` event invariants.
-        unsafe { arch_flush_state_and_halt(flush_done) }
+        unsafe { super::x86::mp::flush_state_and_halt(flush_done) }
     }
     #[cfg(target_arch = "aarch64")]
     {

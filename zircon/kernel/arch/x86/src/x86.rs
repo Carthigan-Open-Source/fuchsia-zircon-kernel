@@ -511,7 +511,7 @@ pub unsafe fn x86_lgdt(base: *const c_void) {
 /// # Safety
 ///
 /// The caller must ensure that the current privilege level is CPL 0.
-#[inline]
+#[inline(always)]
 pub unsafe fn wbinvd() {
     // SAFETY: `wbinvd` writes back modified cache lines and invalidates internal caches at CPL 0.
     unsafe {
@@ -526,7 +526,7 @@ pub unsafe fn wbinvd() {
 /// The caller must ensure that the current privilege level is CPL 0 and `sel` selects a valid,
 /// non-busy 64-bit TSS descriptor in the current GDT whose backing `Tss64` remains valid while
 /// loaded.
-#[inline]
+#[inline(always)]
 pub unsafe fn x86_ltr(sel: u16) {
     // SAFETY: Caller guarantees `sel` is a valid non-busy TSS selector in the current GDT.
     unsafe {
@@ -537,25 +537,6 @@ pub unsafe fn x86_ltr(sel: u16) {
         );
     }
 }
-
-/// Offset of `direct` (`x86_percpu*`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_DIRECT_OFFSET: usize = 0x0;
-/// Offset of `current_thread` (`Thread*`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_CURRENT_THREAD_OFFSET: usize = 0x8;
-/// Offset of `in_restricted_mode` (`uint32_t`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_IN_RESTRICTED_MODE: usize = 0x28;
-/// Offset of `cpu_num` (`cpu_num_t`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_CPU_NUM_OFFSET: usize = 0x58;
-/// Offset of `num_spinlocks` (`uint32_t`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_NUM_SPINLOCKS_OFFSET: usize = 0x5c;
-/// Offset of `last_user_aspace` (`void*`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_LAST_USER_ASPACE_OFFSET: usize = 0x60;
-/// Offset of `default_tss` (`tss_t`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_DEFAULT_TSS_OFFSET: usize = 0x70;
-/// Offset of `default_tss.rsp0` (`PERCPU_KERNEL_SP_OFFSET`) in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_KERNEL_SP_OFFSET: usize = 0x74;
-/// Offset of `interrupt_stacks.nmi` in `x86_percpu` (`arch/x86/mp.h`).
-pub const PERCPU_INTERRUPT_STACKS_NMI_OFFSET: usize = 0x20e0;
 
 /// Reads a 64-bit value from `%gs:[OFFSET]`.
 ///
@@ -786,5 +767,52 @@ pub unsafe fn write_fsbase(val: u64) {
     // SAFETY: Caller guarantees `CR4.FSGSBASE` is enabled and `val` is a canonical address.
     unsafe {
         core::arch::asm!("wrfsbase {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Saves and returns the current `RFLAGS` register (`x86_save_flags`).
+///
+/// We use `pushfq; pop` to initialize the full output register. Note that the
+/// instruction `pushf` does not initialize the upper 32 bits, but does
+/// increment `rsp` by 8, resulting in uninitialized bits. To ensure we
+/// cleanly initialize the full output, we use `pushfq` here.
+#[inline(always)]
+pub fn x86_save_flags() -> u64 {
+    let state: u64;
+    // SAFETY: `pushfq; pop` saves `RFLAGS` without altering flags; red-zone is disabled in kernel
+    // builds.
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {}",
+            out(reg) state,
+            options(preserves_flags),
+        );
+    }
+    state
+}
+
+/// Restores the `RFLAGS` register from `flags` (`x86_restore_flags`).
+///
+/// # Safety
+///
+/// The caller must ensure that `flags` is a valid `RFLAGS` value for the current privilege level
+/// and interrupt context. Specifically:
+/// - `(flags & X86_FLAGS_DF) == 0` (direction flag must be clear).
+/// - `(flags & X86_FLAGS_AC) == 0` outside user-copy windows (alignment check).
+/// - `TF == 0` (trap flag).
+/// - `NT == 0` (nested task).
+/// - `CPL == 0` if modifying privileged flags.
+/// - No spinlocks or `InterruptDisableGuard`s are held if setting `IF == 1`.
+#[inline(always)]
+pub unsafe fn x86_restore_flags(flags: u64) {
+    debug_assert_eq!(flags & super::registers::X86_FLAGS_DF, 0);
+    // SAFETY: Caller guarantees `flags` is valid for the current context.
+    unsafe {
+        core::arch::asm!(
+            "push {}",
+            "popfq",
+            in(reg) flags,
+        );
     }
 }

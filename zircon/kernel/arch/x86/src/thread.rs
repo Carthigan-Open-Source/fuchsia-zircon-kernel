@@ -13,16 +13,18 @@ use core::mem::{align_of, offset_of, size_of};
 use debug::dprintf;
 
 use super::descriptor::set_tss_sp;
+use super::mp::{
+    PERCPU_CURRENT_THREAD_OFFSET, PERCPU_DIRECT_OFFSET, PERCPU_IN_RESTRICTED_MODE,
+    PERCPU_LAST_USER_ASPACE_OFFSET,
+};
 use super::registers::{
     self, X86_DR6_MASK, X86_DR7_MASK, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE,
     X86_MSR_IA32_KERNEL_GS_BASE,
 };
 use super::thread_ffi::x86_64_context_switch;
 use super::x86::{
-    PERCPU_CURRENT_THREAD_OFFSET, PERCPU_DIRECT_OFFSET, PERCPU_IN_RESTRICTED_MODE,
-    PERCPU_LAST_USER_ASPACE_OFFSET, get_gs, read_fsbase, read_msr, set_ds, set_es, set_fs, set_gs,
-    write_fsbase, write_msr, x86_ras_fill, x86_read_gs_offset64, x86_write_gs_offset32,
-    x86_write_gs_offset64,
+    get_gs, read_fsbase, read_msr, set_ds, set_es, set_fs, set_gs, write_fsbase, write_msr,
+    x86_ras_fill, x86_read_gs_offset64, x86_write_gs_offset32, x86_write_gs_offset64,
 };
 use super::{GeneralRegsSource, feature};
 #[cfg(sanitize = "safestack")]

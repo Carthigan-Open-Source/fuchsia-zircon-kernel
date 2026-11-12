@@ -34,9 +34,6 @@ static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 static EFI_CRASHLOG: EfiCrashlog = EfiCrashlog::new();
 
 unsafe extern "C" {
-    fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status>;
-    fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status>;
-
     fn cpp_phys_handoff_crashlog(size: &mut usize) -> *const u8;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
@@ -368,8 +365,7 @@ fn platform_init_smp() {
 #[unsafe(no_mangle)]
 pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // TODO: Make sure the IOAPIC and PCI have nothing for this CPU
-    // SAFETY: `arch_mp_prep_cpu_unplug` is safe to call with `cpu_id`.
-    unsafe { arch_mp_prep_cpu_unplug(cpu_id) }
+    crate::arch_rs::x86::mp::mp_prep_cpu_unplug(cpu_id)
 }
 
 /// Shutdown the specified CPU. Called after it is no longer being scheduled on.
@@ -382,7 +378,7 @@ pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), S
 pub unsafe extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // SAFETY: Caller guarantees `cpu_id` is not the calling CPU and is already offline/halted and
     // no longer being scheduled on.
-    unsafe { arch_mp_cpu_unplug(cpu_id) }
+    unsafe { crate::arch_rs::x86::mp::mp_cpu_unplug(cpu_id) }
 }
 
 /// Global C-string pointer wrapper for SMBIOS strings shared with C++ (`extern const char*`).

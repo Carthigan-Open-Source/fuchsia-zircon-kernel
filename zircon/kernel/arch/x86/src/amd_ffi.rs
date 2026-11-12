@@ -38,14 +38,3 @@ pub unsafe extern "C" fn rust_x86_amd_zen2_retbleed_mitigation(model: &X86ModelI
 pub extern "C" fn rust_x86_amd_has_retbleed() -> bool {
     amd::x86_amd_has_retbleed()
 }
-
-/// FFI wrapper for `x86_amd_init_percpu`.
-///
-/// # Safety
-///
-/// The caller must ensure that the current privilege level is CPL 0 on an AMD processor.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_x86_amd_init_percpu() {
-    // SAFETY: Upheld by caller.
-    unsafe { amd::x86_amd_init_percpu() };
-}

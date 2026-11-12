@@ -19,7 +19,6 @@
 #include <zircon/types.h>
 
 #include <arch/x86/registers.h>
-#include <arch/x86/smp_ffi.h>
 #include <kernel/cpu.h>
 
 struct iframe_t;
@@ -83,25 +82,6 @@ void x86_syscall();
 void x86_syscall_process_pending_signals(struct syscall_regs_t* gregs);
 
 }  // extern C
-
-/* @brief Bring all of the specified APs up and hand them over to the kernel
- *
- * This function must not be called before x86_init_smp.
- *
- * May be called by any running CPU.  Due to requiring use of the very limited
- * low 1MB of memory, this function is not re-entrant.  Itshould not be executed
- * more than once concurrently.
- *
- * @param apic_ids A list of all APIC IDs to launch.
- * @param count The number of entries in the apic_ids list.
- *
- * @return ZX_ERR_INVALID_ARGS if an unknown APIC ID was provided.
- * @return ZX_ERR_BAD_STATE if one of the targets is currently online
- * @return ZX_ERR_TIMED_OUT if one of the targets failed to launch
- */
-inline zx_status_t x86_bringup_aps(uint32_t* apic_ids, uint32_t count) {
-  return rust_x86_bringup_aps(apic_ids, count);
-}
 
 #define IO_BITMAP_BITS 65536
 #define IO_BITMAP_BYTES (IO_BITMAP_BITS / 8)

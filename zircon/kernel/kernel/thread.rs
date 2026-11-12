@@ -4770,6 +4770,50 @@ pub unsafe fn preempt_reenable() {
     unsafe { (*current_preemption_state()).preempt_reenable() }
 }
 
+/// Returns the pending preemption CPU mask on the current thread's `PreemptionState`
+/// (`PreemptionState::preempts_pending`).
+#[inline]
+pub fn preempts_pending() -> cpu_mask_t {
+    // SAFETY: As in `preempt_disable`, `current_preemption_state()` points to the current thread's
+    // `PreemptionState`, which consists solely of relaxed atomics.
+    unsafe { (*current_preemption_state()).preempts_pending() }
+}
+
+/// Returns the pending preemption CPU mask on `thread`'s `PreemptionState`
+/// (`PreemptionState::preempts_pending`).
+///
+/// # Safety
+///
+/// The caller must ensure that `thread` points to a live `Thread`.
+#[inline]
+pub unsafe fn thread_preempts_pending(thread: *const Thread) -> cpu_mask_t {
+    // SAFETY: Caller guarantees `thread` points to a live `Thread`, and `PreemptionState` consists
+    // solely of relaxed atomics.
+    unsafe { (*Thread::preemption_state_ptr(thread)).preempts_pending() }
+}
+
+/// Adds `mask` to the pending preemption CPU mask on the current thread's `PreemptionState`
+/// (`PreemptionState::preempts_pending_add`).
+#[inline]
+pub fn preempts_pending_add(mask: cpu_mask_t) {
+    // SAFETY: As in `preempt_disable`, `current_preemption_state()` points to the current thread's
+    // `PreemptionState`, which consists solely of relaxed atomics.
+    unsafe { (*current_preemption_state()).preempts_pending_add(mask) }
+}
+
+/// Adds `mask` to the pending preemption CPU mask on `thread`'s `PreemptionState`
+/// (`PreemptionState::preempts_pending_add`).
+///
+/// # Safety
+///
+/// The caller must ensure that `thread` points to a live `Thread`.
+#[inline]
+pub unsafe fn thread_preempts_pending_add(thread: *mut Thread, mask: cpu_mask_t) {
+    // SAFETY: Caller guarantees `thread` points to a live `Thread`, and `PreemptionState` consists
+    // solely of relaxed atomics.
+    unsafe { (*Thread::preemption_state_ptr(thread)).preempts_pending_add(mask) }
+}
+
 /// Increments the eager resched disable counter for the current thread.
 ///
 /// When eager resched disable is non-zero, issuing local and remote preemptions is disabled,

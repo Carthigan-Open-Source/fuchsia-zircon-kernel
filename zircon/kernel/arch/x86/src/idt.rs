@@ -83,7 +83,6 @@ pub(super) enum IdtDpl {
     Dpl2 = 2,
     Dpl3 = 3,
 }
-
 /// Page-aligned wrapper around an [`Idt`] stored in a global `static` and mutated only during
 /// single-threaded early boot on CPU 0 before secondary CPUs are brought online.
 #[repr(C, align(4096))]
@@ -115,10 +114,7 @@ impl SharedIdt {
 pub static _idt_startup: SharedIdt = SharedIdt::new();
 
 /// IDT after early boot.
-// SAFETY: `_idt` is the unique global definition for `extern struct idt _idt` in
-// `arch/x86/mp.cc`, and `SharedIdt` (`#[repr(C, align(4096))]` wrapping `UnsafeCell<Idt>`) is
-// layout-compatible with `struct idt`.
-#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
 pub static _idt: SharedIdt = SharedIdt::new();
 
 /// Read-only remapping of the IDT.
