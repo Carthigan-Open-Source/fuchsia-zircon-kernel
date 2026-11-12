@@ -21,14 +21,6 @@ unsafe extern "C" {
     #[link_name = "gBootCpuidFeature"]
     pub static G_BOOT_CPUID_FEATURE: CpuidIo;
 
-    /// Early per-CPU CPUID and feature discovery (`x86_feature_early_init_percpu` in
-    /// `feature.cc`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that CPL is 0.
-    pub fn x86_feature_early_init_percpu();
-
     /// Assembly SYSCALL entry point (`x86_syscall` in `syscall.S`).
     ///
     /// # Safety

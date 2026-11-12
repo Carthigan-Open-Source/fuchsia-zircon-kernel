@@ -22,7 +22,7 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// The caller must ensure that this function is called once on CPU 0 after
-    /// `x86_cpu_feature_init`.
+    /// [`super::feature::cpu_feature_init`].
     pub fn x86_mmu_prevm_init();
 
     /// Initializes main x86 MMU state on the boot CPU (`x86_mmu_init` in `mmu.cc`).
@@ -38,29 +38,6 @@ unsafe extern "C" {
     ///
     /// The caller must ensure that this function is called at CPL 0 during per-CPU bootstrap.
     pub fn x86_mmu_percpu_init();
-
-    /// Initializes x86 CPU feature state on the boot CPU (`x86_cpu_feature_init` in `feature.cc`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that this function is called once on CPU 0 during pre-VM boot.
-    pub fn x86_cpu_feature_init();
-
-    /// Performs late per-CPU x86 feature and mitigation setup (`x86_cpu_feature_late_init_percpu`
-    /// in `feature.cc`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that this function is called after platform and topology
-    /// initialization.
-    pub fn x86_cpu_feature_late_init_percpu();
-
-    /// Prints x86 CPU feature and vulnerability information (`x86_feature_debug` in `feature.cc`).
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that early boot CPUID initialization has completed.
-    pub fn x86_feature_debug();
 
     /// Enters user space by restoring `iframe` and executing `swapgs; iretq`
     /// (`x86_uspace_entry` in `uspace_entry.S`).

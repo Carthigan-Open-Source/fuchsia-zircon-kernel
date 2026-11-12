@@ -547,8 +547,9 @@ impl regio::x86::Cpuid for BootCpuidIo {
 ///
 /// # Safety
 ///
-/// The caller must ensure that CPL is 0, interrupts are disabled, and `%gs.base` points to
-/// `cpu_num`'s [`X86Percpu`].
+/// The caller must ensure that CPL is 0, interrupts are disabled, `%gs.base` points to `cpu_num`'s
+/// [`X86Percpu`], and the first invocation occurs on CPU 0 during single-threaded early boot
+/// before secondary CPUs are started.
 #[sanitize(safestack = "off")]
 pub unsafe fn init_percpu(cpu_num: cpu_num_t) {
     // SAFETY: Caller guarantees `cpu_num` is valid and `%gs.base` is initialized.
@@ -563,13 +564,14 @@ pub unsafe fn init_percpu(cpu_num: cpu_num_t) {
         debug_assert!(read_msr(X86_MSR_IA32_GS_BASE) == percpu.addr() as u64);
     }
 
-    // SAFETY: Caller guarantees CPL 0 and interrupts disabled during per-CPU init.
+    // SAFETY: Caller guarantees CPL 0, interrupts disabled, `%gs.base` initialized, and
+    // single-threaded early boot on CPU 0 before secondary CPUs start on the first call.
     unsafe {
         // Set the KERNEL_GS_BASE MSR to 0, which is really user space's GS.
         // When we enter user space, this will be populated via a swapgs.
         write_msr(X86_MSR_IA32_KERNEL_GS_BASE, 0);
 
-        super::mp_ffi::x86_feature_early_init_percpu();
+        feature::early_init_percpu();
 
         registers::extended_register_init();
         registers::extended_register_enable_feature(

@@ -14,8 +14,6 @@
 
 #include <arch/mp.h>
 #include <arch/x86.h>
-#include <arch/x86/cpuid.h>
-#include <arch/x86/cpuid_test_data.h>
 #include <arch/x86/feature.h>
 #include <arch/x86/mp.h>
 #include <kernel/cpu.h>
@@ -31,31 +29,6 @@ extern "C" arch::AsmLabel interrupt_nmi_maybe_mds_buff_overwrite;
 extern "C" arch::AsmLabel syscall_maybe_mds_buff_overwrite;
 
 namespace {
-
-static bool test_x64_cpu_uarch_config_selection() {
-  BEGIN_TEST;
-
-  EXPECT_EQ(get_microarch_config(&cpu_id::kCpuIdCorei5_6260U)->x86_microarch,
-            X86_MICROARCH_INTEL_SKYLAKE);
-
-  // Intel Xeon E5-2690 V4 is Broadwell
-  EXPECT_EQ(get_microarch_config(&cpu_id::kCpuIdXeon2690v4)->x86_microarch,
-            X86_MICROARCH_INTEL_BROADWELL);
-
-  // Intel Celeron J3455 is Goldmont
-  EXPECT_EQ(get_microarch_config(&cpu_id::kCpuIdCeleronJ3455)->x86_microarch,
-            X86_MICROARCH_INTEL_GOLDMONT);
-
-  // AMD A4-9120C is Bulldozer
-  EXPECT_EQ(get_microarch_config(&cpu_id::kCpuIdAmdA49120C)->x86_microarch,
-            X86_MICROARCH_AMD_BULLDOZER);
-
-  // AMD Ryzen Threadripper 2970WX is Zen
-  EXPECT_EQ(get_microarch_config(&cpu_id::kCpuIdThreadRipper2970wx)->x86_microarch,
-            X86_MICROARCH_AMD_ZEN);
-
-  END_TEST;
-}
 
 static bool test_spectre_v2_mitigations() {
   BEGIN_TEST;
@@ -190,7 +163,6 @@ static bool test_convert_raw_tsc_timestamp_to_clock_monotonic() {
 }  // anonymous namespace
 
 UNITTEST_START_TESTCASE(x64_platform_tests)
-UNITTEST("test uarch_config is correctly selected", test_x64_cpu_uarch_config_selection)
 UNITTEST("test spectre v2 mitigation building blocks", test_spectre_v2_mitigations)
 UNITTEST("test mds mitigation building blocks", test_mds_taa_mitigation)
 UNITTEST("test gdt is mapped", test_gdt_mapping)

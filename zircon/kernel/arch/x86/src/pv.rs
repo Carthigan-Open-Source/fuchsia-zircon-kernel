@@ -10,7 +10,7 @@
 use super::feature::{
     X86_FEATURE_KVM_PV_CLOCK_STABLE, X86VendorList, x86_feature_test, x86_get_vendor,
 };
-use super::platform_access::{MsrAccess, RealMsrAccess};
+use super::platform_access::MsrAccess;
 use super::registers::{X86_MSR_KVM_PV_EOI_EN, X86_MSR_KVM_PV_EOI_EN_ENABLE};
 use crate::arch_rs as arch;
 use crate::vm::{page_state, physmap, pmm, vm};
@@ -436,12 +436,6 @@ pub extern "C" fn pv_ipi(mask_low: u64, mask_high: u64, start_id: u64, icr: u64)
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_pv_clock_init() -> zx_status_t {
     Status::result_into_raw(pv_clock_init())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pveoi_enable_real_msr() {
-    let mut msr_access = RealMsrAccess {};
-    PvEoi::get().enable(&mut msr_access);
 }
 
 #[unsafe(no_mangle)]

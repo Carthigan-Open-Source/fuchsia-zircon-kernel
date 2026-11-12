@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 mod amd;
-mod amd_ffi;
 pub mod apic;
 mod arch;
 mod arch_ffi;
@@ -22,8 +21,7 @@ pub mod feature;
 mod feature_ffi;
 pub mod handoff;
 mod handoff_ffi;
-pub mod hwp;
-mod hwp_ffi;
+mod hwp;
 #[path = "../hypervisor/mod.rs"]
 pub mod hypervisor;
 mod idle_states;
@@ -31,7 +29,6 @@ mod idle_states_ffi;
 mod idt;
 mod idt_ffi;
 mod intel;
-mod intel_ffi;
 pub mod interrupts;
 pub mod ioapic;
 mod ioport;

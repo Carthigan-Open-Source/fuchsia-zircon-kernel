@@ -189,7 +189,6 @@ source_set("x86") {
     "debugger.cc",
     "exceptions.S",
     "exceptions_c.cc",
-    "feature.cc",
     "gdt.S",
     "mmu.cc",
     "ops.S",
@@ -200,7 +199,6 @@ source_set("x86") {
   ]
   deps = [
     ":syscall",
-    "cpuid",
     "retpoline",
     "user-copy",
     "//sdk/lib/fit",
@@ -208,7 +206,6 @@ source_set("x86") {
     "//zircon/kernel/dev/iommu/stub",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/backtrace",
-    "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/counters",
@@ -222,11 +219,9 @@ source_set("x86") {
     "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/root_resource_filter",
-    "//zircon/kernel/lib/topology",
     "//zircon/kernel/object",
     "//zircon/kernel/phys/handoff",
     "//zircon/kernel/platform:headers",
-    "//zircon/kernel/platform/pc",
     "//zircon/system/ulib/pretty",
   ]
   public_deps = [ ":headers" ]
@@ -235,9 +230,6 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/x86/system_topology.h> has #include <arch/x86/cpuid.h>.
-    "//zircon/kernel/arch/x86/cpuid:headers",
-
     # <arch/x86/apic.h has #include <dev/interrupt.h>.
     # <arch/x86/apic.h> has #include <dev/interrupt.h>.
     "//zircon/kernel/dev/interrupt:headers",
@@ -370,18 +362,35 @@ kernel_bindgen_crate("x86-feature-bindings") {
   ]
   type_blocklist = [ "x86_idle_state.*" ]
   type_allowlist = [
-    "x86_model_info",
+    "cpuid_leaf",
+    "x86_cpuid_bit",
+    "x86_cpuid_leaf_num",
     "x86_microarch_config_t",
     "x86_microarch_list",
     "x86_vendor_list",
+  ]
+  var_allowlist = [
+    "MAX_SUPPORTED_CPUID.*",
+    "kX86HardenSls",
+    "kX86KernelJccWorkaround",
+    "kX86KernelRetpoline",
+    "kX86ZeroCallUsedRegs",
   ]
   rustified_enum = [
     "x86_microarch_list",
     "x86_vendor_list",
   ]
+  std_derives = [
+    "default",
+    "eq",
+    "partialeq",
+  ]
   layout_tests = true
   explicit_padding = false
-  expect_lints = [ "non_camel_case_types" ]
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
 }
 
 kernel_bindgen_crate("x86-registers-bindings") {
@@ -424,7 +433,6 @@ kernel_rust_mod("arch-x86-rs") {
   source_root = "src/mod.rs"
   sources = [
     "src/amd.rs",
-    "src/amd_ffi.rs",
     "src/apic.rs",
     "src/arch.rs",
     "src/arch_ffi.rs",
@@ -442,13 +450,11 @@ kernel_rust_mod("arch-x86-rs") {
     "src/handoff.rs",
     "src/handoff_ffi.rs",
     "src/hwp.rs",
-    "src/hwp_ffi.rs",
     "src/idle_states.rs",
     "src/idle_states_ffi.rs",
     "src/idt.rs",
     "src/idt_ffi.rs",
     "src/intel.rs",
-    "src/intel_ffi.rs",
     "src/interrupts.rs",
     "src/ioapic.rs",
     "src/ioport.rs",
@@ -506,6 +512,7 @@ kernel_rust_mod("arch-x86-rs") {
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/topology:topology_rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/bitmap/rust:bitmap",
     "//zircon/system/ulib/fbl/rust:fbl",
@@ -521,7 +528,6 @@ source_set("tests") {
   ]
   deps = [
     ":headers",
-    "cpuid:kernel-tests",
     "//zircon/kernel/lib/arch/testing",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/page",

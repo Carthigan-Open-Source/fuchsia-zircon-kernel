@@ -702,7 +702,7 @@ fn calibrate_tsc(has_pv_clock: bool) {
 }
 
 fn pc_init_timer(_level: init::LkInitLevel) {
-    let cpu_model: &X86ModelInfo = x86_get_model();
+    let cpu_model: X86ModelInfo = x86_get_model();
     // Declares the desired PIT frequency to be 1000, which gives us ~1ms granularity.
     // This may not be used if we chose to use a different platform reference timer.
     const DESIRED_PIT_FREQUENCY: u32 = 1000;

@@ -16,8 +16,7 @@ use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitFlags, LkInitL
 use kprint::kprintln;
 
 use super::arch_ffi::{
-    x86_cpu_feature_init, x86_cpu_feature_late_init_percpu, x86_feature_debug, x86_mmu_early_init,
-    x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
+    x86_mmu_early_init, x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
 };
 #[cfg(sanitize = "safestack")]
 use super::mp::ZX_TLS_UNSAFE_SP_OFFSET;
@@ -29,7 +28,7 @@ use super::registers::{
 };
 use super::vm::{is_kernel_address, is_valid_user_pc};
 use super::x86::{read_msr, write_msr, x86_cli, x86_get_cr0, x86_hlt};
-use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState};
+use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState, feature};
 use crate::kernel::mp;
 use crate::kernel::thread::{self, Thread};
 use crate::top::main::lk_secondary_cpu_entry;
@@ -56,12 +55,15 @@ pub unsafe fn early_init() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that this function is called once on CPU 0 during pre-VM boot.
+/// The caller must ensure that this function is called once at CPL 0 on CPU 0 during single-CPU
+/// pre-VM boot with interrupts disabled, after `post_handoff_bootstrap` and [`early_init`] have
+/// initialized `%gs.base` and early CPUID state and before any secondary CPUs start.
 #[inline]
 pub unsafe fn prevm_init() {
-    // SAFETY: Caller guarantees single-CPU pre-VM boot context on CPU 0.
+    // SAFETY: Caller guarantees CPL 0 single-CPU pre-VM boot context on CPU 0 with interrupts
+    // disabled and `%gs.base` and `early_init_percpu` initialized.
     unsafe {
-        x86_cpu_feature_init();
+        feature::cpu_feature_init();
         // Perform some MMU initialization that is dependent on having done the previous feature
         // init.
         x86_mmu_prevm_init();
@@ -77,7 +79,7 @@ pub unsafe fn prevm_init() {
 /// and after early feature, kernel address space, and VM initialization have completed.
 #[inline]
 pub unsafe fn init() {
-    let model = super::feature::x86_get_model();
+    let model = feature::x86_get_model();
     kprintln!(
         "Processor Model Info: type {:#x} family {:#x} model {:#x} stepping {:#x}",
         model.processor_type,
@@ -91,27 +93,32 @@ pub unsafe fn init() {
         model.display_model
     );
 
+    feature::feature_debug();
+
     // SAFETY: Caller guarantees single-CPU `arch_init` context on CPU 0 after early feature and
     // VM initialization.
     unsafe {
-        x86_feature_debug();
         x86_mmu_init();
         super::descriptor::gdt_setup();
         super::idt::idt_setup_readonly();
     }
 }
 
-/// Late per-CPU architecture initialization on the boot CPU (`arch_late_init_percpu`).
+/// Late per-CPU architecture initialization (`arch_late_init_percpu`).
 ///
 /// # Safety
 ///
-/// The caller must ensure that this function is called on CPU 0 during late arch initialization
-/// after topology and platform initialization have completed.
+/// The caller must ensure that this function is called at CPL 0 on the target online CPU (once on
+/// CPU 0 during boot, and once per bringup on secondary CPUs) with `%gs.base` initialized and
+/// thread migration prevented, after [`prevm_init`], topology initialization, and
+/// [`super::pv::PvEoi::init_all`] have completed.
 #[inline]
 pub unsafe fn late_init_percpu() {
-    // Call per-CPU init function for the boot CPU.
-    // SAFETY: Caller guarantees late arch initialization context on CPU 0.
-    unsafe { x86_cpu_feature_late_init_percpu() };
+    // Call per-CPU init function for the current CPU.
+    // SAFETY: The caller guarantees CPL 0 on the target online CPU with `%gs.base` initialized and
+    // thread migration prevented after `prevm_init`, topology initialization, and `PvEoi::init_all`
+    // have completed.
+    unsafe { feature::cpu_feature_late_init_percpu() };
 }
 
 /// Prepares `out` and `%fs.base` for entering user space with `state` (`arch_prepare_uspace`).
@@ -360,10 +367,9 @@ pub mod console {
     use zx_types::ZX_OK;
 
     use crate::arch_rs::InterruptDisableGuard;
-    use crate::arch_rs::x86::Iframe;
     use crate::arch_rs::x86::arch_ffi::console::x86_request_context;
-    use crate::arch_rs::x86::arch_ffi::x86_feature_debug;
     use crate::arch_rs::x86::msr::{read_msr_safe_on_cpu, write_msr_safe_on_cpu};
+    use crate::arch_rs::x86::{Iframe, feature};
     use crate::backtrace::Backtrace;
     use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
     use crate::kernel::mp;
@@ -380,13 +386,6 @@ pub mod console {
                 &mut debug::dprintf::KernelConsoleWriter,
             )
         };
-    }
-
-    /// Prints x86 CPU feature and vulnerability information to the kernel console.
-    fn feature_debug() {
-        // SAFETY: Reads CPUID/feature state initialized during early boot with no caller
-        // preconditions.
-        unsafe { x86_feature_debug() };
     }
 
     /// Context for a CPU, representing its state at a given point in time.
@@ -478,7 +477,7 @@ pub mod console {
             }
 
             if argv[1].as_str() == "features" {
-                feature_debug();
+                feature::feature_debug();
             } else if argv[1].as_str() == "rdmsr" {
                 if argv.len() != 4 {
                     break 'usage;
