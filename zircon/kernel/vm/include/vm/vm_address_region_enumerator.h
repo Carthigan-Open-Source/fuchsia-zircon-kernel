@@ -103,7 +103,7 @@ class VmAddressRegionEnumerator {
           // originally provided VmAddressRegion, but allowing for the fact that we use a
           // const_iterator for traversal. This is safe since we have a non-const references to the
           // tree, and we are allowed to manipulate the underlying objects, however since we do not
-          // hold the region_lock_ we cannot manipulate the subregion_ tree itself, hence we have to
+          // hold the region lock we cannot manipulate the subregion_ tree itself, hence we have to
           // use const_iterator.
           ret = NextResult{const_cast<maybe_const<VmMapping*>>(mapping), depth_};
         }

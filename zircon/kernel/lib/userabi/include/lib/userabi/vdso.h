@@ -38,7 +38,7 @@ class VDso {
     return rust_vdso_valid_code_mapping(vmo_offset, size);
   }
 
-  // Given VmAspace::vdso_code_mapping_, return the vDSO base address.
+  // Given the VmAspace's vDSO code mapping, return the vDSO base address.
   static uintptr_t base_address(const fbl::RefPtr<VmMapping>& code_mapping)
       TA_REQ(code_mapping->lock()) {
     DEBUG_ASSERT(code_mapping);

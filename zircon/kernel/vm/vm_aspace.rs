@@ -5,7 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ArchMmuFlags, ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
+    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags, ArchMmuFlags,
+    ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
 };
 use super::attribution::FractionalBytes;
 use super::name::name_to_c_buf;
@@ -16,15 +17,20 @@ use crate::crypto::Prng;
 use crate::kernel::thread::ThreadPtr;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
-use core::ffi::{CStr, c_void};
+use core::ffi::{CStr, c_char, c_void};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
-use core::ptr::NonNull;
-use fbl::RefPtr;
-use ksync::{KMutex, LockClass, LockToken};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicI64, Ordering};
+use fbl::{Canary, RefPtr};
+use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
+use pin_init::{PinInit, pin_init};
 use vm_aspace_bindings as bindings;
+use vm_constants_rs as constants;
 use zr::Opaque;
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 /// For region creation routines
 pub mod vmm_flag {
@@ -71,31 +77,52 @@ zr::static_assert!(ShareOpt::None as u32 == bindings::VmAspace_ShareOpt::None.0 
 zr::static_assert!(ShareOpt::Restricted as u32 == bindings::VmAspace_ShareOpt::Restricted.0 as u32);
 zr::static_assert!(ShareOpt::Shared as u32 == bindings::VmAspace_ShareOpt::Shared.0 as u32);
 
-/// Primary lock that is used by all objects (VMARs and mappings) in the aspace hierarchy, and
-/// serializes most modifications. Holding this lock is not sufficient to perform allocations or
-/// deallocations (i.e. access the `subregions` field in VMARs and transition objects to/from
-/// `Alive`). For this the `region_lock` must also be held.
 #[derive(Debug, Copy, Clone)]
 pub struct VmAspaceLockClass;
 
+ksync::declare_interned_string!(VM_ASPACE_LOCK_STRING_REG, "VmAspace::lock");
+
+// SAFETY: The linker script defines the `rust_lock_classes` section for
+// `LockClassRegistration` entries.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static VM_ASPACE_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        VM_ASPACE_LOCK_STRING_REG,
+        <VmAspaceLockClass as LockClass>::FLAGS,
+    );
+
 impl LockClass for VmAspaceLockClass {
-    const ID: *mut c_void = core::ptr::null_mut();
+    const ID: *mut c_void = VM_ASPACE_LOCK_REGISTRATION.get();
     const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
-/// Conceptually the `region_lock` represents the authority to manipulate the portions of the
-/// address space that are allocated. This is implemented by requiring both `lock` and
-/// `region_lock` to be held in order to modify the `subregions` list, or transition a
-/// vmar/mapping to/from the `Alive` state. As a consequence, holding either `lock` OR
-/// `region_lock` is sufficient to know that any presently `Alive` objects cannot change state,
-/// and that the `subregions` can be safely iterated.
-/// Where both must be held, the `region_lock` is to be acquired before `lock`.
 #[derive(Debug, Copy, Clone)]
 pub struct VmAspaceRegionLockClass;
 
+ksync::declare_interned_string!(VM_ASPACE_REGION_LOCK_STRING_REG, "VmAspace::region_lock");
+
+// SAFETY: The linker script defines the `rust_lock_classes` section for
+// `LockClassRegistration` entries.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static VM_ASPACE_REGION_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        VM_ASPACE_REGION_LOCK_STRING_REG,
+        <VmAspaceRegionLockClass as LockClass>::FLAGS,
+    );
+
 impl LockClass for VmAspaceRegionLockClass {
-    const ID: *mut c_void = core::ptr::null_mut();
+    const ID: *mut c_void = VM_ASPACE_REGION_LOCK_REGISTRATION.get();
     const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
+}
+
+#[derive(Debug, Copy, Clone)]
+struct AspaceListLockClass;
+
+impl LockClass for AspaceListLockClass {
+    const ID: *mut c_void = ptr::null_mut();
+    const FLAGS: ksync::LockFlags = ksync::LOCK_FLAGS_NONE;
 }
 
 pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
@@ -156,6 +183,170 @@ zr::static_assert!(
         == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, scaled_shared_bytes)
 );
 
+/// The magic of a `VmAspace`.
+type VmAspaceCanary = Canary<{ fbl::magic(b"VMAS") }>;
+
+::zr::static_assert_size_and_align!(
+    VmAspaceCanary,
+    constants::kVmAspaceCanarySize,
+    constants::kVmAspaceCanaryAlign,
+);
+
+#[ksync::guarded]
+#[repr(C)]
+struct VmAspaceState {
+    /// Primary lock that is used by all objects (VMARs and mappings) in the aspace hierarchy, and
+    /// serializes most modifications. Holding this lock is not sufficient to perform allocations or
+    /// deallocations (i.e. access the `subregions` field in VMARs and transition objects to/from
+    /// `Alive`). For this the `region_lock` must also be held.
+    #[mutex(VmAspaceLockClass)]
+    lock: KMutex<TrackedCriticalMutex>,
+
+    /// Keep a cache of the `VmMapping` of the last page fault that occurred. On a page fault this
+    /// can be checked to see if it matches more quickly than walking the full vmar tree. Mappings
+    /// that are stored here must be in the `Alive` state, implying that they are in the VMAR tree.
+    /// It is then the responsibility of the `VmMapping` to remove itself from here should it
+    /// transition out of `Alive`, and remove itself from the VMAR tree. A raw pointer is stored
+    /// here since the `VmMapping` must be alive and in tree anyway and if it were a `RefPtr` we
+    /// would not be able to handle being the one to drop the last ref and perform destruction.
+    #[guarded_by(lock)]
+    last_fault: *mut VmMapping,
+
+    name: [u8; ZX_MAX_NAME_LEN],
+
+    type_: Type,
+
+    #[guarded_by(lock)]
+    aspace_destroyed: bool,
+
+    /// The number of page table reclamations attempted since last active. This is used since we
+    /// need to perform pt reclamation twice in a row (once to clear accessed bits, another time to
+    /// reclaim page tables) before the aspace is at a fixed point and we can actually stop
+    /// performing the harvests. Is only ever updated to a maximum value of 2.
+    pt_harvest_since_active: KCell<u8, AspaceListLockClass>,
+
+    aslr_config: bindings::VmAspace_AslrConfig,
+
+    base: usize,
+
+    size: usize,
+
+    /// The high priority count is used to determine whether this aspace should perform page table
+    /// reclamation, with any non-zero count completely disabling reclamation. This is an atomic so
+    /// that it can be safely read outside the lock, however writes should occur inside the lock.
+    high_priority_count: AtomicI64,
+
+    /// root of virtual address space
+    /// Access to this reference is guarded by `lock`.
+    ///
+    /// Not dropped with the state: `~VmAspace` releases it with `reset()` before
+    /// `rust_vm_aspace_destruct`.
+    #[guarded_by(lock)]
+    root_vmar: ManuallyDrop<Option<RefPtr<VmAddressRegion>>>,
+
+    /// Conceptually the `region_lock` represents the authority to manipulate the portions of the
+    /// address space that are allocated. This is implemented by requiring both `lock` and
+    /// `region_lock` to be held in order to modify the `subregions` list, or transition a
+    /// vmar/mapping to/from the `Alive` state. As a consequence, holding either `lock` OR
+    /// `region_lock` is sufficient to know that any presently `Alive` objects cannot change state,
+    /// and that the `subregions` can be safely iterated.
+    /// Where both must be held, the `region_lock` is to be acquired before `lock`.
+    #[mutex(VmAspaceRegionLockClass)]
+    region_lock: KMutex<TrackedCriticalMutex>,
+
+    /// PRNG used by VMARs for address choices. The PRNG is thread safe and does not need to be
+    /// guarded by the lock.
+    #[pin]
+    aslr_prng: Prng,
+
+    /// Architecturally specific part of the aspace. This is internally locked and does not need to
+    /// be guarded by `lock`.
+    #[pin]
+    arch_aspace: ArchVmAspace,
+
+    /// Not dropped with the state: `~VmAspace` releases it with `reset()` before
+    /// `rust_vm_aspace_destruct`.
+    #[guarded_by(lock)]
+    vdso_code_mapping: ManuallyDrop<Option<RefPtr<VmMapping>>>,
+}
+
+::zr::static_assert_size_and_align!(
+    VmAspaceState,
+    bindings::kVmAspaceStateSize,
+    bindings::kVmAspaceStateAlign,
+);
+zr::static_assert!(size_of::<VmAspaceMutex>() == bindings::kVmAspaceStateLockSize);
+zr::static_assert!(align_of::<VmAspaceMutex>() == bindings::kVmAspaceStateLockAlign);
+zr::static_assert!(size_of::<VmAspaceRegionMutex>() == bindings::kVmAspaceStateLockSize);
+zr::static_assert!(align_of::<VmAspaceRegionMutex>() == bindings::kVmAspaceStateLockAlign);
+zr::static_assert!(offset_of!(VmAspaceState, lock) == bindings::kVmAspaceStateLockOffset);
+zr::static_assert!(
+    offset_of!(VmAspaceState, region_lock) == bindings::kVmAspaceStateRegionLockOffset
+);
+zr::static_assert!(offset_of!(VmAspaceState, aslr_prng) == bindings::kVmAspaceStateAslrPrngOffset);
+zr::static_assert!(
+    offset_of!(VmAspaceState, arch_aspace) == bindings::kVmAspaceStateArchAspaceOffset
+);
+zr::static_assert!(
+    offset_of!(VmAspaceState, vdso_code_mapping) == bindings::kVmAspaceStateRustTailOffset
+);
+
+zr::static_assert!(
+    size_of::<KCell<[u8; ZX_MAX_NAME_LEN], VmAspaceLockClass>>()
+        == size_of::<[u8; ZX_MAX_NAME_LEN]>()
+);
+
+zr::static_assert!(size_of::<Option<RefPtr<VmMapping>>>() == size_of::<*const VmMapping>());
+zr::static_assert!(align_of::<Option<RefPtr<VmMapping>>>() == align_of::<*const VmMapping>());
+
+zr::static_assert!(
+    size_of::<Option<RefPtr<VmAddressRegion>>>() == size_of::<*const VmAddressRegion>()
+);
+zr::static_assert!(
+    align_of::<Option<RefPtr<VmAddressRegion>>>() == align_of::<*const VmAddressRegion>()
+);
+
+impl VmAspaceState {
+    /// # Safety
+    ///
+    /// `base`, `size` and `arch_flags` define a valid address space configuration, and the
+    /// `ArchVmAspace` lifecycle is upheld (`init*` before use, `destroy` before drop).
+    unsafe fn new(
+        base: usize,
+        size: usize,
+        type_: Type,
+        aslr_config: bindings::VmAspace_AslrConfig,
+        name: Option<&[u8]>,
+        arch_flags: ArchAspaceFlags,
+    ) -> impl PinInit<Self> {
+        pin_init!(Self {
+            aslr_prng <- Prng::new(&[]),
+            // SAFETY: `base`, `size` and `arch_flags` define a valid address space configuration,
+            // and the `ArchVmAspace` lifecycle is upheld.
+            arch_aspace <- unsafe { ArchVmAspace::new(base, size, arch_flags) },
+            lock <- KMutex::init(),
+            region_lock <- KMutex::init(),
+            base,
+            size,
+            type_,
+            name: {
+                let name = name.unwrap_or(b"unnamed");
+                let len = name.len().min(ZX_MAX_NAME_LEN - 1);
+                let mut buf = [0; ZX_MAX_NAME_LEN];
+                buf[..len].copy_from_slice(&name[..len]);
+                buf
+            },
+            aspace_destroyed: KCell::new(false),
+            pt_harvest_since_active: KCell::new(0),
+            aslr_config,
+            high_priority_count: AtomicI64::new(0),
+            last_fault: KCell::new(ptr::null_mut()),
+            root_vmar: KCell::new(ManuallyDrop::new(None)),
+            vdso_code_mapping: KCell::new(ManuallyDrop::new(None)),
+        })
+    }
+}
+
 #[repr(transparent)]
 pub struct VmAspace {
     raw: Opaque<bindings::VmAspace>,
@@ -212,6 +403,20 @@ impl VmAspace {
         self.raw.get()
     }
 
+    #[inline]
+    fn state(&self) -> &VmAspaceState {
+        // SAFETY: `self` points to a live `VmAspace`, whose state is initialized and not mutably
+        // borrowed.
+        unsafe { &*bindings::cpp_vm_aspace_state(self.as_ffi_ptr()).cast() }
+    }
+
+    #[inline]
+    fn canary(&self) -> &VmAspaceCanary {
+        // SAFETY: `self` points to a live `VmAspace`, whose canary is initialized and not mutably
+        // borrowed.
+        unsafe { &*bindings::cpp_vm_aspace_canary(self.as_ffi_ptr()).cast() }
+    }
+
     /// # Safety
     ///
     /// `raw` must be null or a valid pointer to a `VmAspace` exported from C++ via
@@ -223,15 +428,11 @@ impl VmAspace {
     }
 
     pub fn lock(&self) -> &VmAspaceMutex {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { &*bindings::cpp_vm_aspace_lock(self.as_ffi_ptr()).cast::<VmAspaceMutex>() }
+        &self.state().lock
     }
 
     pub fn region_lock(&self) -> &VmAspaceRegionMutex {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe {
-            &*bindings::cpp_vm_aspace_region_lock(self.as_ffi_ptr()).cast::<VmAspaceRegionMutex>()
-        }
+        &self.state().region_lock
     }
 
     /// Creates an address space of the type specified in `type_` with name `name`.
@@ -325,42 +526,31 @@ impl VmAspace {
         Status::ok(unsafe { bindings::cpp_vm_aspace_destroy(self.as_ffi_ptr()) })
     }
 
-    /// Renames this address space.
-    pub fn rename(&self, name: &[u8]) {
-        let name_buf = name_to_c_buf(name);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace` and `name_buf` is a
-        // NUL-terminated C string.
-        unsafe { bindings::cpp_vm_aspace_rename(self.as_ffi_ptr(), name_buf.as_ptr().cast()) }
-    }
-
     pub fn base(&self) -> usize {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_base(self.as_ffi_ptr()) }
+        self.state().base
     }
 
     pub fn size(&self) -> usize {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_size(self.as_ffi_ptr()) }
+        self.state().size
     }
 
-    /// # Safety
-    ///
-    /// The caller must ensure no concurrent `rename` occurs for the duration of use.
-    pub unsafe fn name_ptr(&self) -> &CStr {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { CStr::from_ptr(bindings::cpp_vm_aspace_name(self.as_ffi_ptr())) }
+    pub fn name_ptr(&self) -> &CStr {
+        // SAFETY: `name` holds a NUL within its bounds.
+        unsafe { CStr::from_ptr(self.name_raw()) }
+    }
+
+    fn name_raw(&self) -> *const c_char {
+        self.state().name.as_ptr().cast()
     }
 
     /// Returns a reference to the architecturally specific part of the address space
-    /// (`ArchVmAspace`). This is internally locked and does not need to be guarded by `lock_`.
+    /// (`ArchVmAspace`). This is internally locked and does not need to be guarded by the lock.
     pub fn arch_aspace(&self) -> &ArchVmAspace {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { &*bindings::cpp_vm_aspace_arch_aspace(self.as_ffi_ptr()).cast() }
+        &self.state().arch_aspace
     }
 
     pub fn is_user(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_is_user(self.as_ffi_ptr()) }
+        self.state().type_ == Type::User
     }
 
     /// Returns whether this aspace is a guest physical address space.
@@ -368,50 +558,44 @@ impl VmAspace {
     /// TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
     #[inline]
     pub(super) fn is_guest_physical(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_is_guest_physical(self.as_ffi_ptr()) }
+        self.state().type_ == Type::GuestPhysical
     }
 
     #[inline]
     pub(super) fn can_enlarge_arch_unmap(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_can_enlarge_arch_unmap(self.as_ffi_ptr()) }
+        self.is_user() || self.is_guest_physical()
     }
 
     /// Encodes the idea that we can always unmap from user aspaces.
     pub(super) fn enlarge_arch_unmap(&self) -> ArchUnmapOptions {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_enlarge_arch_unmap(self.as_ffi_ptr()) }
+        if self.can_enlarge_arch_unmap() {
+            ARCH_UNMAP_OPTION_ENLARGE
+        } else {
+            ARCH_UNMAP_OPTION_NONE
+        }
     }
 
-    /// Keep a cache of the `VmMapping` of the last page fault that occurred. On a page fault this
-    /// can be checked to see if it matches more quickly than walking the full vmar tree. Mappings
-    /// that are stored here must be in the `Alive` state, implying that they are in the VMAR tree.
-    /// It is then the responsibility of the `VmMapping` to remove itself from here should it
-    /// transition out of `Alive`, and remove itself from the VMAR tree. A raw pointer is stored
-    /// here since the `VmMapping` must be alive and in tree anyway and if it were a `RefPtr` we
-    /// would not be able to handle being the one to drop the last ref and perform destruction.
     pub(super) fn last_fault_locked(
         &self,
-        _token: &LockToken<'_, VmAspaceLockClass>,
+        token: &LockToken<'_, VmAspaceLockClass>,
     ) -> *const VmMapping {
-        // SAFETY: The aspace lock is held, proven by `_token`.
-        unsafe { bindings::cpp_vm_aspace_last_fault_locked(self.as_ffi_ptr()).cast() }
+        // SAFETY: The aspace lock is held.
+        *unsafe { self.state().last_fault.get(token) }
     }
 
-    pub(super) fn clear_last_fault_locked(&self, _token: &mut LockToken<'_, VmAspaceLockClass>) {
-        // SAFETY: The aspace lock is held, proven by `_token`.
-        unsafe {
-            bindings::cpp_vm_aspace_clear_last_fault_locked(self.as_ffi_ptr());
-        }
+    pub(super) fn clear_last_fault_locked(&self, token: &mut LockToken<'_, VmAspaceLockClass>) {
+        // SAFETY: The aspace lock is held.
+        *unsafe { self.state().last_fault.get_mut(token) } = ptr::null_mut();
     }
 
     pub(super) fn vdso_code_mapping_locked(
         &self,
-        _token: &LockToken<'_, VmAspaceLockClass>,
+        token: &LockToken<'_, VmAspaceLockClass>,
     ) -> *const VmMapping {
-        // SAFETY: The aspace lock is held, proven by `_token`.
-        unsafe { bindings::cpp_vm_aspace_vdso_code_mapping_locked(self.as_ffi_ptr()).cast() }
+        // SAFETY: The aspace lock is held.
+        unsafe { self.state().vdso_code_mapping.get(token) }
+            .as_ref()
+            .map_or(ptr::null(), RefPtr::as_ptr)
     }
 
     /// Helper function to test for collision with `vdso_code_mapping`.
@@ -438,29 +622,27 @@ impl VmAspace {
     }
 
     pub fn is_aslr_enabled(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_is_aslr_enabled(self.as_ffi_ptr()) }
+        self.state().aslr_config.enabled
     }
 
     /// Expose the PRNG for ASLR to `VmAddressRegion`.
     #[inline]
     pub(crate) fn aslr_prng(&self) -> &Prng {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, and the returned PRNG is
-        // thread-safe and live for the lifetime of `self`.
-        unsafe { Prng::from_raw_ref(bindings::cpp_vm_aspace_aslr_prng(self.as_ffi_ptr())) }
+        debug_assert!(self.is_aslr_enabled());
+        &self.state().aslr_prng
     }
 
     /// Providing entropy bits for ASLR.
     #[inline]
     pub(crate) fn aslr_entropy_bits(&self, compact: bool) -> u8 {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_aslr_entropy_bits(self.as_ffi_ptr(), compact) }
+        let aslr_config = &self.state().aslr_config;
+        if compact { aslr_config.compact_entropy_bits } else { aslr_config.entropy_bits }
     }
 
     /// Returns true if this address space has been destroyed.
     pub fn is_destroyed(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_is_destroyed(self.as_ffi_ptr()) }
+        ksync::lock!(let guard = self.state().lock_lock());
+        *guard.aspace_destroyed()
     }
 
     /// Returns the singleton kernel address space.
@@ -471,19 +653,17 @@ impl VmAspace {
 
     /// Returns the root address region (`RootVmar`) for this address space.
     pub fn root_vmar(&self) -> Option<RefPtr<VmAddressRegion>> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { RefPtr::try_from_raw(bindings::cpp_vm_aspace_root_vmar(self.as_ffi_ptr()).cast()) }
+        ksync::lock!(let guard = self.lock().lock());
+        self.root_vmar_locked(guard.token())
     }
 
     /// Returns the root address region (`RootVmarLocked`) while holding the aspace lock.
     pub fn root_vmar_locked(
         &self,
-        _token: &LockToken<'_, VmAspaceLockClass>,
+        token: &LockToken<'_, VmAspaceLockClass>,
     ) -> Option<RefPtr<VmAddressRegion>> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace` and the aspace lock is held.
-        unsafe {
-            RefPtr::try_from_raw(bindings::cpp_vm_aspace_root_vmar_locked(self.as_ffi_ptr()).cast())
-        }
+        // SAFETY: The aspace lock is held.
+        unsafe { self.state().root_vmar.get(token) }.as_deref().map(RefPtr::from_ref)
     }
 
     /// Sets the per-thread address space pointer to this address space.
@@ -729,8 +909,9 @@ impl VmAspace {
 
     /// Returns whether this address space is currently set to be a high memory priority.
     pub fn is_high_memory_priority(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_is_high_memory_priority(self.as_ffi_ptr()) }
+        let val = self.state().high_priority_count.load(Ordering::Relaxed);
+        debug_assert!(val >= 0);
+        val != 0
     }
 
     /// Increments or decrements the priority count of this aspace. The high priority count is used
@@ -773,4 +954,210 @@ pub unsafe extern "C" fn rust_vm_address_region_kernel_root_init(
     let Ok(()) = unsafe { Pin::static_ref(&KERNEL_ROOT_VMAR).init_pin(init) };
     // SAFETY: `KERNEL_ROOT_VMAR` is initialized.
     unsafe { KERNEL_ROOT_VMAR.get_unchecked() }
+}
+
+/// # Safety
+///
+/// `canary_storage` and `storage` are uninitialized. `storage` is not moved, reused or deallocated
+/// until it is dropped by `rust_vm_aspace_destruct`. `base`, `size` and `arch_flags` define a valid
+/// address space configuration, and the `ArchVmAspace` lifecycle is upheld. `name` is null or
+/// points to a NUL-terminated string that is not modified during the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_state_init(
+    canary_storage: &mut MaybeUninit<VmAspaceCanary>,
+    storage: &mut MaybeUninit<VmAspaceState>,
+    base: usize,
+    size: usize,
+    type_: Type,
+    aslr_config: &bindings::VmAspace_AslrConfig,
+    name: *const c_char,
+    arch_flags: ArchAspaceFlags,
+) {
+    canary_storage.write(VmAspaceCanary::new());
+    // SAFETY: `name` is non-null and points to a NUL-terminated string that is not modified during
+    // the call.
+    let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes());
+    // SAFETY: `base`, `size` and `arch_flags` define a valid address space configuration, and the
+    // `ArchVmAspace` lifecycle is upheld.
+    let init = unsafe { VmAspaceState::new(base, size, type_, *aslr_config, name, arch_flags) };
+    // SAFETY: `storage` is valid for writes of a `VmAspaceState` and is not moved, reused or
+    // deallocated until it is dropped.
+    let Ok(()) = unsafe { init.__pinned_init(storage.as_mut_ptr()) };
+}
+
+/// # Safety
+///
+/// `canary_storage` and `storage` are initialized and are not used afterwards.
+/// `ArchVmAspace::destroy` has been called if any `ArchVmAspace::init*` was.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_destruct(
+    canary_storage: &mut MaybeUninit<VmAspaceCanary>,
+    storage: &mut MaybeUninit<VmAspaceState>,
+) {
+    // SAFETY: `storage` is initialized and valid for drop.
+    unsafe { storage.assume_init_drop() }
+    // SAFETY: `canary_storage` is initialized and valid for drop.
+    unsafe { canary_storage.assume_init_drop() }
+}
+
+/// # Safety
+///
+/// `state` points to an initialized `VmAspaceState`, and its `aspace_destroyed` is not written
+/// during the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_state_aspace_destroyed(state: *mut VmAspaceState) -> bool {
+    // SAFETY: `state` points to an initialized `VmAspaceState`.
+    let aspace_destroyed = unsafe { &raw const (*state).aspace_destroyed };
+    // SAFETY: `aspace_destroyed` is valid for reads and not written during the call.
+    unsafe { *aspace_destroyed.cast::<bool>() }
+}
+
+/// # Safety
+///
+/// `state` points to an initialized `VmAspaceState`, and no other reference to its `root_vmar`
+/// exists while the returned pointer is used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_state_root_vmar(
+    state: *mut VmAspaceState,
+) -> *mut ManuallyDrop<Option<RefPtr<VmAddressRegion>>> {
+    // SAFETY: `state` points to an initialized `VmAspaceState`.
+    let root_vmar = unsafe { &raw mut (*state).root_vmar };
+    root_vmar.cast()
+}
+
+/// # Safety
+///
+/// `state` points to an initialized `VmAspaceState`, and no other reference to its
+/// `vdso_code_mapping` exists while the returned pointer is used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_state_vdso_code_mapping(
+    state: *mut VmAspaceState,
+) -> *mut ManuallyDrop<Option<RefPtr<VmMapping>>> {
+    // SAFETY: `state` points to an initialized `VmAspaceState`.
+    let vdso_code_mapping = unsafe { &raw mut (*state).vdso_code_mapping };
+    vdso_code_mapping.cast()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_base(this: &VmAspace) -> usize {
+    this.base()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_size(this: &VmAspace) -> usize {
+    this.size()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_name(this: &VmAspace) -> *const c_char {
+    this.name_raw()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_is_user(this: &VmAspace) -> bool {
+    this.is_user()
+}
+
+/// # Safety
+///
+/// The aspace lock is held by the calling thread during the call and while the returned pointer is
+/// used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_last_fault_ptr_locked(this: &VmAspace) -> *mut *mut VmMapping {
+    // SAFETY: The aspace lock is held by the calling thread.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    unsafe { this.state().last_fault.as_mut_ptr(&mut token) }
+}
+
+/// # Safety
+///
+/// The aspace lock is held by the calling thread during the call and while the returned pointer is
+/// used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_vdso_code_mapping_ptr_locked(
+    this: &VmAspace,
+) -> *mut ManuallyDrop<Option<RefPtr<VmMapping>>> {
+    // SAFETY: The aspace lock is held by the calling thread.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    unsafe { this.state().vdso_code_mapping.as_mut_ptr(&mut token) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_is_guest_physical(this: &VmAspace) -> bool {
+    this.is_guest_physical()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_assert_canary(this: &VmAspace) {
+    this.canary().assert();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_type(this: &VmAspace) -> Type {
+    this.state().type_
+}
+
+/// # Safety
+///
+/// The aspace lock is held by the calling thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_aspace_destroyed_locked(this: &VmAspace) -> bool {
+    // SAFETY: The aspace lock is held by the calling thread.
+    let token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    *unsafe { this.state().aspace_destroyed.get(&token) }
+}
+
+/// # Safety
+///
+/// The aspace lock is held by the calling thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_set_aspace_destroyed_locked(this: &VmAspace) {
+    // SAFETY: The aspace lock is held by the calling thread.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    *unsafe { this.state().aspace_destroyed.get_mut(&mut token) } = true;
+}
+
+/// # Safety
+///
+/// `AspaceListLock` is held by the calling thread during the call and while the returned pointer
+/// is used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_pt_harvest_since_active_locked(this: &VmAspace) -> *mut u8 {
+    // SAFETY: `AspaceListLock` is held by the calling thread.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: `AspaceListLock` is held.
+    unsafe { this.state().pt_harvest_since_active.as_mut_ptr(&mut token) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_aslr_seed(this: &VmAspace) -> *const u8 {
+    this.state().aslr_config.seed.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_is_high_memory_priority(this: &VmAspace) -> bool {
+    this.is_high_memory_priority()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_high_priority_count_fetch_add(this: &VmAspace, delta: i64) -> i64 {
+    this.state().high_priority_count.fetch_add(delta, Ordering::SeqCst)
+}
+
+/// # Safety
+///
+/// The aspace lock is held by the calling thread during the call and while the returned pointer is
+/// used.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_root_vmar_ptr_locked(
+    this: &VmAspace,
+) -> *mut ManuallyDrop<Option<RefPtr<VmAddressRegion>>> {
+    // SAFETY: The aspace lock is held by the calling thread.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The aspace lock is held.
+    unsafe { this.state().root_vmar.as_mut_ptr(&mut token) }
 }

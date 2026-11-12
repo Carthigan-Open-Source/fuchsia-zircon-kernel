@@ -19,36 +19,20 @@
 extern "C" {
 
 fbl::RefCounted<VmAspace>* cpp_vm_aspace_get_ref_counted(VmAspace* aspace);
+void* cpp_vm_aspace_state(VmAspace* aspace);
+void* cpp_vm_aspace_canary(VmAspace* aspace);
 VmAspace* cpp_vm_aspace_create(VmAspace::Type type, const char* name);
 VmAspace* cpp_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Type type,
                                          const char* name, VmAspace::ShareOpt share_opt);
 VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted, const char* name);
 VmAspace* cpp_vm_aspace_kernel_aspace();
 void cpp_vm_aspace_kernel_aspace_init_pre_heap();
-VmAddressRegion* cpp_vm_aspace_root_vmar(VmAspace* aspace);
-VmAddressRegion* cpp_vm_aspace_root_vmar_locked(VmAspace* aspace);
-vaddr_t cpp_vm_aspace_base(VmAspace* aspace);
-size_t cpp_vm_aspace_size(VmAspace* aspace);
-const char* cpp_vm_aspace_name(VmAspace* aspace);
-bool cpp_vm_aspace_is_user(VmAspace* aspace);
-bool cpp_vm_aspace_is_guest_physical(const VmAspace* aspace);
-bool cpp_vm_aspace_can_enlarge_arch_unmap(const VmAspace* aspace);
-uint8_t cpp_vm_aspace_enlarge_arch_unmap(const VmAspace* aspace);
-const VmMapping* cpp_vm_aspace_last_fault_locked(const VmAspace* aspace);
-void cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace);
-const VmMapping* cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace);
-bool cpp_vm_aspace_is_aslr_enabled(VmAspace* aspace);
-crypto::Prng* cpp_vm_aspace_aslr_prng(VmAspace* aspace);
-uint8_t cpp_vm_aspace_aslr_entropy_bits(const VmAspace* aspace, bool compact);
-bool cpp_vm_aspace_is_destroyed(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
-void cpp_vm_aspace_rename(VmAspace* aspace, const char* name);
 void cpp_vm_aspace_dump(VmAspace* aspace, bool verbose);
 void cpp_vm_aspace_attach_to_thread(VmAspace* aspace, Thread* thread);
 uintptr_t cpp_vm_aspace_vdso_base_address(VmAspace* aspace);
 uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace, VmAspace::vm_usage_t* usage);
-bool cpp_vm_aspace_is_high_memory_priority(VmAspace* aspace);
 zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
 zx_status_t cpp_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);
 zx_status_t cpp_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
@@ -70,10 +54,7 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_map_object_internal(
     uint8_t align_pow2, uint32_t vmm_flags, arch_mmu_flags_t arch_mmu_flags);
 zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_t va);
 void cpp_vm_aspace_free(VmAspace* aspace);
-ArchVmAspace* cpp_vm_aspace_arch_aspace(VmAspace* aspace);
 VmMapping* cpp_vm_aspace_find_mapping(VmAspace* aspace, zx_vaddr_t vaddr);
-void* cpp_vm_aspace_lock(const VmAspace* aspace);
-void* cpp_vm_aspace_region_lock(const VmAspace* aspace);
 void cpp_vm_aspace_change_high_priority_count_locked(VmAspace* aspace, int64_t delta);
 }
 

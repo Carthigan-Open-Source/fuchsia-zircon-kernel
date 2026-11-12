@@ -225,10 +225,10 @@ zx_status_t VmAddressRegion::CreateSubVmarInner(size_t offset, size_t size, uint
     if (is_vdso_code) {
       // For an executable mapping of the vDSO, allow only one per process
       // and only for the valid range of the image.
-      if (aspace()->vdso_code_mapping_ || !VDso::valid_code_mapping(vmo_offset, size)) {
+      if (aspace()->vdso_code_mapping_locked() || !VDso::valid_code_mapping(vmo_offset, size)) {
         return ZX_ERR_ACCESS_DENIED;
       }
-      aspace()->vdso_code_mapping_ = fbl::RefPtr<VmMapping>::Downcast(vmar);
+      aspace()->vdso_code_mapping_locked() = fbl::RefPtr<VmMapping>::Downcast(vmar);
     }
 
     // These locked actions on the vmar are done inside a lambda as otherwise the AssertHeld, which

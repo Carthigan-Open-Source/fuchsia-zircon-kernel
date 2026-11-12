@@ -289,10 +289,7 @@ pub fn get_vm_aspace_maps(
 
     if max > 0 {
         let mut entry = zx_info_maps_t::default();
-        // SAFETY: `target_aspace` is a live `VmAspace`, and `VmAspace::rename` is only called
-        // during `VmAspace` initialization before the object is published, so no concurrent
-        // `rename` can occur.
-        let name = unsafe { target_aspace.name_ptr() };
+        let name = target_aspace.name_ptr();
         copy_cstr_to_name(&mut entry.name, name);
         entry.base = target_aspace.base();
         entry.size = target_aspace.size();

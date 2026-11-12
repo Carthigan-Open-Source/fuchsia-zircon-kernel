@@ -14,6 +14,10 @@ FFI_ALWAYS_INLINE fbl::RefCounted<VmAspace>* cpp_vm_aspace_get_ref_counted(VmAsp
   return aspace;
 }
 
+FFI_ALWAYS_INLINE void* cpp_vm_aspace_state(VmAspace* aspace) { return &aspace->opaque_storage_; }
+
+FFI_ALWAYS_INLINE void* cpp_vm_aspace_canary(VmAspace* aspace) { return &aspace->canary_storage_; }
+
 FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_create(VmAspace::Type type, const char* name) {
   auto aspace = VmAspace::Create(type, name);
   return fbl::ExportToRawPtr(&aspace);
@@ -38,73 +42,7 @@ FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
   VmAspace::KernelAspaceInitPreHeap();
 }
 
-FFI_ALWAYS_INLINE VmAddressRegion* cpp_vm_aspace_root_vmar(VmAspace* aspace) {
-  fbl::RefPtr<VmAddressRegion> vmar = aspace->RootVmar();
-  return fbl::ExportToRawPtr(&vmar);
-}
-
-FFI_ALWAYS_INLINE VmAddressRegion* cpp_vm_aspace_root_vmar_locked(VmAspace* aspace)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  fbl::RefPtr<VmAddressRegion> vmar = aspace->RootVmarLocked();
-  return fbl::ExportToRawPtr(&vmar);
-}
-
-FFI_ALWAYS_INLINE vaddr_t cpp_vm_aspace_base(VmAspace* aspace) { return aspace->base(); }
-
-FFI_ALWAYS_INLINE size_t cpp_vm_aspace_size(VmAspace* aspace) { return aspace->size(); }
-
-FFI_ALWAYS_INLINE const char* cpp_vm_aspace_name(VmAspace* aspace) { return aspace->name(); }
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_user(VmAspace* aspace) { return aspace->is_user(); }
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_guest_physical(const VmAspace* aspace) {
-  return aspace->is_guest_physical();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_can_enlarge_arch_unmap(const VmAspace* aspace) {
-  return aspace->can_enlarge_arch_unmap();
-}
-
-FFI_ALWAYS_INLINE uint8_t cpp_vm_aspace_enlarge_arch_unmap(const VmAspace* aspace) {
-  return static_cast<uint8_t>(aspace->EnlargeArchUnmap());
-}
-
-FFI_ALWAYS_INLINE const VmMapping* cpp_vm_aspace_last_fault_locked(const VmAspace* aspace)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return aspace->last_fault_;
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_clear_last_fault_locked(VmAspace* aspace)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  aspace->last_fault_ = nullptr;
-}
-
-FFI_ALWAYS_INLINE const VmMapping* cpp_vm_aspace_vdso_code_mapping_locked(const VmAspace* aspace)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return aspace->vdso_code_mapping_.get();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_aslr_enabled(VmAspace* aspace) {
-  return aspace->is_aslr_enabled();
-}
-
-FFI_ALWAYS_INLINE crypto::Prng* cpp_vm_aspace_aslr_prng(VmAspace* aspace) {
-  return &aspace->AslrPrng();
-}
-
-FFI_ALWAYS_INLINE uint8_t cpp_vm_aspace_aslr_entropy_bits(const VmAspace* aspace, bool compact) {
-  return aspace->AslrEntropyBits(compact);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_destroyed(VmAspace* aspace) {
-  return aspace->is_destroyed();
-}
-
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace) { return aspace->Destroy(); }
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_rename(VmAspace* aspace, const char* name) {
-  aspace->Rename(name);
-}
 
 FFI_ALWAYS_INLINE void cpp_vm_aspace_dump(VmAspace* aspace, bool verbose) { aspace->Dump(verbose); }
 
@@ -123,10 +61,6 @@ FFI_ALWAYS_INLINE uintptr_t cpp_vm_aspace_vdso_code_address(VmAspace* aspace) {
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace,
                                                              VmAspace::vm_usage_t* usage) {
   return aspace->GetMemoryUsage(usage);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_aspace_is_high_memory_priority(VmAspace* aspace) {
-  return aspace->IsHighMemoryPriority();
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va) {
@@ -193,10 +127,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_
 
 FFI_ALWAYS_INLINE void cpp_vm_aspace_free(VmAspace* aspace) { delete aspace; }
 
-FFI_ALWAYS_INLINE ArchVmAspace* cpp_vm_aspace_arch_aspace(VmAspace* aspace) {
-  return &aspace->arch_aspace();
-}
-
 FFI_ALWAYS_INLINE VmMapping* cpp_vm_aspace_find_mapping(VmAspace* aspace, zx_vaddr_t vaddr) {
   if (!aspace) {
     return nullptr;
@@ -210,10 +140,6 @@ FFI_ALWAYS_INLINE VmMapping* cpp_vm_aspace_find_mapping(VmAspace* aspace, zx_vad
     return nullptr;
   }
   return fbl::ExportToRawPtr(&vm_mapping);
-}
-FFI_ALWAYS_INLINE void* cpp_vm_aspace_lock(const VmAspace* aspace) { return aspace->lock(); }
-FFI_ALWAYS_INLINE void* cpp_vm_aspace_region_lock(const VmAspace* aspace) {
-  return aspace->region_lock();
 }
 FFI_ALWAYS_INLINE void cpp_vm_aspace_change_high_priority_count_locked(
     VmAspace* aspace, int64_t delta) TA_NO_THREAD_SAFETY_ANALYSIS {

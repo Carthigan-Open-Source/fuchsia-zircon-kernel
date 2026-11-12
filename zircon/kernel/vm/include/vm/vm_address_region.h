@@ -147,10 +147,10 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(aspace()->lock()) {
     return aspace()->lock_ref();
   }
-  Lock<CriticalMutex>* region_lock() const TA_RET_CAP(aspace()->region_lock_) {
+  Lock<CriticalMutex>* region_lock() const TA_RET_CAP(aspace()->region_lock()) {
     return aspace()->region_lock();
   }
-  Lock<CriticalMutex>& region_lock_ref() const TA_RET_CAP(aspace()->region_lock_) {
+  Lock<CriticalMutex>& region_lock_ref() const TA_RET_CAP(aspace()->region_lock()) {
     return aspace()->region_lock_ref();
   }
 

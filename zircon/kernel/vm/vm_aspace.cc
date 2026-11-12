@@ -42,6 +42,11 @@
 
 #include <ktl/enforce.h>
 
+static_assert(sizeof(fbl::RefPtr<VmMapping>) == sizeof(VmMapping*));
+static_assert(alignof(fbl::RefPtr<VmMapping>) == alignof(VmMapping*));
+static_assert(sizeof(fbl::RefPtr<VmAddressRegion>) == sizeof(VmAddressRegion*));
+static_assert(alignof(fbl::RefPtr<VmAddressRegion>) == alignof(VmAddressRegion*));
+
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
 #define GUEST_PHYSICAL_ASPACE_BASE 0UL
@@ -114,7 +119,7 @@ void VmAspace::KernelAspaceInitPreHeap() TA_NO_THREAD_SAFETY_ANALYSIS {
 
   g_kernel_aspace->Adopt();
 
-  g_kernel_aspace->root_vmar_ =
+  *rust_vm_aspace_state_root_vmar(&g_kernel_aspace->opaque_storage_) =
       fbl::AdoptRef(rust_vm_address_region_kernel_root_init(&g_kernel_aspace.Get()));
 
   zx_status_t status = g_kernel_aspace->Init(ShareOpt::None);
@@ -125,32 +130,27 @@ void VmAspace::KernelAspaceInitPreHeap() TA_NO_THREAD_SAFETY_ANALYSIS {
   aspaces_list_.push_front(kernel_aspace_);
 }
 
-VmAspace::VmAspace(vaddr_t base, size_t size, Type type, AslrConfig aslr_config, const char* name)
-    : base_(base),
-      size_(size),
-      type_(type),
-      aslr_prng_(nullptr, 0),
-      aslr_config_(aslr_config),
-      root_vmar_(nullptr),
-      arch_aspace_(base, size, arch_aspace_flags_from_type(type)) {
-  Rename(name);
+__NO_INLINE VmAspace::VmAspace(vaddr_t base, size_t size, Type type, const AslrConfig& aslr_config,
+                               const char* name) {
+  rust_vm_aspace_state_init(&canary_storage_, &opaque_storage_, base, size, type, &aslr_config,
+                            name, arch_aspace_flags_from_type(type));
 
-  LTRACEF("%p '%s'\n", this, name_);
+  LTRACEF("%p '%s'\n", this, this->name());
 }
 
 zx_status_t VmAspace::Init(ShareOpt share_opt) {
-  canary_.Assert();
+  AssertCanary();
 
-  LTRACEF("%p '%s'\n", this, name_);
+  LTRACEF("%p '%s'\n", this, name());
 
   // initialize the architecturally specific part
   zx_status_t status;
   if (share_opt == ShareOpt::Shared) {
-    status = arch_aspace_.InitShared();
+    status = arch_aspace().InitShared();
   } else if (share_opt == ShareOpt::Restricted) {
-    status = arch_aspace_.InitRestricted();
+    status = arch_aspace().InitRestricted();
   } else {
-    status = arch_aspace_.Init();
+    status = arch_aspace().Init();
   }
   if (status != ZX_OK) {
     return status;
@@ -159,10 +159,11 @@ zx_status_t VmAspace::Init(ShareOpt share_opt) {
   InitializeAslr();
 
   Guard<CriticalMutex> region_guard{region_lock()};
-  Guard<CriticalMutex> guard{&lock_};
+  Guard<CriticalMutex> guard{lock()};
 
-  if (likely(!root_vmar_)) {
-    return VmAddressRegion::CreateRootLocked(*this, VMAR_FLAG_CAN_MAP_SPECIFIC, &root_vmar_);
+  if (likely(!root_vmar_locked())) {
+    return VmAddressRegion::CreateRootLocked(*this, VMAR_FLAG_CAN_MAP_SPECIFIC,
+                                             &root_vmar_locked());
   }
   return ZX_OK;
 }
@@ -181,7 +182,7 @@ fbl::RefPtr<VmAspace> VmAspace::CreateUnified(VmAspace* shared, VmAspace* restri
 
   // Initialize the arch specific component to our address space.
   zx_status_t status =
-      aspace->arch_aspace_.InitUnified(shared->arch_aspace(), restricted->arch_aspace());
+      aspace->arch_aspace().InitUnified(shared->arch_aspace(), restricted->arch_aspace());
   if (status != ZX_OK) {
     status = aspace->Destroy();
     DEBUG_ASSERT(status == ZX_OK);
@@ -256,19 +257,9 @@ fbl::RefPtr<VmAspace> VmAspace::Create(Type type, const char* name) {
   return Create(base, size, type, name, ShareOpt::None);
 }
 
-void VmAspace::Rename(const char* name) {
-  canary_.Assert();
-
-  Guard<CriticalMutex> guard{&lock_};
-  strlcpy(name_, name ? name : "unnamed", sizeof(name_));
-}
-
 VmAspace::~VmAspace() {
-  canary_.Assert();
-  LTRACEF("%p '%s'\n", this, name_);
-
-  // we have to have already been destroyed before freeing
-  DEBUG_ASSERT(aspace_destroyed_);
+  AssertCanary();
+  LTRACEF("%p '%s'\n", this, name());
 
   // pop it out of the global aspace list
   {
@@ -278,67 +269,76 @@ VmAspace::~VmAspace() {
     }
   }
 
+  // we have to have already been destroyed before freeing
+  DEBUG_ASSERT(rust_vm_aspace_state_aspace_destroyed(&opaque_storage_));
+
   // destroy the arch portion of the aspace
   // TODO(teisenbe): Move this to Destroy().  Currently can't move since
   // ProcessDispatcher calls Destroy() from the context of a thread in the
   // aspace and HarvestAllUserPageTables assumes the arch_aspace is valid if
   // the aspace is in the global list.
-  zx_status_t status = arch_aspace_.Destroy();
+  zx_status_t status = arch_aspace().Destroy();
   DEBUG_ASSERT(status == ZX_OK);
 
   DEBUG_ASSERT(!IsHighMemoryPriority());
+
+  // The Rust state does not drop the vDSO mapping and the root VMAR, so release them before it is
+  // destroyed.
+  rust_vm_aspace_state_vdso_code_mapping(&opaque_storage_)->reset();
+  rust_vm_aspace_state_root_vmar(&opaque_storage_)->reset();
+  rust_vm_aspace_destruct(&canary_storage_, &opaque_storage_);
 }
 
 fbl::RefPtr<VmAddressRegion> VmAspace::RootVmar() {
-  Guard<CriticalMutex> guard{&lock_};
+  Guard<CriticalMutex> guard{lock()};
   return RootVmarLocked();
 }
 
-fbl::RefPtr<VmAddressRegion> VmAspace::RootVmarLocked() { return root_vmar_; }
+fbl::RefPtr<VmAddressRegion> VmAspace::RootVmarLocked() { return root_vmar_locked(); }
 
 zx_status_t VmAspace::Destroy() {
-  canary_.Assert();
-  LTRACEF("%p '%s'\n", this, name_);
+  AssertCanary();
+  LTRACEF("%p '%s'\n", this, name());
 
   Guard<CriticalMutex> region_guard{region_lock()};
-  Guard<CriticalMutex> guard{&lock_};
+  Guard<CriticalMutex> guard{lock()};
 
   // Don't let a vDSO mapping prevent destroying a VMAR
   // when the whole process is being destroyed.
-  vdso_code_mapping_.reset();
+  vdso_code_mapping_locked().reset();
 
   // tear down and free all of the regions in our address space
-  if (root_vmar_) {
-    AssertHeld(root_vmar_->region_lock_ref());
-    AssertHeld(root_vmar_->lock_ref());
-    zx_status_t status = root_vmar_->DestroyLocked();
+  if (root_vmar_locked()) {
+    AssertHeld(root_vmar_locked()->region_lock_ref());
+    AssertHeld(root_vmar_locked()->lock_ref());
+    zx_status_t status = root_vmar_locked()->DestroyLocked();
     if (status != ZX_OK && status != ZX_ERR_BAD_STATE) {
       return status;
     }
   }
-  aspace_destroyed_ = true;
+  set_aspace_destroyed_locked();
 
-  root_vmar_.reset();
+  root_vmar_locked().reset();
 
   // Now that we've removed all mappings we can put the arch aspace into a sort of read-only mode.
   //
   // TODO(https://fxbug.dev/42159319): Once https://fxbug.dev/42159319 is resolved, this call (and
   // the DisableUpdates feature) can be removed.
-  arch_aspace_.DisableUpdates();
+  arch_aspace().DisableUpdates();
 
   return ZX_OK;
 }
 
 bool VmAspace::is_destroyed() const {
-  Guard<CriticalMutex> guard{&lock_};
-  return aspace_destroyed_;
+  Guard<CriticalMutex> guard{lock()};
+  return aspace_destroyed_locked();
 }
 
 zx_status_t VmAspace::MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* name,
                                         uint64_t offset, size_t size, void** ptr,
                                         uint8_t align_pow2, uint vmm_flags,
                                         arch_mmu_flags_t arch_mmu_flags) {
-  canary_.Assert();
+  AssertCanary();
   LTRACEF("aspace %p name '%s' vmo %p, offset %#" PRIx64
           " size %#zx "
           "ptr %p align %hhu vmm_flags %#x arch_mmu_flags %#x\n",
@@ -368,11 +368,11 @@ zx_status_t VmAspace::MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* n
     vmar_offset = reinterpret_cast<vaddr_t>(*ptr);
 
     // check that it's page aligned
-    if (!IsPageRounded(vmar_offset) || vmar_offset < base_) {
+    if (!IsPageRounded(vmar_offset) || vmar_offset < base()) {
       return ZX_ERR_INVALID_ARGS;
     }
 
-    vmar_offset -= base_;
+    vmar_offset -= base();
   }
 
   uint32_t vmar_flags = 0;
@@ -418,7 +418,7 @@ zx_status_t VmAspace::MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* n
 zx_status_t VmAspace::AllocPhysical(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                                     paddr_t paddr, uint vmm_flags,
                                     arch_mmu_flags_t arch_mmu_flags) {
-  canary_.Assert();
+  AssertCanary();
   LTRACEF("aspace %p name '%s' size %#zx ptr %p paddr %#" PRIxPTR
           " vmm_flags 0x%x arch_mmu_flags 0x%x\n",
           this, name, size, ptr ? *ptr : 0, paddr, vmm_flags, arch_mmu_flags);
@@ -458,7 +458,7 @@ zx_status_t VmAspace::AllocPhysical(const char* name, size_t size, void** ptr, u
 
 zx_status_t VmAspace::AllocContiguous(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                                       uint vmm_flags, arch_mmu_flags_t arch_mmu_flags) {
-  canary_.Assert();
+  AssertCanary();
   LTRACEF("aspace %p name '%s' size 0x%zx ptr %p align %hhu vmm_flags 0x%x arch_mmu_flags 0x%x\n",
           this, name, size, ptr ? *ptr : 0, align_pow2, vmm_flags, arch_mmu_flags);
 
@@ -530,7 +530,7 @@ fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
 }
 
 void VmAspace::AttachToThread(Thread* t) {
-  canary_.Assert();
+  AssertCanary();
   DEBUG_ASSERT(t);
 
   // Attach to thread is the one place where a different thread is allowed to
@@ -568,9 +568,9 @@ zx_status_t VmAspace::PageFaultInternal(vaddr_t va, uint flags, size_t additiona
   // is not holding any locks.
   lockdep::AssertNoLocksHeld();
 
-  canary_.Assert();
+  AssertCanary();
   DEBUG_ASSERT((flags & VMM_PF_FLAG_ACCESS) == 0);
-  if (type_ == Type::GuestPhysical) {
+  if (type() == Type::GuestPhysical) {
     flags &= ~VMM_PF_FLAG_USER;
     flags |= VMM_PF_FLAG_GUEST;
   }
@@ -581,32 +581,32 @@ zx_status_t VmAspace::PageFaultInternal(vaddr_t va, uint flags, size_t additiona
     fbl::RefPtr<VmObject> object;
     fbl::RefPtr<VmMapping> mapping;
     {
-      Guard<CriticalMutex> guard{&lock_};
-      DEBUG_ASSERT(!aspace_destroyed_);
+      Guard<CriticalMutex> guard{lock()};
+      DEBUG_ASSERT(!aspace_destroyed_locked());
       // First check if we're faulting on the same mapping as last time to short-circuit the vmar
       // walk.
       bool found = false;
-      if (likely(last_fault_)) {
-        if (last_fault_->is_in_range(va, 1)) {
+      if (likely(last_fault_locked())) {
+        if (last_fault_locked()->is_in_range(va, 1)) {
           vm_aspace_last_fault_hit.Add(1);
           found = true;
         }
       }
       if (!found) {
         vm_aspace_last_fault_miss.Add(1);
-        AssertHeld(root_vmar_->lock_ref());
+        AssertHeld(root_vmar_locked()->lock_ref());
         // Stash the mapping we found as the most recent fault. As we just found this mapping in the
         // VMAR tree we know it's in the ALIVE state (or is a nullptr), satisfying that requirement
         // that allows us to record this as a raw pointer.
-        last_fault_ = root_vmar_->FindMappingLocked(va);
-        if (unlikely(!last_fault_)) {
+        last_fault_locked() = root_vmar_locked()->FindMappingLocked(va);
+        if (unlikely(!last_fault_locked())) {
           return ZX_ERR_NOT_FOUND;
         }
       }
-      DEBUG_ASSERT(last_fault_);
-      AssertHeld(last_fault_->lock_ref());
-      object = last_fault_->vmo_locked();
-      mapping = fbl::RefPtr(last_fault_);
+      DEBUG_ASSERT(last_fault_locked());
+      AssertHeld(last_fault_locked()->lock_ref());
+      object = last_fault_locked()->vmo_locked();
+      mapping = fbl::RefPtr(last_fault_locked());
     }
 
     auto [fault_status, mapped] =
@@ -620,10 +620,10 @@ zx_status_t VmAspace::PageFaultInternal(vaddr_t va, uint flags, size_t additiona
       if (st != ZX_OK) {
         if (st == ZX_ERR_TIMED_OUT) {
           Guard<CriticalMutex> region_guard{region_lock()};
-          Guard<CriticalMutex> guard{&lock_};
-          AssertHeld(root_vmar_->lock_ref());
-          AssertHeld(root_vmar_->region_lock_ref());
-          root_vmar_->DumpLocked(0, false);
+          Guard<CriticalMutex> guard{lock()};
+          AssertHeld(root_vmar_locked()->lock_ref());
+          AssertHeld(root_vmar_locked()->region_lock_ref());
+          root_vmar_locked()->DumpLocked(0, false);
         }
         return st;
       }
@@ -678,25 +678,25 @@ zx_status_t VmAspace::AccessedFault(vaddr_t va) {
   // There are no permissions etc associated with accessed bits so we can skip any vmar walking and
   // just let the hardware aspace walk for the virtual address.
   va = RoundDownPageSize(va);
-  return arch_aspace_.MarkAccessed(va, 1);
+  return arch_aspace().MarkAccessed(va, 1);
 }
 
 void VmAspace::Dump(bool verbose) const {
   Guard<CriticalMutex> region_guard{region_lock()};
-  Guard<CriticalMutex> guard{&lock_};
+  Guard<CriticalMutex> guard{lock()};
   DumpLocked(verbose);
 }
 
 void VmAspace::DumpLocked(bool verbose) const {
-  canary_.Assert();
+  AssertCanary();
   printf("as %p [%#" PRIxPTR " %#" PRIxPTR "] sz %#zx typ %u ref %d '%s' destroyed %d\n", this,
-         base_, base_ + size_ - 1, size_, static_cast<uint>(type_), ref_count_debug(), name_,
-         aspace_destroyed_);
+         base(), base() + size() - 1, size(), static_cast<uint>(type()), ref_count_debug(), name(),
+         aspace_destroyed_locked());
 
-  if (verbose && root_vmar_) {
-    AssertHeld(root_vmar_->lock_ref());
-    AssertHeld(root_vmar_->region_lock_ref());
-    root_vmar_->DumpLocked(1, verbose);
+  if (verbose && root_vmar_locked()) {
+    AssertHeld(root_vmar_locked()->lock_ref());
+    AssertHeld(root_vmar_locked()->region_lock_ref());
+    root_vmar_locked()->DumpLocked(1, verbose);
   }
 }
 
@@ -726,22 +726,23 @@ VmAspace::AslrConfig VmAspace::CreateAslrConfig(Type type) {
 }
 
 void VmAspace::InitializeAslr() {
-  aslr_prng_.AddEntropy(aslr_config_.seed, sizeof(aslr_config_.seed));
+  static_assert(sizeof(AslrConfig::seed) == crypto::Prng::kMinEntropy);
+  aslr_prng().AddEntropy(aslr_seed(), sizeof(AslrConfig::seed));
 }
 
 uintptr_t VmAspace::vdso_base_address() const {
-  Guard<CriticalMutex> guard{&lock_};
-  if (vdso_code_mapping_) {
-    AssertHeld(vdso_code_mapping_->lock_ref());
-    return VDso::base_address(vdso_code_mapping_);
+  Guard<CriticalMutex> guard{lock()};
+  if (vdso_code_mapping_locked()) {
+    AssertHeld(vdso_code_mapping_locked()->lock_ref());
+    return VDso::base_address(vdso_code_mapping_locked());
   }
   return 0;
 }
 
 uintptr_t VmAspace::vdso_code_address() const {
-  Guard<CriticalMutex> guard{&lock_};
-  if (vdso_code_mapping_) {
-    return vdso_code_mapping_->base();
+  Guard<CriticalMutex> guard{lock()};
+  if (vdso_code_mapping_locked()) {
+    return vdso_code_mapping_locked()->base();
   }
   return 0;
 }
@@ -757,20 +758,14 @@ void VmAspace::DropAllUserPageTables() {
 void VmAspace::DropUserPageTables() {
   if (!is_user())
     return;
-  Guard<CriticalMutex> guard{&lock_};
+  Guard<CriticalMutex> guard{lock()};
   arch_aspace().Unmap(base(), size() / kPageSize, ArchUnmapOptions::Enlarge);
 }
 
-bool VmAspace::IsHighMemoryPriority() const {
-  int64_t val = high_priority_count_.load(ktl::memory_order_relaxed);
-  DEBUG_ASSERT(val >= 0);
-  return val != 0;
-}
-
 void VmAspace::ChangeHighPriorityCountLocked(int64_t delta) {
-  DEBUG_ASSERT(!aspace_destroyed_);
+  DEBUG_ASSERT(!aspace_destroyed_locked());
 
-  int64_t old = high_priority_count_.fetch_add(delta);
+  int64_t old = rust_vm_aspace_high_priority_count_fetch_add(this, delta);
   if (old == 0) {
     vm_aspace_high_priority.Add(1);
   } else if (delta + old == 0) {
@@ -808,16 +803,16 @@ void VmAspace::HarvestAllUserAccessedBits(NonTerminalAction non_terminal_action,
           // call to ActiveSinceLastCheck() returns false, then it will be true that one harvest has
           // been done since last active. Alternative if next time ActiveSinceLastCheck() returns
           // true, then we'll just re-set this back to 1 again.
-          a.pt_harvest_since_active_ = 1;
+          a.pt_harvest_since_active_locked() = 1;
         } else {
-          a.pt_harvest_since_active_ = 0;
+          a.pt_harvest_since_active_locked() = 0;
         }
       } else if (non_terminal_action == NonTerminalAction::FreeUnaccessed &&
-                 a.pt_harvest_since_active_ < 2) {
+                 a.pt_harvest_since_active_locked() < 2) {
         // The aspace hasn't been active, but we haven't yet performed two successive pt
         // reclamations. Since the first pt reclamation only removes accessed information, the
         // second is needed to actually do the reclamation.
-        a.pt_harvest_since_active_++;
+        a.pt_harvest_since_active_locked()++;
       } else {
         // Either this is not a request to harvest pt information, or enough pt harvesting has been
         // done, and so we can skip as the aspace should now be at a fixed point with no new
