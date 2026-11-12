@@ -79,7 +79,8 @@ impl VmObjectPaged {
             bindings::cpp_vm_object_paged_create(pmm_alloc_flags, options, size, &mut status)
         };
         Status::ok(status)?;
-        unsafe { Self::from_raw(raw).ok_or(Status::NO_MEMORY) }
+        // SAFETY: on `ZX_OK`, `raw` points to a live `VmObjectPaged` and carries one reference.
+        Ok(unsafe { RefPtr::from_raw(raw.cast::<Self>()) })
     }
 
     /// Create a VMO backed by a contiguous range of physical memory.  The
@@ -101,7 +102,8 @@ impl VmObjectPaged {
             )
         };
         Status::ok(status)?;
-        unsafe { Self::from_raw(raw).ok_or(Status::NO_MEMORY) }
+        // SAFETY: on `ZX_OK`, `raw` points to a live `VmObjectPaged` and carries one reference.
+        Ok(unsafe { RefPtr::from_raw(raw.cast::<Self>()) })
     }
 
     /// Create a new paged VMO backed by an external `PageSource`.
@@ -118,8 +120,8 @@ impl VmObjectPaged {
             bindings::cpp_vm_object_paged_create_external(src_raw, options, size, &mut status)
         };
         Status::ok(status)?;
-        // SAFETY: `raw` is a valid `VmObjectPaged` pointer on `ZX_OK`.
-        unsafe { Self::from_raw(raw).ok_or(Status::NO_MEMORY) }
+        // SAFETY: on `ZX_OK`, `raw` points to a live `VmObjectPaged` and carries one reference.
+        Ok(unsafe { RefPtr::from_raw(raw.cast::<Self>()) })
     }
 
     /// Resets any pager VMO modification statistics.
@@ -173,8 +175,8 @@ impl VmObjectPaged {
             )
         };
         Status::ok(status)?;
-        // SAFETY: On `ZX_OK`, `raw` is a valid `VmObjectPaged` exported from `fbl::RefPtr`.
-        unsafe { Self::from_raw(raw).ok_or(Status::NO_MEMORY) }
+        // SAFETY: on `ZX_OK`, `raw` points to a live `VmObjectPaged` and carries one reference.
+        Ok(unsafe { RefPtr::from_raw(raw.cast::<Self>()) })
     }
 
     /// Exposed for testing.
@@ -274,8 +276,7 @@ impl VmObjectPaged {
         let raw_base = unsafe { bindings::cpp_vm_object_paged_as_vm_object(this.as_raw()) };
         // SAFETY: `raw_base` points to a valid ref-counted `VmObject` whose
         // reference count is owned by `this`.
-        unsafe { VmObject::from_raw(raw_base) }
-            .expect("RefPtr guarantees this is non-null and valid")
+        unsafe { RefPtr::from_raw(VmObject::ptr_from_raw(raw_base)) }
     }
 
     /// Reads data from the VMO into user vectors.

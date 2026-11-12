@@ -5,17 +5,19 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags, ArchMmuFlags,
-    ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
+    ARCH_MMU_FLAG_CACHE_MASK, ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags,
+    ArchMmuFlags, ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
 };
 use super::attribution::FractionalBytes;
 use super::fault::flag as pf_flag;
 use super::name::name_to_c_buf;
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
-use super::vm_address_region::{VmAddressRegion, VmAddressRegionOrMapping};
+use super::vm_address_region::{VmAddressRegion, VmAddressRegionOrMapping, flag as vmar_flag};
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
+use super::vm_object_paged::VmObjectPaged;
+use super::vm_object_physical::VmObjectPhysical;
 use crate::counters::define_kcounter;
 use crate::crypto::Prng;
 use crate::kconcurrent::clt_tag;
@@ -25,6 +27,7 @@ use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::ktrace_rs::ArgValue;
 use crate::userabi::vdso::VDso;
+use crate::vm::pmm;
 use ::page as kernel_page;
 use core::ffi::{CStr, c_char, c_void};
 use core::hint;
@@ -32,6 +35,7 @@ use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
+use debug::ltracef;
 use fbl::{Canary, HasRefCount, RefPtr};
 use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
@@ -43,19 +47,19 @@ use zr::Opaque;
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
+const LOCAL_TRACE: u32 = 0;
+
 define_kcounter!(VM_ASPACE_HIGH_PRIORITY, "vm.aspace.high_priority", Sum);
 define_kcounter!(VM_ASPACE_LAST_FAULT_HIT, "vm.aspace.last_fault.hit", Sum);
 define_kcounter!(VM_ASPACE_LAST_FAULT_MISS, "vm.aspace.last_fault.miss", Sum);
 
 /// For region creation routines
 pub mod vmm_flag {
-    use super::bindings;
-
     /// allocate at specific address
-    pub const VALLOC_SPECIFIC: u32 = bindings::VmAspace_VMM_FLAG_VALLOC_SPECIFIC;
+    pub const VALLOC_SPECIFIC: u32 = 1 << 0;
 
     /// commit memory up front (no demand paging)
-    pub const COMMIT: u32 = bindings::VmAspace_VMM_FLAG_COMMIT;
+    pub const COMMIT: u32 = 1 << 1;
 }
 
 #[repr(u8)]
@@ -1068,34 +1072,74 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `ptr` points to a valid memory location that can hold the allocated
-    /// address or specific starting address.
-    #[allow(clippy::too_many_arguments)]
+    /// The cache policy in `arch_mmu_flags` is appropriate for all mappings of
+    /// `[paddr, paddr + size)` with `size` rounded up to a whole number of pages. Creating a
+    /// mapping with the specified range and flags is sound.
+    #[expect(clippy::too_many_arguments)]
     pub unsafe fn alloc_physical(
         &self,
         name: &[u8],
         size: usize,
-        ptr: *mut *mut c_void,
+        specific: Option<usize>,
         align_pow2: u8,
         paddr: PAddr,
-        vmm_flags: u32,
-        arch_mmu_flags: ArchMmuFlags,
-    ) -> Result<(), Status> {
-        let name_buf = name_to_c_buf(name);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, `name_buf` is a NUL-terminated
-        // C string, and `ptr` is valid for writes.
-        Status::ok(unsafe {
-            bindings::cpp_vm_aspace_alloc_physical(
-                self.as_ffi_ptr(),
-                name_buf.as_ptr().cast(),
+        mut vmm_flags: u32,
+        mut arch_mmu_flags: ArchMmuFlags,
+    ) -> Result<usize, Status> {
+        self.canary().assert();
+        ltracef!(
+            "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} vmm_flags 0x{:x} \
+             arch_mmu_flags 0x{:x}\n",
+            self,
+            zr::from_utf8_lossy(name),
+            size,
+            ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
+            paddr.0,
+            vmm_flags,
+            arch_mmu_flags
+        );
+
+        debug_assert!(kernel_page::is_aligned(paddr.0));
+
+        if size == 0 {
+            return Ok(0);
+        }
+        if !kernel_page::is_aligned(paddr.0) {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let size = kernel_page::round_up(size);
+
+        // create a vm object to back it
+        let vmo = VmObjectPhysical::create(paddr, size)?;
+        let _ = vmo.set_name(name);
+
+        // force it to be mapped up front
+        // TODO: add new flag to precisely mean pre-map
+        vmm_flags |= vmm_flag::COMMIT;
+
+        // Apply the cache policy
+        // SAFETY: The cache policy is appropriate for all future mappings of `vmo`.
+        if unsafe { vmo.set_mapping_cache_policy(arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) }
+            .is_err()
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        arch_mmu_flags &= !ARCH_MMU_FLAG_CACHE_MASK;
+        // SAFETY: Creating a mapping with the specified range and flags is sound.
+        unsafe {
+            self.map_object_internal_impl(
+                VmObjectPhysical::into_vm_object(vmo),
+                name,
+                0,
                 size,
-                ptr,
+                specific,
                 align_pow2,
-                paddr.0,
                 vmm_flags,
                 arch_mmu_flags,
             )
-        })
+        }
     }
 
     /// Legacy function to assist in the transition to VMARs.
@@ -1105,31 +1149,56 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `ptr` points to a valid memory location that can hold the allocated
-    /// address or specific starting address.
+    /// Creating a mapping with the specified range and flags is sound.
     pub unsafe fn alloc_contiguous(
         &self,
         name: &[u8],
         size: usize,
-        ptr: *mut *mut c_void,
+        specific: Option<usize>,
         align_pow2: u8,
         vmm_flags: u32,
         arch_mmu_flags: ArchMmuFlags,
-    ) -> Result<(), Status> {
-        let name_buf = name_to_c_buf(name);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, `name_buf` is a NUL-terminated
-        // C string, and `ptr` is valid for writes.
-        Status::ok(unsafe {
-            bindings::cpp_vm_aspace_alloc_contiguous(
-                self.as_ffi_ptr(),
-                name_buf.as_ptr().cast(),
+    ) -> Result<usize, Status> {
+        self.canary().assert();
+        ltracef!(
+            "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} vmm_flags 0x{:x} \
+             arch_mmu_flags 0x{:x}\n",
+            self,
+            zr::from_utf8_lossy(name),
+            size,
+            ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
+            align_pow2,
+            vmm_flags,
+            arch_mmu_flags
+        );
+
+        let size = kernel_page::round_up(size);
+        if size == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // test for invalid flags
+        if vmm_flags & vmm_flag::COMMIT == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // create a vm object to back it
+        let vmo = VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, size as u64, align_pow2)?;
+        let _ = vmo.set_name(name);
+
+        // SAFETY: Creating a mapping with the specified range and flags is sound.
+        unsafe {
+            self.map_object_internal_impl(
+                VmObjectPaged::into_vm_object(vmo),
+                name,
+                0,
                 size,
-                ptr,
+                specific,
                 align_pow2,
                 vmm_flags,
                 arch_mmu_flags,
             )
-        })
+        }
     }
 
     /// Legacy function to assist in the transition to VMARs.
@@ -1139,10 +1208,29 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the virtual address range being freed is no longer in use.
+    /// `va` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin the caller
+    /// owns, and nothing uses that mapping any more.
     pub unsafe fn free_region(&self, va: usize) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr() to a live `VmAspace`.
-        Status::ok(unsafe { bindings::cpp_vm_aspace_free_region(self.as_ffi_ptr(), va) })
+        debug_assert!(!self.is_user());
+
+        let Some(root_vmar) = self.root_vmar() else {
+            return Err(Status::NOT_FOUND);
+        };
+        let Some(r) = root_vmar.find_region(VAddr(va)) else {
+            return Err(Status::NOT_FOUND);
+        };
+
+        let Some(mapping) = r.as_vm_mapping_ptr() else {
+            return Err(Status::BAD_STATE);
+        };
+        // Cache the VMO information for this mapping so that we can unpin. We must destroy the
+        // mapping first though, otherwise we would be unpinning a live mapping.
+        let vmo = mapping.vmo();
+        let vmo_offset = mapping.object_offset();
+        let unpin_size = mapping.size() as u64;
+        let status = mapping.destroy();
+        vmo.expect("mapping has no vmo").unpin(vmo_offset, unpin_size);
+        status
     }
 
     /// Convenience method for traversing the tree of VMARs to find the deepest
@@ -1171,7 +1259,7 @@ impl VmAspace {
     /// # Safety
     ///
     /// The caller must ensure that creating a mapping with the specified range and flags is sound.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub unsafe fn map_object_internal(
         &self,
         vmo: RefPtr<VmObject>,
@@ -1182,24 +1270,114 @@ impl VmAspace {
         vmm_flags: u32,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<*mut c_void, Status> {
-        let mut ptr = core::ptr::null_mut();
-        let name_buf = name_to_c_buf(name);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, `name_buf` is a NUL-terminated
-        // C string, and `ptr` is valid for writes.
-        Status::ok(unsafe {
-            bindings::cpp_vm_aspace_map_object_internal(
-                self.as_ffi_ptr(),
-                VmObject::cast_raw(RefPtr::into_raw(vmo).cast_mut()),
-                name_buf.as_ptr().cast(),
+        // SAFETY: Creating a mapping with the specified range and flags is sound.
+        unsafe {
+            self.map_object_internal_impl(
+                vmo,
+                name,
                 offset,
                 size,
-                &mut ptr,
+                None,
                 align_pow2,
                 vmm_flags,
                 arch_mmu_flags,
             )
-        })?;
-        Ok(ptr)
+        }
+        .map(ptr::with_exposed_provenance_mut)
+    }
+
+    /// Internal implementation for mapping a VMO into this address space.
+    ///
+    /// # Safety
+    ///
+    /// Creating a mapping with the specified range and flags is sound.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn map_object_internal_impl(
+        &self,
+        vmo: RefPtr<VmObject>,
+        name: &[u8],
+        offset: u64,
+        size: usize,
+        specific: Option<usize>,
+        align_pow2: u8,
+        vmm_flags: u32,
+        arch_mmu_flags: ArchMmuFlags,
+    ) -> Result<usize, Status> {
+        self.canary().assert();
+        ltracef!(
+            "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} vmm_flags \
+             {:#x} arch_mmu_flags {:#x}\n",
+            self,
+            zr::from_utf8_lossy(name),
+            RefPtr::as_ptr(&vmo),
+            offset,
+            size,
+            ptr::without_provenance::<c_void>(specific.unwrap_or(0)),
+            align_pow2,
+            vmm_flags,
+            arch_mmu_flags
+        );
+
+        debug_assert!(!self.is_user());
+
+        let size = kernel_page::round_up(size);
+        if size == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if !kernel_page::is_aligned(offset as usize) {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let mut vmar_offset: usize = 0;
+        // if they're asking for a specific spot or starting address, copy the address
+        if vmm_flags & vmm_flag::VALLOC_SPECIFIC != 0 {
+            // can't ask for a specific spot and then not provide one
+            let Some(addr) = specific else {
+                return Err(Status::INVALID_ARGS);
+            };
+            vmar_offset = addr;
+
+            // check that it's page aligned
+            if !kernel_page::is_aligned(vmar_offset) || vmar_offset < self.base() {
+                return Err(Status::INVALID_ARGS);
+            }
+
+            vmar_offset -= self.base();
+        }
+
+        let mut vmar_flags = 0;
+        if vmm_flags & vmm_flag::VALLOC_SPECIFIC != 0 {
+            vmar_flags |= vmar_flag::SPECIFIC;
+        }
+
+        // Create the mappings with all of the CAN_* RWX flags, so that
+        // `protect()` can transition them arbitrarily.  This is not desirable for the
+        // long-term.
+        vmar_flags |= vmar_flag::CAN_RWX_FLAGS;
+
+        // TODO: Enforce all callers to be passing `vmm_flag::COMMIT`.
+        vmo.commit_range_pinned(offset, size as u64, true)?;
+
+        // allocate a region and put it in the aspace list
+        let r = self.root_vmar().expect("root vmar is null").create_vm_mapping(
+            vmar_offset,
+            size,
+            align_pow2,
+            vmar_flags,
+            vmo,
+            offset,
+            arch_mmu_flags,
+            name,
+        )?;
+
+        // if we're committing it, map the region now
+        // TODO: Enforce all callers to be passing `vmm_flag::COMMIT`.
+        if vmm_flags & vmm_flag::COMMIT != 0 {
+            r.mapping.map_range(0, size, true, false)?;
+        }
+
+        // return the vaddr
+        Ok(r.base)
     }
 
     /// Returns the vDSO base address for this address space.
@@ -1488,6 +1666,45 @@ extern "C" fn rust_vm_aspace_find_region(
     va: usize,
 ) -> Option<RefPtr<VmAddressRegionOrMapping>> {
     this.find_region(va)
+}
+
+/// # Safety
+///
+/// `name` points to a null-terminated string that is not modified during the call. `ptr` is null
+/// or aligned and valid for reads and writes, and `*ptr` is initialized if `vmm_flags` contains
+/// `vmm_flag::VALLOC_SPECIFIC`. The cache policy in `arch_mmu_flags` is appropriate for all
+/// mappings of `[paddr, paddr + size)` with `size` rounded up to a whole number of pages. Creating
+/// a mapping with the specified range and flags is sound.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_alloc_physical(
+    this: &VmAspace,
+    name: *const c_char,
+    size: usize,
+    ptr: *mut *mut c_void,
+    align_pow2: u8,
+    paddr: PAddr,
+    vmm_flags: u32,
+    arch_mmu_flags: ArchMmuFlags,
+) -> Result<(), Status> {
+    let specific = if vmm_flags & vmm_flag::VALLOC_SPECIFIC != 0 && !ptr.is_null() {
+        // SAFETY: `ptr` is aligned and valid for reads, and `*ptr` is initialized.
+        Some(unsafe { *ptr }.addr())
+    } else {
+        None
+    };
+    // SAFETY: `name` points to a null-terminated string that is not modified during the call.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: The cache policy in `arch_mmu_flags` is appropriate for all mappings of
+    // `[paddr, paddr + size)` with `size` rounded up to a whole number of pages. Creating a mapping
+    // with the specified range and flags is sound.
+    let base = unsafe {
+        this.alloc_physical(name, size, specific, align_pow2, paddr, vmm_flags, arch_mmu_flags)
+    }?;
+    if size != 0 && !ptr.is_null() {
+        // SAFETY: `ptr` is aligned and valid for writes.
+        unsafe { *ptr = ptr::with_exposed_provenance_mut(base) };
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

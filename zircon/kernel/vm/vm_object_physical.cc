@@ -65,7 +65,6 @@ zx_status_t rust_vm_object_physical_state_prefetch_range(const void* state, uint
 zx_status_t rust_vm_object_physical_state_lookup(const void* state, uint64_t offset, uint64_t len,
                                                  const VmObject::LookupFunction* lookup_fn);
 zx_status_t rust_vm_object_physical_set_mapping_cache_policy(VmObjectPhysical* vmo,
-                                                             const void* state,
                                                              arch_mmu_flags_t cache_policy);
 ValidateChildSliceResult rust_vm_object_physical_validate_child_slice_args(const void* state,
                                                                            uint64_t offset,
@@ -266,5 +265,5 @@ zx_status_t VmObjectPhysical::LookupContiguousLocked(uint64_t offset, uint64_t l
 }
 
 zx_status_t VmObjectPhysical::SetMappingCachePolicy(arch_mmu_flags_t cache_policy) {
-  return rust_vm_object_physical_set_mapping_cache_policy(this, state(), cache_policy);
+  return rust_vm_object_physical_set_mapping_cache_policy(this, cache_policy);
 }

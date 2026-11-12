@@ -5,9 +5,7 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_aspace.h"
 
-#include <align.h>
 #include <assert.h>
-#include <inttypes.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/counters.h>
 #include <lib/crypto/global_prng.h>
@@ -17,7 +15,6 @@
 #include <lib/page/size.h>
 #include <lib/zircon-internal/macros.h>
 #include <stdlib.h>
-#include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
@@ -30,9 +27,6 @@
 #include <ktl/algorithm.h>
 #include <vm/vm.h>
 #include <vm/vm_address_region.h>
-#include <vm/vm_object.h>
-#include <vm/vm_object_paged.h>
-#include <vm/vm_object_physical.h>
 
 #include "vm_priv.h"
 
@@ -321,180 +315,11 @@ zx_status_t VmAspace::Destroy() {
 
 bool VmAspace::is_destroyed() const { return rust_vm_aspace_is_destroyed(this); }
 
-zx_status_t VmAspace::MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* name,
-                                        uint64_t offset, size_t size, void** ptr,
-                                        uint8_t align_pow2, uint vmm_flags,
-                                        arch_mmu_flags_t arch_mmu_flags) {
-  AssertCanary();
-  LTRACEF("aspace %p name '%s' vmo %p, offset %#" PRIx64
-          " size %#zx "
-          "ptr %p align %hhu vmm_flags %#x arch_mmu_flags %#x\n",
-          this, name, vmo.get(), offset, size, ptr ? *ptr : 0, align_pow2, vmm_flags,
-          arch_mmu_flags);
-
-  DEBUG_ASSERT(!is_user());
-
-  size = RoundUpPageSize(size);
-  if (size == 0) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (!vmo) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (!IsPageRounded(offset)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  vaddr_t vmar_offset = 0;
-  // if they're asking for a specific spot or starting address, copy the address
-  if (vmm_flags & VMM_FLAG_VALLOC_SPECIFIC) {
-    // can't ask for a specific spot and then not provide one
-    if (!ptr) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    vmar_offset = reinterpret_cast<vaddr_t>(*ptr);
-
-    // check that it's page aligned
-    if (!IsPageRounded(vmar_offset) || vmar_offset < base()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-
-    vmar_offset -= base();
-  }
-
-  uint32_t vmar_flags = 0;
-  if (vmm_flags & VMM_FLAG_VALLOC_SPECIFIC) {
-    vmar_flags |= VMAR_FLAG_SPECIFIC;
-  }
-
-  // Create the mappings with all of the CAN_* RWX flags, so that
-  // Protect() can transition them arbitrarily.  This is not desirable for the
-  // long-term.
-  vmar_flags |= VMAR_CAN_RWX_FLAGS;
-
-  // TODO: Enforce all callers to be passing VMM_FLAG_COMMIT.
-  zx_status_t status = vmo->CommitRangePinned(offset, size, true);
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  // allocate a region and put it in the aspace list
-  zx::result<VmAddressRegion::MapResult> r = RootVmar()->CreateVmMapping(
-      vmar_offset, size, align_pow2, vmar_flags, vmo, offset, arch_mmu_flags, name);
-  if (r.is_error()) {
-    return r.status_value();
-  }
-
-  // if we're committing it, map the region now
-  // TODO: Enforce all callers to be passing VMM_FLAG_COMMIT.
-  if (vmm_flags & VMM_FLAG_COMMIT) {
-    status = r->mapping->MapRange(0, size, true);
-    if (status != ZX_OK) {
-      return status;
-    }
-  }
-
-  // return the vaddr if requested
-  if (ptr) {
-    *ptr = (void*)r->base;
-  }
-
-  return ZX_OK;
-}
-
 zx_status_t VmAspace::AllocPhysical(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                                     paddr_t paddr, uint vmm_flags,
                                     arch_mmu_flags_t arch_mmu_flags) {
-  AssertCanary();
-  LTRACEF("aspace %p name '%s' size %#zx ptr %p paddr %#" PRIxPTR
-          " vmm_flags 0x%x arch_mmu_flags 0x%x\n",
-          this, name, size, ptr ? *ptr : 0, paddr, vmm_flags, arch_mmu_flags);
-
-  DEBUG_ASSERT(IsPageRounded(paddr));
-
-  if (size == 0) {
-    return ZX_OK;
-  }
-  if (!IsPageRounded(paddr)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  size = RoundUpPageSize(size);
-
-  // create a vm object to back it
-  fbl::RefPtr<VmObjectPhysical> vmo;
-  zx_status_t status = VmObjectPhysical::Create(paddr, size, &vmo);
-  if (status != ZX_OK) {
-    return status;
-  }
-  vmo->set_name(name, strlen(name));
-
-  // force it to be mapped up front
-  // TODO: add new flag to precisely mean pre-map
-  vmm_flags |= VMM_FLAG_COMMIT;
-
-  // Apply the cache policy
-  if (vmo->SetMappingCachePolicy(arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) != ZX_OK) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  arch_mmu_flags &= ~ARCH_MMU_FLAG_CACHE_MASK;
-  return MapObjectInternal(ktl::move(vmo), name, 0, size, ptr, align_pow2, vmm_flags,
-                           arch_mmu_flags);
-}
-
-zx_status_t VmAspace::AllocContiguous(const char* name, size_t size, void** ptr, uint8_t align_pow2,
-                                      uint vmm_flags, arch_mmu_flags_t arch_mmu_flags) {
-  AssertCanary();
-  LTRACEF("aspace %p name '%s' size 0x%zx ptr %p align %hhu vmm_flags 0x%x arch_mmu_flags 0x%x\n",
-          this, name, size, ptr ? *ptr : 0, align_pow2, vmm_flags, arch_mmu_flags);
-
-  size = RoundUpPageSize(size);
-  if (size == 0) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // test for invalid flags
-  if (!(vmm_flags & VMM_FLAG_COMMIT)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // create a vm object to back it
-  fbl::RefPtr<VmObjectPaged> vmo;
-  zx_status_t status = VmObjectPaged::CreateContiguous(PMM_ALLOC_FLAG_ANY, size, align_pow2, &vmo);
-  if (status != ZX_OK) {
-    return status;
-  }
-  vmo->set_name(name, strlen(name));
-
-  return MapObjectInternal(ktl::move(vmo), name, 0, size, ptr, align_pow2, vmm_flags,
-                           arch_mmu_flags);
-}
-
-zx_status_t VmAspace::FreeRegion(vaddr_t va) {
-  DEBUG_ASSERT(!is_user());
-
-  fbl::RefPtr<VmAddressRegion> root_vmar = RootVmar();
-  if (!root_vmar) {
-    return ZX_ERR_NOT_FOUND;
-  }
-  fbl::RefPtr<VmAddressRegionOrMapping> r = RootVmar()->FindRegion(va);
-  if (!r) {
-    return ZX_ERR_NOT_FOUND;
-  }
-
-  fbl::RefPtr<VmMapping> mapping = r->as_vm_mapping();
-  if (!mapping) {
-    return ZX_ERR_BAD_STATE;
-  }
-  // Cache the VMO information for this mapping so that we can unpin. We must destroy the mapping
-  // first though, otherwise we would be unpinning a live mapping.
-  fbl::RefPtr<VmObject> vmo = mapping->vmo();
-  uint64_t vmo_offset = mapping->object_offset();
-  uint64_t unpin_size = mapping->size();
-  zx_status_t status = mapping->Destroy();
-  vmo->Unpin(vmo_offset, unpin_size);
-  return status;
+  return rust_vm_aspace_alloc_physical(this, name, size, ptr, align_pow2, paddr, vmm_flags,
+                                       arch_mmu_flags);
 }
 
 fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {

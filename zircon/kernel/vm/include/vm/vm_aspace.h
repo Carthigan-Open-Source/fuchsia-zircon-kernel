@@ -29,8 +29,6 @@ class VmAddressRegion;
 class VmMapping;
 class VmAddressRegionOrMapping;
 
-class VmObject;
-
 class VmAspace;
 extern "C" void cpp_vm_aspace_free(VmAspace* aspace);
 extern "C" void cpp_vm_aspace_kernel_aspace_init_pre_heap();
@@ -217,25 +215,12 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // Returns nullptr if the aspace has been destroyed or is not yet initialized.
   fbl::RefPtr<VmAddressRegionOrMapping> FindRegion(vaddr_t va);
 
-  // For region creation routines
-  static const uint VMM_FLAG_VALLOC_SPECIFIC = (1u << 0);  // allocate at specific address
-  static const uint VMM_FLAG_COMMIT = (1u << 1);  // commit memory up front (no demand paging)
-
   // legacy functions to assist in the transition to VMARs
   // These all assume a flat VMAR structure in which all VMOs are mapped
   // as children of the root.  They will all assert if used on user aspaces
   // TODO(teisenbe): remove uses of these in favor of new VMAR interfaces
   zx_status_t AllocPhysical(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                             paddr_t paddr, uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-  zx_status_t AllocContiguous(const char* name, size_t size, void** ptr, uint8_t align_pow2,
-                              uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-  zx_status_t FreeRegion(vaddr_t va);
-
-  // Internal use function for mapping VMOs.  Do not use.  This is exposed in
-  // the public API purely for tests.
-  zx_status_t MapObjectInternal(fbl::RefPtr<VmObject> vmo, const char* name, uint64_t offset,
-                                size_t size, void** ptr, uint8_t align_pow2, uint vmm_flags,
-                                arch_mmu_flags_t arch_mmu_flags);
 
   uintptr_t vdso_code_address() const;
 
@@ -340,6 +325,9 @@ uint8_t* rust_vm_aspace_pt_harvest_since_active_locked(VmAspace* aspace);
 fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
 fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
 bool rust_vm_aspace_is_guest_physical(const VmAspace* aspace);
+zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
+                                          void** ptr, uint8_t align_pow2, paddr_t paddr,
+                                          uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
 zx_status_t rust_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
 zx_status_t rust_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va, uint flags,
                                                size_t len);

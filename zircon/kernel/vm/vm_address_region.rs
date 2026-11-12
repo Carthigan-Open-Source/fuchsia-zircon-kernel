@@ -833,9 +833,8 @@ impl VmAddressRegion {
         vmo: RefPtr<VmObject>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        name: &[u8],
+        _name: &[u8],
     ) -> Result<MapResult, Status> {
-        let name_buf = name_to_c_buf(name);
         let mut base = 0;
         let mut status = 0;
         // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
@@ -849,14 +848,15 @@ impl VmAddressRegion {
                 RefPtr::into_raw(vmo).cast(),
                 vmo_offset,
                 arch_mmu_flags,
-                name_buf.as_ptr().cast(),
+                // Only sub-VMARs are named, so `CreateVmMapping` ignores the name.
+                c"".as_ptr(),
                 &mut base,
                 &mut status,
             )
         };
         Status::ok(status)?;
-        // SAFETY: `raw` is null or an owned reference to a live `VmMapping`.
-        let mapping = unsafe { RefPtr::try_from_raw(raw.cast()).ok_or(Status::NO_MEMORY)? };
+        // SAFETY: on `ZX_OK`, `raw` is an owned reference to a live `VmMapping`.
+        let mapping = unsafe { RefPtr::from_raw(raw.cast()) };
         Ok(MapResult { mapping, base })
     }
 

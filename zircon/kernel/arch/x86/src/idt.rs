@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use core::cell::UnsafeCell;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use super::feature;
@@ -244,23 +243,23 @@ pub(super) unsafe fn idt_load(idt: *const Idt) {
 pub(super) unsafe fn idt_setup_readonly() {
     debug_assert!(curr_cpu_num() == 0);
     debug_assert!(mp::get_online_mask() == 1);
-    let mut idt_ro_ptr: *mut c_void = core::ptr::null_mut();
     let paddr = vaddr_to_paddr(_idt.get().cast());
-    // SAFETY: Allocates a read-only virtual mapping in the kernel address space backed by the
-    // physical page of `_idt`.
-    let status = unsafe {
-        VmAspace::kernel_aspace().alloc_physical(
-            b"idt_readonly",
-            core::mem::size_of::<Idt>(),
-            &mut idt_ro_ptr,
-            page::SHIFT as u8,
-            paddr,
-            0,
-            ARCH_MMU_FLAG_PERM_READ,
-        )
+    // SAFETY: The cache policy in the flags is appropriate for all mappings of the physical range,
+    // and creating this mapping is sound.
+    let base = unsafe {
+        VmAspace::kernel_aspace()
+            .alloc_physical(
+                b"idt_readonly",
+                core::mem::size_of::<Idt>(),
+                None,
+                page::SHIFT as u8,
+                paddr,
+                0,
+                ARCH_MMU_FLAG_PERM_READ,
+            )
+            .expect("Failed to allocate read-only IDT")
     };
-    assert!(status.is_ok());
-    let idt_ro = idt_ro_ptr.cast::<Idt>();
+    let idt_ro: *mut Idt = core::ptr::with_exposed_provenance_mut(base);
     // Written once on CPU 0 while `mp::get_online_mask() == 1` before secondary CPUs are brought
     // online; AP bringup synchronizes memory visibility.
     IDT_RO.store(idt_ro, Ordering::Relaxed);

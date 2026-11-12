@@ -666,23 +666,28 @@ fn gic_init_percpu_lpi(cpu: cpu_num_t, init: PercpuInit) {
 }
 
 /// Maps a physical region into the kernel address space, returning its virtual address.
-fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
-    let mut ptr: *mut c_void = core::ptr::null_mut();
+///
+/// # Safety
+///
+/// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
+/// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
+/// kernel mapping of it is sound.
+unsafe fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
     let aspace = VmAspace::kernel_aspace();
-    // SAFETY: `ptr` is a valid out parameter and the requested region is a device aperture
-    // handed to us by the boot loader.
-    unsafe {
+    // SAFETY: The caller guarantees that uncached-device is appropriate for all mappings of the
+    // physical range, and that creating this mapping is sound.
+    let base = unsafe {
         aspace.alloc_physical(
             name,
             size,
-            &mut ptr,
+            None,
             page::SHIFT as u8,
             PAddr(phys_base as usize),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
-        )?;
-    }
-    Ok(ptr)
+        )?
+    };
+    Ok(core::ptr::with_exposed_provenance_mut(base))
 }
 
 /// Allocates a size-aligned `ITS_TABLE_SIZE` table, fills it with `fill` and cleans it to memory,
@@ -807,7 +812,9 @@ fn gic_init_its(gicd_typer: u32) {
         return;
     }
 
-    let gits_base = match map_region(gits_phys, regs::GITS_REG_SIZE, b"gits") {
+    // SAFETY: Uncached-device is appropriate for all mappings of the ITS registers, and creating
+    // a read-write kernel mapping of them is sound.
+    let gits_base = match unsafe { map_region(gits_phys, regs::GITS_REG_SIZE, b"gits") } {
         Ok(ptr) => ptr,
         Err(status) => {
             dprintf!(
@@ -1024,7 +1031,10 @@ fn gic_init() -> Result<(), Status> {
     let gicr_offset = GICR_OFFSET.load(Ordering::Relaxed);
 
     // map in the distributor registers
-    let gicd_base = match map_region(gic_mmio_phys + gicd_offset, regs::GICD_REG_SIZE, b"gicd") {
+    // SAFETY: Uncached-device is appropriate for all mappings of the distributor registers, and
+    // creating a read-write kernel mapping of them is sound.
+    let gicd = unsafe { map_region(gic_mmio_phys + gicd_offset, regs::GICD_REG_SIZE, b"gicd") };
+    let gicd_base = match gicd {
         Ok(ptr) => ptr,
         Err(status) => {
             kprint!("GICv3: failed to map distributor registers");
@@ -1058,7 +1068,10 @@ fn gic_init() -> Result<(), Status> {
 
     // map in the redistributor registers
     let redistributer_size = max_num_cpus() as usize * gicr_stride as usize;
-    let gicr_base = match map_region(gic_mmio_phys + gicr_offset, redistributer_size, b"gicr") {
+    // SAFETY: Uncached-device is appropriate for all mappings of the redistributor registers, and
+    // creating a read-write kernel mapping of them is sound.
+    let gicr = unsafe { map_region(gic_mmio_phys + gicr_offset, redistributer_size, b"gicr") };
+    let gicr_base = match gicr {
         Ok(ptr) => ptr,
         Err(status) => {
             kprint!("GICv3: failed to map redistributor registers");

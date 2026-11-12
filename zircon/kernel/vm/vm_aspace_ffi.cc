@@ -63,32 +63,5 @@ FFI_ALWAYS_INLINE void cpp_vm_aspace_harvest_all_user_accessed_bits(
   VmAspace::HarvestAllUserAccessedBits(non_terminal_action, terminal_action);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_alloc_physical(VmAspace* aspace, const char* name,
-                                                           size_t size, void** ptr,
-                                                           uint8_t align_pow2, paddr_t paddr,
-                                                           uint vmm_flags,
-                                                           arch_mmu_flags_t arch_mmu_flags) {
-  return aspace->AllocPhysical(name, size, ptr, align_pow2, paddr, vmm_flags, arch_mmu_flags);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_alloc_contiguous(VmAspace* aspace, const char* name,
-                                                             size_t size, void** ptr,
-                                                             uint8_t align_pow2, uint vmm_flags,
-                                                             arch_mmu_flags_t arch_mmu_flags) {
-  return aspace->AllocContiguous(name, size, ptr, align_pow2, vmm_flags, arch_mmu_flags);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_map_object_internal(
-    VmAspace* aspace, VmObject* vmo, const char* name, uint64_t offset, size_t size, void** ptr,
-    uint8_t align_pow2, uint32_t vmm_flags, arch_mmu_flags_t arch_mmu_flags) {
-  fbl::RefPtr<VmObject> vmo_ref = fbl::ImportFromRawPtr(vmo);
-  return aspace->MapObjectInternal(ktl::move(vmo_ref), name, offset, size, ptr, align_pow2,
-                                   vmm_flags, arch_mmu_flags);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_t va) {
-  return aspace->FreeRegion(va);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_aspace_free(VmAspace* aspace) { delete aspace; }
 }

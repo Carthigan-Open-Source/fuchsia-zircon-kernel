@@ -683,9 +683,9 @@ mod vmo_rs {
         let (ptr, result) = fill_and_test(ptr);
         expect_true!(result);
 
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let err = unsafe { ka.free_region(ptr.as_ptr() as usize) };
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
         expect_ok!(err, "unmapping object");
     }
 
@@ -726,9 +726,9 @@ mod vmo_rs {
         let (ptr, result) = fill_and_test(ptr);
         expect_true!(result);
 
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let err = unsafe { ka.free_region(ptr.as_ptr() as usize) };
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
         expect_ok!(err, "unmapping object");
 
         // map it again
@@ -756,9 +756,9 @@ mod vmo_rs {
         let result = test_region(fill_seed, ptr);
         expect_true!(result, "testing region for corruption");
 
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let err = unsafe { ka.free_region(ptr.as_ptr() as usize) };
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
         expect_ok!(err, "unmapping object");
     }
 
@@ -851,19 +851,19 @@ mod vmo_rs {
             "testing region for corruption"
         );
 
-        // SAFETY: `ptr3.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let ret = unsafe { ka.free_region(ptr3.as_ptr() as usize) };
+        // SAFETY: `ptr3` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr3.as_ptr().addr()) };
         expect_ok!(ret, "unmapping object third time");
 
-        // SAFETY: `ptr2.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let ret = unsafe { ka.free_region(ptr2.as_ptr() as usize) };
+        // SAFETY: `ptr2` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr2.as_ptr().addr()) };
         expect_ok!(ret, "unmapping object second time");
 
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let ret = unsafe { ka.free_region(ptr.as_ptr() as usize) };
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let ret = unsafe { ka.free_region(ptr.as_ptr().addr()) };
         expect_ok!(ret, "unmapping object");
     }
 
@@ -952,9 +952,9 @@ mod vmo_rs {
         expect_true!(result, "writing to object");
 
         // unmap it
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        expect_ok!(unsafe { ka.free_region(ptr.as_ptr() as usize) });
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        expect_ok!(unsafe { ka.free_region(ptr.as_ptr().addr()) });
 
         // test that we can read from it
         let mut b = Vector::<MaybeUninit<u8>>::new();
@@ -1069,9 +1069,9 @@ mod vmo_rs {
                 Status::BAD_STATE.into_raw(),
                 "set flags while mapped"
             );
-            // SAFETY: `ptr as usize` is a valid virtual address previously returned by
-            // `map_object_internal` in `ka` that has not yet been freed.
-            expect_ok!(unsafe { ka.free_region(ptr as usize) }, "unmap vmo");
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            expect_ok!(unsafe { ka.free_region(ptr.addr()) }, "unmap vmo");
             // SAFETY: `cache_policy` is appropriate for future mappings of `vmo`.
             expect_ok!(
                 unsafe { vmo.set_mapping_cache_policy(cache_policy) },
@@ -1092,9 +1092,9 @@ mod vmo_rs {
                     "map vmo again"
                 )
             };
-            // SAFETY: `ptr as usize` is a valid virtual address previously returned by
-            // `map_object_internal` in `ka` that has not yet been freed.
-            expect_ok!(unsafe { ka.free_region(ptr as usize) }, "unmap vmo");
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            expect_ok!(unsafe { ka.free_region(ptr.addr()) }, "unmap vmo");
         }
 
         // SAFETY: `vm_page` is a valid allocated PMM page from `pmm::alloc_page` that has not been
@@ -1344,9 +1344,9 @@ mod vmo_rs {
         let (ptr, result) = fill_and_test(ptr);
         expect_true!(result);
 
-        // SAFETY: `ptr.as_ptr() as usize` is a valid virtual address previously returned by
-        // `map_object_internal` in `ka` that has not yet been freed.
-        let err = unsafe { ka.free_region(ptr.as_ptr() as usize) };
+        // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { ka.free_region(ptr.as_ptr().addr()) };
         expect_ok!(err, "unmapping object");
     }
 
@@ -3054,8 +3054,9 @@ mod vmo_rs {
             struct DeferCleanupMapping(*mut c_void);
             impl Drop for DeferCleanupMapping {
                 fn drop(&mut self) {
-                    // SAFETY: self.0 was allocated via map_object_internal and is not yet freed.
-                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0 as usize) };
+                    // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is
+                    // pinned by a pin this code owns, and nothing uses that mapping any more.
+                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0.addr()) };
                     assert!(res.is_ok());
                 }
             }
@@ -3765,8 +3766,9 @@ mod vmo_rs {
             struct DeferCleanupMapping(*mut c_void);
             impl Drop for DeferCleanupMapping {
                 fn drop(&mut self) {
-                    // SAFETY: self.0 was allocated via map_object_internal and is not yet freed.
-                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0 as usize) };
+                    // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is
+                    // pinned by a pin this code owns, and nothing uses that mapping any more.
+                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0.addr()) };
                     assert!(res.is_ok());
                 }
             }
@@ -4491,7 +4493,8 @@ mod vmo_rs {
         struct DeferCleanupMapping(usize);
         impl Drop for DeferCleanupMapping {
             fn drop(&mut self) {
-                // SAFETY: self.0 was allocated via map_object_internal and is not yet freed.
+                // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is pinned
+                // by a pin this code owns, and nothing uses that mapping any more.
                 let status = unsafe { VmAspace::kernel_aspace().free_region(self.0) };
                 assert!(status.is_ok());
             }

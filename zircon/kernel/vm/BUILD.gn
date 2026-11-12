@@ -421,7 +421,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",
-    "VmAspace_VMM_FLAG_.*",
     "kVmAspaceState.*",
   ]
   type_allowlist = [
@@ -451,8 +450,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   function_blocklist = [ "VmAspace_.*" ]
   function_allowlist = [
     "cpp_arch_vm_aspace_accessed_since_last_check",
-    "cpp_vm_aspace_alloc_contiguous",
-    "cpp_vm_aspace_alloc_physical",
     "cpp_vm_aspace_canary",
     "cpp_vm_aspace_create",
     "cpp_vm_aspace_create_unified",
@@ -461,13 +458,11 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "cpp_vm_aspace_drop_all_user_page_tables",
     "cpp_vm_aspace_dump_all_aspaces",
     "cpp_vm_aspace_free",
-    "cpp_vm_aspace_free_region",
     "cpp_vm_aspace_get_memory_usage",
     "cpp_vm_aspace_get_ref_counted",
     "cpp_vm_aspace_harvest_all_user_accessed_bits",
     "cpp_vm_aspace_kernel_aspace",
     "cpp_vm_aspace_kernel_aspace_init_pre_heap",
-    "cpp_vm_aspace_map_object_internal",
     "cpp_vm_aspace_state",
     "cpp_vmm_page_fault_handler",
     "cpp_vmm_set_active_aspace",
@@ -486,7 +481,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
 
   deps = [
     ":page-bindings",
-    ":vm-object-bindings",
     "//sdk/rust/zx-types",
   ]
 
@@ -495,7 +489,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "#![no_std]",
 
     "use zx_types::zx_status_t;",
-    "use vm_object_bindings::VmObject;",
     "use zx_types::zx_paddr_t as paddr_t;",
     "use zx_types::zx_vaddr_t as vaddr_t;",
     "use page_bindings::vm_page_t as vm_page;",

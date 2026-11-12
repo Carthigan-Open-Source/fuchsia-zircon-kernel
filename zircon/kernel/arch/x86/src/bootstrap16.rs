@@ -196,8 +196,8 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     let mut cleanup = zr::defer(|| {
         let virt_addr = bootstrap_virt_addr_cell.get();
         if !virt_addr.is_null() {
-            // SAFETY: `virt_addr` was allocated from `kernel_aspace` in `x86_bootstrap16_acquire`
-            // and is being cleaned up on error exit.
+            // SAFETY: `virt_addr` is in a mapping of the root VMAR whose whole VMO range is pinned
+            // by a pin this code owns, and nothing uses that mapping any more.
             let _ = unsafe { kernel_aspace.free_region(virt_addr.addr()) };
         }
         // SAFETY: `BOOTSTRAP_LOCK` was acquired on the current thread above.
@@ -219,14 +219,13 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
         // These next two come implicitly from the shared kernel aspace:
         // 2) The kernel's version of the bootstrap code page (matched mapping)
         // 3) The page containing the aps_still_booting counter (matched mapping)
-        let mut vaddr = core::ptr::without_provenance_mut(bootstrap_phys_addr);
-        // SAFETY: `vaddr` is a valid local pointer and `bootstrap_phys_addr` is the reserved
-        // low-memory bootstrap physical region.
+        // SAFETY: The cache policy in the flags is appropriate for all mappings of the physical
+        // range, and creating this mapping is sound.
         let res = unsafe {
             new_aspace.alloc_physical(
                 b"bootstrap_mapping",
                 X86_BOOTSTRAP16_BUFFER_SIZE,
-                &mut vaddr,
+                Some(bootstrap_phys_addr),
                 page::SHIFT as u8,
                 PAddr(bootstrap_phys_addr),
                 vmm_flag::VALLOC_SPECIFIC,
@@ -251,24 +250,26 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
 
     // Map the AP bootstrap page and a low mem data page to configure
     // the AP processors with.
-    let mut bootstrap_virt_ptr: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `bootstrap_virt_ptr` is a valid local pointer and `bootstrap_phys_addr` is the
-    // reserved bootstrap physical region.
+    // SAFETY: The cache policy in the flags is appropriate for all mappings of the physical range,
+    // and creating this mapping is sound.
     let res = unsafe {
         kernel_aspace.alloc_physical(
             b"bootstrap16_aperture",
             X86_BOOTSTRAP16_BUFFER_SIZE,
-            &mut bootstrap_virt_ptr,    // requested virtual address
-            page::SHIFT as u8,          // alignment log2
-            PAddr(bootstrap_phys_addr), // physical address
-            0,                          // vmm flags
+            None,                                               // requested virtual address
+            page::SHIFT as u8,                                  // alignment log2
+            PAddr(bootstrap_phys_addr),                         // physical address
+            0,                                                  // vmm flags
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, // arch mmu flags
         )
     };
-    if let Err(status) = res {
-        tracef!("could not allocate AP bootstrap page: {}\n", status.into_raw());
-        return Err(status);
-    }
+    let bootstrap_virt_ptr: *mut c_void = match res {
+        Ok(base) => core::ptr::with_exposed_provenance_mut(base),
+        Err(status) => {
+            tracef!("could not allocate AP bootstrap page: {}\n", status.into_raw());
+            return Err(status);
+        }
+    };
     debug_assert!(!bootstrap_virt_ptr.is_null());
     bootstrap_virt_addr_cell.set(bootstrap_virt_ptr);
     let bootstrap_virt_u8 = bootstrap_virt_ptr.cast::<u8>();
@@ -404,8 +405,8 @@ pub(super) unsafe fn x86_bootstrap16_release(bootstrap_aperture: *mut c_void) {
     debug_assert!(BOOTSTRAP_LOCK.is_held());
     let kernel_aspace = VmAspace::kernel_aspace();
     let addr = bootstrap_aperture.addr() - page::SIZE;
-    // SAFETY: `addr` is the base virtual address of the 3-page `bootstrap16_aperture` region
-    // allocated in `x86_bootstrap16_acquire`.
+    // SAFETY: `addr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin this
+    // code owns, and nothing uses that mapping any more.
     let _ = unsafe { kernel_aspace.free_region(addr) };
 
     // SAFETY: `BOOTSTRAP_LOCK` was acquired in `x86_bootstrap16_acquire` on the current thread.

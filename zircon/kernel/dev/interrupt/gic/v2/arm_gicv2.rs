@@ -662,23 +662,28 @@ extern "C" fn sgi_halt_handler(_: *mut c_void) {
 }
 
 /// Maps a physical region into the kernel address space, returning its virtual address.
-fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
-    let mut ptr: *mut c_void = core::ptr::null_mut();
+///
+/// # Safety
+///
+/// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
+/// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
+/// kernel mapping of it is sound.
+unsafe fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_void, Status> {
     let aspace = VmAspace::kernel_aspace();
-    // SAFETY: `ptr` is a valid out parameter and the requested region is a device aperture
-    // handed to us by the boot loader.
-    unsafe {
+    // SAFETY: The caller guarantees that uncached-device is appropriate for all mappings of the
+    // physical range, and that creating this mapping is sound.
+    let base = unsafe {
         aspace.alloc_physical(
             name,
             size,
-            &mut ptr,
+            None,
             page::SHIFT as u8,
             PAddr(phys_base as usize),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
-        )?;
-    }
-    Ok(ptr)
+        )?
+    };
+    Ok(core::ptr::with_exposed_provenance_mut(base))
 }
 
 // Init hooks
@@ -741,7 +746,9 @@ pub unsafe extern "C" fn rust_arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver
 
     // Map the mmio region.
     let mmio_phys = MMIO_PHYS.load(Ordering::Relaxed);
-    let gic_base = match map_region(mmio_phys, mmio_size, b"gicv2") {
+    // SAFETY: Uncached-device is appropriate for all mappings of the GICv2 MMIO range, and
+    // creating a read-write kernel mapping of it is sound.
+    let gic_base = match unsafe { map_region(mmio_phys, mmio_size, b"gicv2") } {
         Ok(ptr) => ptr,
         Err(status) => panic!("Could not allocate GICv2 mmio region: {}\n", status.into_raw()),
     };
@@ -781,7 +788,10 @@ pub unsafe extern "C" fn rust_arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver
     let msi_frame_phys = MSI_FRAME_PHYS.load(Ordering::Relaxed);
     if USE_MSI.load(Ordering::Relaxed) && msi_frame_phys != 0 {
         // map in the gicv2m aperture
-        let frame_base = match map_region(msi_frame_phys, regs::GICV2M_FRAME_REG_SIZE, b"gicv2m") {
+        // SAFETY: Uncached-device is appropriate for all mappings of the GICv2m frame, and
+        // creating a read-write kernel mapping of it is sound.
+        let frame = unsafe { map_region(msi_frame_phys, regs::GICV2M_FRAME_REG_SIZE, b"gicv2m") };
+        let frame_base = match frame {
             Ok(ptr) => ptr,
             Err(status) => {
                 panic!("Could not allocate GICv2m mmio region: {}\n", status.into_raw())

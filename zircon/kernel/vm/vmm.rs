@@ -104,9 +104,13 @@ mod console {
     ///
     /// - `argc` must be `>= 1` and `argv` must be non-null and valid for reads of `argc`
     ///   initialized `CmdArgs` entries for the duration of the call.
-    /// - For subcommands that take raw addresses (`alloc_physical`, `free_region`, `free_aspace`,
+    /// - For subcommands that take raw addresses (`alloc_physical`, `free_aspace`,
     ///   `set_test_aspace`), the caller-supplied address arguments must refer to valid physical
-    ///   ranges, region addresses, or live `VmAspace` instances respectively.
+    ///   ranges or live `VmAspace` instances respectively.
+    /// - For `alloc_physical`, uncached-device is an appropriate cache policy for all mappings of
+    ///   the physical range, and creating a read-write kernel mapping of it is sound.
+    /// - For `free_region`, the address is in a mapping of the root VMAR whose whole VMO range is
+    ///   pinned by a pin the caller owns, and nothing uses that mapping any more.
     unsafe extern "C" fn cmd_vmm(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
         if argc <= 0 || argv.is_null() {
             return Status::INTERNAL.into_raw();
@@ -152,13 +156,14 @@ mod console {
 
             let mut ptr = core::ptr::without_provenance_mut::<c_void>(0x99);
             let align = if args.len() >= 5 { args[4].arg_uint as u8 } else { 0u8 };
-            // SAFETY: Console debugging command mapping user-supplied physical address range into
-            // the test address space.
-            let err = Status::result_into_raw(unsafe {
+            let size = args[3].arg_uint as usize;
+            // SAFETY: The cache policy in the flags is appropriate for all mappings of the
+            // physical range, and creating this mapping is sound.
+            let res = unsafe {
                 test_aspace.alloc_physical(
                     b"physical test",
-                    args[3].arg_uint as usize,
-                    &mut ptr,
+                    size,
+                    None,
                     align,
                     PAddr(args[2].arg_uint as usize),
                     0,
@@ -166,7 +171,13 @@ mod console {
                         | ARCH_MMU_FLAG_PERM_READ
                         | ARCH_MMU_FLAG_PERM_WRITE,
                 )
-            });
+            };
+            if let Ok(base) = res
+                && size != 0
+            {
+                ptr = core::ptr::with_exposed_provenance_mut(base);
+            }
+            let err = Status::result_into_raw(res.map(|_| ()));
             kprintln!("VmAspace::AllocPhysical returns {}, ptr {:p}", err, ptr);
         } else if subcmd == "alloc_contig" {
             if args.len() < 3 {
@@ -175,26 +186,30 @@ mod console {
 
             let mut ptr = core::ptr::without_provenance_mut::<c_void>(0x99);
             let align = if args.len() >= 4 { args[3].arg_uint as u8 } else { 0u8 };
-            // SAFETY: Console debugging command allocating contiguous memory in the test address
-            // space.
-            let err = Status::result_into_raw(unsafe {
+            // SAFETY: Creating a mapping of a new contiguous VMO is sound.
+            let res = unsafe {
                 test_aspace.alloc_contiguous(
                     b"contig test",
                     args[2].arg_uint as usize,
-                    &mut ptr,
+                    None,
                     align,
                     0,
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                 )
-            });
+            };
+            if let Ok(base) = res {
+                ptr = core::ptr::with_exposed_provenance_mut(base);
+            }
+            let err = Status::result_into_raw(res.map(|_| ()));
             kprintln!("VmAspace::AllocContiguous returns {}, ptr {:p}", err, ptr);
         } else if subcmd == "free_region" {
             if args.len() < 3 {
                 return not_enough_args();
             }
 
-            // SAFETY: Console debugging command freeing a user-supplied region address in the test
-            // address space.
+            // SAFETY: The caller guarantees that `args[2].arg_uint` is in a mapping of the root
+            // VMAR whose whole VMO range is pinned by a pin the caller owns, and that nothing uses
+            // that mapping any more.
             let err = Status::result_into_raw(unsafe {
                 test_aspace.free_region(args[2].arg_uint as usize)
             });

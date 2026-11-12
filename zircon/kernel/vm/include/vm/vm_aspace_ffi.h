@@ -9,8 +9,6 @@
 
 #include <zircon/types.h>
 
-#include <vm/vm_object.h>
-
 #include "vm/vm_aspace.h"
 
 extern "C" {
@@ -31,16 +29,6 @@ void cpp_vm_aspace_dump_all_aspaces(bool verbose);
 void cpp_vm_aspace_harvest_all_user_accessed_bits(
     ArchVmAspaceInterface::NonTerminalAction non_terminal_action,
     ArchVmAspaceInterface::TerminalAction terminal_action);
-zx_status_t cpp_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
-                                         void** ptr, uint8_t align_pow2, paddr_t paddr,
-                                         uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-zx_status_t cpp_vm_aspace_alloc_contiguous(VmAspace* aspace, const char* name, size_t size,
-                                           void** ptr, uint8_t align_pow2, uint vmm_flags,
-                                           arch_mmu_flags_t arch_mmu_flags);
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_map_object_internal(
-    VmAspace* aspace, VmObject* vmo, const char* name, uint64_t offset, size_t size, void** ptr,
-    uint8_t align_pow2, uint32_t vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-zx_status_t cpp_vm_aspace_free_region(VmAspace* aspace, vaddr_t va);
 void cpp_vm_aspace_free(VmAspace* aspace);
 }
 

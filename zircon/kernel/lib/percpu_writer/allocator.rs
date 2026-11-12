@@ -72,13 +72,13 @@ impl KernelAspaceAllocator {
     ///
     /// # Safety
     ///
-    /// If `ptr` is `Some`, it must be the base address of a live region allocated by
-    /// [`Self::allocate`] in the kernel address space that is no longer in use.
+    /// If `ptr` is `Some`, it is the base address of a region allocated by [`Self::allocate`] in
+    /// the kernel address space and not freed since, and nothing uses that region any more.
     pub unsafe fn free(ptr: Option<NonNull<u8>>) {
         if let Some(ptr) = ptr {
             let kaspace = VmAspace::kernel_aspace();
-            // SAFETY: The caller guarantees `ptr` is the base address of a live region in the
-            // kernel address space that is no longer in use.
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
             let _ = unsafe { kaspace.free_region(ptr.addr().get()) };
         }
     }

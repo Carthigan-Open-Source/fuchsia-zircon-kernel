@@ -193,25 +193,26 @@ pub extern "C" fn apic_vm_init() {
         }
         // Create a mapping for the page of MMIO registers
         let kernel_aspace = VmAspace::kernel_aspace();
-        let mut vaddr: *mut core::ffi::c_void = core::ptr::null_mut();
-        // SAFETY: Allocating physical LAPIC management page in kernel aspace.
+        // SAFETY: The cache policy in the flags is appropriate for all mappings of the physical
+        // range, and creating this mapping is sound.
         let res = unsafe {
             kernel_aspace.alloc_physical(
                 b"lapic",
                 page::SIZE,
-                &mut vaddr,
+                None,
                 page::SHIFT as u8,
                 crate::kernel::types::PAddr(APIC_PHYS_BASE),
                 0,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
             )
         };
-        if let Err(res) = res {
-            panic!("Could not allocate APIC management page: {:?}", res);
-        }
+        let vaddr = match res {
+            Ok(vaddr) => vaddr,
+            Err(res) => panic!("Could not allocate APIC management page: {:?}", res),
+        };
         // SAFETY: Storing mapped virtual address.
         unsafe {
-            APIC_VIRT_BASE = vaddr as usize;
+            APIC_VIRT_BASE = vaddr;
             assert!(APIC_VIRT_BASE != 0);
         }
     }

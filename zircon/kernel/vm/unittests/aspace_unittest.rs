@@ -76,19 +76,13 @@ mod aspace_rs {
         let alloc_size = 256 * 1024;
 
         // allocate a region of memory
-        let mut ptr = core::ptr::null_mut();
         let kaspace = VmAspace::kernel_aspace();
-        let err = unsafe {
-            kaspace.alloc_contiguous(
-                b"test",
-                alloc_size,
-                &mut ptr,
-                0,
-                vmm_flag::COMMIT,
-                ARCH_RW_FLAGS,
-            )
+        // SAFETY: Creating a mapping of a new contiguous VMO is sound.
+        let base = unsafe {
+            kaspace.alloc_contiguous(b"test", alloc_size, None, 0, vmm_flag::COMMIT, ARCH_RW_FLAGS)
         };
-        assert_ok!(err, "VmAspace::AllocContiguous region of memory");
+        let base = unwrap_ok!(base, "VmAspace::AllocContiguous region of memory");
+        let ptr: *mut c_void = core::ptr::with_exposed_provenance_mut(base);
         assert_nonnull!(ptr, "VmAspace::AllocContiguous region of memory");
 
         // fill with known pattern and test
@@ -112,8 +106,9 @@ mod aspace_rs {
         }
 
         // free the region
-        // SAFETY: `ptr as usize` is the base virtual address of the allocation in `kaspace`.
-        let err = unsafe { kaspace.free_region(ptr as usize) };
+        // SAFETY: `base` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin
+        // this code owns, and nothing uses that mapping any more.
+        let err = unsafe { kaspace.free_region(base) };
         expect_ok!(err, "VmAspace::FreeRegion region of memory");
     }
 
@@ -162,18 +157,17 @@ mod aspace_rs {
         expect_ok!(err, "VmAspace::Destroy");
     }
 
-    /// Checks that AllocContiguous fails when missing VMM_FLAG_COMMIT.
+    /// Checks that `alloc_contiguous` fails when missing `vmm_flag::COMMIT`.
     #[test]
     fn vmm_alloc_contiguous_missing_flag_commit_fails() {
-        // should have VmAspace::VMM_FLAG_COMMIT
+        // should have vmm_flag::COMMIT
         let zero_vmm_flags = 0u32;
-        let mut ptr = core::ptr::null_mut();
-        // SAFETY: `ptr` points to a valid pointer storage for `alloc_contiguous`.
+        // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let err = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
                 b"test",
                 PAGE_SIZE_USIZE,
-                &mut ptr,
+                None,
                 0,
                 zero_vmm_flags,
                 ARCH_RW_FLAGS,
@@ -182,17 +176,16 @@ mod aspace_rs {
         assert_err!(err, Status::INVALID_ARGS);
     }
 
-    /// Checks that AllocContiguous fails with zero size.
+    /// Checks that `alloc_contiguous` fails with zero size.
     #[test]
     fn vmm_alloc_contiguous_zero_size_fails() {
         let zero_size = 0usize;
-        let mut ptr = core::ptr::null_mut();
-        // SAFETY: `ptr` points to a valid pointer storage for `alloc_contiguous`.
+        // SAFETY: Creating a mapping of a new contiguous VMO is sound.
         let err = unsafe {
             VmAspace::kernel_aspace().alloc_contiguous(
                 b"test",
                 zero_size,
-                &mut ptr,
+                None,
                 0,
                 vmm_flag::COMMIT,
                 ARCH_RW_FLAGS,
