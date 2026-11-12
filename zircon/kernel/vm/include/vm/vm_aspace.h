@@ -273,10 +273,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
 
   static AslrConfig CreateAslrConfig(Type type);
 
-  // Returns whether this aspace is a guest physical address space.
-  // TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
-  bool is_guest_physical() const;
-
   void AssertCanary() const;
   void set_aspace_destroyed_locked() TA_REQ(lock());
   const uint8_t* aslr_seed() const;
@@ -324,7 +320,6 @@ void rust_vm_aspace_set_aspace_destroyed_locked(VmAspace* aspace);
 uint8_t* rust_vm_aspace_pt_harvest_since_active_locked(VmAspace* aspace);
 fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
 fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
-bool rust_vm_aspace_is_guest_physical(const VmAspace* aspace);
 zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
                                           void** ptr, uint8_t align_pow2, paddr_t paddr,
                                           uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
@@ -349,7 +344,6 @@ inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
 inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
   return *rust_vm_aspace_vdso_code_mapping_ptr_locked(this);
 }
-inline bool VmAspace::is_guest_physical() const { return rust_vm_aspace_is_guest_physical(this); }
 inline void VmAspace::AssertCanary() const { rust_vm_aspace_assert_canary(this); }
 inline void VmAspace::set_aspace_destroyed_locked() {
   rust_vm_aspace_set_aspace_destroyed_locked(this);

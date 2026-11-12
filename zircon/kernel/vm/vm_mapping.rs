@@ -640,7 +640,7 @@ impl VmMapping {
 
     /// private constructor, use `VmAddressRegion::create...()` instead
     #[expect(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         parent: &VmAddressRegion,
         private_clone: bool,
         base: usize,
@@ -4322,20 +4322,6 @@ pub extern "C" fn rust_vm_mapping_decommit_range(
     Status::result_into_raw(this.decommit_range(offset, len))
 }
 
-/// # Safety
-///
-/// The aspace lock is held and the object lock is not held.
-#[inline(never)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_set_mem_priority_locked(
-    this: &VmMapping,
-    priority: MemoryPriority,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    this.set_memory_priority_locked::<false>(&mut token, priority);
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_map_range(
     this: &VmMapping,
@@ -4486,51 +4472,9 @@ pub extern "C" fn rust_vm_mapping_get_attributed_memory(
     out_counts.write(this.get_attributed_memory());
 }
 
-/// # Safety
-///
-/// `this` points to a live `VmMapping`. The region lock, the aspace lock, and the object lock are
-/// not held, and the children of the parent are not being iterated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_force_writable(
-    this: *const VmMapping,
-    out_mapping: &mut *mut bindings::VmMapping,
-) -> Result<(), Status> {
-    // Take a ref to ourselves in case we drop the last one when removing from our parent.
-    // SAFETY: `this` points to a live `VmMapping`.
-    let this = RefPtr::from_ref(unsafe { &*this });
-    *out_mapping = RefPtr::into_raw(VmMapping::force_writable(this)?).cast_mut().cast();
-    Ok(())
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_mark_mergeable(mapping: RefPtr<VmMapping>) {
     VmMapping::mark_mergeable(mapping);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_create(
-    parent: &VmAddressRegion,
-    private_clone: bool,
-    base: usize,
-    size: usize,
-    vmar_flags: u32,
-    vmo: RefPtr<VmObject>,
-    vmo_offset: u64,
-    arch_mmu_flags: ArchMmuFlags,
-    mergeable: Mergeable,
-) -> Option<RefPtr<VmMapping>> {
-    let init = VmMapping::new(
-        parent,
-        private_clone,
-        base,
-        size,
-        vmar_flags,
-        vmo,
-        vmo_offset,
-        arch_mmu_flags,
-        mergeable,
-    );
-    RefPtr::pin_init(init).ok()
 }
 
 /// # Safety

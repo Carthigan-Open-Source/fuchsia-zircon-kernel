@@ -3393,7 +3393,7 @@ pub unsafe extern "C" fn rust_riscv64_aspace_pick_spot(
     aspace.canary.assert();
     // riscv64 places no architectural constraint on where a mapping may go, so
     // the bottom of the gap the caller found is always acceptable.  The caller
-    // (VmAddressRegion::AllocSpotLockedRegion) treats anything outside the gap as
+    // (VmAddressRegion::alloc_spot_locked_region) treats anything outside the gap as
     // an allocation failure and panics, so this must return a usable address.
     (base + page::SIZE - 1) & !PAGE_MASK
 }

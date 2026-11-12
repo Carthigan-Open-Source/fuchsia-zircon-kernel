@@ -16,11 +16,13 @@ use super::vm_address_region_enumerator::{
 use super::vm_aspace::{
     VmAspace, VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmAspaceRegionMutex,
 };
-use super::vm_mapping::VmMapping;
+use super::vm_mapping::{Mergeable, VmMapping};
 use super::vm_object::{EvictionHint, VmObject, VmObjectLockClass};
+use crate::counters::define_kcounter;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInOutPtr;
+use crate::userabi::vdso::VDso;
 use ::page as kernel_page;
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
@@ -41,6 +43,19 @@ use zx_status::Status;
 use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
 
 const LOCAL_TRACE: u32 = 0;
+
+// Number of attempted address range mapping, regardless of arguments.
+define_kcounter!(VM_REGION_MAP_ALL_ATTEMPT, "vm.region.map.all.attempt", Sum);
+// Number of successful address range mapping.
+define_kcounter!(VM_REGION_MAP_ALL_SUCCESS, "vm.region.map.all.success", Sum);
+// Number of attempted mapping at a specified address.
+define_kcounter!(VM_REGION_MAP_SPECIFIC_ATTEMPT, "vm.region.map.specific.attempt", Sum);
+// Number of successful mapping at a specified address.
+define_kcounter!(VM_REGION_MAP_SPECIFIC_SUCCESS, "vm.region.map.specific.success", Sum);
+// Number of attempted address range mapping with a requested upper limit.
+define_kcounter!(VM_REGION_MAP_UPPER_BOUND_ATTEMPT, "vm.region.map.upper_bound.attempt", Sum);
+// Number of successful address range mapping with a requested upper limit.
+define_kcounter!(VM_REGION_MAP_UPPER_BOUND_SUCCESS, "vm.region.map.upper_bound.success", Sum);
 
 pub mod flag {
     use vm_address_region_bindings as bindings;
@@ -87,18 +102,6 @@ pub enum MemoryPriority {
     /// High priority prevents all reclamation.
     High = 1,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<MemoryPriority>()
-        == core::mem::size_of::<bindings::VmAddressRegionOrMapping_MemoryPriority>()
-);
-zr::static_assert!(
-    MemoryPriority::Default as u8
-        == bindings::VmAddressRegionOrMapping_MemoryPriority::DEFAULT as u8
-);
-zr::static_assert!(
-    MemoryPriority::High as u8 == bindings::VmAddressRegionOrMapping_MemoryPriority::HIGH as u8
-);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,6 +645,18 @@ impl VmMapping {
         // SAFETY: The object lock is held.
         unsafe { *(**self).state().life_cycle.get() }
     }
+
+    #[inline]
+    fn into_region_or_mapping(this: RefPtr<Self>) -> RefPtr<VmAddressRegionOrMapping> {
+        let raw = RefPtr::into_raw(this).cast_mut().cast::<bindings::VmMapping>();
+        // SAFETY: `raw` points to a live `VmMapping`.
+        let region_or_mapping =
+            unsafe { bindings::cpp_vm_mapping_as_vm_address_region_or_mapping(raw) };
+        // SAFETY: `region_or_mapping` points to the `VmAddressRegionOrMapping` base of `raw`,
+        // and the result takes the owning reference from `RefPtr::into_raw(this)`. `raw` was
+        // allocated as a `VmMapping`, which `VmAddressRegionOrMapping::recycle` can free.
+        unsafe { RefPtr::from_raw(region_or_mapping.cast()) }
+    }
 }
 
 enum RegionOrMapping<'a> {
@@ -790,6 +805,295 @@ impl VmAddressRegion {
         Ok(vmar)
     }
 
+    /// Helper to share code between `create_sub_vmar` and `create_vm_mapping`.
+    ///
+    /// # Safety
+    ///
+    /// `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
+    /// `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
+    /// `flag::SPECIFIC_OVERWRITE`, nothing may access
+    /// `[self.base() + offset, self.base() + offset + size)`, or the rest of any large page
+    /// it partly covers, in a way that relies on it staying mapped, and no Rust reference into
+    /// that memory may be live.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn create_sub_vmar_internal(
+        &self,
+        offset: usize,
+        size: usize,
+        align_pow2: u8,
+        vmar_flags: u32,
+        vmo: Option<RefPtr<VmObject>>,
+        vmo_offset: u64,
+        arch_mmu_flags: ArchMmuFlags,
+        name: &CStr,
+    ) -> Result<(RefPtr<VmAddressRegionOrMapping>, VAddr), Status> {
+        // SAFETY: `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
+        // `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
+        // `flag::SPECIFIC_OVERWRITE`, nothing relies on
+        // `[self.base() + offset, self.base() + offset + size)`, or on the rest of any large page
+        // it partly covers, staying mapped, and no Rust reference into that memory is live.
+        let result = unsafe {
+            self.create_sub_vmar_inner(
+                offset,
+                size,
+                align_pow2,
+                vmar_flags,
+                vmo,
+                vmo_offset,
+                arch_mmu_flags,
+                name,
+            )
+        };
+
+        let is_specific = vmar_flags & (flag::SPECIFIC | flag::SPECIFIC_OVERWRITE) != 0;
+        let is_upper_bound = vmar_flags & flag::OFFSET_IS_UPPER_LIMIT != 0;
+
+        VM_REGION_MAP_ALL_ATTEMPT.add(1);
+        if is_specific {
+            VM_REGION_MAP_SPECIFIC_ATTEMPT.add(1);
+        } else if is_upper_bound {
+            VM_REGION_MAP_UPPER_BOUND_ATTEMPT.add(1);
+        }
+
+        if result.is_ok() {
+            VM_REGION_MAP_ALL_SUCCESS.add(1);
+            if is_specific {
+                VM_REGION_MAP_SPECIFIC_SUCCESS.add(1);
+            } else if is_upper_bound {
+                VM_REGION_MAP_UPPER_BOUND_SUCCESS.add(1);
+            }
+        } else {
+            hint::cold_path();
+        }
+        result
+    }
+
+    /// # Safety
+    ///
+    /// `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
+    /// `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
+    /// `flag::SPECIFIC_OVERWRITE`, nothing may access
+    /// `[self.base() + offset, self.base() + offset + size)`, or the rest of any large page
+    /// it partly covers, in a way that relies on it staying mapped, and no Rust reference into
+    /// that memory may be live.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn create_sub_vmar_inner(
+        &self,
+        offset: usize,
+        size: usize,
+        align_pow2: u8,
+        mut vmar_flags: u32,
+        vmo: Option<RefPtr<VmObject>>,
+        vmo_offset: u64,
+        arch_mmu_flags: ArchMmuFlags,
+        name: &CStr,
+    ) -> Result<(RefPtr<VmAddressRegionOrMapping>, VAddr), Status> {
+        let vmar: RefPtr<VmAddressRegionOrMapping>;
+        let (new_base, memory_priority) = {
+            ksync::lock!(let mut region_guard = self.region_lock().lock());
+            if self.state_locked_region(region_guard.token()) != LifeCycleState::Alive {
+                hint::cold_path();
+                return Err(Status::BAD_STATE);
+            }
+
+            if size == 0 {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+
+            // Check if there are any RWX privileges that the child would have that the
+            // parent does not.
+            if vmar_flags & !self.flags() & flag::CAN_RWX_FLAGS != 0 {
+                hint::cold_path();
+                return Err(Status::ACCESS_DENIED);
+            }
+
+            // Extract the creation only flags out of `vmar_flags`, leaving the remaining to be
+            // stored permanently in the object.
+            let is_specific_overwrite = vmar_flags & flag::SPECIFIC_OVERWRITE != 0;
+            let is_specific = (vmar_flags & flag::SPECIFIC != 0) || is_specific_overwrite;
+            let is_upper_bound = vmar_flags & flag::OFFSET_IS_UPPER_LIMIT != 0;
+            vmar_flags &=
+                !(flag::SPECIFIC_OVERWRITE | flag::SPECIFIC | flag::OFFSET_IS_UPPER_LIMIT);
+            if is_specific && is_upper_bound {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+            if !is_specific && !is_upper_bound && offset != 0 {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+            if !kernel_page::is_page_rounded(offset) {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+
+            // Check that we have the required privileges if we want a SPECIFIC or
+            // UPPER_LIMIT mapping.
+            if (is_specific || is_upper_bound) && self.flags() & flag::CAN_MAP_SPECIFIC == 0 {
+                hint::cold_path();
+                return Err(Status::ACCESS_DENIED);
+            }
+
+            if !is_upper_bound && (offset >= self.size() || size > self.size() - offset) {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+            if is_upper_bound && (offset > self.size() || size > self.size() || size > offset) {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+
+            let new_base = if is_specific {
+                // This would not overflow because offset <= size() - 1,
+                // base() + offset <= base() + size() - 1.
+                let new_base = VAddr(self.base().0 + offset);
+                if align_pow2 > 0 {
+                    let align_mask = (1usize << align_pow2) - 1;
+                    if (new_base.0 & align_mask) != 0 {
+                        hint::cold_path();
+                        return Err(Status::INVALID_ARGS);
+                    }
+                }
+                if !region_list::is_range_available(self, region_guard.token(), new_base, size) {
+                    if is_specific_overwrite {
+                        ksync::lock!(let mut guard = self.lock().lock());
+                        let vmo = vmo.expect("vmo must be set");
+                        // SAFETY: `self` was verified `Alive` and `size != 0` was checked above,
+                        // `size` is page aligned by caller precondition, and `new_base`
+                        // (`self.base() + offset`) is page aligned because `self` is `Alive` and
+                        // `offset` is page aligned and in bounds. As `vmo` is `Some`, the caller
+                        // guarantees `vmo_offset` is page aligned and `vmo_offset + size as u64`
+                        // does not overflow. With `flag::SPECIFIC_OVERWRITE` set, the caller
+                        // guarantees nothing relies on `[new_base, new_base + size)`, or on the
+                        // rest of any large page it partly covers, staying mapped, and no Rust
+                        // reference into that memory is live.
+                        let vmar = unsafe {
+                            self.overwrite_vm_mapping_locked(
+                                region_guard.as_mut().token_mut(),
+                                guard.as_mut().token_mut(),
+                                new_base,
+                                size,
+                                vmar_flags,
+                                vmo,
+                                vmo_offset,
+                                arch_mmu_flags,
+                            )
+                        }?;
+                        return Ok((vmar, new_base));
+                    }
+                    hint::cold_path();
+                    return Err(Status::ALREADY_EXISTS);
+                }
+                new_base
+            } else {
+                // If we're not mapping to a specific place, search for an opening.
+                let upper_bound = if is_upper_bound {
+                    VAddr(self.base().0.wrapping_add(offset))
+                } else {
+                    VAddr(usize::MAX)
+                };
+                self.alloc_spot_locked_region(
+                    region_guard.token(),
+                    size,
+                    align_pow2,
+                    arch_mmu_flags,
+                    upper_bound,
+                )?
+            };
+
+            // Notice if this is an executable mapping from the vDSO VMO
+            // before we lose the VMO reference by moving `vmo`.
+            let is_vdso_code = vmo.as_ref().is_some_and(|vmo| {
+                (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 && VDso::vmo_is_vdso(vmo)
+            });
+
+            let created = if let Some(vmo) = vmo {
+                // Check that VMOs that back kernel mappings start off with their pages pinned,
+                // unless the dynamic flag has been set to opt out of this specific check.
+                debug_assert!(
+                    self.aspace().is_user()
+                        || self.aspace().is_guest_physical()
+                        || vmar_flags & flag::DEBUG_DYNAMIC_KERNEL_MAPPING != 0
+                        || vmo.debug_is_range_pinned(vmo_offset, size as u64)
+                );
+                RefPtr::pin_init(VmMapping::new(
+                    self,
+                    false,
+                    new_base.0,
+                    size,
+                    vmar_flags,
+                    vmo,
+                    if is_upper_bound { 0 } else { vmo_offset },
+                    arch_mmu_flags,
+                    Mergeable::No,
+                ))
+                .ok()
+                .map(VmMapping::into_region_or_mapping)
+            } else {
+                RefPtr::pin_init(VmAddressRegion::new_child(
+                    self, new_base.0, size, vmar_flags, name,
+                ))
+                .ok()
+                .map(VmAddressRegion::into_region_or_mapping)
+            };
+
+            let Some(created) = created else {
+                hint::cold_path();
+                return Err(Status::NO_MEMORY);
+            };
+            vmar = created;
+
+            ksync::lock!(let mut guard = self.lock().lock());
+
+            if is_vdso_code {
+                hint::cold_path();
+                // For an executable mapping of the vDSO, allow only one per process
+                // and only for the valid range of the image.
+                if !self.aspace().vdso_code_mapping_locked(guard.token()).is_null()
+                    || !VDso::valid_code_mapping(vmo_offset, size)
+                {
+                    hint::cold_path();
+                    return Err(Status::ACCESS_DENIED);
+                }
+                let mapping = VmAddressRegionOrMapping::into_vm_mapping(vmar.clone())
+                    .expect("vDSO code mapping is a mapping");
+                self.aspace().set_vdso_code_mapping_locked(guard.as_mut().token_mut(), mapping);
+            }
+
+            debug_assert!(vmar.lock_is_held());
+            debug_assert!(vmar.region_lock_is_held());
+            // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
+            // `self`, and a local `RefPtr` holds an owning reference to it across the call.
+            // `is_range_available` or `alloc_spot_locked_region` verified that no child of `self`
+            // has base `new_base`, and `region_guard` has been held continuously since.
+            unsafe {
+                vmar.activate(region_guard.as_mut().token_mut(), guard.as_mut().token_mut())
+            }?;
+            // Propagate any memory priority settings. This should only fail if not alive, but we
+            // hold the lock and just made it alive, so that cannot happen.
+            let priority = self.memory_priority_locked(guard.token());
+            match vmar.downcast() {
+                RegionOrMapping::Mapping(downcast_mapping) => {
+                    downcast_mapping
+                        .set_memory_priority_locked::<false>(guard.as_mut().token_mut(), priority);
+                }
+                RegionOrMapping::Region(downcast_vmar) => {
+                    let status = downcast_vmar
+                        .set_memory_priority_locked(guard.as_mut().token_mut(), priority);
+                    debug_assert!(status.is_ok(), "status: {}", Status::result_into_raw(status));
+                }
+            }
+            (new_base, priority)
+        };
+
+        if memory_priority == MemoryPriority::High {
+            hint::cold_path();
+            vmar.commit_high_memory_priority();
+        }
+        Ok((vmar, new_base))
+    }
+
     /// Creates a subregion of this region.
     pub fn create_sub_vmar(
         &self,
@@ -858,6 +1162,84 @@ impl VmAddressRegion {
         // SAFETY: on `ZX_OK`, `raw` is an owned reference to a live `VmMapping`.
         let mapping = unsafe { RefPtr::from_raw(raw.cast()) };
         Ok(MapResult { mapping, base })
+    }
+
+    /// Create a new `VmMapping` within this region, overwriting any existing
+    /// mappings that are in the way.  If the range crosses a subregion, the call
+    /// fails.
+    ///
+    /// # Safety
+    ///
+    /// `self` is in `LifeCycleState::Alive`, `size` is not zero, and `base` and `size` are page
+    /// aligned. `vmo_offset` is page aligned and `vmo_offset + size as u64` does not overflow.
+    /// Nothing may access `[base, base + size)`, or the rest of any large page it partly covers, in
+    /// a way that relies on it staying mapped, and no Rust reference into that memory may be live.
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn overwrite_vm_mapping_locked(
+        &self,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        base: VAddr,
+        size: usize,
+        vmar_flags: u32,
+        vmo: RefPtr<VmObject>,
+        vmo_offset: u64,
+        arch_mmu_flags: ArchMmuFlags,
+    ) -> Result<RefPtr<VmAddressRegionOrMapping>, Status> {
+        self.state().canary.assert();
+
+        let Ok(vmar) = RefPtr::pin_init(VmMapping::new(
+            self,
+            false,
+            base.0,
+            size,
+            vmar_flags,
+            vmo,
+            vmo_offset,
+            arch_mmu_flags,
+            Mergeable::No,
+        )) else {
+            hint::cold_path();
+            return Err(Status::NO_MEMORY);
+        };
+
+        // SAFETY: `size` is not zero, `base` and `size` are page aligned, nothing relies on
+        // `[base, base + size)`, or on the rest of any large page it partly covers, staying mapped,
+        // and no Rust reference into that memory is live.
+        unsafe {
+            self.unmap_internal_locked(
+                region_token,
+                aspace_token,
+                base,
+                size,
+                false, /* can_destroy_regions */
+            )
+        }?;
+
+        debug_assert!(vmar.lock_is_held());
+        debug_assert!(vmar.region_lock_is_held());
+        // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
+        // `self`, and a local `RefPtr` holds an owning reference to it across the call.
+        // `unmap_internal_locked` just cleared `[base, base + size)` under the held locks, and
+        // `size != 0`, so no child of `self` has base `base`.
+        if let Err(status) = unsafe { vmar.activate(region_token, aspace_token) } {
+            hint::cold_path();
+            // Activation can fail if an allocation needed to happen. Nothing can be done to
+            // rollback here so the only option is to propagate the `Status::NO_MEMORY` up. If this
+            // is happening in response to a user request then they will most likely panic, as
+            // users have no ability to resolve `Status::NO_MEMORY`.
+            assert!(status == Status::NO_MEMORY);
+            return Err(status);
+        }
+
+        // Propagate any memory priority settings. This should only fail if not alive, but we hold
+        // the lock and just made it alive, so that cannot happen.
+        let priority = self.memory_priority_locked(aspace_token);
+        vmar.set_memory_priority_locked::<false>(aspace_token, priority);
+
+        Ok(VmMapping::into_region_or_mapping(vmar))
     }
 
     /// Applies the given memory priority to this VMAR, which may or may not result in a change. Up
@@ -1422,7 +1804,7 @@ impl VmAddressRegion {
         }
     }
 
-    /// Implementation for `unmap()` and the C++ `OverwriteVmMappingLocked()` that does not acquire
+    /// Implementation for `unmap()` and `overwrite_vm_mapping_locked()` that does not acquire
     /// the region and aspace locks. If `can_destroy_regions` is true, then this may destroy
     /// VMARs that it completely covers.
     ///
@@ -2333,6 +2715,24 @@ pub(crate) mod region_list {
         unsafe { bindings::cpp_vm_address_region_subregions_size_slow(vmar.as_ffi_ptr()) }
     }
 
+    /// Check whether it would be valid to create a child in the range [base, base+size).
+    #[inline]
+    pub(super) fn is_range_available(
+        vmar: &VmAddressRegion,
+        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        base: VAddr,
+        size: usize,
+    ) -> bool {
+        // SAFETY: `vmar` is live and the region lock is held.
+        unsafe {
+            bindings::cpp_vm_address_region_subregions_is_range_available(
+                vmar.as_ffi_ptr(),
+                base.0,
+                size,
+            )
+        }
+    }
+
     /// Returns a cursor to the first region with base strictly greater than `addr`, or an end
     /// cursor if no such region exists.
     #[inline]
@@ -2676,18 +3076,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_state_locked(
 
 /// # Safety
 ///
-/// The region lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_state_locked_region(
-    this: &VmAddressRegionOrMapping,
-) -> LifeCycleState {
-    // SAFETY: The region lock is held by the caller.
-    let token = unsafe { LockToken::new() };
-    this.state_locked_region(&token)
-}
-
-/// # Safety
-///
 /// The region lock and the aspace lock are held, or no other reference to `this` exists.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_or_mapping_set_state_locked(
@@ -2699,18 +3087,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_set_state_locked(
     // SAFETY: The aspace lock is held by the caller, or no other reference to `this` exists.
     let aspace_token = unsafe { LockToken::new() };
     this.set_state_locked(&region_token, &aspace_token, state);
-}
-
-/// # Safety
-///
-/// The aspace lock is held, or no other reference to `this` exists.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_memory_priority_locked(
-    this: &VmAddressRegionOrMapping,
-) -> MemoryPriority {
-    // SAFETY: The aspace lock is held by the caller, or no other reference to `this` exists.
-    let token = unsafe { LockToken::new() };
-    this.memory_priority_locked(&token)
 }
 
 /// # Safety
@@ -2814,37 +3190,6 @@ pub unsafe extern "C" fn rust_vm_address_region_unmap(
 
 /// # Safety
 ///
-/// The region lock and the aspace lock are held and the object lock is not held. `size` is not
-/// zero, `base` and `size` are page aligned, nothing may access `[base, base + size)`, or the rest
-/// of any large page it partly covers, in a way that relies on it staying mapped, and no Rust
-/// reference into that memory may be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_unmap_internal_locked(
-    this: &VmAddressRegion,
-    base: usize,
-    size: usize,
-    can_destroy_regions: bool,
-) -> zx_status_t {
-    // SAFETY: The region lock is held.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, nothing relies on
-    // `[base, base + size)`, or on the rest of any large page it partly covers, staying mapped,
-    // and no Rust reference into that memory is live.
-    Status::result_into_raw(unsafe {
-        this.unmap_internal_locked(
-            &mut region_token,
-            &mut aspace_token,
-            VAddr(base),
-            size,
-            can_destroy_regions,
-        )
-    })
-}
-
-/// # Safety
-///
 /// The virtual address range `[base, base + size)`, and the rest of any page it partly covers, may
 /// have its permissions changed. Nothing may access that memory, or the rest of any large page it
 /// partly covers, in a way that relies on it staying mapped, and no Rust reference into it may be
@@ -2886,32 +3231,6 @@ pub extern "C" fn rust_vm_address_region_get_attributed_memory(
 
 /// # Safety
 ///
-/// The region lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_alloc_spot_locked_region(
-    this: &VmAddressRegion,
-    size: usize,
-    align_pow2: u8,
-    arch_mmu_flags: ArchMmuFlags,
-    spot: &mut MaybeUninit<usize>,
-    upper_limit: usize,
-) -> zx_status_t {
-    // SAFETY: The region lock is held by the caller.
-    let region_token = unsafe { LockToken::new() };
-    let result = this.alloc_spot_locked_region(
-        &region_token,
-        size,
-        align_pow2,
-        arch_mmu_flags,
-        VAddr(upper_limit),
-    );
-    Status::result_into_raw(result.map(|va| {
-        spot.write(va.0);
-    }))
-}
-
-/// # Safety
-///
 /// `this` points to a live `VmAddressRegionOrMapping` and the caller holds a reference to it for
 /// the duration of the call.
 #[unsafe(no_mangle)]
@@ -2945,26 +3264,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy_locked(
 
 /// # Safety
 ///
-/// The region lock and the aspace lock are held and the object lock is not held, the children of
-/// the parent are not being iterated, `this` is in `LifeCycleState::NotReady` with a live parent
-/// `VmAddressRegion`, no child of the parent has the same base as `this`, and `this` is kept alive
-/// by another owning reference for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_activate(
-    this: &VmAddressRegionOrMapping,
-) -> zx_status_t {
-    // SAFETY: The region lock is held by the caller.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    // SAFETY: `this` is in `LifeCycleState::NotReady` with a live parent, no child of the parent
-    // has the same base as `this`, and `this` is kept alive by another owning reference for the
-    // duration of the call.
-    Status::result_into_raw(unsafe { this.activate(&mut region_token, &mut aspace_token) })
-}
-
-/// # Safety
-///
 /// The region lock and the aspace lock are held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_or_mapping_dump_locked(
@@ -2977,34 +3276,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_dump_locked(
     // SAFETY: The aspace lock is held by the caller.
     let token = unsafe { LockToken::new() };
     this.dump_locked(&region_token, &token, depth, verbose);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_commit_high_memory_priority(
-    this: &VmAddressRegionOrMapping,
-) {
-    this.commit_high_memory_priority();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_set_memory_priority(
-    this: &VmAddressRegion,
-    priority: MemoryPriority,
-) -> zx_status_t {
-    Status::result_into_raw(this.set_memory_priority(priority))
-}
-
-/// # Safety
-///
-/// The aspace lock is held and the object lock is not held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_set_memory_priority_locked(
-    this: &VmAddressRegion,
-    priority: MemoryPriority,
-) -> zx_status_t {
-    // SAFETY: The aspace lock is held.
-    let mut token = unsafe { LockToken::new() };
-    Status::result_into_raw(this.set_memory_priority_locked(&mut token, priority))
 }
 
 /// # Safety
@@ -3031,18 +3302,54 @@ pub unsafe extern "C" fn rust_vm_address_region_create_root_locked(
 
 /// # Safety
 ///
-/// `name` points to a null-terminated string.
+/// `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
+/// `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
+/// `flag::SPECIFIC_OVERWRITE`, nothing may access
+/// `[this.base() + offset, this.base() + offset + size)`, or the rest of any large page it
+/// partly covers, in a way that relies on it staying mapped, and no Rust reference into that
+/// memory may be live. `name` is null or points to a valid null-terminated C string that is
+/// not modified during the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_create_child(
-    parent: &VmAddressRegion,
-    base: usize,
+pub unsafe extern "C" fn rust_vm_address_region_create_sub_vmar_internal(
+    this: &VmAddressRegion,
+    offset: usize,
     size: usize,
+    align_pow2: u8,
     vmar_flags: u32,
+    vmo: Option<RefPtr<VmObject>>,
+    vmo_offset: u64,
+    arch_mmu_flags: ArchMmuFlags,
     name: *const c_char,
-) -> Option<RefPtr<VmAddressRegion>> {
-    // SAFETY: `name` points to a null-terminated string.
-    let name = unsafe { CStr::from_ptr(name) };
-    RefPtr::pin_init(VmAddressRegion::new_child(parent, base, size, vmar_flags, name)).ok()
+    base_out: &mut MaybeUninit<usize>,
+    out: &mut MaybeUninit<RefPtr<VmAddressRegionOrMapping>>,
+) -> Result<(), Status> {
+    let name = if name.is_null() {
+        c""
+    } else {
+        // SAFETY: `name` points to a valid null-terminated C string that is not modified during
+        // the call.
+        unsafe { CStr::from_ptr(name) }
+    };
+    // SAFETY: `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
+    // `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
+    // `flag::SPECIFIC_OVERWRITE`, nothing relies on
+    // `[this.base() + offset, this.base() + offset + size)`, or on the rest of any large page it
+    // partly covers, staying mapped, and no Rust reference into that memory is live.
+    let (vmar, base) = unsafe {
+        this.create_sub_vmar_internal(
+            offset,
+            size,
+            align_pow2,
+            vmar_flags,
+            vmo,
+            vmo_offset,
+            arch_mmu_flags,
+            name,
+        )
+    }?;
+    base_out.write(base.0);
+    out.write(vmar);
+    Ok(())
 }
 
 /// # Safety

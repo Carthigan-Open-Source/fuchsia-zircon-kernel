@@ -40,16 +40,8 @@ zx_status_t VmAddressRegionOrMapping::DestroyLocked() {
   return rust_vm_address_region_or_mapping_destroy_locked(this);
 }
 
-zx_status_t VmAddressRegionOrMapping::Activate() {
-  return rust_vm_address_region_or_mapping_activate(this);
-}
-
 void VmAddressRegionOrMapping::DumpLocked(uint depth, bool verbose) const {
   rust_vm_address_region_or_mapping_dump_locked(this, depth, verbose);
-}
-
-void VmAddressRegionOrMapping::CommitHighMemoryPriority() {
-  rust_vm_address_region_or_mapping_commit_high_memory_priority(this);
 }
 
 void VmAddressRegionOrMapping::fbl_recycle() { rust_vm_address_region_or_mapping_recycle(this); }

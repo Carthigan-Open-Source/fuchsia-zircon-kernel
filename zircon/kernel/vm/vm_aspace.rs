@@ -623,6 +623,17 @@ impl VmAspace {
             .map_or(ptr::null(), RefPtr::as_ptr)
     }
 
+    pub(super) fn set_vdso_code_mapping_locked(
+        &self,
+        token: &mut LockToken<'_, VmAspaceLockClass>,
+        mapping: RefPtr<VmMapping>,
+    ) {
+        // SAFETY: The aspace lock is held.
+        let vdso_code_mapping = &mut **unsafe { self.state().vdso_code_mapping.get_mut(token) };
+        debug_assert!(vdso_code_mapping.is_none());
+        *vdso_code_mapping = Some(mapping);
+    }
+
     /// Helper function to test for collision with `vdso_code_mapping`.
     pub(super) fn intersects_vdso_code_locked(
         &self,
@@ -1729,11 +1740,6 @@ unsafe extern "C" fn rust_vm_aspace_vdso_code_mapping_ptr_locked(
     let mut token = unsafe { LockToken::new() };
     // SAFETY: The aspace lock is held.
     unsafe { this.state().vdso_code_mapping.as_mut_ptr(&mut token) }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_is_guest_physical(this: &VmAspace) -> bool {
-    this.is_guest_physical()
 }
 
 #[unsafe(no_mangle)]

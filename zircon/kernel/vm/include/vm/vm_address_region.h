@@ -22,7 +22,6 @@
 #include <fbl/ref_ptr.h>
 #include <ffl/saturating_arithmetic.h>
 #include <kernel/ffi.h>
-#include <ktl/limits.h>
 #include <vm/vm_address_region_observer.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_constants.h>
@@ -156,15 +155,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
 
   bool is_in_range(vaddr_t base, size_t size) const;
 
-  // Memory priorities that can be applied to VMARs and mappings to propagate to VMOs and page
-  // tables.
-  enum class MemoryPriority : bool {
-    // Default overcommit priority where reclamation is allowed.
-    DEFAULT,
-    // High priority prevents all reclamation.
-    HIGH,
-  };
-
   enum class LifeCycleState : uint8_t {
     // Initial state: not yet in the address space layout, so no Destroy() is needed
     NOT_READY,
@@ -188,8 +178,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   void fbl_recycle();
 
  protected:
-  // friend VmAddressRegion so it can access DestroyLocked
-  friend VmAddressRegion;
   template <VmAddressRegionEnumeratorType, typename>
   friend class VmAddressRegionEnumerator;
 
@@ -198,9 +186,7 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   friend fbl::RefPtr<VmAddressRegionOrMapping>;
 
   LifeCycleState state_locked() const TA_REQ(lock());
-  LifeCycleState state_locked_region() const TA_REQ(region_lock());
   void set_state_locked(LifeCycleState state) TA_REQ(lock()) TA_REQ(region_lock());
-  MemoryPriority memory_priority_locked() const TA_REQ(lock());
   VmAddressRegion* parent_locked() const TA_REQ(lock());
   void set_parent_locked(VmAddressRegion* parent) TA_REQ(lock());
 
@@ -212,26 +198,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   bool is_valid_mapping_flags(arch_mmu_flags_t arch_mmu_flags);
 
   zx_status_t DestroyLocked() TA_REQ(lock()) TA_REQ(region_lock());
-
-  // Performs any actions necessary to apply a high memory priority over the given range.
-  // This method is always safe to call as it will internally check the memory priority status and
-  // skip if necessary, so the caller does not need to worry about races with a different memory
-  // priority being applied.
-  // As this may need to acquire the lock even to check the memory priority, if the caller knows
-  // they have not caused this to become high priority (i.e. they have called
-  // SetMemoryPriorityLocked with MemoryPriority::DEFAULT), then calling this should be skipped for
-  // performance.
-  // Memory that needs to be committed for a high memory priority are user pager backed pages and
-  // any compressed or loaned pages. Anonymous pages and copy-on-write pages do not allocated /
-  // committed.
-  // This method has no return value as it is entirely best effort and no part of its operation is
-  // needed for correctness.
-  void CommitHighMemoryPriority() TA_EXCL(lock());
-
-  // Transition from NOT_READY to ALIVE, and add references to self to related
-  // structures.
-  // On error no state is changed and no references are added.
-  zx_status_t Activate() TA_REQ(region_lock()) TA_REQ(lock());
 
   OpaqueStorage<kVmAddressRegionOrMappingStateSize, kVmAddressRegionOrMappingStateAlign>
       opaque_storage_;
@@ -246,11 +212,8 @@ void rust_vm_address_region_or_mapping_recycle(VmAddressRegionOrMapping* region_
 zx_status_t rust_vm_address_region_or_mapping_destroy(VmAddressRegionOrMapping* region_or_mapping);
 zx_status_t rust_vm_address_region_or_mapping_destroy_locked(
     VmAddressRegionOrMapping* region_or_mapping);
-zx_status_t rust_vm_address_region_or_mapping_activate(VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_dump_locked(
     const VmAddressRegionOrMapping* region_or_mapping, uint32_t depth, bool verbose);
-void rust_vm_address_region_or_mapping_commit_high_memory_priority(
-    VmAddressRegionOrMapping* region_or_mapping);
 vaddr_t rust_vm_address_region_or_mapping_base(const VmAddressRegionOrMapping* region_or_mapping);
 size_t rust_vm_address_region_or_mapping_size(const VmAddressRegionOrMapping* region_or_mapping);
 uint32_t rust_vm_address_region_or_mapping_flags(const VmAddressRegionOrMapping* region_or_mapping);
@@ -262,12 +225,8 @@ bool rust_vm_address_region_or_mapping_is_mapping(
     const VmAddressRegionOrMapping* region_or_mapping);
 VmAddressRegionOrMapping::LifeCycleState rust_vm_address_region_or_mapping_state_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegionOrMapping::LifeCycleState rust_vm_address_region_or_mapping_state_locked_region(
-    const VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_set_state_locked(
     VmAddressRegionOrMapping* region_or_mapping, VmAddressRegionOrMapping::LifeCycleState state);
-VmAddressRegionOrMapping::MemoryPriority rust_vm_address_region_or_mapping_memory_priority_locked(
-    const VmAddressRegionOrMapping* region_or_mapping);
 VmAddressRegion* rust_vm_address_region_or_mapping_parent_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_set_parent_locked(
@@ -311,16 +270,8 @@ inline void VmAddressRegionOrMapping::AssertRegionOrMappingCanary() const {
 inline VmAddressRegionOrMapping::LifeCycleState VmAddressRegionOrMapping::state_locked() const {
   return rust_vm_address_region_or_mapping_state_locked(this);
 }
-inline VmAddressRegionOrMapping::LifeCycleState VmAddressRegionOrMapping::state_locked_region()
-    const {
-  return rust_vm_address_region_or_mapping_state_locked_region(this);
-}
 inline void VmAddressRegionOrMapping::set_state_locked(LifeCycleState state) {
   rust_vm_address_region_or_mapping_set_state_locked(this, state);
-}
-inline VmAddressRegionOrMapping::MemoryPriority VmAddressRegionOrMapping::memory_priority_locked()
-    const {
-  return rust_vm_address_region_or_mapping_memory_priority_locked(this);
 }
 inline VmAddressRegion* VmAddressRegionOrMapping::parent_locked() const {
   return rust_vm_address_region_or_mapping_parent_locked(this);
@@ -710,6 +661,8 @@ bool cpp_vm_address_region_subregions_find_spot_at_index(const VmAddressRegion* 
 void cpp_vm_address_region_subregions_upper_bound(
     VmAddressRegion* vmar, vaddr_t addr,
     ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+bool cpp_vm_address_region_subregions_is_range_available(const VmAddressRegion* vmar, vaddr_t base,
+                                                         size_t size);
 void cpp_vm_address_region_subregions_begin(
     VmAddressRegion* vmar, ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
 bool cpp_vm_address_region_subregions_cursor_eq(const VmAddressRegionSubregionsCursor* cursor,
@@ -749,10 +702,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   // returns nullptr.  This is a non-recursive search.
   fbl::RefPtr<VmAddressRegionOrMapping> FindRegion(vaddr_t addr);
 
-  // Applies the given memory priority to this VMAR, which may or may not result in a change. Up to
-  // the derived type to know how to apply and update the memory priority.
-  zx_status_t SetMemoryPriorityLocked(MemoryPriority priority) TA_REQ(lock());
-
   // Unmap a subset of the region of memory in the containing address space,
   // returning it to this region to allocate.  If a subregion is entirely in
   // the range, and op_children is Yes, that subregion is destroyed. If a subregion is partially in
@@ -773,9 +722,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
 
   const char* name() const;
   bool has_parent() const;
-
-  // Apply a memory priority to this VMAR and all of its subregions.
-  zx_status_t SetMemoryPriority(MemoryPriority priority);
 
   // Recursively compute the amount of attributed memory within this region
   using AttributionCounts = VmObject::AttributionCounts;
@@ -799,7 +745,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   // constructor for use in creating the kernel aspace singleton
   explicit VmAddressRegion(VmAspace& kernel_aspace);
 
-  friend class VmAddressRegionOrMapping;
   template <VmAddressRegionEnumeratorType, typename>
   friend class VmAddressRegionEnumerator;
 
@@ -834,6 +779,8 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
                                                                     size_t*);
   friend void ::cpp_vm_address_region_subregions_upper_bound(
       VmAddressRegion*, vaddr_t, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
+  friend bool ::cpp_vm_address_region_subregions_is_range_available(const VmAddressRegion*, vaddr_t,
+                                                                    size_t);
   friend void ::cpp_vm_address_region_subregions_begin(
       VmAddressRegion*, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
 
@@ -852,40 +799,9 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
                                     uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
                                     const char* name, vaddr_t* base_out,
                                     fbl::RefPtr<VmAddressRegionOrMapping>* out);
-  zx_status_t CreateSubVmarInner(size_t offset, size_t size, uint8_t align_pow2,
-                                 uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo,
-                                 uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-                                 const char* name, vaddr_t* base_out,
-                                 fbl::RefPtr<VmAddressRegionOrMapping>* out);
-
-  // Create a new VmMapping within this region, overwriting any existing
-  // mappings that are in the way.  If the range crosses a subregion, the call
-  // fails.
-  zx_status_t OverwriteVmMappingLocked(vaddr_t base, size_t size, uint32_t vmar_flags,
-                                       fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-                                       arch_mmu_flags_t arch_mmu_flags,
-                                       fbl::RefPtr<VmAddressRegionOrMapping>* out)
-      TA_REQ(region_lock()) TA_REQ(lock());
-
-  // Implementation for Unmap() and OverwriteVmMapping() that does not hold
-  // the aspace lock. If |can_destroy_regions| is true, then this may destroy
-  // VMARs that it completely covers.
-  zx_status_t UnmapInternalLocked(vaddr_t base, size_t size, bool can_destroy_regions)
-      TA_REQ(region_lock()) TA_REQ(lock());
-
-  // search for a spot to allocate for a region of a given size
-  zx_status_t AllocSpotLockedRegion(size_t size, uint8_t align_pow2,
-                                    arch_mmu_flags_t arch_mmu_flags, vaddr_t* spot,
-                                    vaddr_t upper_limit = ktl::numeric_limits<vaddr_t>::max())
-      TA_REQ(region_lock());
 
   const RegionList<VmAddressRegionOrMapping>& subregions_locked() const
       TA_REQ(lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return subregions_;
-  }
-
-  const RegionList<VmAddressRegionOrMapping>& subregions_locked_region() const
-      TA_REQ(region_lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
     return subregions_;
   }
 
@@ -900,14 +816,13 @@ void rust_vm_address_region_assert_canary(const VmAddressRegion* vmar);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
                                                       VmAddressRegion** out);
-VmAddressRegion* rust_vm_address_region_create_child(VmAddressRegion* parent, vaddr_t base,
-                                                     size_t size, uint32_t vmar_flags,
-                                                     const char* name);
+zx_status_t rust_vm_address_region_create_sub_vmar_internal(
+    VmAddressRegion* vmar, size_t offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
+    VmObject* vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags, const char* name,
+    vaddr_t* base_out, VmAddressRegionOrMapping** out);
 void rust_vm_address_region_recycle(VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_unmap(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                          VmAddressRegionOpChildren op_children);
-zx_status_t rust_vm_address_region_unmap_internal_locked(VmAddressRegion* vmar, vaddr_t base,
-                                                         size_t size, bool can_destroy_regions);
 zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                            arch_mmu_flags_t new_arch_mmu_flags,
                                            VmAddressRegionOpChildren op_children);
@@ -916,25 +831,11 @@ VmAddressRegionOrMapping* rust_vm_address_region_find_region(const VmAddressRegi
                                                              vaddr_t addr);
 void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
                                                   VmObject::AttributionCounts* out_counts);
-zx_status_t rust_vm_address_region_set_memory_priority(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
-zx_status_t rust_vm_address_region_set_memory_priority_locked(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping::MemoryPriority priority);
-zx_status_t rust_vm_address_region_alloc_spot_locked_region(VmAddressRegion* vmar, size_t size,
-                                                            uint8_t align_pow2,
-                                                            arch_mmu_flags_t arch_mmu_flags,
-                                                            vaddr_t* spot, vaddr_t upper_limit);
 }
 
 inline const char* VmAddressRegion::name() const { return rust_vm_address_region_name(this); }
 inline void VmAddressRegion::AssertCanary() const { rust_vm_address_region_assert_canary(this); }
 inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_has_parent(this); }
-inline zx_status_t VmAddressRegion::AllocSpotLockedRegion(size_t size, uint8_t align_pow2,
-                                                          arch_mmu_flags_t arch_mmu_flags,
-                                                          vaddr_t* spot, vaddr_t upper_limit) {
-  return rust_vm_address_region_alloc_spot_locked_region(this, size, align_pow2, arch_mmu_flags,
-                                                         spot, upper_limit);
-}
 
 extern "C" {
 void cpp_vm_mapping_destruct(VmMapping* mapping);
@@ -1031,14 +932,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   // This is defined and exposed here for the purposes of unittests.
   static constexpr uint64_t kPageFaultMaxOptimisticPages = kVmMappingPageFaultMaxOptimisticPages;
 
-  // TODO(https://fxbug.dev/42106188): Informs the mapping that a write is going to be performed to
-  // the backing VMO, even if the VMO is not writable. This gives the mapping an opportunity to
-  // create a private clone of the VMO if necessary and use that to back a new mapping instead,
-  // providing a way to 'safely' perform the write. On success a RefPtr is returned either to the
-  // current mapping, or to a new mapping if one was created. If a new mapping was created then this
-  // mapping is no longer valid.
-  zx::result<fbl::RefPtr<VmMapping>> ForceWritable();
-
  protected:
   ~VmMapping();
   friend void ::cpp_vm_mapping_destruct(VmMapping*);
@@ -1058,11 +951,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
 
   const fbl::RefPtr<VmObject>& object_locked() const TA_REQ(lock());
 
-  // allow VmAddressRegion to manipulate VmMapping internals for construction
-  // and bookkeeping
-  friend class VmAddressRegion;
-  friend class VmAddressRegionOrMapping;
-
   // private constructors, use VmAddressRegion::Create...() instead
   VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
             uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
@@ -1071,11 +959,6 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
             uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
             arch_mmu_flags_t first_mmu_flags, btree::BTree<vaddr_t, arch_mmu_flags_t>&& ranges,
             Mergeable mergeable);
-
-  // If MemoryPriority::HIGH, then disable dynamic reclamation within this region. If
-  // MemoryPriority::DEFAULT, move towards allowing reclamation.
-  void SetMemoryPriorityLocked(VmAddressRegion::MemoryPriority priority) TA_REQ(lock())
-      TA_EXCL(object_locked()->lock());
 
   // The protection flags of this mapping are tracked as a series of contiguous
   // virtual address ranges. Since the base address of the mapping is known (`base()`),
@@ -1106,14 +989,8 @@ const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
 arch_mmu_flags_t rust_vm_mapping_arch_mmu_flags_locked(const VmMapping* mapping, vaddr_t offset);
 VmObject* rust_vm_mapping_vmo(const VmMapping* mapping);
-VmMapping* rust_vm_mapping_create(VmAddressRegion* parent, bool private_clone, vaddr_t base,
-                                  size_t size, uint32_t vmar_flags, VmObject* vmo,
-                                  uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-                                  VmMapping::Mergeable mergeable);
 void rust_vm_mapping_recycle(VmMapping* mapping);
 zx_status_t rust_vm_mapping_decommit_range(VmMapping* mapping, size_t offset, size_t len);
-void rust_vm_mapping_set_mem_priority_locked(VmMapping* mapping,
-                                             VmAddressRegion::MemoryPriority priority);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
                                       bool ignore_existing);
 zx_status_t rust_vm_mapping_page_fault_locked(VmMapping* mapping, vaddr_t va, uint pf_flags,
@@ -1131,7 +1008,6 @@ zx_status_t rust_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t
 void rust_vm_mapping_mark_mergeable(VmMapping* mapping);
 void rust_vm_mapping_get_attributed_memory(const VmMapping* mapping,
                                            VmObject::AttributionCounts* out_counts);
-zx_status_t rust_vm_mapping_force_writable(VmMapping* mapping, VmMapping** out_mapping);
 }
 
 inline const fbl::RefPtr<VmObject>& VmMapping::object_locked() const {

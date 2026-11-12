@@ -54,16 +54,3 @@ VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
 zx_status_t VmMapping::DecommitRange(size_t offset, size_t len) {
   return rust_vm_mapping_decommit_range(this, offset, len);
 }
-
-void VmMapping::SetMemoryPriorityLocked(VmAddressRegion::MemoryPriority priority) {
-  rust_vm_mapping_set_mem_priority_locked(this, priority);
-}
-
-zx::result<fbl::RefPtr<VmMapping>> VmMapping::ForceWritable() {
-  VmMapping* writable = nullptr;
-  zx_status_t status = rust_vm_mapping_force_writable(this, &writable);
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  return zx::ok(fbl::ImportFromRawPtr(writable));
-}

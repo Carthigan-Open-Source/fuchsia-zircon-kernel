@@ -5,20 +5,13 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_address_region.h"
 
-#include <align.h>
 #include <assert.h>
-#include <lib/counters.h>
 #include <lib/page/size.h>
-#include <lib/userabi/vdso.h>
-#include <pow2.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
-#include <fbl/alloc_checker.h>
 #include <kernel/mp.h>
-#include <ktl/limits.h>
-#include <vm/fault.h>
 #include <vm/vm.h>
 #include <vm/vm_address_region_enumerator.h>
 #include <vm/vm_aspace.h>
@@ -30,19 +23,6 @@
 #include <ktl/enforce.h>
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
-
-// Number of attempted address range mapping, regardless arguments.
-KCOUNTER(vm_region_map_all_attempt, "vm.region.map.all.attempt")
-// Number of successful address range mapping.
-KCOUNTER(vm_region_map_all_success, "vm.region.map.all.success")
-// Number of attempted address range mapping with a requested upper limit.
-KCOUNTER(vm_region_map_specific_attempt, "vm.region.map.specific.attempt")
-// Number of successful address range mapping with a requested upper limit.
-KCOUNTER(vm_region_map_specific_success, "vm.region.map.specific.success")
-// Number of attempted mapping at a specified address.
-KCOUNTER(vm_region_map_upper_bound_attempt, "vm.region.map.upper_bound.attempt")
-// Number of successful mapping at a specified address.
-KCOUNTER(vm_region_map_upper_bound_success, "vm.region.map.upper_bound.success")
 
 VmAddressRegion::VmAddressRegion(VmAspace& aspace, vaddr_t base, size_t size, uint32_t vmar_flags)
     : VmAddressRegionOrMapping(base, size, vmar_flags | VMAR_CAN_RWX_FLAGS, &aspace, nullptr,
@@ -89,185 +69,14 @@ zx_status_t VmAddressRegion::CreateSubVmarInternal(size_t offset, size_t size, u
                                                    arch_mmu_flags_t arch_mmu_flags,
                                                    const char* name, vaddr_t* base_out,
                                                    fbl::RefPtr<VmAddressRegionOrMapping>* out) {
-  zx_status_t status = CreateSubVmarInner(offset, size, align_pow2, vmar_flags, vmo, vmo_offset,
-                                          arch_mmu_flags, name, base_out, out);
-
-  const bool is_specific_overwrite = vmar_flags & VMAR_FLAG_SPECIFIC_OVERWRITE;
-  const bool is_specific = (vmar_flags & VMAR_FLAG_SPECIFIC) || is_specific_overwrite;
-  const bool is_upper_bound = vmar_flags & VMAR_FLAG_OFFSET_IS_UPPER_LIMIT;
-
-  kcounter_add(vm_region_map_all_attempt, 1);
-  if (is_specific) {
-    kcounter_add(vm_region_map_specific_attempt, 1);
-  } else if (is_upper_bound) {
-    kcounter_add(vm_region_map_upper_bound_attempt, 1);
+  VmAddressRegionOrMapping* vmar;
+  zx_status_t status = rust_vm_address_region_create_sub_vmar_internal(
+      this, offset, size, align_pow2, vmar_flags, fbl::ExportToRawPtr(&vmo), vmo_offset,
+      arch_mmu_flags, name, base_out, &vmar);
+  if (status != ZX_OK) {
+    return status;
   }
-
-  if (status == ZX_OK) {
-    kcounter_add(vm_region_map_all_success, 1);
-    if (is_specific) {
-      kcounter_add(vm_region_map_specific_success, 1);
-    } else if (is_upper_bound) {
-      kcounter_add(vm_region_map_upper_bound_success, 1);
-    }
-  }
-  return status;
-}
-
-zx_status_t VmAddressRegion::CreateSubVmarInner(size_t offset, size_t size, uint8_t align_pow2,
-                                                uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo,
-                                                uint64_t vmo_offset,
-                                                arch_mmu_flags_t arch_mmu_flags, const char* name,
-                                                vaddr_t* base_out,
-                                                fbl::RefPtr<VmAddressRegionOrMapping>* out) {
-  DEBUG_ASSERT(out);
-  MemoryPriority memory_priority;
-  fbl::RefPtr<VmAddressRegionOrMapping> vmar;
-
-  {
-    Guard<CriticalMutex> region_guard{region_lock()};
-    if (state_locked_region() != LifeCycleState::ALIVE) {
-      return ZX_ERR_BAD_STATE;
-    }
-
-    if (size == 0) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-
-    // Check if there are any RWX privileges that the child would have that the
-    // parent does not.
-    if (vmar_flags & ~flags() & VMAR_CAN_RWX_FLAGS) {
-      return ZX_ERR_ACCESS_DENIED;
-    }
-
-    // Extract the creation only flags out of vmar_flags, leaving the remaining to be stored
-    // permanently in the object.
-    const bool is_specific_overwrite = vmar_flags & VMAR_FLAG_SPECIFIC_OVERWRITE;
-    const bool is_specific = (vmar_flags & VMAR_FLAG_SPECIFIC) || is_specific_overwrite;
-    const bool is_upper_bound = vmar_flags & VMAR_FLAG_OFFSET_IS_UPPER_LIMIT;
-    vmar_flags &=
-        ~(VMAR_FLAG_SPECIFIC_OVERWRITE | VMAR_FLAG_SPECIFIC | VMAR_FLAG_OFFSET_IS_UPPER_LIMIT);
-    if (is_specific && is_upper_bound) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    if (!is_specific && !is_upper_bound && offset != 0) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    if (!IsPageRounded(offset)) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-
-    // Check that we have the required privileges if we want a SPECIFIC or
-    // UPPER_LIMIT mapping.
-    if ((is_specific || is_upper_bound) && !(flags() & VMAR_FLAG_CAN_MAP_SPECIFIC)) {
-      return ZX_ERR_ACCESS_DENIED;
-    }
-
-    if (!is_upper_bound && (offset >= this->size() || size > this->size() - offset)) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    if (is_upper_bound && (offset > this->size() || size > this->size() || size > offset)) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-
-    vaddr_t new_base = ktl::numeric_limits<vaddr_t>::max();
-    if (is_specific) {
-      // This would not overflow because offset <= size() - 1,
-      // base() + offset <= base() + size() - 1.
-      new_base = base() + offset;
-      if (align_pow2 > 0 && (new_base & ((1ULL << align_pow2) - 1))) {
-        return ZX_ERR_INVALID_ARGS;
-      }
-      if (!subregions_locked_region().IsRangeAvailable(new_base, size)) {
-        if (is_specific_overwrite) {
-          *base_out = new_base;
-          Guard<CriticalMutex> guard{lock()};
-          return OverwriteVmMappingLocked(new_base, size, vmar_flags, vmo, vmo_offset,
-                                          arch_mmu_flags, out);
-        }
-        return ZX_ERR_ALREADY_EXISTS;
-      }
-    } else {
-      // If we're not mapping to a specific place, search for an opening.
-      const vaddr_t upper_bound =
-          is_upper_bound ? base() + offset : ktl::numeric_limits<vaddr_t>::max();
-      zx_status_t status =
-          AllocSpotLockedRegion(size, align_pow2, arch_mmu_flags, &new_base, upper_bound);
-      if (status != ZX_OK) {
-        return status;
-      }
-    }
-
-    // Notice if this is an executable mapping from the vDSO VMO
-    // before we lose the VMO reference via fbl::ExportToRawPtr(&vmo).
-    const bool is_vdso_code =
-        (vmo && (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) && VDso::vmo_is_vdso(vmo));
-
-    if (vmo) {
-      // Check that VMOs that back kernel mappings start of with their pages pinned, unless the
-      // dynamic flag has been set to opt out of this specific check.
-      DEBUG_ASSERT(aspace()->is_user() || aspace()->is_guest_physical() ||
-                   vmar_flags & VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING ||
-                   vmo->DebugIsRangePinned(vmo_offset, size));
-      vmar = fbl::ImportFromRawPtr<VmAddressRegionOrMapping>(rust_vm_mapping_create(
-          this, false, new_base, size, vmar_flags, fbl::ExportToRawPtr(&vmo),
-          is_upper_bound ? 0 : vmo_offset, arch_mmu_flags, VmMapping::Mergeable::NO));
-    } else {
-      vmar = fbl::ImportFromRawPtr<VmAddressRegionOrMapping>(
-          rust_vm_address_region_create_child(this, new_base, size, vmar_flags, name));
-    }
-
-    Guard<CriticalMutex> guard{lock()};
-    if (!vmar) {
-      return ZX_ERR_NO_MEMORY;
-    }
-
-    if (is_vdso_code) {
-      // For an executable mapping of the vDSO, allow only one per process
-      // and only for the valid range of the image.
-      if (aspace()->vdso_code_mapping_locked() || !VDso::valid_code_mapping(vmo_offset, size)) {
-        return ZX_ERR_ACCESS_DENIED;
-      }
-      aspace()->vdso_code_mapping_locked() = fbl::RefPtr<VmMapping>::Downcast(vmar);
-    }
-
-    // These locked actions on the vmar are done inside a lambda as otherwise the AssertHeld, which
-    // does not end at the block scope, will continue and cause an error in calling
-    // CommitHighMemoryPriority, which requires that the lock not be held.
-    zx_status_t status = [this, &vmar]() TA_REQ(lock()) {
-      AssertHeld(vmar->lock_ref());
-      AssertHeld(vmar->region_lock_ref());
-      zx_status_t status = vmar->Activate();
-      if (status != ZX_OK) {
-        return status;
-      }
-      // Propagate any memory priority settings. This should only fail if not alive, but we hold the
-      // lock and just made it alive, so that cannot happen.
-      if (VmMapping* downcast_mapping = vmar->as_vm_mapping_ptr(); downcast_mapping) {
-        DEBUG_ASSERT(downcast_mapping);
-        AssertHeld(downcast_mapping->lock_ref());
-        downcast_mapping->SetMemoryPriorityLocked(memory_priority_locked());
-      } else {
-        VmAddressRegion* downcast_vmar = vmar->as_vm_address_region_ptr();
-        DEBUG_ASSERT(downcast_vmar);
-        AssertHeld(downcast_vmar->lock_ref());
-        status = downcast_vmar->SetMemoryPriorityLocked(memory_priority_locked());
-        DEBUG_ASSERT_MSG(status == ZX_OK, "status: %d", status);
-      }
-      return ZX_OK;
-    }();
-    if (status != ZX_OK) {
-      return status;
-    }
-
-    memory_priority = memory_priority_locked();
-    *base_out = new_base;
-  }
-
-  if (memory_priority == MemoryPriority::HIGH) {
-    vmar->CommitHighMemoryPriority();
-  }
-  *out = ktl::move(vmar);
+  *out = fbl::ImportFromRawPtr(vmar);
   return ZX_OK;
 }
 
@@ -363,44 +172,6 @@ zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
   return zx::ok(MapResult{ktl::move(map), base});
 }
 
-zx_status_t VmAddressRegion::OverwriteVmMappingLocked(
-    vaddr_t base, size_t size, uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-    arch_mmu_flags_t arch_mmu_flags, fbl::RefPtr<VmAddressRegionOrMapping>* out) {
-  AssertCanary();
-  DEBUG_ASSERT(vmo);
-
-  fbl::RefPtr<VmMapping> vmar = fbl::ImportFromRawPtr(
-      rust_vm_mapping_create(this, false, base, size, vmar_flags, fbl::ExportToRawPtr(&vmo),
-                             vmo_offset, arch_mmu_flags, VmMapping::Mergeable::NO));
-  if (!vmar) {
-    return ZX_ERR_NO_MEMORY;
-  }
-
-  zx_status_t status = UnmapInternalLocked(base, size, false /* can_destroy_regions */);
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  AssertHeld(vmar->lock_ref());
-  AssertHeld(vmar->region_lock_ref());
-  status = vmar->Activate();
-  if (status != ZX_OK) {
-    // Activation can fail if an allocation needed to happen. Nothing can be done to rollback here
-    // so the only option is to propagate the ZX_ERR_NO_MEMORY up. If this is happening in response
-    // to a user request then they will most likely panic, as users have no ability to resolve
-    // ZX_ERR_NO_MEMORY.
-    ASSERT(status == ZX_ERR_NO_MEMORY);
-    return status;
-  }
-
-  // Propagate any memory priority settings. This should only fail if not alive, but we hold the
-  // lock and just made it alive, so that cannot happen.
-  vmar->SetMemoryPriorityLocked(memory_priority_locked());
-
-  *out = fbl::RefPtr<VmAddressRegionOrMapping>(vmar.get());
-  return ZX_OK;
-}
-
 fbl::RefPtr<VmAddressRegionOrMapping> VmAddressRegion::FindRegion(vaddr_t addr) {
   return fbl::ImportFromRawPtr(rust_vm_address_region_find_region(this, addr));
 }
@@ -454,11 +225,6 @@ zx_status_t VmAddressRegion::EnumerateChildren(VmEnumerator* ve) {
 zx_status_t VmAddressRegion::Unmap(vaddr_t base, size_t size,
                                    VmAddressRegionOpChildren op_children) {
   return rust_vm_address_region_unmap(this, base, size, op_children);
-}
-
-zx_status_t VmAddressRegion::UnmapInternalLocked(vaddr_t base, size_t size,
-                                                 bool can_destroy_regions) {
-  return rust_vm_address_region_unmap_internal_locked(this, base, size, can_destroy_regions);
 }
 
 zx_status_t VmAddressRegion::Protect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags,
@@ -529,12 +295,4 @@ zx_status_t VmAddressRegion::ReserveSpace(const char* name, vaddr_t base, size_t
     return aspace()->arch_aspace().Protect(base, size / kPageSize, arch_mmu_flags,
                                            ArchUnmapOptions::Enlarge);
   }
-}
-
-zx_status_t VmAddressRegion::SetMemoryPriority(MemoryPriority priority) {
-  return rust_vm_address_region_set_memory_priority(this, priority);
-}
-
-zx_status_t VmAddressRegion::SetMemoryPriorityLocked(MemoryPriority priority) {
-  return rust_vm_address_region_set_memory_priority_locked(this, priority);
 }

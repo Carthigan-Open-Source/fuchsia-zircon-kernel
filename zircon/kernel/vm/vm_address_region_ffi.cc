@@ -95,6 +95,10 @@ FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_as_vm_address_
     VmAddressRegion* vmar) {
   return static_cast<VmAddressRegionOrMapping*>(vmar);
 }
+FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_or_mapping(
+    VmMapping* mapping) {
+  return static_cast<VmAddressRegionOrMapping*>(mapping);
+}
 FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegion* vmar)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return vmar->subregions_.IsEmpty();
@@ -178,6 +182,10 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_upper_bound(
     VmAddressRegion* vmar, vaddr_t addr,
     ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
   out_cursor->Initialize(vmar->subregions_.UpperBound(addr));
+}
+FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_is_range_available(
+    const VmAddressRegion* vmar, vaddr_t base, size_t size) TA_NO_THREAD_SAFETY_ANALYSIS {
+  return vmar->subregions_.IsRangeAvailable(base, size);
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_begin(
     VmAddressRegion* vmar,
