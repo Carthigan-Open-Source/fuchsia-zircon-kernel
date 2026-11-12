@@ -2559,7 +2559,6 @@ unsafe extern "C" {
     fn cpp_thread_call_context_switch_fn_locked(thread: *mut Thread);
     fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
-    fn cpp_thread_signal_check_restartable_sequence_if_needed(thread: *mut Thread);
 
     fn cpp_get_cpu_search_set_entries(cpu: CpuNum) -> *const CpuSearchSetEntry;
     fn cpp_get_cpu_search_set_count(cpu: CpuNum) -> usize;
@@ -10240,8 +10239,10 @@ impl Scheduler {
         // with a valid initialized `ArchThread`, and remaining live while installed as
         // current thread) are both locked with the reserved scheduler token saved in
         // `saved_state`. After `crate::arch_rs::arch_context_switch` returns on
-        // `current_thread`'s stack, `Self::lock_handoff_internal` looks up the new
-        // CPU's `Scheduler` rather than using `self` or `next_thread`.
+        // `current_thread`'s stack, `current_thread` is a valid non-null pointer to the
+        // newly switched-to live current thread with interrupts disabled (guaranteeing
+        // exclusive access to its `rseq_accessor_`), and `Self::lock_handoff_internal`
+        // looks up the new CPU's `Scheduler` rather than using `self` or `next_thread`.
         unsafe {
             // Time for the context switch. Before actually performing the switch,
             // record the current thread as the "previous thread" for the next thread
@@ -10274,7 +10275,9 @@ impl Scheduler {
             // If the new current thread has a restartable sequence registered, we
             // need to signal the thread to check for the restartable sequence before
             // it returns to userspace.
-            cpp_thread_signal_check_restartable_sequence_if_needed(current_thread);
+            ThreadPtr::from_raw(current_thread)
+                .unwrap_unchecked()
+                .signal_check_restartable_sequence_if_needed();
 
             // We need to drop the old current thread's lock, while continuing to hold
             // the new current thread's lock as we unwind.

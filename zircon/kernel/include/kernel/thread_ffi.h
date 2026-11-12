@@ -93,6 +93,11 @@ void cpp_thread_secondary_cpu_init_early(Thread* thread);
 // Signals a policy-kill of the current thread; used by ProcessDispatcher::enforce_basic_policy.
 FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_kill();
 
+FFI_ALWAYS_INLINE void cpp_thread_set_rseq_accessor(Thread* thread,
+                                                    page_map::internal::Entry* entry,
+                                                    zx_rseq_t* object);
+FFI_ALWAYS_INLINE void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread);
+
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_FFI_H_

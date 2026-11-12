@@ -9,7 +9,7 @@
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/object-constants.h>
-#include <lib/page-map.h>
+#include <lib/page-map/accessor.h>
 #include <lib/stall.h>
 #include <zircon/types.h>
 
@@ -26,7 +26,6 @@
 #include <ktl/memory.h>
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
-#include <vm/vm_object_paged.h>
 
 extern "C" {
 
@@ -381,24 +380,20 @@ Thread* cpp_thread_create_for_test() {
 void cpp_thread_destroy_for_test(Thread* t) { delete t; }
 #endif
 
+static_assert(sizeof(page_map::Accessor<zx_rseq_t>) == 2 * sizeof(void*));
+static_assert(alignof(page_map::Accessor<zx_rseq_t>) == alignof(void*));
+
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_reset_rseq() {
-  Thread::Current::Get()->set_rseq_accessor({});
+FFI_ALWAYS_INLINE void cpp_thread_set_rseq_accessor(Thread* thread,
+                                                    page_map::internal::Entry* entry,
+                                                    zx_rseq_t* object) {
+  thread->set_rseq_accessor(page_map::Accessor<zx_rseq_t>::FromRaw(entry, object));
 }
 
-zx_status_t cpp_thread_current_set_rseq(VmObjectPaged* vmo_paged_raw, uint64_t offset) {
-  fbl::RefPtr<VmObjectPaged> vmo_paged = fbl::ImportFromRawPtr(vmo_paged_raw);
-  zx::result<page_map::Accessor<zx_rseq_t>> accessor =
-      page_map::PageMap::Get().MakeAccessor<zx_rseq_t>(ktl::move(vmo_paged), offset);
-  if (accessor.is_error()) {
-    return accessor.error_value();
-  }
-
-  Thread* const current_thread = Thread::Current::Get();
-  current_thread->set_rseq_accessor(ktl::move(*accessor));
-  // Set the thread signal to ensure we write out the cpu_id field before returning to user mode.
-  current_thread->SignalCheckRestartableSequenceIfNeeded();
-  return ZX_OK;
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  thread->SignalCheckRestartableSequenceIfNeeded();
 }
 
 }  // extern "C"

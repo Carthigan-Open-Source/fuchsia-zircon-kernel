@@ -121,6 +121,9 @@ pub mod mmu_rcu;
 #[path = "lib/object_cache/src/lib.rs"]
 pub mod object_cache;
 
+#[path = "lib/page-map/src/lib.rs"]
+pub mod page_map;
+
 #[path = "lib/page_cache/page_cache.rs"]
 pub mod page_cache;
 

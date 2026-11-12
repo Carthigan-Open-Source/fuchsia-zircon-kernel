@@ -294,12 +294,6 @@ FFI_ALWAYS_INLINE void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* ne
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  thread->SignalCheckRestartableSequenceIfNeeded();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE SchedulerQueueState* cpp_thread_get_queue_state(Thread* thread)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return &thread->scheduler_queue_state();

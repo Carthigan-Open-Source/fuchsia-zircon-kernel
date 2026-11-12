@@ -8,7 +8,9 @@ use crate::arch_rs::UserEntryState;
 #[cfg(target_arch = "x86_64")]
 use crate::arch_rs::x86::vm::is_vaddr_canonical;
 use crate::counters::define_kcounter;
+use crate::kernel::thread::ThreadPtr;
 use crate::object::{HandleValue, ProcessDispatcher, ThreadDispatcher, VmObjectDispatcher};
+use crate::page_map::{Accessor, PageMap};
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use boot_options::BootOptions;
 use core::mem::MaybeUninit;
@@ -180,7 +182,11 @@ pub fn sys_thread_set_rseq(vmo_handle: HandleValue, offset: u64, size: u64) -> R
             return Err(Status::INVALID_ARGS);
         }
 
-        crate::kernel::thread::current_reset_rseq();
+        // SAFETY: Multithreading is initialized when handling a syscall on the current thread,
+        // `ThreadPtr::current()` is the currently executing thread (guaranteeing exclusive access
+        // to its `rseq_accessor_`), and syscall context is a normal thread context where acquiring
+        // VM locks is permitted.
+        unsafe { ThreadPtr::current().set_rseq_accessor(Accessor::default()) };
         return Ok(());
     }
 
@@ -210,7 +216,20 @@ pub fn sys_thread_set_rseq(vmo_handle: HandleValue, offset: u64, size: u64) -> R
     let vmo_paged =
         crate::vm::vm_object::VmObject::downcast_paged(vmo.clone()).ok_or(Status::INVALID_ARGS)?;
 
-    crate::kernel::thread::current_set_rseq(vmo_paged, offset)
+    const { assert!(size_of::<usize>() == size_of::<u64>()) };
+    let accessor = PageMap::get().make_accessor::<zx_rseq_t>(vmo_paged, offset as usize)?;
+    // SAFETY: Multithreading is initialized when handling a syscall on the current thread,
+    // `current` is the currently executing thread (guaranteeing exclusive access to its
+    // `rseq_accessor_`), and syscall context is a normal thread context where acquiring VM locks
+    // is permitted.
+    unsafe {
+        let current = ThreadPtr::current();
+        current.set_rseq_accessor(accessor);
+        // Set the thread signal to ensure we write out the cpu_id field before returning to user
+        // mode.
+        current.signal_check_restartable_sequence_if_needed();
+    }
+    Ok(())
 }
 
 #[syscall]

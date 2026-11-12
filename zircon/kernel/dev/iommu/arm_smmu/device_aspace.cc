@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/cache.h>
+#include <lib/fit/defer.h>
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
 

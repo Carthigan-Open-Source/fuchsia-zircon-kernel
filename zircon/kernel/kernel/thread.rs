@@ -24,7 +24,9 @@ use thread_layout_bindings as layout;
 use thread_lock_guard_bindings as lock_guard_bindings;
 use zr::{Opaque, OpaqueBytes, static_assert};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_status_t};
+use zx_types::{
+    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_rseq_t, zx_status_t,
+};
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
@@ -123,11 +125,12 @@ unsafe extern "C" {
     fn cpp_thread_create_for_test() -> *mut Thread;
     #[cfg(ktest)]
     fn cpp_thread_destroy_for_test(thread: *mut Thread);
-    fn cpp_thread_current_reset_rseq();
-    fn cpp_thread_current_set_rseq(
-        vmo_paged_raw: *mut crate::vm::vm_object_paged::VmObjectPaged,
-        offset: u64,
-    ) -> zx_status_t;
+    fn cpp_thread_set_rseq_accessor(
+        thread: *mut Thread,
+        entry: Option<NonNull<crate::page_map::Entry>>,
+        object: Option<NonNull<zx_rseq_t>>,
+    );
+    fn cpp_thread_signal_check_restartable_sequence_if_needed(thread: *mut Thread);
     fn cpp_thread_current_become_idle() -> !;
     fn cpp_thread_create_idle_thread(cpu_num: cpu_num_t) -> *mut Thread;
 }
@@ -4302,7 +4305,49 @@ impl ThreadPtr {
             None => unsafe { cpp_thread_clear_context_switch_fn(self.as_raw()) },
         }
     }
+
+    /// Sets or clears the restartable sequence (rseq) accessor for this thread
+    /// (`Thread::set_rseq_accessor`).
+    ///
+    /// Because dropping the previous accessor may destroy its mapping when releasing the last
+    /// reference, this may only be called from thread context where acquiring VM locks is safe.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live `Thread`, that this is called
+    /// from thread context where acquiring VM locks is permitted, and that `self` is the currently
+    /// executing thread (or that exclusive access to `self`'s `rseq_accessor_` is otherwise
+    /// guaranteed).
+    #[inline]
+    pub unsafe fn set_rseq_accessor(self, accessor: crate::page_map::Accessor<'static, zx_rseq_t>) {
+        let (entry, object) = accessor.into_raw();
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with exclusive access
+        // to `rseq_accessor_` in thread context, and `(entry, object)` transfers ownership of the
+        // accessor's `Entry` reference (if any) to C++.
+        unsafe { cpp_thread_set_rseq_accessor(self.as_raw(), entry, object) };
+    }
+
+    /// Raises the thread signal to check the restartable sequence before returning to usermode if
+    /// an rseq accessor is registered (`Thread::SignalCheckRestartableSequenceIfNeeded`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live `Thread`, and that `self` is the
+    /// currently executing thread (or that exclusive access to `self`'s `rseq_accessor_` is
+    /// otherwise guaranteed, as during a scheduler context switch to `self`).
+    #[inline]
+    pub unsafe fn signal_check_restartable_sequence_if_needed(self) {
+        // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with exclusive access
+        // to `rseq_accessor_`.
+        unsafe { cpp_thread_signal_check_restartable_sequence_if_needed(self.as_raw()) };
+    }
 }
+
+// The C++ `page_map::Accessor<zx_rseq_t>` is two pointers.
+static_assert!(
+    size_of::<crate::page_map::Accessor<'static, zx_rseq_t>>() == 2 * size_of::<usize>()
+);
+static_assert!(align_of::<crate::page_map::Accessor<'static, zx_rseq_t>>() == align_of::<usize>());
 
 /// A thread's lock, held with interrupts disabled until the guard is dropped: the
 /// `SingleChainLockGuard{IrqSaveOption, thread->get_lock(), tag}` that a C++ scope would hold.
@@ -4692,24 +4737,6 @@ pub fn current_exit(retcode: i32) -> ! {
 pub fn current_kill() {
     // SAFETY: `Thread::Current::Kill` only raises a signal on the calling thread.
     unsafe { cpp_thread_current_kill() }
-}
-
-/// Clears the restartable sequence (rseq) registration for the current thread.
-pub fn current_reset_rseq() {
-    // SAFETY: `Thread::Current::Get()` is valid on the calling thread.
-    unsafe { cpp_thread_current_reset_rseq() }
-}
-
-/// Registers a restartable sequence (rseq) for the current thread at `offset` within `vmo_paged`.
-pub fn current_set_rseq(
-    vmo_paged: fbl::RefPtr<crate::vm::vm_object_paged::VmObjectPaged>,
-    offset: u64,
-) -> Result<(), Status> {
-    // SAFETY: `RefPtr::into_raw` transfers the owned reference to `cpp_thread_current_set_rseq`,
-    // which adopts it via `fbl::ImportFromRawPtr`.
-    Status::ok(unsafe {
-        cpp_thread_current_set_rseq(fbl::RefPtr::into_raw(vmo_paged).cast_mut(), offset)
-    })
 }
 
 /// The current thread's [`PreemptionState`] (`Thread::Current::preemption_state()`), as a pointer
