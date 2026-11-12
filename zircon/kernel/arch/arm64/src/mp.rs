@@ -392,8 +392,7 @@ pub unsafe fn arch_register_mpid(cpu_id: u32, mpid: u64) {
 }
 
 /// Translate mpidr to cpu number.
-#[unsafe(no_mangle)]
-pub extern "C" fn arm64_mpidr_to_cpu_num(mut mpidr: u64) -> cpu_num_t {
+pub fn arm64_mpidr_to_cpu_num(mut mpidr: u64) -> cpu_num_t {
     mpidr &= MPID_AFF_MASK;
     for (i, entry) in ARM64_CPU_LIST.iter().enumerate().take(arch_max_num_cpus() as usize) {
         if entry.load(Ordering::Relaxed) == mpidr {

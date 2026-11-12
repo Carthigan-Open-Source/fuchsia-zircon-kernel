@@ -7,6 +7,8 @@
 pub mod arch;
 mod asid_allocator;
 pub mod cache;
+#[cfg(console_enabled)]
+mod coresight;
 pub mod crashlog;
 pub mod dap;
 pub mod debugger;

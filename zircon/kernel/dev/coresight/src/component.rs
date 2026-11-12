@@ -259,7 +259,7 @@ layout!({
 /// Byte offset of [`DeviceArchRegister`] (`DEVARCH`) within a component page.
 pub const DEVARCH: Offset<DeviceArchRegister, Ro> = Offset::new(0xfbc);
 
-/// Major component type encoded in `DEVTYPE.MAJOR` (`DeviceTypeRegister::MajorType`).
+/// Major component type encoded in `DEVTYPE.MAJOR`.
 #[bitfield_repr(u8)]
 #[derive(Copy, Clone)]
 pub enum MajorType {
@@ -282,7 +282,7 @@ pub enum MajorType {
 static_assert!(size_of::<MajorType>() == size_of::<u8>());
 static_assert!(align_of::<MajorType>() == align_of::<u8>());
 
-/// Combined CoreSight device type (`DeviceTypeRegister::Type`) decoded from `(major, sub)`.
+/// Combined CoreSight device type decoded from `(major, sub)`.
 #[bitfield_repr(u32)]
 #[derive(Copy, Clone)]
 pub enum DeviceType {
@@ -445,12 +445,6 @@ impl DeviceTypeRegister {
 /// Byte offset of [`DeviceTypeRegister`] (`DEVTYPE`) within a component page.
 pub const DEVTYPE: Offset<DeviceTypeRegister, Ro> = Offset::new(0xfcc);
 
-/// FFI trampoline for `coresight::DeviceTypeRegister::type()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_coresight_device_type_from_raw(reg_value: u32) -> u32 {
-    DeviceTypeRegister::from(reg_value).device_type() as u32
-}
-
 /// FFI trampoline for `coresight::ToString(ComponentIdRegister::Class)`.
 ///
 /// # Safety
@@ -464,27 +458,6 @@ pub unsafe extern "C" fn rust_coresight_class_id_to_string(
     let s =
         zerocopy::TryFromBytes::try_read_from_bytes(zerocopy::IntoBytes::as_bytes(&raw_classid))
             .map_or("unknown", class_id_to_string);
-    // SAFETY: Caller guarantees `out_len` is a valid, aligned, writable pointer.
-    unsafe {
-        out_len.write(s.len());
-    }
-    s.as_ptr().cast::<c_char>()
-}
-
-/// FFI trampoline for `coresight::ToString(DeviceTypeRegister::Type)`.
-///
-/// # Safety
-///
-/// `out_len` must be a valid, aligned pointer writable for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_coresight_device_type_to_string(
-    raw_dev_type: u32,
-    out_len: *mut usize,
-) -> *const c_char {
-    let dev_type =
-        zerocopy::TryFromBytes::try_read_from_bytes(zerocopy::IntoBytes::as_bytes(&raw_dev_type))
-            .unwrap_or(DeviceType::Unknown);
-    let s = device_type_to_string(dev_type);
     // SAFETY: Caller guarantees `out_len` is a valid, aligned, writable pointer.
     unsafe {
         out_len.write(s.len());
@@ -506,23 +479,6 @@ pub unsafe extern "C" fn rust_coresight_get_designer(base: *const u32) -> u16 {
         let ptr = MmioPtr::<u32, Ro>::new(base);
         let bank = MmioBank::new(ptr, MINIMUM_COMPONENT_SIZE);
         get_designer(&bank)
-    }
-}
-
-/// FFI trampoline for `coresight::GetPartId`.
-///
-/// # Safety
-///
-/// `base` must be a valid, 4-byte aligned pointer to a mapped CoreSight component MMIO region of
-/// at least [`MINIMUM_COMPONENT_SIZE`] bytes that is safe to read for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_coresight_get_part_id(base: *const u32) -> u16 {
-    // SAFETY: Caller guarantees `base` is a valid, aligned pointer to a mapped component MMIO
-    // region of at least `MINIMUM_COMPONENT_SIZE` bytes.
-    unsafe {
-        let ptr = MmioPtr::<u32, Ro>::new(base);
-        let bank = MmioBank::new(ptr, MINIMUM_COMPONENT_SIZE);
-        get_part_id(&bank)
     }
 }
 
@@ -643,7 +599,6 @@ mod tests {
             reg.set_major(major).set_sub(sub);
             assert_eq!(reg.device_type(), expected_type);
             assert_eq!(reg.device_type().as_str(), expected_str);
-            assert_eq!(rust_coresight_device_type_from_raw(reg.bits()), expected_type as u32);
         }
 
         let unknown = DeviceTypeRegister::from(0xff);
@@ -687,7 +642,6 @@ mod tests {
             assert_eq!(get_designer(&bank), arm::ARCHITECT);
             assert_eq!(get_part_id(&bank), arm::partid::CTI_400);
             assert_eq!(rust_coresight_get_designer(page.as_ptr()), arm::ARCHITECT);
-            assert_eq!(rust_coresight_get_part_id(page.as_ptr()), arm::partid::CTI_400);
             assert_eq!(bank64.at(DEVAFF).read().bits(), 0x8000_0001);
             assert_eq!(bank.at(CIDR1).read().try_classid().ok(), Some(ClassId::CoreSight));
         }
@@ -705,17 +659,6 @@ mod tests {
             assert_eq!(s, "CoreSight");
 
             let ptr = rust_coresight_class_id_to_string(0x5, &mut len);
-            let s =
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.cast::<u8>(), len));
-            assert_eq!(s, "unknown");
-
-            let ptr =
-                rust_coresight_device_type_to_string(DeviceType::CpuDebugLogic as u32, &mut len);
-            let s =
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.cast::<u8>(), len));
-            assert_eq!(s, "CPU debug logic");
-
-            let ptr = rust_coresight_device_type_to_string(0xffff, &mut len);
             let s =
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.cast::<u8>(), len));
             assert_eq!(s, "unknown");

@@ -18,11 +18,8 @@
 #include <hwreg/mmio.h>
 
 extern "C" {
-uint32_t rust_coresight_device_type_from_raw(uint32_t reg_value);
 const char* rust_coresight_class_id_to_string(uint8_t raw_classid, size_t* out_len);
-const char* rust_coresight_device_type_to_string(uint32_t dev_type, size_t* out_len);
 uint16_t rust_coresight_get_designer(const uint32_t* base);
-uint16_t rust_coresight_get_part_id(const uint32_t* base);
 }
 
 namespace coresight {
@@ -50,19 +47,6 @@ constexpr uint16_t kCoreDebugInterface8_1A = 0x7a15;
 constexpr uint16_t kCoreDebugInterface8_2A = 0x8a15;
 
 }  // namespace archid
-
-namespace partid {
-
-constexpr uint16_t kCti400 = 0x0906;  // SoC400 generation
-constexpr uint16_t kCti600 = 0x09ed;  // SoC600 generation
-constexpr uint16_t kEtb = 0x0907;
-constexpr uint16_t kTimestampGenerator = 0x0101;
-constexpr uint16_t kTmc = 0x0961;
-constexpr uint16_t kTpiu = 0x0912;
-constexpr uint16_t kTraceFunnel = 0x0908;
-constexpr uint16_t kTraceReplicator = 0x0909;
-
-}  // namespace partid
 
 }  // namespace arm
 
@@ -98,12 +82,6 @@ inline uint16_t GetDesigner(hwreg::RegisterMmio io) {
   return rust_coresight_get_designer(reinterpret_cast<const uint32_t*>(io.base()));
 }
 
-// [CS] B2.2.2
-// This number is an ID chosen by the designer.
-inline uint16_t GetPartId(hwreg::RegisterMmio io) {
-  return rust_coresight_get_part_id(reinterpret_cast<const uint32_t*>(io.base()));
-}
-
 // B2.3.3
 // Used to determine whether two components have an affinity with one another
 // (e.g., if both correspond to the same CPU).
@@ -127,64 +105,6 @@ struct DeviceArchRegister : public hwreg::RegisterBase<DeviceArchRegister, uint3
 
   static auto Get() { return hwreg::RegisterAddr<DeviceArchRegister>(0xfbc); }
 };
-
-// [CS] B2.3.8
-// Gives a high-level information about the type of a CoreSight component.
-struct DeviceTypeRegister : public hwreg::RegisterBase<DeviceTypeRegister, uint32_t> {
-  enum class MajorType : uint8_t {
-    kMiscellaneous = 0x0,
-    kTraceSink = 0x1,
-    kTraceLink = 0x2,
-    kTraceSource = 0x3,
-    kDebugControl = 0x4,
-    kDebugLogic = 0x5,
-    kPerformanceMonitor = 0x6,
-  };
-
-  enum class Type : uint32_t {
-    kUnknown = 0,
-    kValidationComponent,
-    kTracePort,
-    kTraceBuffer,
-    kTraceRouter,
-    kTraceFunnel,
-    kTraceFilter,
-    kTraceFifo,
-    kCpuTraceSource,
-    kDspTraceSource,
-    kDataEngineTraceSource,
-    kBusTraceSource,
-    kSoftwareTraceSource,
-    kTriggerMatrix,
-    kDebugAuthenticationModule,
-    kPowerRequestor,
-    kCpuDebugLogic,
-    kDspDebugLogic,
-    kDataEngineDebugLogic,
-    kBusDebugLogic,
-    kMemoryDebugLogic,
-    kCpuPerformanceMonitor,
-    kDspPerformanceMonitor,
-    kDataEnginePerformanceMonitor,
-    kBusPerformanceMonitor,
-    kMmuPerformanceMonitor,
-  };
-
-  DEF_RSVDZ_FIELD(31, 8);
-  DEF_FIELD(7, 4, sub);  // Subtype.
-  DEF_ENUM_FIELD(MajorType, 3, 0, major);
-
-  // The type encoded by `sub` and `major` fields.
-  Type type() const { return static_cast<Type>(rust_coresight_device_type_from_raw(reg_value())); }
-
-  static auto Get() { return hwreg::RegisterAddr<DeviceTypeRegister>(0xfcc); }
-};
-
-inline std::string_view ToString(DeviceTypeRegister::Type type) {
-  size_t len = 0;
-  const char* ptr = rust_coresight_device_type_to_string(std::to_underlying(type), &len);
-  return std::string_view(ptr, len);
-}
 
 }  // namespace coresight
 

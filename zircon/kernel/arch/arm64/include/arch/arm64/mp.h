@@ -203,9 +203,6 @@ inline cpu_num_t arch_curr_cpu_num() { return READ_PERCPU_FIELD(cpu_num); }
 
 inline uint arch_max_num_cpus() { return arm_num_cpus; }
 
-// Translate mpidr to cpu number.
-extern "C" cpu_num_t arm64_mpidr_to_cpu_num(uint64_t mpidr);
-
 inline void arch_set_restricted_flag(bool restricted) {
   WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
 }

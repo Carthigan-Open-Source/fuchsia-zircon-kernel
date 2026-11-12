@@ -151,7 +151,7 @@ const ALT_HEX_LEAD: &CStr = c"                                0x";
 ///
 /// `{:cs}{:x}` over this and `value` prints what `%#x` does, which kprint's `{:#x}` does not for
 /// zero (`0x0`), as two printf arguments, with no buffer and no `core::fmt`.
-fn alt_hex_prefix(value: impl Into<u64>) -> &'static CStr {
+pub fn alt_hex_prefix(value: impl Into<u64>) -> &'static CStr {
     if value.into() == 0 { c"" } else { c"0x" }
 }
 
