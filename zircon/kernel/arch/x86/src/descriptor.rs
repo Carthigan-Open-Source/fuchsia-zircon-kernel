@@ -433,7 +433,7 @@ pub(super) unsafe fn gdt_setup() {
 
     // Create the read/write real gdt mapping.
     let mapping_result = vmar
-        .create_vm_mapping(
+        .create_vm_mapping_no_overwrite(
             0,
             gdt_real_map_size,
             page::SHIFT as u8,
@@ -441,7 +441,6 @@ pub(super) unsafe fn gdt_setup() {
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            b"gdt-rw",
         )
         .expect("create_vm_mapping failed for gdt-rw");
 
@@ -450,7 +449,7 @@ pub(super) unsafe fn gdt_setup() {
     // Create the read-only mapping to the maximal GDT size.
     let gdt_ro_size = GDT_SIZE - gdt_real_map_size;
     let ro_mapping_result = vmar
-        .create_vm_mapping(
+        .create_vm_mapping_no_overwrite(
             gdt_real_map_size,
             gdt_ro_size,
             page::SHIFT as u8,
@@ -458,7 +457,6 @@ pub(super) unsafe fn gdt_setup() {
             VmObjectPaged::into_vm_object(vmo),
             gdt_real_map_size as u64,
             ARCH_MMU_FLAG_PERM_READ,
-            b"gdt-ro",
         )
         .expect("create_vm_mapping failed for gdt-ro");
 

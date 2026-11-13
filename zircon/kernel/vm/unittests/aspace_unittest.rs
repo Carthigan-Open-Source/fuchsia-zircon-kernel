@@ -1140,7 +1140,7 @@ mod aspace_rs {
                                         | vmar::flag::CAN_MAP_WRITE,
                                     b"sub vmar",
                                 ));
-                                let map_result = unwrap_ok!(sub.create_vm_mapping(
+                                let map_result = unwrap_ok!(sub.create_vm_mapping_no_overwrite(
                                     0,
                                     PAGE_SIZE_USIZE,
                                     0,
@@ -1148,12 +1148,11 @@ mod aspace_rs {
                                     VmObjectPaged::into_vm_object(vmo.clone()),
                                     test.mappings[i].vmo_offset,
                                     mmu_flags,
-                                    b"test mapping",
                                 ));
                                 vmars[i] = Some(sub);
                                 mappings[i] = Some(map_result.mapping);
                             } else {
-                                let map_result = unwrap_ok!(vmar.create_vm_mapping(
+                                let map_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                                     test.mappings[i].vmar_offset,
                                     PAGE_SIZE_USIZE,
                                     0,
@@ -1161,7 +1160,6 @@ mod aspace_rs {
                                     VmObjectPaged::into_vm_object(vmo.clone()),
                                     test.mappings[i].vmo_offset,
                                     mmu_flags,
-                                    b"test mapping",
                                 ));
                                 mappings[i] = Some(map_result.mapping);
                             }
@@ -1313,16 +1311,19 @@ mod aspace_rs {
         let childp = VmObject::downcast_paged(vmo_child.clone()).expect("is paged");
 
         // Map in the clone.
-        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            vmo_child.clone(),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let _mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                vmo_child.clone(),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         // Validate the root and clone received the priority.
         expect_true!(childp.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
@@ -1374,16 +1375,19 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 2));
 
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         expect_true!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_true!(aspace.is_high_memory_priority());
@@ -1403,16 +1407,19 @@ mod aspace_rs {
         expect_false!(refp.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
 
         // Now map in the reference.
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            vmo_reference,
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                vmo_reference,
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
         let _ = mapping_result;
 
         // Reference and vmo should have same priority.
@@ -1467,7 +1474,7 @@ mod aspace_rs {
 
         // Map VMO to grandchild.
         expect_true!(aspace.is_user());
-        let mapping_result = unwrap_ok!(subvmar2.create_vm_mapping(
+        let mapping_result = unwrap_ok!(subvmar2.create_vm_mapping_no_overwrite(
             0,
             2 * PAGE_SIZE_USIZE,
             0,
@@ -1475,7 +1482,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_RW_USER_FLAGS,
-            b"test-mapping",
         ));
 
         // Before committing pages, only mapped_bytes is non-zero.
@@ -1555,7 +1561,7 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
 
-        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE * 4,
             0,
@@ -1563,7 +1569,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_RW_USER_FLAGS,
-            b"test-mapping",
         ));
 
         // Set the priority in our vmar and validate it propagates to the VMO and the aspace.
@@ -1585,7 +1590,7 @@ mod aspace_rs {
 
         let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
 
-        let _mapping2_result = unwrap_ok!(sub_vmar.create_vm_mapping(
+        let _mapping2_result = unwrap_ok!(sub_vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE * 4,
             0,
@@ -1593,7 +1598,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo2.clone()),
             0,
             ARCH_RW_USER_FLAGS,
-            b"test-mapping",
         ));
         expect_true!(vmo2.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
 
@@ -1627,7 +1631,7 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
 
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+        let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE,
             0,
@@ -1635,7 +1639,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_RW_USER_FLAGS,
-            b"test-mapping",
         ));
         let mapping = mapping_result.mapping;
 
@@ -1648,16 +1651,19 @@ mod aspace_rs {
         // Overwrite the mapping with a new one from a new VMO.
         let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
 
-        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            mapping.base().0 - vmar.base().0,
-            mapping.size(),
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo2.clone()),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping2",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let _mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                mapping.base().0 - vmar.base().0,
+                mapping.size(),
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo2.clone()),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         // Original VMO should have lost its priority, and the VMO for our new mapping should have
         // gained.
@@ -1686,7 +1692,7 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 8));
 
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+        let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE * 8,
             0,
@@ -1694,7 +1700,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_RW_USER_FLAGS,
-            b"test-mapping",
         ));
 
         // Set the priority in our vmar and validate it propagates to the VMO and the aspace.
@@ -1780,16 +1785,19 @@ mod aspace_rs {
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 2));
 
         // Create a mapping for the first page of the VMO, and mark it mergeable
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         expect_true!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_true!(aspace.is_high_memory_priority());
@@ -1797,16 +1805,19 @@ mod aspace_rs {
         VmMapping::mark_mergeable(mapping_result.mapping);
 
         // Map in the second page.
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE * 2,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            PAGE_SIZE,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE * 2,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                PAGE_SIZE,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         VmMapping::mark_mergeable(mapping_result.mapping);
 
@@ -1842,16 +1853,19 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 2));
 
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         expect_true!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_true!(aspace.is_high_memory_priority());
@@ -1891,16 +1905,19 @@ mod aspace_rs {
         let childp = VmObject::downcast_paged(vmo_child.clone()).expect("is paged");
         expect_false!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_false!(childp.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
-        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            vmo_child,
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let _mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                vmo_child,
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         expect_false!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_true!(childp.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
@@ -1933,16 +1950,19 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 2));
 
-        let _mapping_result = unwrap_ok!(vmar.create_vm_mapping(
-            PAGE_SIZE_USIZE,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::SPECIFIC_OVERWRITE,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            0,
-            ARCH_RW_USER_FLAGS,
-            b"test-mapping",
-        ));
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let _mapping_result = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        });
 
         expect_true!(vmo.debug_get_cow_pages().unwrap().debug_is_high_memory_priority());
         expect_true!(aspace.is_high_memory_priority());
@@ -2004,7 +2024,7 @@ mod aspace_rs {
         // Create a read-only user mapping. Since there is no ARCH_MMU_FLAG_PERM_WRITE,
         // force_writable won't trivially succeed.
         let arch_read_user_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER;
-        let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+        let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE * 4,
             0,
@@ -2012,7 +2032,6 @@ mod aspace_rs {
             VmObjectPaged::into_vm_object(vmo),
             0,
             arch_read_user_flags,
-            b"test-mapping",
         ));
 
         let status = vmar.set_memory_priority(vmar::MemoryPriority::High);
@@ -2075,7 +2094,7 @@ mod aspace_rs {
                 let size = (region.page_offset_end - region.page_offset_begin) * PAGE_SIZE_USIZE;
                 let relative_offset = vaddr.0 - vmar.base().0;
                 if region.mapping {
-                    vmar.create_vm_mapping(
+                    vmar.create_vm_mapping_no_overwrite(
                         relative_offset,
                         size,
                         0,
@@ -2083,7 +2102,6 @@ mod aspace_rs {
                         VmObjectPaged::into_vm_object(vmo.clone()),
                         0,
                         ARCH_MMU_FLAG_PERM_READ,
-                        b"mapping",
                     )?;
                 } else {
                     vmar.create_sub_vmar(

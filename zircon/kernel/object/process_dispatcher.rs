@@ -1828,7 +1828,7 @@ mod process_dispatcher_tests {
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
         let root_vmar = process.dispatcher().normal_aspace().root_vmar().expect("root_vmar");
         let mapping =
-            root_vmar.create_vm_mapping(0, PAGE_SIZE, 0, 0, vmo, 0, ARCH_FLAGS, b"test-mapping");
+            root_vmar.create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, vmo, 0, ARCH_FLAGS);
         assert_true!(mapping.is_ok());
 
         // While the process is still in ProcessState::Initial, its mapped VMO pages should be

@@ -58,7 +58,9 @@ fn efi_init_hook(_level: init::LkInitLevel) {
     // `LK_INIT_LEVEL_PLATFORM - 1` hook runs.
     let efi_system_table = Option::from(unsafe { PhysHandoff::get() }.efi_system_table);
     if let Some(efi_system_table) = efi_system_table {
-        let status = init_efi_services(efi_system_table);
+        // SAFETY: `gPhysHandoff` and the hand-off memory it references stay valid and unmodified
+        // until `EndHandoff` clears it, which runs after `LK_INIT_LEVEL_PLATFORM - 1`.
+        let status = unsafe { init_efi_services(efi_system_table) };
         if let Err(status) = status {
             dprintf!(INFO, "Unable to initialize EFI services: {}\n", status.into_raw());
         } else {
@@ -73,7 +75,16 @@ fn efi_init_hook(_level: init::LkInitLevel) {
 init::lk_init_hook!(efi_init, efi_init_hook, init::LkInitLevel(init::LK_INIT_LEVEL_PLATFORM.0 - 1));
 
 /// Helper function that maps the region with size `size` at `base` into the given aspace.
-fn map_unaligned_region(
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - Nothing accesses `[aspace.base() + base.0, aspace.base() + base.0 + size)` in `aspace`, or
+///   the rest of any page (including any large page) it partly covers, in a way that relies on it
+///   staying mapped, and no Rust reference into that memory is live.
+/// - `gPhysHandoff` and the hand-off memory it references remain valid and unmodified during the
+///   call.
+unsafe fn map_unaligned_region(
     aspace: &VmAspace,
     base: PAddr,
     size: usize,
@@ -103,9 +114,9 @@ fn map_unaligned_region(
             false
         };
         let mut count = 0usize;
-        // SAFETY: `gPhysHandoff` stays valid until `EndHandoff` clears it, which is after the
-        // `LK_INIT_LEVEL_PLATFORM - 1` hook runs, and `count` is a live local that the callee
-        // fills in.
+        // SAFETY: The caller guarantees that `gPhysHandoff` and its hand-off memory are valid and
+        // unmodified during this call, so `cpp_phys_handoff_memory` returns a valid `Range` span
+        // of length `count` (or null when `count == 0`, handled by `zr::slice_from_raw_parts`).
         let memory =
             unsafe { zr::slice_from_raw_parts(cpp_phys_handoff_memory(&mut count), count) };
         // SAFETY: `PhysHandoff::memory` is documented as a normalized accounting of RAM: maximally
@@ -146,16 +157,20 @@ fn map_unaligned_region(
         vmar_flags |= vmar_flag::CAN_MAP_EXECUTE;
     }
 
-    let mapping_result = vmar.create_vm_mapping(
-        aligned_base.0,
-        aligned_size,
-        page::SHIFT as u8,
-        vmar_flags,
-        VmObjectPhysical::into_vm_object(vmo),
-        0,
-        arch_mmu_flags,
-        name.as_bytes(),
-    )?;
+    // SAFETY: The caller guarantees that nothing relies on the target range in `aspace`, or on the
+    // rest of any page it partly covers, staying mapped, and that no Rust reference into it is
+    // live.
+    let mapping_result = unsafe {
+        vmar.create_vm_mapping(
+            aligned_base.0,
+            aligned_size,
+            page::SHIFT as u8,
+            vmar_flags,
+            VmObjectPhysical::into_vm_object(vmo),
+            0,
+            arch_mmu_flags,
+        )
+    }?;
 
     mapping_result.mapping.map_range(0, aligned_size, true, false)?;
 
@@ -206,8 +221,13 @@ pub(super) fn for_each_memory_attribute_entry_safe(
 }
 
 /// Initialize data structures for EFI services.
+///
+/// # Safety
+///
+/// The caller must ensure that `gPhysHandoff` and the hand-off memory it references remain valid
+/// and unmodified for the duration of this call.
 #[sanitize(address = "off")]
-fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
+unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     assert!(!EFI_SYSTEM_TABLE_SET.load(Ordering::Relaxed));
     if efi_system_table == 0
         || !(efi_system_table as usize).is_multiple_of(align_of::<EfiSystemTable>())
@@ -220,8 +240,8 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     // before userboot runs.
     // There are plans to change this in the future, at which point we may need to revisit this.
     let mut size = 0usize;
-    // SAFETY: `gPhysHandoff` stays valid until `EndHandoff` clears it, which is after the
-    // `LK_INIT_LEVEL_PLATFORM - 1` hook runs, and `size` is a live local that the callee fills in.
+    // SAFETY: The caller guarantees `gPhysHandoff` and its hand-off memory are valid, and `size` is
+    // a live local that the callee fills in.
     let efi_memory_attributes = unsafe { cpp_phys_handoff_efi_memory_attributes(&mut size) };
     if size == 0 {
         dprintf!(CRITICAL, "EFI did not provide memory table, cannot map runtime services.\n");
@@ -280,13 +300,18 @@ fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
             );
             return Err(Status::INVALID_ARGS);
         };
-        let result = map_unaligned_region(
-            &efi_aspace,
-            PAddr(desc.PhysicalStart as usize),
-            region_size as usize,
-            "efi_runtime",
-            arch_mmu_flags,
-        );
+        // SAFETY: `efi_aspace` is still being set up and has not been published or activated, so
+        // nothing relies on its mappings and no Rust reference into it is live; the caller
+        // guarantees `gPhysHandoff` and its hand-off memory are valid and unmodified.
+        let result = unsafe {
+            map_unaligned_region(
+                &efi_aspace,
+                PAddr(desc.PhysicalStart as usize),
+                region_size as usize,
+                "efi_runtime",
+                arch_mmu_flags,
+            )
+        };
         if let Err(result) = result {
             dprintf!(
                 CRITICAL,

@@ -536,8 +536,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_address_region_construct_child",
     "cpp_vm_address_region_construct_kernel_root",
     "cpp_vm_address_region_construct_root",
-    "cpp_vm_address_region_create_sub_vmar",
-    "cpp_vm_address_region_create_vm_mapping",
     "cpp_vm_address_region_destruct",
     "cpp_vm_address_region_enumerator_construct",
     "cpp_vm_address_region_enumerator_destroy",

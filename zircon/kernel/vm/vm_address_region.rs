@@ -5,8 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
+    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_INVALID, ARCH_MMU_FLAG_PERM_EXECUTE,
+    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
 };
 use super::attribution::AttributionCounts;
 use super::name::name_to_c_buf;
@@ -412,7 +412,7 @@ impl VmAddressRegionOrMapping {
 
     /// Check if the given `arch_mmu_flags` are allowed under this
     /// region's `flags()`
-    pub fn is_valid_mapping_flags(&self, arch_mmu_flags: ArchMmuFlags) -> bool {
+    pub(super) fn is_valid_mapping_flags(&self, arch_mmu_flags: ArchMmuFlags) -> bool {
         // Work out what flags we must support for these arch_mmu_flags
         let mut needed = 0;
         if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
@@ -825,7 +825,7 @@ impl VmAddressRegion {
         vmo: Option<RefPtr<VmObject>>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        name: &CStr,
+        name: &[u8],
     ) -> Result<(RefPtr<VmAddressRegionOrMapping>, VAddr), Status> {
         // SAFETY: `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
         // `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
@@ -886,7 +886,7 @@ impl VmAddressRegion {
         vmo: Option<RefPtr<VmObject>>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        name: &CStr,
+        name: &[u8],
     ) -> Result<(RefPtr<VmAddressRegionOrMapping>, VAddr), Status> {
         let vmar: RefPtr<VmAddressRegionOrMapping>;
         let (new_base, memory_priority) = {
@@ -1031,6 +1031,8 @@ impl VmAddressRegion {
                 .ok()
                 .map(VmMapping::into_region_or_mapping)
             } else {
+                let name_buf = name_to_c_buf(name);
+                let name = CStr::from_bytes_until_nul(&name_buf).expect("name is null-terminated");
                 RefPtr::pin_init(VmAddressRegion::new_child(
                     self, new_base.0, size, vmar_flags, name,
                 ))
@@ -1094,7 +1096,7 @@ impl VmAddressRegion {
         Ok((vmar, new_base))
     }
 
-    /// Creates a subregion of this region.
+    /// Creates a subregion of this region
     pub fn create_sub_vmar(
         &self,
         offset: usize,
@@ -1103,23 +1105,39 @@ impl VmAddressRegion {
         vmar_flags: u32,
         name: &[u8],
     ) -> Result<RefPtr<VmAddressRegion>, Status> {
-        let name_buf = name_to_c_buf(name);
-        let mut status = 0;
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        let raw = unsafe {
-            bindings::cpp_vm_address_region_create_sub_vmar(
-                self.as_ffi_ptr(),
+        if !kernel_page::is_page_rounded(size) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Check that only allowed flags have been set
+        if vmar_flags
+            & !(flag::SPECIFIC
+                | flag::CAN_MAP_SPECIFIC
+                | flag::COMPACT
+                | flag::CAN_RWX_FLAGS
+                | flag::OFFSET_IS_UPPER_LIMIT)
+            != 0
+        {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // SAFETY: `size` is page aligned, `vmo` is `None`, and `vmar_flags` does not contain
+        // `flag::SPECIFIC_OVERWRITE`.
+        let (res, _base) = unsafe {
+            self.create_sub_vmar_internal(
                 offset,
                 size,
                 align_pow2,
                 vmar_flags,
-                name_buf.as_ptr().cast(),
-                &mut status,
+                None,
+                0,
+                ARCH_MMU_FLAG_INVALID,
+                name,
             )
-        };
-        Status::ok(status)?;
-        // SAFETY: `raw` is null or an owned reference to a live `VmAddressRegion`.
-        unsafe { RefPtr::try_from_raw(raw.cast()).ok_or(Status::NO_MEMORY) }
+        }?;
+        Ok(VmAddressRegionOrMapping::into_vm_address_region(res).expect("res is a region"))
     }
 
     /// Creates a [`VmMapping`] within this region.
@@ -1127,8 +1145,12 @@ impl VmAddressRegion {
     /// To avoid leaks, this should be paired with a call to
     /// [`VmAddressRegionOrMapping::destroy`] if desired; dropping `MapResult::mapping` will not
     /// destroy the mapping.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_vm_mapping(
+    ///
+    /// Panics if `vmar_flags` contains `flag::SPECIFIC_OVERWRITE`; use
+    /// [`Self::create_vm_mapping`] to overwrite.
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    pub fn create_vm_mapping_no_overwrite(
         &self,
         mapping_offset: usize,
         size: usize,
@@ -1137,31 +1159,133 @@ impl VmAddressRegion {
         vmo: RefPtr<VmObject>,
         vmo_offset: u64,
         arch_mmu_flags: ArchMmuFlags,
-        _name: &[u8],
     ) -> Result<MapResult, Status> {
-        let mut base = 0;
-        let mut status = 0;
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`.
-        let raw = unsafe {
-            bindings::cpp_vm_address_region_create_vm_mapping(
-                self.as_ffi_ptr(),
+        assert!(vmar_flags & flag::SPECIFIC_OVERWRITE == 0);
+        // SAFETY: `vmar_flags` does not contain `flag::SPECIFIC_OVERWRITE`.
+        unsafe {
+            self.create_vm_mapping(
                 mapping_offset,
                 size,
                 align_pow2,
                 vmar_flags,
-                RefPtr::into_raw(vmo).cast(),
+                vmo,
                 vmo_offset,
                 arch_mmu_flags,
-                // Only sub-VMARs are named, so `CreateVmMapping` ignores the name.
-                c"".as_ptr(),
-                &mut base,
-                &mut status,
             )
+        }
+    }
+
+    /// Creates a [`VmMapping`] within this region.
+    ///
+    /// To avoid leaks, this should be paired with a call to
+    /// [`VmAddressRegionOrMapping::destroy`] if desired; dropping `MapResult::mapping` will not
+    /// destroy the mapping.
+    ///
+    /// # Safety
+    ///
+    /// If `vmar_flags` contains `flag::SPECIFIC_OVERWRITE`, nothing may access
+    /// `[self.base() + mapping_offset, self.base() + mapping_offset + size)`, or the rest of any
+    /// page (including any large page) it partly covers, in a way that relies on it staying mapped,
+    /// and no Rust reference into that memory may be live.
+    #[expect(clippy::too_many_arguments)]
+    pub unsafe fn create_vm_mapping(
+        &self,
+        mapping_offset: usize,
+        size: usize,
+        align_pow2: u8,
+        mut vmar_flags: u32,
+        vmo: RefPtr<VmObject>,
+        vmo_offset: u64,
+        arch_mmu_flags: ArchMmuFlags,
+    ) -> Result<MapResult, Status> {
+        ltracef!("{:p} {:#x} {:#x} {:x}\n", self, mapping_offset, size, vmar_flags);
+
+        // Check that only allowed flags have been set
+        if vmar_flags
+            & !(flag::SPECIFIC
+                | flag::SPECIFIC_OVERWRITE
+                | flag::CAN_RWX_FLAGS
+                | flag::OFFSET_IS_UPPER_LIMIT
+                | flag::DEBUG_DYNAMIC_KERNEL_MAPPING
+                | flag::FAULT_BEYOND_STREAM_SIZE)
+            != 0
+        {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Validate that arch_mmu_flags does not contain any prohibited flags
+        if !self.is_valid_mapping_flags(arch_mmu_flags) {
+            hint::cold_path();
+            return Err(Status::ACCESS_DENIED);
+        }
+
+        if !kernel_page::is_page_rounded(vmo_offset as usize) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let mapping_size = kernel_page::round_up(size);
+        // Make sure that rounding up the page size did not overflow.
+        if mapping_size < size {
+            hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+        // Make sure that a mapping of this size wouldn't overflow the vmo offset.
+        let Some(vmo_end) = vmo_offset.checked_add(mapping_size as u64) else {
+            hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)?;
-        // SAFETY: on `ZX_OK`, `raw` is an owned reference to a live `VmMapping`.
-        let mapping = unsafe { RefPtr::from_raw(raw.cast()) };
-        Ok(MapResult { mapping, base })
+
+        // For physical VMOs, the mapping must be within the VMO.
+        if !vmo.is_paged() {
+            hint::cold_path();
+            if vmo_end > vmo.size() {
+                return Err(Status::OUT_OF_RANGE);
+            }
+        }
+
+        // Can't create fault-beyond-stream-size mapping of physical or contiguous VMOs. There is
+        // currently no use case for this as the stream size of these VMOs is always zero, so the
+        // mapping would always fault. In this case, sys_vmar_map should have returned
+        // Status::NOT_SUPPORTED.
+        debug_assert!(
+            vmar_flags & flag::FAULT_BEYOND_STREAM_SIZE == 0
+                || (vmo.is_paged() && !vmo.is_contiguous())
+        );
+
+        // If we're mapping it with a specific permission, we should allow
+        // future protect() calls on the mapping to keep that permission.
+        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
+            vmar_flags |= flag::CAN_MAP_READ;
+        }
+        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+            vmar_flags |= flag::CAN_MAP_WRITE;
+        }
+        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+            vmar_flags |= flag::CAN_MAP_EXECUTE;
+        }
+
+        // SAFETY: `mapping_size` and `vmo_offset` are page aligned, and
+        // `vmo_offset + mapping_size as u64` does not overflow. If `vmar_flags` contains
+        // `flag::SPECIFIC_OVERWRITE`, the caller guarantees that nothing relies on the range, or on
+        // the rest of any page it partly covers, staying mapped, and that no Rust reference into
+        // it is live; `mapping_size` only extends `size` to the end of its last page.
+        let (res, base) = unsafe {
+            self.create_sub_vmar_internal(
+                mapping_offset,
+                mapping_size,
+                align_pow2,
+                vmar_flags,
+                Some(vmo),
+                vmo_offset,
+                arch_mmu_flags,
+                // Only sub-VMARs are named.
+                b"",
+            )
+        }?;
+        let mapping = VmAddressRegionOrMapping::into_vm_mapping(res).expect("res is a mapping");
+        Ok(MapResult { mapping, base: base.0 })
     }
 
     /// Create a new `VmMapping` within this region, overwriting any existing
@@ -3123,14 +3247,6 @@ pub extern "C" fn rust_vm_address_region_or_mapping_is_in_range(
     this.is_in_range(VAddr(base), size)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_is_valid_mapping_flags(
-    this: &VmAddressRegionOrMapping,
-    arch_mmu_flags: ArchMmuFlags,
-) -> bool {
-    this.is_valid_mapping_flags(arch_mmu_flags)
-}
-
 /// # Safety
 ///
 /// `name` points to a null-terminated string.
@@ -3302,53 +3418,68 @@ pub unsafe extern "C" fn rust_vm_address_region_create_root_locked(
 
 /// # Safety
 ///
-/// `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
-/// `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
-/// `flag::SPECIFIC_OVERWRITE`, nothing may access
-/// `[this.base() + offset, this.base() + offset + size)`, or the rest of any large page it
-/// partly covers, in a way that relies on it staying mapped, and no Rust reference into that
-/// memory may be live. `name` is null or points to a valid null-terminated C string that is
-/// not modified during the call.
+/// The caller must ensure that `name` is either null or points to a valid NUL-terminated C string
+/// within a single allocation that is not mutated for the duration of the call, and that `this`
+/// and `out` are valid, aligned, non-null pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_create_sub_vmar_internal(
+pub unsafe extern "C" fn rust_vm_address_region_create_sub_vmar(
     this: &VmAddressRegion,
     offset: usize,
     size: usize,
     align_pow2: u8,
     vmar_flags: u32,
-    vmo: Option<RefPtr<VmObject>>,
-    vmo_offset: u64,
-    arch_mmu_flags: ArchMmuFlags,
     name: *const c_char,
-    base_out: &mut MaybeUninit<usize>,
-    out: &mut MaybeUninit<RefPtr<VmAddressRegionOrMapping>>,
+    out: &mut MaybeUninit<RefPtr<VmAddressRegion>>,
 ) -> Result<(), Status> {
     let name = if name.is_null() {
         c""
     } else {
-        // SAFETY: `name` points to a valid null-terminated C string that is not modified during
-        // the call.
+        // SAFETY: `name` is non-null, and the caller guarantees it points to a valid
+        // NUL-terminated string that is not mutated during this call.
         unsafe { CStr::from_ptr(name) }
     };
-    // SAFETY: `size` is page aligned. If `vmo` is `Some`, `vmo_offset` is page aligned and
-    // `vmo_offset + size as u64` does not overflow. If `vmar_flags` contains
-    // `flag::SPECIFIC_OVERWRITE`, nothing relies on
-    // `[this.base() + offset, this.base() + offset + size)`, or on the rest of any large page it
-    // partly covers, staying mapped, and no Rust reference into that memory is live.
-    let (vmar, base) = unsafe {
-        this.create_sub_vmar_internal(
-            offset,
+    out.write(this.create_sub_vmar(offset, size, align_pow2, vmar_flags, name.to_bytes())?);
+    Ok(())
+}
+
+/// # Safety
+///
+/// The caller must ensure that if `vmar_flags` contains [`flag::SPECIFIC_OVERWRITE`]
+/// (`VMAR_FLAG_SPECIFIC_OVERWRITE`), nothing accesses
+/// `[this.base() + mapping_offset, this.base() + mapping_offset + size)`, or the rest of any page
+/// (including any large page) it partly covers, in a way that relies on it staying mapped, and no
+/// Rust reference into that memory is live. `this`, `out_base`, and `out_mapping` must be valid,
+/// aligned, non-null pointers, and `vmo` must be a non-null owned reference to a live `VmObject`
+/// (e.g. via `fbl::ExportToRawPtr`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_create_vm_mapping(
+    this: &VmAddressRegion,
+    mapping_offset: usize,
+    size: usize,
+    align_pow2: u8,
+    vmar_flags: u32,
+    vmo: RefPtr<VmObject>,
+    vmo_offset: u64,
+    arch_mmu_flags: ArchMmuFlags,
+    out_base: &mut MaybeUninit<usize>,
+    out_mapping: &mut MaybeUninit<RefPtr<VmMapping>>,
+) -> Result<(), Status> {
+    // SAFETY: If `vmar_flags` contains `flag::SPECIFIC_OVERWRITE`, nothing relies on the range, or
+    // on the rest of any page it partly covers, staying mapped, and no Rust reference into it is
+    // live.
+    let result = unsafe {
+        this.create_vm_mapping(
+            mapping_offset,
             size,
             align_pow2,
             vmar_flags,
             vmo,
             vmo_offset,
             arch_mmu_flags,
-            name,
         )
     }?;
-    base_out.write(base.0);
-    out.write(vmar);
+    out_base.write(result.base);
+    out_mapping.write(result.mapping);
     Ok(())
 }
 

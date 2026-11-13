@@ -259,7 +259,7 @@ mod lockup_detector_tests {
                 VmObjectPaged::ALWAYS_PINNED,
                 VMO_SIZE as u64
             ));
-            let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+            let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                 page::SIZE,
                 VMO_SIZE,
                 0,
@@ -267,7 +267,6 @@ mod lockup_detector_tests {
                 VmObjectPaged::into_vm_object(vmo),
                 0,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                NAME,
             ));
             // Eagerly fault in the pages.
             assert_ok!(mapping_result.mapping.map_range(0, VMO_SIZE, true, false));

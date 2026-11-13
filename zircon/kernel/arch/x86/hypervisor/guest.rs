@@ -359,7 +359,7 @@ mod tests {
         unwrap_ok!(vmo.write(ENTRY_ADDR as u64, &GUEST_CODE), "Failed to write guest code to VMO");
 
         let vmo_size = vmo.size() as usize;
-        let mapping = guest.root_vmar().create_vm_mapping(
+        let mapping = guest.root_vmar().create_vm_mapping_no_overwrite(
             0,
             vmo_size,
             0,
@@ -367,7 +367,6 @@ mod tests {
             VmObjectPaged::into_vm_object(vmo),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
-            b"vmo",
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 
@@ -431,7 +430,7 @@ mod tests {
         unwrap_ok!(vmo.write(ENTRY_ADDR as u64, &GUEST_CODE), "Failed to write guest code to VMO");
 
         let vmo_size = vmo.size() as usize;
-        let mapping = guest.root_vmar().create_vm_mapping(
+        let mapping = guest.root_vmar().create_vm_mapping_no_overwrite(
             0,
             vmo_size,
             0,
@@ -439,7 +438,6 @@ mod tests {
             VmObjectPaged::into_vm_object(vmo),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
-            b"vmo",
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 

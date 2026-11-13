@@ -12,7 +12,6 @@
 #include <zircon/types.h>
 
 #include <kernel/mp.h>
-#include <vm/vm.h>
 #include <vm/vm_address_region_enumerator.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_object.h>
@@ -63,16 +62,12 @@ zx_status_t VmAddressRegion::CreateRootLocked(VmAspace& aspace, uint32_t vmar_fl
   return ZX_OK;
 }
 
-zx_status_t VmAddressRegion::CreateSubVmarInternal(size_t offset, size_t size, uint8_t align_pow2,
-                                                   uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo,
-                                                   uint64_t vmo_offset,
-                                                   arch_mmu_flags_t arch_mmu_flags,
-                                                   const char* name, vaddr_t* base_out,
-                                                   fbl::RefPtr<VmAddressRegionOrMapping>* out) {
-  VmAddressRegionOrMapping* vmar;
-  zx_status_t status = rust_vm_address_region_create_sub_vmar_internal(
-      this, offset, size, align_pow2, vmar_flags, fbl::ExportToRawPtr(&vmo), vmo_offset,
-      arch_mmu_flags, name, base_out, &vmar);
+zx_status_t VmAddressRegion::CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2,
+                                           uint32_t vmar_flags, const char* name,
+                                           fbl::RefPtr<VmAddressRegion>* out) {
+  VmAddressRegion* vmar;
+  zx_status_t status = rust_vm_address_region_create_sub_vmar(this, offset, size, align_pow2,
+                                                              vmar_flags, name, &vmar);
   if (status != ZX_OK) {
     return status;
   }
@@ -80,96 +75,19 @@ zx_status_t VmAddressRegion::CreateSubVmarInternal(size_t offset, size_t size, u
   return ZX_OK;
 }
 
-zx_status_t VmAddressRegion::CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2,
-                                           uint32_t vmar_flags, const char* name,
-                                           fbl::RefPtr<VmAddressRegion>* out) {
-  DEBUG_ASSERT(out);
-
-  if (!IsPageRounded(size)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // Check that only allowed flags have been set
-  if (vmar_flags & ~(VMAR_FLAG_SPECIFIC | VMAR_FLAG_CAN_MAP_SPECIFIC | VMAR_FLAG_COMPACT |
-                     VMAR_CAN_RWX_FLAGS | VMAR_FLAG_OFFSET_IS_UPPER_LIMIT)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  fbl::RefPtr<VmAddressRegionOrMapping> res;
-  vaddr_t base;
-  zx_status_t status = CreateSubVmarInternal(offset, size, align_pow2, vmar_flags, nullptr, 0,
-                                             ARCH_MMU_FLAG_INVALID, name, &base, &res);
-  if (status != ZX_OK) {
-    return status;
-  }
-  *out = VmAddressRegionOrMapping::downcast_as_vm_address_region(&res);
-  return ZX_OK;
-}
-
 zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
     size_t mapping_offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
     fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
     const char* name) {
-  LTRACEF("%p %#zx %#zx %x\n", this, mapping_offset, size, vmar_flags);
-
-  // Check that only allowed flags have been set
-  if (vmar_flags & ~(VMAR_FLAG_SPECIFIC | VMAR_FLAG_SPECIFIC_OVERWRITE | VMAR_CAN_RWX_FLAGS |
-                     VMAR_FLAG_OFFSET_IS_UPPER_LIMIT | VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING |
-                     VMAR_FLAG_FAULT_BEYOND_STREAM_SIZE)) {
-    return zx::error{ZX_ERR_INVALID_ARGS};
-  }
-
-  // Validate that arch_mmu_flags does not contain any prohibited flags
-  if (!is_valid_mapping_flags(arch_mmu_flags)) {
-    return zx::error{ZX_ERR_ACCESS_DENIED};
-  }
-
-  if (!IsPageRounded(vmo_offset)) {
-    return zx::error{ZX_ERR_INVALID_ARGS};
-  }
-
-  size_t mapping_size = RoundUpPageSize(size);
-  // Make sure that rounding up the page size did not overflow.
-  if (mapping_size < size) {
-    return zx::error{ZX_ERR_OUT_OF_RANGE};
-  }
-  // Make sure that a mapping of this size wouldn't overflow the vmo offset.
-  if (vmo_offset + mapping_size < vmo_offset) {
-    return zx::error{ZX_ERR_OUT_OF_RANGE};
-  }
-
-  // For physical VMOs, the mapping must be within the VMO.
-  if (vmo && !vmo->is_paged() && vmo_offset + mapping_size > vmo->size()) {
-    return zx::error{ZX_ERR_OUT_OF_RANGE};
-  }
-
-  // Can't create fault-beyond-stream-size mapping of physical or contiguous VMOs. There is
-  // currently no use case for this as the stream size of these VMOs is always zero, so the mapping
-  // would always fault. In this case, sys_vmar_map should have returned  ZX_ERR_NOT_SUPPORTED.
-  DEBUG_ASSERT(!(vmar_flags & VMAR_FLAG_FAULT_BEYOND_STREAM_SIZE) ||
-               (vmo->is_paged() && !vmo->is_contiguous()));
-
-  // If we're mapping it with a specific permission, we should allow
-  // future Protect() calls on the mapping to keep that permission.
-  if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) {
-    vmar_flags |= VMAR_FLAG_CAN_MAP_READ;
-  }
-  if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) {
-    vmar_flags |= VMAR_FLAG_CAN_MAP_WRITE;
-  }
-  if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) {
-    vmar_flags |= VMAR_FLAG_CAN_MAP_EXECUTE;
-  }
-
-  fbl::RefPtr<VmAddressRegionOrMapping> res;
   vaddr_t base;
-  zx_status_t status = CreateSubVmarInternal(mapping_offset, mapping_size, align_pow2, vmar_flags,
-                                             vmo, vmo_offset, arch_mmu_flags, name, &base, &res);
+  VmMapping* mapping;
+  zx_status_t status = rust_vm_address_region_create_vm_mapping(
+      this, mapping_offset, size, align_pow2, vmar_flags, fbl::ExportToRawPtr(&vmo), vmo_offset,
+      arch_mmu_flags, &base, &mapping);
   if (status != ZX_OK) {
     return zx::error{status};
   }
-  fbl::RefPtr<VmMapping> map = res->downcast_as_vm_mapping(&res);
-  return zx::ok(MapResult{ktl::move(map), base});
+  return zx::ok(MapResult{fbl::ImportFromRawPtr(mapping), base});
 }
 
 fbl::RefPtr<VmAddressRegionOrMapping> VmAddressRegion::FindRegion(vaddr_t addr) {

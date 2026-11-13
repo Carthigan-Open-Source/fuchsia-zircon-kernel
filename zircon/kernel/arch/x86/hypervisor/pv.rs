@@ -123,11 +123,7 @@ pub fn pv_clock_update_boot_time(
 ) -> Result<(), Status> {
     // Zircon does not maintain a UTC or local time to set a meaningful boot time
     // hence the value is fixed at zero.
-    let guest_ptr = gpa.create_guest_ptr(
-        guest_paddr,
-        size_of::<pv_clock_boot_time>(),
-        b"pv_clock-boot-time-guest-mapping",
-    )?;
+    let guest_ptr = gpa.create_guest_ptr(guest_paddr, size_of::<pv_clock_boot_time>())?;
     let boot_time = guest_ptr.as_ptr::<pv_clock_boot_time>();
     if boot_time.is_null() {
         return Err(Status::INVALID_ARGS);
@@ -147,11 +143,7 @@ pub fn pv_clock_reset_clock(
     gpa: &GuestPhysicalAspace,
     guest_paddr: zx_vaddr_t,
 ) -> Result<(), Status> {
-    let guest_ptr = gpa.create_guest_ptr(
-        guest_paddr,
-        size_of::<pv_clock_system_time>(),
-        b"pv_clock-system-time-guest-mapping",
-    )?;
+    let guest_ptr = gpa.create_guest_ptr(guest_paddr, size_of::<pv_clock_system_time>())?;
     let Some(system_time) = NonNull::new(guest_ptr.as_ptr::<pv_clock_system_time>()) else {
         pv_clock.system_time = None;
         return Err(Status::INVALID_ARGS);
@@ -255,11 +247,7 @@ pub fn pv_clock_populate_offset(
     gpa: &GuestPhysicalAspace,
     guest_paddr: zx_vaddr_t,
 ) -> Result<(), Status> {
-    let guest_ptr = gpa.create_guest_ptr(
-        guest_paddr,
-        size_of::<PvClockOffset>(),
-        b"pv_clock-offset-guest-mapping",
-    )?;
+    let guest_ptr = gpa.create_guest_ptr(guest_paddr, size_of::<PvClockOffset>())?;
     let offset = guest_ptr.as_ptr::<PvClockOffset>();
     if offset.is_null() {
         return Err(Status::INVALID_ARGS);

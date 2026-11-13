@@ -533,7 +533,7 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
             let _ = vmar_for_cleanup.destroy();
         });
 
-        let map_result = vmar.create_vm_mapping(
+        let map_result = vmar.create_vm_mapping_no_overwrite(
             0, // mapping_offset
             mem_sz,
             0, // align_pow2
@@ -541,7 +541,6 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
             vmo.clone(),
             0, // vmo_offset
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            b"gparena",
         )?;
 
         let Some(end) = map_result.base.checked_add(mem_sz) else {

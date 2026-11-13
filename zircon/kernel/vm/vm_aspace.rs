@@ -578,7 +578,7 @@ impl VmAspace {
     ///
     /// TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
     #[inline]
-    pub(super) fn is_guest_physical(&self) -> bool {
+    pub(crate) fn is_guest_physical(&self) -> bool {
         self.state().type_ == Type::GuestPhysical
     }
 
@@ -1370,7 +1370,7 @@ impl VmAspace {
         vmo.commit_range_pinned(offset, size as u64, true)?;
 
         // allocate a region and put it in the aspace list
-        let r = self.root_vmar().expect("root vmar is null").create_vm_mapping(
+        let r = self.root_vmar().expect("root vmar is null").create_vm_mapping_no_overwrite(
             vmar_offset,
             size,
             align_pow2,
@@ -1378,7 +1378,6 @@ impl VmAspace {
             vmo,
             offset,
             arch_mmu_flags,
-            name,
         )?;
 
         // if we're committing it, map the region now

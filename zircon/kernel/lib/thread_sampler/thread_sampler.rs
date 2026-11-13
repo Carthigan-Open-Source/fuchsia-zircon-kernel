@@ -478,7 +478,7 @@ impl ThreadSampler {
                     return Err(Status::INVALID_ARGS);
                 };
                 for i in 0..num_cpus {
-                    let buf = Buffer::new(buffer_size, b"sampler", 0, i as u64)?;
+                    let buf = Buffer::new(buffer_size, 0, i as u64)?;
                     buffers.push_back(buf).map_err(|_| Status::NO_MEMORY)?;
                 }
                 buffers.try_into_array().map_err(|_| Status::NO_MEMORY)

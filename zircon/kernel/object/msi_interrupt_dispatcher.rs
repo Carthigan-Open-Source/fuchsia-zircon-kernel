@@ -9,12 +9,10 @@ use core::mem::size_of;
 use core::ptr::{NonNull, fn_addr_eq, read_volatile, with_exposed_provenance_mut, write_volatile};
 use debug::ltracef;
 use fbl::RefPtr;
-use kprint::kformat;
 use ksync::lock;
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_MAX_NAME_LEN, ZX_MSI_MODE_MSI_X, zx_off_t, zx_paddr_t,
-    zx_rights_t,
+    ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_MSI_MODE_MSI_X, zx_off_t, zx_paddr_t, zx_rights_t,
 };
 
 use super::handle::KernelHandle;
@@ -230,9 +228,7 @@ impl MsiInterruptDispatcher {
             .root_vmar()
             .expect("kernel aspace root VMAR must be initialized");
         let vector = base_irq_id + msi_id;
-        let mut name = [0u8; ZX_MAX_NAME_LEN];
-        let name = kformat!(&mut name, "msi id {:u} (vector {:u})", msi_id, vector);
-        let mapping_result = match vmar.create_vm_mapping(
+        let mapping_result = match vmar.create_vm_mapping_no_overwrite(
             0,
             vmo.size() as usize,
             0,
@@ -240,7 +236,6 @@ impl MsiInterruptDispatcher {
             vmo.clone(),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            name,
         ) {
             Ok(res) => res,
             Err(status) => {
@@ -688,8 +683,10 @@ mod tests {
             vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE)?;
         }
 
-        let mapping_result =
-            VmAspace::kernel_aspace().root_vmar().ok_or(Status::INTERNAL)?.create_vm_mapping(
+        let mapping_result = VmAspace::kernel_aspace()
+            .root_vmar()
+            .ok_or(Status::INTERNAL)?
+            .create_vm_mapping_no_overwrite(
                 /*mapping_offset=*/ 0,
                 /*size=*/ vmo_size,
                 /*align_pow2=*/ 0,
@@ -697,7 +694,6 @@ mod tests {
                 vmo.clone(),
                 /*vmo_offset=*/ 0,
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                /*name=*/ b"",
             )?;
 
         // Prepopulate the mapping so no page faults are needed in kernel mode.

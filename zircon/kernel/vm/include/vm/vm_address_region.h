@@ -133,10 +133,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   const VmAddressRegion* as_vm_address_region_ptr() const;
   VmMapping* as_vm_mapping_ptr();
   const VmMapping* as_vm_mapping_ptr() const;
-  static fbl::RefPtr<VmAddressRegion> downcast_as_vm_address_region(
-      fbl::RefPtr<VmAddressRegionOrMapping>* region_or_map);
-  static fbl::RefPtr<VmMapping> downcast_as_vm_mapping(
-      fbl::RefPtr<VmAddressRegionOrMapping>* region_or_map);
 
   // Dump debug info
   void DumpLocked(uint depth, bool verbose) const TA_REQ(region_lock()) TA_REQ(lock());
@@ -193,10 +189,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags, VmAspace* aspace,
                            VmAddressRegion* parent, bool is_mapping);
 
-  // Check if the given *arch_mmu_flags* are allowed under this
-  // region's *flags()*
-  bool is_valid_mapping_flags(arch_mmu_flags_t arch_mmu_flags);
-
   zx_status_t DestroyLocked() TA_REQ(lock()) TA_REQ(region_lock());
 
   OpaqueStorage<kVmAddressRegionOrMappingStateSize, kVmAddressRegionOrMappingStateAlign>
@@ -233,8 +225,6 @@ void rust_vm_address_region_or_mapping_set_parent_locked(
     VmAddressRegionOrMapping* region_or_mapping, VmAddressRegion* parent);
 bool rust_vm_address_region_or_mapping_is_in_range(
     const VmAddressRegionOrMapping* region_or_mapping, vaddr_t base, size_t size);
-bool rust_vm_address_region_or_mapping_is_valid_mapping_flags(
-    const VmAddressRegionOrMapping* region_or_mapping, arch_mmu_flags_t arch_mmu_flags);
 fbl::RefCounted<VmAddressRegionOrMapping>* rust_vm_address_region_or_mapping_ref_counted(
     const VmAddressRegionOrMapping* region_or_mapping);
 }
@@ -281,9 +271,6 @@ inline void VmAddressRegionOrMapping::set_parent_locked(VmAddressRegion* parent)
 }
 inline bool VmAddressRegionOrMapping::is_in_range(vaddr_t base, size_t size) const {
   return rust_vm_address_region_or_mapping_is_in_range(this, base, size);
-}
-inline bool VmAddressRegionOrMapping::is_valid_mapping_flags(arch_mmu_flags_t arch_mmu_flags) {
-  return rust_vm_address_region_or_mapping_is_valid_mapping_flags(this, arch_mmu_flags);
 }
 
 // A list of regions ordered by virtual address. Templated to allow for test code to avoid needing
@@ -793,13 +780,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   void AssertCanary() const;
   OpaqueStorage<kVmAddressRegionStateSize, kVmAddressRegionStateAlign> opaque_storage_;
 
-  // Helpers to share code between CreateSubVmar and CreateVmMapping
-  zx_status_t CreateSubVmarInternal(size_t offset, size_t size, uint8_t align_pow2,
-                                    uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo,
-                                    uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-                                    const char* name, vaddr_t* base_out,
-                                    fbl::RefPtr<VmAddressRegionOrMapping>* out);
-
   const RegionList<VmAddressRegionOrMapping>& subregions_locked() const
       TA_REQ(lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
     return subregions_;
@@ -816,10 +796,16 @@ void rust_vm_address_region_assert_canary(const VmAddressRegion* vmar);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
                                                       VmAddressRegion** out);
-zx_status_t rust_vm_address_region_create_sub_vmar_internal(
-    VmAddressRegion* vmar, size_t offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
-    VmObject* vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags, const char* name,
-    vaddr_t* base_out, VmAddressRegionOrMapping** out);
+zx_status_t rust_vm_address_region_create_sub_vmar(VmAddressRegion* vmar, size_t offset,
+                                                   size_t size, uint8_t align_pow2,
+                                                   uint32_t vmar_flags, const char* name,
+                                                   VmAddressRegion** out);
+zx_status_t rust_vm_address_region_create_vm_mapping(VmAddressRegion* vmar, size_t mapping_offset,
+                                                     size_t size, uint8_t align_pow2,
+                                                     uint32_t vmar_flags, VmObject* vmo,
+                                                     uint64_t vmo_offset,
+                                                     arch_mmu_flags_t arch_mmu_flags,
+                                                     vaddr_t* out_base, VmMapping** out_mapping);
 void rust_vm_address_region_recycle(VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_unmap(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                          VmAddressRegionOpChildren op_children);
@@ -1105,15 +1091,6 @@ inline const VmAddressRegion* VmAddressRegionOrMapping::as_vm_address_region_ptr
   return static_cast<const VmAddressRegion*>(this);
 }
 
-inline fbl::RefPtr<VmAddressRegion> VmAddressRegionOrMapping::downcast_as_vm_address_region(
-    fbl::RefPtr<VmAddressRegionOrMapping>* region_or_map) {
-  DEBUG_ASSERT(region_or_map);
-  if ((*region_or_map)->is_mapping()) {
-    return nullptr;
-  }
-  return fbl::RefPtr<VmAddressRegion>::Downcast(ktl::move(*region_or_map));
-}
-
 inline fbl::RefPtr<VmMapping> VmAddressRegionOrMapping::as_vm_mapping() {
   AssertRegionOrMappingCanary();
   if (!is_mapping()) {
@@ -1136,15 +1113,6 @@ inline const VmMapping* VmAddressRegionOrMapping::as_vm_mapping_ptr() const {
     return nullptr;
   }
   return static_cast<const VmMapping*>(this);
-}
-
-inline fbl::RefPtr<VmMapping> VmAddressRegionOrMapping::downcast_as_vm_mapping(
-    fbl::RefPtr<VmAddressRegionOrMapping>* region_or_map) {
-  DEBUG_ASSERT(region_or_map);
-  if (!(*region_or_map)->is_mapping()) {
-    return nullptr;
-  }
-  return fbl::RefPtr<VmMapping>::Downcast(ktl::move(*region_or_map));
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_

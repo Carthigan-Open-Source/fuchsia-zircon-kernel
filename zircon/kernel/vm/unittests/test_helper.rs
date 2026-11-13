@@ -272,7 +272,7 @@ pub fn alloc_user(
 
     let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64)?;
     let _ = vmo.set_name(name);
-    let mapping = aspace.root_vmar().unwrap().create_vm_mapping(
+    let mapping = aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
         0,
         size,
         0,
@@ -280,7 +280,6 @@ pub fn alloc_user(
         VmObjectPaged::into_vm_object(vmo),
         0,
         ARCH_RW_USER_FLAGS,
-        name,
     )?;
 
     Ok(UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping.base)))

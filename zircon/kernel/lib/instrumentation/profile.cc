@@ -55,7 +55,7 @@ InstrumentationDataVmo LlvmProfdataVmo() {
   // since we don't need the whole thing mapped into the kernel at runtime.
   {
     KernelMappedVmo mapped_vmo;
-    status = mapped_vmo.Init(vmo, 0, profdata.size_bytes(), "llvm-profdata-setup");
+    status = mapped_vmo.Init(vmo, 0, profdata.size_bytes());
     ZX_ASSERT(status == ZX_OK);
     ktl::span<ktl::byte> mapped_data{
         reinterpret_cast<ktl::byte*>(mapped_vmo.base_locking()),
@@ -70,7 +70,7 @@ InstrumentationDataVmo LlvmProfdataVmo() {
   const uint64_t map_offset = RoundDownPageSize(bounds.offset);
   const size_t map_size = RoundUpPageSize(bounds.offset + bounds.size) - map_offset;
 
-  status = gProfdataLiveData.Init(ktl::move(vmo), map_offset, map_size, "llvm-profdata-live-data");
+  status = gProfdataLiveData.Init(ktl::move(vmo), map_offset, map_size);
   ZX_ASSERT(status == ZX_OK);
 
   LlvmProfdata::LiveData live_data = profdata.LiveDataForBounds({

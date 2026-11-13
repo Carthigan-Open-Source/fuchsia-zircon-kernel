@@ -141,7 +141,7 @@ impl GuestPhysicalAspace {
 
         // The root VMAR will maintain a reference to the VmMapping internally so
         // we don't need to maintain a long-lived reference to the mapping here.
-        let mapping_result = self.root_vmar().create_vm_mapping(
+        let mapping_result = self.root_vmar().create_vm_mapping_no_overwrite(
             guest_paddr,
             vmo_size,
             /* align_pow2*/ 0,
@@ -149,7 +149,6 @@ impl GuestPhysicalAspace {
             VmObjectPhysical::into_vm_object(vmo),
             /* vmo_offset */ 0,
             INTERRUPT_MMU_FLAGS,
-            b"guest_interrupt_vmo",
         )?;
 
         // Write mapping to page table.
@@ -235,7 +234,6 @@ impl GuestPhysicalAspace {
         &self,
         guest_paddr: zx_gpaddr_t,
         len: usize,
-        name: &[u8],
     ) -> Result<GuestPtr, Status> {
         let begin = page::round_down(guest_paddr);
         let end = guest_paddr.wrapping_add(len).wrapping_add(page::MASK) & !page::MASK;
@@ -270,7 +268,7 @@ impl GuestPhysicalAspace {
 
         let kernel_vmar =
             VmAspace::kernel_aspace().root_vmar().expect("kernel aspace has no root VMAR");
-        let host_mapping_result = kernel_vmar.create_vm_mapping(
+        let host_mapping_result = kernel_vmar.create_vm_mapping_no_overwrite(
             /* mapping_offset */ 0,
             mapping_len,
             /* align_pow2 */ 0,
@@ -278,7 +276,6 @@ impl GuestPhysicalAspace {
             vmo,
             mapping_object_offset + intra_mapping_offset,
             GUEST_MMU_FLAGS,
-            name,
         )?;
         // Pre-populate the page tables so there's no need for kernel page faults.
         host_mapping_result.mapping.map_range(0, mapping_len, true, false)?;
@@ -347,7 +344,7 @@ mod tests {
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         let vmo_size = vmo.size() as usize;
-        vmar.create_vm_mapping(
+        vmar.create_vm_mapping_no_overwrite(
             addr,
             vmo_size,
             0,
@@ -355,7 +352,6 @@ mod tests {
             VmObjectPaged::into_vm_object(vmo),
             0,
             mmu_flags,
-            b"vmo",
         )
         .map(|_| ())
     }
@@ -470,7 +466,7 @@ mod tests {
         // Map a single page of this four page VMO at offset 0x1000 and offset 0x3000.
         expect_ok!(
             gpa.root_vmar()
-                .create_vm_mapping(
+                .create_vm_mapping_no_overwrite(
                     page::SIZE,
                     page::SIZE,
                     0,
@@ -478,13 +474,12 @@ mod tests {
                     VmObjectPaged::into_vm_object(vmo.clone()),
                     page::SIZE as u64,
                     MMU_FLAGS,
-                    b"vmo",
                 )
                 .map(|_| ())
         );
         expect_ok!(
             gpa.root_vmar()
-                .create_vm_mapping(
+                .create_vm_mapping_no_overwrite(
                     page::SIZE * 3,
                     page::SIZE,
                     0,
@@ -492,7 +487,6 @@ mod tests {
                     VmObjectPaged::into_vm_object(vmo.clone()),
                     (page::SIZE * 3) as u64,
                     MMU_FLAGS,
-                    b"vmo",
                 )
                 .map(|_| ())
         );
@@ -648,7 +642,7 @@ mod tests {
         for flags in MMU_FLAG_TESTS {
             let mapping_result = gpa
                 .root_vmar()
-                .create_vm_mapping(
+                .create_vm_mapping_no_overwrite(
                     0,
                     page::SIZE,
                     0,
@@ -656,7 +650,6 @@ mod tests {
                     VmObjectPaged::into_vm_object(vmo.clone()),
                     0,
                     flags,
-                    b"vmo",
                 )
                 .expect("Failed to create mapping");
             expect_ok!(mapping_result.mapping.map_range(0, page::SIZE, true, false));
@@ -677,7 +670,7 @@ mod tests {
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, page::SIZE, MMU_FLAGS));
 
         let mut guest_ptr = gpa
-            .create_guest_ptr(page::SIZE + 64, size_of::<u64>(), b"test-guest-ptr")
+            .create_guest_ptr(page::SIZE + 64, size_of::<u64>())
             .expect("Failed to create GuestPtr");
         let ptr = guest_ptr.as_ptr::<u64>();
         expect_true!(!ptr.is_null());

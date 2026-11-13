@@ -103,7 +103,7 @@ impl UserMemory {
         let arch_mmu_flags =
             ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
-        let mapping_result = vmar.create_vm_mapping(
+        let mapping_result = vmar.create_vm_mapping_no_overwrite(
             /* mapping_offset= */ 0,
             size,
             align_pow2,
@@ -111,7 +111,6 @@ impl UserMemory {
             vmo.clone(),
             /* vmo_offset= */ 0,
             arch_mmu_flags,
-            b"unittest",
         );
 
         match mapping_result {

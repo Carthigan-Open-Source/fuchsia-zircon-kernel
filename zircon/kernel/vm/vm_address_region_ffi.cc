@@ -9,10 +9,8 @@
 #include <kernel/ffi.h>
 #include <ktl/memory.h>
 #include <ktl/type_traits.h>
-#include <ktl/utility.h>
 #include <vm/vm_address_region.h>
 #include <vm/vm_address_region_ffi.h>
-#include <vm/vm_object.h>
 
 static_assert(ktl::is_trivially_copy_constructible_v<VmAddressRegionSubregionsCursor>);
 static_assert(ktl::is_trivially_move_constructible_v<VmAddressRegionSubregionsCursor>);
@@ -205,29 +203,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_reserve_space(VmAddressRegio
                                                                   size_t size,
                                                                   arch_mmu_flags_t arch_mmu_flags) {
   return vmar->ReserveSpace(name, base, size, arch_mmu_flags);
-}
-FFI_ALWAYS_INLINE VmAddressRegion* cpp_vm_address_region_create_sub_vmar(
-    VmAddressRegion* vmar, size_t offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
-    const char* name, zx_status_t* out_status) {
-  fbl::RefPtr<VmAddressRegion> sub_vmar;
-  *out_status = vmar->CreateSubVmar(offset, size, align_pow2, vmar_flags, name, &sub_vmar);
-  return fbl::ExportToRawPtr(&sub_vmar);
-}
-FFI_ALWAYS_INLINE VmMapping* cpp_vm_address_region_create_vm_mapping(
-    VmAddressRegion* vmar, size_t mapping_offset, size_t size, uint8_t align_pow2,
-    uint32_t vmar_flags, const VmObject* vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-    const char* name, vaddr_t* out_base, zx_status_t* out_status) {
-  fbl::RefPtr<VmObject> vmo_ref = fbl::ImportFromRawPtr(const_cast<VmObject*>(vmo));
-  auto result = vmar->CreateVmMapping(mapping_offset, size, align_pow2, vmar_flags,
-                                      ktl::move(vmo_ref), vmo_offset, arch_mmu_flags, name);
-  if (result.is_error()) {
-    *out_status = result.status_value();
-    return nullptr;
-  }
-  *out_status = ZX_OK;
-  *out_base = result->base;
-  fbl::RefPtr<VmMapping> mapping = ktl::move(result->mapping);
-  return fbl::ExportToRawPtr(&mapping);
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_enumerator_construct(
     ffi::Uninitialized<CppVmAddressRegionEnumerator>* out, VmAddressRegionEnumeratorType type,

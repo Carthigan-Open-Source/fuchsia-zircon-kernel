@@ -56,11 +56,10 @@ fn create_vmo_mapping() -> Result<VmoMapping, Status> {
 
     // SAFETY: VmObjectPaged inherits from VmObject, so casting its RefPtr to RefPtr<VmObject> is sound.
     let base_vmo = unsafe { vmo.clone().cast::<VmObject>() };
-    let mapping_name = b"restricted state";
     let arch_mmu_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
     let map_result = kernel_vmar
-        .create_vm_mapping(0, STATE_VMO_SIZE, 0, 0, base_vmo, 0, arch_mmu_flags, mapping_name)
+        .create_vm_mapping_no_overwrite(0, STATE_VMO_SIZE, 0, 0, base_vmo, 0, arch_mmu_flags)
         .inspect_err(|_| {
             vmo.unpin(0, STATE_VMO_SIZE as u64);
         })?;

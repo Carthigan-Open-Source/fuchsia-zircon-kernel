@@ -5021,7 +5021,7 @@ mod vmo_rs {
         unsafe { vmm::set_active_aspace(Some(&aspace)) };
 
         let mapping_result = unwrap_ok!(
-            aspace.root_vmar().unwrap().create_vm_mapping(
+            aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
                 0,
                 alloc_size,
                 0,
@@ -5029,7 +5029,6 @@ mod vmo_rs {
                 VmObjectPaged::into_vm_object(vmo),
                 0,
                 ARCH_RW_USER_FLAGS,
-                b"test",
             ),
             "mapping object"
         );
@@ -5182,16 +5181,17 @@ mod vmo_rs {
 
         // Pin and map the clone into the kernel aspace.
         let _pinned_vmo = unwrap_ok!(PinnedVmObject::create(clone.clone(), 0, PAGE_SIZE, true));
-        let result = unwrap_ok!(VmAspace::kernel_aspace().root_vmar().unwrap().create_vm_mapping(
-            0,
-            PAGE_SIZE_USIZE,
-            0,
-            vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
-            clone,
-            0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            b"pin clone map",
-        ));
+        let result = unwrap_ok!(
+            VmAspace::kernel_aspace().root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+                clone,
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            )
+        );
         let mapping = result.mapping;
         let _cleanup = zr::defer(|| {
             let _ = mapping.destroy();
@@ -5518,16 +5518,16 @@ mod vmo_rs {
         // Map the vmo.
         let map_size = 3 * PAGE_SIZE;
         let map_size_usize = 3 * PAGE_SIZE_USIZE;
-        let mapping_result = unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping(
-            0,
-            map_size_usize,
-            0,
-            0,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            size - map_size,
-            ARCH_RW_USER_FLAGS,
-            b"test",
-        ));
+        let mapping_result =
+            unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                map_size_usize,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                size - map_size,
+                ARCH_RW_USER_FLAGS,
+            ));
 
         // Fill with a known pattern through the mapping, and verify the contents.
         let mut uptr = UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping_result.base));
@@ -5580,16 +5580,16 @@ mod vmo_rs {
         expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
 
         // Creating a mapping succeeds.
-        let mapping2_result = unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping(
-            0,
-            map_size_usize,
-            0,
-            0,
-            VmObjectPaged::into_vm_object(vmo.clone()),
-            size - map_size,
-            ARCH_RW_USER_FLAGS,
-            b"test2",
-        ));
+        let mapping2_result =
+            unwrap_ok!(aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
+                0,
+                map_size_usize,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                size - map_size,
+                ARCH_RW_USER_FLAGS,
+            ));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
 

@@ -171,7 +171,7 @@ fn map(
     ltracef!("{} vmar at {:#x}\n", stack.name, kstack_vmar.base().0);
 
     // create a mapping offset lower_guard_size_bytes into the vmar we created
-    let mapping_result = kstack_vmar.create_vm_mapping(
+    let mapping_result = kstack_vmar.create_vm_mapping_no_overwrite(
         stack.lower_guard_size_bytes as usize,
         stack.size_bytes as usize,
         0,
@@ -179,7 +179,6 @@ fn map(
         VmObjectPaged::into_vm_object(vmo.clone()),
         *offset,
         ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-        stack.name.as_bytes(),
     )?;
 
     ltracef!("{} mapping at {:#x}\n", stack.name, mapping_result.base);

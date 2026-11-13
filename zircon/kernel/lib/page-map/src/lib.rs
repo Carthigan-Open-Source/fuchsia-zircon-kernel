@@ -261,7 +261,7 @@ impl PageMap {
         // Then map into the kernel aspace.
         let kernel_vmar =
             VmAspace::kernel_aspace().root_vmar().expect("kernel aspace has a root VMAR");
-        let mapping_result = kernel_vmar.create_vm_mapping(
+        let mapping_result = kernel_vmar.create_vm_mapping_no_overwrite(
             0,
             MAPPING_SIZE,
             0,
@@ -269,7 +269,6 @@ impl PageMap {
             VmObjectPaged::into_vm_object(vmo.clone()),
             page_offset_in_vmo as u64,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            b"PageMap",
         )?;
         let mut unmap = zr::defer({
             let mapping = mapping_result.mapping.clone();

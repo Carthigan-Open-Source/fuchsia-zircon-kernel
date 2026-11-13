@@ -62,14 +62,6 @@ VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_or_mapping(VmMappi
 zx_status_t cpp_vm_address_region_reserve_space(VmAddressRegion* vmar, const char* name,
                                                 size_t base, size_t size,
                                                 arch_mmu_flags_t arch_mmu_flags);
-VmAddressRegion* cpp_vm_address_region_create_sub_vmar(VmAddressRegion* vmar, size_t offset,
-                                                       size_t size, uint8_t align_pow2,
-                                                       uint32_t vmar_flags, const char* name,
-                                                       zx_status_t* out_status);
-VmMapping* cpp_vm_address_region_create_vm_mapping(
-    VmAddressRegion* vmar, size_t mapping_offset, size_t size, uint8_t align_pow2,
-    uint32_t vmar_flags, const VmObject* vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-    const char* name, vaddr_t* out_base, zx_status_t* out_status);
 
 void cpp_vm_address_region_enumerator_construct(
     ffi::Uninitialized<CppVmAddressRegionEnumerator>* out, VmAddressRegionEnumeratorType type,

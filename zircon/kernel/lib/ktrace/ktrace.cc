@@ -198,8 +198,7 @@ zx_status_t KTrace::Start(uint32_t action, uint32_t categories) {
 
       // Initialize each per-CPU buffer by allocating the storage used to back it.
       for (uint32_t i = 0; i < num_buffers; i++) {
-        const zx_status_t init_status =
-            buffers[i].Init(buffer_size, "ktrace", cpu_context_map_.GetCpuRef(i));
+        const zx_status_t init_status = buffers[i].Init(buffer_size, cpu_context_map_.GetCpuRef(i));
         if (init_status != ZX_OK) {
           // Any allocated buffers will be destructed when we return.
           DiagsPrintf(INFO, "ktrace: cannot alloc buffer %u: %d\n", i, init_status);

@@ -884,7 +884,6 @@ impl VDso {
             vdso_vmo.clone(),
             vdso_code::VDSO_DATA_TIME_VALUES,
             vdso_code::VDSO_DATA_TIME_VALUES_SIZE,
-            b"vdso time values",
         )?;
 
         // Store the pointer to the actual TimeValues structure to avoid having to call

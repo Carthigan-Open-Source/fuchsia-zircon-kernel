@@ -755,7 +755,7 @@ mod mmu_tests {
                 let arch_rw_flags: ArchMmuFlags =
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
-                let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+                let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                     0,
                     ALLOC_SIZE,
                     0,
@@ -765,7 +765,6 @@ mod mmu_tests {
                     VmObjectPaged::into_vm_object(vmo),
                     0,
                     arch_rw_flags,
-                    b"test",
                 ));
 
                 assert_ok!(mapping_result.mapping.map_range(0, ALLOC_SIZE, false, false));
@@ -882,7 +881,7 @@ mod mmu_tests {
             ));
             assert_ok!(vmo.commit_range(0, SMALL_PAGES_U64 * PAGE_SIZE_U64));
 
-            let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+            let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                 0,
                 SMALL_PAGES * PAGE_SIZE,
                 0,
@@ -890,7 +889,6 @@ mod mmu_tests {
                 VmObjectPaged::into_vm_object(vmo.clone()),
                 0,
                 arch_rw_flags,
-                b"test",
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
             let mapping = mapping_result.mapping;
@@ -932,7 +930,7 @@ mod mmu_tests {
                 vmo_for_unpin.unpin(0, SMALL_PAGES_U64 * PAGE_SIZE_U64);
             });
 
-            let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+            let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                 0,
                 SMALL_PAGES * PAGE_SIZE,
                 0,
@@ -940,7 +938,6 @@ mod mmu_tests {
                 VmObjectPaged::into_vm_object(vmo.clone()),
                 0,
                 arch_rw_flags,
-                b"test",
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
             let mapping = mapping_result.mapping;
@@ -979,7 +976,7 @@ mod mmu_tests {
                 vmo_for_unpin.unpin(PAGE_SIZE_U64, 2 * PAGE_SIZE_U64);
             });
 
-            let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+            let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                 0,
                 SMALL_PAGES * PAGE_SIZE,
                 0,
@@ -987,7 +984,6 @@ mod mmu_tests {
                 VmObjectPaged::into_vm_object(vmo.clone()),
                 0,
                 arch_rw_flags,
-                b"test",
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
             let mapping = mapping_result.mapping;
@@ -1036,7 +1032,7 @@ mod mmu_tests {
                 }
             });
 
-            let mapping_result = unwrap_ok!(vmar.create_vm_mapping(
+            let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                 0,
                 ALT_PAGES * PAGE_SIZE,
                 0,
@@ -1044,7 +1040,6 @@ mod mmu_tests {
                 VmObjectPaged::into_vm_object(vmo.clone()),
                 0,
                 arch_rw_flags,
-                b"test",
             ));
             assert_ok!(mapping_result.mapping.map_range(0, ALT_PAGES * PAGE_SIZE, false, false));
             let mapping = mapping_result.mapping;
