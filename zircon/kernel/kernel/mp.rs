@@ -21,7 +21,7 @@ use crate::arch_rs::{
 };
 use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
 use crate::lockup_detector::{
-    can_dump_registers_and_backtrace, dump_registers_and_backtrace_stdout, lockup_percpu_shutdown,
+    can_dump_registers_and_backtrace, dump_registers_and_backtrace, lockup_percpu_shutdown,
 };
 use crate::platform_rs::power::{
     PanicStartHaltOtherCpus, PlatformHaltAction, ZirconCrashReason, platform_halt,
@@ -1105,9 +1105,15 @@ fn mp_all_cpu_startup_sync_hook(_rl: init::LkInitLevel) {
                 break;
             }
             // SAFETY: `platform_panic_start_with_option` has disabled interrupts and entered a
-            // terminal panic path, and `target_cpu` did not check into `ready_mask` (whereas the
-            // calling CPU did), so `target_cpu != curr_cpu_num()`.
-            if let Err(status) = unsafe { dump_registers_and_backtrace_stdout(target_cpu) } {
+            // terminal panic path, `target_cpu` was extracted from `expected_ready_mask` (`<
+            // max_num_cpus()`, `< SMP_MAX_CPUS`) and did not check into `ready_mask` (whereas the
+            // calling CPU did, so `target_cpu != curr_cpu_num()`), a current `Thread` is
+            // initialized at `LK_INIT_LEVEL_SMP_WAIT` with no concurrent DAP query, and
+            // `libc::stdio::stdout()` points to a `'static` `FILE` valid for the lifetime of the
+            // kernel.
+            if let Err(status) =
+                unsafe { dump_registers_and_backtrace(target_cpu, libc::stdio::stdout()) }
+            {
                 kprint::kprintln!(
                     "failed to dump state for cpu-{}, status {}",
                     target_cpu,

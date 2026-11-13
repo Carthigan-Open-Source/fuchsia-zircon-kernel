@@ -909,23 +909,6 @@ pub fn lockup_get_no_heartbeat_oops_count() -> i64 {
     COUNTER_LOCKUP_NO_HEARTBEAT_OOPS.sum_across_all_cpus()
 }
 
-/// Dumps registers and backtrace for `cpu` to stdout.
-///
-/// # Safety
-///
-/// `cpu` must not be the calling CPU, the caller must not be able to migrate to `cpu` during the
-/// call, and this must only be called during a terminal kernel panic path.
-#[inline]
-pub unsafe fn dump_registers_and_backtrace_stdout(cpu: cpu_num_t) -> Result<(), zx_status::Status> {
-    if !crate::kernel::types::is_valid_cpu_num(cpu) || cpu >= crate::arch_rs::max_num_cpus() {
-        return Err(zx_status::Status::INVALID_ARGS);
-    }
-    // SAFETY: `cpu` was bounds-checked against `max_num_cpus()` above, `stdout()` points to a
-    // `'static` `FILE` valid for the lifetime of the kernel, and the caller upholds the non-self,
-    // no-migration, and terminal-panic preconditions.
-    unsafe { dump_registers_and_backtrace(cpu, stdout()) }
-}
-
 #[cfg(console_enabled)]
 mod console {
     use super::{
