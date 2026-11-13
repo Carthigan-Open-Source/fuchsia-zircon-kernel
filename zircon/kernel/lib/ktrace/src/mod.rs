@@ -192,17 +192,25 @@ impl<'a> From<&'static InternedString> for StringRef<'a> {
 
 impl<'a> From<&'a [u8]> for StringRef<'a> {
     fn from(s: &'a [u8]) -> Self {
-        StringRef::Inline(s)
+        StringRef::Inline(StringRef::inline_bytes(s))
     }
 }
 
 impl<'a> From<&'a str> for StringRef<'a> {
     fn from(s: &'a str) -> Self {
-        StringRef::Inline(s.as_bytes())
+        StringRef::Inline(StringRef::inline_bytes(s.as_bytes()))
     }
 }
 
 impl<'a> StringRef<'a> {
+    /// Returns the effective inline byte slice, truncated at the first NUL byte and capped at
+    /// the FXT inline string maximum length (`0x7fff`), matching `fxt::StringRef`.
+    fn inline_bytes(b: &[u8]) -> &[u8] {
+        let max = b.len().min(0x7fff);
+        let len = b[..max].iter().position(|&c| c == 0).unwrap_or(max);
+        &b[..len]
+    }
+
     /// Returns the FXT header entry for this string reference.
     pub fn header_entry(&self) -> u16 {
         match self {
@@ -212,7 +220,7 @@ impl<'a> StringRef<'a> {
                 hdr.bits()
             }
             StringRef::Inline(b) => {
-                let len = b.len().min(0x7fff) as u16;
+                let len = Self::inline_bytes(b).len() as u16;
                 let mut hdr = StringRefHeader::new();
                 hdr.set_is_inline(true).set_id_or_len(len);
                 hdr.bits()
@@ -224,10 +232,7 @@ impl<'a> StringRef<'a> {
     pub fn payload_words(&self) -> usize {
         match self {
             StringRef::Interned(_) => 0,
-            StringRef::Inline(b) => {
-                let len = b.len().min(0x7fff);
-                len.div_ceil(8)
-            }
+            StringRef::Inline(b) => Self::inline_bytes(b).len().div_ceil(8),
         }
     }
 
@@ -235,10 +240,7 @@ impl<'a> StringRef<'a> {
     pub fn write(&self, res: &mut KTraceReservation<'_>) -> Result<(), Status> {
         match self {
             StringRef::Interned(_) => Ok(()),
-            StringRef::Inline(b) => {
-                let len = b.len().min(0x7fff);
-                res.write_bytes(&b[..len])
-            }
+            StringRef::Inline(b) => res.write_bytes(Self::inline_bytes(b)),
         }
     }
 }
@@ -1881,6 +1883,15 @@ mod tests {
         let inline_str_ref = StringRef::from("hello_world");
         expect_eq!(inline_str_ref.header_entry(), 0x800b);
         expect_eq!(inline_str_ref.payload_words(), 2);
+
+        // NUL-padded inline byte slice (e.g. ZX_MAX_NAME_LEN buffers) truncates at first NUL.
+        let nul_padded_ref = StringRef::from(&b"proc\0\0\0\0\0\0"[..]);
+        expect_eq!(nul_padded_ref.header_entry(), 0x8004);
+        expect_eq!(nul_padded_ref.payload_words(), 1);
+
+        let direct_nul_ref = StringRef::Inline(&b"proc_name\0ignored"[..]);
+        expect_eq!(direct_nul_ref.header_entry(), 0x8009);
+        expect_eq!(direct_nul_ref.payload_words(), 2);
     }
 
     /// Verifies Koid argument wrapping and size calculation.
