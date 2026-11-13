@@ -5202,7 +5202,13 @@ pub fn r#yield() {
 
     // SAFETY: `current_thread` is the valid, live thread currently executing on this CPU.
     unsafe { Thread::assert_canary_ptr(current_thread) };
-    debug_assert!(!crate::arch_rs::blocking_disallowed());
+    // This is a safe fn, and both preconditions are decided by the caller, so they are checked in
+    // all builds rather than trusted. The spinlock check also covers `queue_lock_`, which is a
+    // spinlock and must not be held when entering the scheduler; nothing else enforces that in
+    // release builds.
+    assert!(
+        !crate::arch_rs::blocking_disallowed() && crate::arch_rs::ops::num_spinlocks_held() == 0
+    );
 
     // SAFETY: Project only the `lock` field without forming a whole-struct `&Thread` across the
     // context switch inside `scheduler::yield_thread`.
@@ -5214,7 +5220,8 @@ pub fn r#yield() {
     crate::kernel::stats::inc_yields();
     // SAFETY: `current_thread` is the running thread on this CPU with its lock held as the only
     // chain lock in the active transaction, interrupts are disabled by `IRQ_SAVE_OPTION`, and no
-    // `&Thread` or `&mut Thread` is live across the call.
+    // `&Thread` or `&mut Thread` is live across the call. The assert above established that
+    // blocking is allowed and that no spinlock, and therefore no `queue_lock_`, is held.
     unsafe { scheduler::yield_thread(current_thread) };
 }
 
@@ -5259,7 +5266,9 @@ pub fn reschedule() {
 
     // SAFETY: `current_thread` is the valid, live thread currently executing on this CPU.
     unsafe { Thread::assert_canary_ptr(current_thread) };
-    debug_assert!(!crate::arch_rs::blocking_disallowed());
+    // This is a safe fn, and whether blocking is allowed here is decided by the caller, so the
+    // precondition is checked in all builds rather than trusted.
+    assert!(!crate::arch_rs::blocking_disallowed());
 
     // SAFETY: Project only the `lock` field without forming a whole-struct `&Thread` across the
     // context switch inside `scheduler::reschedule`.
@@ -5275,7 +5284,8 @@ pub fn reschedule() {
     debug_assert!(unsafe { is_running(current_thread) });
     // SAFETY: `current_thread` is the running thread on this CPU with its lock held as the only
     // chain lock in the active transaction, interrupts are disabled by `IRQ_SAVE_OPTION`, and no
-    // `&Thread` or `&mut Thread` is live across the call.
+    // `&Thread` or `&mut Thread` is live across the call. Blocking is allowed per the assert
+    // above.
     unsafe { scheduler::reschedule(current_thread) };
 }
 
