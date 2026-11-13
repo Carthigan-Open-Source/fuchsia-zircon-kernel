@@ -75,7 +75,7 @@ use zx_types::{
     ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
     ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
     ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
-    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_SOCKET_STREAM,
+    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_SOCKET_DATAGRAM,
     ZX_TASK_RETCODE_SYSCALL_KILL, zx_koid_t, zx_obj_type_t,
 };
 
@@ -564,6 +564,12 @@ fn dump_job_list() {
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
 }
 
+/// Returns the socket type label (`"datagram"` or `"stream"`) for `SocketDispatcher` options.
+#[cfg(console_enabled)]
+fn socket_type_str(options: u32) -> &'static str {
+    if (options & ZX_SOCKET_DATAGRAM) != 0 { "datagram" } else { "stream" }
+}
+
 /// Dumps koid, peer koid, and type-specific details for a peer dispatcher.
 #[cfg(console_enabled)]
 fn dump_peer_info(obj_type: zx_obj_type_t, disp: &Dispatcher) {
@@ -580,23 +586,15 @@ fn dump_peer_info(obj_type: zx_obj_type_t, disp: &Dispatcher) {
         ZX_OBJ_TYPE_SOCKET => {
             let sock = disp.downcast::<SocketDispatcher>().expect("dispatcher type is socket");
             let sock_info = sock.get_info();
-            let flags = sock_info.options;
 
-            // TODO(https://fxbug.dev/576430373): `ZX_SOCKET_STREAM` is `0`, so
-            // `(flags & ZX_SOCKET_STREAM) != 0` always evaluates to `false` and prints
-            // `"datagram"` for stream sockets. Switch to checking `ZX_SOCKET_DATAGRAM` in a
-            // separate CL.
-            #[expect(clippy::bad_bit_mask, reason = "ZX_SOCKET_STREAM == 0; see TODO above")]
-            let sock_type = if (flags & ZX_SOCKET_STREAM) != 0 { "stream" } else { "datagram" };
             kprintln!(
                 "    sock {:s} {:7u} {:7u} buf_avail {:u}",
-                sock_type,
+                socket_type_str(sock_info.options),
                 koid,
                 peer_koid,
                 sock_info.rx_buf_available
             );
         }
-
         ZX_OBJ_TYPE_FIFO => {
             kprintln!("    fifo {:7u} {:7u}", koid, peer_koid);
         }
@@ -1150,3 +1148,24 @@ static_command!(
     cmd_diagnostics,
     CMD_AVAIL_NORMAL
 );
+
+/// Kernel unit tests for object diagnostics.
+#[cfg(all(ktest, console_enabled))]
+#[unittest::suite(name = "diagnostics")]
+mod tests {
+    use super::socket_type_str;
+    use crate::object::socket_dispatcher::SocketDispatcher;
+    use unittest::{expect_true, unwrap_ok};
+    use zx_types::{ZX_SOCKET_DATAGRAM, ZX_SOCKET_STREAM};
+
+    /// Verifies stream vs. datagram socket type formatting.
+    #[test]
+    fn test_socket_type_str() {
+        let (stream_ep0, _stream_ep1, _) = unwrap_ok!(SocketDispatcher::create(ZX_SOCKET_STREAM));
+        let (datagram_ep0, _datagram_ep1, _) =
+            unwrap_ok!(SocketDispatcher::create(ZX_SOCKET_DATAGRAM));
+
+        expect_true!(socket_type_str(stream_ep0.dispatcher().get_info().options) == "stream");
+        expect_true!(socket_type_str(datagram_ep0.dispatcher().get_info().options) == "datagram");
+    }
+}
