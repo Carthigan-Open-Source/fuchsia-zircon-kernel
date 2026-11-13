@@ -5,11 +5,14 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_INVALID, ARCH_MMU_FLAG_PERM_EXECUTE,
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
+    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_INVALID,
+    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_RWX_MASK,
+    ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
+    ARCH_MMU_FLAG_WRITE_COMBINING, ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
 };
 use super::attribution::AttributionCounts;
 use super::name::name_to_c_buf;
+use super::pmm;
 use super::vm_address_region_enumerator::{
     VmAddressRegionEnumerator, VmAddressRegionEnumeratorType,
 };
@@ -18,7 +21,10 @@ use super::vm_aspace::{
 };
 use super::vm_mapping::{Mergeable, VmMapping};
 use super::vm_object::{EvictionHint, VmObject, VmObjectLockClass};
+use super::vm_object_paged::VmObjectPaged;
+use crate::arch_rs::curr_cpu_num;
 use crate::counters::define_kcounter;
+use crate::kernel::mp::{cpu_num_to_mask, get_online_mask};
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInOutPtr;
@@ -40,7 +46,10 @@ use vm_address_region_bindings as bindings;
 use vm_constants_rs as constants;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::{
+    ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
+    ZX_MAX_NAME_LEN, zx_status_t,
+};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -758,8 +767,19 @@ impl VmAddressRegion {
     ///
     /// `kernel_aspace` is the kernel aspace, and this is its only root region.
     pub(super) unsafe fn new_kernel_root(kernel_aspace: &VmAspace) -> impl PinInit<Self> {
-        let kernel_aspace = kernel_aspace.as_ffi_ptr().cast();
-        pin_init_ffi!(bindings::cpp_vm_address_region_construct_kernel_root, kernel_aspace)
+        Self::new_root(
+            kernel_aspace,
+            kernel_aspace.base(),
+            kernel_aspace.size(),
+            flag::CAN_MAP_SPECIFIC,
+        )
+        .pin_chain(|this: Pin<&mut Self>| {
+            // Activate the kernel root aspace immediately
+            // SAFETY: `this` is being pin-initialized in place and has not been shared yet, so no
+            // other reference to it exists.
+            unsafe { *(**this).state().life_cycle.get() = LifeCycleState::Alive };
+            Ok(())
+        })
     }
 
     pub(super) fn new_child(
@@ -2443,25 +2463,111 @@ impl VmAddressRegion {
         }
     }
 
-    /// Reserves a memory region within this VMAR without allocating physical pages.
-    pub fn reserve_space(
+    /// Reserves a memory region within this VMAR. The region is already mapped in the page table
+    /// with `arch_mmu_flags`. The VMAR creates a VmMapping for the region even though no physical
+    /// pages need to be allocated for it.
+    ///
+    /// # Safety
+    ///
+    /// `self` is in the kernel aspace, only the current CPU is online, and `arch_mmu_flags` must
+    /// be valid kernel MMU flags for `[base, base + size)`. Nothing may access
+    /// `[base, base + size)` in a way that `arch_mmu_flags` does not permit; no Rust reference
+    /// into `[base, base + size)` may be live if `arch_mmu_flags` grants no permissions, and no
+    /// mutable Rust reference into it may be live if `arch_mmu_flags` is not writable. If
+    /// splitting a partly covered large page may perform break-before-make, nothing may access
+    /// the rest of that large page in a way that relies on it staying mapped, and no Rust
+    /// reference into the rest of that large page may be live.
+    pub unsafe fn reserve_space(
         &self,
         name: &CStr,
-        base: usize,
+        base: VAddr,
         size: usize,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAddressRegion`, and `name` is a valid
-        // NUL-terminated C string.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_reserve_space(
-                self.as_ffi_ptr(),
-                name.as_ptr(),
-                base,
-                size,
-                arch_mmu_flags,
-            )
-        })
+        self.state().canary.assert();
+        assert!(kernel_page::is_page_rounded(base.0) && kernel_page::is_page_rounded(size));
+        if !self.is_in_range(base, size) {
+            hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        let offset = base.0 - self.base().0;
+        // We need a zero-length VMO to pass into create_vm_mapping so that a VmMapping would be
+        // created. The VmMapping is already mapped to physical pages in start.S.
+        // We would never call map_range on the VmMapping, thus the VMO would never actually
+        // allocate any physical pages and we would never modify the PTE except for the permission
+        // change below caused by protect.
+        let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 0)?;
+        let name = name.to_bytes();
+        let _ = vmo.set_name(name);
+
+        // Set the cache policy on the VMO to match arch_mmu_flags to squelch a warning elsewhere
+        // when the mapping is created.
+        let cache_policy = match arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK {
+            ARCH_MMU_FLAG_UNCACHED => Some(ZX_CACHE_POLICY_UNCACHED),
+            ARCH_MMU_FLAG_UNCACHED_DEVICE => Some(ZX_CACHE_POLICY_UNCACHED_DEVICE),
+            ARCH_MMU_FLAG_WRITE_COMBINING => Some(ZX_CACHE_POLICY_WRITE_COMBINING),
+            ARCH_MMU_FLAG_CACHED => None, // nop
+            _ => panic!("unhandled arch_mmu_flags {:#x}", arch_mmu_flags),
+        };
+        if let Some(cache_policy) = cache_policy {
+            // SAFETY: `vmo` is a newly created zero-length, non-resizable `VmObjectPaged` that
+            // never owns physical pages, and any mapping of `vmo` enforces `cache_policy`.
+            let _ = unsafe { vmo.set_mapping_cache_policy(cache_policy as ArchMmuFlags) };
+        }
+
+        // allocate a region and put it in the aspace list.
+        // Need to set flag::DEBUG_DYNAMIC_KERNEL_MAPPING since we are 'cheating' with this
+        // fake zero-length VMO and so the checks that the pages in that VMO are pinned would
+        // otherwise fail.
+        let _r = self.create_vm_mapping_no_overwrite(
+            offset,
+            size,
+            0,
+            flag::SPECIFIC | flag::DEBUG_DYNAMIC_KERNEL_MAPPING,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            arch_mmu_flags,
+        )?;
+        // Directly invoke a protect on the hardware aspace to modify the protection of the existing
+        // mappings. If the desired protection flags is "no permissions" then we need to use unmap
+        // instead of protect since a mapping with no permissions is not valid on most
+        // architectures.
+        let arch_aspace = self.aspace().arch_aspace();
+        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) == 0 {
+            // SAFETY: The kernel aspace is initialized and not unified, `[base, base + size)` is
+            // within it, nothing relies on the range staying mapped, and no Rust reference into it
+            // is live. If splitting a partly covered large page performs break-before-make, nothing
+            // relies on the rest of that large page staying mapped and no Rust reference into it
+            // is live.
+            unsafe { arch_aspace.unmap(base.0, size / kernel_page::SIZE, ARCH_UNMAP_OPTION_NONE) }
+        } else {
+            // This method should only be called during early system init prior to the bringup of
+            // other CPUs. In this case it is safe to allow the protect operations to temporarily
+            // enlarge.
+            if cfg!(debug_assertions) {
+                let online = get_online_mask();
+                let curr = curr_cpu_num();
+                debug_assert!(
+                    (online & !cpu_num_to_mask(curr)) == 0,
+                    "Online mask {} has more than current cpu {}",
+                    online,
+                    curr
+                );
+            }
+            // SAFETY: The kernel aspace is initialized and not unified, and `arch_mmu_flags` are
+            // valid kernel MMU flags for `[base, base + size)`. Only the current CPU is online,
+            // and if splitting a partly covered large page performs break-before-make, nothing
+            // relies on the rest of that large page staying mapped and no Rust reference into it
+            // is live.
+            unsafe {
+                arch_aspace.protect(
+                    base.0,
+                    size / kernel_page::SIZE,
+                    arch_mmu_flags,
+                    ARCH_UNMAP_OPTION_ENLARGE,
+                )
+            }
+        }
     }
 
     /// Traverses this vmar (and any sub-vmars) starting at this node, in depth-first pre-order. See
@@ -3194,23 +3300,7 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_state_locked(
     this: &VmAddressRegionOrMapping,
 ) -> LifeCycleState {
     // SAFETY: The aspace lock is held by the caller, or no other reference to `this` exists.
-    let token = unsafe { LockToken::new() };
-    this.state_locked(&token)
-}
-
-/// # Safety
-///
-/// The region lock and the aspace lock are held, or no other reference to `this` exists.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_set_state_locked(
-    this: &VmAddressRegionOrMapping,
-    state: LifeCycleState,
-) {
-    // SAFETY: The region lock is held by the caller, or no other reference to `this` exists.
-    let region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller, or no other reference to `this` exists.
-    let aspace_token = unsafe { LockToken::new() };
-    this.set_state_locked(&region_token, &aspace_token, state);
+    unsafe { *this.state().life_cycle.get() }
 }
 
 /// # Safety
@@ -3223,28 +3313,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_parent_locked(
     // SAFETY: The aspace lock is held by the caller.
     let token = unsafe { LockToken::new() };
     this.parent_locked(&token)
-}
-
-/// # Safety
-///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_set_parent_locked(
-    this: &VmAddressRegionOrMapping,
-    parent: *mut VmAddressRegion,
-) {
-    // SAFETY: The aspace lock is held by the caller.
-    let mut token = unsafe { LockToken::new() };
-    this.set_parent_locked(&mut token, parent);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_is_in_range(
-    this: &VmAddressRegionOrMapping,
-    base: usize,
-    size: usize,
-) -> bool {
-    this.is_in_range(VAddr(base), size)
 }
 
 /// # Safety
@@ -3324,6 +3392,32 @@ pub unsafe extern "C" fn rust_vm_address_region_protect(
     Status::result_into_raw(unsafe {
         this.protect(VAddr(base), size, new_arch_mmu_flags, op_children)
     })
+}
+
+/// # Safety
+///
+/// `this` is in the kernel aspace, only the current CPU is online, and `arch_mmu_flags` must be
+/// valid kernel MMU flags for `[base, base + size)`. Nothing may access `[base, base + size)` in
+/// a way that `arch_mmu_flags` does not permit; no Rust reference into `[base, base + size)` may
+/// be live if `arch_mmu_flags` grants no permissions, and no mutable Rust reference into it may
+/// be live if `arch_mmu_flags` is not writable. If splitting a partly covered large page may
+/// perform break-before-make, nothing may access the rest of that large page in a way that relies
+/// on it staying mapped, and no Rust reference into the rest of that large page may be live.
+/// `name` points to a valid NUL-terminated string within a single allocation that is not modified
+/// during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_vm_address_region_reserve_space(
+    this: &VmAddressRegion,
+    name: *const c_char,
+    base: usize,
+    size: usize,
+    arch_mmu_flags: ArchMmuFlags,
+) -> Result<(), Status> {
+    // SAFETY: `name` points to a valid NUL-terminated string that is not modified during the call.
+    let name = unsafe { CStr::from_ptr(name) };
+    // SAFETY: Caller upholds `reserve_space`'s preconditions for `this`, `[base, base + size)`,
+    // `arch_mmu_flags`, and any partly covered large page.
+    unsafe { this.reserve_space(name, VAddr(base), size, arch_mmu_flags) }
 }
 
 #[unsafe(no_mangle)]

@@ -59,10 +59,6 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_construct_child(
     uint32_t vmar_flags, const char* name) {
   slot->Initialize(*parent, base, size, vmar_flags, name);
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_construct_kernel_root(
-    ffi::Uninitialized<VmAddressRegion>* slot, VmAspace* kernel_aspace) {
-  slot->Initialize(*kernel_aspace);
-}
 FFI_ALWAYS_INLINE void cpp_vm_address_region_destruct(VmAddressRegion* vmar) {
   vmar->~VmAddressRegion();
 }
@@ -197,12 +193,6 @@ FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_cursor_eq(
 FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_cursor_prev(
     VmAddressRegionSubregionsCursor* cursor) {
   --cursor->iter;
-}
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_reserve_space(VmAddressRegion* vmar,
-                                                                  const char* name, size_t base,
-                                                                  size_t size,
-                                                                  arch_mmu_flags_t arch_mmu_flags) {
-  return vmar->ReserveSpace(name, base, size, arch_mmu_flags);
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_enumerator_construct(
     ffi::Uninitialized<CppVmAddressRegionEnumerator>* out, VmAddressRegionEnumeratorType type,

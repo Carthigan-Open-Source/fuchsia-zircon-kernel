@@ -149,8 +149,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
     return aspace()->region_lock_ref();
   }
 
-  bool is_in_range(vaddr_t base, size_t size) const;
-
   enum class LifeCycleState : uint8_t {
     // Initial state: not yet in the address space layout, so no Destroy() is needed
     NOT_READY,
@@ -182,9 +180,7 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   friend fbl::RefPtr<VmAddressRegionOrMapping>;
 
   LifeCycleState state_locked() const TA_REQ(lock());
-  void set_state_locked(LifeCycleState state) TA_REQ(lock()) TA_REQ(region_lock());
   VmAddressRegion* parent_locked() const TA_REQ(lock());
-  void set_parent_locked(VmAddressRegion* parent) TA_REQ(lock());
 
   VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags, VmAspace* aspace,
                            VmAddressRegion* parent, bool is_mapping);
@@ -217,14 +213,8 @@ bool rust_vm_address_region_or_mapping_is_mapping(
     const VmAddressRegionOrMapping* region_or_mapping);
 VmAddressRegionOrMapping::LifeCycleState rust_vm_address_region_or_mapping_state_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
-void rust_vm_address_region_or_mapping_set_state_locked(
-    VmAddressRegionOrMapping* region_or_mapping, VmAddressRegionOrMapping::LifeCycleState state);
 VmAddressRegion* rust_vm_address_region_or_mapping_parent_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
-void rust_vm_address_region_or_mapping_set_parent_locked(
-    VmAddressRegionOrMapping* region_or_mapping, VmAddressRegion* parent);
-bool rust_vm_address_region_or_mapping_is_in_range(
-    const VmAddressRegionOrMapping* region_or_mapping, vaddr_t base, size_t size);
 fbl::RefCounted<VmAddressRegionOrMapping>* rust_vm_address_region_or_mapping_ref_counted(
     const VmAddressRegionOrMapping* region_or_mapping);
 }
@@ -260,17 +250,8 @@ inline void VmAddressRegionOrMapping::AssertRegionOrMappingCanary() const {
 inline VmAddressRegionOrMapping::LifeCycleState VmAddressRegionOrMapping::state_locked() const {
   return rust_vm_address_region_or_mapping_state_locked(this);
 }
-inline void VmAddressRegionOrMapping::set_state_locked(LifeCycleState state) {
-  rust_vm_address_region_or_mapping_set_state_locked(this, state);
-}
 inline VmAddressRegion* VmAddressRegionOrMapping::parent_locked() const {
   return rust_vm_address_region_or_mapping_parent_locked(this);
-}
-inline void VmAddressRegionOrMapping::set_parent_locked(VmAddressRegion* parent) {
-  rust_vm_address_region_or_mapping_set_parent_locked(this, parent);
-}
-inline bool VmAddressRegionOrMapping::is_in_range(vaddr_t base, size_t size) const {
-  return rust_vm_address_region_or_mapping_is_in_range(this, base, size);
 }
 
 // A list of regions ordered by virtual address. Templated to allow for test code to avoid needing
@@ -704,7 +685,7 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   // Reserve a memory region within this VMAR. This region is already mapped in the page table with
   // |arch_mmu_flags|. VMAR should create a VmMapping for this region even though no physical pages
   // need to be allocated for this region.
-  zx_status_t ReserveSpace(const char* name, size_t base, size_t size,
+  zx_status_t ReserveSpace(const char* name, vaddr_t base, size_t size,
                            arch_mmu_flags_t arch_mmu_flags);
 
   const char* name() const;
@@ -728,9 +709,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   VmAddressRegion(VmAspace& aspace, vaddr_t base, size_t size, uint32_t vmar_flags);
   VmAddressRegion(VmAddressRegion& parent, vaddr_t base, size_t size, uint32_t vmar_flags,
                   const char* name);
-
-  // constructor for use in creating the kernel aspace singleton
-  explicit VmAddressRegion(VmAspace& kernel_aspace);
 
   template <VmAddressRegionEnumeratorType, typename>
   friend class VmAddressRegionEnumerator;
@@ -796,6 +774,9 @@ void rust_vm_address_region_assert_canary(const VmAddressRegion* vmar);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
                                                       VmAddressRegion** out);
+zx_status_t rust_vm_address_region_reserve_space(VmAddressRegion* vmar, const char* name,
+                                                 vaddr_t base, size_t size,
+                                                 arch_mmu_flags_t arch_mmu_flags);
 zx_status_t rust_vm_address_region_create_sub_vmar(VmAddressRegion* vmar, size_t offset,
                                                    size_t size, uint8_t align_pow2,
                                                    uint32_t vmar_flags, const char* name,
