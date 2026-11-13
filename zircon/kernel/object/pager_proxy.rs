@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::diagnostics_ffi::dump_handles_for_koid;
+use super::diagnostics::dump_handles_for_koid;
 use super::pager_dispatcher::PagerDispatcher;
 use super::pager_dispatcher_ffi::{
     cpp_pager_proxy_create, cpp_pager_proxy_create_page_source, cpp_pager_proxy_free,

@@ -7,6 +7,7 @@
 use super::diagnostics::ktrace_report_live_processes;
 #[cfg(console_enabled)]
 use core::ffi::{CStr, c_char};
+#[cfg(console_enabled)]
 use zx_types::zx_koid_t;
 
 /// Emits a kernel object record for the kernel and every live process to the trace buffer.
@@ -15,31 +16,15 @@ pub extern "C" fn rust_ktrace_report_live_processes() {
     ktrace_report_live_processes();
 }
 
-unsafe extern "C" {
-    #[cfg(console_enabled)]
-    fn cpp_dump_process_handles(id: zx_koid_t);
-    #[cfg(console_enabled)]
-    fn cpp_dump_all_vm_objects(hidden_only: bool, format_unit: c_char);
-    #[cfg(console_enabled)]
-    fn cpp_dump_orphaned_slices(format_unit: c_char);
-    #[cfg(console_enabled)]
-    fn cpp_dump_orphaned_mapped_vmos(format_unit: c_char);
-    #[cfg(console_enabled)]
-    fn cpp_dump_process_vm_objects(id: zx_koid_t, format_unit: c_char);
-    #[cfg(console_enabled)]
-    fn cpp_dump_vm_object_cow_tree(id: zx_koid_t);
-    #[cfg(console_enabled)]
-    fn cpp_dump_process_address_space(id: zx_koid_t);
-    #[cfg(console_enabled)]
-    fn cpp_dump_process_memory_usage(prefix: *const c_char, min_bytes: usize);
-    fn cpp_dump_handles_for_koid(id: zx_koid_t);
-}
-
-/// Dumps handles for the process with koid `id` to the kernel console.
 #[cfg(console_enabled)]
-pub(super) fn dump_process_handles(id: zx_koid_t) {
-    // SAFETY: Takes only a scalar koid and synchronizes process/handle-table access internally.
-    unsafe { cpp_dump_process_handles(id) };
+unsafe extern "C" {
+    fn cpp_dump_all_vm_objects(hidden_only: bool, format_unit: c_char);
+    fn cpp_dump_orphaned_slices(format_unit: c_char);
+    fn cpp_dump_orphaned_mapped_vmos(format_unit: c_char);
+    fn cpp_dump_process_vm_objects(id: zx_koid_t, format_unit: c_char);
+    fn cpp_dump_vm_object_cow_tree(id: zx_koid_t);
+    fn cpp_dump_process_address_space(id: zx_koid_t);
+    fn cpp_dump_process_memory_usage(prefix: *const c_char, min_bytes: usize);
 }
 
 /// Dumps all (or hidden-only) VMOs in the system using `format_unit`.
@@ -90,10 +75,4 @@ pub(super) fn dump_process_memory_usage(prefix: &CStr, min_bytes: usize) {
     // SAFETY: `prefix.as_ptr()` points to a valid, NUL-terminated C string for the duration of the
     // call.
     unsafe { cpp_dump_process_memory_usage(prefix.as_ptr(), min_bytes) };
-}
-
-/// Dumps all handles and owning processes for `id`.
-pub(super) fn dump_handles_for_koid(id: zx_koid_t) {
-    // SAFETY: Takes only a scalar koid and synchronizes process/handle-table access internally.
-    unsafe { cpp_dump_handles_for_koid(id) };
 }

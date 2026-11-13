@@ -21,21 +21,35 @@ use crate::vm::vm_mapping::{FlagsRange, VmMapping};
 use crate::vm::vm_object::VmObject;
 use core::ffi::CStr;
 use core::pin::Pin;
-use fbl::RefPtr;
+use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, UniquePtr};
+use kprint::{kformat, kprintln};
 use zx_status::Status;
 use zx_types::{
-    ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR, ZX_MAX_NAME_LEN,
-    ZX_OBJ_TYPE_PROCESS, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ, ZX_VM_PERM_WRITE,
-    zx_info_maps_mapping_t, zx_info_maps_t, zx_info_vmo_t,
+    ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR, ZX_KOID_FIRST,
+    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK, ZX_OBJ_TYPE_COUNTER,
+    ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION,
+    ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB,
+    ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_MSI,
+    ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
+    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
+    ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_VCPU,
+    ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, ZX_RIGHT_APPLY_PROFILE, ZX_RIGHT_DESTROY,
+    ZX_RIGHT_DUPLICATE, ZX_RIGHT_ENUMERATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_POLICY,
+    ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT, ZX_RIGHT_MANAGE_JOB, ZX_RIGHT_MANAGE_PROCESS,
+    ZX_RIGHT_MANAGE_SOCKET, ZX_RIGHT_MANAGE_THREAD, ZX_RIGHT_MAP, ZX_RIGHT_READ,
+    ZX_RIGHT_SET_POLICY, ZX_RIGHT_SET_PROPERTY, ZX_RIGHT_SIGNAL, ZX_RIGHT_SIGNAL_PEER,
+    ZX_RIGHT_TRANSFER, ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ,
+    ZX_VM_PERM_WRITE, zx_info_maps_mapping_t, zx_info_maps_t, zx_info_vmo_t, zx_koid_t,
+    zx_obj_type_t, zx_rights_t,
 };
 
 #[cfg(console_enabled)]
 use super::channel_dispatcher::ChannelDispatcher;
 #[cfg(console_enabled)]
 use super::diagnostics_ffi::{
-    dump_all_vm_objects, dump_handles_for_koid, dump_orphaned_mapped_vmos, dump_orphaned_slices,
-    dump_process_address_space, dump_process_handles, dump_process_memory_usage,
-    dump_process_vm_objects, dump_vm_object_cow_tree,
+    dump_all_vm_objects, dump_orphaned_mapped_vmos, dump_orphaned_slices,
+    dump_process_address_space, dump_process_memory_usage, dump_process_vm_objects,
+    dump_vm_object_cow_tree,
 };
 #[cfg(console_enabled)]
 use super::dispatcher::Dispatcher;
@@ -60,23 +74,15 @@ use core::ptr;
 #[cfg(console_enabled)]
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(console_enabled)]
-use kprint::{kformat, kprintln};
-#[cfg(console_enabled)]
 use zx_types::{
-    ZX_KOID_INVALID, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT,
-    ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST,
-    ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_PAGER,
-    ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE,
-    ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER,
-    ZX_OBJ_TYPE_UPPER_BOUND, ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO,
-    ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY,
-    ZX_POL_ACTION_DENY_EXCEPTION, ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX,
+    ZX_KOID_INVALID, ZX_OBJ_TYPE_UPPER_BOUND, ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION,
+    ZX_POL_ACTION_DENY, ZX_POL_ACTION_DENY_EXCEPTION, ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX,
     ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_BAD_HANDLE, ZX_POL_MAX, ZX_POL_NEW_ANY,
     ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
     ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
     ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
     ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_SOCKET_DATAGRAM,
-    ZX_TASK_RETCODE_SYSCALL_KILL, zx_koid_t, zx_obj_type_t,
+    ZX_TASK_RETCODE_SYSCALL_KILL,
 };
 
 /// Abstraction around writing `zx_info_vmo_t`s to user space. As there are multiple versions of the
@@ -480,6 +486,43 @@ fn make_job_walker<F: FnMut(&JobDispatcher)>(cb: F) -> JobWalker<F> {
     JobWalker { cb }
 }
 
+fn object_type_to_string(obj_type: zx_obj_type_t) -> &'static str {
+    match obj_type {
+        ZX_OBJ_TYPE_PROCESS => "process",
+        ZX_OBJ_TYPE_THREAD => "thread",
+        ZX_OBJ_TYPE_VMO => "vmo",
+        ZX_OBJ_TYPE_CHANNEL => "channel",
+        ZX_OBJ_TYPE_EVENT => "event",
+        ZX_OBJ_TYPE_PORT => "port",
+        ZX_OBJ_TYPE_INTERRUPT => "interrupt",
+        ZX_OBJ_TYPE_DEBUGLOG => "log",
+        ZX_OBJ_TYPE_SOCKET => "socket",
+        ZX_OBJ_TYPE_RESOURCE => "resource",
+        ZX_OBJ_TYPE_EVENTPAIR => "event-pair",
+        ZX_OBJ_TYPE_JOB => "job",
+        ZX_OBJ_TYPE_VMAR => "vmar",
+        ZX_OBJ_TYPE_FIFO => "fifo",
+        ZX_OBJ_TYPE_GUEST => "guest",
+        ZX_OBJ_TYPE_VCPU => "vcpu",
+        ZX_OBJ_TYPE_TIMER => "timer",
+        ZX_OBJ_TYPE_IOMMU => "iommu",
+        ZX_OBJ_TYPE_BTI => "bti",
+        ZX_OBJ_TYPE_PROFILE => "profile",
+        ZX_OBJ_TYPE_PMT => "pmt",
+        ZX_OBJ_TYPE_SUSPEND_TOKEN => "suspend-token",
+        ZX_OBJ_TYPE_PAGER => "pager",
+        ZX_OBJ_TYPE_EXCEPTION => "exception",
+        ZX_OBJ_TYPE_CLOCK => "clock",
+        ZX_OBJ_TYPE_STREAM => "stream",
+        ZX_OBJ_TYPE_MSI => "msi",
+        ZX_OBJ_TYPE_IOB => "iob",
+        ZX_OBJ_TYPE_COUNTER => "counter",
+        ZX_OBJ_TYPE_IOB_SHARED_REGION => "iob-shared-region",
+        ZX_OBJ_TYPE_SAMPLER => "sampler",
+        _ => "???",
+    }
+}
+
 /// Per-`zx_obj_type_t` handle counts, indexed by object type.
 #[cfg(console_enabled)]
 type HandleTypeCounts<'a> = &'a mut [u32; ZX_OBJ_TYPE_UPPER_BOUND];
@@ -671,6 +714,44 @@ fn dump_all_peer_dispatchers(obj_type: zx_obj_type_t) {
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
 }
 
+const RIGHTS_HEADER: &str =
+    "dup tr r w x map gpr spr enm des spo gpo sig sigp wt ins mj mp mt ap ms";
+
+fn has_rights(rights: zx_rights_t, desired: zx_rights_t) -> bool {
+    (rights & desired) == desired
+}
+
+fn format_handle_rights_mask(rights: zx_rights_t, buf: &mut [u8]) -> &[u8] {
+    kformat!(
+        buf,
+        concat!(
+            "{:3d} {:2d} {:1d} {:1d} {:1d} {:3d} {:3d} {:3d} {:3d} {:3d} {:3d} {:3d} {:3d} {:4d} ",
+            "{:2d} {:3d} {:2d} {:2d} {:2d} {:2d} {:2d}"
+        ),
+        has_rights(rights, ZX_RIGHT_DUPLICATE),
+        has_rights(rights, ZX_RIGHT_TRANSFER),
+        has_rights(rights, ZX_RIGHT_READ),
+        has_rights(rights, ZX_RIGHT_WRITE),
+        has_rights(rights, ZX_RIGHT_EXECUTE),
+        has_rights(rights, ZX_RIGHT_MAP),
+        has_rights(rights, ZX_RIGHT_GET_PROPERTY),
+        has_rights(rights, ZX_RIGHT_SET_PROPERTY),
+        has_rights(rights, ZX_RIGHT_ENUMERATE),
+        has_rights(rights, ZX_RIGHT_DESTROY),
+        has_rights(rights, ZX_RIGHT_SET_POLICY),
+        has_rights(rights, ZX_RIGHT_GET_POLICY),
+        has_rights(rights, ZX_RIGHT_SIGNAL),
+        has_rights(rights, ZX_RIGHT_SIGNAL_PEER),
+        has_rights(rights, ZX_RIGHT_WAIT),
+        has_rights(rights, ZX_RIGHT_INSPECT),
+        has_rights(rights, ZX_RIGHT_MANAGE_JOB),
+        has_rights(rights, ZX_RIGHT_MANAGE_PROCESS),
+        has_rights(rights, ZX_RIGHT_MANAGE_THREAD),
+        has_rights(rights, ZX_RIGHT_APPLY_PROFILE),
+        has_rights(rights, ZX_RIGHT_MANAGE_SOCKET)
+    )
+}
+
 #[cfg(console_enabled)]
 struct JobPolicyNameValue {
     name: &'static str,
@@ -782,6 +863,122 @@ fn dump_job_policies_by_koid(id: zx_koid_t) {
         dump_job_policies(job);
     });
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+#[cfg(console_enabled)]
+fn dump_process_handles(id: zx_koid_t) {
+    let pd = ProcessDispatcher::lookup_process_by_id(id);
+    let Some(pd) = pd else {
+        kprintln!("process {:u} not found!", id);
+        return;
+    };
+
+    let mut pname = [0u8; ZX_MAX_NAME_LEN];
+    let status = pd.get_name(&mut pname);
+    debug_assert!(status.is_ok());
+    kprintln!("process {:u} ('{:s}') handles:", id, c_name(&pname));
+    kprintln!("{:>7s} {:>10s} {:>10s}: {{{:s}}} [type]", "koid", "handle", "rights", RIGHTS_HEADER);
+
+    let mut total: u32 = 0;
+    let _ = pd.handle_table().for_each_handle(|handle, rights, disp| {
+        let mut rights_mask = [0u8; RIGHTS_HEADER.len() + 1];
+        let rights_mask = format_handle_rights_mask(rights, &mut rights_mask);
+        kprintln!(
+            "{:7u} {:#10x} {:#10x}: {{{:s}}} [{:s}]",
+            disp.get_koid(),
+            handle,
+            rights,
+            rights_mask,
+            object_type_to_string(disp.get_type())
+        );
+        total += 1;
+        Ok(())
+    });
+    kprintln!("total: {:u} handles", total);
+}
+
+/// Prints all handles and owning processes for the specified koid.
+pub fn dump_handles_for_koid(id: zx_koid_t) {
+    if id < ZX_KOID_FIRST {
+        kprintln!("invalid koid, non-reserved koids start at {:u}", ZX_KOID_FIRST);
+        return;
+    }
+
+    /// Wrapper type to let us build a linked list of all child processes.
+    #[derive(fbl::Recyclable, SinglyLinkedListContainable)]
+    struct ProcessNode {
+        #[sll_node]
+        node: SinglyLinkedListNode<ProcessNode>,
+        proc: RefPtr<ProcessDispatcher>,
+    }
+    let mut procs: SinglyLinkedList<UniquePtr<ProcessNode>> = SinglyLinkedList::new();
+
+    let mut alloc_failed = false;
+    // Enumerate all the children and build the linked list of all processes. This lets us separate
+    // the enumeration of the children, which requires holding the job dispatcher lock, with the
+    // iteration of the handles, which requires holding the handle table lock. Specifically it
+    // ensures we do not take the locks in the order JobDispatcher->HandleTable, as this is invalid.
+    let mut find_processes = make_process_walker(|process: &ProcessDispatcher| {
+        let p = UniquePtr::try_new(ProcessNode {
+            node: SinglyLinkedListNode::new(),
+            proc: RefPtr::from_ref(process),
+        });
+        if let Ok(p) = p {
+            procs.push_front(p);
+        } else {
+            alloc_failed = true;
+        }
+    });
+    get_root_job_dispatcher().enumerate_children_recursive(&mut find_processes);
+
+    if alloc_failed {
+        kprintln!("WARNING: Allocation failure, search has been truncated");
+    }
+
+    let mut total_proc: u32 = 0;
+    let mut total_handles: u32 = 0;
+
+    // Inspect all the handle tables of the processes we previously found.
+    for proc in procs.iter() {
+        let mut found_handle = false;
+        let _ = proc.proc.handle_table().for_each_handle(|_handle, rights, disp| {
+            if disp.get_koid() != id {
+                return Ok(());
+            }
+
+            if total_handles == 0 {
+                kprintln!(
+                    "handles for koid {:u} ({:s}):",
+                    id,
+                    object_type_to_string(disp.get_type())
+                );
+                kprintln!("{:>7s} {:>10s}: {{{:s}}} [name]", "pid", "rights", RIGHTS_HEADER);
+            }
+
+            let mut pname = [0u8; ZX_MAX_NAME_LEN];
+            let status = proc.proc.get_name(&mut pname);
+            debug_assert!(status.is_ok());
+            let mut rights_mask = [0u8; RIGHTS_HEADER.len() + 1];
+            let rights_mask = format_handle_rights_mask(rights, &mut rights_mask);
+            kprintln!(
+                "{:7u} {:#10x}: {{{:s}}} [{:s}]",
+                proc.proc.get_koid(),
+                rights,
+                rights_mask,
+                c_name(&pname)
+            );
+
+            total_handles += 1;
+            found_handle = true;
+            Ok(())
+        });
+        total_proc += found_handle as u32;
+    }
+    if total_handles > 0 {
+        kprintln!("total: {:u} handles in {:u} processes", total_handles, total_proc);
+    } else {
+        kprintln!("no handles found for koid {:u}", id);
+    }
 }
 
 /// Emits a kernel object record for the kernel and every live process to the trace buffer.
