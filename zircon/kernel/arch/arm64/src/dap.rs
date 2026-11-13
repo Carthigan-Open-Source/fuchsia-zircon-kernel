@@ -20,7 +20,7 @@ unsafe extern "C" {
         victim: cpu_num_t,
         state: *mut Arm64DapProcessorState,
     ) -> zx_status_t;
-    fn cpp_arm64_dap_processor_state_dump(state: *mut Arm64DapProcessorState, fp: *mut FILE);
+    fn cpp_arm64_dap_processor_state_dump(state: *const Arm64DapProcessorState, fp: *mut FILE);
 }
 
 /// The register state of a CPU read through its DAP (`arm64_dap_processor_state`).
@@ -70,9 +70,9 @@ impl Arm64DapProcessorState {
     ///
     /// `fp` must point to a valid `FILE` for the duration of the call.
     #[inline]
-    pub unsafe fn dump(&mut self, fp: *mut FILE) {
-        // SAFETY: `self` is a valid, exclusively borrowed state, and the caller guarantees `fp`
-        // points to a valid `FILE`.
+    pub unsafe fn dump(&self, fp: *mut FILE) {
+        // SAFETY: `self` is a valid shared reference, and the caller guarantees `fp` points to a
+        // valid `FILE`.
         unsafe { cpp_arm64_dap_processor_state_dump(self, fp) }
     }
 }
@@ -96,6 +96,10 @@ pub fn arm64_dap_is_enabled() -> bool {
 /// - `victim` must be less than `max_num_cpus()`.
 /// - `victim` must not be the calling CPU, and the caller must not be able to migrate to `victim`
 ///   for the duration of the call.
+/// - A current `Thread` must be initialized on the calling CPU, and either interrupts/preemption
+///   must already be disabled or the caller must be in a thread context where
+///   `AutoPreemptDisabler` re-enabling preemption on return is valid.
+/// - No concurrent caller may invoke `arm64_dap_read_processor_state` for the same `victim`.
 /// - This must only be called during a terminal kernel panic where permanently halting `victim`
 ///   into hardware debug state and clobbering its `x0` register cannot violate safety invariants
 ///   on `victim`.
@@ -105,7 +109,8 @@ pub unsafe fn arm64_dap_read_processor_state(
 ) -> Result<Arm64DapProcessorState, Status> {
     let mut state = Arm64DapProcessorState::default();
     // SAFETY: `state` is valid and exclusively borrowed, and the caller upholds the `victim`
-    // bounds, non-self/no-migration, and terminal-panic preconditions.
+    // bounds, non-self/no-migration, `AutoPreemptDisabler`, exclusivity, and terminal-panic
+    // preconditions.
     Status::ok(unsafe { cpp_arm64_dap_read_processor_state(victim, &mut state) })?;
     Ok(state)
 }

@@ -106,7 +106,7 @@ pub unsafe fn dump_registers_and_backtrace(
     // SAFETY: Forwarded from the caller's contract on `cpu` and terminal-panic context.
     let result = unsafe { arm64_dap_read_processor_state(cpu) };
 
-    let mut state = match result {
+    let state = match result {
         Ok(state) => state,
         Err(err) => {
             // SAFETY: The caller guarantees `output_target` is a valid `FILE`, and the format

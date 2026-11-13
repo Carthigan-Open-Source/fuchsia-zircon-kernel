@@ -129,7 +129,6 @@ unsafe extern "C" {
         reason: ZirconCrashReason,
         halt_on_panic: bool,
     ) -> !;
-    fn cpp_platform_panic_start(halt_other_cpus: bool);
 }
 
 pub use super::debug::{platform_serial_is_suspended, platform_serial_suspended_at};
@@ -380,8 +379,19 @@ pub fn platform_panic_start() {
 /// Prepares the platform to print a panic, optionally halting other CPUs.
 #[inline]
 pub fn platform_panic_start_with_option(option: PanicStartHaltOtherCpus) {
-    // SAFETY: no preconditions; safe to call from any CPU at any time.
-    unsafe { cpp_platform_panic_start(matches!(option, PanicStartHaltOtherCpus::Yes)) }
+    let halt_other_cpus = matches!(option, PanicStartHaltOtherCpus::Yes);
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_panic_start(halt_other_cpus);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_panic_start(halt_other_cpus);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::rust_platform_panic_start(halt_other_cpus);
+    }
 }
 
 /// # Safety

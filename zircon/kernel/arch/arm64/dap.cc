@@ -661,7 +661,7 @@ bool arm64_dap_is_enabled() {
   return true;
 }
 
-void arm64_dap_processor_state::Dump(FILE *fp) {
+void arm64_dap_processor_state::Dump(FILE *fp) const {
   fprintf(fp, "x0  %#18" PRIx64 " x1  %#18" PRIx64 " x2  %#18" PRIx64 " x3  %#18" PRIx64 "\n",  //
           r[0], r[1], r[2], r[3]);
   fprintf(fp, "x4  %#18" PRIx64 " x5  %#18" PRIx64 " x6  %#18" PRIx64 " x7  %#18" PRIx64 "\n",  //

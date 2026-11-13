@@ -29,7 +29,7 @@ struct arm64_dap_processor_state {
   // bits [9:8] of EDSCR is the EL level of the cpu
   uint8_t get_el_level() const { return (edscr >> 8) & 0x3; }
 
-  void Dump(FILE *fp = stdout);
+  void Dump(FILE *fp = stdout) const;
 };
 
 bool arm64_dap_is_enabled();

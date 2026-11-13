@@ -180,7 +180,7 @@ fn arm64_info(node: &topology::Node) -> &zbi::TopologyArm64Info {
 // TODO(https://fxbug.dev/42180675): Refactor platform_panic_start.
 /// Informs the system that a panic message is about to be printed and that `platform_halt` will
 /// be called shortly. Stops the other CPUs first if `halt_others` is set.
-fn platform_panic_start(halt_others: bool) {
+pub fn platform_panic_start(halt_others: bool) {
     disable_ints();
     debuglog::dlog_panic_start();
 

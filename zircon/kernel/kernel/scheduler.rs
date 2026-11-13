@@ -14634,8 +14634,9 @@ impl Scheduler {
     /// Dumps the state of the run queue to `output_target`.
     ///
     /// # Safety
-    /// Interrupts must be disabled, `queue_lock_` must not be held, and `output_target` must point
-    /// to a valid `FILE` for the duration of the call.
+    /// Interrupts must be disabled, `queue_lock_` must not be held on the calling CPU, no
+    /// `ChainLockTransaction` may be active on the calling CPU, and `output_target` must point to a
+    /// valid `FILE` for the duration of the call.
     pub unsafe fn dump_to(&self, output_target: *mut libc::stdio::FILE, queue_state_only: bool) {
         // We're about to acquire the `queue_lock` and write some things.
         // Depending on the output target, writing may end up calling `DLog::write`,
@@ -14696,8 +14697,9 @@ impl Scheduler {
     /// Dumps info about the currently active thread (if any) to `output_target`.
     ///
     /// # Safety
-    /// Interrupts must be disabled, `queue_lock_` must not be held, and `output_target` must point
-    /// to a valid `FILE` for the duration of the call.
+    /// Interrupts must be disabled, `queue_lock_` must not be held on the calling CPU, no
+    /// `ChainLockTransaction` may be active on the calling CPU, and `output_target` must point to a
+    /// valid `FILE` for the duration of the call.
     pub unsafe fn dump_active_thread_to(&self, output_target: *mut libc::stdio::FILE) {
         // See comment in `dump_to`.
         //

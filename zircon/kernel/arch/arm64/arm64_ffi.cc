@@ -82,7 +82,7 @@ FFI_ALWAYS_INLINE zx_status_t cpp_arm64_dap_read_processor_state(cpu_num_t victi
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arm64_dap_processor_state_dump(arm64_dap_processor_state* state,
+FFI_ALWAYS_INLINE void cpp_arm64_dap_processor_state_dump(const arm64_dap_processor_state* state,
                                                           FILE* fp) {
   state->Dump(fp);
 }
