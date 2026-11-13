@@ -16,6 +16,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/elf/image.h>
 #include <phys/kernel-package/kernel-package.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
 

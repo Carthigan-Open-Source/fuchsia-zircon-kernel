@@ -14,6 +14,9 @@ library_headers("headers") {
 
     # <phys/memory/init.h> has #include <lib/memalloc/range.h>.
     "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <phys/memory/init.h> has #include <phys/runtime/early-boot.h>.
+    "//zircon/kernel/phys/runtime:headers",
   ]
 }
 

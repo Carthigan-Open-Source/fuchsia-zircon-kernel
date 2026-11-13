@@ -12,6 +12,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/boot-zbi/boot-zbi.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 #include <phys/zbi-runtime/main.h>

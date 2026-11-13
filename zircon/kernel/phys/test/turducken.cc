@@ -23,6 +23,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/zbitl.h>
 #include <phys/boot-zbi/fixed-address-boot-zbi.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/symbolize.h>
 
 #include "ktl/iterator.h"

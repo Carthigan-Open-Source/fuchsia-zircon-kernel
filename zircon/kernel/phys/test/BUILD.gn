@@ -206,6 +206,7 @@ common_test("memory-test") {
     ":test-main",
     "../address-space",
     "../allocation",
+    "../memory:headers",
     "../uart",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
@@ -238,6 +239,7 @@ phys_zbi_test("zbi-decompress-test") {
     ":test-main",
     "../address-space",
     "../allocation",
+    "../memory:headers",
     "../zbi-runtime",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/ktl",
@@ -298,6 +300,7 @@ source_set("turducken") {
   deps = [
     ":zbi-test-main",
     "../address-space",
+    "../memory:headers",
     "../zbi-runtime",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",

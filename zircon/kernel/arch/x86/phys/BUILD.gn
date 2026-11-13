@@ -86,6 +86,7 @@ if (current_cpu == "x64") {
       "//sdk/lib/zbi-format",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys/memory:headers",
     ]
   }
 }

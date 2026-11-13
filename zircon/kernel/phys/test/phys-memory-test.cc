@@ -15,6 +15,7 @@
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 #include <phys/allocation/new.h>
+#include <phys/memory/init.h>
 
 #include "test-main.h"
 

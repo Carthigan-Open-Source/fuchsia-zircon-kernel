@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <phys/address-space/address-space.h>
+#include <phys/memory/init.h>
 
 #include "../test-main.h"
 #include "linux-boot-config.h"

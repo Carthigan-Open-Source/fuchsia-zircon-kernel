@@ -68,6 +68,7 @@ if (have_devicetree) {
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/allocation",
+      "//zircon/kernel/phys/memory:headers",
       "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/fbl",
     ]
@@ -100,6 +101,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/lib/linux-boot-config",
       "//zircon/kernel/phys/lib/memalloc",
+      "//zircon/kernel/phys/memory",
       "//zircon/kernel/phys/runtime",
       "//zircon/kernel/phys/uart",
       "//zircon/system/ulib/fbl",
@@ -110,7 +112,6 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys/lib/linux-initramfs",
       "//zircon/kernel/phys/linuxboot-embed",
-      "//zircon/kernel/phys/memory",
       "//zircon/system/ulib/uart",
     ]
   }

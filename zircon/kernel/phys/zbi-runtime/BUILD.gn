@@ -42,10 +42,7 @@ source_set("zbi-runtime") {
 static_library("zbi-memory") {
   complete_static_lib = true
   visibility = [ ":*" ]
-  sources = [
-    "zbi-init-memory.cc",
-    "zbi-memory.cc",
-  ]
+  sources = [ "zbi-memory.cc" ]
   deps = [
     "../memory",
     "../runtime:headers",

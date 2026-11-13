@@ -37,9 +37,6 @@ library_headers("headers") {
     # <phys/runtime/early-boot.h> has #include <lib/zbitl/view.h>
     "//src/lib/zbitl:headers",
 
-    # <phys/runtime/main.h> has #include <lib/memalloc/range.h>
-    "//zircon/kernel/phys/lib/memalloc:range.headers",
-
     # <phys/runtime/symbolize.h> has #include <lib/symbolizer-markup/writer.h>
     "//src/lib/symbolizer-markup:headers",
   ]
@@ -47,7 +44,6 @@ library_headers("headers") {
   if (is_kernel) {
     public_deps += [
       # <phys/runtime/early-boot.h> has #include <ktl/*.h>
-      # <phys/runtime/main.h> has #include <ktl/*.h>
       # <phys/runtime/stack.h> has #include <ktl/*.h>
       # <phys/runtime/symbolize.h> has #include <ktl/*.h>
       "//zircon/kernel/lib/ktl:headers",

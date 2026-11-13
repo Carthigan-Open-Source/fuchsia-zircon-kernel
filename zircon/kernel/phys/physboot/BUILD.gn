@@ -35,6 +35,7 @@ zbi_executable("physboot") {
     "../handoff-prep",
     "../kernel-package",
     "../log",
+    "../memory:headers",
     "../runtime",
     "../uart",
     "//sdk/lib/fit",

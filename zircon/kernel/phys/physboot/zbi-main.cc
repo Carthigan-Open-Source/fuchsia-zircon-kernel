@@ -30,6 +30,7 @@
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
 #include <phys/log/log.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>

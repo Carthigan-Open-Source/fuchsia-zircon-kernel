@@ -8,13 +8,7 @@
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_MAIN_H_
 
 #include <lib/arch/ticks.h>
-#include <lib/memalloc/range.h>
-#include <lib/zbi-format/memory.h>
 #include <zircon/compiler.h>
-
-#include <ktl/byte.h>
-#include <ktl/optional.h>
-#include <ktl/span.h>
 
 #include "early-boot.h"
 
@@ -22,9 +16,6 @@
 // initialized in ArchSetUp, so it can be used anywhere after earliest startup.
 struct ArchPhysInfo;
 extern ArchPhysInfo* gArchPhysInfo;
-
-// Defined in <phys/address-space/address-space.h>
-class AddressSpace;
 
 // There's never any such object but the static analysis API requires some
 // C++ object to refer to.  The PHYS_SINGLETHREAD marker on any function
@@ -49,26 +40,6 @@ constexpr Type kInstance;
 // The first argument is passed along from the boot loader and the second
 // is the earliest possible time sample at entry.
 extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
-
-// Read the boot loader data to initialize memory for "allocation.h" APIs.
-// The argument is the pointer to the ZBI, Multiboot info, Device Tree, etc.
-// depending on the particular phys environment.  This panics if no memory is
-// found for the allocator.
-//
-// In the case of ZBI booting, an EarlyBootZbi should additionally be provided
-// - and consumed - as well for safe iteration if caches were left disabled on
-// boot. If caches were left disabled, they are re-enabled in this routine.
-//
-// Further, if an address space object is provided, it will be used to install
-// an identity-mapped virtual address space via ArchSetUpAddressSpace().
-void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
-                AddressSpace* aspace = nullptr);
-
-// This does most of the InitMemory() work for ZBI executables, where
-// InitMemory() calls it with the ZBI_TYPE_MEM_CONFIG payload from the ZBI.
-void ZbiInitMemory(const void* zbi_ptr, EarlyBootZbi zbi, ktl::span<zbi_mem_range_t> mem_config,
-                   ktl::optional<memalloc::Range> extra_special_range = {},
-                   AddressSpace* aspace = nullptr);
 
 // Performs initial set-up dependent solely on CPU state. This routine should
 // be called as early as possible and before UART configuration and

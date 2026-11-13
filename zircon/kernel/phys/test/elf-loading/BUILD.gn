@@ -53,6 +53,7 @@ zbi_executable("basic-elf-loading-test") {
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
+    "//zircon/kernel/phys/memory:headers",
     "//zircon/kernel/phys/zbi-runtime",
   ]
 }
@@ -102,6 +103,7 @@ zbi_executable("virtual-address-loading-test.executable") {
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
+    "//zircon/kernel/phys/memory:headers",
     "//zircon/kernel/phys/zbi-runtime",
   ]
 }

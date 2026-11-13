@@ -164,6 +164,7 @@ zbi_executable("zbi-self-code-patching-test.executable") {
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/lib/memalloc",
+    "//zircon/kernel/phys/memory:headers",
     "//zircon/kernel/phys/zbi-runtime",
     "//zircon/system/ulib/fbl",
   ]
@@ -206,6 +207,7 @@ zbi_executable("elf-code-patching-test.executable") {
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/kernel-package",
+    "//zircon/kernel/phys/memory:headers",
     "//zircon/kernel/phys/runtime",
     "//zircon/kernel/phys/zbi-runtime",
     "//zircon/system/ulib/fbl",
