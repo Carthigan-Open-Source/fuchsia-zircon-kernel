@@ -27,6 +27,7 @@ test_suite(
         "//zircon/system/ulib/pretty/test:tests",
         "//zircon/system/ulib/ram-crashlog/tests",
         "//zircon/system/ulib/refcount/test:tests",
+        "//zircon/system/ulib/runtests-utils/test:tests",
         "//zircon/system/ulib/sysmem-version/test:sysmem-version-test-pkg",
         "//zircon/system/ulib/test-exceptions/test:tests",
         "//zircon/system/ulib/tftp/test:tests",
