@@ -9,16 +9,12 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
-#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <object/channel_dispatcher.h>
 #include <object/handle.h>
-#include <object/io_buffer_dispatcher.h>
 #include <object/job_dispatcher.h>
 #include <object/process_dispatcher.h>
-#include <object/socket_dispatcher.h>
 #include <object/vm_object_dispatcher.h>
 #include <pretty/cpp/sizes.h>
 #include <vm/vm_object_paged.h>
@@ -118,103 +114,6 @@ const char* ObjectTypeToString(zx_obj_type_t type) {
     default:
       return "???";
   }
-}
-
-void DumpPeerInfo(zx_obj_type_t type, const Dispatcher* disp) {
-  const zx_koid_t koid = disp->get_koid();
-  const zx_koid_t peer_koid = disp->get_related_koid();
-
-  switch (type) {
-    case ZX_OBJ_TYPE_CHANNEL: {
-      auto chan = DownCastDispatcher<const ChannelDispatcher>(disp);
-      const ChannelDispatcher::MessageCounts counts = chan->get_message_counts();
-
-      printf("    chan %7" PRIu64 " %7" PRIu64 " count %" PRIu64 " max %" PRIu64 "\n", koid,
-             peer_koid, counts.current, counts.max);
-      break;
-    }
-    case ZX_OBJ_TYPE_SOCKET: {
-      auto sock = DownCastDispatcher<const SocketDispatcher>(disp);
-      const zx_info_socket_t sock_info = sock->GetInfo();
-      const uint32_t flags = sock_info.options;
-
-      const char* sock_type = (flags & ZX_SOCKET_STREAM) ? "stream\0" : "datagram\0";
-      printf("    sock %s %7" PRIu64 " %7" PRIu64 " buf_avail %" PRIu64 "\n", sock_type, koid,
-             peer_koid, sock_info.rx_buf_available);
-      break;
-    }
-
-    case ZX_OBJ_TYPE_FIFO: {
-      printf("    fifo %7" PRIu64 " %7" PRIu64 "\n", koid, peer_koid);
-      break;
-    }
-    case ZX_OBJ_TYPE_EVENTPAIR: {
-      printf("    eventpair %7" PRIu64 " %7" PRIu64 "\n", koid, peer_koid);
-      break;
-    }
-    case ZX_OBJ_TYPE_IOB: {
-      auto iobuf = DownCastDispatcher<const IoBufferDispatcher>(disp);
-
-      auto region_count = iobuf->RegionCount();
-      printf("    iob %7" PRIu64 " %7" PRIu64 " region count %" PRIu64 "\n", koid, peer_koid,
-             region_count);
-      break;
-    }
-
-    default: {
-      printf("Unexpected error, peer type not supported.\n");
-      break;
-    }
-  }
-}
-
-void DumpProcessPeerDispatchers(zx_obj_type_t type, fbl::RefPtr<ProcessDispatcher> process,
-                                zx_koid_t koid_filter = ZX_KOID_INVALID) {
-  char pname[ZX_MAX_NAME_LEN];
-  bool printed_header = false;
-
-  process->handle_table().ForEachHandle(
-      [&](zx_handle_t handle, zx_rights_t rights, const Dispatcher* disp) {
-        if (disp->get_type() == type) {
-          zx_koid_t koid = disp->get_koid();
-          zx_koid_t peer_koid = disp->get_related_koid();
-
-          if (koid_filter != ZX_KOID_INVALID && koid_filter != koid && koid_filter != peer_koid) {
-            return ZX_OK;
-          }
-
-          if (!printed_header) {
-            [[maybe_unused]] zx_status_t status = process->get_name(pname);
-            DEBUG_ASSERT(status == ZX_OK);
-            printf("%7" PRIu64 " [%s]\n", process->get_koid(), pname);
-            printed_header = true;
-          }
-
-          DumpPeerInfo(type, disp);
-        }
-
-        return ZX_OK;
-      });
-}
-
-void DumpPeerDispatchersByKoid(zx_obj_type_t type, zx_koid_t id) {
-  auto pd = ProcessDispatcher::LookupProcessById(id);
-
-  if (pd) {
-    DumpProcessPeerDispatchers(type, pd);
-  } else {
-    auto walker = MakeProcessWalker([id, type](ProcessDispatcher* process) {
-      DumpProcessPeerDispatchers(type, fbl::RefPtr(process), id);
-    });
-    GetRootJobDispatcher()->EnumerateChildrenRecursive(&walker);
-  }
-}
-
-void DumpAllPeerDispatchers(zx_obj_type_t type) {
-  auto walker = MakeProcessWalker([type](ProcessDispatcher* process) {
-    DumpProcessPeerDispatchers(type, fbl::RefPtr(process));
-  });
-  GetRootJobDispatcher()->EnumerateChildrenRecursive(&walker);
 }
 
 const char kRightsHeader[] =
@@ -817,16 +716,6 @@ extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_process_handles(zx_koid_t id) { DumpProcessHandles(id); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_peer_dispatchers_by_koid(zx_obj_type_t type, zx_koid_t id) {
-  DumpPeerDispatchersByKoid(type, id);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_all_peer_dispatchers(zx_obj_type_t type) {
-  DumpAllPeerDispatchers(type);
-}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_all_vm_objects(bool hidden_only, char format_unit) {

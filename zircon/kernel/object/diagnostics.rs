@@ -30,16 +30,21 @@ use zx_types::{
 };
 
 #[cfg(console_enabled)]
+use super::channel_dispatcher::ChannelDispatcher;
+#[cfg(console_enabled)]
 use super::diagnostics_ffi::{
-    dump_all_peer_dispatchers, dump_all_vm_objects, dump_handles_for_koid,
-    dump_orphaned_mapped_vmos, dump_orphaned_slices, dump_peer_dispatchers_by_koid,
+    dump_all_vm_objects, dump_handles_for_koid, dump_orphaned_mapped_vmos, dump_orphaned_slices,
     dump_process_address_space, dump_process_handles, dump_process_memory_usage,
     dump_process_vm_objects, dump_vm_object_cow_tree,
 };
 #[cfg(console_enabled)]
+use super::dispatcher::Dispatcher;
+#[cfg(console_enabled)]
 use super::handle::HandleTableArena;
 #[cfg(console_enabled)]
 use super::job_dispatcher::JobDispatcher;
+#[cfg(console_enabled)]
+use super::socket_dispatcher::SocketDispatcher;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 #[cfg(console_enabled)]
@@ -58,7 +63,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kprint::{kformat, kprintln};
 #[cfg(console_enabled)]
 use zx_types::{
-    ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT,
+    ZX_KOID_INVALID, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT,
     ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST,
     ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_PAGER,
     ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE,
@@ -70,8 +75,8 @@ use zx_types::{
     ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
     ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
     ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
-    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_TASK_RETCODE_SYSCALL_KILL,
-    zx_koid_t,
+    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_SOCKET_STREAM,
+    ZX_TASK_RETCODE_SYSCALL_KILL, zx_koid_t, zx_obj_type_t,
 };
 
 /// Abstraction around writing `zx_info_vmo_t`s to user space. As there are multiple versions of the
@@ -555,6 +560,115 @@ fn dump_job_list() {
         let status = job.get_name(&mut name);
         debug_assert!(status.is_ok());
         kprintln!("{:7u} '{:s}'", job.get_koid(), c_name(&name));
+    });
+    get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+/// Dumps koid, peer koid, and type-specific details for a peer dispatcher.
+#[cfg(console_enabled)]
+fn dump_peer_info(obj_type: zx_obj_type_t, disp: &Dispatcher) {
+    let koid = disp.get_koid();
+    let peer_koid = disp.get_related_koid();
+
+    match obj_type {
+        ZX_OBJ_TYPE_CHANNEL => {
+            let chan = disp.downcast::<ChannelDispatcher>().expect("dispatcher type is channel");
+            let (current, max) = chan.get_message_counts();
+
+            kprintln!("    chan {:7u} {:7u} count {:u} max {:u}", koid, peer_koid, current, max);
+        }
+        ZX_OBJ_TYPE_SOCKET => {
+            let sock = disp.downcast::<SocketDispatcher>().expect("dispatcher type is socket");
+            let sock_info = sock.get_info();
+            let flags = sock_info.options;
+
+            // TODO(https://fxbug.dev/576430373): `ZX_SOCKET_STREAM` is `0`, so
+            // `(flags & ZX_SOCKET_STREAM) != 0` always evaluates to `false` and prints
+            // `"datagram"` for stream sockets. Switch to checking `ZX_SOCKET_DATAGRAM` in a
+            // separate CL.
+            #[expect(clippy::bad_bit_mask, reason = "ZX_SOCKET_STREAM == 0; see TODO above")]
+            let sock_type = if (flags & ZX_SOCKET_STREAM) != 0 { "stream" } else { "datagram" };
+            kprintln!(
+                "    sock {:s} {:7u} {:7u} buf_avail {:u}",
+                sock_type,
+                koid,
+                peer_koid,
+                sock_info.rx_buf_available
+            );
+        }
+
+        ZX_OBJ_TYPE_FIFO => {
+            kprintln!("    fifo {:7u} {:7u}", koid, peer_koid);
+        }
+        ZX_OBJ_TYPE_EVENTPAIR => {
+            kprintln!("    eventpair {:7u} {:7u}", koid, peer_koid);
+        }
+        ZX_OBJ_TYPE_IOB => {
+            let iobuf = disp.downcast::<IoBufferDispatcher>().expect("dispatcher type is iob");
+
+            let region_count = iobuf.region_count();
+            kprintln!("    iob {:7u} {:7u} region count {:u}", koid, peer_koid, region_count);
+        }
+
+        _ => {
+            kprintln!("Unexpected error, peer type not supported.");
+        }
+    }
+}
+
+/// Dumps peer dispatchers of `obj_type` in `process`, optionally filtered by `koid_filter`.
+#[cfg(console_enabled)]
+fn dump_process_peer_dispatchers(
+    obj_type: zx_obj_type_t,
+    process: &ProcessDispatcher,
+    koid_filter: zx_koid_t,
+) {
+    let mut pname = [0u8; ZX_MAX_NAME_LEN];
+    let mut printed_header = false;
+
+    let _ = process.handle_table().for_each_handle(|_handle, _rights, disp| {
+        if disp.get_type() == obj_type {
+            let koid = disp.get_koid();
+            let peer_koid = disp.get_related_koid();
+
+            if koid_filter != ZX_KOID_INVALID && koid_filter != koid && koid_filter != peer_koid {
+                return Ok(());
+            }
+
+            if !printed_header {
+                let status = process.get_name(&mut pname);
+                debug_assert!(status.is_ok());
+                kprintln!("{:7u} [{:s}]", process.get_koid(), c_name(&pname));
+                printed_header = true;
+            }
+
+            dump_peer_info(obj_type, disp);
+        }
+
+        Ok(())
+    });
+}
+
+/// Dumps peer dispatchers of `obj_type` matching process or object koid `id`.
+#[cfg(console_enabled)]
+fn dump_peer_dispatchers_by_koid(obj_type: zx_obj_type_t, id: zx_koid_t) {
+    let pd = ProcessDispatcher::lookup_process_by_id(id);
+
+    if let Some(pd) = pd {
+        dump_process_peer_dispatchers(obj_type, &pd, ZX_KOID_INVALID);
+    } else {
+        let mut walker = make_process_walker(|process: &ProcessDispatcher| {
+            dump_process_peer_dispatchers(obj_type, process, id);
+        });
+        get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+    }
+}
+
+/// Dumps all peer dispatchers of `obj_type` across all processes.
+#[cfg(console_enabled)]
+fn dump_all_peer_dispatchers(obj_type: zx_obj_type_t) {
+    let mut walker = make_process_walker(|process: &ProcessDispatcher| {
+        dump_process_peer_dispatchers(obj_type, process, ZX_KOID_INVALID);
     });
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
 }

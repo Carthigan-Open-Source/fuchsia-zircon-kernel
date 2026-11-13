@@ -8,7 +8,7 @@ use super::diagnostics::ktrace_report_live_processes;
 #[cfg(console_enabled)]
 use core::ffi::{CStr, c_char};
 #[cfg(console_enabled)]
-use zx_types::{zx_koid_t, zx_obj_type_t};
+use zx_types::zx_koid_t;
 
 /// Emits a kernel object record for the kernel and every live process to the trace buffer.
 #[unsafe(no_mangle)]
@@ -19,8 +19,6 @@ pub extern "C" fn rust_ktrace_report_live_processes() {
 #[cfg(console_enabled)]
 unsafe extern "C" {
     fn cpp_dump_process_handles(id: zx_koid_t);
-    fn cpp_dump_peer_dispatchers_by_koid(obj_type: zx_obj_type_t, id: zx_koid_t);
-    fn cpp_dump_all_peer_dispatchers(obj_type: zx_obj_type_t);
     fn cpp_dump_all_vm_objects(hidden_only: bool, format_unit: c_char);
     fn cpp_dump_orphaned_slices(format_unit: c_char);
     fn cpp_dump_orphaned_mapped_vmos(format_unit: c_char);
@@ -36,21 +34,6 @@ unsafe extern "C" {
 pub(super) fn dump_process_handles(id: zx_koid_t) {
     // SAFETY: Takes only a scalar koid and synchronizes process/handle-table access internally.
     unsafe { cpp_dump_process_handles(id) };
-}
-
-/// Dumps peer dispatchers of `obj_type` matching process or object koid `id`.
-#[cfg(console_enabled)]
-pub(super) fn dump_peer_dispatchers_by_koid(obj_type: zx_obj_type_t, id: zx_koid_t) {
-    // SAFETY: Takes only scalar arguments and synchronizes process/handle-table access internally.
-    unsafe { cpp_dump_peer_dispatchers_by_koid(obj_type, id) };
-}
-
-/// Dumps all peer dispatchers of `obj_type` across all processes.
-#[cfg(console_enabled)]
-pub(super) fn dump_all_peer_dispatchers(obj_type: zx_obj_type_t) {
-    // SAFETY: Takes only a scalar object type and synchronizes process/handle-table access
-    // internally.
-    unsafe { cpp_dump_all_peer_dispatchers(obj_type) };
 }
 
 /// Dumps all (or hidden-only) VMOs in the system using `format_unit`.

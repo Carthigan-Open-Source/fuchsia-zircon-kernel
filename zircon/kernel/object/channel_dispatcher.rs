@@ -973,6 +973,7 @@ impl ChannelDispatcher {
     }
 
     /// Returns the current and maximum pending message counts for this endpoint.
+    #[cfg(console_enabled)]
     pub(super) fn get_message_counts(&self) -> (usize, u64) {
         let state = self.state();
         state.canary.assert();

@@ -14,8 +14,6 @@ void DumpHandlesForKoid(zx_koid_t id);
 
 extern "C" {
 void cpp_dump_process_handles(zx_koid_t id);
-void cpp_dump_peer_dispatchers_by_koid(zx_obj_type_t type, zx_koid_t id);
-void cpp_dump_all_peer_dispatchers(zx_obj_type_t type);
 void cpp_dump_all_vm_objects(bool hidden_only, char format_unit);
 void cpp_dump_orphaned_slices(char format_unit);
 void cpp_dump_orphaned_mapped_vmos(char format_unit);
