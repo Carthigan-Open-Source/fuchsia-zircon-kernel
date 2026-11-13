@@ -76,6 +76,7 @@ mod msi_interrupt_dispatcher;
 mod pager_dispatcher;
 #[allow(improper_ctypes)]
 mod pager_dispatcher_ffi;
+mod pager_proxy;
 mod pinned_memory_token_dispatcher;
 #[allow(improper_ctypes)]
 mod pinned_memory_token_dispatcher_ffi;
