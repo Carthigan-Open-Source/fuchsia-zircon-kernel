@@ -24,10 +24,9 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/allocation.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
-#include <phys/runtime/symbolize.h>
 #include <phys/stdout.h>
 #include <phys/uart/driver.h>
 #include <pretty/sizes.h>
@@ -162,14 +161,8 @@ void LegacyBootInitMemory(AddressSpace* aspace) {
     ranges[num_ranges++] = AsMemrange(gLegacyBoot.mem_config);
   }
 
-  Allocation::Init(memalloc::AsRanges(gLegacyBoot.mem_config),
-                   ktl::span(ranges).subspan(0, num_ranges));
-
-  if (aspace) {
-    // Now that the allocator is available, it can be used to set up the
-    // identity-mapping page tables and enable paging.
-    ArchSetUpAddressSpace(*aspace);
-  }
+  InitMemoryFromRanges(memalloc::AsRanges(gLegacyBoot.mem_config),
+                       ktl::span(ranges).subspan(0, num_ranges), aspace);
 }
 
 ktl::optional<uart::ns8250::PioDriver> LegacyUartFromTty(const boot_shim::Tty& tty) {

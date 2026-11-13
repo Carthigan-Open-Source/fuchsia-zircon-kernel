@@ -110,6 +110,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/phys/lib/linux-initramfs",
       "//zircon/kernel/phys/linuxboot-embed",
+      "//zircon/kernel/phys/memory",
       "//zircon/system/ulib/uart",
     ]
   }

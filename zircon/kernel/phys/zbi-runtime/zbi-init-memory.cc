@@ -4,21 +4,16 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-options/boot-options.h>
-#include <lib/memalloc/pool.h>
+#include <lib/memalloc/range.h>
 #include <lib/zbi-format/memory.h>
-#include <lib/zbi-format/zbi.h>
 #include <lib/zbitl/view.h>
-#include <zircon/assert.h>
 
-#include <ktl/array.h>
-#include <ktl/limits.h>
-#include <phys/address-space/address-space.h>
-#include <phys/allocation/allocation.h>
+#include <ktl/optional.h>
+#include <ktl/span.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
-#include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>
 
@@ -47,37 +42,5 @@ void ZbiInitMemory(const void* zbi_ptr, EarlyBootZbi zbi, ktl::span<zbi_mem_rang
     special_ranges = special_ranges.subspan(0, special_ranges.size() - 1);
   }
 
-  // If the data cache is disabled, its re-enabling will occur within
-  // ArchSetUpAddressSpace(), which is gated on providing a non-null
-  // AddressSpace. In the case where we intend to re-enable it, we must ensure
-  // the coherence of allocations made now with the re-enabled state.
-  memalloc::Pool::AccessCallback early_access;
-  if (aspace) {
-    early_access = [](uint64_t addr, uint64_t size) {
-      ArchEarlyBootSyncAllocation(reinterpret_cast<uintptr_t>(addr), static_cast<size_t>(size));
-    };
-  }
-
-  Allocation::Init(zbi_ranges, special_ranges, ktl::move(early_access));
-
-  // Now that memory is accounted for, truncate the address range before any
-  // further allocations.
-  memalloc::Pool& pool = Allocation::GetPool();
-  if (BootOptions::Get()->memory_limit_mb > 0) {
-    constexpr uint64_t kBytesPerMib = 0x100'000;
-    uint64_t limit_mb = ktl::min(ktl::numeric_limits<uint64_t>::max() / kBytesPerMib,
-                                 BootOptions::Get()->memory_limit_mb);
-    ZX_ASSERT(pool.TruncateTotalRam(kBytesPerMib * limit_mb).is_ok());
-  }
-
-  // Set up our own address space.
-  if (aspace) {
-    ArchSetUpAddressSpace(*aspace);
-
-    // Data cache is now re-enabled and all allocation access should be kosher
-    // again.
-    Allocation::GetPool().set_access_callback([](uint64_t addr, uint64_t size) {});
-  }
-
-  pool.PrintMemoryRanges(ProgramName());
+  InitMemoryFromRanges(zbi_ranges, special_ranges, aspace);
 }

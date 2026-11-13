@@ -28,6 +28,7 @@
 #include <phys/allocation/allocation.h>
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed/linuxboot-embed.h>
+#include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/stdout.h>
@@ -191,11 +192,7 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, AddressSpace* 
                                chosen.cmdline().value_or(""));
   gPhysStdout.set_console(FILE{&SetUartDriver(boot_options.serial)});
 
-  Allocation::Init(ranges, special_ranges);
-  if (aspace) {
-    ArchSetUpAddressSpace(*aspace);
-  }
-  Allocation::GetPool().PrintMemoryRanges(ProgramName());
+  InitMemoryFromRanges(ranges, special_ranges, aspace);
 
   gDevicetreeBoot = {
       .cmdline = chosen.cmdline().value_or(""),

@@ -47,13 +47,12 @@ static_library("zbi-memory") {
     "zbi-memory.cc",
   ]
   deps = [
-    "../address-space",
-    "../allocation",
-    "../runtime",
+    "../memory",
+    "../runtime:headers",
     "//sdk/lib/zbi-format",
     "//src/lib/zbitl",
-    "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
+    "//zircon/kernel/phys/lib/memalloc",
   ]
 }
