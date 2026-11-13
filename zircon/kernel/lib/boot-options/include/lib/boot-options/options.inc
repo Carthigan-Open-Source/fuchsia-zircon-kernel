@@ -342,6 +342,27 @@ This option controls whether potentially user-visible PMM allocation failures du
 memory trigger an OOM response.
 )""")
 
+DEFINE_OPTION("kernel.persistent-dlog.target-size", uint32_t, persistent_dlog_target_size, {0},
+              R"""(
+Sets the target size in bytes for the persistent debuglog in persistent RAM
+(passed to the kernel as `ZBI_TYPE_NVRAM` by the bootloader or boot shim). The
+persistent debuglog preserves recent kernel logs across warm resets and reports
+them in the next boot's crashlog.
+
+When set to 0, the kernel uses its compile-time target size (usually 0, which
+disables the persistent debuglog). Otherwise, the kernel rounds the value down
+to the persistent RAM allocation granularity and caps it at half of the space
+remaining after the minimum crashlog allocation. Persistent tracing and the
+crashlog share the rest.
+
+If the persistent debuglog is larger than the kernel's static recovery buffer,
+the kernel waits until heap initialization to recover the previous log and start
+recording new entries. Kernel logs written before heap initialization are not
+persisted.
+
+This option currently takes effect only on the generic ARM platform.
+)""")
+
 DEFINE_OPTION("kernel.phys.verbose", bool, phys_verbose, {true}, R"""(
 This controls the degree of logging to the serial console in the kernel's early
 boot phase; if false, only error-related logging will take place.

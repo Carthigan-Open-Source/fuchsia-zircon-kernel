@@ -1369,7 +1369,10 @@ unsafe fn dlog_init_early() {
     // SAFETY: Caller guarantees this is called once during single-threaded early boot; `DLOG` is
     // in static storage and is never moved or dropped.
     let _ = unsafe { Pin::static_ref(&DLOG).init_pin(DLog::new()) };
-    persistent_dlog_init_early();
+    // SAFETY: Our caller guarantees that this runs once during single-threaded early boot.
+    // `lk_main` calls this before the first printf, which is the earliest
+    // `persistent_dlog_*` call.
+    unsafe { persistent_dlog_init_early() };
 }
 
 /// Writes `bytes` to debuglog.

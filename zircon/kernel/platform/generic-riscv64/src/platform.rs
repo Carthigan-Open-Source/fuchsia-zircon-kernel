@@ -504,7 +504,9 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
             "Persistent debug logging enabled and configured with {} bytes\n",
             pdlog_size
         );
-        persistent_debuglog::persistent_dlog_set_location(pdlog);
+        // SAFETY: `allocate_persistent_ram` runs once during single-core early boot, before
+        // `LK_INIT_LEVEL_HEAP`.
+        unsafe { persistent_debuglog::persistent_dlog_set_location(pdlog) };
     }
 
     // Do _not_ attempt to set the location of the debug trace buffer if this is

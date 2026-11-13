@@ -60,6 +60,7 @@ use crate::psci::{
 use crate::vm::pmm;
 use crate::vm::vm::kernel_physical_address_of;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
+use boot_options::BootOptions;
 use core::ffi::c_void;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -731,8 +732,9 @@ init::lk_init_hook!(init_topology, init_topology, init::LK_INIT_LEVEL_VM);
 ///
 /// # Safety
 ///
-/// Must be called at most once, during single-CPU early platform initialization, before anything
-/// reads `MAPPED_CRASHLOG` or calls `jtrace_dump(TraceBufferType::Recovered)`.
+/// Must be called at most once, during single-CPU early platform initialization before
+/// `LK_INIT_LEVEL_HEAP`, and before anything reads `MAPPED_CRASHLOG` or calls
+/// `jtrace_dump(TraceBufferType::Recovered)`.
 unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
     // Figure out how to divide up our persistent RAM.  Right now there are
     // three potential users:
@@ -768,11 +770,20 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
         };
         persistent_chunks_available -= crashlog_chunks;
 
-        // Next in line is persistent debug logging.
-        let pdlog_chunks = core::cmp::min(
-            persistent_chunks_available,
-            TARGET_PERSISTENT_DEBUGLOG_SIZE / PERSISTENT_RAM_ALLOCATION_GRANULARITY,
-        );
+        // Next in line is persistent debug logging. When set, the boot option
+        // overrides the compile-time target size. Cap the override at half of the
+        // remaining space so an oversized command-line value cannot starve
+        // persistent tracing and the crashlog.
+        let pdlog_target_override = BootOptions::get().persistent_dlog_target_size as usize;
+        let pdlog_target_chunks = if pdlog_target_override != 0 {
+            core::cmp::min(
+                persistent_chunks_available / 2,
+                pdlog_target_override / PERSISTENT_RAM_ALLOCATION_GRANULARITY,
+            )
+        } else {
+            TARGET_PERSISTENT_DEBUGLOG_SIZE / PERSISTENT_RAM_ALLOCATION_GRANULARITY
+        };
+        let pdlog_chunks = core::cmp::min(persistent_chunks_available, pdlog_target_chunks);
         persistent_chunks_available -= pdlog_chunks;
 
         // Next up is persistent debug tracing.
@@ -812,7 +823,9 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
             "Persistent debug logging enabled and configured with {} bytes\n",
             pdlog_size
         );
-        persistent_debuglog::persistent_dlog_set_location(pdlog);
+        // SAFETY: The caller runs this at most once, during single-CPU early platform
+        // initialization before `LK_INIT_LEVEL_HEAP`.
+        unsafe { persistent_debuglog::persistent_dlog_set_location(pdlog) };
     }
 
     // Do _not_ attempt to set the location of the debug trace buffer if this is

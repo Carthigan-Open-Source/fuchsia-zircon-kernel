@@ -18,6 +18,7 @@ kernel_rust_mod("generic-arm-rs") {
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
     "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",

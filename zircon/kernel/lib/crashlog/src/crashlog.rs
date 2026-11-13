@@ -64,6 +64,17 @@ unsafe extern "C" {
     static mut gStdoutNoPersist: FILE;
 }
 
+// This banner is load-bearing server-side as it's used to extract Dlog dump.
+// Please notify //src/developer/forensics/OWNERS upon changing.
+// LINT.IfChange
+pub(crate) const DLOG_DUMP_BEGIN: &[u8] = b"--- BEGIN DLOG DUMP ---";
+pub(crate) const DLOG_DUMP_END: &[u8] = b"--- END DLOG DUMP ---";
+// LINT.ThenChange(//src/developer/forensics/feedback/reboot_log/reboot_log.cc)
+
+/// Placeholder written inside the debuglog dump section when `kernel.render-dlog-to-crashlog` is
+/// false. Lets `mapped_crashlog` distinguish a disabled dump from a real debuglog dump.
+pub(crate) const DLOG_DUMP_DISABLED: &[u8] = b"DLOG -> Crashlog disabled";
+
 /// The C++ `crashlog_t`.
 #[repr(C)]
 struct Crashlog {
@@ -372,26 +383,25 @@ pub(crate) fn crashlog_to_string(target: &mut [u8], reason: u32) -> usize {
     if regions.contains(RenderRegion::DLOG) {
         // Finally, if we have been configured to do so, render as much of the
         // recent debug log as we can fit into the crashlog memory.
+        const FOOTER_LEN: usize = DLOG_DUMP_END.len() + 2;
 
-        // This banner is load-bearing server-side as it's used to extract Dlog dump.
-        // Please notify //src/developer/forensics/OWNERS upon changing.
-        // LINT.IfChange
-        const HEADER: &[u8] = b"\n--- BEGIN DLOG DUMP ---\n";
-        const FOOTER: &[u8] = b"\n--- END DLOG DUMP ---\n";
-        // LINT.ThenChange(//src/developer/forensics/feedback/reboot_log/reboot_log.cc)
-
-        outfile.write(HEADER);
+        outfile.write(b"\n");
+        outfile.write(DLOG_DUMP_BEGIN);
+        outfile.write(b"\n");
         if BootOptions::get().render_dlog_to_crashlog {
             let available_region = outfile.available_region();
-            let payload_len = available_region.len().saturating_sub(FOOTER.len());
+            let payload_len = available_region.len().saturating_sub(FOOTER_LEN);
             let payload_region = &mut available_region[..payload_len];
 
             let rendered = dlog_render_to_crashlog(payload_region);
             outfile.skip(rendered);
         } else {
-            let _ = writeln!(outfile, "DLOG -> Crashlog disabled");
+            outfile.write(DLOG_DUMP_DISABLED);
+            outfile.write(b"\n");
         }
-        outfile.write(FOOTER);
+        outfile.write(b"\n");
+        outfile.write(DLOG_DUMP_END);
+        outfile.write(b"\n");
     }
 
     outfile.used_region().len()
