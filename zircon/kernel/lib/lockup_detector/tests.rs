@@ -13,14 +13,13 @@ mod lockup_detector_tests {
     use core::ptr;
     use core::sync::atomic::Ordering;
 
-    use unittest::{expect_eq, expect_ge};
-    use zr::defer;
-
     #[cfg(target_arch = "aarch64")]
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ok, assert_true, expect_true, subtest,
         unwrap_ok, unwrap_some,
     };
+    use unittest::{expect_eq, expect_ge};
+    use zr::defer;
     #[cfg(target_arch = "aarch64")]
     use zx_status::Status;
 
@@ -35,8 +34,8 @@ mod lockup_detector_tests {
     #[cfg(target_arch = "aarch64")]
     use crate::lockup_detector::diagnostics;
     use crate::lockup_detector::{
-        LockupDetectorState, lockup_begin, lockup_end, lockup_get_cs_threshold_ticks,
-        lockup_set_cs_threshold_ticks, lockup_timed_begin, lockup_timed_end,
+        CriticalSectionLockupChecker, LockupDetectorState, lockup_begin, lockup_end,
+        lockup_timed_begin, lockup_timed_end,
     };
     use crate::platform_rs::timer::timer_current_boot_ticks;
     #[cfg(target_arch = "aarch64")]
@@ -57,9 +56,9 @@ mod lockup_detector_tests {
 
         // For the context of this test, use the maximum threshold to prevent the detector from
         // "firing".
-        let orig = lockup_get_cs_threshold_ticks();
-        let _cleanup = defer(move || lockup_set_cs_threshold_ticks(orig));
-        lockup_set_cs_threshold_ticks(i64::MAX);
+        let orig = CriticalSectionLockupChecker::threshold_ticks();
+        let _cleanup = defer(move || CriticalSectionLockupChecker::set_threshold_ticks(orig));
+        CriticalSectionLockupChecker::set_threshold_ticks(i64::MAX);
 
         let state = LockupDetectorState::get(arch_curr_cpu_num());
         let cs_state = &state.critical_section;
@@ -78,7 +77,7 @@ mod lockup_detector_tests {
         // SAFETY: Preemption is disabled by `_ap_disabler`, and the call is balanced below.
         unsafe { lockup_begin(INNER) };
         expect_eq!(2, cs_state.depth.load(Ordering::Relaxed));
-        // No change because only the outer most critical section is tracked.
+        // No change because only the outermost critical section is tracked.
         expect_eq!(0, cs_state.begin_ticks.load(Ordering::Relaxed));
         expect_eq!(cs_state.name.load(Ordering::Relaxed).cast_const(), OUTER.as_ptr());
 
@@ -102,9 +101,9 @@ mod lockup_detector_tests {
 
         // For the context of this test, use the maximum threshold to prevent the detector from
         // "firing".
-        let orig = lockup_get_cs_threshold_ticks();
-        let _cleanup = defer(move || lockup_set_cs_threshold_ticks(orig));
-        lockup_set_cs_threshold_ticks(i64::MAX);
+        let orig = CriticalSectionLockupChecker::threshold_ticks();
+        let _cleanup = defer(move || CriticalSectionLockupChecker::set_threshold_ticks(orig));
+        CriticalSectionLockupChecker::set_threshold_ticks(i64::MAX);
 
         let state = LockupDetectorState::get(arch_curr_cpu_num());
         let cs_state = &state.critical_section;
@@ -128,7 +127,7 @@ mod lockup_detector_tests {
         unsafe { lockup_timed_begin(INNER) };
         expect_eq!(2, cs_state.depth.load(Ordering::Relaxed));
 
-        // No change because only the outer most critical section is tracked.
+        // No change because only the outermost critical section is tracked.
         expect_eq!(begin_ticks, cs_state.begin_ticks.load(Ordering::Relaxed));
         expect_eq!(cs_state.name.load(Ordering::Relaxed).cast_const(), OUTER.as_ptr());
 
@@ -333,11 +332,13 @@ mod lockup_detector_tests {
                 let state = dap_state(EDSCR_EL1, (vmar.base().0 + page::SIZE * 2 + 16) as u64);
                 assert_true!(is_kernel_address(state.r[18] as usize));
                 let mut bt = Backtrace::new();
-                // SAFETY: `scsp - 8` lies in `page-2`, which is mapped, initialized kernel RAM
-                // disjoint from `bt`.
+                // SAFETY: `state.r[18]` is at offset `+ 16` (`2 * size_of::<usize>()`) into
+                // `page-2`, so `scsp - 8` (`state.r[18] - size_of::<usize>()`) lies in `page-2`,
+                // which is mapped, initialized kernel RAM disjoint from `bt`.
                 assert_ok!(unsafe { diagnostics::get_backtrace_from_dap_state(&state, &mut bt) });
-                // SAFETY: The slot before `r[18]` is inside `page-2`, which is mapped and was
-                // filled in above.
+                // SAFETY: `state.r[18]` is at offset `+ 16` (`2 * size_of::<usize>()`) into
+                // `page-2`, so `.sub(1)` remains `usize`-aligned and in bounds of `page-2`, which
+                // is mapped and was filled in above.
                 let top_of_stack_value = unsafe {
                     core::ptr::with_exposed_provenance::<usize>(state.r[18] as usize).sub(1).read()
                 };
@@ -352,11 +353,13 @@ mod lockup_detector_tests {
                 let state = dap_state(EDSCR_EL1, (vmar.base().0 + page::SIZE + 16) as u64);
                 assert_true!(is_kernel_address(state.r[18] as usize));
                 let mut bt = Backtrace::new();
-                // SAFETY: `scsp - 8` lies in `page-1`, which is mapped, initialized kernel RAM
-                // disjoint from `bt`.
+                // SAFETY: `state.r[18]` is at offset `+ 16` (`2 * size_of::<usize>()`) into
+                // `page-1`, so `scsp - 8` (`state.r[18] - size_of::<usize>()`) lies in `page-1`,
+                // which is mapped, initialized kernel RAM disjoint from `bt`.
                 assert_ok!(unsafe { diagnostics::get_backtrace_from_dap_state(&state, &mut bt) });
-                // SAFETY: The slot before `r[18]` is inside `page-1`, which is mapped and was
-                // filled in above.
+                // SAFETY: `state.r[18]` is at offset `+ 16` (`2 * size_of::<usize>()`) into
+                // `page-1`, so `.sub(1)` remains `usize`-aligned and in bounds of `page-1`, which
+                // is mapped and was filled in above.
                 let top_of_stack_value = unsafe {
                     core::ptr::with_exposed_provenance::<usize>(state.r[18] as usize).sub(1).read()
                 };

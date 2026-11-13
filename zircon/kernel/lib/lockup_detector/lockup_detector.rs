@@ -335,9 +335,9 @@ const COUNTER_BUCKETS: [CounterBucket; 3] = [
 /// read the platform timer's tick count than to get current_boot_time().
 ///
 /// These variables are atomic because, although set early during lockup detector initialization,
-/// their values may change to facilitate testing (see `lockup_set_cs_threshold_ticks`).  Use
-/// relaxed operations because these fields are accessed within the critical section and must be
-/// fast.
+/// their values may change to facilitate testing (see
+/// [`CriticalSectionLockupChecker::set_threshold_ticks`]).  Use relaxed operations because these
+/// fields are accessed within the critical section and must be fast.
 static CS_THRESHOLD_TICKS: RelaxedAtomicI64 = RelaxedAtomicI64::new(0);
 /// See [`CS_THRESHOLD_TICKS`].
 static CS_FATAL_THRESHOLD_TICKS: RelaxedAtomicI64 = RelaxedAtomicI64::new(0);
@@ -353,6 +353,7 @@ impl CriticalSectionLockupChecker {
         CS_THRESHOLD_TICKS.load()
     }
 
+    #[cfg(ktest)]
     #[inline]
     fn set_threshold_ticks(val: zx_duration_boot_ticks_t) {
         CS_THRESHOLD_TICKS.store(val)
@@ -820,20 +821,6 @@ pub unsafe fn lockup_percpu_init() {
 pub unsafe fn lockup_percpu_shutdown() {
     // SAFETY: Forwarded from the caller.
     unsafe { stop_heartbeats() };
-}
-
-// TODO(johngro): Make the definition of the various checkers available (perhaps
-// in a "lockup_detector" namespace) so that things like tests outside of this
-// translational unit can directly query stuff like this, instead of needing to
-// bound through a functions like this.
-/// Returns the critical section threshold in ticks.  Exposed for testing.
-pub fn lockup_get_cs_threshold_ticks() -> zx_duration_boot_ticks_t {
-    CriticalSectionLockupChecker::threshold_ticks()
-}
-
-/// Sets the critical section threshold in ticks.  Exposed for testing.
-pub fn lockup_set_cs_threshold_ticks(val: zx_duration_boot_ticks_t) {
-    CriticalSectionLockupChecker::set_threshold_ticks(val);
 }
 
 /// Same as [`lockup_begin`] except the critical section is timed.
