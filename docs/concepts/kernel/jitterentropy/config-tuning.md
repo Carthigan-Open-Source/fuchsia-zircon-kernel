@@ -114,43 +114,6 @@ apply a safety factor (i.e. divide the entropy estimate by 2), and update the va
 Note that eventually `entropy_per_1000_bytes` should probably be configured somewhere instead of
 hard-coded in jitterentropy\_collector.cpp. Kernel cmdlines or even a preprocessor symbol could work.
 
-## Notes about the testing script
-
-The `scripts/entropy-test/jitterentropy/test-tunable` script automates the practice of looping
-through a large test matrix. The downside is that tests run in sequence on a single machine, so (1)
-an error will stall the test pipeline so supervision *is* required, and (2) the machine is being
-constantly rebooted rather than cold-booted (plus it's a netboot-reboot), which could conceivably
-confound the tests. Still, it beats hitting power-off/power-on a thousand times by hand!
-
-Some happy notes:
-
-1. When netbooting, the script leaves bootserver on while waiting for netcp to successfully export
-   the data file. If the system hangs, you can power it off and back on, and the existing bootserver
-   process will restart the failed test.
-
-2. If the test is going to run (say) 16 combinations of parameters 10 times each, it will go like
-   this:
-
-       test # 0: ml = 1   ll = 1  bc = 1  bs = 1
-       test # 1: ml = 1   ll = 1  bc = 1  bs = 64
-       test # 2: ml = 1   ll = 1  bc = 32 bs = 1
-       test # 3: ml = 1   ll = 1  bc = 32 bs = 64
-       ...
-       test #15: ml = 128 ll = 16 bc = 32 bs = 64
-       test #16: ml = 1   ll = 1  bc = 1  bs = 1
-       test #17: ml = 1   ll = 1  bc = 1  bs = 64
-       ...
-
-   (The output files are numbered starting with 0, so I started with 0 above.)
-
-   So, if test #17 fails, you can delete tests #16 and #17, and re-run 9 more iterations of each
-   test. You can at least keep the complete results from the first iteration. In theory, the tests
-   could be smarter and also keep the existing result from test #16, but the current shell scripts
-   aren't that sophisticated.
-
-The scripts don't do a two-phase process like I suggested in the ["Tuning process"](#tuning-process)
-section above. It's certainly possible, but again the existing scripts aren't that sophisticated.
-
 ## Open questions
 
 ### How much do we trust the low-entropy extreme?
