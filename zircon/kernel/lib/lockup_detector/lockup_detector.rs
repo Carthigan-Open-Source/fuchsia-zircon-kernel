@@ -21,9 +21,10 @@ mod tests;
 
 pub use diagnostics::{can_dump_registers_and_backtrace, dump_registers_and_backtrace};
 pub use inline_impl::{lockup_begin, lockup_begin_raw, lockup_begin_raw_on_cpu, lockup_end};
-pub use state::LockupDetectorState;
 
-use core::ffi::{CStr, c_void};
+#[cfg(any(ktest, console_enabled))]
+use core::ffi::CStr;
+use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -40,7 +41,9 @@ use zx_types::{
 };
 
 use diagnostics::{FailureSeverity, dump_common_diagnostics};
+#[cfg(any(ktest, console_enabled))]
 use inline_impl::{call_if_outer_and_leave, enter};
+use state::LockupDetectorState;
 
 use crate::arch_rs::curr_cpu_num as arch_curr_cpu_num;
 use crate::counters::{Counter, define_kcounter};
@@ -68,7 +71,7 @@ unsafe extern "C" {
 }
 
 /// Whether critical section instrumentation is compiled in (`LOCKUP_CRITICAL_SECTION_ENALBED`).
-const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
+pub(super) const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
 
 // Counter for the number of lockups detected.
 define_kcounter!(COUNTER_LOCKUP_CS_COUNT, "lockup_detector.critical_section.count", Sum);
@@ -227,9 +230,9 @@ impl HeartbeatLockupChecker {
         let observed_age: zx_duration_boot_t = now_boot.saturating_sub(observed_last_heartbeat);
         let cs_state = &state.critical_section;
         // Note, we're loading name with relaxed semantics so there is nothing
-        // ensuring that we see the "lastest value".  Idealy we'd use
+        // ensuring that we see the "latest value".  Ideally we'd use
         // Ordering::Acquire when reading name and Ordering::Release when
-        // writing.  However, doing so has a measusrable performance impact and it's
+        // writing.  However, doing so has a measurable performance impact and it's
         // crucial to minimize lockup_detector overhead.  We tolerate stale values
         // because we're only using name to help us find the point where the lockup
         // occurred.
@@ -542,7 +545,7 @@ impl CriticalSectionLockupChecker {
             // Now go ahead and report the new worst case.
             let duration = ticks_to_duration(observed_worst_case_ticks);
             kprintln!(
-                "lockup_detector: CPU-{} encountered a new worst case critical section section \
+                "lockup_detector: CPU-{} encountered a new worst case critical section \
                  time of {} usec. Reported by [CPU-{}] (message rate limited)",
                 cpu,
                 duration / zx_usec(1),
@@ -639,7 +642,7 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
             // Now that we are the assigned "checker", perform the checks.  Start with
             // the CriticalSection check.  If there is a fatal condition to be
             // reported, we would rather start with the CriticalSection fatal
-            // condition as it will can provide more specific details about the lockup
+            // condition as it can provide more specific details about the lockup
             // than the heartbeat checker can.
             CriticalSectionLockupChecker::perform_check(state, cpu, now_ticks);
             HeartbeatLockupChecker::perform_check(state, cpu, now_boot);
@@ -672,9 +675,9 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
 ///
 /// # Safety
 ///
-/// The caller must not be able to migrate to another CPU during this call (e.g., interrupts or
-/// preemption disabled, or CPU-pinned prior to suspend/offline), and [`lockup_init`] must have
-/// completed.
+/// The calling CPU's `PerCpu` must be initialized (`PerCpu::get_current()`), preemption or
+/// interrupts must be disabled so the caller stays pinned to the current CPU throughout the call,
+/// and [`lockup_init`] must have completed.
 unsafe fn stop_heartbeats() {
     let state = LockupDetectorState::get(arch_curr_cpu_num());
     state.heartbeat.active.store(false, Ordering::SeqCst);
@@ -688,7 +691,9 @@ unsafe fn stop_heartbeats() {
 ///
 /// - [`lockup_init`] must have completed, and the global PRNG and platform timer must be
 ///   initialized.
-/// - The caller must not be able to migrate to another CPU during this call.
+/// - The calling CPU's `PerCpu` must be initialized (`PerCpu::get_current()`), and preemption or
+///   interrupts must be disabled so the caller stays pinned to the current CPU throughout the
+///   call.
 /// - The calling CPU's `lockup_detector_timer` must not currently be scheduled (heartbeats were
 ///   never started on this CPU or were previously stopped with [`stop_heartbeats`]).
 unsafe fn start_heartbeats() {
@@ -794,9 +799,10 @@ pub unsafe fn lockup_init() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that [`lockup_init`], the platform timer, and the global PRNG have been
-/// initialized, that the caller cannot migrate CPUs during this call, and that heartbeats are not
-/// already active on the calling CPU.
+/// The caller must ensure that [`lockup_init`], the platform timer, the global PRNG, and the
+/// calling CPU's `PerCpu` have been initialized, that preemption or interrupts are disabled so the
+/// caller stays pinned to the current CPU throughout the call, and that heartbeats are not already
+/// active on the calling CPU.
 pub unsafe fn lockup_percpu_init() {
     // SAFETY: Forwarded from the caller.
     unsafe { start_heartbeats() };
@@ -808,8 +814,9 @@ pub unsafe fn lockup_percpu_init() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that [`lockup_init`] has completed and that the caller cannot migrate
-/// CPUs during this call.
+/// The caller must ensure that [`lockup_init`] and the calling CPU's `PerCpu` have been
+/// initialized, and that preemption or interrupts are disabled so the caller stays pinned to the
+/// current CPU throughout the call.
 pub unsafe fn lockup_percpu_shutdown() {
     // SAFETY: Forwarded from the caller.
     unsafe { stop_heartbeats() };
@@ -833,10 +840,17 @@ pub fn lockup_set_cs_threshold_ticks(val: zx_duration_boot_ticks_t) {
 ///
 /// # Safety
 ///
-/// Preemption or interrupts must be disabled on the calling CPU, and the call must be balanced by
-/// a later call to [`lockup_timed_end`] on the same CPU.
+/// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
+///   matching [`lockup_timed_end`] call on the same CPU.
+/// - Any interrupt handler on the same CPU that enters a critical section while preemption is
+///   disabled must balance its own `begin`/`end` calls before returning.
+#[cfg(any(ktest, console_enabled))]
 #[inline]
-pub unsafe fn lockup_timed_begin(name: &'static CStr) {
+unsafe fn lockup_timed_begin(name: &'static CStr) {
+    if !LOCKUP_CRITICAL_SECTION_ENABLED {
+        return;
+    }
+
     // SAFETY: `arch_curr_cpu_num()` is always `< SMP_MAX_CPUS`.
     let state = unsafe { LockupDetectorState::get_unchecked(arch_curr_cpu_num()) };
     let outermost = enter(state);
@@ -864,8 +878,13 @@ pub unsafe fn lockup_timed_begin(name: &'static CStr) {
 ///
 /// Preemption or interrupts must be disabled on the calling CPU, and the call must balance an
 /// earlier call to [`lockup_timed_begin`] on the same CPU.
+#[cfg(any(ktest, console_enabled))]
 #[inline]
-pub unsafe fn lockup_timed_end() {
+unsafe fn lockup_timed_end() {
+    if !LOCKUP_CRITICAL_SECTION_ENABLED {
+        return;
+    }
+
     // SAFETY: `arch_curr_cpu_num()` is always `< SMP_MAX_CPUS`.
     let state = unsafe { LockupDetectorState::get_unchecked(arch_curr_cpu_num()) };
     call_if_outer_and_leave(state, |state| {
@@ -1032,7 +1051,7 @@ mod console {
         unsafe {
             t.set_cpu_affinity(cpu_num_to_mask(cpu));
             t.resume();
-            let _ = t.join(InstantMono(ZX_TIME_INFINITE));
+            t.join(InstantMono(ZX_TIME_INFINITE)).expect("failed to join lockup-test thread");
         }
     }
 
@@ -1057,18 +1076,20 @@ mod console {
     /// Trigger a temporary lockup of `cpu` by remaining in a critical section for `duration`.
     fn lockup_trigger_critical_section(cpu: cpu_num_t, duration: zx_duration_boot_t) {
         extern "C" fn cs_thread(arg: *mut c_void) -> c_int {
-            // SAFETY: `arg` points to `duration` on `run_lockup_func`'s stack, and preemption is
-            // disabled by `_preempt_disable` for the duration of the timed critical section.
-            unsafe {
-                let duration: zx_duration_boot_t = *(arg as *const zx_duration_boot_t);
-                let _preempt_disable = AutoPreemptDisabler::new();
-                lockup_timed_begin(c"trigger-tool");
-                let deadline: zx_instant_boot_t = current_boot_time().0.saturating_add(duration);
-                while current_boot_time().0 < deadline {
-                    libarch::r#yield();
-                }
-                lockup_timed_end();
+            // SAFETY: `arg` points to `duration` on `run_lockup_func`'s stack, which remains valid
+            // until the thread is joined.
+            let duration: zx_duration_boot_t = unsafe { *(arg as *const zx_duration_boot_t) };
+            let _preempt_disable = AutoPreemptDisabler::new();
+            // SAFETY: Preemption is disabled by `_preempt_disable` and remains disabled until
+            // `lockup_timed_end` below.
+            unsafe { lockup_timed_begin(c"trigger-tool") };
+            let deadline: zx_instant_boot_t = current_boot_time().0.saturating_add(duration);
+            while current_boot_time().0 < deadline {
+                libarch::r#yield();
             }
+            // SAFETY: Preemption is disabled by `_preempt_disable`; balances `lockup_timed_begin`
+            // above.
+            unsafe { lockup_timed_end() };
             0
         }
         run_lockup_func(cpu, duration, cs_thread);
@@ -1155,8 +1176,8 @@ mod console {
 ///
 /// Interrupts must be disabled, so that the values are not changed by an interrupt handler.
 #[cfg(ktest)]
-pub(crate) fn current_critical_section_depth_and_name() -> (u32, *const core::ffi::c_char) {
-    debug_assert!(crate::arch_rs::ints_disabled());
+pub fn current_critical_section_depth_and_name() -> (u32, *const core::ffi::c_char) {
+    assert!(crate::arch_rs::ints_disabled());
     let cs_state = &LockupDetectorState::get(arch_curr_cpu_num()).critical_section;
     (cs_state.depth.load(Ordering::Relaxed), cs_state.name.load(Ordering::Relaxed).cast_const())
 }

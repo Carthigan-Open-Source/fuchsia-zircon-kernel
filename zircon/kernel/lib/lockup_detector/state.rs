@@ -7,7 +7,6 @@
 //! Per-CPU state for the lockup detector.
 
 use core::ffi::c_char;
-use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32};
 
@@ -18,8 +17,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_num_t};
 use crate::platform_rs::timer::zx_sec;
 
 /// Per-CPU lockup detector state used for detecting the "heartbeat" condition.
-#[repr(C)]
-pub struct HeartbeatState {
+pub(super) struct HeartbeatState {
     /// A flag used to indicate that this CPU is participating in the heartbeat
     /// mechanism.  IOW - it is periodically recording that it is still running in
     /// the `last_heartbeat` field, and after doing so it is checking on its peer
@@ -28,19 +26,19 @@ pub struct HeartbeatState {
     /// TODO(johngro): Should we merge this field with `last_heartbeat`?  Seems
     /// like we should be able to use a sentinel value, such as 0, or
     /// `ZX_TIME_INFINITE` to indicate that the mechanism is disabled.
-    pub active: AtomicBool,
+    pub(super) active: AtomicBool,
 
     /// The last time at which this CPU checked in.
-    pub last_heartbeat: AtomicI64,
+    pub(super) last_heartbeat: AtomicI64,
 
     /// The largest gap between `last_heartbeat` and now ever observed by a checker.
     /// Note that writes to the field are "protected" by the exclusive role of
     /// "checker".
-    pub max_gap: AtomicI64,
+    pub(super) max_gap: AtomicI64,
 
     /// limiter for the rate at which heartbeat failures are reported.  "Protected"
     /// by the exclusive role of "checker".
-    pub alert_limiter: EventLimiter<{ zx_sec(1) }>,
+    pub(super) alert_limiter: EventLimiter<{ zx_sec(1) }>,
 }
 
 impl HeartbeatState {
@@ -57,8 +55,7 @@ impl HeartbeatState {
 
 /// Per-CPU lockup detector state used for detecting the "critical section"
 /// condition.
-#[repr(C)]
-pub struct CriticalSectionState {
+pub(super) struct CriticalSectionState {
     /// Critical sections may be nested, so `lockup_timed_begin` and
     /// `lockup_timed_end` (called as code enters and exits critical sections) must
     /// keep track of the depth.  This variable is only ever accessed by the code
@@ -70,12 +67,12 @@ pub struct CriticalSectionState {
     /// compiler reordering does not lead to problem.
     ///
     /// Accessed only by this CPU.
-    pub depth: AtomicU32,
+    pub(super) depth: AtomicU32,
 
     /// The name of the active critical section, if any.  May be null.
     ///
     /// Accessed by both this CPU and observers.
-    pub name: AtomicPtr<c_char>,
+    pub(super) name: AtomicPtr<c_char>,
 
     /// The worst case CS time ever observed by the critical section thread as it
     /// exits the critical section. This variable is written only by the CPU
@@ -86,7 +83,7 @@ pub struct CriticalSectionState {
     /// as a result of a new worst case value.
     ///
     /// Accessed by both this CPU and observers.
-    pub worst_case_ticks: AtomicI64,
+    pub(super) worst_case_ticks: AtomicI64,
 
     /// The time (tick count) at which the CPU entered the critical section.
     ///
@@ -94,13 +91,13 @@ pub struct CriticalSectionState {
     /// by critical section threads and observed by observers.
     ///
     /// Accessed by both this CPU and observers.
-    pub begin_ticks: AtomicI64,
+    pub(super) begin_ticks: AtomicI64,
 
     /// State variable used to de-dupe the critical section lockup events for the
     /// purposes of updating kcounters.
     ///
     /// Accessed only by observers.
-    pub last_counted_begin_ticks: AtomicI64,
+    pub(super) last_counted_begin_ticks: AtomicI64,
 
     /// The largest worst case value ever _reported_ by a heartbeat checker.
     /// This variable is only ever used by the current checker, and the
@@ -108,20 +105,20 @@ pub struct CriticalSectionState {
     /// ensure that it is coherent on architectures with weak memory ordering.
     ///
     /// Accessed only by observers.
-    pub reported_worst_case_ticks: AtomicI64,
+    pub(super) reported_worst_case_ticks: AtomicI64,
 
     /// The alert limiter used to rate limit warnings printed for ongoing
     /// critical section times (eg; CPUs which enter critical sections, but don't
     /// exit them for so long that a heartbeat checker notices them)
     ///
     /// Accessed only by observers.
-    pub ongoing_call_alert_limiter: EventLimiter<{ zx_sec(1) }>,
+    pub(super) ongoing_call_alert_limiter: EventLimiter<{ zx_sec(1) }>,
 
     /// The alert limiter used to rate limit warnings printed when the heartbeat
     /// monitor notices new, unreported, worst case values.
     ///
     /// Accessed only by observers.
-    pub worst_case_alert_limiter: EventLimiter<{ zx_sec(1) }>,
+    pub(super) worst_case_alert_limiter: EventLimiter<{ zx_sec(1) }>,
 }
 
 impl CriticalSectionState {
@@ -142,7 +139,7 @@ impl CriticalSectionState {
 
 /// Per CPU state for lockup detector.
 #[repr(C)]
-pub struct LockupDetectorState {
+pub(super) struct LockupDetectorState {
     /// ZST to force alignment to target arch cache lines.
     _align: CpuAlignMarker,
 
@@ -159,7 +156,7 @@ pub struct LockupDetectorState {
     /// try-locked during the check.  If spinlocks had a trylock operation which
     /// was compatible with clang static analysis, we could make use of it here
     /// along with static annotations to catch mistakes.
-    pub current_checker_id: AtomicU32,
+    pub(super) current_checker_id: AtomicU32,
 
     /////////////////////////////////////////////////////////////////////////////
     //
@@ -167,7 +164,7 @@ pub struct LockupDetectorState {
     //
     /////////////////////////////////////////////////////////////////////////////
     /// See [`HeartbeatState`].
-    pub heartbeat: HeartbeatState,
+    pub(super) heartbeat: HeartbeatState,
 
     /////////////////////////////////////////////////////////////////////////////
     //
@@ -176,7 +173,7 @@ pub struct LockupDetectorState {
     //
     /////////////////////////////////////////////////////////////////////////////
     /// See [`CriticalSectionState`].
-    pub critical_section: CriticalSectionState,
+    pub(super) critical_section: CriticalSectionState,
 }
 
 impl LockupDetectorState {
@@ -193,7 +190,7 @@ impl LockupDetectorState {
 
     /// Returns the state of the CPU numbered `cpu`.
     #[inline]
-    pub fn get(cpu: cpu_num_t) -> &'static Self {
+    pub(super) fn get(cpu: cpu_num_t) -> &'static Self {
         &LOCKUP_DETECTOR_PER_CPU_STATE[cpu as usize]
     }
 
@@ -213,33 +210,10 @@ impl LockupDetectorState {
 }
 
 // `LockupDetectorState` is `#[repr(C)]` and cache-line aligned so that each CPU's state occupies
-// its own cache lines; pin the resulting layout.
+// its own cache lines; pin the resulting size and alignment.
 zr::static_assert!(size_of::<LockupDetectorState>() == 2 * MAX_CACHE_LINE);
 zr::static_assert!(align_of::<LockupDetectorState>() == MAX_CACHE_LINE);
-zr::static_assert!(offset_of!(LockupDetectorState, current_checker_id) == 0);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat) == 8);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.active) == 8);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.last_heartbeat) == 16);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.max_gap) == 24);
-zr::static_assert!(offset_of!(LockupDetectorState, heartbeat.alert_limiter) == 32);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section) == 40);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.depth) == 40);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.name) == 48);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.worst_case_ticks) == 56);
-zr::static_assert!(offset_of!(LockupDetectorState, critical_section.begin_ticks) == 64);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.last_counted_begin_ticks) == 72
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.reported_worst_case_ticks) == 80
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.ongoing_call_alert_limiter) == 88
-);
-zr::static_assert!(
-    offset_of!(LockupDetectorState, critical_section.worst_case_alert_limiter) == 96
-);
 
 /// The lockup detector state of every CPU, indexed by CPU number.
-pub static LOCKUP_DETECTOR_PER_CPU_STATE: [LockupDetectorState; SMP_MAX_CPUS] =
+static LOCKUP_DETECTOR_PER_CPU_STATE: [LockupDetectorState; SMP_MAX_CPUS] =
     [const { LockupDetectorState::new() }; SMP_MAX_CPUS];

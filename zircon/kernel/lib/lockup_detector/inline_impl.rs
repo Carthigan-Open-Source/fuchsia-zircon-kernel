@@ -10,6 +10,7 @@ use core::ffi::{CStr, c_char};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{Ordering, compiler_fence};
 
+use super::LOCKUP_CRITICAL_SECTION_ENABLED;
 use super::state::LockupDetectorState;
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::types::cpu_num_t;
@@ -48,18 +49,18 @@ pub(super) fn enter(state: &LockupDetectorState) -> bool {
     //
     //   1. We have stored depth=1, but not yet stored begin_ticks.
     //   2. An interrupt fires and the handler calls `enter`.
-    //   3. The handler see that depth is 1 so it does nothing.
+    //   3. The handler sees that depth is 1 so it does nothing.
     //   4. The CPU enters an infinite loop.
-    //   5. CriticalSectionLockupChecker sees that begin_time has not be set so it assumes the CPU
-    //      is not in a section.
+    //   5. CriticalSectionLockupChecker sees that begin_ticks has not been set so it assumes the
+    //      CPU is not in a section.
     //
     // If interrupts are enabled at the time of the infinite loop in step 4, the system may never
     // detect the problem.  If instead of an infinite loop we just spend a lot of time in the
-    // interrupt handler, we may never know it because the begin_time would only get set by the
+    // interrupt handler, we may never know it because the begin_ticks would only get set by the
     // outer critical section *after* returning from the handler.
     //
     // One way to close the gap would be to use begin_ticks rather than depth to determine if we're
-    // already critical section.  Instead of storing begin_ticks when depth=1, we would store
+    // already in a critical section.  Instead of storing begin_ticks when depth=1, we would store
     // begin_ticks only if it's currently unset (i.e. use an atomic compare and exchange with an
     // expected value of 0).  However, this would increase the cost of critical section
     // instrumentation.  Because the gap is small and we have heartbeats we have chosen to live
@@ -99,8 +100,10 @@ pub(super) fn call_if_outer_and_leave<F: FnOnce(&LockupDetectorState)>(
 ///
 /// # Safety
 ///
-/// Preemption or interrupts must be disabled on the calling CPU, and the call must be balanced by
-/// a later call to [`lockup_end`] on the same CPU.
+/// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
+///   matching [`lockup_end`] call on the same CPU.
+/// - Any interrupt handler on the same CPU that enters a critical section while preemption is
+///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
 pub unsafe fn lockup_begin(name: &'static CStr) {
     // SAFETY: `name` is a NUL-terminated C string with static lifetime, and the caller upholds
@@ -113,9 +116,11 @@ pub unsafe fn lockup_begin(name: &'static CStr) {
 ///
 /// # Safety
 ///
-/// `name` must point to a NUL-terminated C string with static lifetime. Preemption or interrupts
-/// must be disabled on the calling CPU, and the call must be balanced by a later call to
-/// [`lockup_end`] on the same CPU.
+/// - `name` must point to a NUL-terminated C string with static lifetime.
+/// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
+///   matching [`lockup_end`] call on the same CPU.
+/// - Any interrupt handler on the same CPU that enters a critical section while preemption is
+///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
 pub unsafe fn lockup_begin_raw(name: NonNull<c_char>) {
     // SAFETY: `curr_cpu_num()` is the calling CPU's valid index below `SMP_MAX_CPUS`, and the
@@ -127,11 +132,18 @@ pub unsafe fn lockup_begin_raw(name: NonNull<c_char>) {
 ///
 /// # Safety
 ///
-/// `cpu` must equal `curr_cpu_num()` (`< SMP_MAX_CPUS`), `name` must point to a NUL-terminated C
-/// string with static lifetime, preemption or interrupts must be disabled on the calling CPU, and
-/// the call must be balanced by a later call to [`lockup_end`] on the same CPU.
+/// - `cpu` must equal `curr_cpu_num()` (`< SMP_MAX_CPUS`).
+/// - `name` must point to a NUL-terminated C string with static lifetime.
+/// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
+///   matching [`lockup_end`] call on the same CPU.
+/// - Any interrupt handler on the same CPU that enters a critical section while preemption is
+///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
 pub unsafe fn lockup_begin_raw_on_cpu(cpu: cpu_num_t, name: NonNull<c_char>) {
+    if !LOCKUP_CRITICAL_SECTION_ENABLED {
+        return;
+    }
+
     // SAFETY: The caller guarantees `cpu == curr_cpu_num()`, which is `< SMP_MAX_CPUS`.
     let state = unsafe { LockupDetectorState::get_unchecked(cpu) };
     let outermost = enter(state);
@@ -153,6 +165,10 @@ pub unsafe fn lockup_begin_raw_on_cpu(cpu: cpu_num_t, name: NonNull<c_char>) {
 /// earlier call to [`lockup_begin`] on the same CPU.
 #[inline]
 pub unsafe fn lockup_end() {
+    if !LOCKUP_CRITICAL_SECTION_ENABLED {
+        return;
+    }
+
     // SAFETY: `curr_cpu_num()` is always `< SMP_MAX_CPUS`.
     let state = unsafe { LockupDetectorState::get_unchecked(curr_cpu_num()) };
     call_if_outer_and_leave(state, |state| {
