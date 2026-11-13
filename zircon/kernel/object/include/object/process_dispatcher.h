@@ -24,7 +24,6 @@
 #include <object/exceptionate.h>
 #include <object/handle.h>
 #include <object/handle_table.h>
-#include <object/job_policy.h>
 #include <object/shareable_process_state.h>
 #include <object/thread_dispatcher.h>
 #include <vm/attribution.h>
@@ -45,19 +44,6 @@ zx_status_t cpp_process_dispatcher_alloc(
     ShareableProcessState* shareable_state, JobDispatcher* job, const char* name_ptr,
     size_t name_len, uint32_t flags,
     ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_handle);
-
-// Shims for the fields that are still C++ members of ProcessDispatcher (see the class comment).
-zx_status_t cpp_process_dispatcher_enforce_basic_policy(ProcessDispatcher* process,
-                                                        uint32_t policy);
-void cpp_process_dispatcher_get_timer_slack_policy(const ProcessDispatcher* process,
-                                                   TimerSlack* out_slack);
-uintptr_t cpp_process_dispatcher_get_debug_addr(const ProcessDispatcher* process);
-zx_status_t cpp_process_dispatcher_set_debug_addr(ProcessDispatcher* process, uintptr_t addr);
-uintptr_t cpp_process_dispatcher_get_dyn_break_on_load(const ProcessDispatcher* process);
-zx_status_t cpp_process_dispatcher_set_dyn_break_on_load(ProcessDispatcher* process,
-                                                         uintptr_t break_on_load);
-Exceptionate* cpp_process_dispatcher_exceptionate(ProcessDispatcher* process);
-Exceptionate* cpp_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 
 // Rust FFI prototypes:
 void rust_process_dispatcher_state_init(void* state, const ProcessDispatcher* disp,
@@ -81,6 +67,7 @@ JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
 void rust_process_dispatcher_kill(ProcessDispatcher* process, int64_t retcode);
 void rust_process_dispatcher_get_task_runtime_stats(
     const ProcessDispatcher* process, ffi::Uninitialized<TaskRuntimeStats>* out_stats);
+Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 void rust_process_dispatcher_get_attributed_memory(
     const ProcessDispatcher* process, ffi::Uninitialized<vm::AttributionCounts>* out_counts);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
@@ -95,11 +82,9 @@ struct ProcessDispatcherRawJobListTag {};
 struct ProcessDispatcherJobListTag {};
 }  // namespace internal
 
-// C++ shell of the process dispatcher. The state machine, thread list, address spaces, vDSO code
-// address cache, name, handle creation and lifecycle operations live in the Rust ProcessDispatcher
-// (object/process_dispatcher.rs), and the methods below forward to it for the C++ callers that
-// remain. The job policy, the exceptionates and the debugger properties are still C++ members and
-// methods of this class.
+// C++ shell of the process dispatcher. The process state and the methods operating on it live in
+// the Rust ProcessDispatcher (object/process_dispatcher.rs); the methods below forward to it for
+// the C++ callers that remain.
 class ProcessDispatcher final
     : public Dispatcher,
       public fbl::ContainableBaseClasses<
@@ -199,8 +184,7 @@ class ProcessDispatcher final
   }
   zx_info_task_runtime_t GetRuntimeStats() const { return GetTaskRuntimeStats(); }
 
-  Exceptionate* exceptionate() { return &exceptionate_; }
-  Exceptionate* debug_exceptionate() { return &debug_exceptionate_; }
+  Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 
   // This can be slow and inaccurate and should only be called from diagnostics code.
   vm::AttributionCounts GetAttributedMemory() const {
@@ -214,39 +198,6 @@ class ProcessDispatcher final
   static fbl::RefPtr<ProcessDispatcher> LookupProcessById(zx_koid_t koid) {
     return fbl::ImportFromRawPtr(rust_process_dispatcher_lookup_process_by_id(koid));
   }
-
-  uintptr_t get_debug_addr() const;
-  zx_status_t set_debug_addr(uintptr_t addr);
-
-  uintptr_t get_dyn_break_on_load() const;
-  zx_status_t set_dyn_break_on_load(uintptr_t break_on_load);
-
-  // Checks |condition| and enforces the parent job's policy.
-  //
-  // Depending on the parent job's policy, this method may signal an exception
-  // on the calling thread or signal that the current process should be
-  // killed.
-  //
-  // Must be called by syscalls before performing an action represented by an
-  // ZX_POL_xxxxx condition. If the return value is ZX_OK the action can
-  // proceed; otherwise, the process is not allowed to perform the action,
-  // and the status value should be returned to the usermode caller.
-  //
-  // E.g., in sys_channel_create:
-  //
-  //     auto up = ProcessDispatcher::GetCurrent();
-  //     zx_status_t res = up->EnforceBasicPolicy(ZX_POL_NEW_CHANNEL);
-  //     if (res != ZX_OK) {
-  //         // Channel creation denied by the calling process's
-  //         // parent job's policy.
-  //         return res;
-  //     }
-  //     // Ok to create a channel.
-  __WARN_UNUSED_RESULT
-  zx_status_t EnforceBasicPolicy(uint32_t condition);
-
-  // Returns this job's timer slack policy.
-  TimerSlack GetTimerSlackPolicy() const;
 
   // Returns the "restricted" address space for a process, or nullptr if it does not have a
   // restricted address space.
@@ -284,32 +235,11 @@ class ProcessDispatcher final
     return rust_process_dispatcher_shareable_state(this);
   }
 
-  // Stores the Rust ProcessDispatcherState instance. It holds the shareable state and job
-  // references, the critical-to-job binding, the thread list, the address spaces, the state
-  // machine, the return code, the vDSO code address cache, the start time, the accumulated runtime
-  // stats, the name, and the dispatcher lock. It is declared first so that its offset within the
-  // object does not depend on the C++ members below, which migrate into it as the methods that use
-  // them move to Rust.
+  // Stores the Rust ProcessDispatcherState instance, which holds every process field: the
+  // shareable state and job references, policy, thread list, address spaces, state machine,
+  // vDSO code address cache, exceptionates, debug properties, runtime stats, name, and the
+  // dispatcher lock.
   OpaqueStorage<kProcessDispatcherStateSize, kProcessDispatcherStateAlign> opaque_storage_;
-
-  // Policy set by the Job during Create().
-  //
-  // It is critical that this field is immutable as it will be accessed without synchronization.
-  const JobPolicy policy_;
-
-  Exceptionate exceptionate_;
-  Exceptionate debug_exceptionate_;
-
-  // This is the value of _dl_debug_addr from ld.so.
-  // See third_party/ulib/musl/ldso/dynlink.c.
-  uintptr_t debug_addr_ TA_GUARDED(get_lock()) = 0;
-
-  // Whether the dynamic loader should issue a debug trap when loading a shared library,
-  // either initially or when running (e.g. dlopen).
-  //
-  // See docs/reference/syscalls/object_get_property.md
-  // See third_party/ulib/musl/ldso/dynlink.c.
-  uintptr_t dyn_break_on_load_ TA_GUARDED(get_lock()) = 0;
 };
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_PROCESS_DISPATCHER_H_

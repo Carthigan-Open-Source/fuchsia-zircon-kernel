@@ -10,7 +10,6 @@ use super::handle_table::HandleTable;
 use super::job_dispatcher::JobDispatcher;
 use super::process_dispatcher::{ProcessDispatcher, ProcessDispatcherState, ShareableProcessState};
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
-use crate::kernel::deadline::TimerSlack;
 use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::vm::attribution::AttributionCounts;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
@@ -128,86 +127,6 @@ unsafe extern "C" {
     pub(super) fn cpp_shareable_process_state_aspace(
         state: *const ShareableProcessState,
     ) -> *const VmAspace;
-
-    // The shims below reach the fields that are still C++ members of ProcessDispatcher: the job
-    // policy, the exceptionates and the debugger properties. They go away once those fields move
-    // into the Rust ProcessDispatcherState.
-
-    /// Enforces basic policy for the given process.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_enforce_basic_policy(
-        process: *mut ProcessDispatcher,
-        policy: u32,
-    ) -> zx_status_t;
-
-    /// Returns the timer slack policy of the given process.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    /// `out_slack` must point to writable memory.
-    pub(super) fn cpp_process_dispatcher_get_timer_slack_policy(
-        process: *const ProcessDispatcher,
-        out_slack: *mut TimerSlack,
-    );
-
-    /// Returns the debug address of `process`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_get_debug_addr(process: *const ProcessDispatcher)
-    -> usize;
-
-    /// Sets the debug address of `process`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_set_debug_addr(
-        process: *mut ProcessDispatcher,
-        addr: usize,
-    ) -> zx_status_t;
-
-    /// Returns the dynamic break-on-load address of `process`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_get_dyn_break_on_load(
-        process: *const ProcessDispatcher,
-    ) -> usize;
-
-    /// Sets the dynamic break-on-load address of `process`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_set_dyn_break_on_load(
-        process: *mut ProcessDispatcher,
-        break_on_load: usize,
-    ) -> zx_status_t;
-
-    /// Returns a pointer to the process's normal `Exceptionate`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_exceptionate(
-        process: *mut ProcessDispatcher,
-    ) -> *mut Exceptionate;
-
-    /// Returns a pointer to the process's debug `Exceptionate`.
-    ///
-    /// # Safety
-    ///
-    /// `process` must point to a valid `ProcessDispatcher`.
-    pub(super) fn cpp_process_dispatcher_debug_exceptionate(
-        process: *mut ProcessDispatcher,
-    ) -> *mut Exceptionate;
 }
 
 // Exported FFI functions for C++ callers:
@@ -355,6 +274,14 @@ pub unsafe extern "C" fn rust_process_dispatcher_get_task_runtime_stats(
     let stats = process.get_task_runtime_stats();
     // SAFETY: The caller guarantees `out_stats` points to valid memory.
     unsafe { (*out_stats).write(stats) };
+}
+
+/// Returns the process's debug `Exceptionate`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_process_dispatcher_debug_exceptionate(
+    process: &ProcessDispatcher,
+) -> &Exceptionate {
+    process.debug_exceptionate()
 }
 
 /// Writes the memory attributed to the process into `out_counts`.
