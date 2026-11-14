@@ -8,12 +8,14 @@ use super::arch_vm_aspace::{
     ARCH_MMU_FLAG_CACHE_MASK, ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags,
     ArchMmuFlags, ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
 };
-use super::attribution::FractionalBytes;
+use super::attribution::{AttributionCounts, FractionalBytes};
 use super::fault::flag as pf_flag;
 use super::name::name_to_c_buf;
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
-use super::vm_address_region::{VmAddressRegion, VmAddressRegionOrMapping, flag as vmar_flag};
+use super::vm_address_region::{
+    VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, VmEnumerator, flag as vmar_flag,
+};
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
 use super::vm_object_paged::VmObjectPaged;
@@ -1404,17 +1406,12 @@ impl VmAspace {
 
     /// Counts memory usage under the VmAspace.
     pub fn get_memory_usage(&self) -> Result<VmUsage, Status> {
-        let mut usage = VmUsage::default();
-        // SAFETY: `self.as_ffi_ptr()` points to a live `VmAspace`, and `usage` is
-        // layout-compatible with `VmAspace::vm_usage_t` and valid for writing.
-        let status = unsafe {
-            bindings::cpp_vm_aspace_get_memory_usage(
-                self.as_ffi_ptr(),
-                core::ptr::from_mut(&mut usage).cast(),
-            )
-        };
-        Status::ok(status)?;
-        Ok(usage)
+        let mut vc = VmCounter::default();
+        let root_vmar = self.root_vmar().ok_or(Status::INTERNAL)?;
+        if root_vmar.enumerate_children(&mut vc).is_err() {
+            return Err(Status::INTERNAL);
+        }
+        Ok(vc.usage)
     }
 
     /// Returns whether this address space is currently set to be a high memory priority.
@@ -1455,6 +1452,56 @@ impl VmAspace {
     /// Finds the memory mapping for `vaddr` in this address space.
     pub fn find_mapping(&self, vaddr: usize) -> Option<RefPtr<VmMapping>> {
         VmAddressRegionOrMapping::into_vm_mapping(self.find_region(vaddr)?)
+    }
+}
+
+/// Counts memory usage under a VmAspace.
+#[derive(Default)]
+struct VmCounter {
+    usage: VmUsage,
+}
+
+impl VmEnumerator for VmCounter {
+    fn on_vm_mapping(
+        &mut self,
+        map: &VmMapping,
+        _vmar: &VmAddressRegion,
+        _depth: u32,
+        mut guard: Pin<&mut VmAspaceGuard<'_>>,
+    ) -> Status {
+        let map_size = map.size();
+        let object_offset = map.object_offset();
+        let vmo: RefPtr<VmObject> =
+            map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+
+        let usage = &mut self.usage;
+        guard.as_mut().call_unlocked(|| {
+            usage.mapped_bytes += map_size;
+
+            let counts: AttributionCounts =
+                vmo.get_attributed_memory_in_range(object_offset, map_size as u64);
+            let share_count = vmo.share_count();
+            // Portions of the VMO itself may have sharing via copy-on-write and so, regardless of
+            // how many aspaces it is mapped into (represented by share_count), it may have a mix of
+            // reported private and non private bytes. At this point we can only perform
+            // approximations as we only have an aggregate VMO aspace sharing factor, and aggregate
+            // counts, with no ability to precisely know what portions of the private and shared
+            // vmo bytes are actually part of what level of aspace sharing.
+            // The approximation chosen here is to consider any shared bytes as shared, even if
+            // this specific VMO does not have other mappings, and to assume that if the VMO has
+            // multiple mappings that any private VMO bytes are actually shared.
+            if share_count == 1 {
+                usage.private_bytes += counts.private_uncompressed_bytes;
+                usage.shared_bytes += counts.uncompressed_bytes - counts.private_uncompressed_bytes;
+                usage.scaled_shared_bytes += (counts.scaled_uncompressed_bytes
+                    - counts.private_uncompressed_bytes as u64)
+                    / share_count as u64;
+            } else {
+                usage.shared_bytes += counts.uncompressed_bytes;
+                usage.scaled_shared_bytes += counts.scaled_uncompressed_bytes / share_count as u64;
+            }
+        });
+        Status::NEXT
     }
 }
 

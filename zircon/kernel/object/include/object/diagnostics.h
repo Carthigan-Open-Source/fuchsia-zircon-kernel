@@ -15,8 +15,6 @@ void cpp_dump_orphaned_slices(char format_unit);
 void cpp_dump_orphaned_mapped_vmos(char format_unit);
 void cpp_dump_process_vm_objects(zx_koid_t id, char format_unit);
 void cpp_dump_vm_object_cow_tree(zx_koid_t id);
-void cpp_dump_process_address_space(zx_koid_t id);
-void cpp_dump_process_memory_usage(const char* prefix, size_t min_bytes);
 }  // extern "C"
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DIAGNOSTICS_H_

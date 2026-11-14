@@ -186,9 +186,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
     vm::FractionalBytes scaled_shared_bytes{0};
   };
 
-  // Counts memory usage under the VmAspace.
-  zx_status_t GetMemoryUsage(vm_usage_t* usage);
-
   // Generates a soft fault against this aspace. This is similar to a PageFault except:
   //  * This aspace may not currently be active and this does not have to be called from the
   //    hardware exception handler.

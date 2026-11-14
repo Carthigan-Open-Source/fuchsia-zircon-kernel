@@ -25,28 +25,6 @@ namespace {
 
 using pretty::FormattedBytes;
 
-// Machinery to walk over a job tree and run a callback on each process.
-template <typename ProcessCallbackType>
-class ProcessWalker final : public JobEnumerator {
- public:
-  ProcessWalker(ProcessCallbackType cb) : cb_(cb) {}
-  ProcessWalker(const ProcessWalker&) = delete;
-  ProcessWalker(ProcessWalker&& other) : cb_(other.cb_) {}
-
- private:
-  bool OnProcess(ProcessDispatcher* process) final {
-    cb_(process);
-    return true;
-  }
-
-  const ProcessCallbackType cb_;
-};
-
-template <typename ProcessCallbackType>
-ProcessWalker<ProcessCallbackType> MakeProcessWalker(ProcessCallbackType cb) {
-  return ProcessWalker<ProcessCallbackType>(cb);
-}
-
 // Returns a string representation of VMO-related rights.
 constexpr size_t kRightsStrLen = 8;
 const char* VmoRightsToString(uint32_t rights, char str[kRightsStrLen]) {
@@ -434,92 +412,6 @@ void DumpVmObjectCowTree(zx_koid_t id) {
   });
 }
 
-// Counts memory usage under a VmAspace.
-class VmCounter final : public VmEnumerator {
- public:
-  zx_status_t OnVmMapping(VmMapping* map, VmAddressRegion* vmar, uint depth,
-                          Guard<CriticalMutex>& guard) TA_REQ(map->lock())
-      TA_REQ(vmar->lock()) override {
-    const size_t map_size = map->size();
-    const uint64_t object_offset = map->object_offset();
-    fbl::RefPtr<VmObject> vmo = map->vmo_locked();
-
-    guard.CallUnlocked([this, &vmo, map_size, object_offset]() {
-      usage.mapped_bytes += map_size;
-
-      const VmObject::AttributionCounts counts =
-          vmo->GetAttributedMemoryInRange(object_offset, map_size);
-      const uint32_t share_count = vmo->share_count();
-      // Portions of the VMO itself may have sharing via copy-on-write and so, regardless of how
-      // many aspaces it is mapped into (represented by share_count), it may have a mix of reported
-      // private and non private bytes. At this point we can only perform approximations as we only
-      // have an aggregate VMO aspace sharing factor, and aggregate counts, with no ability to
-      // precisely know what portions of the private and shared vmo bytes are actually part of what
-      // level of aspace sharing.
-      // The approximation chosen here is to consider any shared bytes as shared, even if this
-      // specific VMO does not have other mappings, and to assume that if the VMO has multiple
-      // mappings that any private VMO bytes are actually shared.
-      if (share_count == 1) {
-        usage.private_bytes += counts.private_uncompressed_bytes;
-        usage.shared_bytes += counts.uncompressed_bytes - counts.private_uncompressed_bytes;
-        usage.scaled_shared_bytes +=
-            (counts.scaled_uncompressed_bytes - counts.private_uncompressed_bytes) / share_count;
-      } else {
-        usage.shared_bytes += counts.uncompressed_bytes;
-        usage.scaled_shared_bytes += counts.scaled_uncompressed_bytes / share_count;
-      }
-    });
-    return ZX_ERR_NEXT;
-  }
-
-  VmAspace::vm_usage_t usage = {};
-};
-
-}  // namespace
-
-zx_status_t VmAspace::GetMemoryUsage(vm_usage_t* usage) {
-  VmCounter vc;
-  fbl::RefPtr<VmAddressRegion> root_vmar = RootVmar();
-  if (!root_vmar) {
-    return ZX_ERR_INTERNAL;
-  }
-  if (root_vmar->EnumerateChildren(&vc) != ZX_OK) {
-    *usage = {};
-    return ZX_ERR_INTERNAL;
-  }
-  *usage = vc.usage;
-  return ZX_OK;
-}
-
-namespace {
-
-void DumpProcessAddressSpace(zx_koid_t id) {
-  auto pd = ProcessDispatcher::LookupProcessById(id);
-  if (!pd) {
-    printf("process %" PRIu64 " not found!\n", id);
-    return;
-  }
-
-  pd->DumpAspace(true);
-}
-
-// Prints (with the supplied prefix) the number of mapped, committed bytes for
-// each process in the system whose committed memory > |min_bytes|. Does not
-// take sharing into account, and does not count unmapped VMOs.
-void DumpProcessMemoryUsage(const char* prefix, size_t min_bytes) {
-  auto walker = MakeProcessWalker([&](ProcessDispatcher* process) {
-    VmObject::AttributionCounts counts = process->GetAttributedMemory();
-    if (counts.uncompressed_bytes >= min_bytes) {
-      char pname[ZX_MAX_NAME_LEN];
-      [[maybe_unused]] zx_status_t status = process->get_name(pname);
-      DEBUG_ASSERT(status == ZX_OK);
-      printf("%sproc %5" PRIu64 " %4zuM '%s'\n", prefix, process->get_koid(),
-             counts.uncompressed_bytes / MB, pname);
-    }
-  });
-  GetRootJobDispatcher()->EnumerateChildrenRecursive(&walker);
-}
-
 }  // namespace
 
 extern "C" {
@@ -546,13 +438,5 @@ FFI_ALWAYS_INLINE void cpp_dump_process_vm_objects(zx_koid_t id, char format_uni
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_vm_object_cow_tree(zx_koid_t id) { DumpVmObjectCowTree(id); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_process_address_space(zx_koid_t id) { DumpProcessAddressSpace(id); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_process_memory_usage(const char* prefix, size_t min_bytes) {
-  DumpProcessMemoryUsage(prefix, min_bytes);
-}
 
 }  // extern "C"

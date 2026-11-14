@@ -1584,6 +1584,20 @@ impl ProcessDispatcher {
         counts
     }
 
+    /// Dumps this process's shareable address space and, if present, its restricted address
+    /// space to the console.
+    pub fn dump_aspace(&self, _verbose: bool) {
+        // TODO(https://fxbug.dev/585647545): C++ `ProcessDispatcher::DumpAspace` historically
+        // ignored `_verbose` and always passed `true`. Determine whether `_verbose` should be
+        // forwarded or removed.
+        // SAFETY: `create` and `create_shared` never publish a `ProcessDispatcher` unless
+        // `shareable_state.initialize(...)` returned `true`.
+        unsafe { self.shareable_state().aspace() }.dump(true);
+        if let Some(restricted_aspace) = self.restricted_aspace() {
+            restricted_aspace.dump(true);
+        }
+    }
+
     /// Looks up a process given its koid.
     /// Returns `None` if not found.
     pub fn lookup_process_by_id(koid: zx_koid_t) -> Option<RefPtr<Self>> {

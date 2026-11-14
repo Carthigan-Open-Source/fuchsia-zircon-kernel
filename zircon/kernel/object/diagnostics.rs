@@ -47,8 +47,7 @@ use zx_types::{
 use super::channel_dispatcher::ChannelDispatcher;
 #[cfg(console_enabled)]
 use super::diagnostics_ffi::{
-    dump_all_vm_objects, dump_orphaned_mapped_vmos, dump_orphaned_slices,
-    dump_process_address_space, dump_process_memory_usage, dump_process_vm_objects,
+    dump_all_vm_objects, dump_orphaned_mapped_vmos, dump_orphaned_slices, dump_process_vm_objects,
     dump_vm_object_cow_tree,
 };
 #[cfg(console_enabled)]
@@ -1019,6 +1018,40 @@ fn kill_process(id: zx_koid_t) {
 }
 
 #[cfg(console_enabled)]
+fn dump_process_address_space(id: zx_koid_t) {
+    let pd = ProcessDispatcher::lookup_process_by_id(id);
+    let Some(pd) = pd else {
+        kprintln!("process {:u} not found!", id);
+        return;
+    };
+
+    pd.dump_aspace(true);
+}
+
+/// Prints (with the supplied prefix) the number of mapped, committed bytes for
+/// each process in the system whose committed memory > `min_bytes`. Does not
+/// take sharing into account, and does not count unmapped VMOs.
+#[cfg(console_enabled)]
+fn dump_process_memory_usage(prefix: &str, min_bytes: usize) {
+    let mut walker = make_process_walker(|process: &ProcessDispatcher| {
+        let counts: AttributionCounts = process.get_attributed_memory();
+        if counts.uncompressed_bytes >= min_bytes {
+            let mut pname = [0u8; ZX_MAX_NAME_LEN];
+            let status = process.get_name(&mut pname);
+            debug_assert!(status.is_ok());
+            kprintln!(
+                "{:s}proc {:5u} {:4u}M '{:s}'",
+                prefix,
+                process.get_koid(),
+                counts.uncompressed_bytes / MB,
+                c_name(&pname)
+            );
+        }
+    });
+    get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
+}
+
+#[cfg(console_enabled)]
 const MB: usize = 1024 * 1024;
 
 #[cfg(console_enabled)]
@@ -1125,7 +1158,7 @@ extern "C" fn hwd_thread(_arg: *mut c_void) -> i32 {
 extern "C" fn mwd_thread(_arg: *mut c_void) -> i32 {
     loop {
         let _ = thread::sleep_relative(DurationMono::from_seconds(1));
-        dump_process_memory_usage(c"MemoryHog! ", MWD_LIMIT_BYTES.load(Ordering::Relaxed));
+        dump_process_memory_usage("MemoryHog! ", MWD_LIMIT_BYTES.load(Ordering::Relaxed));
     }
 }
 

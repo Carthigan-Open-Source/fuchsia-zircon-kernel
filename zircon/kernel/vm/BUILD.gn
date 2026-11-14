@@ -457,7 +457,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "cpp_vm_aspace_drop_all_user_page_tables",
     "cpp_vm_aspace_dump_all_aspaces",
     "cpp_vm_aspace_free",
-    "cpp_vm_aspace_get_memory_usage",
     "cpp_vm_aspace_get_ref_counted",
     "cpp_vm_aspace_harvest_all_user_accessed_bits",
     "cpp_vm_aspace_kernel_aspace",

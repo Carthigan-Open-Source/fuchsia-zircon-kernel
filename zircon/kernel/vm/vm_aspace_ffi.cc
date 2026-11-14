@@ -44,11 +44,6 @@ FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace) { return aspace->Destroy(); }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace,
-                                                             VmAspace::vm_usage_t* usage) {
-  return aspace->GetMemoryUsage(usage);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_aspace_drop_all_user_page_tables() {
   VmAspace::DropAllUserPageTables();
 }

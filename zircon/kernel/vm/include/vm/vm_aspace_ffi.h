@@ -23,7 +23,6 @@ VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted, c
 VmAspace* cpp_vm_aspace_kernel_aspace();
 void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
-zx_status_t cpp_vm_aspace_get_memory_usage(VmAspace* aspace, VmAspace::vm_usage_t* usage);
 void cpp_vm_aspace_drop_all_user_page_tables();
 void cpp_vm_aspace_dump_all_aspaces(bool verbose);
 void cpp_vm_aspace_harvest_all_user_accessed_bits(

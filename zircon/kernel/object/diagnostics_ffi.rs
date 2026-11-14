@@ -6,7 +6,7 @@
 
 use super::diagnostics::ktrace_report_live_processes;
 #[cfg(console_enabled)]
-use core::ffi::{CStr, c_char};
+use core::ffi::c_char;
 #[cfg(console_enabled)]
 use zx_types::zx_koid_t;
 
@@ -23,8 +23,6 @@ unsafe extern "C" {
     fn cpp_dump_orphaned_mapped_vmos(format_unit: c_char);
     fn cpp_dump_process_vm_objects(id: zx_koid_t, format_unit: c_char);
     fn cpp_dump_vm_object_cow_tree(id: zx_koid_t);
-    fn cpp_dump_process_address_space(id: zx_koid_t);
-    fn cpp_dump_process_memory_usage(prefix: *const c_char, min_bytes: usize);
 }
 
 /// Dumps all (or hidden-only) VMOs in the system using `format_unit`.
@@ -60,19 +58,4 @@ pub(super) fn dump_process_vm_objects(id: zx_koid_t, format_unit: c_char) {
 pub(super) fn dump_vm_object_cow_tree(id: zx_koid_t) {
     // SAFETY: Takes only a scalar koid and synchronizes VMO/COW-tree access internally.
     unsafe { cpp_dump_vm_object_cow_tree(id) };
-}
-
-/// Dumps the address space of the process with koid `id`.
-#[cfg(console_enabled)]
-pub(super) fn dump_process_address_space(id: zx_koid_t) {
-    // SAFETY: Takes only a scalar koid and synchronizes process/aspace access internally.
-    unsafe { cpp_dump_process_address_space(id) };
-}
-
-/// Dumps processes whose uncompressed memory attribution is at least `min_bytes`.
-#[cfg(console_enabled)]
-pub(super) fn dump_process_memory_usage(prefix: &CStr, min_bytes: usize) {
-    // SAFETY: `prefix.as_ptr()` points to a valid, NUL-terminated C string for the duration of the
-    // call.
-    unsafe { cpp_dump_process_memory_usage(prefix.as_ptr(), min_bytes) };
 }

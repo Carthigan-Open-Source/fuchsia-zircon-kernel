@@ -156,13 +156,6 @@ class ProcessDispatcher final
     }
   }
 
-  void DumpAspace(bool verbose) {
-    shareable_state()->aspace()->Dump(true);
-    if (restricted_aspace()) {
-      restricted_aspace()->Dump(true);
-    }
-  }
-
   State state() const { return static_cast<State>(rust_process_dispatcher_state(this)); }
 
   fbl::RefPtr<JobDispatcher> job() const;
