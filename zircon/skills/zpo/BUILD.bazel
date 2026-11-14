@@ -28,6 +28,7 @@ _LIB_SRCS = [
     "src/profiles_file.rs",
     "src/report.rs",
     "src/roles.rs",
+    "src/runner.rs",
     "src/stats.rs",
     "src/tasks.rs",
     "src/topology.rs",
@@ -41,6 +42,7 @@ _LIB_SRCS = [
 
 _LIB_DEPS = [
     "//third_party/rust_crates/vendor:anyhow",
+    "//third_party/rust_crates/vendor:chrono",
     "//third_party/rust_crates/vendor:glob",
     "//third_party/rust_crates/vendor:indexmap",
     "//third_party/rust_crates/vendor:regex-lite",

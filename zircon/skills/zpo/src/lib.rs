@@ -21,6 +21,7 @@ pub mod proc;
 pub mod profiles_file;
 pub mod report;
 pub mod roles;
+pub mod runner;
 pub mod stats;
 pub mod tasks;
 pub mod topology;
