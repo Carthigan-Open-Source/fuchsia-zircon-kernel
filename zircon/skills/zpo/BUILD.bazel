@@ -23,6 +23,7 @@ _LIB_SRCS = [
     "src/device.rs",
     "src/extensions.rs",
     "src/lib.rs",
+    "src/llm.rs",
     "src/model.rs",
     "src/proc.rs",
     "src/profiles_file.rs",
@@ -30,12 +31,14 @@ _LIB_SRCS = [
     "src/roles.rs",
     "src/runner.rs",
     "src/stats.rs",
+    "src/summary.rs",
     "src/tasks.rs",
     "src/topology.rs",
     "src/tp/client.rs",
     "src/tp/mod.rs",
     "src/tp/queries.rs",
     "src/tp/session.rs",
+    "src/trace_context.rs",
     "src/trace_db.rs",
     "src/verdict.rs",
 ]
@@ -72,7 +75,9 @@ rustc_binary_host_tool(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         ":lib",
+        "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
 
