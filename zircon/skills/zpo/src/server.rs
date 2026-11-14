@@ -428,6 +428,7 @@ impl State {
                 "window": s.window, "stress": s.stress, "repeats": s.repeats,
                 "profile": s.profile, "trace_buffer_mb": s.trace_buffer_mb,
                 "measurements": meas,
+                "report_available": crate::report_html::session_has_report(&d),
             }));
         }
         json!(out)
@@ -852,6 +853,9 @@ pub(crate) fn get(st: &Arc<State>, req: &Request) -> Response {
             // Browsers then check for a new service worker on every load.
             headers: vec!["Cache-Control: no-cache".into()],
         };
+    }
+    if let Some(r) = report_download(st, path) {
+        return r;
     }
     if path == "/api/sessions" {
         return Response::Json(200, st.list_sessions());
@@ -1719,6 +1723,29 @@ pub fn serve(opts: ServeOptions, st: Arc<State>) -> anyhow::Result<()> {
         std::thread::spawn(move || handle(&st, &access, stream));
     }
     Ok(())
+}
+
+/// `GET /api/session/<name>/report.html`: the session's static HTML report
+/// (see [`crate::report_html`]) as a download.
+fn report_download(st: &Arc<State>, path: &str) -> Option<Response> {
+    let name = percent_decode(path.strip_prefix("/api/session/")?.strip_suffix("/report.html")?);
+    if !valid_segment(&name) {
+        return Some(Response::NotFound);
+    }
+    let dir = st.sdir(&name);
+    if !crate::report_html::session_has_report(&dir) {
+        let why = "this session has no analyzed measurement to report";
+        return Some(Response::Json(404, json!({"error": why})));
+    }
+    Some(match crate::report_html::render(&st.ctx, &[dir], Some(&name)) {
+        Ok(html) => Response::Bytes {
+            code: 200,
+            ctype: "text/html; charset=utf-8",
+            body: html.into_bytes(),
+            headers: vec![format!("Content-Disposition: attachment; filename=\"zpo-{name}.html\"")],
+        },
+        Err(e) => Response::Json(500, json!({"error": format!("{e:#}")})),
+    })
 }
 
 #[cfg(test)]

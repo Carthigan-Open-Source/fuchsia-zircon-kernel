@@ -21,6 +21,7 @@ pub mod model;
 pub mod proc;
 pub mod profiles_file;
 pub mod report;
+pub mod report_html;
 pub mod roles;
 pub mod runner;
 pub mod server;

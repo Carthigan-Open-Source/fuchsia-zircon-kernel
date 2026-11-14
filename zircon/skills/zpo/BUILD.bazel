@@ -28,6 +28,7 @@ _LIB_SRCS = [
     "src/proc.rs",
     "src/profiles_file.rs",
     "src/report.rs",
+    "src/report_html.rs",
     "src/roles.rs",
     "src/runner.rs",
     "src/server.rs",

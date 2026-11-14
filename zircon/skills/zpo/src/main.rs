@@ -238,6 +238,24 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<UiAction>,
     },
+    /// Write a self-contained HTML report of saved sessions.
+    Report {
+        /// Only "html" is supported.
+        #[arg(long, default_value = "html")]
+        format: String,
+        /// Output file.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// A session directory (repeatable; default: every session).
+        #[arg(long)]
+        session: Vec<PathBuf>,
+        /// The session shown first.
+        #[arg(long)]
+        first: Option<String>,
+        /// Where sessions live (when --session is not given).
+        #[arg(long)]
+        sessions: Option<PathBuf>,
+    },
 }
 
 fn stderr_log(prefix: &'static str) -> Log {
@@ -656,8 +674,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     if let Some(r) = ui_without_checkout(&cli.cmd) {
         return r;
     }
-    let root = checkout::require(&env)?;
-    let ext_dirs = extensions::dirs_from_env(&root);
+    let root = match checkout::require(&env) {
+        Ok(r) => r,
+        // `zpo report` only reads saved sessions, so it works without a
+        // checkout (and without an extension's lesson links).
+        Err(_) if matches!(cli.cmd, Cmd::Report { .. }) => PathBuf::new(),
+        Err(e) => return Err(e),
+    };
+    let ext_dirs =
+        if root.as_os_str().is_empty() { vec![] } else { extensions::dirs_from_env(&root) };
     let ctx = Ctx {
         sessions: Arc::new(Sessions::new(Arc::new(zpo::proc::HostRunner), zpo::tp::default_bin())),
         ext_dirs: ext_dirs.clone(),
@@ -902,6 +927,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Ui { action: Some(UiAction::Restart { serve }) } => {
             println!("{}\n", ui_daemon::restart_preamble(&ui_stop()?));
             ui_launch(&serve, cli.fuchsia_dir.as_deref())
+        }
+        Cmd::Report { format, out, session, first, sessions } => {
+            if format != "html" {
+                bail!("only --format html is supported");
+            }
+            let dirs = if session.is_empty() {
+                let root = sessions.unwrap_or_else(sessions_default);
+                let mut v: Vec<PathBuf> = std::fs::read_dir(&root)
+                    .with_context(|| format!("could not read {}", root.display()))?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.join("session.json").exists())
+                    .collect();
+                v.sort();
+                v
+            } else {
+                session
+            };
+            let html = zpo::report_html::render(&ctx, &dirs, first.as_deref())?;
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("could not create {}", parent.display()))?;
+            }
+            std::fs::write(&out, html)
+                .with_context(|| format!("could not write {}", out.display()))?;
+            println!("wrote {} ({} sessions)", out.display(), dirs.len());
+            Ok(())
         }
     }
 }

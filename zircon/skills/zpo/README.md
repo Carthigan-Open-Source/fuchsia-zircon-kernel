@@ -122,6 +122,8 @@ is "fine", or the comparison says "neutral". An improved candidate is "fine"
 only when its own verdict recommends no further profile change; otherwise it
 keeps its own verdict and the headline starts with "Improved vs. baseline".
 
+![Step 2: Measure, baseline and candidate runs under idle and full CPU load](docs/step2_measure.png)
+
 ## Naming the task
 
 Pick whichever you can describe. All three end up as the same thing: a list of
@@ -144,6 +146,8 @@ The **response window** (`--window`, e.g. `850us`, `16.6ms`) is the one number
 that is a requirement rather than a measurement. If the consumer of the task's
 output defines one (frame, audio buffer, report rate), give it: it becomes the
 period and the pass line.
+
+![Step 1: Define, what should be faster and how it is exercised](docs/step1_define.png)
 
 ## Reading a verdict
 
@@ -172,6 +176,8 @@ machine into ui.perfetto.dev, zoomed to the job with its critical-path threads
 pinned. Nothing is uploaded. *More details › Captures* opens any capture the
 same way.
 
+![Step 3: Results, the comparison with the baseline and where the p90 tail goes](docs/step3_results.png)
+
 **Which functions?** When the verdict is the chain's own code, the next
 question is where in the code. Tick *Also record a CPU profile* in Define and
 each measurement adds one capture per condition that samples the processes on
@@ -190,6 +196,8 @@ graph). The processes come from the session's latest analysis (or, for a first
 baseline, from a quick look at one of its captures), so a different task
 samples different processes. Sampling the very threads being measured costs
 some speed, so profile captures never count toward the comparison or the gate.
+
+![Results section 1 with Where the Run Time Goes, by Function expanded](docs/step3_functions.png)
 
 The headline verdicts:
 
@@ -211,6 +219,8 @@ The headline verdicts:
 Section 4, *What To Do Next*, turns the verdict into one instruction in a
 coloured box: blue when a profile change is proposed, orange when the remaining
 time is the code or the hardware, green when the task is in good shape.
+
+![Results section 4 for a code-bound verdict: What To Do Next and the agent's answer](docs/step3_agent.png)
 
 How the numbers are derived (so you can argue with them):
 
@@ -253,6 +263,8 @@ Names From Source* asks the agent to read the driver source and confirm.
 checkout: review it and land it through the normal review when the comparison
 is happy.
 
+![Results section 2 for a scheduling verdict: work against capacity, and the proposed capacities to apply](docs/step3_profiles.png)
+
 Once a candidate exists, *Did It Get Faster?* runs the **gate**, which compares
 it with the baseline, condition by condition (idle, stress):
 
@@ -267,6 +279,10 @@ it with the baseline, condition by condition (idle, stress):
     not count). The callout says what got worse in one sentence, *Every check*
     lists the numbers, and *What To Do Next* starts with "undo the change"
     before any other advice.
+
+![A regressed candidate: the comparison](docs/step3_regressed.png)
+
+![A regressed candidate: What To Do Next](docs/step3_regressed_next.png)
 
 ## Command line
 
@@ -284,6 +300,7 @@ zpo session-analyze --session ~/zpo/touch --name candidate-1   # re-run the anal
 zpo gate         --session ~/zpo/touch --candidate candidate-1
 zpo roles        --analysis out.json [--topology measurement.json]   # role-name suggestions
 zpo explain      --report report.md               # agent narrative + fix suggestions
+zpo report       --format html -o results.html [--session DIR …] [--first NAME]
 zpo ui start     [--yes] [--foreground] [--port 8765]   # background UI server; prints its link
 zpo ui restart
 zpo ui stop
@@ -306,6 +323,15 @@ CPUs (`profile-set` without `--affinity`), an existing role keeps its own and
 a new one gets the set most of the device's deadline roles use. Both first
 check that the build directory is for the device, as *Apply* does, and stop
 otherwise (`--yes` edits anyway).
+
+## Sharing results
+
+`zpo report --format html` writes saved sessions into one self-contained HTML
+file that works without a server or a device: the UI's results pages with the
+data inlined, and the actions that need a device or an agent disabled. Use it
+to attach an investigation to a bug or a review. In the UI, *Download Report*
+in the top bar saves the open session's report, once the session has an
+analyzed measurement.
 
 ## Extensions
 
@@ -413,11 +439,12 @@ src/
   runner.rs         sessions, measurements, regression gate
   summary.rs        a measurement's summary for the UI
   agent.rs          agent backend protocol; llm.rs: what zpo asks it
-  server.rs         the UI's HTTP server
+  server.rs         the UI's HTTP server; report_html.rs: static HTML report
   ui_daemon.rs      `zpo ui start|stop|restart`: token, state file, background server
 ui/index.html       the browser UI (embedded in the binary)
 ui/sw.js            keeps a copy of the page for reloads while the server is down
 tests/              end-to-end tests on a generated trace (fxt_writer.rs)
+docs/               the screenshots in this README
 ```
 
 The trace processor is the prebuilt `trace_processor_shell`, fetched by the
@@ -427,3 +454,6 @@ each capture once into a warm `server unix` session and runs every query with
 100,000 rows (one RPC message is capped at 64 MiB). If the command line ever
 proves too limited, `tp/client.rs` is the one place to switch to the shell's
 `server stdio` RPC.
+
+The screenshots in `docs/` show the real UI, rendered by headless Chrome at 2×
+scale, on example sessions with a generic device and agent.

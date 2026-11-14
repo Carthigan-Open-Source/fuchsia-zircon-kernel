@@ -184,6 +184,7 @@ details.rfd > .rfbody { margin-top:10px; padding-top:10px; border-top:1px solid 
   <span class="dev unk mono" id="checkout" style="display:none"></span>
   <a class="why" id="whylink" href="#" target="_blank" style="display:none">Why? → Scheduler lesson series</a>
   <a class="why" style="margin-left:0" href="https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/zircon/skills/zpo/README.md" target="_blank">Docs</a>
+  <button class="secondary" id="reportbtn" style="display:none" title="Download this session's results as one HTML file that opens without zpo" onclick="downloadReport(this)">Download Report</button>
   <button class="stopx" id="stopbtn" style="display:none" title="Stop the zpo server" onclick="stopServer()">✕</button>
 </header>
 <div class="connbanner" id="connbanner" style="display:none"></div>
@@ -321,6 +322,7 @@ async function stopServer() {
 // The top bar's server buttons; a static report has no server.
 function updateTopBar() {
   $('#stopbtn').style.display = isStatic() ? 'none' : '';
+  updateReportButton();
 }
 
 // Saves a fetched file: downloads need the token header, which a plain link cannot send.
@@ -339,6 +341,30 @@ async function downloadTrace(meas, tag) {
   if (r.status === 403) { connBanner('auth'); return; }
   if (!r.ok) { await alertModal({title: 'Could Not Download the Trace', html: `<p>The server answered ${r.status}.</p>`}); return; }
   saveBlob(await r.blob(), `${current}-${meas}-${tag}.fxt`);
+}
+
+// Download Report: the current session's static HTML report, offered once the session has an analyzed measurement
+// with a summary (`report_available`; see report_html::session_has_report).
+function updateReportButton() {
+  const s = (Array.isArray(sessions) ? sessions : []).find(x => x.name === current);
+  $('#reportbtn').style.display = !isStatic() && s && s.report_available ? '' : 'none';
+}
+async function downloadReport(btn) {
+  if (!current) return;
+  const name = current, label = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = 'Preparing the report' + DOTS;
+  try {
+    let r;
+    try { r = await fetch(`/api/session/${encodeURIComponent(name)}/report.html`, {headers: zpoHeaders()}); } catch (e) { connLost(); return; }
+    if (!fromZpo(r)) { connLost(); return; }
+    if (r.status === 403) { connBanner('auth'); return; }
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      await alertModal({title: 'Could Not Download the Report', html: `<p>${esc(j.error || `The server answered ${r.status}.`)}</p>`});
+      return;
+    }
+    saveBlob(await r.blob(), `zpo-${name}.html`);
+  } finally { btn.disabled = false; btn.innerHTML = label; }
 }
 
 async function refresh() {
