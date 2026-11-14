@@ -1030,7 +1030,7 @@ impl VmAspace {
                     flags,
                     additional_pages,
                     &object,
-                    page_request.as_mut(),
+                    page_request.as_ref(),
                 )
             };
             if status == Err(Status::SHOULD_WAIT) {
@@ -1039,7 +1039,7 @@ impl VmAspace {
                 // the thread without potential data loss. See https://fxbug.dev/42084841 for
                 // details.
                 let suspendable = flags & pf_flag::USER != 0;
-                let st = page_request.as_mut().wait(suspendable);
+                let st = page_request.as_ref().wait(suspendable);
                 if let Err(st) = st {
                     hint::cold_path();
                     if st == Status::TIMED_OUT {

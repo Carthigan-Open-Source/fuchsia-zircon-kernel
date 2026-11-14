@@ -287,7 +287,7 @@ mod tests {
             VmCowRange::new(0, PAGE_SIZE),
             /*dirty_track=*/ false,
             deferred.as_mut(),
-            page_request.as_mut(),
+            page_request.as_ref(),
         )
     }
 

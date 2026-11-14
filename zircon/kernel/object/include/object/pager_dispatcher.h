@@ -26,7 +26,7 @@ void cpp_pager_proxy_free(PagerProxy* proxy);
 void* cpp_pager_proxy_get_ref_counted(PagerProxy* proxy);
 zx_status_t cpp_pager_proxy_create(PagerDispatcher* dispatcher, PortDispatcher* port, uint64_t key,
                                    uint32_t options, PagerProxy** out_proxy);
-zx_status_t cpp_pager_proxy_create_page_source(PagerProxy* proxy, PageSource** out_src);
+PageProvider* cpp_pager_proxy_as_page_provider(PagerProxy* proxy);
 
 void rust_pager_dispatcher_state_init(void* state, const PagerDispatcher* disp);
 void rust_pager_dispatcher_state_destroy(void* state);

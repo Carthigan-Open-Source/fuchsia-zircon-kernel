@@ -391,11 +391,12 @@ zx_status_t VmObjectPaged::CreateContiguous(uint32_t pmm_alloc_flags, uint64_t s
     return ZX_ERR_NO_MEMORY;
   }
   PhysicalPageProvider* physical_page_provider_ptr = page_provider.get();
-  fbl::RefPtr<PageSource> page_source =
-      fbl::AdoptRef(new (&ac) PageSource(ktl::move(page_provider)));
-  if (!ac.check()) {
+  zx::result<fbl::RefPtr<PageSource>> page_source_result =
+      PageSource::Create(ktl::move(page_provider));
+  if (page_source_result.is_error()) {
     return ZX_ERR_NO_MEMORY;
   }
+  fbl::RefPtr<PageSource> page_source = ktl::move(page_source_result.value());
   auto* page_source_ptr = page_source.get();
 
   fbl::RefPtr<VmObjectPaged> vmo;

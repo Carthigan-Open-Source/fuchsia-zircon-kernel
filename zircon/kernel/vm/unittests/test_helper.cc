@@ -28,10 +28,11 @@ zx_status_t make_partially_committed_pager_vmo(size_t num_pages, size_t committe
     return ZX_ERR_NO_MEMORY;
   }
 
-  fbl::RefPtr<PageSource> src = fbl::MakeRefCountedChecked<PageSource>(&ac, ktl::move(pager));
-  if (!ac.check()) {
+  zx::result<fbl::RefPtr<PageSource>> src_result = PageSource::Create(ktl::move(pager));
+  if (src_result.is_error()) {
     return ZX_ERR_NO_MEMORY;
   }
+  fbl::RefPtr<PageSource> src = ktl::move(src_result.value());
 
   fbl::RefPtr<VmObjectPaged> vmo;
   zx_status_t status = VmObjectPaged::CreateExternal(

@@ -862,7 +862,7 @@ impl<'a> LookupCursor<'a> {
         will_write: bool,
         max_request_pages: u64,
         deferred: Pin<&mut DeferredOps<'_>>,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> Result<RequireResult, Status> {
         let mut page = ptr::null_mut();
         let mut writable = false;
@@ -907,7 +907,7 @@ impl<'a> LookupCursor<'a> {
         will_write: bool,
         max_request_pages: u64,
         deferred: Pin<&mut DeferredOps<'_>>,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> Result<RequireResult, Status> {
         let mut page = ptr::null_mut();
         let mut writable = false;
@@ -2952,7 +2952,7 @@ impl VmCowPages {
         range: VmCowRange,
         dirty_track: bool,
         deferred: Pin<&mut DeferredOps<'_>>,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u64) {
         let deferred = deferred.as_raw();
         let page_request = page_request.as_raw();
@@ -2983,7 +2983,7 @@ impl VmCowPages {
         pages: Pin<&mut VmPageSpliceList>,
         options: SupplyOptions,
         deferred: Pin<&mut DeferredOps<'_>>,
-        page_request: Option<Pin<&mut MultiPageRequest>>,
+        page_request: Option<Pin<&MultiPageRequest>>,
     ) -> Result<(), Status> {
         let deferred = deferred.as_raw();
         let page_request_ptr = match page_request {
@@ -6609,7 +6609,7 @@ mod vm_cow_pages_rs {
                         true,
                         1,
                         deferred.as_mut(),
-                        page_req.as_mut(),
+                        page_req.as_ref(),
                     )
                 });
                 expect_true!(owned.writable);
@@ -6630,7 +6630,7 @@ mod vm_cow_pages_rs {
                 // SAFETY: `deferred` belongs to `vmo`, `1` is non-zero and fits in the 1 remaining
                 // page of `cursor`, and `page_req` has no active request.
                 let readable = unwrap_ok!(unsafe {
-                    cursor.as_mut().require_page(false, 1, deferred.as_mut(), page_req.as_mut())
+                    cursor.as_mut().require_page(false, 1, deferred.as_mut(), page_req.as_ref())
                 });
                 expect_false!(readable.writable);
             }

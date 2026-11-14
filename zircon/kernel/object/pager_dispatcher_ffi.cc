@@ -51,16 +51,9 @@ zx_status_t cpp_pager_proxy_create(PagerDispatcher* dispatcher, PortDispatcher* 
   return ZX_OK;
 }
 
-// Adopts the reference to |proxy| that the caller transfers in.
-zx_status_t cpp_pager_proxy_create_page_source(PagerProxy* proxy, PageSource** out_src) {
-  fbl::AllocChecker ac;
-  auto src =
-      fbl::MakeRefCountedChecked<PageSource>(&ac, fbl::ImportFromRawPtr<PageProvider>(proxy));
-  if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  *out_src = fbl::ExportToRawPtr(&src);
-  return ZX_OK;
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE PageProvider* cpp_pager_proxy_as_page_provider(PagerProxy* proxy) {
+  return static_cast<PageProvider*>(proxy);
 }
 
 }  // extern "C"

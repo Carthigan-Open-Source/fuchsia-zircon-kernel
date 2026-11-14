@@ -209,14 +209,14 @@ impl GuestPhysicalAspace {
                         VAddr(guest_paddr),
                         pf_flags,
                         0,
-                        page_request.as_mut(),
+                        page_request.as_ref(),
                     )
                 };
                 fault_status
             };
 
             if status == Err(Status::SHOULD_WAIT) {
-                page_request.as_mut().wait(true)?;
+                page_request.as_ref().wait(true)?;
             } else {
                 return status;
             }

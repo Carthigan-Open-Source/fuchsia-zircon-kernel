@@ -46,8 +46,8 @@ void rust_pager_proxy_get_debug_name(const void* state, char (*name)[ZX_MAX_NAME
 // until the packet is freed.
 //
 // The state and logic of the PagerProxy are implemented in Rust (see pager_proxy.rs). This class is
-// a shell that provides the C++ PageProvider interface and owns the complete PageRequest, which the
-// Rust state locates by offset; the PortPacket and its PortAllocator live in the Rust state.
+// a shell that provides the C++ PageProvider interface; the PortPacket, its PortAllocator and the
+// complete PageRequest live in the Rust state.
 class PagerProxy : public PageProvider {
  public:
   PagerProxy(PagerDispatcher* dispatcher, fbl::RefPtr<PortDispatcher> port, uint64_t key,
@@ -85,11 +85,6 @@ class PagerProxy : public PageProvider {
   }
 
   OpaqueStorage<kPagerProxyStateSize, kPagerProxyStateAlign> opaque_storage_;
-
-  // PageRequest used for the complete message. Must immediately follow opaque_storage_: the Rust
-  // state locates it at kPagerProxyStateOffset + kPagerProxyStateSize (see
-  // PagerProxyState::complete_request and the static_assert in the constructor).
-  PageRequest complete_request_;
 };
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_PAGER_PROXY_H_

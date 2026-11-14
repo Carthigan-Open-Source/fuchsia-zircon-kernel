@@ -118,7 +118,7 @@ constexpr size_t kPagerDispatcherStateAlign = 8;
 constexpr size_t kPagerDispatcherStateOffset = 48;
 
 // Size, alignment, and offset for PagerProxyState.
-constexpr size_t kPagerProxyStateSize = 216 + kLockClassIdSize;
+constexpr size_t kPagerProxyStateSize = 432 + kLockClassIdSize;
 constexpr size_t kPagerProxyStateAlign = 8;
 constexpr size_t kPagerProxyStateOffset = 16;
 

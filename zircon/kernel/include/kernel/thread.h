@@ -575,7 +575,7 @@ enum class ThreadStallState {
   Inactive,
   Progressing,
   // Safety invariant: a thread only enters `Stalling` while it is the running
-  // thread on its CPU (`ScopedMemoryStall` on `Thread::Current`), so a
+  // thread on its CPU (Rust `ScopedMemoryStall` on the current thread), so a
   // `Stalling` thread's `last_cpu` is a valid CPU number (`<
   // PerCpu::processor_count()`); `last_cpu` is only written at context switch
   // and idle init and never reset.
@@ -1592,22 +1592,6 @@ struct WaitQueueLockOps {
   // Same as LockForWakeAllInPlace(), but only locks the first thread.
   static ktl::optional<Thread::UnblockList> LockForWakeOneInPlace(WaitQueue& queue)
       TA_REQ(chainlock_transaction_token, queue.get_lock());
-};
-
-// RAII class to mark sections of code as memory stalls.
-//
-// Nesting is not allowed. It is a programming error to instantiate this class
-// if there exists another instance on the call stack.
-class ScopedMemoryStall {
- public:
-  ScopedMemoryStall();
-  ~ScopedMemoryStall();
-
-  // Disallow copying, assigning and moving.
-  ScopedMemoryStall(const ScopedMemoryStall&) = delete;
-  ScopedMemoryStall(ScopedMemoryStall&&) = delete;
-  ScopedMemoryStall& operator=(const ScopedMemoryStall&) = delete;
-  ScopedMemoryStall& operator=(ScopedMemoryStall&&) = delete;
 };
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_

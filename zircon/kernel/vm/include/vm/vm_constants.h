@@ -89,6 +89,11 @@ constexpr size_t kPhysicalPageProviderStateSize = 104;
 #endif
 constexpr size_t kPhysicalPageProviderStateAlign = 8;
 
+// Size and alignment for MultiPageRequest, which is a Rust struct that C++ callers allocate
+// (typically on the stack) through an OpaqueStorage-backed shell.
+constexpr size_t kMultiPageRequestSize = 248;
+constexpr size_t kMultiPageRequestAlign = 8;
+
 // VM Page List Constants
 constexpr uint32_t kPmmNodeIndexZeroBits = 3;
 constexpr uint32_t kVmPageListTypeBits = 3;

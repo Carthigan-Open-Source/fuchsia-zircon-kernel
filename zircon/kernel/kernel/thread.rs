@@ -302,7 +302,7 @@ impl<F: FnMut() + Send> IntoContextSwitchFn for Option<&mut ContextSwitchFn<F>> 
 /// accumulator. Normal operation is resumed when the thread signals that the stall is over.
 ///
 /// Safety invariant: a thread only enters `Stalling` while it is the running thread on its CPU
-/// (C++ `ScopedMemoryStall` on `Thread::Current`), so a `Stalling` thread's `last_cpu` is a
+/// ([`ScopedMemoryStall`] on the current thread), so a `Stalling` thread's `last_cpu` is a
 /// valid CPU number (`< PerCpu::processor_count()`); `last_cpu` is only written at context
 /// switch and idle init and never reset.
 // LINT.IfChange(ThreadStallState)
@@ -5094,25 +5094,6 @@ impl Drop for ScopedMemoryStall {
         unsafe { set_memory_stall_state(current_thread, ThreadStallState::Progressing) };
         crate::kernel::percpu::PerCpu::get_current().memory_stall_accumulator.update(1, -1);
     }
-}
-
-/// Starts a memory stall on the current thread on behalf of the C++ `ScopedMemoryStall`
-/// constructor. The stall lasts until the matching `rust_scoped_memory_stall_exit` call.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_scoped_memory_stall_enter() {
-    core::mem::forget(ScopedMemoryStall::new());
-}
-
-/// Ends the memory stall started by `rust_scoped_memory_stall_enter` on behalf of the C++
-/// `ScopedMemoryStall` destructor.
-///
-/// # Safety
-///
-/// The caller must balance a prior `rust_scoped_memory_stall_enter` call on the current thread
-/// that has not already been ended.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scoped_memory_stall_exit() {
-    drop(ScopedMemoryStall { _not_send_sync: PhantomData });
 }
 
 /// Opaque inline backing storage matching C++ `ScopedThreadExceptionContext`.

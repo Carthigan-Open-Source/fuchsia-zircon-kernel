@@ -141,7 +141,7 @@ impl PagerDispatcher {
         // We are going to setup two objects that both need to point to each other. As such one of
         // the pointers must be bound 'late' and not in the constructor.
         let proxy = PagerProxy::create(self, port, key, proxy_options)?;
-        let src = PagerProxy::create_page_source(proxy.clone())?;
+        let src = PageSource::create(PagerProxy::as_page_provider(proxy.clone()))?;
         // Now that PageSource has been created and has a reference to proxy we must setup expected
         // backlink in proxy. As such there must never be an early return added between here and
         // set_page_source_unchecked.

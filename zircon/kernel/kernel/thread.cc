@@ -1600,7 +1600,3 @@ void Thread::GetBacktrace(Backtrace& out_bt) {
 
   GetBacktraceCommon(this, fp, out_bt);
 }
-
-ScopedMemoryStall::ScopedMemoryStall() { rust_scoped_memory_stall_enter(); }
-
-ScopedMemoryStall::~ScopedMemoryStall() { rust_scoped_memory_stall_exit(); }

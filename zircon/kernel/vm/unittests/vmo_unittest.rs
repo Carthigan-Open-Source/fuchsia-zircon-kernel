@@ -3127,7 +3127,7 @@ mod vmo_rs {
             // SAFETY: Test owns the VMO and the page request, meeting all underlying safety
             // obligations.
             let status =
-                unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_mut())) };
+                unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
             assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
             // Dropping the VMO runs the dead transition (detach + close of the page source) and
             // frees the VmCowPages, while the PageSource/PhysicalPageProvider stay alive via
@@ -3136,7 +3136,7 @@ mod vmo_rs {
         }
         // Cancelling (and then dropping) page_request releases the last PageSource reference and
         // runs ~PhysicalPageProvider after ~VmCowPages.
-        page_request.cancel_requests();
+        page_request.as_ref().cancel_requests();
     }
 
     /// Tests eviction hints on a VMO.
@@ -4650,10 +4650,10 @@ mod vmo_rs {
             // SAFETY: Test owns the VMO and page request, meeting all underlying safety
             // obligations.
             let status =
-                unsafe { vmo.get_page(i, fault::flag::FAULT_MASK, Some(page_request.as_mut())) };
+                unsafe { vmo.get_page(i, fault::flag::FAULT_MASK, Some(page_request.as_ref())) };
             if status == Err(Status::SHOULD_WAIT) {
                 // The stub page provider does not support waiting.
-                page_request.cancel_requests();
+                page_request.as_ref().cancel_requests();
             } else {
                 expect_ok!(status.map(|_| ()));
             }

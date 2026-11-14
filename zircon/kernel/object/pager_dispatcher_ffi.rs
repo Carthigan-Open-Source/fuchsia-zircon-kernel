@@ -8,7 +8,7 @@ use super::handle::KernelHandle;
 use super::pager_dispatcher::{PagerDispatcher, PagerDispatcherState};
 use super::pager_proxy::PagerProxy;
 use super::port_dispatcher::PortDispatcher;
-use crate::vm::page_source::PageSource;
+use crate::vm::page_source::PageProvider;
 use core::mem::MaybeUninit;
 use zx_types::zx_status_t;
 
@@ -27,10 +27,7 @@ unsafe extern "C" {
         options: u32,
         out_proxy: &mut *mut PagerProxy,
     ) -> zx_status_t;
-    pub(crate) fn cpp_pager_proxy_create_page_source(
-        proxy: *mut PagerProxy,
-        out_src: &mut *mut PageSource,
-    ) -> zx_status_t;
+    pub(crate) fn cpp_pager_proxy_as_page_provider(proxy: *mut PagerProxy) -> *mut PageProvider;
 }
 
 // Rust FFI trampolines for C++ calling into Rust PagerDispatcher.

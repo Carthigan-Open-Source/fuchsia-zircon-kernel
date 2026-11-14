@@ -3046,7 +3046,7 @@ impl VmMapping {
                                     writing,
                                     1,
                                     deferred.as_mut(),
-                                    page_request.as_mut(),
+                                    page_request.as_ref(),
                                 )
                             };
                             match result {
@@ -3248,7 +3248,7 @@ impl VmMapping {
         pf_flags: u32,
         additional_pages: usize,
         object: &VmObject,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u32) {
         vm_ktrace_duration!(
             2,
@@ -3293,7 +3293,7 @@ impl VmMapping {
         pf_flags: u32,
         additional_pages: usize,
         paged: &VmObjectPaged,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u32) {
         stack_pin_init!(let deferred = paged.make_deferred_ops());
         ksync::lock!(let mut guard = paged
@@ -3344,7 +3344,7 @@ impl VmMapping {
         pf_flags: u32,
         additional_pages: usize,
         phys: &VmObjectPhysical,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u32) {
         ksync::lock!(let mut guard = phys.lock_ref().lock());
         // SAFETY: `guard` is never released.
@@ -3386,7 +3386,7 @@ impl VmMapping {
         va: VAddr,
         pf_flags: u32,
         additional_pages: usize,
-        page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u32) {
         // As the aspace lock is held we can safely just use the direct raw value of the object,
         // knowing that it cannot be destructed, and call the regular `page_fault` method. This is
@@ -3422,7 +3422,7 @@ impl VmMapping {
         additional_pages: usize,
         object: &T,
         deferred: Option<Pin<&mut DeferredOps<'_>>>,
-        mut page_request: Pin<&mut MultiPageRequest>,
+        page_request: Pin<&MultiPageRequest>,
     ) -> (Result<(), Status>, u32) {
         // Fault batch size when num_pages > 1.
         const BATCH_PAGES: usize = 16;
@@ -3584,7 +3584,7 @@ impl VmMapping {
                             write,
                             num_curr_pages as u64,
                             deferred.as_mut(),
-                            page_request.as_mut(),
+                            page_request,
                         )
                     };
                     let result = match result {
@@ -4344,7 +4344,7 @@ pub unsafe extern "C" fn rust_vm_mapping_page_fault_locked(
     va: usize,
     pf_flags: u32,
     additional_pages: usize,
-    page_request: Pin<&mut MultiPageRequest>,
+    page_request: Pin<&MultiPageRequest>,
     out_mapped: &mut MaybeUninit<u32>,
 ) -> zx_status_t {
     // SAFETY: The aspace lock is held.

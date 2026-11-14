@@ -73,10 +73,6 @@ void rust_thread_invoke_context_switch_fn(void* ctx);
 FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx);
 FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread);
 
-// Rust implementation of ScopedMemoryStall's constructor and destructor.
-void rust_scoped_memory_stall_enter();
-void rust_scoped_memory_stall_exit();
-
 FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
     ffi::Uninitialized<ScopedThreadExceptionContext>* storage,
     const arch_exception_context_t* context);

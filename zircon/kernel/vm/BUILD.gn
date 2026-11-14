@@ -19,7 +19,6 @@ source_set("vm") {
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
     "compressor.cc",
-    "page_source.cc",
     "page_source_ffi.cc",
     "physical_page_provider.cc",
     "physmap_ffi.cc",
@@ -130,6 +129,7 @@ kernel_bindgen_crate("vm-constants-rs") {
     "kVmMappingPageFaultMaxOptimisticPages",
     "kVmCowPagesState.*",
     "kPhysicalPageProviderState.*",
+    "kMultiPageRequest.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
     "kVmMappingProtectionRangesCursor.*",
@@ -719,37 +719,6 @@ kernel_bindgen_crate("page-source-bindings") {
   edition = "2024"
   notice_year = 2026
   function_allowlist = [
-    "cpp_multi_page_request_construct",
-    "cpp_multi_page_request_destroy",
-    "cpp_multi_page_request_cancel_requests",
-    "cpp_multi_page_request_wait",
-    "cpp_multi_page_request_get_anonymous",
-    "cpp_multi_page_request_get_read_request",
-    "cpp_multi_page_request_get_lazy_dirty_request",
-    "cpp_multi_page_request_made_dirty_request",
-    "cpp_lazy_page_request_get",
-    "cpp_lazy_page_request_is_initialized",
-    "cpp_page_provider_get_request_type",
-    "cpp_page_provider_get_request_offset",
-    "cpp_page_provider_get_request_len",
-    "cpp_page_provider_get_request_vmo_id",
-    "cpp_page_request_provider_node",
-    "cpp_page_source_free",
-    "cpp_page_source_get_ref_counted",
-    "cpp_page_source_on_pages_failed",
-    "cpp_page_source_is_valid_external_failure_code",
-    "cpp_page_source_is_valid_internal_failure_code",
-    "cpp_page_source_paged_vmo_lock_is_held",
-    "cpp_page_source_dump",
-    "cpp_page_source_dump_self",
-    "cpp_page_source_close",
-    "cpp_page_source_properties",
-    "cpp_page_source_should_trap_dirty_transitions",
-    "cpp_page_source_get_pages",
-    "cpp_page_source_request_dirty_transition",
-    "cpp_page_source_on_pages_supplied",
-    "cpp_page_source_on_pages_dirtied",
-    "cpp_page_source_free_pages",
     "cpp_page_provider_get_ref_counted",
     "cpp_page_provider_free",
     "cpp_page_provider_properties",
@@ -764,10 +733,8 @@ kernel_bindgen_crate("page-source-bindings") {
     "cpp_page_provider_dump",
     "cpp_page_provider_get_koid",
     "cpp_page_provider_get_debug_name",
-    "cpp_page_source_debug_is_page_ok",
   ]
   type_allowlist = [
-    "LazyPageRequest",
     "MultiPageRequest",
     "PageProvider",
     "PageRequest",
@@ -777,7 +744,6 @@ kernel_bindgen_crate("page-source-bindings") {
     "page_request_type",
   ]
   type_blocklist = [
-    "AnonymousPageRequest",
     "Event",
     "VmPageDoublyLinkedList",
     "vm_page_t",
@@ -785,7 +751,6 @@ kernel_bindgen_crate("page-source-bindings") {
     "zx_status_t",
   ]
   opaque_types = [
-    "LazyPageRequest",
     "MultiPageRequest",
     "PageProvider",
     "PageRequest",
@@ -793,32 +758,24 @@ kernel_bindgen_crate("page-source-bindings") {
   ]
   rustified_enum = [ "page_request_type" ]
   function_blocklist = [
-    "LazyPageRequest_.*",
     "MultiPageRequest_.*",
     "PageProvider_.*",
-    "PageRequest_.*",
     "PageSource_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   deps = [
-    ":anonymous-page-request-bindings",
     ":page-bindings",
     "//sdk/rust/zx-types",
     "//zircon/kernel/kernel:event-bindings",
   ]
   raw_lines = [
     "#![no_std]",
-    "pub use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use event_bindings::Event;",
     "use page_bindings::vm_page_t;",
-    "pub use zx_types::zx_status_t;",
-    "use zx_types::zx_koid_t;",
+    "use zx_types::{zx_koid_t, zx_status_t};",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
   ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_camel_case_types" ]
 }
 
 kernel_bindgen_crate("vm-page-list-bindings") {
