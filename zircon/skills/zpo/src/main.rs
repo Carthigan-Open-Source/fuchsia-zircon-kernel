@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use zpo::attribution::Bucket;
 use zpo::derive::{self, DeriveOptions};
 use zpo::device::{Device, Log};
@@ -19,8 +20,16 @@ use zpo::runner::{self, Ctx, LoadDef, Runner, Session};
 use zpo::topology::Topology;
 use zpo::tp::session::Sessions;
 use zpo::{
-    analysis, checkout, extensions, profiles_file, report, roles, stats, summary, tasks, verdict,
+    analysis, checkout, extensions, profiles_file, report, roles, stats, summary, tasks, ui_daemon,
+    verdict,
 };
+
+/// How long `zpo ui stop` waits after SIGTERM before SIGKILL: long enough
+/// for the server to answer the requests it is answering.
+const UI_STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `zpo ui start` waits for the new server to answer: starting
+/// reads the checkout and the agent backend.
+const UI_START_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(
@@ -219,10 +228,172 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
+    /// The browser UI server: `zpo ui start`, `zpo ui stop`, `zpo ui restart`.
+    ///
+    /// `start` runs the server in the background and prints the link to open;
+    /// it keeps running after the command returns and after you log out, until
+    /// `zpo ui stop` or the red X in the UI. Every request needs the token in
+    /// the link, which is kept in ~/.config/zpo/ui_token.
+    Ui {
+        #[command(subcommand)]
+        action: Option<UiAction>,
+    },
 }
 
 fn stderr_log(prefix: &'static str) -> Log {
     Arc::new(move |m: &str| eprintln!("{prefix} {m}"))
+}
+
+#[derive(Subcommand)]
+enum UiAction {
+    /// Start the UI server in the background and print its link.
+    ///
+    /// If one is already running, asks whether to replace it (`--yes`
+    /// replaces it without asking); without a terminal it keeps the running
+    /// server and prints its link.
+    Start {
+        #[command(flatten)]
+        serve: UiServeArgs,
+        /// Run in this terminal instead of in the background.
+        #[arg(long)]
+        foreground: bool,
+        /// Replace a running server without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Set by `zpo ui start` for the background server, whose output goes
+        /// to a log file: the token link is left out of it.
+        #[arg(long, hide = true)]
+        detached: bool,
+    },
+    /// Stop the background UI server.
+    Stop,
+    /// Stop the running UI server, if any, and start a new one, without
+    /// asking.
+    Restart {
+        #[command(flatten)]
+        serve: UiServeArgs,
+    },
+}
+
+/// How the UI server runs.
+#[derive(Args, Clone)]
+struct UiServeArgs {
+    /// Address to listen on (default: every interface).
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+    /// Port to listen on.
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    /// Where sessions live.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
+    /// Make a new token; links with the old one stop working.
+    #[arg(long)]
+    new_token: bool,
+}
+
+/// Stops the recorded server. 5 s after SIGTERM is long enough for it to
+/// answer what it is answering.
+fn ui_stop() -> anyhow::Result<ui_daemon::Stopped> {
+    Ok(ui_daemon::stop_server(&ui_daemon::state_dir()?, &ui_daemon::SystemProbe, UI_STOP_WAIT))
+}
+
+/// `zpo ui start`: starts the server in the background, or points at the
+/// running one.
+fn ui_start(serve: &UiServeArgs, yes: bool, fuchsia_dir: Option<&Path>) -> anyhow::Result<()> {
+    let (cfg, state) = (ui_daemon::config_dir()?, ui_daemon::state_dir()?);
+    if let Some(s) = ui_daemon::running_server(&state, &ui_daemon::SystemProbe) {
+        let tty = std::io::stdin().is_terminal();
+        let mut asked = false;
+        let replace = ui_daemon::replace_existing(yes, tty, || {
+            asked = true;
+            print!("{}\n\n{}", ui_daemon::already_running(&s), ui_daemon::REPLACE_PROMPT);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
+        });
+        if !replace {
+            let token = ui_daemon::ui_token(&cfg, false)?;
+            if !tty {
+                println!(
+                    "{} Leaving it running.\n\nTo replace it, run `zpo ui start --yes` or \
+                     `zpo ui restart`.\n",
+                    ui_daemon::already_running(&s)
+                );
+            } else {
+                println!();
+            }
+            println!(
+                "Open this link in your browser to use the UI:\n\n    {}",
+                ui_daemon::link(&s.host, s.port, &token)
+            );
+            return Ok(());
+        }
+        if asked {
+            println!();
+        }
+        println!("{}\n", ui_daemon::stopped_message(&ui_stop()?));
+    }
+    ui_launch(serve, fuchsia_dir)
+}
+
+/// Starts a new server in the background and prints its link. The server
+/// works against the same checkout (`--fuchsia-dir`, made absolute since it
+/// does not start in this directory).
+fn ui_launch(serve: &UiServeArgs, fuchsia_dir: Option<&Path>) -> anyhow::Result<()> {
+    let (cfg, state) = (ui_daemon::config_dir()?, ui_daemon::state_dir()?);
+    let (bind, port) = (serve.host.as_str(), serve.port);
+    if ui_daemon::port_in_use(bind, port) {
+        bail!("{}", ui_daemon::port_taken_message(&state, bind, port, &ui_daemon::SystemProbe));
+    }
+    // The server reads the token when it starts, so rotate it first.
+    let token = ui_daemon::ui_token(&cfg, serve.new_token)?;
+    let exe = std::env::current_exe().context("could not find the zpo binary")?;
+    let mut args: Vec<String> = Vec::new();
+    if let Some(d) = fuchsia_dir {
+        args.push("--fuchsia-dir".into());
+        args.push(std::path::absolute(d)?.display().to_string());
+    }
+    for a in ["ui", "start", "--foreground", "--detached", "--host", bind, "--port"] {
+        args.push(a.into());
+    }
+    args.push(port.to_string());
+    if let Some(s) = &serve.sessions {
+        args.push("--sessions".into());
+        args.push(std::path::absolute(s)?.display().to_string());
+    }
+    ui_daemon::ServerState::remove(&state);
+    let log = state.join(ui_daemon::LOG_FILE);
+    let mut child = ui_daemon::spawn_detached(&exe, &args, &log)?;
+    // Starting reads the checkout and the agent backend: allow 30 s.
+    let s = ui_daemon::wait_until_up(&state, &mut child, &ui_daemon::SystemProbe, UI_START_WAIT)
+        .with_context(|| format!("see {}:\n{}", log.display(), ui_daemon::tail(&log, 10)))?;
+    println!("{}", ui_daemon::started_message(&s, &token, &log));
+    Ok(())
+}
+
+/// `zpo ui` (its help) and `zpo ui stop`, which need no checkout, so they
+/// work anywhere; None for every other command.
+fn ui_without_checkout(cmd: &Cmd) -> Option<anyhow::Result<()>> {
+    match cmd {
+        Cmd::Ui { action: None } => Some((|| {
+            // Bare `zpo ui`: what the subcommands are.
+            let mut cmd = <Cli as clap::CommandFactory>::command();
+            cmd.build();
+            cmd.find_subcommand_mut("ui").context("no ui command")?.print_help()?;
+            Ok(())
+        })()),
+        Cmd::Ui { action: Some(UiAction::Stop) } => {
+            Some(ui_stop().map(|stopped| println!("{}", ui_daemon::stopped_message(&stopped))))
+        }
+        _ => None,
+    }
+}
+
+fn sessions_default() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    PathBuf::from(home).join(".local/share/zpo/sessions")
 }
 
 fn agent(ctx: &Ctx) -> Option<zpo::agent::Agent> {
@@ -482,6 +653,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         env.vars.insert("FUCHSIA_DIR".into(), d.display().to_string());
         env.vars.insert(checkout::SOURCE_ENV.into(), "--fuchsia-dir".into());
     }
+    if let Some(r) = ui_without_checkout(&cli.cmd) {
+        return r;
+    }
     let root = checkout::require(&env)?;
     let ext_dirs = extensions::dirs_from_env(&root);
     let ctx = Ctx {
@@ -702,6 +876,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 std::fs::write(o, &text)?;
             }
             Ok(())
+        }
+        Cmd::Ui { action: None | Some(UiAction::Stop) } => {
+            unreachable!("handled before the checkout")
+        }
+        Cmd::Ui { action: Some(UiAction::Start { serve, foreground: true, detached, .. }) } => {
+            let st = Arc::new(zpo::server::State::new(
+                serve.sessions.clone().unwrap_or_else(sessions_default),
+                ctx.clone(),
+                agent(&ctx),
+            )?);
+            let opts = zpo::server::ServeOptions {
+                bind: serve.host,
+                port: serve.port,
+                token: ui_daemon::ui_token(&ui_daemon::config_dir()?, serve.new_token)?,
+                host: ui_daemon::fqdn(),
+                state_dir: ui_daemon::state_dir()?,
+                print_link: !detached,
+            };
+            zpo::server::serve(opts, st)
+        }
+        Cmd::Ui { action: Some(UiAction::Start { serve, foreground: false, yes, .. }) } => {
+            ui_start(&serve, yes, cli.fuchsia_dir.as_deref())
+        }
+        Cmd::Ui { action: Some(UiAction::Restart { serve }) } => {
+            println!("{}\n", ui_daemon::restart_preamble(&ui_stop()?));
+            ui_launch(&serve, cli.fuchsia_dir.as_deref())
         }
     }
 }

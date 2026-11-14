@@ -23,6 +23,7 @@ pub mod profiles_file;
 pub mod report;
 pub mod roles;
 pub mod runner;
+pub mod server;
 pub mod stats;
 pub mod summary;
 pub mod tasks;

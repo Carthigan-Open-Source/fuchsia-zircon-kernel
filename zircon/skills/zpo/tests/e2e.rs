@@ -337,6 +337,12 @@ fn cli_and_ui_reach_the_same_conclusion() {
         zpo::summary::analyze_measurement(&ctx, &sdir, "baseline", Arc::new(|_| {}), None).unwrap();
     let props = summ["proposals"].as_array().unwrap().clone();
     assert!(!props.is_empty(), "{summ}");
+    // The UI reads the written summary through the server.
+    let st =
+        Arc::new(zpo::server::State::new(root.path().join("sessions"), ctx.clone(), None).unwrap());
+    let ui = zpo::server::get_json(&st, "/api/session/mini/baseline/summary").unwrap();
+    assert_eq!(ui["verdict"], summ["verdict"]);
+    assert_eq!(ui["proposals"], summ["proposals"]);
     // The command line prints the same numbers.
     let text = zpo::summary::conclusion_text(&summ);
     assert!(text.contains(summ["verdict"]["headline"].as_str().unwrap()), "{text}");

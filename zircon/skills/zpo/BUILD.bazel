@@ -30,6 +30,7 @@ _LIB_SRCS = [
     "src/report.rs",
     "src/roles.rs",
     "src/runner.rs",
+    "src/server.rs",
     "src/stats.rs",
     "src/summary.rs",
     "src/tasks.rs",
@@ -62,6 +63,10 @@ _TEST_DEPS = []
 rustc_library(
     name = "lib",
     srcs = _LIB_SRCS,
+    compile_data = [
+        "ui/index.html",
+        "ui/sw.js",
+    ],
     crate_name = "zpo",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
