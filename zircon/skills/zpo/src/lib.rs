@@ -30,6 +30,7 @@ pub mod topology;
 pub mod tp;
 pub mod trace_context;
 pub mod trace_db;
+pub mod ui_daemon;
 pub mod verdict;
 
 /// The version reported by `zpo --version`.

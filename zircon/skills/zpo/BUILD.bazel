@@ -40,6 +40,7 @@ _LIB_SRCS = [
     "src/tp/session.rs",
     "src/trace_context.rs",
     "src/trace_db.rs",
+    "src/ui_daemon.rs",
     "src/verdict.rs",
 ]
 
