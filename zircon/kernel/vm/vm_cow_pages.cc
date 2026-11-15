@@ -832,11 +832,49 @@ VmCowPages::VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint
 #endif
 }
 
-fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransition() {
+void VmCowPages::MaybeDeadTransition() {
+  Guard<CriticalMutex> guard{AssertOrderedLock, lock(), lock_order()};
+  // With the lock now held check if we even need to do a dead transition.
+  if (!should_dead_transition_locked()) {
+    return;
+  }
+  // If no parent, then there can be no sibling, so we can transition directly without allocating
+  // parent/sibling LockedPtrs or walking ancestors.
+  if (likely(!parent_)) {
+    DeadTransitionRootLocked();
+    return;
+  }
+  MaybeDeadTransitionWithParent(guard.take());
+}
+
+void VmCowPages::MaybeDeadTransitionWithParent(Guard<CriticalMutex>::Adoptable adopt) {
+  bool retry = false;
+  fbl::RefPtr<VmCowPages> deferred = MaybeDeadTransitionWithParentSingle(ktl::move(adopt), &retry);
+  VmCowPages* cur = retry ? this : deferred.get();
+  while (cur) {
+    Guard<CriticalMutex> guard{AssertOrderedLock, cur->lock(), cur->lock_order()};
+    if (!cur->should_dead_transition_locked()) {
+      return;
+    }
+    if (!cur->parent_) {
+      cur->DeadTransitionRootLocked();
+      return;
+    }
+    retry = false;
+    fbl::RefPtr<VmCowPages> next = cur->MaybeDeadTransitionWithParentSingle(guard.take(), &retry);
+    if (!retry) {
+      deferred = ktl::move(next);
+      cur = deferred.get();
+    }
+  }
+}
+
+fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
+    Guard<CriticalMutex>::Adoptable adopt, bool* out_retry) {
   // We perform a dead transition if |should_dead_transition_locked| is true, but in order to do the
   // transition we require holding multiple locks. Due to races with either other attempts at dead
-  // transitions, or other creation and deletions modifying the tree, we may need to attempt the
-  // lock acquisitions multiple times until we can get a stable snapshot.
+  // transitions, or other creation and deletions modifying the tree, the caller may need to retry
+  // the lock acquisitions until we can get a stable snapshot.
   // The purpose of acquiring all the locks here is to ensure that once we begin a dead transition
   // we can continuously hold all the locks that lead to that decision (namely our own), otherwise
   // we would need to reason about our state potentially changing mid way through after dropping our
@@ -846,86 +884,122 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransition() {
   // the right sibling (i.e. next in parents child list), and if no right sibling can skip. The
   // exception being when our parent is hidden and has exactly two children, in which case the left
   // sibling is required to perform the hidden parent merge step.
-  while (true) {
-    fbl::RefPtr<VmCowPages> sibling_ref;
-    VmCowPages* parent_raw;
-    // Use a subscope as we potentially need to drop and then reacquire the locks.
-    {
-      Guard<CriticalMutex> guard{AssertOrderedLock, lock(), lock_order()};
-      // With the lock now held check if we even need to do a dead transition.
-      if (!should_dead_transition_locked()) {
+  fbl::RefPtr<VmCowPages> sibling_ref;
+  VmCowPages* parent_raw;
+  // Use a subscope as we potentially need to drop and then reacquire the locks.
+  {
+    Guard<CriticalMutex> guard{AdoptLock, lock(), ktl::move(adopt)};
+    // Callers verify |should_dead_transition_locked()| and |parent_| under |lock()| and transfer
+    // the held lock here without dropping it.
+    DEBUG_ASSERT(should_dead_transition_locked());
+    DEBUG_ASSERT(parent_);
+    LockedPtr parent(parent_.get());
+    // If we are the only child, then no need to check for siblings.
+    if (parent.locked().children_list_len_locked() == 1) {
+      return DeadTransitionLocked(parent, LockedPtr());
+    }
+    // First check if there is a sibling to our right.
+    auto sibling_iter = ++parent.locked().children_list_.make_iterator(*this);
+    if (sibling_iter.IsValid()) {
+      // We found a sibling to our right, and so we can acquire its lock without dropping our own.
+      // However, we do need to drop the parent lock to do so. To do this we take a RefPtr to the
+      // sibling to ensure it stays alive, before dropping the parent lock, acquiring the sibling
+      // lock and reacquiring the parent lock. A new LockedPtr is used for the parent acquisition
+      // simply to allow the default destruction order to correctly release the locks in order.
+      sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&*sibling_iter, parent.locked().lock());
+      parent.release();
+      LockedPtr sibling = LockedPtr(sibling_ref.get(), lock_order() + 1);
+      LockedPtr parent2(parent_.get());
+      // We have continuously held our lock, so we know that parent_ is unchanged for us, but
+      // check if this is still our sibling or not by recalculating and comparing.
+      sibling_iter = ++parent2.locked().children_list_.make_iterator(*this);
+      if (!sibling_iter.IsValid() || sibling.get() != &*sibling_iter) {
+        // We raced and this sibling has gone away. Signal the caller to retry from the top.
+        *out_retry = true;
         return nullptr;
       }
-      // If no parent, then there can be no sibling, so can just do the transition.
-      if (!parent_) {
-        return DeadTransitionLocked(LockedPtr(), LockedPtr());
-      }
-      LockedPtr parent(parent_.get());
-      // If we are the only child, then no need to check for siblings.
-      if (parent.locked().children_list_len_locked() == 1) {
-        return DeadTransitionLocked(ktl::move(parent), LockedPtr());
-      }
-      // First check if there is a sibling to our right.
-      auto sibling_iter = ++parent.locked().children_list_.make_iterator(*this);
-      if (sibling_iter.IsValid()) {
-        // We found a sibling to our right, and so we can acquire its lock without dropping our own.
-        // However, we do need to drop the parent lock to do so. To do this we take a RefPtr to the
-        // sibling to ensure it stays alive, before dropping the parent lock, acquiring the sibling
-        // lock and reacquiring the parent lock. A new LockedPtr is used for the parent acquisition
-        // simply to allow the default destruction order to correctly release the locks in order.
-        sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&*sibling_iter, parent.locked().lock());
-        parent.release();
-        LockedPtr sibling = LockedPtr(sibling_ref.get(), lock_order() + 1);
-        LockedPtr parent2(parent_.get());
-        // We have continuously held our lock, so we know that parent_ is unchanged for us, but
-        // check if this is still our sibling or not by recalculating and comparing.
-        sibling_iter = ++parent2.locked().children_list_.make_iterator(*this);
-        if (!sibling_iter.IsValid() || sibling.get() != &*sibling_iter) {
-          // We raced and this sibling has gone away. For simplicity we just try again from the top.
-          continue;
-        }
-        return DeadTransitionLocked(parent2, sibling);
-      }
-      // There is no right sibling, so check if we need to get the left sibling. The left sibling is
-      // needed only if the parent is hidden and we are one of exactly two children.
-      if (!parent->is_hidden() || parent.locked().children_list_len_locked() != 2) {
-        return DeadTransitionLocked(parent, LockedPtr());
-      }
-      // Create a RefPtr to hold the sibling alive and stash the current raw value of parent_ (so we
-      // can detect any races later) then drop all the locks.
-      sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&parent.locked().children_list_.front(),
-                                                  parent.locked().lock());
-      DEBUG_ASSERT(sibling_ref.get() != this);
-      parent_raw = parent_.get();
+      return DeadTransitionLocked(parent2, sibling);
     }
-
-    // Reacquire the locks, sibling first as it is to the 'left' in list order.
-    LockedPtr sibling = LockedPtr(sibling_ref.get());
-    // We could have the same lock order as our sibling, so we use the gap in the lock orders to
-    // acquire.
-    Guard<CriticalMutex> guard{AssertOrderedLock, lock(), sibling_ref->lock_order() + 1};
-    // With our lock reacquired, check that this still needs a dead transition, as it could already
-    // have been done by someone else.
-    if (!should_dead_transition_locked()) {
-      return nullptr;
+    // There is no right sibling, so check if we need to get the left sibling. The left sibling is
+    // needed only if the parent is hidden and we are one of exactly two children.
+    if (!parent->is_hidden() || parent.locked().children_list_len_locked() != 2) {
+      return DeadTransitionLocked(parent, LockedPtr());
     }
-
-    // With both us and our sibling locked check that they are indeed still our sibling by ensuring
-    // we both have the same original parent. This check failing would imply that our sibling got
-    // dead transitioned and we merged with the parent. We might still need a dead transition, but
-    // the locks we need are now all different so we just retry from the top.
-    if (parent_.get() != parent_raw || sibling.locked().parent_.get() != parent_raw) {
-      continue;
-    }
-    LockedPtr parent(parent_.get());
-    // Even if parent didn't change it could have gained new children and we might be needing to
-    // acquire a right sibling instead. For simplicity just retry.
-    if (parent.locked().children_list_len_locked() != 2) {
-      continue;
-    }
-
-    return DeadTransitionLocked(parent, sibling);
+    // Create a RefPtr to hold the sibling alive and stash the current raw value of parent_ (so we
+    // can detect any races later) then drop all the locks.
+    sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&parent.locked().children_list_.front(),
+                                                parent.locked().lock());
+    DEBUG_ASSERT(sibling_ref.get() != this);
+    parent_raw = parent_.get();
   }
+
+  // Reacquire the locks, sibling first as it is to the 'left' in list order.
+  LockedPtr sibling = LockedPtr(sibling_ref.get());
+  // We could have the same lock order as our sibling, so we use the gap in the lock orders to
+  // acquire.
+  Guard<CriticalMutex> guard{AssertOrderedLock, lock(), sibling_ref->lock_order() + 1};
+  // With our lock reacquired, check that this still needs a dead transition, as it could already
+  // have been done by someone else.
+  if (!should_dead_transition_locked()) {
+    return nullptr;
+  }
+
+  // With both us and our sibling locked check that they are indeed still our sibling by ensuring
+  // we both have the same original parent. This check failing would imply that our sibling got
+  // dead transitioned and we merged with the parent. We might still need a dead transition, but
+  // the locks we need are now all different so we just retry from the top.
+  if (parent_.get() != parent_raw || sibling.locked().parent_.get() != parent_raw) {
+    *out_retry = true;
+    return nullptr;
+  }
+  LockedPtr parent(parent_.get());
+  // Even if parent didn't change it could have gained new children and we might be needing to
+  // acquire a right sibling instead. For simplicity just retry.
+  if (parent.locked().children_list_len_locked() != 2) {
+    *out_retry = true;
+    return nullptr;
+  }
+
+  return DeadTransitionLocked(parent, sibling);
+}
+
+void VmCowPages::DeadTransitionRootLocked() {
+  // Root-only fast path of DeadTransitionLocked; see DeadTransitionLocked for general lifecycle
+  // and locking details.
+  DEBUG_ASSERT(!parent_);
+  AssertCanary();
+  DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Alive);
+  set_life_cycle_locked(LifeCycle::Dying);
+
+  // Close any PageSource before removing pages (see DeadTransitionLocked).
+  if (page_source_) {
+    page_source_->Close();
+  }
+
+  // With no mappings or children referencing us, our priority count must be zero.
+  DEBUG_ASSERT(high_priority_count_locked() == 0);
+  CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
+
+  if (!is_hidden()) {
+    // Clear out all pages and references in our page list.
+    __UNINITIALIZED ScopedPageFreedList freed_list;
+    ReleaseAllOwnedPagesRootLocked(freed_list);
+    freed_list.FreePages(this);
+    DEBUG_ASSERT(page_list_locked().IsEmpty());
+  } else {
+    // Hidden nodes might have markers left in them (due to markers not being ref counted), but all
+    // pages and references should have been cleaned up when its children went away.
+    DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
+  }
+
+  // Unlike DeadTransitionLocked where RemoveChildLocked cleans up any cursors, here we have no
+  // parent and must erase from any cursor lists directly. As we have no parent and cannot have
+  // children the root and current cursor lists must be equivalent, so we only need to process one.
+  TreeWalkCursor::Erase(root_cursor_list_, this);
+  DEBUG_ASSERT(root_cursor_list_.is_empty());
+  DEBUG_ASSERT(cur_cursor_list_.is_empty());
+  DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Dying);
+  set_life_cycle_locked(LifeCycle::Dead);
 }
 
 fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent,
@@ -950,7 +1024,6 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
   // referencing us, and by extension our priority count must therefore be back to zero.
   DEBUG_ASSERT(high_priority_count_locked() == 0);
   CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
-  fbl::RefPtr<VmCowPages> deferred;
 
   if (!is_hidden()) {
     // Clear out all content that we can see. This means dropping references to any pages in our
@@ -965,21 +1038,15 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
     DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
   }
 
+  DEBUG_ASSERT(parent_);
   DEBUG_ASSERT(parent.get() == parent_.get());
-  if (parent_) {
-    parent.locked().RemoveChildLocked(this, sibling);
+  parent.locked().RemoveChildLocked(this, sibling);
 
-    // We removed a child from the parent, and so it may also need to be cleaned.
-    // Avoid recursing destructors and dead transitions when we delete our parent by using the
-    // deferred deletion method, i.e. return the parent_ and have the caller call dead transition
-    // on it.
-    deferred = ktl::move(parent_);
-  } else {
-    // If we had a parent then RemoveChildLocked would have cleaned up any cursors, but otherwise
-    // we must erase from any lists. As we have no parent and cannot have children the root and
-    // current cursor list must be equivalent, and so only need to process one.
-    TreeWalkCursor::Erase(root_cursor_list_, this);
-  }
+  // We removed a child from the parent, and so it may also need to be cleaned.
+  // Avoid recursing destructors and dead transitions when we delete our parent by using the
+  // deferred deletion method, i.e. return the parent_ and have the caller call dead transition
+  // on it.
+  fbl::RefPtr<VmCowPages> deferred = ktl::move(parent_);
 
   DEBUG_ASSERT(root_cursor_list_.is_empty());
   DEBUG_ASSERT(cur_cursor_list_.is_empty());
@@ -1930,8 +1997,7 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   // We just removed our parent, and so we have no parent and no sibling. Performing this dead
   // transition here ensures that we are not in an alive state, despite being detached from the
   // rest of the tree.
-  fbl::RefPtr<VmCowPages> deferred = DeadTransitionLocked(LockedPtr(), LockedPtr());
-  ASSERT(!deferred);
+  DeadTransitionRootLocked();
 
   // Things should be consistent after dropping one child and merging with the other.
   CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
@@ -2393,6 +2459,30 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
       continuous_attribution_tracker_locked().Decrement(1);
     }
   }
+}
+
+void VmCowPages::ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list) {
+  DEBUG_ASSERT(!is_hidden());
+  DEBUG_ASSERT(!parent_);
+  DEBUG_ASSERT(parent_limit_locked() == 0);
+
+  uint32_t populated_slots_removed_from_this = 0;
+  // Must record these to the continuous_attribution_tracker_ before returning.
+  auto do_record = fit::defer([&] {
+    if (populated_slots_removed_from_this > 0) {
+      AssertHeld(lock_ref());
+      continuous_attribution_tracker_locked().Decrement(populated_slots_removed_from_this);
+    }
+  });
+
+  __UNINITIALIZED BatchPQRemove page_remover(freed_list);
+  page_list_locked().RemoveAllContent([&](VmPageOrMarker&& p) {
+    if (p.IsPageOrRef() || p.IsParentContent()) {
+      ++populated_slots_removed_from_this;
+    }
+    page_remover.PushContent(&p);
+  });
+  page_remover.Flush();
 }
 
 void VmCowPages::ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len,

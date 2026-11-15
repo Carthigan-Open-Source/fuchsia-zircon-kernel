@@ -178,7 +178,6 @@ void VmObjectPaged::DestructorHelper() {
     UnpinAlwaysPinnedOnDestroy();
   }
 
-  fbl::RefPtr<VmCowPages> deferred;
   {
     Guard<CriticalMutex> guard{lock()};
     if (!is_reference() && reference_list_.is_empty()) {
@@ -187,11 +186,8 @@ void VmObjectPaged::DestructorHelper() {
       ClearOrMoveReferencesOnDestroyLocked();
     }
     DEBUG_ASSERT(reference_list_.is_empty());
-    deferred = cow_pages_;
   }
-  while (deferred) {
-    deferred = deferred->MaybeDeadTransition();
-  }
+  cow_pages_->MaybeDeadTransition();
 
   RehomeChildrenOnDestroy();
 }

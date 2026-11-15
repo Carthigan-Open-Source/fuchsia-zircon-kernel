@@ -859,11 +859,9 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   zx_status_t EvictLoanedPage(vm_page_t* page, uint64_t offset);
 
   // Potentially transitions from Alive->Dead if the cow pages is unreachable (i.e. has no
-  // paged_ref_ and no children). Used by the VmObjectPaged when it unlinks the paged_ref_, but
-  // prior to dropping the RefPtr, giving the VmCowPages a chance to transition.
-  // If a VmCowPages is returned then this is a parent that needs to have MaybeDeadTransition called
-  // on it.
-  fbl::RefPtr<VmCowPages> MaybeDeadTransition();
+  // paged_ref_ and no children), iteratively transitioning any newly unreachable ancestors. Used by
+  // VmObjectPaged when it unlinks the paged_ref_, prior to dropping the RefPtr.
+  void MaybeDeadTransition();
 
   // Helper to allocate a new page for the VMO, filling out the page request if necessary.
   zx_status_t AllocPage(vm_page_t** page, AnonymousPageRequest* page_request);
@@ -1015,11 +1013,20 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
            life_cycle_locked() == LifeCycle::Alive;
   }
 
-  // Transitions from Alive->Dead, freeing pages and cleaning up state. Responsibility of the caller
-  // to validate that it is correct to be doing this transition. If there is a parent_ then |parent|
-  // is locked pointer to it and |sibling| must be as documented in |RemoveChildLocked|
-  // Might return its parent_ RefPtr, which the caller must check if a dead transition is needed and
-  // then release the RefPtr.
+  // Fast path for transitioning a root VmCowPages (with no parent_) from Alive->Dead without
+  // allocating parent/sibling LockedPtrs or returning a deferred parent RefPtr.
+  void DeadTransitionRootLocked() TA_REQ(lock());
+
+  // Outlined slow paths for MaybeDeadTransition when |parent_| is non-null.
+  __NO_INLINE void MaybeDeadTransitionWithParent(Guard<CriticalMutex>::Adoptable adopt);
+  fbl::RefPtr<VmCowPages> MaybeDeadTransitionWithParentSingle(Guard<CriticalMutex>::Adoptable adopt,
+                                                              bool* out_retry);
+
+  // Transitions a child VmCowPages (with non-null |parent_|) from Alive->Dead, freeing pages and
+  // cleaning up state. Responsibility of the caller to validate that it is correct to be doing this
+  // transition. |parent| must be a locked pointer to |parent_| and |sibling| must be as documented
+  // in |RemoveChildLocked|. Returns its former |parent_| RefPtr, which the caller must check if a
+  // dead transition is needed and then release the RefPtr.
   fbl::RefPtr<VmCowPages> DeadTransitionLocked(const LockedPtr& parent, const LockedPtr& sibling)
       TA_REQ(lock());
 
@@ -1421,14 +1428,19 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
     ReleaseOwnedPagesRangeLocked(start, size_locked() - start, parent, freed_list);
   }
 
+  // Fast path for releasing all owned pages of a root VmCowPages (with no parent_).
+  __ALWAYS_INLINE void ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list)
+      TA_REQ(lock());
+
   // Similar to |ReleaseOwnedPagesLocked|, but only releases the specified range, and as such
   // provides no guarantee on the value of |parent_limit_|, with respect to |offset|, requiring the
   // caller to handle any issues with potential visibility into the parent range and content that
   // should no longer be referenced. More specifically, whereupon the conclusion of
   // |ReleaseOwnedPagesLocked| it can be assumed that |parent_limit_ <= start| it CANNOT be assumed
   // that |parent_limit_ <= offset|.
-  void ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len, const LockedPtr& parent,
-                                    ScopedPageFreedList& freed_list) TA_REQ(lock());
+  __NO_INLINE void ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len,
+                                                const LockedPtr& parent,
+                                                ScopedPageFreedList& freed_list) TA_REQ(lock());
 
   // When cleaning up a hidden vmo, merges the hidden vmo's content (e.g. page list, view
   // of the parent) into the remaining child.
@@ -1471,7 +1483,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // If |removed| has a sibling to its right (i.e. next in the children_list_) then |sibling| must
   // be a locked pointer to it. The exception being if this is a hidden node with two children, in
   // which case if |removed| is the right child then |sibling| should be set to the left child.
-  void RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling) TA_REQ(lock())
+  __NO_INLINE void RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling) TA_REQ(lock())
       TA_REQ(removed->lock());
 
   // Inserts a newly created VmCowPages into this hierarchy as a child of this VmCowPages.
