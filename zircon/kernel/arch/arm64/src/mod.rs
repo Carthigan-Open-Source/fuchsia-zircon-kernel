@@ -18,6 +18,8 @@ mod fpu;
 mod mmu;
 mod mmu_ffi;
 pub mod mp;
+#[cfg(ktest)]
+mod outline_atomics;
 mod periphmap;
 mod registers;
 pub mod restricted;

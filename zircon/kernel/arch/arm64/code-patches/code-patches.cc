@@ -10,11 +10,70 @@
 #include <cstdint>
 
 #include <arch/code-patches/case-id.h>
+#include <ktl/algorithm.h>
+#include <ktl/array.h>
+#include <ktl/span.h>
+#include <ktl/string_view.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/arm64/info.h>
 #include <phys/runtime/symbolize.h>
 
 #include "../smccc.h"
+
+namespace {
+
+// This yields the pieces of the alternative name for an -moutline-atomics
+// function, e.g. "lse/__aarch64_cas1_relax" for CodePatchId::kOutlineAtomicsFirst.
+// See <arch/code-patches/case-id.h> for how the case IDs are assigned.
+constexpr ktl::array<ktl::string_view, 6> OutlineAtomicNamePieces(CodePatchId case_id,
+                                                                  Arm64Atomics atomics) {
+#define TABLE_ENTRY(Name, name) #name##sv,
+  constexpr ktl::array kOps = {ARM64_OUTLINE_ATOMIC_OPS(TABLE_ENTRY)};
+  constexpr ktl::array kSizes = {ARM64_OUTLINE_ATOMIC_SIZES(TABLE_ENTRY)};
+  constexpr ktl::array kOrders = {ARM64_OUTLINE_ATOMIC_ORDERS(TABLE_ENTRY)};
+#undef TABLE_ENTRY
+  static_assert(kOps.size() == kArm64OutlineAtomicOps);
+  static_assert(kSizes.size() == kArm64OutlineAtomicSizes);
+  static_assert(kOrders.size() == kArm64OutlineAtomicOrders);
+
+  uint32_t index =
+      static_cast<uint32_t>(case_id) - static_cast<uint32_t>(CodePatchId::kOutlineAtomicsFirst);
+  ZX_DEBUG_ASSERT(index < kArm64OutlineAtomicCount);
+  const ktl::string_view order = kOrders[index % kOrders.size()];
+  index /= kOrders.size();
+  const ktl::string_view op = kOps[index % kOps.size()];
+  const ktl::string_view size = kSizes[index / kOps.size()];
+  return {Arm64AtomicsName(atomics), "/__aarch64_"sv, op, size, "_"sv, order};
+}
+
+consteval size_t MaxOutlineAtomicAlternativeSize() {
+  size_t max_size = 0;
+  for (Arm64Atomics atomics : {Arm64Atomics::kLlsc, Arm64Atomics::kLse}) {
+    for (uint32_t i = 0; i < kArm64OutlineAtomicCount; ++i) {
+      const auto id =
+          static_cast<CodePatchId>(static_cast<uint32_t>(CodePatchId::kOutlineAtomicsFirst) + i);
+      size_t size = 0;
+      for (ktl::string_view piece : OutlineAtomicNamePieces(id, atomics)) {
+        size += piece.size();
+      }
+      max_size = ktl::max(max_size, size);
+    }
+  }
+  return max_size;
+}
+
+using OutlineAtomicNameBuffer = ktl::array<char, MaxOutlineAtomicAlternativeSize()>;
+
+ktl::string_view OutlineAtomicAlternative(CodePatchId case_id, Arm64Atomics atomics,
+                                          OutlineAtomicNameBuffer& buffer) {
+  auto out = buffer.begin();
+  for (ktl::string_view piece : OutlineAtomicNamePieces(case_id, atomics)) {
+    out = ktl::copy(piece.begin(), piece.end(), out);
+  }
+  return {buffer.data(), static_cast<size_t>(out - buffer.begin())};
+}
+
+}  // namespace
 
 // Declared in <lib/code-patching/code-patches.h>.
 bool ArchPatchCode(code_patching::Patcher& patcher, const ArchPatchInfo& info,
@@ -77,6 +136,16 @@ bool ArchPatchCode(code_patching::Patcher& patcher, const ArchPatchInfo& info,
           break;
       }
       print({"CPU workaround SMCCC function is "sv, choice});
+      return true;
+    }
+
+    case CodePatchId::kOutlineAtomicsFirst... CodePatchId::kOutlineAtomicsLast: {
+      // See ArchPreparePatchInfo for how the choice is made.
+      ZX_ASSERT(info.atomics != Arm64Atomics::kAuto);
+      OutlineAtomicNameBuffer buffer;
+      ktl::string_view alternative = OutlineAtomicAlternative(case_id, info.atomics, buffer);
+      patcher.MandatoryPatchWithAlternative(insns, alternative);
+      print({"using alternative \"", alternative, "\""});
       return true;
     }
   }

@@ -148,6 +148,14 @@ inline constexpr auto Enum<Arm64AlternateVbar> = [](auto&& Switch) {
       .Case("smccc10", Arm64AlternateVbar::kSmccc10);
 };
 
+template <>
+inline constexpr auto Enum<Arm64Atomics> = [](auto&& Switch) {
+  return Switch  //
+      .Case(Arm64AtomicsName(Arm64Atomics::kAuto), Arm64Atomics::kAuto)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLlsc), Arm64Atomics::kLlsc)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLse), Arm64Atomics::kLse);
+};
+
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
 
 #if BOOT_OPTIONS_GENERATOR || defined(__x86_64__)

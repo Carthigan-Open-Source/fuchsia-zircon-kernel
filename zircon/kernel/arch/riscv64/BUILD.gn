@@ -426,3 +426,7 @@ if (toolchain_base_environment == "kernel") {
     testonly = true
   }
 }
+
+group("boot_tests") {
+  testonly = true
+}

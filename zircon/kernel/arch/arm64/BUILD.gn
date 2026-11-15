@@ -10,6 +10,8 @@ import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/zircon/zircon_toolchain_suite.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
+import("//zircon/kernel/kernel_shell_script.gni")
+import("//zircon/kernel/params.gni")
 
 if (toolchain_environment == "kernel.phys" ||
     toolchain_environment == "kernel") {
@@ -21,11 +23,28 @@ if (toolchain_environment == "kernel.phys" ||
       ":integer-register-abi",
       ":percpu-abi",
       ":thread-pointer-abi",
-
-      # Don't use the outline atomics since we don't have the helper functions.
-      # TODO(mcgrathr): use code-patching to define the outcalls for the kernel
-      "//build/config/arm64:no-outline-atomics",
     ]
+
+    # Only the kernel proper links in the helper functions.
+    if (toolchain_environment == "kernel") {
+      compiler_configs += [ ":outline-atomics" ]
+    } else {
+      compiler_configs += [ "//build/config/arm64:no-outline-atomics" ]
+    }
+  }
+
+  # Call the helper functions defined in outline-atomics/ for atomic
+  # read-modify-write operations, rather than generating LL/SC loops inline.
+  # Without LSE, the compiler expands those before register allocation, so a
+  # spill or reload can land between the load-exclusive and the
+  # store-exclusive, and then the loop isn't guaranteed to make progress.
+  #
+  # This doesn't cover everything: LLVM still expands atomic min, max, and
+  # nand, and all 16-byte atomic operations except compare-and-swap, to LL/SC
+  # loops in IR.
+  compiler_config("outline-atomics") {
+    cflags = [ "-moutline-atomics" ]
+    rust_target_features = [ "+outline-atomics" ]
   }
 
   # Don't use any FP / vector registers in kernel code.  They usually still
@@ -129,6 +148,10 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/system/ulib/pretty",
       "//zircon/system/ulib/zx",
     ]
+    if (toolchain_environment == "kernel") {
+      # Provide the functions called by code compiled with :outline-atomics.
+      deps += [ "outline-atomics" ]
+    }
   }
 
   library_headers("headers") {
@@ -366,6 +389,7 @@ if (toolchain_environment == "kernel.phys" ||
       "src/mmu_ffi.rs",
       "src/mod.rs",
       "src/mp.rs",
+      "src/outline_atomics.rs",
       "src/periphmap.rs",
       "src/registers.rs",
       "src/restricted.rs",
@@ -418,5 +442,103 @@ if (toolchain_environment == "kernel.phys" ||
 
   group("kernel-tests") {
     testonly = true
+  }
+} else if (!is_efi_toolchain) {
+  assert(current_cpu == "arm64")
+
+  # Known arm64 hardware with no FEAT_LSE (ARMv8.0 Cortex-A53 / Cortex-A73).
+  no_lse_envs = [
+    astro_env,
+    lilac_env,
+    sherlock_env,
+    sorrel_env,
+    vim3_env,
+  ]
+
+  # Known arm64 hardware with FEAT_LSE where auto chooses LL/SC instead
+  # (Cortex-A55).
+  unwanted_lse_envs = [ nelson_env ]
+
+  # Known arm64 hardware with FEAT_LSE that auto should use.  Under KVM, QEMU
+  # and crosvm pass `-cpu host` (while TCG uses `-cpu max`), so generic
+  # emulator environments depend on the host CPU; only emulator environments
+  # whose `host_device_type` pins a known ARMv8.2+ server CPU are listed.
+  wanted_lse_envs = [
+    ampere_altra_env,
+    ampere_one_env,
+    c4a_env,
+    crosvm_arm64_env,
+    iris_env,
+  ]
+
+  # All hardware and emulators, deduplicated.
+  all_envs = []
+  foreach(env, all_fuchsia_envs + kernel_test_environments) {
+    all_envs += [ env ]
+    all_envs -= [ env ]
+    all_envs += [ env ]
+  }
+
+  outline_atomics_boot_tests = [
+    # Default `kernel.arm64.atomics=auto` picks LL/SC both on hardware with
+    # no FEAT_LSE and on hardware with FEAT_LSE we avoid using.
+    {
+      name = "auto-llsc"
+      expected = "llsc"
+      environments = no_lse_envs + unwanted_lse_envs
+    },
+
+    # Default `kernel.arm64.atomics=auto` picks LSE on hardware with
+    # FEAT_LSE we want to use.
+    {
+      name = "auto-lse"
+      expected = "lse"
+      environments = wanted_lse_envs
+    },
+
+    # Forced `llsc` works on all hardware and emulators.
+    {
+      name = "llsc"
+      args = [ "kernel.arm64.atomics=llsc" ]
+      expected = "llsc"
+      environments = all_envs
+    },
+
+    # Forced `lse` works on all known hardware with FEAT_LSE, including hardware
+    # where `auto` chooses LL/SC.
+    {
+      name = "lse"
+      args = [ "kernel.arm64.atomics=lse" ]
+      expected = "lse"
+      environments = wanted_lse_envs + unwanted_lse_envs
+    },
+  ]
+
+  boot_test_deps = []
+  foreach(test, outline_atomics_boot_tests) {
+    test_target = "arm64-outline-atomics-${test.name}-boot-test"
+    boot_test_deps += [ ":$test_target" ]
+
+    kernel_shell_script_test(test_target) {
+      forward_variables_from(test,
+                             [
+                               "args",
+                               "environments",
+                             ])
+      script = [
+        "outline_atomics ${test.expected}",
+        "and ut arm64_outline_atomics",
+        "boot-test-success",
+        {
+          cuckoo = false
+          lines = [ "graceful-shutdown" ]
+        },
+      ]
+    }
+  }
+
+  group("boot_tests") {
+    testonly = true
+    deps = boot_test_deps
   }
 }

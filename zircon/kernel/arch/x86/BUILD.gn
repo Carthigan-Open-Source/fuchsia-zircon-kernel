@@ -562,3 +562,7 @@ group("kernel-tests") {
   testonly = true
   deps = [ ":tests" ]
 }
+
+group("boot_tests") {
+  testonly = true
+}

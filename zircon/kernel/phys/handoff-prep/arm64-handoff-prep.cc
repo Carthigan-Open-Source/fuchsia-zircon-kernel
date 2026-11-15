@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/arch/arm64/feature.h>
 #include <lib/arch/arm64/system.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/code-patching/code-patches.h>
@@ -125,11 +126,35 @@ Arm64AlternateVbar GetAlternateVbar() {
   return BootOptions::Get()->arm64_alternate_vbar;
 }
 
+bool HasLseAtomics() {
+  return arch::ArmIdAa64IsaR0El1::Read().atomic() != arch::ArmIdAa64IsaR0El1::Atomic::kNone;
+}
+
+bool AutoLseAtomics() {
+  // Cortex-A55 executes FEAT_LSE atomic instructions more slowly than the
+  // equivalent load-exclusive / store-exclusive loops in the uncontended case.
+  return HasLseAtomics() && !arch::ArmMidrEl1::Read().IsCortexA55();
+}
+
+Arm64Atomics UseAtomics() {
+  switch (BootOptions::Get()->arm64_atomics) {
+    case Arm64Atomics::kAuto:
+      return AutoLseAtomics() ? Arm64Atomics::kLse : Arm64Atomics::kLlsc;
+    case Arm64Atomics::kLse:
+      ZX_ASSERT_MSG(HasLseAtomics(), "kernel.arm64.atomics=lse but CPU does not support FEAT_LSE");
+      return Arm64Atomics::kLse;
+    case Arm64Atomics::kLlsc:
+      return Arm64Atomics::kLlsc;
+  }
+  ZX_PANIC("unexpected Arm64Atomics value");
+}
+
 }  // namespace
 
 ArchPatchInfo ArchPreparePatchInfo() {
   return ArchPatchInfo{
       .alternate_vbar = GetAlternateVbar(),
+      .atomics = UseAtomics(),
   };
 }
 
