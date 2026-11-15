@@ -24,3 +24,18 @@ impl StateInvalidator {
         }
     }
 }
+
+/// Allows hypervisor state to be invalidated.
+///
+/// This lets Rust code accept either the C++ [`StateInvalidator`] facade or a Rust type holding
+/// hypervisor state.
+pub trait Invalidate {
+    /// Invalidates the cached hypervisor state.
+    fn invalidate(&mut self);
+}
+
+impl Invalidate for StateInvalidator {
+    fn invalidate(&mut self) {
+        StateInvalidator::invalidate(self)
+    }
+}

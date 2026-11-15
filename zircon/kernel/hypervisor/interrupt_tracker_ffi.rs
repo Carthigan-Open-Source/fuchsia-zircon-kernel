@@ -13,7 +13,7 @@ use zr::static_assert;
 use zx_status::Status;
 
 use super::interrupt_tracker::{InterruptBitmap, InterruptTracker};
-use super::state_invalidator::StateInvalidator;
+use super::state_invalidator::{Invalidate, StateInvalidator};
 use crate::platform_rs::timer::InstantMono;
 
 type FfiInterruptBitmap = InterruptBitmap<8, 1>;
@@ -201,5 +201,5 @@ pub unsafe extern "C" fn rust_interrupt_tracker_wait(
     // pointer to a live, exclusively accessed `StateInvalidator` (`StateInvalidator` is a
     // zero-sized `OpaqueFacade`) for the duration of this call.
     let invalidator = unsafe { invalidator.as_mut() };
-    tracker.wait(deadline, invalidator)
+    tracker.wait(deadline, invalidator.map(|invalidator| invalidator as &mut dyn Invalidate))
 }

@@ -16,7 +16,7 @@ use zr::static_assert;
 use zx_status::Status;
 
 use super::ktrace::{VcpuBlockOp, VcpuMeta, ktrace_vcpu};
-use super::state_invalidator::StateInvalidator;
+use super::state_invalidator::Invalidate;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::event::AutounsignalEvent;
 use crate::platform_rs::timer::InstantMono;
@@ -239,7 +239,7 @@ impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
     pub fn wait(
         &self,
         deadline: InstantMono,
-        invalidator: Option<&mut StateInvalidator>,
+        invalidator: Option<&mut dyn Invalidate>,
     ) -> Result<(), Status> {
         if let Some(inv) = invalidator {
             inv.invalidate();
