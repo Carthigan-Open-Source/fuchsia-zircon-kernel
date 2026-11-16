@@ -88,6 +88,13 @@ FFI_ALWAYS_INLINE const uint8_t* cpp_boot_constants_system_version_string(size_t
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const uint8_t* cpp_boot_constants_elf_build_id(size_t* size) {
+  std::span<const std::byte> build_id = kBootConstants.elf_build_id.get();
+  *size = build_id.size();
+  return reinterpret_cast<const uint8_t*>(build_id.data());
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const uint8_t* cpp_phys_handoff_crashlog(size_t* size) {
   std::string_view crashlog = gPhysHandoff->crashlog.get();
   *size = crashlog.size();

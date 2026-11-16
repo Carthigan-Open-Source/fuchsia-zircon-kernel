@@ -54,11 +54,6 @@ use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zx_status::Status;
 use zx_types::ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI;
 
-#[cfg(sanitize = "address")]
-unsafe extern "C" {
-    fn asan_map_shadow_for(start: usize, size: usize);
-}
-
 const LOCAL_TRACE: u32 = 0;
 const TRACE_CONTEXT_SWITCH: bool = false;
 
@@ -2729,7 +2724,7 @@ impl ArmArchVmAspace {
         #[cfg(sanitize = "address")]
         if self.aspace_type == ArmAspaceType::kKernel {
             // SAFETY: `vaddr..vaddr + map_size` was just mapped into the kernel address space.
-            unsafe { asan_map_shadow_for(vaddr, map_size) };
+            unsafe { crate::instrumentation::asan::asan_map_shadow_for(vaddr, map_size) };
         }
 
         Ok(())
@@ -2875,7 +2870,12 @@ impl ArmArchVmAspace {
         #[cfg(sanitize = "address")]
         if self.aspace_type == ArmAspaceType::kKernel {
             // SAFETY: The kernel range starting at `vaddr` was just mapped into kernel space.
-            unsafe { asan_map_shadow_for(vaddr, count.saturating_mul(page::SIZE)) };
+            unsafe {
+                crate::instrumentation::asan::asan_map_shadow_for(
+                    vaddr,
+                    count.saturating_mul(page::SIZE),
+                );
+            }
         }
 
         Ok(())

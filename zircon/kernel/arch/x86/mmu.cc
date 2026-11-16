@@ -77,10 +77,6 @@ static pt_entry_t* root_page_table() {
 // the upper 512 GiB of the address space.
 paddr_t upper_512gib_page_table_phys;
 
-volatile pt_entry_t* x86_upper_512gib_page_table() {
-  return reinterpret_cast<pt_entry_t*>(paddr_to_physmap(upper_512gib_page_table_phys));
-}
-
 #if __has_feature(address_sanitizer)
 volatile pt_entry_t kasan_shadow_pt[NO_OF_PT_ENTRIES] __ALIGNED(kPageSize);  // Leaf page tables
 volatile pt_entry_t kasan_shadow_pd[NO_OF_PT_ENTRIES] __ALIGNED(kPageSize);  // Page directories

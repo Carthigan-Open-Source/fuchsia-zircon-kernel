@@ -276,13 +276,21 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
   ]
   raw_lines = [ "#![no_std]" ]
   var_allowlist = [
+    "ADDR_OFFSET",
     "KERNEL_ASPACE_BASE",
     "KERNEL_ASPACE_SIZE",
     "MMU_GUEST_SIZE_SHIFT",
+    "NO_OF_PT_ENTRIES",
+    "PDP_SHIFT",
+    "PD_SHIFT",
     "PFEX_.*",
+    "PT_SHIFT",
     "USER_ASPACE_BASE",
     "USER_ASPACE_SIZE",
     "USER_RESTRICTED_ASPACE_SIZE",
+    "X86_FLAGS_MASK",
+    "X86_KERNEL_KASAN_.*",
+    "X86_MMU_PG_.*",
     "X86_PAT_.*",
   ]
   notice_year = 2026

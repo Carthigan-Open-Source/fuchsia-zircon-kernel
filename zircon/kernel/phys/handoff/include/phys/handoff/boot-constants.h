@@ -80,5 +80,6 @@ extern "C" const uint8_t* cpp_boot_constants_kernel_debug_ident(size_t* size);
 extern "C" uint32_t cpp_boot_constants_hw_reboot_reason();
 extern "C" bool cpp_boot_constants_bypass_debuglog();
 extern "C" const uint8_t* cpp_boot_constants_system_version_string(size_t* size);
+extern "C" const uint8_t* cpp_boot_constants_elf_build_id(size_t* size);
 
 #endif  // ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_BOOT_CONSTANTS_H_

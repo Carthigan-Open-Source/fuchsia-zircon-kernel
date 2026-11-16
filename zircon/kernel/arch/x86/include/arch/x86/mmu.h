@@ -123,8 +123,6 @@ void x86_mmu_init();
 void x86_mmu_prevm_init();
 }
 
-volatile pt_entry_t* x86_upper_512gib_page_table();
-
 #endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MMU_H_

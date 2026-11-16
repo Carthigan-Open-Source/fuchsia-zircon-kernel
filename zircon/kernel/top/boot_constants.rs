@@ -21,6 +21,9 @@ unsafe extern "C" {
     /// `size`.
     fn cpp_boot_constants_system_version_string(size: &mut usize) -> *const u8;
 
+    /// Returns a pointer to `kBootConstants.elf_build_id` and writes its byte length to `size`.
+    fn cpp_boot_constants_elf_build_id(size: &mut usize) -> *const u8;
+
     /// Returns `kBootConstants.bypass_debuglog`.
     fn cpp_boot_constants_bypass_debuglog() -> bool;
 }
@@ -59,6 +62,17 @@ pub(crate) fn system_version_string() -> &'static [u8] {
     // modifies or frees, so the bytes are valid for `'static`.
     unsafe {
         let ptr = cpp_boot_constants_system_version_string(&mut size);
+        slice_from_raw_parts(ptr, size)
+    }
+}
+
+/// Returns `kBootConstants.elf_build_id`: the kernel's ELF build ID as raw bytes.
+pub(crate) fn elf_build_id() -> &'static [u8] {
+    let mut size = 0;
+    // SAFETY: The shim only reads `kBootConstants` and writes `size`. It returns a pointer to
+    // `size` bytes of permanent kernel RODATA, which is valid for `'static`.
+    unsafe {
+        let ptr = cpp_boot_constants_elf_build_id(&mut size);
         slice_from_raw_parts(ptr, size)
     }
 }

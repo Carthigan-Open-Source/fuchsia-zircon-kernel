@@ -626,6 +626,17 @@ mod kernel_asan {
     // free list or the OS.
     pub(super) type Quarantine = AsanQuarantine<Header>;
 
+    // Ensure the maximum allocation size plus its ASAN right redzone and header still fits within
+    // the largest non-OS allocation bucket.
+    zr::static_assert!(
+        SizeToIndexRet::size_to_index_allocating(
+            asan_heap_redzone_size(HEAP_MAX_ALLOC_SIZE) + HEAP_MAX_ALLOC_SIZE
+        )
+        .rounded_up
+            + size_of::<Header>()
+            <= HEAP_LARGE_ALLOC_BYTES
+    );
+
     /// Adds space at the end of the allocation for an ASAN right redzone.
     #[sanitize(address = "off")]
     #[inline]
@@ -635,21 +646,7 @@ mod kernel_asan {
         // A redzone is used to detect buffer overflows by oversizing the buffer and poisoning
         // the excess memory. The redzone is after the buffer - before the buffer is a
         // Header, which is also poisoned.
-        // SAFETY: `alloc_size <= HEAP_MAX_ALLOC_SIZE`, so `asan_heap_redzone_size` cannot
-        // overflow.
-        let (redzone, max_redzone) = unsafe {
-            (asan_heap_redzone_size(alloc_size), asan_heap_redzone_size(HEAP_MAX_ALLOC_SIZE))
-        };
-        let size = size + redzone;
-        // When we validated the max allocation size above, we did not take into account the
-        // asan redzone. Unfortunately this cannot presently be checked statically due to the
-        // asan_heap_redzone_size not being a constexpr, and so we check it here instead.
-        assert!(
-            SizeToIndexRet::size_to_index_allocating(max_redzone + HEAP_MAX_ALLOC_SIZE).rounded_up
-                + size_of::<Header>()
-                <= HEAP_LARGE_ALLOC_BYTES
-        );
-        size
+        size + asan_heap_redzone_size(alloc_size)
     }
 
     /// Poisons the allocation's header and trailing right redzone, while
