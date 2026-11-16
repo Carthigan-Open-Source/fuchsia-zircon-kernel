@@ -38,7 +38,7 @@ mod aspace_rs {
         self as vmar, MemoryPriority, VmAddressRegion, VmAddressRegionOpChildren,
     };
     use crate::vm::vm_address_region_enumerator::{
-        VmAddressRegionEnumerator, VmAddressRegionEnumeratorType,
+        MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
     };
     use crate::vm::vm_aspace::{
         ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, VmUsage, vmm_flag,
@@ -52,15 +52,15 @@ mod aspace_rs {
         make_committed_pager_vmo, make_private_attribution_counts,
     };
     use core::ffi::c_void;
+    use core::marker::PhantomData;
     use core::mem::{MaybeUninit, size_of, size_of_val};
-    use core::pin::Pin;
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
     use fbl::RefPtr;
     use kprint::kprintln;
     use ksync::LockToken;
     use page::SIZE as PAGE_SIZE_USIZE;
-    use pin_init::{PinInit, stack_pin_init};
+    use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_err, assert_nonnull, assert_ok, assert_true, expect_eq, expect_err,
         expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
@@ -2049,15 +2049,31 @@ mod aspace_rs {
     }
 
     // Helper class for writing tests against the pausable VmAddressRegionEnumerator
-    struct EnumeratorTestHelper {
-        enumerator_type: VmAddressRegionEnumeratorType,
-        vmo: Option<RefPtr<VmObjectPaged>>,
-        test_vmar: Option<RefPtr<VmAddressRegion>>,
+    trait EnumeratorItem {
+        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping;
     }
 
-    impl EnumeratorTestHelper {
-        fn new(enumerator_type: VmAddressRegionEnumeratorType) -> Self {
-            Self { enumerator_type, vmo: None, test_vmar: None }
+    impl EnumeratorItem for &vmar::VmAddressRegionOrMapping {
+        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping {
+            self
+        }
+    }
+
+    impl EnumeratorItem for &VmMapping {
+        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping {
+            self
+        }
+    }
+
+    struct EnumeratorTestHelper<T: VmAddressRegionEnumeratorType> {
+        vmo: Option<RefPtr<VmObjectPaged>>,
+        test_vmar: Option<RefPtr<VmAddressRegion>>,
+        _type: PhantomData<T>,
+    }
+
+    impl<T: VmAddressRegionEnumeratorType> EnumeratorTestHelper<T> {
+        fn new() -> Self {
+            Self { vmo: None, test_vmar: None, _type: PhantomData }
         }
 
         fn init(&mut self, aspace: &RefPtr<VmAspace>) -> Result<(), Status> {
@@ -2123,39 +2139,41 @@ mod aspace_rs {
             page_offset_begin: usize,
             page_offset_end: usize,
             token: &LockToken<'_, VmAspaceLockClass>,
-        ) -> impl PinInit<VmAddressRegionEnumerator<'a>> {
+        ) -> VmAddressRegionEnumerator<'a, T> {
             let test_vmar = self.test_vmar.as_ref().unwrap();
             let min_addr = test_vmar.base().0 + page_offset_begin * PAGE_SIZE_USIZE;
             let max_addr = test_vmar.base().0 + page_offset_end * PAGE_SIZE_USIZE;
-            VmAddressRegionEnumerator::new(
-                self.enumerator_type,
-                test_vmar,
-                min_addr,
-                max_addr,
-                token,
-            )
+            // SAFETY: The tests hold the aspace lock, and modify no region list, except while the
+            // enumerator is paused.
+            unsafe { VmAddressRegionEnumerator::new(test_vmar, min_addr, max_addr, token) }
         }
 
         fn resume(
             &self,
-            enumerator: Pin<&mut VmAddressRegionEnumerator<'_>>,
+            enumerator: &mut VmAddressRegionEnumerator<'_, T>,
             token: &LockToken<'_, VmAspaceLockClass>,
         ) {
-            enumerator.resume(token);
+            // SAFETY: The tests hold the aspace lock, and modify no region list, until the
+            // enumerator is paused again or dropped.
+            unsafe { enumerator.resume(token) };
         }
 
         fn expect_regions(
             &self,
-            mut enumerator: Pin<&mut VmAddressRegionEnumerator<'_>>,
+            enumerator: &mut VmAddressRegionEnumerator<'_, T>,
             token: &LockToken<'_, VmAspaceLockClass>,
             regions: &[ChildRegion],
-        ) -> bool {
+        ) -> bool
+        where
+            for<'b> T::Item<'b>: EnumeratorItem,
+        {
             let test_vmar = self.test_vmar.as_ref().unwrap();
             for region in regions {
                 assert!(region.page_offset_end > region.page_offset_begin);
-                let Some((region_or_mapping, _depth)) = enumerator.as_mut().next(token) else {
+                let Some((item, _depth)) = enumerator.next(token) else {
                     return false;
                 };
+                let region_or_mapping = item.region_or_mapping();
                 if region.mapping != region_or_mapping.is_mapping() {
                     return false;
                 }
@@ -2207,7 +2225,7 @@ mod aspace_rs {
         }
     }
 
-    impl Drop for EnumeratorTestHelper {
+    impl<T: VmAddressRegionEnumeratorType> Drop for EnumeratorTestHelper<T> {
         fn drop(&mut self) {
             self.destroy();
         }
@@ -2220,8 +2238,7 @@ mod aspace_rs {
 
         // Smoke test of a single region.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[ChildRegion {
                 mapping: true,
@@ -2229,18 +2246,17 @@ mod aspace_rs {
                 page_offset_end: 1,
             }]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 1, guard.token()));
+            let mut enumerator = test.enumerator(0, 1, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Unmap while iterating a subvmar and resume in the parent.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
@@ -2250,69 +2266,67 @@ mod aspace_rs {
                 ChildRegion { mapping: true, page_offset_begin: 7, page_offset_end: 8 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 10, guard.token()));
+            let mut enumerator = test.enumerator(0, 10, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
                     ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
                 ],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             // Unmap the entire subvmar we created
             guard.as_mut().call_unlocked(|| {
                 let _ = test.unmap(0, 7);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             // Last mapping should still be there.
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 7, page_offset_end: 8 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Pause immediately without enumerating when the start is a subvmar.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 2 },
                 ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 2, guard.token()));
-            enumerator.as_mut().pause(guard.token());
-            test.resume(enumerator.as_mut(), guard.token());
+            let mut enumerator = test.enumerator(0, 2, guard.token());
+            enumerator.pause(guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 2 },
                     ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
                 ],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Add future mapping.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
                 ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 3, guard.token()));
+            let mut enumerator = test.enumerator(0, 3, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 let _ = test.add_regions(&[ChildRegion {
                     mapping: true,
@@ -2320,34 +2334,33 @@ mod aspace_rs {
                     page_offset_end: 3,
                 }]);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
                     ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
                 ],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Replace the next mapping.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
                 ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 3, guard.token()));
+            let mut enumerator = test.enumerator(0, 3, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 }],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 let _ = test.unmap(1, 2);
                 let _ = test.add_regions(&[ChildRegion {
@@ -2356,62 +2369,60 @@ mod aspace_rs {
                     page_offset_end: 3,
                 }]);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 3 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Add earlier regions.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
                 ChildRegion { mapping: true, page_offset_begin: 3, page_offset_end: 4 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 4, guard.token()));
+            let mut enumerator = test.enumerator(0, 4, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 }],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 let _ = test.add_regions(&[
                     ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 1 },
                     ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 32 },
                 ]);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 3, page_offset_end: 4 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Replace current.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
                 ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 3, guard.token()));
+            let mut enumerator = test.enumerator(0, 3, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 }],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 let _ = test.unmap(1, 2);
                 let _ = test.add_regions(&[ChildRegion {
@@ -2420,31 +2431,30 @@ mod aspace_rs {
                     page_offset_end: 2,
                 }]);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Replace current and next with a single mapping.
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 },
                 ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 3 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 3, guard.token()));
+            let mut enumerator = test.enumerator(0, 3, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 1, page_offset_end: 2 }],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 let _ = test.unmap(1, 3);
                 let _ = test.add_regions(&[ChildRegion {
@@ -2453,17 +2463,17 @@ mod aspace_rs {
                     page_offset_end: 3,
                 }]);
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_false!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 0, page_offset_end: 3 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Start enumerating part way into a mapping.
         {
-            let mut test = EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::MappingsOnly);
+            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 6 },
@@ -2472,23 +2482,22 @@ mod aspace_rs {
                 ChildRegion { mapping: true, page_offset_begin: 6, page_offset_end: 7 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(3, 7, guard.token()));
-            enumerator.as_mut().pause(guard.token());
-            test.resume(enumerator.as_mut(), guard.token());
+            let mut enumerator = test.enumerator(3, 7, guard.token());
+            enumerator.pause(guard.token());
+            test.resume(&mut enumerator, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: true, page_offset_begin: 2, page_offset_end: 4 },
                     ChildRegion { mapping: true, page_offset_begin: 6, page_offset_end: 7 },
                 ],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Delete depth that was just yielded
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
@@ -2497,16 +2506,16 @@ mod aspace_rs {
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 10, guard.token()));
+            let mut enumerator = test.enumerator(0, 10, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
                 ],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 test.unmap(0, 9).unwrap();
                 test.add_regions(&[
@@ -2515,14 +2524,13 @@ mod aspace_rs {
                 ])
                 .unwrap();
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             // Subtree was deleted and the new one will not be yielded.
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Delete next depth to be yielded
         {
-            let mut test =
-                EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::VmarsAndMappings);
+            let mut test = EnumeratorTestHelper::<VmarsAndMappings>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
@@ -2531,16 +2539,16 @@ mod aspace_rs {
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 7 },
             ]));
             stack_pin_init!(let guard = test.lock().lock());
-            stack_pin_init!(let enumerator = test.enumerator(0, 10, guard.token()));
+            let mut enumerator = test.enumerator(0, 10, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 10 },
                     ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 9 },
                 ],
             ));
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(|| {
                 test.unmap(0, 8).unwrap();
                 test.add_regions(&[ChildRegion {
@@ -2550,13 +2558,13 @@ mod aspace_rs {
                 }])
                 .unwrap();
             });
-            test.resume(enumerator.as_mut(), guard.token());
+            test.resume(&mut enumerator, guard.token());
             // Subtree was deleted and the new one will not be yielded.
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
         // Nested mapping enumeration.
         {
-            let mut test = EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::MappingsOnly);
+            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 1000 },
@@ -2570,13 +2578,13 @@ mod aspace_rs {
             stack_pin_init!(let guard = test.lock().lock());
             // Attempt to query for each mapping using its exact location.
             for probe in [10usize, 110, 210] {
-                stack_pin_init!(let enumerator = test.enumerator(probe, probe + 5, guard.token()));
+                let mut enumerator = test.enumerator(probe, probe + 5, guard.token());
                 // The enumerator will accurately yield only this mapping.
                 // Furthermore, because mappings and VMARs are sorted, the enumerator naturally
                 // short-circuits as soon as `itr_->base() >= max_addr_` without iterating the rest
                 // of the tree.
                 expect_true!(test.expect_regions(
-                    enumerator.as_mut(),
+                    &mut enumerator,
                     guard.token(),
                     &[ChildRegion {
                         mapping: true,
@@ -2584,12 +2592,12 @@ mod aspace_rs {
                         page_offset_end: probe + 10,
                     }],
                 ));
-                expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+                expect_false!(enumerator.next(guard.token()).is_some());
             }
         }
         // Sub-VMAR entirely below min_addr_ is skipped.
         {
-            let mut test = EnumeratorTestHelper::new(VmAddressRegionEnumeratorType::MappingsOnly);
+            let mut test = EnumeratorTestHelper::<MappingsOnly>::new();
             assert_ok!(test.init(&aspace));
             expect_ok!(test.add_regions(&[
                 ChildRegion { mapping: false, page_offset_begin: 0, page_offset_end: 100 },
@@ -2601,13 +2609,13 @@ mod aspace_rs {
             // Querying starting at 105. This should skip descending into the first sub-VMAR
             // (0..100) because all its children are < min_addr_, and correctly fall through to
             // traverse the next sibling VMAR.
-            stack_pin_init!(let enumerator = test.enumerator(105, 120, guard.token()));
+            let mut enumerator = test.enumerator(105, 120, guard.token());
             expect_true!(test.expect_regions(
-                enumerator.as_mut(),
+                &mut enumerator,
                 guard.token(),
                 &[ChildRegion { mapping: true, page_offset_begin: 110, page_offset_end: 120 }],
             ));
-            expect_false!(enumerator.as_mut().next(guard.token()).is_some());
+            expect_false!(enumerator.next(guard.token()).is_some());
         }
 
         expect_ok!(aspace.destroy());

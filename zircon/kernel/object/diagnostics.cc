@@ -312,23 +312,6 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
   }
 }
 
-// Dumps VMOs under a VmAspace.
-class AspaceVmoDumper final : public VmEnumerator {
- public:
-  explicit AspaceVmoDumper(pretty::SizeUnit format_unit) : format_unit_(format_unit) {}
-  zx_status_t OnVmMapping(VmMapping* map, VmAddressRegion* vmar, uint depth,
-                          Guard<CriticalMutex>&) final TA_REQ(map->lock()) TA_REQ(vmar->lock()) {
-    auto vmo = map->vmo_locked();
-    DumpVmObject(*vmo, format_unit_, ZX_HANDLE_INVALID,
-                 /* rights */ 0u,
-                 /* koid */ vmo->user_id());
-    return ZX_ERR_NEXT;
-  }
-
- private:
-  pretty::SizeUnit format_unit_;
-};
-
 // Dumps all VMOs associated with a process.
 void DumpProcessVmObjects(zx_koid_t id, pretty::SizeUnit format_unit) {
   auto pd = ProcessDispatcher::LookupProcessById(id);
@@ -372,8 +355,7 @@ void DumpProcessVmObjects(zx_koid_t id, pretty::SizeUnit format_unit) {
   // Call DumpVmObject() on all VMOs under the process's VmAspace.
   printf("Mapped VMOs:\n");
   PrintVmoDumpHeader(/* handles */ false);
-  AspaceVmoDumper avd(format_unit);
-  pd->EnumerateAspaceChildren(&avd);
+  rust_diagnostics_dump_aspace_vm_objects(*pd, static_cast<char>(format_unit));
   PrintVmoDumpHeader(/* handles */ false);
 }
 
@@ -438,5 +420,11 @@ FFI_ALWAYS_INLINE void cpp_dump_process_vm_objects(zx_koid_t id, char format_uni
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_vm_object_cow_tree(zx_koid_t id) { DumpVmObjectCowTree(id); }
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_dump_vm_object(const VmObject& vmo, char format_unit, zx_handle_t handle,
+                                          zx_rights_t rights, zx_koid_t koid) {
+  DumpVmObject(vmo, static_cast<pretty::SizeUnit>(format_unit), handle, rights, koid);
+}
 
 }  // extern "C"

@@ -14,7 +14,7 @@ use super::attribution::AttributionCounts;
 use super::name::name_to_c_buf;
 use super::pmm;
 use super::vm_address_region_enumerator::{
-    VmAddressRegionEnumerator, VmAddressRegionEnumeratorType,
+    MappingsOnly, VmAddressRegionEnumerator, VmarsAndMappings,
 };
 use super::vm_aspace::{
     VmAspace, VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmAspaceRegionMutex,
@@ -38,7 +38,8 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use debug::{ltracef, ltracef_level};
-use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr};
+use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
+use kalloc::AllocError;
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
 use pin_init::{PinInit, pin_data};
@@ -114,7 +115,7 @@ pub enum MemoryPriority {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LifeCycleState {
+pub(super) enum LifeCycleState {
     /// Initial state: not yet in the address space layout, so no `destroy` is needed.
     NotReady = 0,
     /// Usual state: information is representative of the address space layout. Must be destroyed
@@ -123,21 +124,6 @@ pub enum LifeCycleState {
     /// Object is invalid.
     Dead = 2,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<LifeCycleState>()
-        == core::mem::size_of::<bindings::VmAddressRegionOrMapping_LifeCycleState>()
-);
-zr::static_assert!(
-    LifeCycleState::NotReady as u8
-        == bindings::VmAddressRegionOrMapping_LifeCycleState::NOT_READY as u8
-);
-zr::static_assert!(
-    LifeCycleState::Alive as u8 == bindings::VmAddressRegionOrMapping_LifeCycleState::ALIVE as u8
-);
-zr::static_assert!(
-    LifeCycleState::Dead as u8 == bindings::VmAddressRegionOrMapping_LifeCycleState::DEAD as u8
-);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +293,8 @@ impl VmAddressRegionOrMapping {
         self.state().is_mapping
     }
 
-    fn downcast(&self) -> RegionOrMapping<'_> {
+    pub(super) fn downcast(&self) -> RegionOrMapping<'_> {
+        self.state().canary.assert();
         if self.is_mapping() {
             // SAFETY: `self` is a `VmMapping`, as `is_mapping()` reports.
             let mapping =
@@ -348,8 +335,7 @@ impl VmAddressRegionOrMapping {
         self.as_vm_address_region_ptr().map(RefPtr::from_ref)
     }
 
-    pub fn as_vm_address_region_ptr(&self) -> Option<&VmAddressRegion> {
-        self.state().canary.assert();
+    fn as_vm_address_region_ptr(&self) -> Option<&VmAddressRegion> {
         match self.downcast() {
             RegionOrMapping::Region(region) => Some(region),
             RegionOrMapping::Mapping(_) => None,
@@ -377,8 +363,7 @@ impl VmAddressRegionOrMapping {
         }
     }
 
-    pub fn as_vm_mapping_ptr(&self) -> Option<&VmMapping> {
-        self.state().canary.assert();
+    pub(super) fn as_vm_mapping_ptr(&self) -> Option<&VmMapping> {
         match self.downcast() {
             RegionOrMapping::Mapping(mapping) => Some(mapping),
             RegionOrMapping::Region(_) => None,
@@ -597,7 +582,11 @@ impl VmAddressRegionOrMapping {
         *unsafe { self.state().memory_priority.get_mut(token) } = priority;
     }
 
-    pub fn parent_locked(&self, token: &LockToken<'_, VmAspaceLockClass>) -> *mut VmAddressRegion {
+    #[inline]
+    pub(super) fn parent_locked(
+        &self,
+        token: &LockToken<'_, VmAspaceLockClass>,
+    ) -> *mut VmAddressRegion {
         // SAFETY: The aspace lock is held.
         unsafe { *self.state().parent.get(token) }
     }
@@ -616,7 +605,7 @@ impl VmAddressRegionOrMapping {
     ///
     /// `ptr` must point to a live region or mapping allocated with `kalloc::Box` to which no
     /// reference remains.
-    #[inline]
+    #[cold]
     unsafe fn free(ptr: NonNull<Self>) {
         let raw = ptr.as_ptr().cast::<bindings::VmAddressRegionOrMapping>();
         // SAFETY: `ptr` points to a live region or mapping.
@@ -668,7 +657,7 @@ impl VmMapping {
     }
 }
 
-enum RegionOrMapping<'a> {
+pub(super) enum RegionOrMapping<'a> {
     Region(&'a VmAddressRegion),
     Mapping(&'a VmMapping),
 }
@@ -679,7 +668,6 @@ enum OwnedRegionOrMapping {
 }
 
 /// A representation of a contiguous range of virtual address space
-#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
 #[repr(transparent)]
 pub struct VmAddressRegion {
@@ -688,6 +676,40 @@ pub struct VmAddressRegion {
 }
 
 unsafe_pinned_drop_ffi!(VmAddressRegion, bindings::cpp_vm_address_region_destruct);
+
+// SAFETY: `allocate` and `allocate_uninit` allocate with `kalloc::Box`, and `recycle` and
+// `recycle_uninit` free with `kalloc::Box`.
+unsafe impl Recyclable for VmAddressRegion {
+    fn allocate(value: Self) -> Result<NonNull<Self>, AllocError> {
+        let ptr = kalloc::Box::into_raw(kalloc::Box::try_new(value)?);
+        // SAFETY: `Box::into_raw` returns a non-null pointer.
+        Ok(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    // Cold and out of line, so the destructor is not inlined into every `RefPtr` drop.
+    #[cold]
+    #[inline(never)]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
+        // afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
+
+// SAFETY: As for `Recyclable` above.
+unsafe impl UninitRecyclable for VmAddressRegion {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
+        let ptr = kalloc::Box::into_raw(kalloc::Box::try_new_uninit()?);
+        // SAFETY: `Box::into_raw` returns a non-null pointer.
+        Ok(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
+        // afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
 
 #[repr(C)]
 pub struct VmAddressRegionState {
@@ -1417,24 +1439,19 @@ impl VmAddressRegion {
         set_region_priority(self, token);
 
         // Enumerate all of the subregions below us.
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::VmarsAndMappings,
-            self,
-            0,
-            usize::MAX,
-            token,
-        ));
-        debug_assert!(self.lock_is_held());
-        while let Some((next, _)) = enumerator.as_mut().next(token) {
-            let next = ptr::from_ref(next);
-            // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in
-            // this loop, so `next` stays live for the duration of the iteration.
-            let next = unsafe { &*next };
-            if let Some(map) = next.as_vm_mapping_ptr() {
-                debug_assert!(map.lock_is_held());
-                map.set_memory_priority_locked::<false>(token, priority);
-            } else {
-                set_region_priority(next.as_vm_address_region_ptr().unwrap(), token);
+        // SAFETY: The aspace lock is held and no region list is modified for the enumerator's
+        // lifetime.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<VmarsAndMappings>::new(self, 0, usize::MAX, token)
+        };
+        // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in this
+        // loop, so `next` stays live for the duration of each iteration.
+        while let Some((next, _)) = unsafe { enumerator.next_unbound(token) } {
+            match next.downcast() {
+                RegionOrMapping::Mapping(map) => {
+                    map.set_memory_priority_locked::<false>(token, priority);
+                }
+                RegionOrMapping::Region(region) => set_region_priority(region, token),
             }
         }
         Ok(())
@@ -1559,24 +1576,21 @@ impl VmAddressRegion {
         let mut page_counts = AttributionCounts::default();
 
         // Enumerate all of the subregions below us & count allocated pages.
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::MappingsOnly,
-            self,
-            0,
-            usize::MAX,
-            guard.token(),
-        ));
-        debug_assert!(self.lock_is_held());
-        while let Some((next, _)) = enumerator.as_mut().next(guard.token()) {
-            if let Some(map) = next.as_vm_mapping() {
-                debug_assert!(map.lock_is_held());
-                enumerator.as_mut().pause(guard.token());
-                page_counts += map.get_attributed_memory_locked(guard.as_mut());
-                drop(map);
-                enumerator.as_mut().resume(guard.token());
-                if !self.is_alive_locked(guard.token()) {
-                    break;
-                }
+        // SAFETY: The aspace lock is held, and no region list is modified, except while the
+        // enumerator is paused.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<MappingsOnly>::new(self, 0, usize::MAX, guard.token())
+        };
+        while let Some((next, _)) = enumerator.next(guard.token()) {
+            let map = RefPtr::from_ref(next);
+            enumerator.pause(guard.token());
+            page_counts += map.get_attributed_memory_locked(guard.as_mut());
+            drop(map);
+            // SAFETY: The aspace lock is held, and no region list is modified, until the
+            // enumerator is paused again or dropped.
+            unsafe { enumerator.resume(guard.token()) };
+            if !self.is_alive_locked(guard.token()) {
+                break;
             }
         }
 
@@ -1854,21 +1868,16 @@ impl VmAddressRegion {
             return;
         }
 
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::MappingsOnly,
-            self,
-            0,
-            usize::MAX,
-            guard.token(),
-        ));
-        debug_assert!(self.lock_is_held());
-        while let Some((region_or_mapping, _)) = enumerator.as_mut().next(guard.token()) {
+        // SAFETY: The aspace lock is held, and no region list is modified, except while the
+        // enumerator is paused.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<MappingsOnly>::new(self, 0, usize::MAX, guard.token())
+        };
+        while let Some((region_or_mapping, _)) = enumerator.next(guard.token()) {
             // Presently we hold the lock, so we know that `region_or_mapping` is valid, but we want
             // to use this outside of the lock later on, and so we must upgrade it to a `RefPtr`.
-            let Some(mapping) = region_or_mapping.as_vm_mapping() else {
-                continue;
-            };
-            enumerator.as_mut().pause(guard.token());
+            let mapping = RefPtr::from_ref(region_or_mapping);
+            enumerator.pause(guard.token());
             guard.as_mut().call_unlocked(move || {
                 mapping.commit_high_memory_priority();
                 drop(mapping);
@@ -1877,7 +1886,9 @@ impl VmAddressRegion {
             if !validate(guard.token()) {
                 return;
             }
-            enumerator.as_mut().resume(guard.token());
+            // SAFETY: The aspace lock is held, and no region list is modified, until the enumerator
+            // is paused again or dropped.
+            unsafe { enumerator.resume(guard.token()) };
         }
     }
 
@@ -2119,19 +2130,13 @@ impl VmAddressRegion {
         // mapping in the range.
         {
             let token = &*token;
-            pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-                VmAddressRegionEnumeratorType::MappingsOnly,
-                self,
-                base.0,
-                end_addr_byte,
-                token,
-            ));
+            // SAFETY: The aspace lock is held and no region list is modified for the enumerator's
+            // lifetime.
+            let mut enumerator = unsafe {
+                VmAddressRegionEnumerator::<MappingsOnly>::new(self, base.0, end_addr_byte, token)
+            };
             let mut expected = base.0;
-            while let Some((entry, _)) = enumerator.as_mut().next(token) {
-                let mapping = entry.as_vm_mapping_ptr();
-                debug_assert!(mapping.is_some());
-                let mapping = mapping.unwrap();
-                debug_assert!(mapping.lock_is_held());
+            while let Some((mapping, _)) = enumerator.next(token) {
                 if mapping.base().0 > expected {
                     hint::cold_path();
                     return Err(Status::NOT_FOUND);
@@ -2178,23 +2183,15 @@ impl VmAddressRegion {
             }
         }
 
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::MappingsOnly,
-            self,
-            base.0,
-            end_addr_byte,
-            token,
-        ));
-        while let Some((entry, _)) = enumerator.as_mut().next(token) {
-            let mapping = entry.as_vm_mapping_ptr();
-            debug_assert!(mapping.is_some());
-            let mapping = ptr::from_ref(mapping.unwrap());
-            // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in
-            // this loop, so `mapping` stays live for the duration of the iteration.
-            let mapping = unsafe { &*mapping };
-
+        // SAFETY: The aspace lock is held, and no region list is modified, except while the
+        // enumerator is paused.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<MappingsOnly>::new(self, base.0, end_addr_byte, token)
+        };
+        // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in this
+        // loop, so `mapping` stays live for the duration of each iteration.
+        while let Some((mapping, _)) = unsafe { enumerator.next_unbound(token) } {
             // The last byte of the current region.
-            debug_assert!(mapping.lock_is_held());
             let (curr_end_byte, overflowed) = mapping.base().0.overflowing_add(mapping.size() - 1);
             assert!(!overflowed);
             let protect_base = mapping.base().0.max(base.0);
@@ -2208,7 +2205,7 @@ impl VmAddressRegion {
             // resume. We need to mutate permissions on all the mappings in the requested range
             // atomically (except for failure due to `Status::NO_MEMORY`) and so the lock must be
             // held throughout.
-            enumerator.as_mut().pause(token);
+            enumerator.pause(token);
             // SAFETY: `protect_size` is not zero, `protect_base` and `protect_size` are page
             // aligned, `[protect_base, protect_base + protect_size)` is within `mapping` and may
             // have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is
@@ -2225,7 +2222,9 @@ impl VmAddressRegion {
                 // provide a full unwind?
                 return Err(status);
             }
-            enumerator.as_mut().resume(token);
+            // SAFETY: The aspace lock is held, and no region list is modified, until the enumerator
+            // is paused again or dropped.
+            unsafe { enumerator.resume(token) };
         }
 
         Ok(())
@@ -2277,18 +2276,16 @@ impl VmAddressRegion {
         };
         validate(guard.token())?;
 
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::MappingsOnly,
-            self,
-            base.0,
-            last_addr,
-            guard.token(),
-        ));
+        // SAFETY: The aspace lock is held, and no region list is modified, except while the
+        // enumerator is paused.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<MappingsOnly>::new(self, base.0, last_addr, guard.token())
+        };
         let mut expected = base.0;
-        while let Some((region_or_mapping, _)) = enumerator.as_mut().next(guard.token()) {
+        while let Some((region_or_mapping, _)) = enumerator.next(guard.token()) {
             // Presently we hold the lock, so we know that `region_or_mapping` is valid, but we want
             // to use this outside of the lock later on, and so we must upgrade it to a `RefPtr`.
-            let mapping = region_or_mapping.as_vm_mapping().expect("mapping must be set");
+            let mapping = RefPtr::from_ref(region_or_mapping);
 
             // It's possible the mapping's base is less than `expected` if the first mapping is not
             // precisely aligned to the start of our range. After that its base should always be
@@ -2313,7 +2310,7 @@ impl VmAddressRegion {
 
             let vmo = mapping.vmo_locked(guard.token());
 
-            enumerator.as_mut().pause(guard.token());
+            enumerator.pause(guard.token());
             // The commit, decommit and prefetch ops check the maximal permissions of the mapping
             // and can be thought of as acting as if they perform a protect to add read or write
             // permissions. Since protect to add permissions through a parent VMAR is not valid we
@@ -2344,7 +2341,9 @@ impl VmAddressRegion {
             });
             // Since the lock was dropped we must re-validate before doing anything else.
             validate(guard.token())?;
-            enumerator.as_mut().resume(guard.token());
+            // SAFETY: The aspace lock is held, and no region list is modified, until the enumerator
+            // is paused again or dropped.
+            unsafe { enumerator.resume(guard.token()) };
 
             result?;
             expected += size;
@@ -2576,39 +2575,41 @@ impl VmAddressRegion {
     /// enumeration is returned.
     pub fn enumerate_children<E: VmEnumerator + ?Sized>(&self, ve: &mut E) -> Result<(), Status> {
         self.state().canary.assert();
-        let self_ref = RefPtr::from_ref(self);
         ksync::lock!(let mut guard = self.lock().lock());
         if self.state_locked(guard.token()) != LifeCycleState::Alive {
+            hint::cold_path();
             return Err(Status::BAD_STATE);
         }
-        match ve.on_vm_address_region(&self_ref, 0, guard.as_mut()) {
+        match ve.on_vm_address_region(self, 0, guard.as_mut()) {
             Status::NEXT => {}
             Status::STOP => return Ok(()),
             status => return Err(status),
         }
-        pin_init::stack_pin_init!(let enumerator = VmAddressRegionEnumerator::new(
-            VmAddressRegionEnumeratorType::VmarsAndMappings,
-            &self_ref,
-            0,
-            usize::MAX,
-            guard.token(),
-        ));
-        while let Some((region_or_mapping, depth)) = enumerator.as_mut().next(guard.token()) {
-            enumerator.as_mut().pause(guard.token());
-            let status = if let Some(mapping) = region_or_mapping.as_vm_mapping() {
-                ve.on_vm_mapping(&mapping, &self_ref, depth, guard.as_mut())
-            } else {
-                let vmar = region_or_mapping
-                    .as_vm_address_region()
-                    .expect("region_or_mapping must be a VmAddressRegion if not a VmMapping");
-                ve.on_vm_address_region(&vmar, depth, guard.as_mut())
+        // SAFETY: The aspace lock is held, and no region list is modified, except while the
+        // enumerator is paused.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<VmarsAndMappings>::new(self, 0, usize::MAX, guard.token())
+        };
+        while let Some((region_or_mapping, depth)) = enumerator.next(guard.token()) {
+            let region_or_mapping = RefPtr::from_ref(region_or_mapping);
+            enumerator.pause(guard.token());
+            let status = match region_or_mapping.downcast() {
+                RegionOrMapping::Mapping(mapping) => {
+                    ve.on_vm_mapping(mapping, self, depth, guard.as_mut())
+                }
+                RegionOrMapping::Region(vmar) => {
+                    ve.on_vm_address_region(vmar, depth, guard.as_mut())
+                }
             };
+            drop(region_or_mapping);
             match status {
                 Status::NEXT => {}
                 Status::STOP => return Ok(()),
                 status => return Err(status),
             }
-            enumerator.as_mut().resume(guard.token());
+            // SAFETY: The aspace lock is held, and no region list is modified, until the enumerator
+            // is paused again or dropped.
+            unsafe { enumerator.resume(guard.token()) };
         }
         Ok(())
     }
@@ -2688,7 +2689,7 @@ pub(crate) mod region_list {
         }
 
         #[inline]
-        fn is_valid(&self) -> bool {
+        pub(in crate::vm) fn is_valid(&self) -> bool {
             // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
             unsafe { bindings::cpp_vm_address_region_subregions_cursor_is_valid(self.raw.get()) }
         }
@@ -2710,6 +2711,16 @@ pub(crate) mod region_list {
         pub(in crate::vm) fn next(&mut self) {
             // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
             unsafe { bindings::cpp_vm_address_region_subregions_cursor_next(self.raw.get()) }
+        }
+
+        /// # Safety
+        ///
+        /// For `'b`, `self` and the references `get` returns are used only while the aspace lock
+        /// of the VMAR `self` points into is held and its region list is live and not modified
+        /// since `self` was made.
+        #[inline]
+        pub(in crate::vm) unsafe fn unbind<'b>(self) -> Cursor<'b> {
+            Cursor { raw: self.raw, _vmar: PhantomData }
         }
 
         /// # Safety
@@ -2743,6 +2754,25 @@ pub(crate) mod region_list {
                     other.raw.get(),
                 )
             }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The aspace lock or the region lock is held, and the region list of `vmar` is not modified,
+    /// for `'a`.
+    #[inline]
+    unsafe fn upper_bound_raw<'a>(vmar: &'a VmAddressRegion, key: VAddr) -> Cursor<'a> {
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `out` is valid for
+        // writes, and the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_upper_bound(
+                    vmar.as_ffi_ptr(),
+                    key.0,
+                    out.cast(),
+                )
+            })
         }
     }
 
@@ -2963,6 +2993,16 @@ pub(crate) mod region_list {
         }
     }
 
+    #[inline]
+    pub(in crate::vm) fn upper_bound_locked<'a>(
+        vmar: &'a VmAddressRegion,
+        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        addr: VAddr,
+    ) -> Cursor<'a> {
+        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
+        unsafe { upper_bound_raw(vmar, addr) }
+    }
+
     /// Returns a cursor to the first region with base strictly greater than `addr`, or an end
     /// cursor if no such region exists.
     #[inline]
@@ -2971,17 +3011,8 @@ pub(crate) mod region_list {
         _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
         addr: VAddr,
     ) -> Cursor<'a> {
-        // SAFETY: `vmar` is live, the region lock is held for `'a`, `out` is valid for writes, and
-        // the closure initializes `out` to a cursor into the region list of `vmar`.
-        unsafe {
-            Cursor::new(|out| {
-                bindings::cpp_vm_address_region_subregions_upper_bound(
-                    vmar.as_ffi_ptr(),
-                    addr.0,
-                    out.cast(),
-                )
-            })
-        }
+        // SAFETY: The region lock is held and the region list is not modified for `'a`.
+        unsafe { upper_bound_raw(vmar, addr) }
     }
 
     /// Returns a cursor to the first region in the list, or an end cursor if the list is empty.
@@ -3294,29 +3325,6 @@ pub extern "C" fn rust_vm_address_region_or_mapping_assert_canary(this: &VmAddre
 
 /// # Safety
 ///
-/// The aspace lock is held, or no other reference to `this` exists.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_state_locked(
-    this: &VmAddressRegionOrMapping,
-) -> LifeCycleState {
-    // SAFETY: The aspace lock is held by the caller, or no other reference to `this` exists.
-    unsafe { *this.state().life_cycle.get() }
-}
-
-/// # Safety
-///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_parent_locked(
-    this: &VmAddressRegionOrMapping,
-) -> *mut VmAddressRegion {
-    // SAFETY: The aspace lock is held by the caller.
-    let token = unsafe { LockToken::new() };
-    this.parent_locked(&token)
-}
-
-/// # Safety
-///
 /// `name` points to a null-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_state_init(
@@ -3342,11 +3350,6 @@ pub unsafe extern "C" fn rust_vm_address_region_destruct(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_name(this: &VmAddressRegion) -> *const c_char {
     this.state().name.as_ptr().cast()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_assert_canary(this: &VmAddressRegion) {
-    this.state().canary.assert();
 }
 
 #[unsafe(no_mangle)]

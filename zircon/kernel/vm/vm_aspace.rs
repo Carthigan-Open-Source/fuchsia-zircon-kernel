@@ -150,8 +150,7 @@ pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
 
 pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, TrackedCriticalMutex>;
 
-/// A collection of memory usage counts (`VmAspace::vm_usage_t`).
-#[repr(C)]
+/// A collection of memory usage counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VmUsage {
     /// A count of bytes covered by VmMapping ranges.
@@ -180,29 +179,6 @@ pub struct VmUsage {
     /// This number is strictly smaller than shared_bytes.
     pub scaled_shared_bytes: FractionalBytes,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<VmUsage>() == core::mem::size_of::<bindings::VmAspace_vm_usage_t>()
-);
-zr::static_assert!(
-    core::mem::align_of::<VmUsage>() == core::mem::align_of::<bindings::VmAspace_vm_usage_t>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(VmUsage, mapped_bytes)
-        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, mapped_bytes)
-);
-zr::static_assert!(
-    core::mem::offset_of!(VmUsage, private_bytes)
-        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, private_bytes)
-);
-zr::static_assert!(
-    core::mem::offset_of!(VmUsage, shared_bytes)
-        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, shared_bytes)
-);
-zr::static_assert!(
-    core::mem::offset_of!(VmUsage, scaled_shared_bytes)
-        == core::mem::offset_of!(bindings::VmAspace_vm_usage_t, scaled_shared_bytes)
-);
 
 /// The magic of a `VmAspace`.
 type VmAspaceCanary = Canary<{ fbl::magic(b"VMAS") }>;

@@ -27,7 +27,6 @@
 #include <object/shareable_process_state.h>
 #include <object/thread_dispatcher.h>
 #include <vm/attribution.h>
-#include <vm/vm_address_region.h>
 #include <vm/vm_aspace.h>
 
 class JobDispatcher;
@@ -142,19 +141,6 @@ class ProcessDispatcher final
   // Accessors.
   HandleTable& handle_table() { return shareable_state()->handle_table(); }
   const HandleTable& handle_table() const { return shareable_state()->handle_table(); }
-
-  void EnumerateAspaceChildren(VmEnumerator* ve) {
-    fbl::RefPtr<VmAddressRegion> root_vmar = shareable_state()->aspace()->RootVmar();
-    if (root_vmar) {
-      root_vmar->EnumerateChildren(ve);
-    }
-    if (restricted_aspace()) {
-      root_vmar = restricted_aspace()->RootVmar();
-      if (root_vmar) {
-        root_vmar->EnumerateChildren(ve);
-      }
-    }
-  }
 
   State state() const { return static_cast<State>(rust_process_dispatcher_state(this)); }
 

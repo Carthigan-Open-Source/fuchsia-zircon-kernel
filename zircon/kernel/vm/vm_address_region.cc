@@ -5,12 +5,10 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_address_region.h"
 
-#include <assert.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
-#include <vm/vm_address_region_enumerator.h>
 #include <vm/vm_object.h>
 
 #include "vm_priv.h"
@@ -87,46 +85,6 @@ VmObject::AttributionCounts VmAddressRegion::GetAttributedMemory() const {
   AttributionCounts counts;
   rust_vm_address_region_get_attributed_memory(this, &counts);
   return counts;
-}
-
-zx_status_t VmAddressRegion::EnumerateChildren(VmEnumerator* ve) {
-  AssertCanary();
-  DEBUG_ASSERT(ve != nullptr);
-  Guard<CriticalMutex> guard{lock()};
-  if (state_locked() != LifeCycleState::ALIVE) {
-    return ZX_ERR_BAD_STATE;
-  }
-  zx_status_t status = ve->OnVmAddressRegion(this, 0, guard);
-  if (status != ZX_ERR_NEXT) {
-    if (status == ZX_ERR_STOP) {
-      return ZX_OK;
-    }
-    return status;
-  }
-  VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::VmarsAndMappings, VmAddressRegion>
-      enumerator(*this, 0, UINT64_MAX);
-  AssertHeld(enumerator.lock_ref());
-  while (auto result = enumerator.next()) {
-    enumerator.pause();
-    if (VmMapping* mapping = result->region_or_mapping->as_vm_mapping_ptr(); mapping) {
-      DEBUG_ASSERT(mapping != nullptr);
-      AssertHeld(mapping->lock_ref());
-      status = ve->OnVmMapping(mapping, this, result->depth, guard);
-    } else {
-      VmAddressRegion* vmar = result->region_or_mapping->as_vm_address_region_ptr();
-      DEBUG_ASSERT(vmar != nullptr);
-      AssertHeld(vmar->lock_ref());
-      status = ve->OnVmAddressRegion(vmar, result->depth, guard);
-    }
-    if (status != ZX_ERR_NEXT) {
-      if (status == ZX_ERR_STOP) {
-        return ZX_OK;
-      }
-      return status;
-    }
-    enumerator.resume();
-  }
-  return ZX_OK;
 }
 
 zx_status_t VmAddressRegion::Unmap(vaddr_t base, size_t size,

@@ -38,6 +38,7 @@ use crate::platform_rs::timer::current_mono_time;
 use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_USER;
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::pmm::{self, AllocFailure, AllocFailureType};
+use crate::vm::vm_address_region::VmEnumerator;
 use crate::vm::vm_aspace::{ShareOpt, Type as AspaceType, VmAspace};
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -1865,6 +1866,20 @@ impl ProcessDispatcher {
         let (actual, available) = get_vm_aspace_maps(shareable_aspace, maps, max)?;
 
         Ok((actual + actual_r, available + available_r))
+    }
+
+    pub(super) fn enumerate_aspace_children(&self, ve: &mut impl VmEnumerator) {
+        // SAFETY: `create` and `create_shared` never publish a `ProcessDispatcher` unless
+        // `shareable_state.initialize(...)` returned `true`.
+        let shareable_aspace = unsafe { self.shareable_state().aspace() };
+        if let Some(root_vmar) = shareable_aspace.root_vmar() {
+            let _ = root_vmar.enumerate_children(ve);
+        }
+        if let Some(restricted_aspace) = self.restricted_aspace()
+            && let Some(root_vmar) = restricted_aspace.root_vmar()
+        {
+            let _ = root_vmar.enumerate_children(ve);
+        }
     }
 
     /// Writes the VMOs associated with this process into `vmos` and returns `(actual, available)`.

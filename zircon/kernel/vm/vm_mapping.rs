@@ -40,7 +40,8 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltracef, tracef};
-use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr};
+use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
+use kalloc::AllocError;
 use ksync::{KCell, LockToken};
 use libarch::store_memory_barrier;
 use pin_init::{PinInit, pin_data, stack_pin_init, stack_try_pin_init};
@@ -118,7 +119,6 @@ enum ActivateInsertRegions {
 }
 
 /// A representation of the mapping of a VMO into the address space
-#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
 #[repr(transparent)]
 pub struct VmMapping {
@@ -602,6 +602,34 @@ impl VmMappingState {
             object_offset,
             currently_faulting: KCell::new(None),
         }
+    }
+}
+
+// SAFETY: `allocate_uninit` allocates with `kalloc::Box`, and `recycle` and `recycle_uninit` free
+// with `kalloc::Box`.
+unsafe impl Recyclable for VmMapping {
+    // Cold and out of line, so the destructor is not inlined into every `RefPtr` drop.
+    #[cold]
+    #[inline(never)]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
+        // afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
+
+// SAFETY: As for `Recyclable` above.
+unsafe impl UninitRecyclable for VmMapping {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
+        let ptr = kalloc::Box::into_raw(kalloc::Box::try_new_uninit()?);
+        // SAFETY: `Box::into_raw` returns a non-null pointer.
+        Ok(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
+        // afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
     }
 }
 
@@ -4303,14 +4331,6 @@ pub unsafe extern "C" fn rust_vm_mapping_arch_mmu_flags_locked(
     // SAFETY: The aspace lock is held.
     let token = unsafe { LockToken::new() };
     this.arch_mmu_flags_locked(&token, VAddr(offset))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_vmo(this: &VmMapping) -> *mut bindings::VmObject {
-    match this.vmo() {
-        Some(vmo) => RefPtr::into_raw(vmo).cast_mut().cast(),
-        None => core::ptr::null_mut(),
-    }
 }
 
 #[unsafe(no_mangle)]

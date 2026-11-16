@@ -4,16 +4,36 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::diagnostics::ktrace_report_live_processes;
-#[cfg(console_enabled)]
+use super::diagnostics::{dump_aspace_vm_objects, ktrace_report_live_processes};
+use super::process_dispatcher::ProcessDispatcher;
+use crate::vm::vm_object::VmObject;
 use core::ffi::c_char;
-#[cfg(console_enabled)]
-use zx_types::zx_koid_t;
+use zx_types::{zx_handle_t, zx_koid_t, zx_rights_t};
 
 /// Emits a kernel object record for the kernel and every live process to the trace buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_ktrace_report_live_processes() {
     ktrace_report_live_processes();
+}
+
+/// Dumps the VMOs mapped under the VmAspace of `process`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_diagnostics_dump_aspace_vm_objects(
+    process: &ProcessDispatcher,
+    format_unit: c_char,
+) {
+    dump_aspace_vm_objects(process, format_unit);
+}
+
+unsafe extern "C" {
+    #[link_name = "cpp_dump_vm_object"]
+    pub(super) safe fn dump_vm_object(
+        vmo: &VmObject,
+        format_unit: c_char,
+        handle: zx_handle_t,
+        rights: zx_rights_t,
+        koid: zx_koid_t,
+    );
 }
 
 #[cfg(console_enabled)]

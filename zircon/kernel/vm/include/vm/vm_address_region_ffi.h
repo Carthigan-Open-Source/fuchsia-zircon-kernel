@@ -12,24 +12,6 @@
 
 #include <kernel/ffi.h>
 #include <vm/vm_address_region.h>
-#include <vm/vm_address_region_enumerator.h>
-
-struct CppVmAddressRegionEnumerator {
-  using VmarsAndMappings =
-      VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::VmarsAndMappings, VmAddressRegion>;
-  using MappingsOnly =
-      VmAddressRegionEnumerator<VmAddressRegionEnumeratorType::MappingsOnly, VmAddressRegion>;
-
-  CppVmAddressRegionEnumerator(VmAddressRegionEnumeratorType type, VmAddressRegion& vmar,
-                               vaddr_t min_addr, vaddr_t max_addr) TA_REQ(vmar.lock());
-  ~CppVmAddressRegionEnumerator();
-
-  VmAddressRegionEnumeratorType type;
-  union {
-    VmarsAndMappings vmars_and_mappings;
-    MappingsOnly mappings_only;
-  };
-};
 
 using VmMappingProtectionRangesCursor = VmMappingProtectionRanges::const_iterator;
 static_assert(sizeof(VmMappingProtectionRangesCursor) == kVmMappingProtectionRangesCursorSize);
@@ -57,15 +39,6 @@ VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
 VmAddressRegionOrMapping* cpp_vm_address_region_as_vm_address_region_or_mapping(
     VmAddressRegion* vmar);
 VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_or_mapping(VmMapping* mapping);
-
-void cpp_vm_address_region_enumerator_construct(
-    ffi::Uninitialized<CppVmAddressRegionEnumerator>* out, VmAddressRegionEnumeratorType type,
-    VmAddressRegion* vmar, vaddr_t min_addr, vaddr_t max_addr);
-void cpp_vm_address_region_enumerator_destroy(CppVmAddressRegionEnumerator* enumerator);
-VmAddressRegionOrMapping* cpp_vm_address_region_enumerator_next(
-    CppVmAddressRegionEnumerator* enumerator, uint* out_depth);
-void cpp_vm_address_region_enumerator_pause(CppVmAddressRegionEnumerator* enumerator);
-void cpp_vm_address_region_enumerator_resume(CppVmAddressRegionEnumerator* enumerator);
 
 void cpp_vm_mapping_construct(ffi::Uninitialized<VmMapping>* slot, VmAddressRegion* parent,
                               bool private_clone, vaddr_t base, size_t size, uint32_t vmar_flags,

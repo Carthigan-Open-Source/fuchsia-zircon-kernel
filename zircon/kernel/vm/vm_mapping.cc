@@ -41,10 +41,6 @@ VmMapping::~VmMapping() { rust_vm_mapping_destruct(this); }
 
 void VmMapping::fbl_recycle() { rust_vm_mapping_recycle(this); }
 
-fbl::RefPtr<VmObject> VmMapping::vmo() const {
-  return fbl::ImportFromRawPtr(rust_vm_mapping_vmo(this));
-}
-
 VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
   AttributionCounts counts;
   rust_vm_mapping_get_attributed_memory(this, &counts);

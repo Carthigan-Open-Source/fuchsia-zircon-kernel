@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::diagnostics_ffi::dump_vm_object;
 use super::io_buffer_dispatcher::IoBufferDispatcher;
 use super::job_dispatcher::JobEnumerator;
 use super::process_dispatcher::ProcessDispatcher;
@@ -19,21 +20,21 @@ use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator}
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::{FlagsRange, VmMapping};
 use crate::vm::vm_object::VmObject;
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char};
 use core::pin::Pin;
 use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, UniquePtr};
 use kprint::{kformat, kprintln};
 use zx_status::Status;
 use zx_types::{
-    ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR, ZX_KOID_FIRST,
-    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK, ZX_OBJ_TYPE_COUNTER,
-    ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION,
-    ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_MSI,
-    ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
-    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
-    ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_VCPU,
-    ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, ZX_RIGHT_APPLY_PROFILE, ZX_RIGHT_DESTROY,
+    ZX_HANDLE_INVALID, ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR,
+    ZX_KOID_FIRST, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK,
+    ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
+    ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT,
+    ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB,
+    ZX_OBJ_TYPE_MSI, ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS,
+    ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET,
+    ZX_OBJ_TYPE_STREAM, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER,
+    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, ZX_RIGHT_APPLY_PROFILE, ZX_RIGHT_DESTROY,
     ZX_RIGHT_DUPLICATE, ZX_RIGHT_ENUMERATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_POLICY,
     ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT, ZX_RIGHT_MANAGE_JOB, ZX_RIGHT_MANAGE_PROCESS,
     ZX_RIGHT_MANAGE_SOCKET, ZX_RIGHT_MANAGE_THREAD, ZX_RIGHT_MAP, ZX_RIGHT_READ,
@@ -67,7 +68,7 @@ use crate::kernel::thread;
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::DurationMono;
 #[cfg(console_enabled)]
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 #[cfg(console_enabled)]
 use core::ptr;
 #[cfg(console_enabled)]
@@ -448,6 +449,37 @@ pub fn get_process_vmos(
         Ok(())
     })?;
     Ok((actual, available))
+}
+
+/// Dumps VMOs under a `VmAspace`.
+struct AspaceVmoDumper {
+    format_unit: c_char,
+}
+
+impl VmEnumerator for AspaceVmoDumper {
+    fn on_vm_mapping(
+        &mut self,
+        map: &VmMapping,
+        _vmar: &VmAddressRegion,
+        _depth: u32,
+        guard: Pin<&mut VmAspaceGuard<'_>>,
+    ) -> Status {
+        let vmo = map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+        dump_vm_object(
+            &vmo,
+            self.format_unit,
+            ZX_HANDLE_INVALID,
+            /* rights */ 0,
+            /* koid */ vmo.user_id(),
+        );
+        Status::NEXT
+    }
+}
+
+/// Dumps all VMOs mapped in `process`'s address spaces using `format_unit`.
+pub(super) fn dump_aspace_vm_objects(process: &ProcessDispatcher, format_unit: c_char) {
+    let mut avd = AspaceVmoDumper { format_unit };
+    process.enumerate_aspace_children(&mut avd);
 }
 
 /// Machinery to walk over a job tree and run a callback on each process.

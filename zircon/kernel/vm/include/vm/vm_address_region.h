@@ -78,10 +78,6 @@ enum class VmAddressRegionOpChildren : bool {
 class VmAddressRegionOrMapping;
 class VmAddressRegion;
 class VmMapping;
-class VmEnumerator;
-enum class VmAddressRegionEnumeratorType : bool;
-template <VmAddressRegionEnumeratorType, typename>
-class VmAddressRegionEnumerator;
 
 extern "C" {
 void* cpp_vm_address_region_or_mapping_state(VmAddressRegionOrMapping* region_or_mapping);
@@ -129,10 +125,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   void AssertRegionOrMappingCanary() const;
   fbl::RefPtr<VmAddressRegion> as_vm_address_region();
   fbl::RefPtr<VmMapping> as_vm_mapping();
-  VmAddressRegion* as_vm_address_region_ptr();
-  const VmAddressRegion* as_vm_address_region_ptr() const;
-  VmMapping* as_vm_mapping_ptr();
-  const VmMapping* as_vm_mapping_ptr() const;
 
   // Dump debug info
   void DumpLocked(uint depth, bool verbose) const TA_REQ(region_lock()) TA_REQ(lock());
@@ -149,38 +141,15 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
     return aspace()->region_lock_ref();
   }
 
-  enum class LifeCycleState : uint8_t {
-    // Initial state: not yet in the address space layout, so no Destroy() is needed
-    NOT_READY,
-    // Usual state: information is representative of the address space layout. Must be destroyed
-    // before the last reference is dropped.
-    ALIVE,
-    // Object is invalid
-    DEAD
-  };
-
-  // Returns true if the instance is alive and reporting information that
-  // reflects the address space layout. |aspace()->lock()| must be held.
-  bool IsAliveLocked() const TA_REQ(lock()) {
-    AssertRegionOrMappingCanary();
-    return state_locked() == LifeCycleState::ALIVE;
-  }
-
  private:
   friend class fbl::Recyclable<VmAddressRegionOrMapping>;
   friend void* ::cpp_vm_address_region_or_mapping_state(VmAddressRegionOrMapping*);
   void fbl_recycle();
 
  protected:
-  template <VmAddressRegionEnumeratorType, typename>
-  friend class VmAddressRegionEnumerator;
-
   // destructor, should only be invoked from fbl_recycle
   ~VmAddressRegionOrMapping();
   friend fbl::RefPtr<VmAddressRegionOrMapping>;
-
-  LifeCycleState state_locked() const TA_REQ(lock());
-  VmAddressRegion* parent_locked() const TA_REQ(lock());
 
   VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags, VmAspace* aspace,
                            VmAddressRegion* parent, bool is_mapping);
@@ -210,10 +179,6 @@ const fbl::RefPtr<VmAspace>* rust_vm_address_region_or_mapping_aspace(
 void rust_vm_address_region_or_mapping_assert_canary(
     const VmAddressRegionOrMapping* region_or_mapping);
 bool rust_vm_address_region_or_mapping_is_mapping(
-    const VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegionOrMapping::LifeCycleState rust_vm_address_region_or_mapping_state_locked(
-    const VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegion* rust_vm_address_region_or_mapping_parent_locked(
     const VmAddressRegionOrMapping* region_or_mapping);
 fbl::RefCounted<VmAddressRegionOrMapping>* rust_vm_address_region_or_mapping_ref_counted(
     const VmAddressRegionOrMapping* region_or_mapping);
@@ -246,12 +211,6 @@ inline bool VmAddressRegionOrMapping::is_mapping() const {
 }
 inline void VmAddressRegionOrMapping::AssertRegionOrMappingCanary() const {
   rust_vm_address_region_or_mapping_assert_canary(this);
-}
-inline VmAddressRegionOrMapping::LifeCycleState VmAddressRegionOrMapping::state_locked() const {
-  return rust_vm_address_region_or_mapping_state_locked(this);
-}
-inline VmAddressRegion* VmAddressRegionOrMapping::parent_locked() const {
-  return rust_vm_address_region_or_mapping_parent_locked(this);
 }
 
 // A list of regions ordered by virtual address. Templated to allow for test code to avoid needing
@@ -695,12 +654,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   using AttributionCounts = VmObject::AttributionCounts;
   AttributionCounts GetAttributedMemory() const;
 
-  // Traverses this vmar (and any sub-vmars) starting at this node, in depth-first pre-order. See
-  // VmEnumerator for more details. If this vmar is not alive (in the LifeCycleState sense) or
-  // otherwise not enumerable this returns ZX_ERR_BAD_STATE, otherwise the result of enumeration is
-  // returned.
-  zx_status_t EnumerateChildren(VmEnumerator* ve) TA_EXCL(lock());
-
  protected:
   friend class VmAspace;
   friend lazy_init::Access;
@@ -709,9 +662,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   VmAddressRegion(VmAspace& aspace, vaddr_t base, size_t size, uint32_t vmar_flags);
   VmAddressRegion(VmAddressRegion& parent, vaddr_t base, size_t size, uint32_t vmar_flags,
                   const char* name);
-
-  template <VmAddressRegionEnumeratorType, typename>
-  friend class VmAddressRegionEnumerator;
 
   ~VmAddressRegion();
   friend void ::cpp_vm_address_region_destruct(VmAddressRegion*);
@@ -755,13 +705,7 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmAddressRegion);
 
-  void AssertCanary() const;
   OpaqueStorage<kVmAddressRegionStateSize, kVmAddressRegionStateAlign> opaque_storage_;
-
-  const RegionList<VmAddressRegionOrMapping>& subregions_locked() const
-      TA_REQ(lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return subregions_;
-  }
 
   RegionList<VmAddressRegionOrMapping> subregions_ TA_GUARDED(lock()) TA_GUARDED(region_lock());
 };
@@ -770,7 +714,6 @@ extern "C" {
 void rust_vm_address_region_state_init(void* storage, const char* name);
 void rust_vm_address_region_destruct(void* storage);
 const char* rust_vm_address_region_name(const VmAddressRegion* vmar);
-void rust_vm_address_region_assert_canary(const VmAddressRegion* vmar);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
                                                       VmAddressRegion** out);
@@ -801,7 +744,6 @@ void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
 }
 
 inline const char* VmAddressRegion::name() const { return rust_vm_address_region_name(this); }
-inline void VmAddressRegion::AssertCanary() const { rust_vm_address_region_assert_canary(this); }
 inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_has_parent(this); }
 
 extern "C" {
@@ -818,11 +760,7 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   arch_mmu_flags_t arch_mmu_flags_locked(vaddr_t offset) const TA_REQ(lock());
   uint64_t object_offset() const;
 
-  // Intended to be used from VmEnumerator callbacks where the aspace()->lock() will be held.
-  fbl::RefPtr<VmObject> vmo_locked() const TA_REQ(lock()) { return object_locked(); }
-  fbl::RefPtr<VmObject> vmo() const TA_EXCL(lock());
-
-  // Convenience wrapper for vmo()->DecommitRange() with the necessary
+  // Convenience wrapper for VmObject::DecommitRange() with the necessary
   // offset modification and locking.
   zx_status_t DecommitRange(size_t offset, size_t len) TA_EXCL(lock());
 
@@ -955,7 +893,6 @@ void rust_vm_mapping_destruct(VmMapping* mapping);
 const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
 arch_mmu_flags_t rust_vm_mapping_arch_mmu_flags_locked(const VmMapping* mapping, vaddr_t offset);
-VmObject* rust_vm_mapping_vmo(const VmMapping* mapping);
 void rust_vm_mapping_recycle(VmMapping* mapping);
 zx_status_t rust_vm_mapping_decommit_range(VmMapping* mapping, size_t offset, size_t len);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
@@ -1017,35 +954,6 @@ inline void VmMapping::MarkMergeable(fbl::RefPtr<VmMapping> mapping) {
   rust_vm_mapping_mark_mergeable(fbl::ExportToRawPtr(&mapping));
 }
 
-// Interface for walking a VmAspace-rooted VmAddressRegion/VmMapping tree.
-// Override this class and pass an instance to VmAddressRegion::EnumerateChildren().
-// VmAddressRegion::EnumerateChildren() will call the On* methods in depth-first pre-order.
-// ZX_ERR_NEXT and ZX_ERR_STOP can be used to control iteration, with any other status becoming the
-// return value of this method. The root VmAspace's lock is held during the traversal and passed in
-// to the callbacks as |guard|. A callback is permitted to temporarily drop the lock, using
-// |CallUnlocked|, although doing so invalidates the pointers and to use them without the lock held,
-// of after it is reacquired, they should first be turned into a RefPtr, with the caveat that they
-// might now refer to a dead, aka unmapped, object.
-class VmEnumerator {
- public:
-  // |depth| will be 0 for the root VmAddressRegion.
-  virtual zx_status_t OnVmAddressRegion(VmAddressRegion* vmar, uint depth,
-                                        Guard<CriticalMutex>& guard) TA_REQ(vmar->lock()) {
-    return ZX_ERR_NEXT;
-  }
-
-  // |vmar| is the parent of |map|.
-  virtual zx_status_t OnVmMapping(VmMapping* map, VmAddressRegion* vmar, uint depth,
-                                  Guard<CriticalMutex>& guard) TA_REQ(map->lock())
-      TA_REQ(vmar->lock()) {
-    return ZX_ERR_NEXT;
-  }
-
- protected:
-  VmEnumerator() = default;
-  ~VmEnumerator() = default;
-};
-
 // Now that all the sub-classes are defined finish declaring some inline VmAddressRegionOrMapping
 // methods.
 inline fbl::RefPtr<VmAddressRegion> VmAddressRegionOrMapping::as_vm_address_region() {
@@ -1056,44 +964,12 @@ inline fbl::RefPtr<VmAddressRegion> VmAddressRegionOrMapping::as_vm_address_regi
   return fbl::RefPtr<VmAddressRegion>(static_cast<VmAddressRegion*>(this));
 }
 
-inline VmAddressRegion* VmAddressRegionOrMapping::as_vm_address_region_ptr() {
-  AssertRegionOrMappingCanary();
-  if (unlikely(is_mapping())) {
-    return nullptr;
-  }
-  return static_cast<VmAddressRegion*>(this);
-}
-
-inline const VmAddressRegion* VmAddressRegionOrMapping::as_vm_address_region_ptr() const {
-  AssertRegionOrMappingCanary();
-  if (unlikely(is_mapping())) {
-    return nullptr;
-  }
-  return static_cast<const VmAddressRegion*>(this);
-}
-
 inline fbl::RefPtr<VmMapping> VmAddressRegionOrMapping::as_vm_mapping() {
   AssertRegionOrMappingCanary();
   if (!is_mapping()) {
     return nullptr;
   }
   return fbl::RefPtr<VmMapping>(static_cast<VmMapping*>(this));
-}
-
-inline VmMapping* VmAddressRegionOrMapping::as_vm_mapping_ptr() {
-  AssertRegionOrMappingCanary();
-  if (unlikely(!is_mapping())) {
-    return nullptr;
-  }
-  return static_cast<VmMapping*>(this);
-}
-
-inline const VmMapping* VmAddressRegionOrMapping::as_vm_mapping_ptr() const {
-  AssertRegionOrMappingCanary();
-  if (unlikely(!is_mapping())) {
-    return nullptr;
-  }
-  return static_cast<const VmMapping*>(this);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_

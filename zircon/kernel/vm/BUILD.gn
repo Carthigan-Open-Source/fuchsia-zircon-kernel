@@ -424,11 +424,9 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   ]
   type_allowlist = [
     "uint",
-    "vm::FractionalBytes",
     "VmAspace_AslrConfig",
     "VmAspace_ShareOpt",
     "VmAspace_Type",
-    "VmAspace_vm_usage_t",
     "VmAspace",
     "ArchVmAspace",
     "ArchVmAspaceInterface_ArchUnmapOptions",
@@ -443,7 +441,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   opaque_types = [
     "VmAspace",
     "ArchVmAspace",
-    "vm::FractionalBytes",
   ]
   type_blocklist = [ "crypto::Prng" ]
   function_blocklist = [ "VmAspace_.*" ]
@@ -538,11 +535,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_address_region_construct_child",
     "cpp_vm_address_region_construct_root",
     "cpp_vm_address_region_destruct",
-    "cpp_vm_address_region_enumerator_construct",
-    "cpp_vm_address_region_enumerator_destroy",
-    "cpp_vm_address_region_enumerator_next",
-    "cpp_vm_address_region_enumerator_pause",
-    "cpp_vm_address_region_enumerator_resume",
     "cpp_vm_address_region_or_mapping_state",
     "cpp_vm_address_region_or_mapping_lock_is_held",
     "cpp_vm_address_region_or_mapping_region_lock_is_held",
@@ -596,12 +588,9 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_mapping_state",
   ]
   type_allowlist = [
-    "CppVmAddressRegionEnumerator",
-    "LifeCycleState",
     "Mergeable",
     "UnmapOptions",
     "VmAddressRegion",
-    "VmAddressRegionEnumeratorType",
     "VmAddressRegionOpChildren",
     "VmAddressRegionOrMapping",
     "VmAddressRegionSubregionsCursor",
@@ -609,10 +598,8 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
     "arch_mmu_flags_t",
-    "uint",
   ]
   type_blocklist = [
-    "CppVmAddressRegionEnumerator_.*",
     "VmAspace",
     "VmAddressRegion_AttributionCounts",
     "VmAddressRegion_MapResult",
@@ -623,7 +610,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "zx_status_t",
   ]
   opaque_types = [
-    "CppVmAddressRegionEnumerator",
     "VmAddressRegion",
     "VmAddressRegionOrMapping",
     "VmAddressRegionSubregionsCursor",
@@ -632,14 +618,11 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VmMappingProtectionRangesCursor",
   ]
   rustified_enum = [
-    "VmAddressRegionEnumeratorType",
     "VmAddressRegionOpChildren",
-    "VmAddressRegionOrMapping_LifeCycleState",
     "VmMapping_Mergeable",
     "VmMapping_UnmapOptions",
   ]
   function_blocklist = [
-    "CppVmAddressRegionEnumerator_.*",
     "VmAddressRegion_.*",
     "VmAddressRegionOrMapping_.*",
     "VmMapping_.*",
