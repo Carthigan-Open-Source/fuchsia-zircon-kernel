@@ -1806,6 +1806,15 @@ static_assert!(
 static_assert!(offset_of!(Thread, restricted_state) == layout::ThreadLayout_kRestrictedStateOffset);
 #[cfg(with_lock_dep)]
 static_assert!(offset_of!(Thread, lock_state) == layout::ThreadLayout_kLockStateOffset);
+#[cfg(with_lock_dep)]
+static_assert!(
+    size_of::<crate::lockdep_rs::ThreadLockState>() == size_of::<layout::ThreadLockStateStorage>()
+);
+#[cfg(with_lock_dep)]
+static_assert!(
+    align_of::<crate::lockdep_rs::ThreadLockState>()
+        == align_of::<layout::ThreadLockStateStorage>()
+);
 static_assert!(offset_of!(Thread, aspace) == layout::ThreadLayout_kAspaceOffset);
 #[cfg(ktest)]
 static_assert!(
@@ -2243,6 +2252,21 @@ impl Thread {
         unsafe { Self::name_bytes_ptr(this, &mut res.buf) };
         res.len = name_buf_as_bytes(&res.buf).len();
         res
+    }
+
+    /// Raw place of `this`'s [`crate::lockdep_rs::ThreadLockState`] (`Thread::lock_state`),
+    /// without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[cfg(with_lock_dep)]
+    #[inline]
+    pub unsafe fn lock_state_ptr(this: *mut Self) -> *mut crate::lockdep_rs::ThreadLockState {
+        // SAFETY: `this` points to a valid `Thread` per the caller, `&raw mut` projects the
+        // `lock_state` field place without forming a reference to `Thread` or `lock_state`, and
+        // `ThreadLockState` has the same size and alignment as `ThreadLockStateStorage`.
+        unsafe { (&raw mut (*this).lock_state).cast() }
     }
 
     /// Writes `name` into `dst`, truncated so that it (including a trailing NUL byte) fits in
