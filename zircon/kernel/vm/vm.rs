@@ -295,7 +295,7 @@ pub(crate) unsafe fn vm_init_preheap() {
             kernel_heap_base,
             heap_bytes,
             vmar_flag::CAN_MAP_SPECIFIC | vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
-            c"kernel heap",
+            b"kernel heap",
         );
         // SAFETY: `KERNEL_HEAP_VMAR` is initialized at most once during single-threaded early boot
         // before any access.

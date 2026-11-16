@@ -27,15 +27,12 @@ static_assert(alignof(ffi::Uninitialized<VmAddressRegionSubregionsCursor>) ==
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
-FFI_ALWAYS_INLINE void cpp_vm_address_region_construct_root(
-    ffi::Uninitialized<VmAddressRegion>* slot, VmAspace* aspace, vaddr_t base, size_t size,
-    uint32_t vmar_flags) {
-  slot->Initialize(*aspace, base, size, vmar_flags);
-}
-FFI_ALWAYS_INLINE void cpp_vm_address_region_construct_child(
-    ffi::Uninitialized<VmAddressRegion>* slot, VmAddressRegion* parent, vaddr_t base, size_t size,
-    uint32_t vmar_flags, const char* name) {
-  slot->Initialize(*parent, base, size, vmar_flags, name);
+FFI_ALWAYS_INLINE void cpp_vm_address_region_construct(ffi::Uninitialized<VmAddressRegion>* slot,
+                                                       vaddr_t base, size_t size,
+                                                       uint32_t vmar_flags, VmAspace* aspace,
+                                                       VmAddressRegion* parent, const char* name,
+                                                       size_t name_len) {
+  slot->Initialize(base, size, vmar_flags, aspace, parent, name, name_len);
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_destruct(VmAddressRegion* vmar) {
   vmar->~VmAddressRegion();

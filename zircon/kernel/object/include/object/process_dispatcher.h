@@ -26,8 +26,6 @@
 #include <object/handle_table.h>
 #include <object/shareable_process_state.h>
 #include <object/thread_dispatcher.h>
-#include <vm/attribution.h>
-#include <vm/vm_aspace.h>
 
 class JobDispatcher;
 class ProcessDispatcher;
@@ -67,10 +65,7 @@ void rust_process_dispatcher_kill(ProcessDispatcher* process, int64_t retcode);
 void rust_process_dispatcher_get_task_runtime_stats(
     const ProcessDispatcher* process, ffi::Uninitialized<TaskRuntimeStats>* out_stats);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
-void rust_process_dispatcher_get_attributed_memory(
-    const ProcessDispatcher* process, ffi::Uninitialized<vm::AttributionCounts>* out_counts);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
-VmAspace* rust_process_dispatcher_restricted_aspace(const ProcessDispatcher* process);
 ProcessDispatcher* rust_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
 }  // extern "C"
 
@@ -165,22 +160,11 @@ class ProcessDispatcher final
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 
-  // This can be slow and inaccurate and should only be called from diagnostics code.
-  vm::AttributionCounts GetAttributedMemory() const {
-    ffi::Uninitialized<vm::AttributionCounts> counts;
-    rust_process_dispatcher_get_attributed_memory(this, &counts);
-    return counts.Get();
-  }
-
   // Look up a process given its koid.
   // Returns nullptr if not found.
   static fbl::RefPtr<ProcessDispatcher> LookupProcessById(zx_koid_t koid) {
     return fbl::ImportFromRawPtr(rust_process_dispatcher_lookup_process_by_id(koid));
   }
-
-  // Returns the "restricted" address space for a process, or nullptr if it does not have a
-  // restricted address space.
-  VmAspace* restricted_aspace() const { return rust_process_dispatcher_restricted_aspace(this); }
 
   // Dispatch a user exception to job debugger exception channels.
   void OnUserExceptionForJobDebugger(ThreadDispatcher* t, const arch_exception_context_t* context);

@@ -11,7 +11,6 @@ use super::job_dispatcher::JobDispatcher;
 use super::process_dispatcher::{ProcessDispatcher, ProcessDispatcherState, ShareableProcessState};
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
 use crate::kernel::task_runtime_stats::TaskRuntimeStats;
-use crate::vm::attribution::AttributionCounts;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
 use core::mem::MaybeUninit;
 use fbl::RefPtr;
@@ -284,37 +283,12 @@ pub extern "C" fn rust_process_dispatcher_debug_exceptionate(
     process.debug_exceptionate()
 }
 
-/// Writes the memory attributed to the process into `out_counts`.
-///
-/// # Safety
-///
-/// `out_counts` must point to valid uninitialized memory for `vm::AttributionCounts`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_get_attributed_memory(
-    process: &ProcessDispatcher,
-    out_counts: *mut MaybeUninit<AttributionCounts>,
-) {
-    let counts = process.get_attributed_memory();
-    // SAFETY: The caller guarantees `out_counts` points to valid memory.
-    unsafe { (*out_counts).write(counts) };
-}
-
 /// Returns a borrowed pointer to the process's `ShareableProcessState`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_process_dispatcher_shareable_state(
     process: &ProcessDispatcher,
 ) -> *mut ShareableProcessState {
     RefPtr::as_ptr(&process.state().shareable_state).cast_mut()
-}
-
-/// Returns a borrowed pointer to the process's restricted aspace, or null if it has none.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_restricted_aspace(
-    process: &ProcessDispatcher,
-) -> *mut VmAspace {
-    process
-        .restricted_aspace()
-        .map_or(core::ptr::null_mut(), |aspace| core::ptr::from_ref(aspace).cast_mut())
 }
 
 /// Looks up a process anywhere in the job tree by koid, returning an acquired reference or null.

@@ -2917,7 +2917,7 @@ mod aspace_rs {
                 base,
                 size,
                 0,
-                c"test region",
+                b"test region",
             ))
             .expect("test region allocation");
             assert!(vmar::region_list::is_range_available(

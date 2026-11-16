@@ -326,20 +326,6 @@ fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
   return fbl::ImportFromRawPtr(rust_vm_aspace_find_region(this, va));
 }
 
-zx_status_t VmAspace::PageFault(vaddr_t va, uint flags) {
-  return rust_vm_aspace_page_fault(this, va, flags);
-}
-
-zx_status_t VmAspace::SoftFault(vaddr_t va, uint flags) {
-  return rust_vm_aspace_soft_fault(this, va, flags);
-}
-
-zx_status_t VmAspace::SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
-  return rust_vm_aspace_soft_fault_in_range(this, va, flags, len);
-}
-
-zx_status_t VmAspace::AccessedFault(vaddr_t va) { return rust_vm_aspace_accessed_fault(this, va); }
-
 void VmAspace::Dump(bool verbose) const { rust_vm_aspace_dump(this, verbose); }
 
 void VmAspace::DumpAllAspaces(bool verbose) {
@@ -371,8 +357,6 @@ void VmAspace::InitializeAslr() {
   static_assert(sizeof(AslrConfig::seed) == crypto::Prng::kMinEntropy);
   aslr_prng().AddEntropy(aslr_seed(), sizeof(AslrConfig::seed));
 }
-
-uintptr_t VmAspace::vdso_code_address() const { return rust_vm_aspace_vdso_code_address(this); }
 
 void VmAspace::DropAllUserPageTables() {
   Guard<Mutex> guard{AspaceListLock::Get()};

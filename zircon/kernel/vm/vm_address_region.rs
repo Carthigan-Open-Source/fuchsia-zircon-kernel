@@ -42,10 +42,10 @@ use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable}
 use kalloc::AllocError;
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
-use pin_init::{PinInit, pin_data};
+use pin_init::{PinInit, pin_data, pin_init_from_closure};
 use vm_address_region_bindings as bindings;
 use vm_constants_rs as constants;
-use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
+use zr::{Opaque, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::{
     ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
@@ -677,15 +677,9 @@ pub struct VmAddressRegion {
 
 unsafe_pinned_drop_ffi!(VmAddressRegion, bindings::cpp_vm_address_region_destruct);
 
-// SAFETY: `allocate` and `allocate_uninit` allocate with `kalloc::Box`, and `recycle` and
-// `recycle_uninit` free with `kalloc::Box`.
+// SAFETY: `allocate_uninit` allocates with `kalloc::Box`, and `recycle` and `recycle_uninit` free
+// with `kalloc::Box`.
 unsafe impl Recyclable for VmAddressRegion {
-    fn allocate(value: Self) -> Result<NonNull<Self>, AllocError> {
-        let ptr = kalloc::Box::into_raw(kalloc::Box::try_new(value)?);
-        // SAFETY: `Box::into_raw` returns a non-null pointer.
-        Ok(unsafe { NonNull::new_unchecked(ptr) })
-    }
-
     // Cold and out of line, so the destructor is not inlined into every `RefPtr` drop.
     #[cold]
     #[inline(never)]
@@ -724,8 +718,8 @@ pub struct VmAddressRegionState {
 );
 
 impl VmAddressRegionState {
-    fn new(name: &CStr) -> Self {
-        Self { canary: Canary::new(), name: name_to_c_buf(name.to_bytes()) }
+    fn new(name: &[u8]) -> Self {
+        Self { canary: Canary::new(), name: name_to_c_buf(name) }
     }
 }
 
@@ -768,18 +762,54 @@ impl VmAddressRegion {
         unsafe { RefPtr::from_raw(region_or_mapping.cast()) }
     }
 
+    fn new(
+        base: usize,
+        size: usize,
+        vmar_flags: u32,
+        aspace: &VmAspace,
+        parent: Option<&VmAddressRegion>,
+        name: &[u8],
+    ) -> impl PinInit<Self> {
+        let init = move |slot: *mut Self| {
+            // SAFETY: `slot` is valid, uninitialized storage for a `VmAddressRegion` that is not
+            // moved until it is dropped, and `name` is valid for reads of `name.len()` bytes.
+            unsafe {
+                bindings::cpp_vm_address_region_construct(
+                    slot.cast(),
+                    base,
+                    size,
+                    vmar_flags,
+                    aspace.as_ffi_ptr().cast(),
+                    parent.map_or(ptr::null_mut(), Self::as_ffi_ptr),
+                    name.as_ptr().cast(),
+                    name.len(),
+                )
+            };
+            // SAFETY: `slot` was initialized above.
+            let this = unsafe { &*slot };
+            ltracef!("{:p}\n", this);
+            ltracef!("{:p} '{}'\n", this, zr::from_utf8_lossy(this.name().to_bytes()));
+            Ok(())
+        };
+        // SAFETY: `init` initializes every field of `slot` and never fails.
+        unsafe { pin_init_from_closure(init) }
+    }
+
     pub(crate) fn new_root(
         aspace: &VmAspace,
         base: usize,
         size: usize,
         vmar_flags: u32,
     ) -> impl PinInit<Self> {
-        pin_init_ffi!(
-            bindings::cpp_vm_address_region_construct_root,
-            aspace.as_ffi_ptr().cast(),
+        Self::new(
             base,
             size,
-            vmar_flags
+            vmar_flags | flag::CAN_RWX_FLAGS,
+            // We add in CAN_RWX_FLAGS above, since an address space can't usefully
+            // contain a process without all of these.
+            aspace,
+            None,
+            b"root",
         )
     }
 
@@ -789,19 +819,24 @@ impl VmAddressRegion {
     ///
     /// `kernel_aspace` is the kernel aspace, and this is its only root region.
     pub(super) unsafe fn new_kernel_root(kernel_aspace: &VmAspace) -> impl PinInit<Self> {
-        Self::new_root(
+        let root = Self::new_root(
             kernel_aspace,
             kernel_aspace.base(),
             kernel_aspace.size(),
             flag::CAN_MAP_SPECIFIC,
-        )
-        .pin_chain(|this: Pin<&mut Self>| {
+        );
+        let init = move |slot: *mut Self| {
+            // SAFETY: `slot` is valid, uninitialized storage for a `VmAddressRegion` that is not
+            // moved until it is dropped.
+            let Ok(()) = unsafe { root.__pinned_init(slot) };
             // Activate the kernel root aspace immediately
-            // SAFETY: `this` is being pin-initialized in place and has not been shared yet, so no
-            // other reference to it exists.
-            unsafe { *(**this).state().life_cycle.get() = LifeCycleState::Alive };
+            // SAFETY: `slot` was initialized above and has not been shared yet, so no other
+            // reference to it exists.
+            unsafe { *(**slot).state().life_cycle.get() = LifeCycleState::Alive };
             Ok(())
-        })
+        };
+        // SAFETY: `init` initializes every field of `slot` and never fails.
+        unsafe { pin_init_from_closure(init) }
     }
 
     pub(crate) fn new_child(
@@ -809,16 +844,9 @@ impl VmAddressRegion {
         base: usize,
         size: usize,
         vmar_flags: u32,
-        name: &CStr,
+        name: &[u8],
     ) -> impl PinInit<Self> {
-        pin_init_ffi!(
-            bindings::cpp_vm_address_region_construct_child,
-            parent.as_ffi_ptr(),
-            base,
-            size,
-            vmar_flags,
-            name.as_ptr(),
-        )
+        Self::new(base, size, vmar_flags, parent.aspace(), Some(parent), name)
     }
 
     pub(super) fn as_ffi_ptr(&self) -> *mut bindings::VmAddressRegion {
@@ -1073,8 +1101,6 @@ impl VmAddressRegion {
                 .ok()
                 .map(VmMapping::into_region_or_mapping)
             } else {
-                let name_buf = name_to_c_buf(name);
-                let name = CStr::from_bytes_until_nul(&name_buf).expect("name is null-terminated");
                 RefPtr::pin_init(VmAddressRegion::new_child(
                     self, new_base.0, size, vmar_flags, name,
                 ))
@@ -3680,20 +3706,31 @@ pub extern "C" fn rust_vm_address_region_or_mapping_ref_counted(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_assert_canary(this: &VmAddressRegionOrMapping) {
-    this.state().canary.assert();
+pub extern "C" fn rust_vm_address_region_or_mapping_as_vm_address_region(
+    this: &VmAddressRegionOrMapping,
+) -> Option<&VmAddressRegion> {
+    this.as_vm_address_region_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_or_mapping_as_vm_mapping(
+    this: &VmAddressRegionOrMapping,
+) -> Option<&VmMapping> {
+    this.as_vm_mapping_ptr()
 }
 
 /// # Safety
 ///
-/// `name` points to a null-terminated string.
+/// `name` points to `name_len` bytes that are valid for reads and not modified during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_address_region_state_init(
     storage: &mut MaybeUninit<VmAddressRegionState>,
     name: *const c_char,
+    name_len: usize,
 ) {
-    // SAFETY: `name` points to a null-terminated string.
-    let name = unsafe { CStr::from_ptr(name) };
+    // SAFETY: `name` points to `name_len` bytes that are valid for reads and not modified during
+    // the call.
+    let name = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), name_len) };
     storage.write(VmAddressRegionState::new(name));
 }
 
@@ -3709,31 +3746,8 @@ pub unsafe extern "C" fn rust_vm_address_region_destruct(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_name(this: &VmAddressRegion) -> *const c_char {
-    this.state().name.as_ptr().cast()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_has_parent(this: &VmAddressRegion) -> bool {
     this.has_parent()
-}
-
-/// # Safety
-///
-/// Nothing may access `[base, base + size)`, or the rest of any page (including any large page) it
-/// partly covers, in a way that relies on it staying mapped, and no Rust reference into that
-/// memory may be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_unmap(
-    this: &VmAddressRegion,
-    base: usize,
-    size: usize,
-    op_children: VmAddressRegionOpChildren,
-) -> zx_status_t {
-    // SAFETY: Nothing relies on `[base, base + size)`, or on the rest of any page (including any
-    // large page) it partly covers, staying mapped, and no Rust reference into that memory is
-    // live.
-    Status::result_into_raw(unsafe { this.unmap(VAddr(base), size, op_children) })
 }
 
 /// # Safety
@@ -3834,22 +3848,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy_locked(
         &mut region_token,
         &mut aspace_token,
     ))
-}
-
-/// # Safety
-///
-/// The region lock and the aspace lock are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_dump_locked(
-    this: &VmAddressRegionOrMapping,
-    depth: u32,
-    verbose: bool,
-) {
-    // SAFETY: The region lock is held by the caller.
-    let region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller.
-    let token = unsafe { LockToken::new() };
-    this.dump_locked(&region_token, &token, depth, verbose);
 }
 
 /// # Safety

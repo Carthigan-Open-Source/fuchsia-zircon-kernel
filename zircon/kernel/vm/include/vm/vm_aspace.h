@@ -155,27 +155,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   static void HarvestAllUserAccessedBits(NonTerminalAction non_terminal_action,
                                          TerminalAction terminal_action);
 
-  // Generates a soft fault against this aspace. This is similar to a PageFault except:
-  //  * This aspace may not currently be active and this does not have to be called from the
-  //    hardware exception handler.
-  //  * May be invoked spuriously in situations where the hardware mappings would have prevented a
-  //    real PageFault from occurring.
-  // May block on page requests and must be called without locks held.
-  zx_status_t SoftFault(vaddr_t va, uint flags) TA_EXCL(lock());
-  // Similar to SoftFault, but additionally takes a length indicating that the range of [va, va+len)
-  // is expected to be accessed with |flags| after resolving this fault. The aspace can take this
-  // range as a hint to attempt to preemptively avoid future faults.
-  // There are no alignment restrictions on |va| or |len|, although it is assumed that |len| is
-  // greater than zero.
-  zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) TA_EXCL(lock());
-
-  // Generates an accessed flag fault against this aspace. This is a specialized version of
-  // SoftFault that will only resolve a potential missing access flag and nothing else.
-  zx_status_t AccessedFault(vaddr_t va);
-
-  // Page fault routine. Should only be called by the hypervisor or by Thread::Current::Fault.
-  zx_status_t PageFault(vaddr_t va, uint flags) TA_EXCL(lock());
-
   // Convenience method for traversing the tree of VMARs to find the deepest
   // VMAR in the tree that includes *va*.
   // Returns nullptr if the aspace has been destroyed or is not yet initialized.
@@ -187,8 +166,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // TODO(teisenbe): remove uses of these in favor of new VMAR interfaces
   zx_status_t AllocPhysical(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                             paddr_t paddr, uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-
-  uintptr_t vdso_code_address() const;
 
   // Returns whether this aspace is currently set to be a high memory priority.
   bool IsHighMemoryPriority() const;
@@ -289,13 +266,7 @@ fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* as
 zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
                                           void** ptr, uint8_t align_pow2, paddr_t paddr,
                                           uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-zx_status_t rust_vm_aspace_soft_fault(VmAspace* aspace, vaddr_t va, uint flags);
-zx_status_t rust_vm_aspace_soft_fault_in_range(VmAspace* aspace, vaddr_t va, uint flags,
-                                               size_t len);
-zx_status_t rust_vm_aspace_accessed_fault(VmAspace* aspace, vaddr_t va);
-zx_status_t rust_vm_aspace_page_fault(VmAspace* aspace, vaddr_t va, uint flags);
 bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
-uintptr_t rust_vm_aspace_vdso_code_address(const VmAspace* aspace);
 VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
 void rust_vm_aspace_drop_user_page_tables(VmAspace* aspace);
 void rust_vm_aspace_dump(const VmAspace* aspace, bool verbose);

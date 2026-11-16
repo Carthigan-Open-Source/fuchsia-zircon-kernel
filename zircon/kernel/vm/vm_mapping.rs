@@ -44,7 +44,7 @@ use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable}
 use kalloc::AllocError;
 use ksync::{KCell, LockToken};
 use libarch::store_memory_barrier;
-use pin_init::{PinInit, pin_data, stack_pin_init, stack_try_pin_init};
+use pin_init::{PinInit, pin_data, pin_init_from_closure, stack_pin_init, stack_try_pin_init};
 use vm_address_region_bindings as bindings;
 use vm_constants_rs as constants;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
@@ -679,18 +679,29 @@ impl VmMapping {
         arch_mmu_flags: ArchMmuFlags,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
-        pin_init_ffi!(
-            bindings::cpp_vm_mapping_construct,
-            parent.as_ffi_ptr(),
-            private_clone,
-            base,
-            size,
-            vmar_flags,
-            RefPtr::into_raw(vmo).cast_mut().cast(),
-            vmo_offset,
-            arch_mmu_flags,
-            mergeable == Mergeable::Yes,
-        )
+        let init = move |slot: *mut Self| {
+            // SAFETY: `slot` is valid, uninitialized storage for a `VmMapping` that is not moved
+            // until it is dropped.
+            unsafe {
+                bindings::cpp_vm_mapping_construct(
+                    slot.cast(),
+                    parent.as_ffi_ptr(),
+                    private_clone,
+                    base,
+                    size,
+                    vmar_flags,
+                    RefPtr::into_raw(vmo).cast_mut().cast(),
+                    vmo_offset,
+                    arch_mmu_flags,
+                    mergeable == Mergeable::Yes,
+                )
+            };
+            // SAFETY: `slot` was initialized above.
+            unsafe { &*slot }.trace_new(vmo_offset);
+            Ok(())
+        };
+        // SAFETY: `init` initializes every field of `slot` and never fails.
+        unsafe { pin_init_from_closure(init) }
     }
 
     /// private constructor, use `VmAddressRegion::create...()` instead
@@ -707,19 +718,42 @@ impl VmMapping {
         ranges: Pin<&mut ProtectionRanges>,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
-        pin_init_ffi!(
-            bindings::cpp_vm_mapping_construct_with_ranges,
-            parent.as_ffi_ptr(),
-            private_clone,
-            base,
-            size,
-            vmar_flags,
-            RefPtr::into_raw(vmo).cast_mut().cast(),
-            vmo_offset,
-            first_mmu_flags,
-            ranges.as_ffi_ptr(),
-            mergeable == Mergeable::Yes,
-        )
+        let init = move |slot: *mut Self| {
+            // SAFETY: `slot` is valid, uninitialized storage for a `VmMapping` that is not moved
+            // until it is dropped.
+            unsafe {
+                bindings::cpp_vm_mapping_construct_with_ranges(
+                    slot.cast(),
+                    parent.as_ffi_ptr(),
+                    private_clone,
+                    base,
+                    size,
+                    vmar_flags,
+                    RefPtr::into_raw(vmo).cast_mut().cast(),
+                    vmo_offset,
+                    first_mmu_flags,
+                    ranges.as_ffi_ptr(),
+                    mergeable == Mergeable::Yes,
+                )
+            };
+            // SAFETY: `slot` was initialized above.
+            unsafe { &*slot }.trace_new(vmo_offset);
+            Ok(())
+        };
+        // SAFETY: `init` initializes every field of `slot` and never fails.
+        unsafe { pin_init_from_closure(init) }
+    }
+
+    fn trace_new(&self, vmo_offset: u64) {
+        ltracef!("{:p}\n", self);
+        ltracef!(
+            "{:p} aspace {:p} base {:#x} size {:#x} offset {:#x}\n",
+            self,
+            &**self.aspace(),
+            self.base().0,
+            self.size(),
+            vmo_offset
+        );
     }
 
     fn as_ffi_ptr(&self) -> *mut bindings::VmMapping {

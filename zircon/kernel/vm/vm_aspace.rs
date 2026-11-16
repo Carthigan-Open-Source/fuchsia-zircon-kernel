@@ -1629,70 +1629,6 @@ unsafe extern "C" fn rust_vm_aspace_drop_user_page_tables(this: &VmAspace) {
     unsafe { this.drop_user_page_tables() };
 }
 
-/// # Safety
-///
-/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
-/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
-/// `VmObject` lock, and `this` is a user or guest-physical aspace.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_soft_fault(
-    this: &VmAspace,
-    va: usize,
-    flags: u32,
-) -> Result<(), Status> {
-    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
-    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
-    // user or guest-physical aspace.
-    unsafe { this.soft_fault(va, flags) }
-}
-
-/// # Safety
-///
-/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
-/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
-/// `VmObject` lock, and `this` is a user or guest-physical aspace.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_soft_fault_in_range(
-    this: &VmAspace,
-    va: usize,
-    flags: u32,
-    len: usize,
-) -> Result<(), Status> {
-    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
-    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
-    // user or guest-physical aspace.
-    unsafe { this.soft_fault_in_range(va, flags, len) }
-}
-
-/// # Safety
-///
-/// The arch aspace of `this` is initialized and `this` is not unified.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_accessed_fault(
-    this: &VmAspace,
-    va: usize,
-) -> Result<(), Status> {
-    // SAFETY: The arch aspace of `this` is initialized and `this` is not unified.
-    unsafe { this.accessed_fault(va) }
-}
-
-/// # Safety
-///
-/// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace of
-/// `this` is initialized and `this` is not unified. Otherwise the calling thread holds no
-/// `VmObject` lock, and `this` is a user or guest-physical aspace.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_page_fault(
-    this: &VmAspace,
-    va: usize,
-    flags: u32,
-) -> Result<(), Status> {
-    // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace of `this` is initialized and
-    // `this` is not unified. Otherwise the calling thread holds no `VmObject` lock, and `this` is a
-    // user or guest-physical aspace.
-    unsafe { this.page_fault(va, flags) }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_find_region(
     this: &VmAspace,
@@ -1738,11 +1674,6 @@ unsafe extern "C" fn rust_vm_aspace_alloc_physical(
         unsafe { *ptr = ptr::with_exposed_provenance_mut(base) };
     }
     Ok(())
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_vdso_code_address(this: &VmAspace) -> usize {
-    this.vdso_code_address()
 }
 
 #[unsafe(no_mangle)]
