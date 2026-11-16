@@ -1559,6 +1559,39 @@ impl MemoryAllocationState {
     }
 }
 
+/// Buffering for Debuglog output (C++ `Thread::Linebuffer`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct Linebuffer {
+    /// Number of bytes of `buffer` in use.
+    pub pos: usize,
+    /// Output buffered until the next newline or until the buffer is full.
+    pub buffer: [u8; Self::BUFFER_SIZE],
+}
+
+impl Linebuffer {
+    /// Size in bytes of `buffer`.
+    pub const BUFFER_SIZE: usize = 128;
+
+    /// Creates an empty line buffer.
+    pub const fn new() -> Self {
+        Self { pos: 0, buffer: [0; Self::BUFFER_SIZE] }
+    }
+}
+
+impl Default for Linebuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Compile-time layout assertions against <kernel/thread_layout.h>.
+static_assert!(Linebuffer::BUFFER_SIZE == layout::ThreadLinebufferLayout_kBufferSize);
+static_assert!(size_of::<Linebuffer>() == size_of::<layout::ThreadLinebufferStorage>());
+static_assert!(align_of::<Linebuffer>() == align_of::<layout::ThreadLinebufferStorage>());
+static_assert!(offset_of!(Linebuffer, pos) == layout::ThreadLinebufferLayout_kPosOffset);
+static_assert!(offset_of!(Linebuffer, buffer) == layout::ThreadLinebufferLayout_kBufferOffset);
+
 /// A Zircon kernel thread.
 ///
 /// Its layout is shared with `<kernel/thread.h>` and checked against `<kernel/thread_layout.h>`.
@@ -1674,7 +1707,8 @@ pub struct Thread {
     name: [AtomicU8; ZX_MAX_NAME_LEN],
 
     /// Buffering for Debuglog output.
-    linebuffer: Opaque<layout::ThreadLinebufferStorage>,
+    // Guard: the owning thread, when blocking is allowed.
+    linebuffer: UnsafeCell<Linebuffer>,
 
     /// The flow id allocated before blocking on the last lock.
     lock_flow_id: RelaxedAtomicU64,
@@ -2464,6 +2498,17 @@ impl Thread {
         // `lock_state` field place without forming a reference to `Thread` or `lock_state`, and
         // `ThreadLockState` has the same size and alignment as `ThreadLockStateStorage`.
         unsafe { (&raw mut (*this).lock_state).cast() }
+    }
+
+    /// Returns a pointer to `this`'s [`Linebuffer`], without forming a `&Thread`.
+    ///
+    /// Uses wrapping byte arithmetic so callers (such as `lib/io` during panics or early
+    /// boot) can compute the field's address from [`current_get`] and validate it before
+    /// dereferencing it. Only code running on this thread when blocking is allowed may
+    /// access the buffer.
+    #[inline]
+    pub fn linebuffer_ptr(this: *mut Self) -> *mut Linebuffer {
+        this.wrapping_byte_add(offset_of!(Self, linebuffer)).cast::<Linebuffer>()
     }
 
     /// Writes `name` into `dst`, truncated so that it (including a trailing NUL byte) fits in

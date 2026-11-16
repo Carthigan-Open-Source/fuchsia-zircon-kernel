@@ -8,7 +8,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use debug::dprintf;
 use percpu_bindings as bindings;
@@ -24,7 +24,7 @@ use crate::kernel::idle_power_thread::IdlePowerThread;
 use crate::kernel::scheduler::SchedProcessingRate;
 pub use crate::kernel::scheduler::Scheduler;
 pub use crate::kernel::stats::{CpuStats, GuestStats};
-use crate::kernel::thread::AutoPreemptDisabler;
+use crate::kernel::thread::{AutoPreemptDisabler, Linebuffer};
 pub use crate::kernel::timer::TimerQueue;
 use crate::kernel::timer::{Timer, ZX_CLOCK_BOOT, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::{SMP_MAX_CPUS, cpu_num_t};
@@ -65,17 +65,69 @@ impl PlatformCpuResumeState {
     }
 }
 
-/// Per-CPU line and flush staging buffers for kernel stdout (`lib/io`).
+/// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
 #[repr(C)]
 pub struct PerCpuStdoutState {
-    _opaque: bindings::PerCpuStdoutState,
+    /// Line buffer for stdout writes when blocking is disallowed (e.g. IRQ context).
+    pub irq_linebuffer: UnsafeCell<Linebuffer>,
+
+    /// Staging buffers for flushing stdout lines without stack allocation.
+    /// The holder of a slot must not be rescheduled while it holds the slot.
+    pub flush_buffers: [UnsafeCell<[u8; Linebuffer::BUFFER_SIZE]>; Self::NUM_FLUSH_BUFFERS],
+
+    /// Nesting depth of active stdout flushes on this CPU. A flush is only counted
+    /// while its holder cannot be rescheduled.
+    // Safety invariant: Only stored to by `lib/io` when entering or leaving an active flush on
+    // this CPU from a context that cannot be rescheduled. A live flush uses `flush_buffers[i]`
+    // only while the value is above `i`.
+    flush_depth: AtomicUsize,
 }
 
 impl PerCpuStdoutState {
+    /// Number of per-CPU staging buffers. Deeper nested flushes use the stack.
+    pub const NUM_FLUSH_BUFFERS: usize = 1;
+
+    /// Maximum nested stdout flushes on one CPU before lines are dropped.
+    pub const MAX_FLUSH_DEPTH: usize = 8;
+
     fn new() -> Self {
-        Self { _opaque: bindings::PerCpuStdoutState::default() }
+        Self {
+            irq_linebuffer: UnsafeCell::new(Linebuffer::new()),
+            flush_buffers: [const { UnsafeCell::new([0; Linebuffer::BUFFER_SIZE]) };
+                Self::NUM_FLUSH_BUFFERS],
+            flush_depth: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the nesting depth of active stdout flushes on this CPU.
+    #[inline(always)]
+    pub fn flush_depth(&self) -> usize {
+        // `Ordering::Relaxed` suffices because `flush_depth` is only stored to on the local CPU;
+        // a read from another CPU sees a stale value at worst.
+        self.flush_depth.load(Ordering::Relaxed)
+    }
+
+    /// Sets the nesting depth of active stdout flushes on this CPU.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `self` is the current CPU's stdout state.
+    /// - The caller cannot be rescheduled during this call, and if increasing the depth, until it
+    ///   restores the previous depth.
+    /// - No flush that is still live uses a staging buffer at index `depth` or above.
+    #[inline(always)]
+    pub unsafe fn set_flush_depth(&self, depth: usize) {
+        // `Ordering::Relaxed` suffices because `flush_depth` is only stored to on the local CPU;
+        // `compiler_fence`s prevent reordering staging-buffer or preemption-state accesses across
+        // the store relative to same-CPU interrupt handlers.
+        compiler_fence(Ordering::SeqCst);
+        self.flush_depth.store(depth, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
     }
 }
+
+zr::static_assert!(PerCpuStdoutState::NUM_FLUSH_BUFFERS <= PerCpuStdoutState::MAX_FLUSH_DEPTH);
 
 /// Rust representation of the C++ `struct percpu`.
 #[pin_data]
@@ -172,9 +224,9 @@ pub struct PerCpu {
     pub memory_stall_accumulator: StallAccumulator,
     /// See [`PlatformCpuResumeState`] type declaration.
     pub resume_state: PlatformCpuResumeState,
-    /// Per-CPU line and flush staging buffers for kernel stdout (`lib/io`),
-    /// mutated only on the local CPU with interrupts or preemption disabled.
-    pub stdout_state: UnsafeCell<PerCpuStdoutState>,
+    /// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
+    /// See [`PerCpuStdoutState`] for synchronization invariants.
+    pub stdout_state: PerCpuStdoutState,
 }
 
 // SAFETY: `PerCpu` instances live for `'static` and are shared across CPUs via `&'static PerCpu`.
@@ -325,6 +377,24 @@ zr::static_assert!(
 
 zr::static_assert!(size_of::<PerCpuStdoutState>() == size_of::<bindings::PerCpuStdoutState>());
 zr::static_assert!(align_of::<PerCpuStdoutState>() == align_of::<bindings::PerCpuStdoutState>());
+zr::static_assert!(
+    PerCpuStdoutState::NUM_FLUSH_BUFFERS == bindings::PerCpuStdoutStateLayout_kNumFlushBuffers
+);
+zr::static_assert!(
+    PerCpuStdoutState::MAX_FLUSH_DEPTH == bindings::PerCpuStdoutStateLayout_kMaxFlushDepth
+);
+zr::static_assert!(
+    offset_of!(PerCpuStdoutState, irq_linebuffer)
+        == bindings::PerCpuStdoutStateLayout_kIrqLinebufferOffset
+);
+zr::static_assert!(
+    offset_of!(PerCpuStdoutState, flush_buffers)
+        == bindings::PerCpuStdoutStateLayout_kFlushBuffersOffset
+);
+zr::static_assert!(
+    offset_of!(PerCpuStdoutState, flush_depth)
+        == bindings::PerCpuStdoutStateLayout_kFlushDepthOffset
+);
 
 zr::static_assert!(
     size_of::<ChainLockTransaction>() == size_of::<bindings::ChainLockTransaction>()
@@ -363,7 +433,7 @@ impl PerCpu {
             sampling_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             memory_stall_accumulator <- StallAccumulator::init(),
             resume_state: PlatformCpuResumeState::new(),
-            stdout_state: UnsafeCell::new(PerCpuStdoutState::new()),
+            stdout_state: PerCpuStdoutState::new(),
         });
         // SAFETY: `assert!` above guarantees `cpu_num < SMP_MAX_CPUS`, `base` initializes every
         // member field of `*slot` in declaration order, and the caller guarantees exclusive single-

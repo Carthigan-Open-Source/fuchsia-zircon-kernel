@@ -53,6 +53,15 @@ struct PerCpuStdoutState {
   ktl::atomic<size_t> flush_depth{0};
 };
 
+// Layout of PerCpuStdoutState, checked against the Rust `PerCpuStdoutState`.
+struct PerCpuStdoutStateLayout {
+  static constexpr size_t kNumFlushBuffers = PerCpuStdoutState::kNumFlushBuffers;
+  static constexpr size_t kMaxFlushDepth = PerCpuStdoutState::kMaxFlushDepth;
+  static constexpr size_t kIrqLinebufferOffset = offsetof(PerCpuStdoutState, irq_linebuffer);
+  static constexpr size_t kFlushBuffersOffset = offsetof(PerCpuStdoutState, flush_buffers);
+  static constexpr size_t kFlushDepthOffset = offsetof(PerCpuStdoutState, flush_depth);
+};
+
 struct percpu;
 
 // TODO(https://fxbug.dev/575987745): Remove these transitional FFI declarations once all C++

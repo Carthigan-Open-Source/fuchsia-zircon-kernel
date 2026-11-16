@@ -102,6 +102,12 @@ struct MemoryAllocationStateLayout {
   static constexpr size_t kDisableCountOffset = offsetof(MemoryAllocationState, disable_count_);
 };
 
+struct ThreadLinebufferLayout {
+  static constexpr size_t kBufferSize = Thread::Linebuffer::kBufferSize;
+  static constexpr size_t kPosOffset = offsetof(Thread::Linebuffer, pos);
+  static constexpr size_t kBufferOffset = offsetof(Thread::Linebuffer, buffer);
+};
+
 // LINT.IfChange(ThreadLayout)
 struct ThreadLayout {
   // Members that Rust models as plain pointers / integers must be exactly that wide.

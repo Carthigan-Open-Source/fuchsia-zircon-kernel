@@ -125,6 +125,7 @@ kernel_bindgen_crate("percpu-bindings") {
   notice_year = 2026
 
   function_blocklist = [ ".*" ]
+  var_allowlist = [ "PerCpuStdoutStateLayout_k.*" ]
 
   type_allowlist = [
     "percpu",
@@ -181,7 +182,10 @@ kernel_bindgen_crate("percpu-bindings") {
     "--with-derive-default",
   ]
   deps = [ "//sdk/rust/zx-types" ]
-  expect_lints = [ "non_camel_case_types" ]
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
   raw_lines = [
     "#![no_std]",
     "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t};",
@@ -220,6 +224,7 @@ kernel_bindgen_crate("thread-layout-bindings") {
     "PreemptionStateLayout_k.*",
     "TaskStateLayout_k.*",
     "MemoryAllocationStateLayout_k.*",
+    "ThreadLinebufferLayout_k.*",
   ]
   type_allowlist = [
     "Thread.*Storage",
