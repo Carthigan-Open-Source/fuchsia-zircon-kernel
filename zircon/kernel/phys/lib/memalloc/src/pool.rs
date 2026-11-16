@@ -73,6 +73,13 @@ unsafe extern "C" {
         pool: *mut bindings::memalloc_Pool,
         new_capacity_bytes: u64,
     ) -> bool;
+    fn cpp_pool_mark_as_peripheral(pool: *mut bindings::memalloc_Pool, range: *const Range)
+    -> bool;
+    fn cpp_pool_coalesce_peripherals(
+        pool: *mut bindings::memalloc_Pool,
+        alignments: *const usize,
+        count: usize,
+    ) -> bool;
 }
 
 /// The memory pool.
@@ -357,6 +364,46 @@ impl Pool {
             cpp_pool_truncate_total_ram(&mut self.get_unchecked_mut().inner, new_capacity_bytes)
         };
         if ok { Ok(()) } else { Err(PoolError) }
+    }
+
+    /// Mark the provided range as peripheral, if it exists within the pool.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There are ranges in the pool overlapping with `range`.
+    pub fn mark_as_peripheral(self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
+        let ok = unsafe { cpp_pool_mark_as_peripheral(&mut self.get_unchecked_mut().inner, range) };
+        if ok { Ok(()) } else { Err(PoolError) }
+    }
+
+    /// Make one peripheral range for every run of peripheral ranges in the pool.
+    ///
+    /// A "run of ranges" in this context means that there are ranges which are consecutive, but
+    /// separated by a hole in memory (otherwise it would violate the normalized property of the
+    /// pool).
+    ///
+    /// The created peripheral range, if successful, will be aligned to one of the provided
+    /// alignments.  Each of the provided alignments is tried, and the first one not to generate
+    /// invalid ranges, such as overlapping with free RAM ranges, is selected.
+    ///
+    /// `alignments` is a collection of exponents of powers of two which are used to get the actual
+    /// alignment.  I.e., the mask for the alignment corresponding to the element at index n of
+    /// `alignments` is `( << alignments[n]) - 1).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any element in `alignments` is greater than or equal to 64.
+    ///
+    pub fn coalesce_peripherals(self: Pin<&mut Self>, alignments: &[usize]) {
+        assert!(alignments.iter().all(|&a| a < 64));
+        let ok = unsafe {
+            cpp_pool_coalesce_peripherals(
+                &mut self.get_unchecked_mut().inner,
+                alignments.as_ptr(),
+                alignments.len(),
+            )
+        };
+        assert!(ok);
     }
 }
 
@@ -1672,5 +1719,466 @@ mod tests {
         assert!(
             pool.as_mut().update_ram_subranges(Type::PoolTestPayload, free_ram.addr(), 1).is_err()
         );
+    }
+
+    // Marking a range before the first range in the pool as peripheral adds it to the start.
+    #[test]
+    fn mark_as_peripheral_before_first_range() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                                                [PB |    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0xc000, 0x2000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                              <------->
+        // Before:                                              [PB |    FR     ]
+        // After:                                       [   P   |PB |    FR     ]
+        let peripheral = Range::new(0x8000, 0x2000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(peripheral));
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xb000, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a range after the last range in the pool as peripheral appends it to the end.
+    #[test]
+    fn mark_as_peripheral_after_last_range() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                                                [PB |    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0xc000, 0x2000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                                                      <------->
+        // Before:                                              [PB |    FR     ]
+        // After:                                               [PB |    FR     |   P   ]
+        let peripheral = Range::new(0xe000, 0x2000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xb000, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(peripheral));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking an unmapped gap between two RAM ranges as peripheral inserts it between them.
+    #[test]
+    fn mark_as_peripheral_between_ranges() {
+        //              |---|---|---|---|---|---|---|---|---|---|
+        // Pool:                        [PB |FR ]       [  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x4000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x8000, 0x2000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                      <------->
+        // Before:                      [PB |FR ]       [  FR   ]
+        // After:                       [PB |FR |   P   |  FR   ]
+        let peripheral = Range::new(0x6000, 0x2000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x4000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x5000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(peripheral));
+        assert_eq!(iter.next(), Some(Range::new(0x8000, 0x2000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a peripheral range that overlaps and abuts existing peripheral ranges merges them.
+    #[test]
+    fn mark_as_peripheral_between_ranges_merging() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                [PB |FR |   P   ]   [     P     |  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x2000, zbi::MemType::Peripheral),
+            new_zbi_range(0x7000, 0x3000, zbi::MemType::Peripheral),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                  <------->
+        // Before:              [PB |FR |   P   ]   [     P     |  FR   ]
+        // After:               [PB |FR |           P           |  FR   ]
+        let peripheral = Range::new(0x5000, 0x2000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x4000, 0x6000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x2000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a peripheral range separated from existing peripheral ranges by unmapped gaps does
+    // not merge them.
+    #[test]
+    fn mark_as_peripheral_between_ranges_no_merging() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                [PB |FR | P ]           [ P ]   [  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                      <--->
+        // Before:              [PB |FR | P ]           [ P ]   [  FR   ]
+        // After:               [PB |FR | P ]   [ P ]   [ P ]   [  FR   ]
+        let peripheral = Range::new(0x6000, 0x1000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x4000, 0x1000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(peripheral));
+        assert_eq!(iter.next(), Some(Range::new(0x8000, 0x1000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x2000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a peripheral range starting before the first range and spanning existing peripheral
+    // ranges merges them.
+    #[test]
+    fn mark_as_peripheral_before_ranges_with_merging() {
+        //              |---|---|---|---|---|---|---|---|
+        // Pool:                [ P ]   [ P |PB |  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x2000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x5000, 0x3000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                  <--------------->
+        // Before:              [ P ]   [ P |PB |  FR   ]
+        // After:           [       P       |PB |  FR   ]
+        let peripheral = Range::new(0x1000, 0x4000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x4000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x5000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x6000, 0x2000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a peripheral range directly adjacent to two peripheral ranges coalesces all three.
+    #[test]
+    fn mark_as_peripheral_adjacent_bounds() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                [PB |FR | P ]           [ P |    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x9000, 0x3000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                  <----------->
+        // Before:              [PB |FR | P ]           [ P |    FR     ]
+        // After:               [PB |FR |         P         |    FR     ]
+        let peripheral = Range::new(0x5000, 0x3000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x4000, 0x5000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x9000, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a peripheral range that encompasses an interior peripheral range and abuts two outer
+    // peripheral ranges coalesces all of them.
+    #[test]
+    fn mark_as_peripheral_adjacent_bounds_with_intersecting_range() {
+        //              |---|---|---|---|---|---|---|---|---|---|---|---|
+        // Pool:                [PB |FR | P ]   [ P ]   [ P |    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x6000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0x9000, 0x3000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //                                  <----------->
+        // Before:              [PB |FR | P ]   [ P ]   [ P |    FR     ]
+        // After:               [PB |FR |         P         |    FR     ]
+        let peripheral = Range::new(0x5000, 0x3000, Type::Peripheral);
+        assert!(pool.as_mut().mark_as_peripheral(&peripheral).is_ok());
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x4000, 0x5000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x9000, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Marking a range as peripheral fails if it overlaps any non-peripheral range.
+    #[test]
+    fn mark_as_peripheral_overlaps_with_non_peripheral() {
+        //              |---|---|---|---|---|---|---|---|---|
+        // Pool:        [PB |    FR     ]   [      FR       ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0, 0x4000, zbi::MemType::Ram),
+            new_zbi_range(0x5000, 0x4000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //              <--->
+        //              [PB |    FR     ]   [      FR       ]
+        assert!(
+            pool.as_mut().mark_as_peripheral(&Range::new(0, 0x1000, Type::Peripheral)).is_err()
+        );
+        //                                  <--->
+        //              [PB |    FR     ]   [      FR       ]
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x5000, 0x1000, Type::Peripheral))
+                .is_err()
+        );
+    }
+
+    // A peripheral run before the first RAM range is coalesced and expanded to 1 GiB alignment.
+    #[test]
+    fn coalesce_peripheral_single_run_at_start() {
+        // Each tick is 0x40000 pages.
+        //              |-------|-------|-------|-------|-------|-------|-------|-------|-------|
+        // Pool:                                [PB|                     FR                     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0x140000000, 0x100000000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x10000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x2f400000, 0x400, Type::Peripheral))
+                .is_ok()
+        );
+
+        // Before:       [P] [P]                [PB|                     FR                     ]
+        // After:       [   P   ]               [PB|                     FR                     ]
+        pool.as_mut().coalesce_peripherals(&[30, 21, 12]);
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x40000000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0000000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0001000, 0x17ffff000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // When 1 GiB alignment would overlap adjacent RAM, `coalesce_peripherals()` falls back to the
+    // next alignment (2 MiB).
+    #[test]
+    fn coalesce_peripheral_worse_alignment() {
+        // Each tick is 0x40000 pages.
+        //              |-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|
+        // Pool:                          [PB|     FR    ]        [          FR           ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xc0000000, 0xa0000000, zbi::MemType::Ram),
+            new_zbi_range(0x1a0000000, 0x100000000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x160500000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x19ff00000, 0x100000, Type::Peripheral))
+                .is_ok()
+        );
+
+        //                                            <----------->
+        // Before:                        [PB|     FR    ] [P]  [P|          FR           ]
+        // After:                         [PB|     FR    ] [   P  |          FR           ]
+        pool.as_mut().coalesce_peripherals(&[30, 21, 12]);
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0xc0000000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0001000, 0x9ffff000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x160400000, 0x3fc00000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x1a0000000, 0x100000000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // A peripheral run between two RAM ranges is coalesced and expanded to 1 GiB alignment.
+    #[test]
+    fn coalesce_peripheral_single_run_at_middle() {
+        // Each tick is 0x40000 pages.
+        //              |-----|-----|-----|-----|-----|-----|-----|-----|-----|
+        // Pool:                          [PB|   FR   ]           [    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x150000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x1af400000, 0x400, Type::Peripheral))
+                .is_ok()
+        );
+
+        // Before:                        [PB|   FR   ] [P]   [P] [    FR     ]
+        // After:                         [PB|   FR   |     P     |    FR     ]
+        pool.as_mut().coalesce_peripherals(&[30, 21, 12]);
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0xc0000000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0001000, 0x7ffff000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x140000000, 0x80000000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x1c0000000, 0x80000000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // A peripheral run after the last RAM range is coalesced and expanded to 1 GiB alignment.
+    #[test]
+    fn coalesce_peripheral_single_run_at_end() {
+        // Each tick is 0x40000 pages.
+        //         |----|----|----|----|----|----|----|----|----|----|----|----|----|----|----|----|
+        // Pool:                  [PB|  FR  ]         [   FR    ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x250000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x3ef400000, 0x400, Type::Peripheral))
+                .is_ok()
+        );
+
+        // Before:                [PB|  FR  ]         [   FR    ] [P]                          [P]
+        // After:                 [PB|  FR  ]         [   FR    |                P                 ]
+        pool.as_mut().coalesce_peripherals(&[30, 21, 12]);
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0xc0000000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0001000, 0x7ffff000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x1c0000000, 0x80000000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x240000000, 0x1c0000000, Type::Peripheral)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Multiple peripheral runs separated by RAM ranges are each coalesced independently.
+    #[test]
+    fn coalesce_peripheral_multiple_runs() {
+        // Each tick is 0x40000 pages.
+        //          |-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|
+        // Pool:                      [PB|   FR   ]           [    FR     ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x10000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x60000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x90000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x150000000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x180000000, 0x4800, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x1af400000, 0x3c00, Type::Peripheral))
+                .is_ok()
+        );
+
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x2f8400000, 0x40000, Type::Peripheral))
+                .is_ok()
+        );
+        assert!(
+            pool.as_mut()
+                .mark_as_peripheral(&Range::new(0x300200000, 0x400, Type::Peripheral))
+                .is_ok()
+        );
+
+        // Before:   [P]    [P]   [P] [PB|   FR   ] [P][P][P] [    FR     ]              [P] [P]
+        // After:   [        P        |PB|   FR   |     P     |    FR     ]           [     P     ]
+        pool.as_mut().coalesce_peripherals(&[30, 21, 12]);
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0xc0000000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0000000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0xc0001000, 0x7ffff000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x140000000, 0x80000000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0x1c0000000, 0x80000000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x2c0000000, 0x80000000, Type::Peripheral)));
+        assert_eq!(iter.next(), None);
     }
 }

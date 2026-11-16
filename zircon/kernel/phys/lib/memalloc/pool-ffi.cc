@@ -85,6 +85,14 @@ bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes) {
   return pool->TruncateTotalRam(new_capacity_bytes).is_ok();
 }
 
+bool cpp_pool_mark_as_peripheral(Pool* pool, const Range* range) {
+  return pool->MarkAsPeripheral(*range).is_ok();
+}
+
+bool cpp_pool_coalesce_peripherals(Pool* pool, const size_t* alignments, size_t count) {
+  return pool->CoalescePeripherals(std::span<const size_t>(alignments, count)).is_ok();
+}
+
 }  // extern "C"
 
 }  // namespace memalloc

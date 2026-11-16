@@ -53,6 +53,10 @@ bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_
 
 bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes);
 
+bool cpp_pool_mark_as_peripheral(Pool* pool, const Range* range);
+
+bool cpp_pool_coalesce_peripherals(Pool* pool, const size_t* alignments, size_t count);
+
 }  // extern "C"
 
 }  // namespace memalloc
