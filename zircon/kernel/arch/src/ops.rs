@@ -254,6 +254,26 @@ pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entr
     unsafe { super::arch_thread_initialize(thread.cast(), entry_point) }
 }
 
+/// Moves the calling CPU from its early-boot fake thread state to `thread`, the first real
+/// [`Thread`](crate::kernel::thread::Thread) on the calling CPU (`arch_thread_construct_first`).
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - Interrupts are disabled on the calling CPU (`ints_disabled()`).
+/// - On x86-64, `%gs.base` is initialized to the calling CPU's `x86_percpu`; on ARM64 and RISC-V,
+///   the thread pointer still points to the early-boot fake `arch_thread` (or `thread` itself on
+///   RISC-V secondary CPUs).
+/// - `thread` points to a live, newly constructed [`Thread`](crate::kernel::thread::Thread)
+///   dedicated to the calling CPU (not concurrently running on another CPU) that remains live for
+///   as long as it stays installed as the current thread.
+#[inline(always)]
+pub unsafe fn thread_construct_first(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: Caller guarantees interrupts are disabled, early per-CPU/thread-pointer state is
+    // valid for this CPU, and `thread` is a live, newly constructed `Thread` dedicated to this CPU.
+    unsafe { super::arch_thread_construct_first(thread.cast()) }
+}
+
 /// Dumps architecture-specific state for `thread` (`arch_dump_thread`).
 ///
 /// # Safety

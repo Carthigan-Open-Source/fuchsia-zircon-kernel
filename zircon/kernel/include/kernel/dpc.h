@@ -43,7 +43,6 @@ class DpcRunner;
 
 extern "C" {
 
-void rust_dpc_runner_init_for_current_cpu(const DpcRunner* runner);
 zx_status_t rust_dpc_runner_shutdown(const DpcRunner* runner, zx_instant_mono_t deadline);
 void rust_dpc_runner_transition_off_cpu(const DpcRunner* runner, const DpcRunner* source);
 zx_status_t rust_dpc_runner_enqueue(const Dpc* dpc, uint32_t queue_type);
@@ -63,11 +62,6 @@ class DpcRunner {
   DpcRunner& operator=(const DpcRunner&) = delete;
   DpcRunner(DpcRunner&&) = delete;
   DpcRunner& operator=(DpcRunner&&) = delete;
-
-  // Initializes this DpcRunner for the current cpu.
-  //
-  // The calling thread must have hard-affinity to exactly one CPU.
-  void InitForCurrentCpu() { rust_dpc_runner_init_for_current_cpu(this); }
 
   // Begins the DpcRunner shutdown process.
   //

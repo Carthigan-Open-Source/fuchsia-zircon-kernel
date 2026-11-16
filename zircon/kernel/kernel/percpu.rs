@@ -426,9 +426,9 @@ impl PerCpu {
     /// # Safety
     ///
     /// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
-    /// during early boot (`lk_main` before `Thread::Current::BecomeIdle()`) prior to any
-    /// concurrent per-CPU accesses.
-    unsafe fn initialize_boot() {
+    /// during early boot (`lk_main` before `current_become_idle()`) prior to any concurrent
+    /// per-CPU accesses.
+    pub unsafe fn initialize_boot() {
         // SAFETY: Caller guarantees single-threaded early boot execution on CPU 0 with interrupts
         // disabled before secondary CPUs are started.
         unsafe {
@@ -445,7 +445,7 @@ impl PerCpu {
     /// # Safety
     ///
     /// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
-    /// (`lk_main` before `Thread::Current::BecomeIdle()`) after `PerCpu::initialize_boot`, kernel
+    /// (`lk_main` before `thread::current_become_idle()`) after `PerCpu::initialize_boot`, kernel
     /// heap initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any
     /// secondary processors are started.
     unsafe fn initialize_secondaries_begin() {
@@ -575,7 +575,7 @@ impl PerCpu {
     /// Must only be called on a secondary processor with interrupts disabled immediately after
     /// booting or during CPU hotplug re-entry, after `initialize_secondaries_begin` has completed
     /// on the boot processor.
-    unsafe fn initialize_secondary_finish() {
+    pub unsafe fn initialize_secondary_finish() {
         let cpu_num = crate::arch_rs::curr_cpu_num();
         assert!((cpu_num as usize) < Self::processor_count());
         // SAFETY: `assert!` above guarantees `cpu_num < Self::processor_count()` (which also
@@ -643,46 +643,19 @@ impl PerCpu {
     }
 }
 
-/// FFI entry point for `percpu::InitializeBoot()`.
-///
-/// # Safety
-///
-/// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled during
-/// early boot (`lk_main` before `Thread::Current::BecomeIdle()`) prior to any concurrent per-CPU
-/// accesses.
-// TODO(https://fxbug.dev/575987745): Remove once C++ `thread_init_early()` is migrated to Rust.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_percpu_initialize_boot() {
-    // SAFETY: Caller upholds `PerCpu::initialize_boot` invariants.
-    unsafe { PerCpu::initialize_boot() };
-}
-
 /// FFI entry point for `percpu::InitializeSecondariesBegin()`.
 ///
 /// # Safety
 ///
 /// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
-/// (`lk_main` before `Thread::Current::BecomeIdle()`) after `percpu::InitializeBoot()`, kernel
-/// heap initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any secondary
+/// (`lk_main` before `current_become_idle()`) after `PerCpu::initialize_boot()`, kernel heap
+/// initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any secondary
 /// processors are started.
 // TODO(https://fxbug.dev/575987745): Remove once C++ `kernel_init()` is migrated to Rust.
+// SAFETY: Exported symbol matches `extern "C" void rust_percpu_initialize_secondaries_begin()` in
+// `<kernel/percpu.h>` and has no other definition.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_percpu_initialize_secondaries_begin() {
     // SAFETY: Caller upholds `PerCpu::initialize_secondaries_begin` invariants.
     unsafe { PerCpu::initialize_secondaries_begin() };
-}
-
-/// FFI entry point for `percpu::InitializeSecondaryFinish()`.
-///
-/// # Safety
-///
-/// Must only be called on a secondary processor with interrupts disabled immediately after
-/// booting or during CPU hotplug re-entry, after `percpu::InitializeSecondariesBegin()` has
-/// completed on the boot processor.
-// TODO(https://fxbug.dev/575987745): Remove once C++ `Thread::SecondaryCpuInitEarly()` is migrated
-// to Rust.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_percpu_initialize_secondary_finish() {
-    // SAFETY: Caller upholds `PerCpu::initialize_secondary_finish` invariants.
-    unsafe { PerCpu::initialize_secondary_finish() };
 }

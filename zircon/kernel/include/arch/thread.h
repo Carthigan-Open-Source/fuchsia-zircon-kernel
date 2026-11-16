@@ -21,7 +21,6 @@ extern "C" {
 void arch_thread_initialize(Thread* thread, vaddr_t entry_point) TA_REQ(thread->get_lock());
 void arch_save_user_state(Thread* thread);
 void arch_restore_user_state(Thread* thread);
-void arch_thread_construct_first(Thread*);
 
 void arch_set_suspended_general_regs(Thread* thread, GeneralRegsSource source, void* gregs);
 void arch_reset_suspended_general_regs(Thread* thread);

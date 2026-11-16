@@ -9,7 +9,6 @@
 #include <lib/lazy_init/lazy_init.h>
 #include <lib/wake-vector.h>
 #include <stdint.h>
-#include <zircon/time.h>
 #include <zircon/types.h>
 
 #include <arch/mp_unplug_event.h>
@@ -23,14 +22,6 @@ class IdlePowerThread;
 // are ported to Rust.
 extern "C" {
 
-struct IdlePowerThreadTransitionResult {
-  zx_status_t status;
-  uint8_t starting_state;
-};
-
-IdlePowerThreadTransitionResult rust_idle_power_thread_transition_offline_to_active(
-    IdlePowerThread& ipt, zx_instant_mono_t timeout_at);
-int rust_idle_power_thread_run(void* arg);
 void rust_resume_timer_wake_vector_get_diagnostics(
     wake_vector::WakeVector::Diagnostics& diagnostics_out);
 
@@ -103,31 +94,6 @@ class IdlePowerThread final {
     const StateMachine state = state_.load(ktl::memory_order_acquire);
     return PendingPowerWorkPredicate(state.current, state.target);
   }
-
-  // The result of a transition request, including the status code of the request and the current
-  // state when the request was made.
-  struct TransitionResult {
-    const zx_status_t status;
-    const State starting_state;
-  };
-
-  // Requests to transition from Offline to Active.
-  //
-  // Returns:
-  //   - {ZX_OK, State::Offline} if the transition was successful.
-  //   - {ZX_OK, State::Active} if the current state was already Active.
-  //   - {ZX_ERR_BAD_STATE, current state} if the current state was not Active or Offline.
-  //   - {ZX_ERR_TIMED_OUT, State::Offline} if the current state was Offline and transition timeout
-  //     expired.
-  TransitionResult TransitionOfflineToActive(zx_instant_mono_t timeout_at = ZX_TIME_INFINITE)
-      TA_EXCL(chainlock_transaction_token) {
-    const IdlePowerThreadTransitionResult res =
-        rust_idle_power_thread_transition_offline_to_active(*this, timeout_at);
-    return {.status = res.status, .starting_state = static_cast<State>(res.starting_state)};
-  }
-
-  // Implements the run loop executed by the CPU's idle/power thread.
-  static constexpr thread_start_routine Run = rust_idle_power_thread_run;
 
   // Accessors to the underlying Thread instance.
   Thread& thread() { return thread_; }

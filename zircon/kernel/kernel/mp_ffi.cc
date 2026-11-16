@@ -40,7 +40,6 @@ zx_status_t rust_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline)
 void rust_mp_set_cpu_online(cpu_num_t cpu, bool online);
 cpu_mask_t rust_mp_get_online_mask();
 bool rust_mp_is_cpu_online(cpu_num_t cpu);
-void rust_mp_signal_curr_cpu_ready();
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_mp_unplug_event_signal(MpUnplugEvent* event) {
@@ -88,5 +87,3 @@ void mp_set_cpu_online(cpu_num_t cpu, bool online) { rust_mp_set_cpu_online(cpu,
 cpu_mask_t mp_get_online_mask() { return rust_mp_get_online_mask(); }
 
 bool mp_is_cpu_online(cpu_num_t cpu) { return rust_mp_is_cpu_online(cpu); }
-
-void mp_signal_curr_cpu_ready() { rust_mp_signal_curr_cpu_ready(); }

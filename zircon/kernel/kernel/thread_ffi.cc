@@ -140,11 +140,6 @@ FFI_ALWAYS_INLINE void cpp_thread_lock_guard_destroy(ThreadLockGuard* guard) {
 FFI_ALWAYS_INLINE Thread* cpp_thread_current_get() { return Thread::Current::Get(); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_secondary_cpu_init_early(Thread* thread) {
-  thread->SecondaryCpuInitEarly();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace) {
   return Thread::Current::switch_aspace(aspace);
 }
@@ -193,15 +188,6 @@ FFI_ALWAYS_INLINE void cpp_stall_accumulator_apply_context_switch(
   StallAccumulator::ApplyContextSwitch(current_thread, next_thread);
 }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-__NO_RETURN FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() {
-  Thread::Current::BecomeIdle();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num) {
-  return Thread::CreateIdleThread(cpu_num);
-}
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
 

@@ -41,7 +41,7 @@ static CONSTRUCTORS_CALLED: BootGlobal<bool> = BootGlobal::new(false);
 /// # Safety
 ///
 /// Must be called once on the boot CPU during early boot after `post_handoff_bootstrap`,
-/// `thread_init_early`, and `dlog_init_early`, and before secondary CPUs start.
+/// `thread::init_early`, and `dlog_init_early`, and before secondary CPUs start.
 unsafe fn call_constructors() {
     // SAFETY: Caller guarantees single-call early-boot execution while `gPhysHandoff` is valid and
     // no other CPUs are running.
@@ -68,8 +68,6 @@ define_kcounter!(TIMELINE_THREADING, "boot.timeline.threading", Sum);
 define_kcounter!(TIMELINE_INIT, "boot.timeline.init", Sum);
 
 unsafe extern "C" {
-    fn thread_init_early();
-    fn thread_secondary_cpu_entry() -> !;
     fn dlog_init_early();
     fn platform_early_init();
     fn platform_prevm_init();
@@ -141,31 +139,32 @@ pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
     // that the ZBI is processed and our NVRAM location is discovered.
     crate::jtrace::jtrace_init();
 
-    // SAFETY: `lk_main` executes once on the boot CPU with interrupts disabled, running the
-    // ordered single-CPU early boot sequence before threading or secondary CPUs are active.
+    // SAFETY: `lk_main` executes once on CPU 0 with interrupts disabled during single-threaded
+    // early boot before global constructors, threading, or secondary CPUs are active, with early
+    // arch thread-pointer / `%gs.base` state initialized by early boot code.
     unsafe {
         // get us into some sort of thread context so Thread::Current works.
-        thread_init_early();
+        thread::init_early();
 
         lk_main_post_thread_init(handoff_time)
     }
 }
 
-/// Completes `lk_main` after `thread_init_early()` has installed the boot CPU's initial `Thread`
+/// Completes `lk_main` after `thread::init_early()` has installed the boot CPU's initial `Thread`
 /// in the architectural thread-pointer register.
 ///
-/// Kept out of line from `lk_main` because `thread_init_early()` updates `tpidr_el1` / `tp`, while
+/// Kept out of line from `lk_main` because `thread::init_early()` updates `tpidr_el1` / `tp`, while
 /// LLVM models `__builtin_thread_pointer()` (`llvm.thread.pointer`) as `speculatable` and
 /// `memory(none)` within a single function.
 ///
 /// # Safety
 ///
 /// Must be called once from `lk_main` on the boot CPU with interrupts disabled immediately after
-/// `thread_init_early()`.
+/// `thread::init_early()`.
 #[inline(never)]
 unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
     // SAFETY: Caller guarantees execution once on the boot CPU with interrupts disabled after
-    // `thread_init_early()` and before threading or secondary CPUs are active.
+    // `thread::init_early()` and before threading or secondary CPUs are active.
     unsafe {
         // Now that Thread::Current works, jtrace is allowed to capture TIDs and
         // disable preemption while recording entries.
@@ -294,7 +293,9 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
     }
 
     // become the idle thread and enable interrupts to start the scheduler
-    // SAFETY: `lk_main` runs on the boot CPU's initial bootstrap thread with interrupts disabled.
+    // SAFETY: `lk_main` runs on the boot CPU's initial bootstrap thread with interrupts disabled,
+    // the boot CPU already marked active in the scheduler, preemption disabled once by
+    // `construct_first_thread`, and no locks or `ChainLockTransaction` held.
     unsafe { thread::current_become_idle() }
 }
 
@@ -392,8 +393,10 @@ pub unsafe extern "C" fn lk_secondary_cpu_entry() {
         return;
     }
 
-    // SAFETY: Caller guarantees secondary CPU entry on its initial bootstrap stack with interrupts
-    // disabled and a valid idle thread allocated for `cpu`.
+    // SAFETY: Caller guarantees secondary CPU entry on its initial bootstrap thread after
+    // `secondary_cpu_init_early` (so `blocking_disallowed()` is true and interrupts are disabled),
+    // with `cpu <= idle_thread_count` (verified above, so its idle/power thread was created by
+    // `create_idle_thread`) and no locks or `ChainLockTransaction` held.
     unsafe {
         // late CPU initialization for secondary CPUs
         arch_late_init_percpu();
@@ -405,7 +408,7 @@ pub unsafe extern "C" fn lk_secondary_cpu_entry() {
         crate::thread_sampler::sampler_percpu_init();
 
         dprintf!(SPEW, "entering scheduler on cpu {}\n", cpu);
-        thread_secondary_cpu_entry()
+        thread::secondary_cpu_entry()
     }
 }
 
@@ -413,9 +416,11 @@ pub unsafe extern "C" fn lk_secondary_cpu_entry() {
 ///
 /// # Safety
 ///
-/// Must be called at most once on the boot CPU after `kernel_init` and before any secondary CPUs
-/// are started.
-pub(crate) unsafe fn lk_init_secondary_cpus(mut secondary_cpu_count: u32) {
+/// Must be called at most once on the boot CPU after `kernel_init` (including
+/// `PerCpu::initialize_secondaries_begin`, so `PerCpu::processor_count() > secondary_cpu_count`
+/// after clamping to `SMP_MAX_CPUS - 1`) and before any secondary CPUs are started, from a
+/// context where blocking is permitted with no active `ChainLockTransaction`.
+pub unsafe fn lk_init_secondary_cpus(mut secondary_cpu_count: u32) {
     if secondary_cpu_count as usize >= SMP_MAX_CPUS {
         core::hint::cold_path();
         dprintf!(
@@ -429,8 +434,9 @@ pub(crate) unsafe fn lk_init_secondary_cpus(mut secondary_cpu_count: u32) {
 
     let mut count = 0;
     for i in 0..secondary_cpu_count {
-        // SAFETY: `i + 1` is in `1..SMP_MAX_CPUS`, and caller guarantees single-call execution on
-        // the boot CPU before secondary CPUs start.
+        // SAFETY: `i + 1` is in `1..SMP_MAX_CPUS` and `< PerCpu::processor_count()`, and caller
+        // guarantees single-call execution on the boot CPU before secondary CPUs start with
+        // blocking permitted and no active `ChainLockTransaction`.
         let t = unsafe { thread::create_idle_thread(i + 1) };
         if t.is_none() {
             core::hint::cold_path();

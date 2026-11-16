@@ -13137,7 +13137,7 @@ impl Scheduler {
         // SAFETY: `this` is the current CPU's initialized `Scheduler`, interrupts
         // are disabled, and neither `queue_lock_`, `Thread::get_list_lock()`, nor an
         // active `ChainLockTransaction` is held, and `current_cpu` is the current CPU
-        // with `rust_thread_lists_init()` already completed. All reads and writes of
+        // with `thread::init_early()` already completed. All reads and writes of
         // `cpu_deactivating` and `ACTIVE_SCHEDULERS` for `this` occur under `this`'s
         // `queue_lock_`, so `Ordering::Relaxed` is synchronized by `queue_lock_`.
         unsafe {
@@ -13831,7 +13831,7 @@ unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
 ///   active `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, idle_thread->get_lock())`).
 /// - Interrupts must be disabled and `target_scheduler`'s `queue_lock_` must not
 ///   be held.
-unsafe fn unblock_idle(thread: *mut Thread) {
+pub unsafe fn unblock_idle(thread: *mut Thread) {
     // SAFETY: `thread` is valid.
     debug_assert!(unsafe { Thread::is_idle_ptr(thread) });
     // SAFETY: `thread` is valid and its lock is held by the caller.
@@ -14127,18 +14127,6 @@ pub unsafe extern "C" fn rust_scheduler_unblock_list(list: *mut UnblockList) {
     unsafe { unblock_list_raw(list) };
 }
 
-/// Marks the idle `thread` ready on its assigned CPU.
-///
-/// # Safety
-/// `thread` must point to a valid, initialized idle `Thread` whose lock is held by
-/// an active `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_unblock_idle(thread: *mut Thread) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { unblock_idle(thread) };
-}
-
 impl Scheduler {
     /// Initializes a thread's scheduler state.
     ///
@@ -14175,14 +14163,16 @@ impl Scheduler {
     }
 
     /// Initializes the first thread to run on the current CPU. Called from
-    /// `thread_construct_first`, this function will initialize the thread's
+    /// `construct_first_thread`, this function will initialize the thread's
     /// scheduler state, then mark the thread as being "active" in its CPU's
     /// scheduler.
     ///
     /// # Safety
-    /// - `thread` must point to the current CPU's initial `Thread`, and an active
-    ///   `ChainLockTransaction` must hold its lock exclusively
-    ///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
+    /// - `thread` must point to the current CPU's newly constructed initial
+    ///   `Thread`, and either an active `ChainLockTransaction` holds its lock
+    ///   exclusively (`TA_REQ(chainlock_transaction_token, thread->get_lock())`)
+    ///   or this runs single-threaded on CPU 0 during early boot before global
+    ///   constructors or secondary CPUs exist (matching [`Self::initialize_thread`]).
     /// - Interrupts must be disabled and the current CPU's `queue_lock_` must not
     ///   already be held (`TA_EXCL(queue_lock_)`).
     pub unsafe fn initialize_first_thread(thread: *mut Thread) {
@@ -14332,36 +14322,6 @@ pub unsafe extern "C" fn rust_kernel_scheduler_initialize_thread(
 ) {
     // SAFETY: Forwarded from the caller.
     unsafe { Scheduler::initialize_thread(thread, &*profile) };
-}
-
-/// Initializes the first thread to run on the current CPU. See
-/// `Scheduler::initialize_first_thread`.
-///
-/// # Safety
-/// - `thread` must point to the current CPU's initial `Thread`, and an active
-///   `ChainLockTransaction` must hold its lock exclusively
-///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-/// - Interrupts must be disabled and the current CPU's `queue_lock_` must not
-///   already be held (`TA_EXCL(queue_lock_)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_initialize_first_thread(thread: *mut Thread) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::initialize_first_thread(thread) };
-}
-
-/// Removes the impact of a CPU's first thread from the scheduler's bookkeeping.
-/// See `Scheduler::remove_first_thread`.
-///
-/// # Safety
-/// - `thread` must point to the current CPU's active first `Thread`, and its
-///   lock must be held in an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-/// - Interrupts must be disabled and the current CPU's `queue_lock_` must not
-///   already be held (`TA_EXCL(queue_lock_)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_remove_first_thread(thread: *mut Thread) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::remove_first_thread(thread) };
 }
 
 /// Migrates unpinned threads off the current CPU's `sched`.
@@ -14786,29 +14746,6 @@ impl Scheduler {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
     peek_active_mask()
-}
-
-/// Sets or clears `sched`'s bit in the idle scheduler mask. See `Scheduler::set_idle`.
-///
-/// # Safety
-/// `sched` must point to a valid `Scheduler` whose `this_cpu` has been initialized.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_set_idle(sched: *const Scheduler, is_idle: bool) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { (*sched).set_idle(is_idle) };
-}
-
-/// Sets or clears the current CPU's bit in the active scheduler mask. See
-/// `Scheduler::set_curr_cpu_active`.
-///
-/// # Safety
-/// The current CPU's `Scheduler` must be initialized and its `queue_lock_` must
-/// not already be held by the current CPU. Interrupts must be disabled, or the
-/// calling thread must otherwise be unable to migrate to another CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_set_curr_cpu_active(is_active: bool) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::set_curr_cpu_active(is_active) };
 }
 
 /// # Safety

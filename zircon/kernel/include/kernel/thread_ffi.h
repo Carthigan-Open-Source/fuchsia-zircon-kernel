@@ -45,15 +45,11 @@ FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerSt
 FFI_ALWAYS_INLINE zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
 
-FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() __NO_RETURN;
-FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num);
-
 FFI_ALWAYS_INLINE Thread* cpp_thread_new(const char* name, size_t name_len);
 FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage, const char* name,
                                             size_t name_len);
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
-void cpp_thread_secondary_cpu_init_early(Thread* thread);
 
 __END_CDECLS
 

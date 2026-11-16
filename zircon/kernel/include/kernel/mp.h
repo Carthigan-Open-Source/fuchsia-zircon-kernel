@@ -70,12 +70,4 @@ inline void mp_set_curr_cpu_online(bool online) { mp_set_cpu_online(arch_curr_cp
 cpu_mask_t mp_get_online_mask();
 bool mp_is_cpu_online(cpu_num_t cpu);
 
-// We say a CPU is "ready" once it is active and generally ready for tasks.
-// This function signals that the current CPU is ready, allowing for
-// synchronization based on all CPUs reaching this state.
-//
-// This function is expected to be called once - and only once - within each
-// CPU's start-up, after it has been set as active.
-void mp_signal_curr_cpu_ready();
-
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_MP_H_

@@ -60,9 +60,7 @@ struct percpu;
 extern "C" {
 extern size_t rust_percpu_processor_count;
 extern percpu** rust_percpu_processor_index;
-void rust_percpu_initialize_boot();
 void rust_percpu_initialize_secondaries_begin();
-void rust_percpu_initialize_secondary_finish();
 }
 
 struct percpu {
@@ -174,16 +172,9 @@ struct percpu {
     return ktl::atomic_ref<size_t>(rust_percpu_processor_count).load(ktl::memory_order_relaxed);
   }
 
-  // Called once during early init by the boot processor to initalize the percpu
-  // data for the boot processor.
-  static void InitializeBoot() { rust_percpu_initialize_boot(); }
-
   // Called once by the boot processor after heap init to initialize the percpu
   // data for the secondary processors.
   static void InitializeSecondariesBegin() { rust_percpu_initialize_secondaries_begin(); }
-
-  // Called on each secondary processor immediately after booting or on hotplug re-entry.
-  static void InitializeSecondaryFinish() { rust_percpu_initialize_secondary_finish(); }
 
   // Call |Func| once per CPU with each CPU's percpu struct.
   //

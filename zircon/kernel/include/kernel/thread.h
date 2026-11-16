@@ -130,7 +130,6 @@ void rust_preemption_state_clear_timeslice_extension(const PreemptionState& pree
 void rust_preemption_state_preempt_set_pending(const PreemptionState& preemption_state,
                                                cpu_mask_t reschedule_mask);
 bool rust_preemption_state_evaluate_timeslice_extension(const PreemptionState& preemption_state);
-void rust_preemption_state_reset(const PreemptionState& preemption_state);
 }  // extern "C"
 
 class PreemptionState {
@@ -363,10 +362,6 @@ class PreemptionState {
     return rust_preemption_state_evaluate_timeslice_extension(*this);
   }
 
-  // Resets the preemption state. This should only be called when reviving an
-  // idle/power thread that halted while taking a CPU offline.
-  void Reset() { rust_preemption_state_reset(*this); }
-
  private:
   friend class PreemptDisableTestAccess;
   friend concurrent::CapabilityToken<PreemptionState>;
@@ -580,7 +575,6 @@ void rust_thread_set_signals(const Thread* thread, uint32_t bits);
 void rust_thread_clear_signals(const Thread* thread, uint32_t bits);
 uint32_t rust_thread_flags(const Thread* thread);
 bool rust_thread_detached(const Thread* thread);
-void rust_thread_set_detached(const Thread* thread, bool value);
 bool rust_thread_free_struct(const Thread* thread);
 void rust_thread_set_free_struct(const Thread* thread, bool value);
 bool rust_thread_idle(const Thread* thread);
@@ -590,11 +584,6 @@ void rust_thread_set_vcpu(const Thread* thread, bool value);
 const char* rust_thread_name(const Thread* thread);
 void rust_thread_set_name(Thread* thread, const char* name, size_t len);
 zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
-
-// The default trampoline used when running the Thread. This can be replaced by the
-// |alt_trampoline| parameter to Thread::CreateEtc(). It is entered with the previous and current
-// thread locks held and interrupts disabled (it releases both locks) and never returns.
-void rust_thread_trampoline() __NO_RETURN;
 
 // Rust implementations of Thread and Thread::Current methods. The C++ methods of the same name
 // below are thin forwarders to these. rust_thread_create_etc returns null on failure, and
@@ -608,7 +597,7 @@ zx_status_t rust_thread_detach(Thread* thread);
 zx_status_t rust_thread_detach_and_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
-void rust_thread_current_exit(int retcode) __NO_RETURN;
+void rust_thread_secondary_cpu_init_early(Thread* thread);
 void rust_thread_set_base_profile(Thread* thread, const SchedulerState::BaseProfile& profile);
 ThreadDispatcher* rust_thread_user_thread(const Thread* thread);
 ThreadDispatcher* rust_thread_current_user_thread();
@@ -629,8 +618,6 @@ void rust_thread_dump(const Thread* thread, bool full);
 void rust_thread_dump_during_panic(const Thread* thread, bool full);
 void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
-void rust_thread_lists_init();
-void rust_thread_list_push_front(Thread* thread);
 void rust_thread_callbacks_init(void* migrate_fn_storage, void* context_switch_fn_storage);
 void rust_thread_callbacks_drop(void* migrate_fn_storage, void* context_switch_fn_storage);
 void rust_thread_set_migrate_fn(Thread* thread,
@@ -656,13 +643,6 @@ struct Thread : public ChainLockable {
   // construction, and is only used for special cases that get re-constructed
   // via placement new using this signature.
   explicit Thread(ktl::string_view name);
-
-  static Thread* CreateIdleThread(cpu_num_t cpu_num);
-
-  // Revive the idle/power thread for the given CPU so that it starts fresh after
-  // halting while taking the CPU offline. Most state is preserved, including
-  // stack memory locations (useful for debugging) and accumulated runtime stats.
-  static void ReviveIdlePowerThread(cpu_num_t cpu_num) TA_EXCL(chainlock_transaction_token);
 
   // Creates a thread with |name| that will execute |entry| at |priority|. |arg|
   // will be passed to |entry| when executed, the return value of |entry| will be
@@ -699,7 +679,7 @@ struct Thread : public ChainLockable {
   }
 
   // Internal initialization routines. Eventually, these should be private.
-  void SecondaryCpuInitEarly();
+  void SecondaryCpuInitEarly() { rust_thread_secondary_cpu_init_early(this); }
 
   void AssertIsCurrentThread() const TA_ASSERT(is_current_thread_token) {
     DEBUG_ASSERT(this == Thread::Current::Get());
@@ -862,8 +842,6 @@ struct Thread : public ChainLockable {
     // Scheduler routines to be used by regular kernel code.
     static void Yield() { rust_thread_current_yield(); }
     static void Preempt() { rust_thread_current_preempt(); }
-    static void Exit(int retcode) __NO_RETURN { rust_thread_current_exit(retcode); }
-    static void BecomeIdle() __NO_RETURN;
 
     // Wait until the deadline has occurred (non-interruptible).
     static zx_status_t Sleep(zx_instant_mono_t deadline) {
@@ -971,7 +949,6 @@ struct Thread : public ChainLockable {
 
   // Accessors for specific flags_ bits.
   bool detached() const { return rust_thread_detached(this); }
-  void set_detached(bool value) { rust_thread_set_detached(this, value); }
   bool free_struct() const { return rust_thread_free_struct(this); }
   void set_free_struct(bool value) { rust_thread_set_free_struct(this, value); }
   bool idle() const { return rust_thread_idle(this); }
@@ -1299,10 +1276,6 @@ struct Thread : public ChainLockable {
 // that the hardware pointer holds into Thread.
 #include <arch/current_thread.h>
 Thread* Thread::Current::Get() { return arch_get_current_thread(); }
-
-// Other thread-system bringup functions.
-extern "C" void thread_init_early();
-extern "C" void thread_secondary_cpu_entry() __NO_RETURN;
 
 // Call the arch-specific signal handler.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);

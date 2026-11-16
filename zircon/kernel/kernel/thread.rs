@@ -26,20 +26,25 @@ use thread_lock_guard_bindings as lock_guard_bindings;
 use zr::{Opaque, static_assert};
 use zx_status::Status;
 use zx_types::{
-    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_rseq_t, zx_status_t,
+    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, ZX_TIME_INFINITE_PAST, zx_instant_mono_t, zx_koid_t,
+    zx_rseq_t, zx_status_t,
 };
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
+use crate::kernel::idle_power_thread::{IdlePowerThread, State as IdlePowerState};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
+use crate::kernel::percpu::PerCpu;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32, RelaxedAtomicU64};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
-use crate::kernel::scheduler_state::{SchedulerState, SchedulerStateBaseProfile, ThreadStateKind};
+use crate::kernel::scheduler_state::{
+    IDLE_PRIORITY, SchedulerState, SchedulerStateBaseProfile, ThreadStateKind,
+};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::kernel::types::{cpu_mask_t, cpu_num_t};
+use crate::kernel::types::{SMP_MAX_CPUS, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
 };
@@ -82,7 +87,6 @@ unsafe extern "C" {
     fn cpp_thread_lock_guard_destroy(guard: *mut lock_guard_bindings::ThreadLockGuard);
     fn cpp_thread_current_get() -> *mut Thread;
     fn cpp_thread_current_switch_aspace(aspace: *mut VmAspace) -> *mut VmAspace;
-    fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
     fn cpp_thread_delete(thread: *mut Thread);
     // TODO: Remove these test-only shims once `Thread` construction and destruction are ported to
     // Rust.
@@ -90,8 +94,6 @@ unsafe extern "C" {
     fn cpp_thread_create_for_test() -> *mut Thread;
     #[cfg(ktest)]
     fn cpp_thread_destroy_for_test(thread: *mut Thread);
-    fn cpp_thread_current_become_idle() -> !;
-    fn cpp_thread_create_idle_thread(cpu_num: cpu_num_t) -> *mut Thread;
 }
 
 /// Stage at which a migration function may be executed (`Thread::MigrateStage`).
@@ -1075,9 +1077,13 @@ impl PreemptionState {
     ///
     /// # Safety
     ///
-    /// The owning thread must be halted (not running on any CPU) and no [`PreemptDisabledToken`]
-    /// for it may be live; `Reset` exists only for `ReviveIdlePowerThread`.
-    pub unsafe fn reset(&self) {
+    /// The owning thread must be halted (not running on any CPU) with its thread lock held
+    /// exclusively and no [`PreemptDisabledToken`] for it live; `reset` exists only for
+    /// [`revive_idle_power_thread`].
+    unsafe fn reset(&self) {
+        // `Relaxed` ordering suffices because the owning idle/power thread is halted (not running
+        // on any CPU) and its thread lock is held exclusively by `revive_idle_power_thread`, which
+        // releases the lock before the thread can be scheduled again.
         self.state.store(0);
         self.preempts_pending.store(0);
         self.timeslice_extension.store(0);
@@ -1260,21 +1266,21 @@ static_assert!(
         == layout::PreemptionStateLayout_kTimesliceExtensionActive
 );
 
-/// TaskState is responsible for running the task defined by
-/// |entry(arg)|, and reporting its value to any joining threads.
+/// `TaskState` is responsible for running the task defined by `entry(arg)`, and reporting its
+/// return value to any joining threads.
 ///
-/// TODO: the detached state in Thread::flags_ probably belongs here.
+/// TODO: the detached state in `Thread::flags` probably belongs here.
 #[repr(C)]
 pub struct TaskState {
-    // Safety invariant: written once by `rust_task_state_init` before the owning `Thread` is
-    // published; never mutated afterwards.
+    // Safety invariant: written once by `TaskState::init` before the owning `Thread` is published;
+    // never mutated afterwards.
     /// The Thread's entry point, and its argument.
-    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     arg: *mut c_void,
 
-    // Safety invariant: written by the exiting thread under its own lock (`Thread::Current::Exit`)
-    // and read by a joiner under the same lock after observing `THREAD_DEATH` (`Thread::Join`), so
-    // the thread's lock orders the two; see `retcode`.
+    // Safety invariant: written by the exiting thread under its own lock (`current_exit`) and read
+    // by a joiner under the same lock after observing `ThreadStateKind::Death` (`ThreadPtr::join`),
+    // so the thread's lock orders the two; see `retcode`.
     /// Storage for the return code.
     ///
     /// TODO: This is logically protected by our thread's lock.  What is a
@@ -1287,9 +1293,9 @@ pub struct TaskState {
 
 impl TaskState {
     /// The thread's entry point; `None` for threads driven by an alternate trampoline, which
-    /// `CreateEtc` allows to be created without one.
+    /// `create_etc` allows to be created without one.
     #[inline]
-    pub(crate) fn entry(&self) -> Option<extern "C" fn(*mut c_void) -> i32> {
+    fn entry(&self) -> Option<unsafe extern "C" fn(*mut c_void) -> i32> {
         self.entry
     }
 
@@ -1303,19 +1309,19 @@ impl TaskState {
     ///
     /// # Safety
     ///
-    /// The caller must exclude a concurrent write by the exiting thread (`Thread::Current::Exit`):
-    /// either it holds the owning thread's lock (the return code is written under that lock, and
-    /// `Thread::Join` reads it under the same lock after observing `THREAD_DEATH`), or the thread
-    /// has not started running yet.
+    /// The caller must exclude a concurrent write by the exiting thread (`current_exit`): either it
+    /// holds the owning thread's lock (the return code is written under that lock, and
+    /// `ThreadPtr::join` reads it under the same lock after observing `ThreadStateKind::Death`), or
+    /// the thread has not started running yet.
     #[inline]
     pub unsafe fn retcode(&self) -> i32 {
         // SAFETY: The caller excludes concurrent writers; no reference is formed.
         unsafe { self.retcode.get().read() }
     }
 
-    /// Records the thread's entry point and argument (`TaskState::Init`).
+    /// Records the thread's entry point and argument.
     ///
-    /// Called from `CreateEtc` on a fully constructed but not yet published `Thread`, so the
+    /// Called from `create_etc` on a fully constructed but not yet published `Thread`, so the
     /// fields are written through the raw pointer and no `&TaskState` is formed.
     ///
     /// # Safety
@@ -1323,9 +1329,9 @@ impl TaskState {
     /// `this` points to a valid `TaskState` not yet visible to any other thread, with no live Rust
     /// reference to it.
     #[inline]
-    pub(crate) unsafe fn init(
+    unsafe fn init(
         this: *mut Self,
-        entry: Option<extern "C" fn(*mut c_void) -> i32>,
+        entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
         arg: *mut c_void,
     ) {
         // SAFETY: The caller guarantees the pointer is valid for writes with no live Rust
@@ -1897,8 +1903,7 @@ unsafe impl<L> Send for SyncList<L> {}
 /// The global thread list (`thread_list`).
 ///
 /// This is a `LazyInit` type, since initial thread code manipulates the list before global
-/// constructors are run. It is initialized by [`rust_thread_lists_init`] in
-/// `thread_init_early()`.
+/// constructors are run. It is initialized by [`thread_lists_init`] in [`init_early`].
 ///
 /// The unmangled `"thread_list"` symbol name is preserved for
 /// `zircon/kernel/scripts/vmzircon-gdb.py`.
@@ -2130,7 +2135,7 @@ impl Thread {
     /// thread must not be marked detached, and a detached thread's exit path assumes it will not be
     /// joined.
     #[inline]
-    pub(crate) unsafe fn set_detached(&self, value: bool) {
+    unsafe fn set_detached(&self, value: bool) {
         if value {
             self.flags.fetch_or(THREAD_FLAG_DETACHED);
         } else {
@@ -2168,7 +2173,7 @@ impl Thread {
     /// Callers must only set this on a CPU's dedicated per-CPU idle thread during initialization,
     /// as the scheduler relies on `is_idle()` to identify the idle thread.
     #[inline]
-    pub(crate) unsafe fn set_idle(&self, value: bool) {
+    unsafe fn set_idle(&self, value: bool) {
         if value {
             self.flags.fetch_or(THREAD_FLAG_IDLE);
         } else {
@@ -2463,11 +2468,14 @@ impl Thread {
 
     /// Writes `name` into `dst`, truncated so that it (including a trailing NUL byte) fits in
     /// `ZX_MAX_NAME_LEN` bytes, and NUL-fills the remainder.
+    #[inline(never)]
     fn write_name_bytes(dst: &[AtomicU8; ZX_MAX_NAME_LEN], name: &[u8]) {
         let len = core::cmp::min(name.len(), ZX_MAX_NAME_LEN - 1);
-        for i in 0..ZX_MAX_NAME_LEN {
-            let byte = if i < len { name[i] } else { 0 };
-            dst[i].store(byte, Ordering::Relaxed);
+        for (slot, &byte) in dst[..len].iter().zip(&name[..len]) {
+            slot.store(byte, Ordering::Relaxed);
+        }
+        for slot in &dst[len..] {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2532,19 +2540,19 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// `this` must point to a valid, live [`Thread`], and nothing may mutate its `KernelStack`
-    /// while the returned reference is live.
+    /// `this` must point to suitably aligned `Thread`-sized storage whose `stack` field holds an
+    /// initialized [`KernelStack`], and nothing may mutate that `KernelStack` while the returned
+    /// reference is live.
     #[inline(always)]
     unsafe fn stack<'a>(this: *const Self) -> &'a KernelStack {
         debug_assert!(!this.is_null() && this.is_aligned());
-        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
-        // `stack` field place without forming a reference to the whole `Thread`.
+        // SAFETY: `this` points to aligned `Thread`-sized storage per the caller, and `&raw const`
+        // projects the `stack` field place without forming a reference to the whole `Thread`.
         let stack = unsafe { &raw const (*this).stack };
-        // SAFETY: `KCell` is `#[repr(transparent)]` over `UnsafeCell<KernelStackStorage>`, and
-        // `stack` holds the thread's `KernelStack` constructed in place by C++ (with size and
-        // alignment asserted after the struct definition). Casting `stack` directly avoids forming
-        // an intermediate `&KCell`. The caller ensures it is not mutated while the reference is
-        // live.
+        // SAFETY: `Opaque` is `#[repr(transparent)]` over `UnsafeCell<ThreadStackStorage>`, and
+        // `stack` holds an initialized `KernelStack` (with size and alignment asserted after the
+        // struct definition). Casting `stack` directly avoids forming an intermediate `&Opaque`.
+        // The caller ensures it is not mutated while the reference is live.
         unsafe { &*stack.cast::<KernelStack>() }
     }
 
@@ -2625,7 +2633,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`rust_thread_lists_init`] must have completed.
+    /// [`init_early`] (specifically [`thread_lists_init`]) must have completed.
     unsafe fn dump_all_locked(
         match_owner: Option<&CStr>,
         full: bool,
@@ -2648,9 +2656,9 @@ impl Thread {
             }
             core::ops::ControlFlow::Continue(())
         };
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and `_list_token`
-        // proves `Thread::get_list_lock()` is held, keeping `thread_list` and every `Thread` node
-        // on it live and unmodified for the duration of the walk.
+        // SAFETY: Caller guarantees `init_early()` (`thread_lists_init()`) has completed, and
+        // `_list_token` proves `Thread::get_list_lock()` is held, keeping `thread_list` and every
+        // `Thread` node on it live and unmodified for the duration of the walk.
         unsafe { for_each_thread_raw(visitor) };
     }
 
@@ -2659,10 +2667,10 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`rust_thread_lists_init`] must have completed.
+    /// [`init_early`] must have completed.
     pub unsafe fn dump_all(match_owner: Option<&CStr>, full: bool) {
         ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed.
+        // SAFETY: Caller guarantees `init_early()` has completed.
         unsafe { Self::dump_all_locked(match_owner, full, list_guard.token()) };
     }
 
@@ -2671,7 +2679,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - Because this method bypasses `Thread::get_list_lock()` and per-thread chain locks, it must
     ///   only be called during a kernel panic when normal locking is unsafe or unavailable and
     ///   reads are best effort.
@@ -2683,7 +2691,7 @@ impl Thread {
             unsafe { dump_thread_raw(t, match_owner, full) };
             core::ops::ControlFlow::Continue(())
         };
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed and we are in a kernel
+        // SAFETY: Caller guarantees `thread_lists_init()` has completed and we are in a kernel
         // panic where list and thread locking are bypassed and traversal/dump reads are best
         // effort.
         unsafe { for_each_thread_raw(visitor) };
@@ -2694,10 +2702,10 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`rust_thread_lists_init`] must have completed.
+    /// [`init_early`] must have completed.
     pub unsafe fn dump_tid(tid: zx_koid_t, full: bool) {
         ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed.
+        // SAFETY: Caller guarantees `init_early()` has completed.
         unsafe { Self::dump_tid_locked(tid, full, list_guard.token()) };
     }
 
@@ -2706,7 +2714,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`rust_thread_lists_init`] must have completed.
+    /// [`init_early`] (specifically [`thread_lists_init`]) must have completed.
     unsafe fn dump_tid_locked(
         tid: zx_koid_t,
         full: bool,
@@ -2725,9 +2733,9 @@ impl Thread {
             unsafe { &*t }.dump(full);
             core::ops::ControlFlow::Break(())
         };
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and `_list_token`
-        // proves `Thread::get_list_lock()` is held, keeping `thread_list` and every `Thread` node
-        // on it live and unmodified for the duration of the walk.
+        // SAFETY: Caller guarantees `init_early()` (`thread_lists_init()`) has completed, and
+        // `_list_token` proves `Thread::get_list_lock()` is held, keeping `thread_list` and every
+        // `Thread` node on it live and unmodified for the duration of the walk.
         unsafe { for_each_thread_raw(visitor) };
     }
 
@@ -2736,7 +2744,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - Because this method bypasses `Thread::get_list_lock()` and per-thread chain locks, it must
     ///   only be called during a kernel panic when normal locking is unsafe or unavailable and
     ///   reads are best effort.
@@ -2753,7 +2761,7 @@ impl Thread {
             unsafe { dump_thread_raw(t, None, full) };
             core::ops::ControlFlow::Break(())
         };
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed and we are in a kernel
+        // SAFETY: Caller guarantees `thread_lists_init()` has completed and we are in a kernel
         // panic where list and thread locking are bypassed and traversal/dump reads are best
         // effort.
         unsafe { for_each_thread_raw(visitor) };
@@ -3137,14 +3145,14 @@ impl Thread {
     unsafe fn erase_from_lists_locked(&self, list_token: &mut LockToken<'_, ThreadListLockClass>) {
         // Every constructed thread is on the global thread list until it is erased here.
         debug_assert!(self.thread_list_node.in_container());
-        // SAFETY: `rust_thread_lists_init()` completed during early boot (before any thread could
+        // SAFETY: `thread_lists_init()` completed during early boot (before any thread could
         // be inserted into `THREAD_LIST`), `thread_list_node` is only ever linked into
         // `THREAD_LIST`, and it is in a container (guaranteed by the caller), so `self` is a
         // member of that list.
         let erased = unsafe { thread_list(list_token).erase(self) };
         debug_assert!(erased.is_some());
         if self.migrate_list_node.in_container() {
-            // SAFETY: `rust_thread_lists_init()` completed during early boot, `migrate_list_node`
+            // SAFETY: `thread_lists_init()` completed during early boot, `migrate_list_node`
             // is only ever linked into `MIGRATE_LIST`, and it is in a container (checked above),
             // so `self` is a member of that list.
             let _ = unsafe { migrate_list(list_token).erase(self) };
@@ -3294,7 +3302,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - `self` must not have been erased via [`Self::erase_from_lists_locked`].
     /// - The caller must not hold `self`'s lock, `Thread::get_list_lock()`, any scheduler
     ///   `queue_lock_`, or have an active `ChainLockTransaction` on the current CPU
@@ -3414,7 +3422,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - Interrupts must be disabled (`ints_disabled()`).
     /// - The caller must not hold `Thread::get_list_lock()`, any thread's lock, or have an active
     ///   `ChainLockTransaction` on the current CPU
@@ -3428,7 +3436,7 @@ impl Thread {
 
         // Walk `MIGRATE_LIST` via raw `*mut Thread` pointers and lock only the `lock` field so no
         // whole-struct `&Thread` is live across `call_migrate_fn_locked_ptr`.
-        // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and `_list_guard`
+        // SAFETY: Caller guarantees `thread_lists_init()` has completed, and `_list_guard`
         // holds `Thread::get_list_lock()`. `KCell` and `SyncList` are `#[repr(transparent)]`, and
         // `MigrateList` is `#[repr(C)]` with `head: *mut Thread` as its only non-ZST field
         // (asserted via `size_of::<MigrateList>() == size_of::<*mut c_void>()`).
@@ -3517,12 +3525,12 @@ impl Thread {
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`thread_lists_init`] must have completed.
 #[inline]
 unsafe fn thread_list_ref<'a>(
     list_token: &'a LockToken<'_, ThreadListLockClass>,
 ) -> &'a ThreadList {
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and access is
+    // SAFETY: Caller guarantees `thread_lists_init()` has completed, and access is
     // synchronized by `list_token`.
     unsafe { &THREAD_LIST.get_unchecked().get(list_token).list }
 }
@@ -3537,14 +3545,14 @@ unsafe fn thread_list_ref<'a>(
 ///
 /// # Safety
 ///
-/// - [`rust_thread_lists_init`] must have completed.
+/// - [`thread_lists_init`] must have completed.
 /// - The caller must either hold `Thread::get_list_lock()` (preventing concurrent mutation or
 ///   deallocation of nodes in `THREAD_LIST`) or be in a kernel panic where normal list locking is
 ///   unavailable and traversal is best effort.
 unsafe fn for_each_thread_raw(mut f: impl FnMut(*const Thread) -> core::ops::ControlFlow<()>) {
     // Read `head` directly through `THREAD_LIST.as_ptr()` so we never form a `&ThreadList` (which
     // could alias a live `Pin<&mut ThreadList>` if a panic struck mid-update).
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed. `KCell` and `SyncList`
+    // SAFETY: Caller guarantees `thread_lists_init()` has completed. `KCell` and `SyncList`
     // are `#[repr(transparent)]`, and `ThreadList` is `#[repr(C)]` with `head: *mut Thread` as its
     // only non-ZST field (asserted via `size_of::<ThreadList>() == size_of::<*mut c_void>()`).
     let mut cur: *const Thread =
@@ -3592,12 +3600,12 @@ unsafe fn for_each_thread_raw(mut f: impl FnMut(*const Thread) -> core::ops::Con
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`thread_lists_init`] must have completed.
 #[inline]
 unsafe fn thread_list<'a>(
     list_token: &'a mut LockToken<'_, ThreadListLockClass>,
 ) -> Pin<&'a mut ThreadList> {
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and exclusive access is
+    // SAFETY: Caller guarantees `thread_lists_init()` has completed, and exclusive access is
     // synchronized by `list_token`.
     unsafe { THREAD_LIST.get_unchecked().get_pinned_mut_locked(list_token).project().list }
 }
@@ -3610,12 +3618,12 @@ unsafe fn thread_list<'a>(
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`thread_lists_init`] must have completed.
 #[inline]
 unsafe fn migrate_list<'a>(
     list_token: &'a mut LockToken<'_, ThreadListLockClass>,
 ) -> Pin<&'a mut MigrateList> {
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed, and exclusive access is
+    // SAFETY: Caller guarantees `thread_lists_init()` has completed, and exclusive access is
     // synchronized by `list_token`.
     unsafe { MIGRATE_LIST.get_unchecked().get_pinned_mut_locked(list_token).project().list }
 }
@@ -3913,13 +3921,13 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`init_early`] must have completed.
 #[inline]
 pub unsafe fn thread_id_to_thread_slow<'a>(
     tid: zx_koid_t,
     list_token: &'a LockToken<'_, ThreadListLockClass>,
 ) -> Option<&'a Thread> {
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed.
+    // SAFETY: Caller guarantees `init_early()` (`thread_lists_init()`) has completed.
     unsafe { thread_list_ref(list_token) }.forward_iter().find(|t| t.tid() == tid)
 }
 
@@ -3928,10 +3936,10 @@ pub unsafe fn thread_id_to_thread_slow<'a>(
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`init_early`] must have completed.
 pub unsafe fn ktrace_report_live_threads() {
     ksync::lock!(let guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
-    // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed.
+    // SAFETY: Caller guarantees `init_early()` (`thread_lists_init()`) has completed.
     for t in unsafe { thread_list_ref(guard.token()) }.forward_iter() {
         t.assert_canary();
         let ut = t.user_thread();
@@ -4554,7 +4562,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - This thread must not have been erased via [`Thread::erase_from_lists_locked`].
     /// - The caller must not currently hold any scheduler `queue_lock_`.
     #[must_use]
@@ -4584,7 +4592,7 @@ impl<'p> ChainLockProof<'p, Thread> {
 
         // If `migrate_fn` was previously set, remove `this` from `migrate_list`.
         if had_migrate_fn {
-            // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed.
+            // SAFETY: Caller guarantees `thread_lists_init()` has completed.
             // `migrate_list_node` is only ever linked into `MIGRATE_LIST`, and it is in a
             // container whenever `migrate_fn` is `Some` (maintained by this function and
             // `erase_from_lists_locked`).
@@ -4603,7 +4611,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         // If `migrate_fn` is valid, add `this` to `migrate_list`.
         if has_new_migrate_fn {
             let ptr = NonNull::from(self.owner());
-            // SAFETY: Caller guarantees `rust_thread_lists_init()` has completed. `self.owner()`
+            // SAFETY: Caller guarantees `thread_lists_init()` has completed. `self.owner()`
             // is a valid, pinned `Thread` not currently in `MIGRATE_LIST` (either it was not in
             // `MIGRATE_LIST` or it was just erased above), and remains allocated until erased in
             // `set_migrate_fn_locked` or `erase_from_lists_locked`.
@@ -5949,7 +5957,7 @@ impl ThreadPtr {
     ///
     /// # Safety
     ///
-    /// - [`rust_thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`] must have completed.
     /// - `self` must point to a valid `Thread` that has not been erased via
     ///   [`Thread::erase_from_lists_locked`].
     /// - The caller must not hold `self`'s thread lock, `Thread::get_list_lock()`, any scheduler
@@ -6283,7 +6291,7 @@ pub unsafe fn create_with_profile(
 pub unsafe fn create_etc(
     t: *mut Thread,
     name: &[u8],
-    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     arg: *mut c_void,
     profile: &scheduler::BaseProfile,
     alt_trampoline: Option<unsafe extern "C" fn() -> !>,
@@ -6397,7 +6405,7 @@ pub unsafe fn create_etc(
             NO_IRQ_SAVE_OPTION,
             clt_tag!("Thread::CreateEtc")
         );
-        // SAFETY: `rust_thread_lists_init()` has completed (per `create_etc` running after early
+        // SAFETY: `thread_lists_init()` has completed (per `create_etc` running after early
         // thread initialization), `t` was just constructed so it is in no list, and it stays
         // allocated until it is erased from the list by `erase_from_lists_locked`.
         unsafe { thread_list(list_guard.as_mut().token_mut()).push_front_raw(t) };
@@ -6423,7 +6431,7 @@ pub unsafe fn spawn(
     Ok(thread)
 }
 
-/// Terminate the current thread (`Thread::Current::Exit`).
+/// Terminate the current thread.
 ///
 /// Current thread exits with the specified return code.
 ///
@@ -6432,8 +6440,9 @@ pub unsafe fn spawn(
 /// # Safety
 ///
 /// The caller must ensure that:
-/// - The calling CPU's per-CPU state is initialized and `ConstructFirstThread` has completed, with
-///   the current thread being a valid, live, non-idle [`Thread`] in `ThreadStateKind::Running`.
+/// - The calling CPU's per-CPU state is initialized and `construct_first_thread` has completed,
+///   with the current thread being a valid, live, non-idle [`Thread`] in
+///   `ThreadStateKind::Running`.
 /// - Blocking is permitted (`!blocking_disallowed()`), and no [`ChainLockTransaction`], thread
 ///   lock, `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU.
 /// - If the current thread has an attached `user_thread` (`ThreadDispatcher`), interrupts are
@@ -6887,29 +6896,475 @@ pub unsafe fn current_preemption_state() -> *const PreemptionState {
     unsafe { &raw const (*current).preemption_state }
 }
 
-/// Creates an idle thread for the specified secondary CPU.
-///
-/// # Safety
-///
-/// `cpu_num` must be in `1..SMP_MAX_CPUS`, and this function must be called at most once per
-/// secondary CPU before that CPU starts executing.
-#[inline]
-pub unsafe fn create_idle_thread(cpu_num: cpu_num_t) -> Option<ThreadPtr> {
-    // SAFETY: Caller guarantees `cpu_num` is a valid secondary CPU ID with uninitialized per-CPU
-    // idle thread storage, and `cpp_thread_create_idle_thread` returns a valid `Thread*` or null.
-    unsafe { ThreadPtr::from_raw(cpp_thread_create_idle_thread(cpu_num)) }
+/// Formats `"<prefix><cpu_num>"` into a 16-byte buffer, truncating to at most 15 bytes plus a
+/// trailing NUL byte, and returns the formatted byte slice (excluding the NUL terminator).
+#[cold]
+#[inline(never)]
+fn format_cpu_name<'a>(buf: &'a mut [u8; 16], prefix: &[u8], mut cpu_num: cpu_num_t) -> &'a [u8] {
+    const { assert!(core::mem::size_of::<cpu_num_t>() == core::mem::size_of::<u32>()) };
+    const MAX_LEN: usize = 15;
+
+    let mut len = 0usize;
+    for (&src, dst) in prefix.iter().zip(buf[..MAX_LEN].iter_mut()) {
+        *dst = src;
+        len += 1;
+    }
+
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        // `digits` holds up to 10 decimal digits (`u32::MAX` is 10 digits), so `start < 10` on
+        // every iteration.
+        if let Some(slot) = digits.get_mut(start) {
+            *slot = b'0' + (cpu_num % 10) as u8;
+        }
+        cpu_num /= 10;
+        if cpu_num == 0 {
+            break;
+        }
+    }
+
+    if let Some(rest) = buf[..MAX_LEN].get_mut(len..)
+        && let Some(digit_slice) = digits.get(start..)
+    {
+        for (&src, dst) in digit_slice.iter().zip(rest.iter_mut()) {
+            *dst = src;
+            len += 1;
+        }
+    }
+
+    // `len <= MAX_LEN < buf.len()` is guaranteed by the zipped slices over `&mut buf[..MAX_LEN]`.
+    if let Some(nul) = buf.get_mut(len) {
+        *nul = 0;
+    }
+    buf.get(..len).unwrap_or(&[])
 }
 
-/// Transitions the current boot thread into the idle thread and enables interrupts to start the
-/// scheduler. Never returns.
+/// Thread entry point wrapper for secondary CPUs' per-CPU idle/power threads.
 ///
 /// # Safety
 ///
-/// Interrupts must be disabled and the caller must be the current CPU's initial bootstrap thread.
-#[inline]
+/// Must be invoked exclusively as the entry point of a per-CPU kernel-only idle/power thread
+/// (installed by [`create_idle_thread`] and verified by [`revive_idle_power_thread`]).
+unsafe extern "C" fn idle_power_thread_entry(arg: *mut c_void) -> i32 {
+    // SAFETY: Caller guarantees this runs exclusively as the entry point of a per-CPU kernel-only
+    // idle/power thread.
+    unsafe { IdlePowerThread::run(arg) }
+}
+
+/// Sets up the initial [`Thread`] for each CPU from its running state.
+///
+/// For the boot CPU (`IS_BOOT_CPU == true`), this must take care not to touch any global locks
+/// when invoked by early init code that runs before global ctors are called. `THREAD_LIST` is
+/// safe to mutate before global ctors are run.
+///
+/// For secondary CPUs (`IS_BOOT_CPU == false`), this must use normal locking to guard both this
+/// [`Thread`] object and `THREAD_LIST`.
+///
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - On x86-64, `%gs.base` must be initialized to the calling CPU's `x86_percpu`; on ARM64 and
+///   RISC-V, the architectural thread pointer must still point to the early-boot fake `arch_thread`
+///   (or `t` itself on RISC-V secondary CPUs).
+/// - `t` must be non-null, properly aligned to `align_of::<Thread>()`, and point to valid writable
+///   storage for a [`Thread`] dedicated to the calling CPU (not concurrently accessed on any other
+///   CPU and not already in `THREAD_LIST`) that remains pinned and live for as long as it stays
+///   installed as the current thread / in `THREAD_LIST`.
+/// - [`thread_lists_init`] must have completed.
+/// - On the boot CPU (`IS_BOOT_CPU == true`), this must be called single-threaded on CPU 0 during
+///   early boot after `PerCpu::initialize_boot()`, before global constructors or secondary CPUs.
+/// - On a secondary CPU (`IS_BOOT_CPU == false`), `PerCpu::initialize_secondary_finish()` must
+///   have completed on this CPU, and neither `Thread::get_list_lock()` nor any
+///   `ChainLockTransaction` may be held.
+unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: &[u8]) {
+    debug_assert!(crate::arch_rs::ints_disabled());
+    debug_assert!(!t.is_null() && t.is_aligned());
+
+    // SAFETY: Caller guarantees `t` points to properly aligned writable storage for a `Thread`
+    // dedicated to this CPU, and `name` is valid for reads of `name.len()` bytes.
+    unsafe {
+        cpp_thread_construct(
+            t.cast::<core::mem::MaybeUninit<Thread>>(),
+            name.as_ptr().cast::<c_char>(),
+            name.len(),
+        );
+    }
+
+    // Install the real thread pointer before any code that may consult
+    // Thread::Current::Get(). Until this point the thread pointer refers to a
+    // minimal fake arch_thread set up by early boot code (so that stack-protector
+    // and safe-stack code can run), which is not a valid Thread.
+    // SAFETY: `t` was just constructed above and remains live while installed as this CPU's
+    // current thread, interrupts are disabled, and caller guarantees early arch per-CPU /
+    // thread-pointer state is valid for this CPU.
+    unsafe { crate::arch_rs::ops::thread_construct_first(t) };
+
+    let finish_init = |list_token: &mut LockToken<'_, ThreadListLockClass>| {
+        // `Relaxed` ordering suffices because `t` is not yet published in `THREAD_LIST` or visible
+        // to any other CPU until the locks below are released (or secondary CPUs start).
+        // SAFETY: `t` is this CPU's newly constructed initial thread (never joined); raw field
+        // projection avoids forming a whole-struct `&Thread` across `initialize_first_thread(t)`.
+        unsafe { (*t).flags.fetch_or(THREAD_FLAG_DETACHED) };
+
+        // Set up the scheduler state.
+        // SAFETY: Interrupts are disabled, `t` is this CPU's newly constructed initial `Thread`,
+        // no whole-struct `&Thread` is live, the current CPU's `queue_lock_` is not held, and
+        // either we are single-threaded on the boot CPU before global ctors or `_thread_guard`
+        // holds `t`'s lock in an active `ChainLockTransaction`.
+        unsafe { scheduler::Scheduler::initialize_first_thread(t) };
+
+        // Start out with preemption disabled to avoid attempts to reschedule until
+        // threading is fully enabled.  This simplifies code paths shared between
+        // initialization and runtime (e.g. logging).  Preemption is enabled when the
+        // idle thread for the current CPU is ready.
+        // SAFETY: `t` was just constructed in place above; raw field projection avoids forming a
+        // whole-struct `&Thread`.
+        unsafe { (*t).preemption_state.preempt_disable() };
+
+        // Push onto the global thread list after the Thread has been fully initialized (and, for
+        // secondary CPUs, with all the locks still held).
+        // SAFETY: `thread_lists_init()` has completed, `t` is a valid pinned static/per-CPU
+        // `Thread` not currently in `THREAD_LIST`, and `list_token` either represents exclusive
+        // early-boot CPU 0 access or proves `Thread::get_list_lock()` is held.
+        unsafe { thread_list(list_token).push_front_raw(NonNull::new_unchecked(t)) };
+    };
+
+    if IS_BOOT_CPU {
+        // Appear to take all the locks that the secondary CPUs actually will, without touching
+        // any global locks before global ctors are called.
+        // SAFETY: Boot CPU early init runs single-threaded on CPU 0 before secondary CPUs exist.
+        let mut list_token = unsafe { LockToken::<ThreadListLockClass>::new() };
+        finish_init(&mut list_token);
+    } else {
+        // The guard members actually hold all the necessary locks: global thread list lock first,
+        // then the thread's lock.
+        ksync::lock!(let mut list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
+        // SAFETY: Project only `t`'s `lock` field without forming a whole-struct `&Thread` across
+        // `initialize_first_thread(t)` or `push_front_raw`. No `ChainLockProof`, `OwnerGuard`,
+        // `OwnedSingleChainLockScope`, or `ThreadLockGuard` for `t` is live, and the returned
+        // `&ChainLock` is only passed to `single_chain_lock_guard!`.
+        let lock: &ChainLock = unsafe { (*Thread::lock_ptr(t)).as_chain_lock() };
+        single_chain_lock_guard!(
+            _thread_guard,
+            NO_IRQ_SAVE_OPTION,
+            lock,
+            clt_tag!("thread_construct_first")
+        );
+        finish_init(list_guard.as_mut().token_mut());
+    }
+}
+
+/// Initializes the threading system.
+///
+/// This function is called once, from `lk_main()`.
+///
+/// # Safety
+///
+/// Must be called at most once, on the boot CPU (`curr_cpu_num() == 0`) with interrupts disabled
+/// and early arch thread-pointer / `%gs.base` state initialized, during single-threaded early boot
+/// before global constructors, threading, or secondary CPUs are active.
+#[inline(never)]
+pub unsafe fn init_early() {
+    debug_assert!(crate::arch_rs::curr_cpu_num() == 0);
+
+    // Initialize the thread lists. This needs to be done manually now, since initial thread code
+    // manipulates the lists before global constructors are run.
+    // SAFETY: Called once during single-threaded early boot on CPU 0 before any threads are
+    // inserted into `THREAD_LIST` or `MIGRATE_LIST`.
+    unsafe { thread_lists_init() };
+
+    // Init the boot percpu data.
+    // SAFETY: Called once on CPU 0 with interrupts disabled during single-threaded early boot
+    // prior to any concurrent per-CPU accesses.
+    unsafe { PerCpu::initialize_boot() };
+
+    // create a thread to cover the current running state
+    // SAFETY: `PerCpu::initialize_boot()` just initialized CPU 0's `PerCpu`.
+    let t = unsafe { PerCpu::get(0) }.idle_power_thread.thread_ptr();
+    // SAFETY: Interrupts are disabled, early arch thread-pointer / `%gs.base` state is valid,
+    // `t` points to CPU 0's pinned, default-constructed `'static` `IdlePowerThread` `Thread`
+    // storage inside `PerCpu`, `thread_lists_init()` and `PerCpu::initialize_boot()` have
+    // completed, and we are running single-threaded on CPU 0 before global constructors or
+    // secondary CPUs.
+    unsafe { construct_first_thread::<true>(t, b"bootstrap") };
+}
+
+/// Creates an idle thread for a secondary CPU.
+///
+/// # Safety
+///
+/// `cpu_num` must be in `1..SMP_MAX_CPUS` and `< PerCpu::processor_count()`, and this function
+/// must be called at most once per secondary CPU before that CPU starts executing, from a context
+/// where blocking is permitted with no active `ChainLockTransaction`.
+pub unsafe fn create_idle_thread(cpu_num: cpu_num_t) -> Option<ThreadPtr> {
+    debug_assert!(cpu_num != 0 && (cpu_num as usize) < SMP_MAX_CPUS);
+
+    let mut name_buf = [0u8; 16];
+    let name = format_cpu_name(&mut name_buf, b"idle ", cpu_num);
+
+    let profile = scheduler::BaseProfile::new_fair(IDLE_PRIORITY);
+    // SAFETY: Caller guarantees `cpu_num < PerCpu::processor_count()` and this CPU's idle thread
+    // has not yet been created.
+    let idle_thread_ptr = unsafe { PerCpu::get(cpu_num) }.idle_power_thread.thread_ptr();
+    // SAFETY: `idle_thread_ptr` points to aligned, default-constructed `Thread` storage inside
+    // `'static` `PerCpu` that lives forever (never destroyed automatically) and is initialized at
+    // most once per secondary CPU; `idle_power_thread_entry` is valid for this per-CPU idle/power
+    // thread; and blocking is permitted with no active `ChainLockTransaction`.
+    let Ok(t) = (unsafe {
+        create_etc(
+            idle_thread_ptr,
+            name,
+            Some(idle_power_thread_entry),
+            core::ptr::null_mut(),
+            &profile,
+            None,
+        )
+    }) else {
+        return None;
+    };
+
+    {
+        let t_raw = t.as_raw();
+        // SAFETY: Project only `t_raw`'s `lock` field without forming a whole-struct `&Thread`
+        // across `unblock_idle(t_raw)`. `t` was just constructed by `create_etc` and has not been
+        // started yet, no `ChainLockProof` or guard for it is live, and the returned `&ChainLock`
+        // is only passed to `single_chain_lock_guard!`.
+        let lock: &ChainLock = unsafe { (*Thread::lock_ptr(t_raw)).as_chain_lock() };
+        single_chain_lock_guard!(
+            _guard,
+            IRQ_SAVE_OPTION,
+            lock,
+            clt_tag!("Thread::CreateIdleThread")
+        );
+
+        // `Relaxed` ordering suffices because `flags` is published by `_guard` and `queue_lock` in
+        // `unblock_idle` before any CPU can observe this idle thread.
+        // SAFETY: `_guard` holds `t_raw`'s lock exclusively in an active `ChainLockTransaction`,
+        // and raw field projections avoid forming a whole-struct `&Thread` across `unblock_idle`.
+        unsafe {
+            (*t_raw).flags.fetch_or(THREAD_FLAG_IDLE | THREAD_FLAG_DETACHED);
+            let ss = (*t_raw).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            (*ss).hard_affinity = cpu_num_to_mask(cpu_num);
+            // SAFETY: `_guard` holds `t_raw`'s lock with interrupts disabled in an active
+            // `ChainLockTransaction`, `THREAD_FLAG_IDLE` and single-CPU `hard_affinity` were just
+            // set, and the target scheduler's `queue_lock_` is not held.
+            scheduler::unblock_idle(t_raw);
+        }
+    }
+    Some(t)
+}
+
+/// Revives the idle/power thread for the given CPU so that it starts fresh after halting while
+/// taking the CPU offline. Most state is preserved, including stack memory locations (useful for
+/// debugging) and accumulated runtime stats.
+///
+/// # Safety
+///
+/// - `cpu_num` must be in `1..SMP_MAX_CPUS` and `< PerCpu::processor_count()`.
+/// - `cpu_num`'s idle/power thread must have been created by [`create_idle_thread`], must
+///   currently be halted (not running on any CPU) after taking `cpu_num` offline, and no
+///   `PreemptDisabledToken` for it may be live.
+/// - No `ChainLockTransaction` may be active on the calling CPU
+///   (`TA_EXCL(chainlock_transaction_token)`).
+#[cold]
+unsafe fn revive_idle_power_thread(cpu_num: cpu_num_t) {
+    debug_assert!(cpu_num != 0 && (cpu_num as usize) < SMP_MAX_CPUS);
+    // SAFETY: Caller guarantees `cpu_num < PerCpu::processor_count()` and its idle/power `Thread`
+    // was previously created and is currently halted.
+    let thread_ptr = unsafe { PerCpu::get(cpu_num) }.idle_power_thread.thread_ptr();
+    // SAFETY: `thread_ptr` points to the per-CPU idle/power `Thread` constructed at boot, which
+    // lives forever.
+    let thread = unsafe { &*thread_ptr };
+
+    single_chain_lock_guard_owned!(
+        guard,
+        thread,
+        IRQ_SAVE_OPTION,
+        clt_tag!("Thread::ReviveIdlePowerThread")
+    );
+
+    debug_assert!(thread.is_idle());
+    debug_assert!(guard.proof().hard_affinity() == cpu_num_to_mask(cpu_num));
+    debug_assert!(thread.task_state.entry().is_some_and(|e| {
+        core::ptr::fn_addr_eq(
+            e,
+            idle_power_thread_entry as unsafe extern "C" fn(*mut c_void) -> i32,
+        )
+    }));
+
+    // SAFETY: Early CPU 0 architectural initialization has completed, `thread_ptr` is a live,
+    // halted per-CPU idle/power `Thread` whose lock is held exclusively by `guard` with an
+    // initialized, aligned kernel stack, and `rust_thread_trampoline` is a valid non-returning
+    // trampoline.
+    unsafe {
+        crate::arch_rs::ops::thread_initialize(
+            thread_ptr,
+            rust_thread_trampoline as *const () as usize,
+        );
+    }
+    // SAFETY: Caller guarantees the idle/power thread is halted (not running on any CPU), `guard`
+    // holds its thread lock exclusively, and no `PreemptDisabledToken` for it is live.
+    unsafe { thread.preemption_state.reset() };
+}
+
+/// The last routine called on the secondary CPU's bootstrap thread.
+///
+/// # Safety
+///
+/// Must be called at the end of a secondary CPU's bringup on its initial bootstrap thread after
+/// [`secondary_cpu_init_early`] has completed and its idle/power thread has been created via
+/// [`create_idle_thread`], with `blocking_disallowed()` true and no locks or
+/// `ChainLockTransaction` held.
+pub unsafe fn secondary_cpu_entry() -> ! {
+    debug_assert!(crate::arch_rs::blocking_disallowed());
+
+    // SAFETY: This secondary CPU's scheduler has been initialized, `queue_lock_` is not held, and
+    // this bootstrap thread is hard-pinned to the current CPU (so it cannot migrate).
+    unsafe { scheduler::Scheduler::set_curr_cpu_active(true) };
+
+    let current_cpu = PerCpu::get_current();
+
+    // Signal the idle/power thread to transition to active but don't wait for it, since it cannot
+    // run until this thread either blocks or exits below. The idle thread will run immediately
+    // upon exit and complete the transition, if necessary.
+    // SAFETY: `current_cpu.idle_power_thread` is initialized, this CPU's bootstrap `Thread` is
+    // initialized, blocking is permitted because `Scheduler::set_curr_cpu_active(true)` above
+    // cleared `blocking_disallowed()`, and no spinlocks or `ChainLockTransaction` are held.
+    let result = unsafe {
+        current_cpu.idle_power_thread.transition_offline_to_active(ZX_TIME_INFINITE_PAST)
+    };
+
+    // The first time a secondary CPU becomes active after boot the CPU power thread is already in
+    // the active state. If the CPU power thread is not in its initial active state, it is being
+    // returned to active from offline and needs to be revived to resume its normal function.
+    if result.starting_state != IdlePowerState::Active {
+        // SAFETY: `curr_cpu_num()` is a secondary CPU in `1..SMP_MAX_CPUS` and
+        // `< PerCpu::processor_count()` whose idle/power thread was created by
+        // `create_idle_thread`, halted while going offline (so it is not running on any CPU and
+        // has no live `PreemptDisabledToken`), and no `ChainLockTransaction` is active.
+        unsafe { revive_idle_power_thread(crate::arch_rs::curr_cpu_num()) };
+    }
+
+    // CAREFUL: This must happen after the idle/power thread is revived, since creating the DPC
+    // thread can contend on VM locks and could cause this CPU to go idle.
+    current_cpu.dpc_runner.init_for_current_cpu();
+
+    // Remove ourselves from the Scheduler's bookkeeping.
+    {
+        let current_ptr = current_get();
+        // SAFETY: Project only `current_ptr`'s `lock` field without forming a whole-struct
+        // `&Thread` across `remove_first_thread(current_ptr)`. No `ChainLockProof`, `OwnerGuard`,
+        // `OwnedSingleChainLockScope`, or `ThreadLockGuard` for `current_ptr` is live, and the
+        // returned `&ChainLock` is only passed to `single_chain_lock_guard!`.
+        let lock: &ChainLock = unsafe { (*Thread::lock_ptr(current_ptr)).as_chain_lock() };
+        single_chain_lock_guard!(
+            _guard,
+            IRQ_SAVE_OPTION,
+            lock,
+            clt_tag!("thread_secondary_cpu_entry")
+        );
+        // SAFETY: `_guard` holds `current_ptr`'s lock with interrupts disabled in an active
+        // `ChainLockTransaction`, `current_ptr` is this CPU's active first thread, no
+        // whole-struct `&Thread` is live, and `queue_lock_` is not held.
+        unsafe { scheduler::Scheduler::remove_first_thread(current_ptr) };
+    }
+
+    crate::kernel::mp::signal_curr_cpu_ready();
+
+    // Exit from our bootstrap thread, and enter the scheduler on this cpu.
+    // SAFETY: This secondary CPU's per-CPU state is initialized, `construct_first_thread` has
+    // completed, the current bootstrap thread is a valid live non-idle kernel-only `Thread` (no
+    // `user_thread`) in `ThreadStateKind::Running`, blocking is permitted (enabled by
+    // `set_curr_cpu_active(true)`), and no locks or `ChainLockTransaction` are held.
+    unsafe { current_exit(0) }
+}
+
+/// Becomes an idle thread.
+///
+/// This function marks the current thread as the idle thread -- the one which executes when there
+/// is nothing else to do. This function does not return. This is called once at boot on the first
+/// CPU.
+///
+/// # Safety
+///
+/// Interrupts must be disabled, the caller must be the boot CPU's initial bootstrap thread (with
+/// the boot CPU already marked active in the scheduler and preemption disabled once by
+/// `construct_first_thread`), and no locks or `ChainLockTransaction` may be held.
 pub unsafe fn current_become_idle() -> ! {
-    // SAFETY: Caller guarantees interrupts are disabled on the CPU's initial bootstrap thread.
-    unsafe { cpp_thread_current_become_idle() }
+    debug_assert!(crate::arch_rs::ints_disabled());
+
+    let t = current_get();
+    let curr_cpu = crate::arch_rs::curr_cpu_num();
+
+    {
+        // Hold our own lock while we fix up our bookkeeping
+        // SAFETY: Project only `t`'s `lock` field without forming a whole-struct `&Thread` across
+        // `remove_first_thread(t)` or `unblock_idle(t)`, which mutate `t`'s `scheduler_state` via
+        // raw pointers derived from `t`. No `ChainLockProof`, `OwnerGuard`,
+        // `OwnedSingleChainLockScope`, or `ThreadLockGuard` for `t` is live, and the returned
+        // `&ChainLock` is only passed to `single_chain_lock_guard!`.
+        let lock: &ChainLock = unsafe { (*Thread::lock_ptr(t)).as_chain_lock() };
+        single_chain_lock_guard!(
+            _thread_guard,
+            NO_IRQ_SAVE_OPTION,
+            lock,
+            clt_tag!("Thread::Current::BecomeIdle")
+        );
+
+        // Set our name
+        let mut name_buf = [0u8; 16];
+        let name = format_cpu_name(&mut name_buf, b"idle ", curr_cpu);
+        // SAFETY: `t` is the boot CPU's live initial bootstrap thread, and `set_name_in_place`
+        // writes only `(*t).name` via raw field projection without forming `&Thread`.
+        unsafe { Thread::set_name_in_place(t, name) };
+
+        // Mark ourselves as idle
+        // `Relaxed` ordering suffices because `flags` is published by `_thread_guard` and
+        // `queue_lock` in `unblock_idle` before any other CPU can observe this thread as idle.
+        // SAFETY: `t` is the boot CPU's dedicated per-CPU idle/power thread transitioning to idle
+        // once at boot; raw field projection avoids forming a whole-struct `&Thread`.
+        unsafe { (*t).flags.fetch_or(THREAD_FLAG_IDLE) };
+
+        // Now that we are the idle thread, make sure that we drop out of the
+        // scheduler's bookkeeping altogether.
+        // SAFETY: Interrupts are disabled, `_thread_guard` holds `t`'s lock in an active
+        // `ChainLockTransaction`, `t` is the current CPU's active first thread (now marked idle
+        // with single-CPU hard affinity from `initialize_first_thread`), no whole-struct `&Thread`
+        // is live, and the current CPU's `queue_lock_` is not held.
+        unsafe {
+            scheduler::Scheduler::remove_first_thread(t);
+            scheduler::unblock_idle(t);
+            let ss = (*t).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            (*ss).state = ThreadStateKind::Running;
+        }
+
+        // Cpu must be marked active by now, indicate that it is idle as well.
+        debug_assert!(scheduler::peek_is_active(curr_cpu));
+        // SAFETY: `PerCpu::get_current().scheduler` has had `this_cpu` initialized during early
+        // boot and interrupts are disabled.
+        unsafe { PerCpu::get_current().scheduler.set_idle(true) };
+
+        // Pend a preemption to ensure a reschedule.
+        crate::arch_rs::set_blocking_disallowed(true);
+        // SAFETY: `t` is the live current thread; raw field projection avoids forming `&Thread`.
+        unsafe { (*t).preemption_state.preempt_set_pending(cpu_num_to_mask(curr_cpu)) };
+        crate::arch_rs::set_blocking_disallowed(false);
+    }
+
+    // Re-enable interrupts, re-enable preemption, drop into our idle routine, and
+    // never return.
+    enable_ints();
+    // SAFETY: `t` is the boot CPU's `'static` idle/power thread; `preempt_reenable()` pairs with
+    // the `preempt_disable()` called in `construct_first_thread` for this initial thread, with no
+    // `PreemptDisabledToken` live.
+    unsafe { (*t).preemption_state.preempt_reenable() };
+    // SAFETY: `t` is the boot CPU's live idle/power thread.
+    debug_assert!(unsafe { (*t).preemption_state.preempt_is_enabled() });
+
+    // SAFETY: This thread is now CPU 0's per-CPU kernel-only idle/power thread.
+    unsafe { IdlePowerThread::run(core::ptr::null_mut()) }
 }
 
 /// Increments the preempt disable counter for the current thread.
@@ -7794,15 +8249,63 @@ pub unsafe fn current_runtime() -> DurationMono {
     unsafe { (*current_get()).runtime() }
 }
 
-/// Initializes early CPU state for a secondary CPU.
+/// Creates a thread around the current execution context on a secondary CPU.
+///
+/// Prior to calling, `thread`'s `KernelStack` must be properly constructed (see
+/// `KernelStack::init`); `construct_first_thread::<false>` constructs `Thread` in place over
+/// `thread` without overwriting its initialized `KernelStack`.
 ///
 /// # Safety
 ///
-/// `thread` must be a valid, live bootstrap `Thread` for the calling AP.
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - On x86-64, `%gs.base` must be initialized to the calling CPU's `x86_percpu`; on ARM64 and
+///   RISC-V, the architectural thread pointer must still point to the early-boot fake `arch_thread`
+///   (or `thread` itself on RISC-V secondary CPUs).
+/// - `thread` must be non-null, properly aligned to `align_of::<Thread>()`, and point to valid
+///   storage for the calling secondary CPU's bootstrap `Thread` with its `KernelStack` already
+///   initialized (`stack.base() != 0`), not concurrently accessed on any other CPU and not in
+///   `THREAD_LIST`, that remains pinned and live for as long as it stays installed as the current
+///   thread / in `THREAD_LIST`.
+/// - `PerCpu::initialize_secondaries_begin()` and [`thread_lists_init`] must have completed on the
+///   boot CPU, and neither `Thread::get_list_lock()` nor any `ChainLockTransaction` may be held.
 pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
-    debug_assert!(!thread.is_null());
-    // SAFETY: The caller ensures that `thread` points to the calling AP's live bootstrap Thread.
-    unsafe { cpp_thread_secondary_cpu_init_early(thread) }
+    debug_assert!(crate::arch_rs::ints_disabled());
+    debug_assert!(!thread.is_null() && thread.is_aligned());
+    // SAFETY: Caller guarantees `thread` is aligned and points to `Thread`-sized storage whose
+    // `KernelStack` has already been initialized with no concurrent mutation; `Thread::stack` does
+    // not form `&Thread`.
+    debug_assert!(unsafe { Thread::stack(thread) }.base() != 0);
+
+    // At this point, the CPU isn't far enough along to allow threads to block. Set blocking
+    // disallowed to catch bugs where code might block before we're ready.
+    crate::arch_rs::set_blocking_disallowed(true);
+
+    // SAFETY: Caller guarantees this runs on a secondary CPU with interrupts disabled after
+    // `PerCpu::initialize_secondaries_begin()` has completed on the boot CPU.
+    unsafe { PerCpu::initialize_secondary_finish() };
+
+    let mut name_buf = [0u8; 16];
+    let name = format_cpu_name(&mut name_buf, b"cpu_init ", crate::arch_rs::curr_cpu_num());
+    // SAFETY: Interrupts are disabled, early arch thread-pointer / `%gs.base` state is valid,
+    // `thread` is properly aligned writable pinned storage for this secondary CPU's bootstrap
+    // `Thread`, `PerCpu::initialize_secondary_finish()` just completed, `thread_lists_init()`
+    // completed on CPU 0, and no locks or `ChainLockTransaction` are held.
+    unsafe { construct_first_thread::<false>(thread, name) };
+
+    // Emitting the thread metadata usually happens during Thread::Resume(), however, cpu_init
+    // threads are never resumed. Emit the metadata here so that the thread name is associated with
+    // its tid.
+    // SAFETY: `construct_first_thread` just constructed `thread` in place, and this CPU is
+    // currently executing on it so it remains live for the duration of this call.
+    let this = unsafe { &*thread };
+    crate::ktrace_rs::kernel_object!(
+        "kernel:meta",
+        this.tid(),
+        ZX_OBJ_TYPE_THREAD,
+        name,
+        "process" => crate::ktrace_rs::Koid(this.pid()),
+        "job" => crate::ktrace_rs::Koid(0),
+    );
 }
 
 /// Logs the relevant stack memory addresses of the current thread at the `CRITICAL` debug level.
@@ -8819,17 +9322,6 @@ pub extern "C" fn rust_thread_detached(thread: &Thread) -> bool {
     thread.detached()
 }
 
-/// Forwards C++ `Thread::set_detached`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`Thread::set_detached`] lifecycle invariants.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_detached(thread: &Thread, value: bool) {
-    // SAFETY: Forwarded from C++ `Thread::set_detached` caller.
-    unsafe { thread.set_detached(value) };
-}
-
 /// Forwards C++ `Thread::free_struct`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_free_struct(thread: &Thread) -> bool {
@@ -8927,7 +9419,7 @@ pub unsafe extern "C" fn rust_thread_create_etc(
     t: *mut Thread,
     name: *const c_char,
     name_len: usize,
-    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     arg: *mut c_void,
     profile: &SchedulerStateBaseProfile,
     alt_trampoline: Option<unsafe extern "C" fn() -> !>,
@@ -9035,16 +9527,17 @@ pub unsafe extern "C" fn rust_thread_forget(thread: *mut Thread) {
     unsafe { thread.forget() };
 }
 
-/// Forwards C++ `Thread::Current::Exit`.
+/// Forwards C++ `Thread::SecondaryCpuInitEarly`.
 ///
 /// # Safety
 ///
-/// Same requirements as [`current_exit`].
-// SAFETY: Symbol name is unique and matches the C++ `extern "C"` declaration in `thread.h`.
+/// Same requirements as [`secondary_cpu_init_early`].
+// SAFETY: Symbol name is unique and matches `void rust_thread_secondary_cpu_init_early(Thread*)`
+// in `<kernel/thread.h>`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_exit(retcode: i32) -> ! {
-    // SAFETY: Forwarded from C++ `Thread::Current::Exit` caller.
-    unsafe { current_exit(retcode) }
+pub unsafe extern "C" fn rust_thread_secondary_cpu_init_early(thread: *mut Thread) {
+    // SAFETY: Forwarded from C++ `Thread::SecondaryCpuInitEarly` caller.
+    unsafe { secondary_cpu_init_early(thread) };
 }
 
 /// Forwards C++ `Thread::user_thread`.
@@ -9257,15 +9750,14 @@ pub extern "C" fn rust_thread_get_list_lock()
     core::ptr::from_ref(ThreadListLockClass::get()).cast_mut()
 }
 
-/// Initializes the global `THREAD_LIST` and `MIGRATE_LIST` during early boot (`thread_init_early`).
+/// Initializes the global `THREAD_LIST` and `MIGRATE_LIST` during early boot ([`init_early`]).
 ///
 /// # Safety
 ///
-/// Must be called at most once, during single-threaded early boot in `thread_init_early()` before
+/// Must be called at most once, during single-threaded early boot in [`init_early`] before
 /// any threads are inserted into `THREAD_LIST` or `MIGRATE_LIST`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_lists_init() {
-    // SAFETY: Called once during single-threaded early boot in `thread_init_early()`.
+unsafe fn thread_lists_init() {
+    // SAFETY: Called once during single-threaded early boot in `init_early()`.
     unsafe {
         Pin::static_ref(&THREAD_LIST).init_pin(KCell::pin_init(pin_init::pin_init!(SyncList {
             list <- ThreadList::new(),
@@ -9273,29 +9765,6 @@ pub unsafe extern "C" fn rust_thread_lists_init() {
         Pin::static_ref(&MIGRATE_LIST).init_pin(KCell::pin_init(pin_init::pin_init!(SyncList {
             list <- MigrateList::new(),
         })));
-    }
-}
-
-/// Pushes `thread` to the front of the global `THREAD_LIST` (`ConstructFirstThread`).
-///
-/// # Safety
-///
-/// - [`rust_thread_lists_init`] must have completed.
-/// - `thread` must point to a valid, pinned static or per-CPU [`Thread`] not currently in
-///   `THREAD_LIST`.
-/// - The caller must either be running single-threaded during boot CPU initialization
-///   (`ConstructFirstThreadBootCpu`) or hold `Thread::get_list_lock()`
-///   (`ConstructFirstThreadSecondaryCpu`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_list_push_front(thread: *mut Thread) {
-    debug_assert!(!thread.is_null());
-    // SAFETY: Caller either runs single-threaded during boot CPU initialization or holds
-    // `ThreadListLockClass` (in `ConstructFirstThreadSecondaryCpu`). `thread` is a valid, pinned
-    // static/per-CPU `Thread` not currently in `THREAD_LIST`, and `rust_thread_lists_init()` has
-    // completed.
-    unsafe {
-        let mut token = LockToken::<ThreadListLockClass>::new();
-        thread_list(&mut token).push_front_raw(NonNull::new_unchecked(thread));
     }
 }
 
@@ -9464,7 +9933,7 @@ pub unsafe extern "C" fn rust_thread_set_context_switch_fn_locked(
 ///
 /// # Safety
 ///
-/// [`rust_thread_lists_init`] must have completed.
+/// [`init_early`] must have completed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_ktrace_report_live_threads() {
     // SAFETY: Forwarded from C++ `ktrace_report_live_threads` caller.
@@ -9480,7 +9949,7 @@ pub unsafe extern "C" fn rust_ktrace_report_live_threads() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_task_state_init(
     task_state: *mut TaskState,
-    entry: Option<extern "C" fn(*mut c_void) -> i32>,
+    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     arg: *mut c_void,
 ) {
     // SAFETY: Forwarded from the C++ `TaskState::Init` caller, which upholds `init`'s contract.
@@ -9533,9 +10002,9 @@ pub unsafe extern "C" fn rust_task_state_join(
 }
 
 /// The default trampoline used when running the Thread. This can be
-/// replaced by the `alt_trampoline` parameter to `CreateEtc()`.
+/// replaced by the `alt_trampoline` parameter to `create_etc()`.
 ///
-/// `Thread::CreateEtc` and `Thread::ReviveIdlePowerThread` install this symbol directly as the
+/// [`create_etc`] and [`revive_idle_power_thread`] install this function directly as the
 /// thread's initial PC (`arch_thread_initialize`), so there is no intermediate frame.
 ///
 /// Thread trampolines are always called with:
@@ -9555,8 +10024,7 @@ pub unsafe extern "C" fn rust_task_state_join(
 /// disabled and the `ChainLockTransaction` registered by `Scheduler::reschedule_common` still
 /// active and holding both the previous thread's lock and the current thread's lock under its
 /// reserved scheduler token.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_trampoline() -> ! {
+unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // Handle the special case of starting a new thread for the first time,
     // releasing the previous thread's lock as well as the current thread's lock
     // in the process, before restoring interrupts and dropping into the thread's
@@ -9585,7 +10053,9 @@ pub unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // TODO(https://fxbug.dev/528405969): The C++ `thread_start_routine` typedef in
     // `kernel/thread.h` is `[[clang::cfi_unchecked_callee]]`. Rust has no equivalent opt-out;
     // revisit this indirect call if kernel Rust ever enables KCFI.
-    let ret = entry(arg);
+    // SAFETY: The caller of `create_etc` / `TaskState::init` guaranteed `entry` and `arg` are
+    // valid to invoke on this new thread.
+    let ret = unsafe { entry(arg) };
     // SAFETY: `entry` has returned in normal running non-idle thread context with interrupts
     // enabled, blocking permitted, and no locks or `ChainLockTransaction` held.
     unsafe { current_exit(ret) }
@@ -9695,18 +10165,6 @@ pub extern "C" fn rust_preemption_state_evaluate_timeslice_extension(
     preemption_state.evaluate_timeslice_extension()
 }
 
-/// Forwards C++ `PreemptionState::Reset`.
-///
-/// # Safety
-/// `preemption_state`'s owning thread is halted (not running on any CPU) and no
-/// `PreemptDisabledToken` for it is live. This exists only for reviving an idle/power thread that
-/// halted while taking a CPU offline.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &PreemptionState) {
-    // SAFETY: The caller guarantees the owning thread is halted with no live token.
-    unsafe { preemption_state.reset() };
-}
-
 /// Unit tests for Thread.
 #[cfg(ktest)]
 #[unittest::suite(name = "thread")]
@@ -9719,9 +10177,9 @@ mod tests {
         ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, accessed_fault, create_etc,
         create_with_priority, current_exit, current_get, current_get_backtrace,
         current_get_backtrace_with_fp, current_memory_allocation_state, current_runtime,
-        eager_resched_disable_count, layout, page_fault, reschedule, sleep, sleep_etc,
-        sleep_interruptible, sleep_relative, sleep_slack, soft_fault, soft_fault_in_range,
-        thread_id_to_thread_slow, thread_state_to_str, r#yield,
+        eager_resched_disable_count, format_cpu_name, layout, page_fault, reschedule, sleep,
+        sleep_etc, sleep_interruptible, sleep_relative, sleep_slack, soft_fault,
+        soft_fault_in_range, thread_id_to_thread_slow, thread_state_to_str, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -10695,7 +11153,7 @@ mod tests {
         ksync::lock!(
             let list_guard = Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
         );
-        // SAFETY: `rust_thread_lists_init()` completed during early boot before kernel tests run.
+        // SAFETY: `init_early()` completed during early boot before kernel tests run.
         unsafe { super::thread_id_to_thread_slow(tid, list_guard.token()) }.is_some()
     }
 
@@ -12253,12 +12711,10 @@ mod tests {
                 let list_guard =
                     Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
             );
-            // SAFETY: `rust_thread_lists_init()` completed during early boot before kernel tests
-            // run.
+            // SAFETY: `init_early()` completed during early boot before kernel tests run.
             let found_ptr = unsafe { thread_id_to_thread_slow(current_tid, list_guard.token()) }
                 .map_or(core::ptr::null(), core::ptr::from_ref);
-            // SAFETY: `rust_thread_lists_init()` completed during early boot before kernel tests
-            // run.
+            // SAFETY: `init_early()` completed during early boot before kernel tests run.
             let invalid_none =
                 unsafe { thread_id_to_thread_slow(ZX_KOID_INVALID, list_guard.token()) }.is_none();
             (found_ptr, invalid_none)
@@ -12329,6 +12785,58 @@ mod tests {
 
         drop(cleanup);
         expect_eq!(1, vmo.ref_count().ref_count_debug());
+    }
+
+    /// Tests formatting idle and cpu_init thread names into a 16-byte stack buffer.
+    #[test]
+    fn format_cpu_name_test() {
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"idle ", 0);
+        expect_true!(s == b"idle 0");
+        expect_eq!(buf[6], 0);
+
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"idle ", 7);
+        expect_true!(s == b"idle 7");
+        expect_eq!(buf[6], 0);
+
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"idle ", 10);
+        expect_true!(s == b"idle 10");
+        expect_eq!(buf[7], 0);
+
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"", 42);
+        expect_true!(s == b"42");
+        expect_eq!(buf[2], 0);
+
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"cpu_init ", 123);
+        expect_true!(s == b"cpu_init 123");
+        expect_eq!(buf[12], 0);
+
+        // `u32::MAX` (10 digits) + `"idle "` (5 bytes) == 15 bytes + NUL fits exactly.
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"idle ", u32::MAX);
+        expect_true!(s == b"idle 4294967295");
+        expect_eq!(buf[15], 0);
+
+        // `"cpu_init "` (9 bytes) + `u32::MAX` (10 digits) truncates to 15 bytes + NUL.
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"cpu_init ", u32::MAX);
+        expect_true!(s == b"cpu_init 429496");
+        expect_eq!(buf[15], 0);
+
+        // Prefix of 15+ bytes truncates cleanly to 15 bytes + NUL with no room for digits.
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"0123456789abcde", 9);
+        expect_true!(s == b"0123456789abcde");
+        expect_eq!(buf[15], 0);
+
+        let mut buf = [0xffu8; 16];
+        let s = format_cpu_name(&mut buf, b"0123456789abcdefXYZ", 99);
+        expect_true!(s == b"0123456789abcde");
+        expect_eq!(buf[15], 0);
     }
 }
 

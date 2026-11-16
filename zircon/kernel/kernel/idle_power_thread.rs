@@ -7,7 +7,9 @@
 //! Platform-independent per-CPU idle/power thread and system suspend coordinator.
 
 use core::cell::UnsafeCell;
-use core::ffi::{c_int, c_void};
+#[cfg(console_enabled)]
+use core::ffi::c_int;
+use core::ffi::c_void;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -22,7 +24,6 @@ use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
     ZX_KOID_KERNEL, ZX_TIME_INFINITE, zx_duration_mono_t, zx_instant_boot_t, zx_instant_mono_t,
-    zx_status_t,
 };
 #[cfg(console_enabled)]
 use zx_types::{ZX_OK, zx_duration_boot_t};
@@ -185,48 +186,11 @@ impl PendingPowerWorkPredicate {
 /// The result of a transition request, including the status code of the request and the current
 /// state when the request was made.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TransitionResult {
+pub struct TransitionResult {
     /// Status code of the transition request.
-    pub(crate) status: Result<(), Status>,
+    pub status: Result<(), Status>,
     /// Observed state of the CPU when the transition started or completed.
-    pub(crate) starting_state: State,
-}
-
-/// FFI representation of [`TransitionResult`] returned across `extern "C"` boundaries.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct IdlePowerThreadTransitionResult {
-    /// Raw `zx_status_t` status code.
-    pub status: zx_status_t,
-    /// Raw `State` discriminant (`u8`).
-    pub starting_state: u8,
-}
-
-static_assert!(
-    size_of::<IdlePowerThreadTransitionResult>()
-        == size_of::<bindings::IdlePowerThreadTransitionResult>()
-);
-static_assert!(
-    align_of::<IdlePowerThreadTransitionResult>()
-        == align_of::<bindings::IdlePowerThreadTransitionResult>()
-);
-static_assert!(
-    offset_of!(IdlePowerThreadTransitionResult, status)
-        == offset_of!(bindings::IdlePowerThreadTransitionResult, status)
-);
-static_assert!(
-    offset_of!(IdlePowerThreadTransitionResult, starting_state)
-        == offset_of!(bindings::IdlePowerThreadTransitionResult, starting_state)
-);
-
-impl From<TransitionResult> for IdlePowerThreadTransitionResult {
-    /// Converts a Rust [`TransitionResult`] into its C-ABI representation.
-    fn from(res: TransitionResult) -> Self {
-        Self {
-            status: Status::result_into_raw(res.status),
-            starting_state: res.starting_state as u8,
-        }
-    }
+    pub starting_state: State,
 }
 
 /// Whether `transition_active_to_offline_locked` must confirm that the CPU has powered off.
@@ -436,10 +400,9 @@ pub struct IdlePowerThread {
     /// Completion event signaled when requested transitions finish.
     complete: AutounsignalMpUnplugEvent,
     /// Underlying kernel [`Thread`] executing [`IdlePowerThread::run`], wrapped in [`zr::Opaque`]
-    /// because `ConstructFirstThread` / `Thread::CreateIdleThread` placement-news it in-place once
-    /// during boot before the CPU can ever be observed active, and C++ accesses its interior state
-    /// (`Thread::ReviveIdlePowerThread` during CPU hotplug mutates fields in-place under
-    /// `thread->get_lock()`).
+    /// because `construct_first_thread` / `create_idle_thread` constructs it in-place once during
+    /// boot before the CPU can ever be observed active, and `revive_idle_power_thread` during CPU
+    /// hotplug mutates its interior state in-place under its thread lock.
     thread: zr::Opaque<Thread>,
     /// CPU ID owning this `IdlePowerThread`, initialized once in `percpu` setup.
     this_cpu: UnsafeCell<cpu_num_t>,
@@ -527,8 +490,8 @@ impl IdlePowerThread {
     ///
     /// # Safety
     ///
-    /// This CPU's idle [`Thread`] must have been constructed (`ConstructFirstThread` for the boot
-    /// CPU or `CreateIdleThread` for secondary CPUs during boot, before the CPU can ever be
+    /// This CPU's idle [`Thread`] must have been constructed (`construct_first_thread` for the boot
+    /// CPU or `create_idle_thread` for secondary CPUs during boot, before the CPU can ever be
     /// observed active).
     #[inline]
     pub unsafe fn thread(&self) -> &Thread {
@@ -655,7 +618,7 @@ impl IdlePowerThread {
     /// # Safety
     ///
     /// Must be invoked exclusively as the entry point of a per-CPU kernel-only idle/power thread.
-    unsafe fn run(_arg: *mut c_void) -> c_int {
+    pub unsafe fn run(_arg: *mut c_void) -> ! {
         let cpu_num = curr_cpu_num();
         let this_idle_power_thread = &PerCpu::get_current().idle_power_thread;
         let this_scheduler = &PerCpu::get_current().scheduler;
@@ -896,6 +859,7 @@ impl IdlePowerThread {
     ///     case, the CPU's state is `Offline`.
     ///   - `{error, starting state}` if the transition completed, but querying the CPU's power
     ///     state failed with `error`. Note that in this case, the CPU's state is `Offline`.
+    ///
     /// # Safety
     ///
     /// `self` must be an initialized per-CPU [`IdlePowerThread`] for a non-boot CPU, and the caller
@@ -906,11 +870,16 @@ impl IdlePowerThread {
         timeout_at: zx_instant_mono_t,
     ) -> TransitionResult {
         ksync::lock!(let guard = TransitionLock::get().lock());
-        self.transition_active_to_offline_locked(
-            timeout_at,
-            PowerOffConfirmation::BestEffort,
-            guard.token(),
-        )
+        // SAFETY: Caller guarantees `self` is an initialized per-CPU `IdlePowerThread` for a
+        // non-boot CPU and the calling thread is initialized with blocking permitted and no
+        // spinlocks or active `ChainLockTransaction` held.
+        unsafe {
+            self.transition_active_to_offline_locked(
+                timeout_at,
+                PowerOffConfirmation::BestEffort,
+                guard.token(),
+            )
+        }
     }
 
     /// Requests to transition from `Offline` to `Active`.
@@ -923,20 +892,38 @@ impl IdlePowerThread {
     ///     `Offline`.
     ///   - `{Status::TIMED_OUT, State::Offline}` if the current state was `Offline` and transition
     ///     timeout expired.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized per-CPU [`IdlePowerThread`], the calling CPU's current thread
+    /// must be initialized, blocking must be permitted on the current thread, and no spinlocks or
+    /// active `ChainLockTransaction` may be held.
     #[inline]
-    fn transition_offline_to_active(&self, timeout_at: zx_instant_mono_t) -> TransitionResult {
-        self.transition_from_to(State::Offline, State::Active, timeout_at)
+    pub unsafe fn transition_offline_to_active(
+        &self,
+        timeout_at: zx_instant_mono_t,
+    ) -> TransitionResult {
+        // SAFETY: Forwarded from caller.
+        unsafe { self.transition_from_to(State::Offline, State::Active, timeout_at) }
     }
 
     /// Transitions this CPU from `Active` to `Offline` while holding `TransitionLock`.
-    fn transition_active_to_offline_locked(
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized per-CPU [`IdlePowerThread`] for a non-boot CPU in `'static`
+    /// per-CPU storage, the calling CPU's current thread must be initialized, blocking must be
+    /// permitted on the current thread, and no spinlocks or active `ChainLockTransaction` may be
+    /// held.
+    unsafe fn transition_active_to_offline_locked(
         &self,
         timeout_at: zx_instant_mono_t,
         confirmation: PowerOffConfirmation,
         _token: &LockToken<'_, TransitionLock>,
     ) -> TransitionResult {
         debug_assert_ne!(self.cpu_num(), BOOT_CPU_ID);
-        let result = self.transition_from_to(State::Active, State::Offline, timeout_at);
+        // SAFETY: Forwarded from caller.
+        let result = unsafe { self.transition_from_to(State::Active, State::Offline, timeout_at) };
         if result.status.is_err() {
             return result;
         }
@@ -956,7 +943,14 @@ impl IdlePowerThread {
 
     /// Requests a state transition from `expected_state` to `target_state` up to `timeout_at`
     /// (see `TransitionLock`).
-    fn transition_from_to(
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized per-CPU [`IdlePowerThread`] in `'static` per-CPU storage (so
+    /// `self.complete` is an initialized `AutounsignalMpUnplugEvent`), the calling CPU's current
+    /// thread must be initialized, blocking must be permitted on the current thread, and no
+    /// spinlocks or active `ChainLockTransaction` may be held.
+    unsafe fn transition_from_to(
         &self,
         expected_state: State,
         target_state: State,
@@ -966,8 +960,9 @@ impl IdlePowerThread {
         // or aborted early. If a stale signal were left pending, `wait_deadline` below would
         // return immediately before the target CPU begins processing the transition, racing with
         // concurrent wake events that modify `state.target` and causing premature cancellation.
-        // SAFETY: `self.complete` is an initialized per-CPU `AutounsignalMpUnplugEvent`, the
-        // calling thread is initialized, and no `ChainLockTransaction` is active.
+        // SAFETY: Caller guarantees `self.complete` is an initialized per-CPU
+        // `AutounsignalMpUnplugEvent`, the calling thread is initialized, and no
+        // `ChainLockTransaction` is active.
         let _ = unsafe { self.complete.unsignal() };
         // Attempt to move from the expected state to the transitional state.
         let mut expected = StateMachine { current: expected_state, target: expected_state };
@@ -1015,9 +1010,10 @@ impl IdlePowerThread {
         // Wait for the transition to the target state to complete or timeout, looping to deal with
         // spurious wakeups.
         loop {
-            // SAFETY: `self.complete` is an initialized per-CPU `AutounsignalMpUnplugEvent` in
-            // `'static` per-CPU storage, and `transition_from_to` runs in normal thread context
-            // where blocking is permitted with no spinlocks or `ChainLockTransaction` held.
+            // SAFETY: Caller guarantees `self.complete` is an initialized per-CPU
+            // `AutounsignalMpUnplugEvent` in `'static` per-CPU storage, the calling thread is
+            // initialized with blocking permitted, and no spinlocks or `ChainLockTransaction` are
+            // held.
             let status = unsafe { self.complete.wait_deadline(timeout_at, Interruptible::No) };
             if status.is_err() {
                 core::hint::cold_path();
@@ -1236,17 +1232,29 @@ impl IdlePowerThread {
             // completed PSCI CPU_OFF) before the boot CPU calls `platform_suspend_system`, so
             // require confirmation from the platform. If it cannot be confirmed, abort.
             let active_to_suspend_result = if mode == SuspendMode::System {
-                idle_power_thread.transition_active_to_offline_locked(
-                    suspend_timeout_at.when().0,
-                    PowerOffConfirmation::Required,
-                    guard.token(),
-                )
+                // SAFETY: `idle_power_thread` is an initialized `'static` per-CPU
+                // `IdlePowerThread` for non-boot CPU `cpu_id`, and `suspend_system`'s caller
+                // guarantees normal thread context with blocking permitted and no spinlocks or
+                // active `ChainLockTransaction` held.
+                unsafe {
+                    idle_power_thread.transition_active_to_offline_locked(
+                        suspend_timeout_at.when().0,
+                        PowerOffConfirmation::Required,
+                        guard.token(),
+                    )
+                }
             } else {
-                idle_power_thread.transition_from_to(
-                    State::Active,
-                    State::Suspend,
-                    suspend_timeout_at.when().0,
-                )
+                // SAFETY: `idle_power_thread` is an initialized `'static` per-CPU
+                // `IdlePowerThread`, and `suspend_system`'s caller guarantees normal thread
+                // context with blocking permitted and no spinlocks or active
+                // `ChainLockTransaction` held.
+                unsafe {
+                    idle_power_thread.transition_from_to(
+                        State::Active,
+                        State::Suspend,
+                        suspend_timeout_at.when().0,
+                    )
+                }
             };
             if let Err(err) = active_to_suspend_result.status {
                 core::hint::cold_path();
@@ -1314,11 +1322,16 @@ impl IdlePowerThread {
             // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
             // non-zero count during early boot before `suspend_system` can be called.
             let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
-            let active_to_suspend_result = boot_idle_power_thread.transition_from_to(
-                State::Active,
-                State::Suspend,
-                suspend_timeout_at.when().0,
-            );
+            // SAFETY: `boot_idle_power_thread` is an initialized `'static` per-CPU
+            // `IdlePowerThread`, and `suspend_system`'s caller guarantees normal thread context
+            // with blocking permitted and no spinlocks or active `ChainLockTransaction` held.
+            let active_to_suspend_result = unsafe {
+                boot_idle_power_thread.transition_from_to(
+                    State::Active,
+                    State::Suspend,
+                    suspend_timeout_at.when().0,
+                )
+            };
 
             // Cancel the resume timer in case it wasn't the reason for the wakeup.
             RESUME_TIMER.cancel_timer();
@@ -1485,10 +1498,16 @@ impl IdlePowerThread {
             while cpus_to_resume != 0 {
                 let cpu_id = highest_cpu_set(cpus_to_resume);
                 // SAFETY: `cpus_to_resume` is a subset of `peek_active_mask()`, whose set bits are
-                // `< PerCpu::processor_count()`, and `cpus_to_resume != 0`.
-                let suspend_to_active_result = unsafe { PerCpu::get(cpu_id) }
-                    .idle_power_thread
-                    .transition_from_to(State::Suspend, State::Active, resume_timeout_at.when().0);
+                // `< PerCpu::processor_count()`, and `cpus_to_resume != 0`; `suspend_system`'s
+                // caller guarantees normal thread context with blocking permitted and no spinlocks
+                // or active `ChainLockTransaction` held.
+                let suspend_to_active_result = unsafe {
+                    PerCpu::get(cpu_id).idle_power_thread.transition_from_to(
+                        State::Suspend,
+                        State::Active,
+                        resume_timeout_at.when().0,
+                    )
+                };
                 if let Err(err) = suspend_to_active_result.status {
                     kernel_oops!(
                         "Failed to transition CPU {} to active: {}\n",
@@ -1679,30 +1698,6 @@ fn init_hook(level: init::LkInitLevel) {
 
 init::lk_init_hook!(idle_power_thread_earliest, init_hook, init::LK_INIT_LEVEL_EARLIEST);
 init::lk_init_hook!(idle_power_thread_platform, init_hook, init::LK_INIT_LEVEL_PLATFORM);
-
-/// FFI trampoline for [`IdlePowerThread::transition_offline_to_active`].
-///
-/// # Safety
-///
-/// `ipt` must reference a valid initialized per-CPU [`IdlePowerThread`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_transition_offline_to_active(
-    ipt: &IdlePowerThread,
-    timeout_at: zx_instant_mono_t,
-) -> IdlePowerThreadTransitionResult {
-    ipt.transition_offline_to_active(timeout_at).into()
-}
-
-/// FFI trampoline for [`IdlePowerThread::run`].
-///
-/// # Safety
-///
-/// Must be invoked exclusively as the entry point of a per-CPU kernel-only idle/power thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_idle_power_thread_run(arg: *mut c_void) -> c_int {
-    // SAFETY: Caller guarantees this is the per-CPU idle/power thread entry point.
-    unsafe { IdlePowerThread::run(arg) }
-}
 
 /// FFI trampoline populating diagnostics for `IdlePowerThread::ResumeTimerWakeVector`.
 ///

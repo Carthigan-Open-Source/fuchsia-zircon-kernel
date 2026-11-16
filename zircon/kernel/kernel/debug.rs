@@ -64,9 +64,9 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
             // address is inherently dangerous.  No validation of the pointer is
             // currently done.
             ksync::lock!(let list_lock_guard = Thread::get_list_lock().lock());
-            // SAFETY: `rust_thread_lists_init()` completed during early boot before the console
-            // runs, `list_lock_guard` holds `Thread::get_list_lock()`, and diagnostic command
-            // inspects `t` while holding the list lock.
+            // SAFETY: `thread::init_early()` completed during early boot before the console runs,
+            // `list_lock_guard` holds `Thread::get_list_lock()`, and diagnostic command inspects
+            // `t` while holding the list lock.
             unsafe {
                 let t = if is_kernel_address(argv[2].arg_uint as usize) {
                     ptr::with_exposed_provenance::<Thread>(argv[2].arg_uint as usize).as_ref()
@@ -86,7 +86,7 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
             return usage();
         }
 
-        // SAFETY: `rust_thread_lists_init()` completed during early boot before the console runs;
+        // SAFETY: `thread::init_early()` completed during early boot before the console runs;
         // diagnostic command dumps raw kernel thread address provided by operator, or calls
         // `dump_tid_during_panic` when `CMD_FLAG_PANIC` is set.
         unsafe {
@@ -104,7 +104,7 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
         }
     } else if argv[1].as_str() == "list" {
         kprintln!("thread list:");
-        // SAFETY: `rust_thread_lists_init()` completed during early boot before the console runs,
+        // SAFETY: `thread::init_early()` completed during early boot before the console runs,
         // `argv[2].arg_str` is a valid C string when `argc >= 3`, and `dump_all_during_panic` is
         // only called when `CMD_FLAG_PANIC` is set.
         unsafe {
@@ -118,7 +118,7 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
         }
     } else if argv[1].as_str() == "list_full" {
         kprintln!("thread list:");
-        // SAFETY: `rust_thread_lists_init()` completed during early boot before the console runs,
+        // SAFETY: `thread::init_early()` completed during early boot before the console runs,
         // `argv[2].arg_str` is a valid C string when `argc >= 3`, and `dump_all_during_panic` is
         // only called when `CMD_FLAG_PANIC` is set.
         unsafe {

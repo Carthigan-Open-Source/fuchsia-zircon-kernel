@@ -402,15 +402,9 @@ kernel_bindgen_crate("idle-power-thread-bindings") {
 
   function_blocklist = [ ".*" ]
   var_allowlist = [ "IdlePowerThreadLayout_k.*" ]
-  type_allowlist = [ "IdlePowerThreadTransitionResult" ]
-  type_blocklist = [ "zx_status_t" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::zx_status_t;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("semaphore-bindings") {

@@ -572,12 +572,6 @@ init::lk_init_hook!(dpc, dpc_init, init::LK_INIT_LEVEL_THREADING);
 
 // FFI entry points for C++ callers in `<kernel/dpc.h>`.
 
-/// Initializes `runner` for the current CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dpc_runner_init_for_current_cpu(runner: &'static DpcRunner) {
-    runner.init_for_current_cpu();
-}
-
 /// Shuts down `runner`, waiting up to `deadline` for its worker threads to join.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dpc_runner_shutdown(

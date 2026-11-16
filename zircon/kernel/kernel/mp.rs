@@ -1198,11 +1198,6 @@ pub extern "C" fn rust_mp_is_cpu_online(cpu: cpu_num_t) -> bool {
     is_cpu_online(cpu)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_signal_curr_cpu_ready() {
-    signal_curr_cpu_ready();
-}
-
 /// # Safety
 ///
 /// `argv` must point to a valid array of at least `argc` [`crate::console::CmdArgs`] elements,

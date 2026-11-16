@@ -157,10 +157,7 @@ Thread* cpp_unblock_list_pop_back(Thread::UnblockList* list);
 
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);
-void rust_scheduler_unblock_idle(Thread* thread);
 cpu_mask_t rust_scheduler_peek_active_mask();
-void rust_scheduler_set_idle(const Scheduler* sched, bool is_idle);
-void rust_scheduler_set_curr_cpu_active(bool is_active);
 void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessingRate active_rate,
                                                 SchedProcessingRate max_rate, bool has_domain);
 zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
@@ -169,8 +166,6 @@ void rust_scheduler_update_processing_limits(const zx_cpu_perf_limit_t* limits, 
 
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
-void rust_kernel_scheduler_initialize_first_thread(Thread* thread);
-void rust_kernel_scheduler_remove_first_thread(Thread* thread);
 void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
 
 void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(const Thread* upstream,
@@ -356,14 +351,6 @@ class Scheduler {
       TA_REQ(thread->get_lock()) {
     rust_kernel_scheduler_initialize_thread(thread, &profile);
   }
-  static void InitializeFirstThread(Thread* thread)
-      TA_REQ(chainlock_transaction_token, thread->get_lock()) {
-    rust_kernel_scheduler_initialize_first_thread(thread);
-  }
-  static void RemoveFirstThread(Thread* thread)
-      TA_REQ(chainlock_transaction_token, thread->get_lock()) {
-    rust_kernel_scheduler_remove_first_thread(thread);
-  }
 
   // Finish unblocking a thread.  This function expects the thread to be locked
   // when called.  It will:
@@ -382,12 +369,6 @@ class Scheduler {
   // successfully assigning it to a scheduler.
   static void Unblock(Thread::UnblockList thread_list) TA_REQ(chainlock_transaction_token) {
     rust_scheduler_unblock_list(&thread_list);
-  }
-
-  // UnblockIdle is used in the process of creation of the idle thread.
-  static void UnblockIdle(Thread* idle_thread)
-      TA_REQ(chainlock_transaction_token, idle_thread->get_lock()) {
-    rust_scheduler_unblock_idle(idle_thread);
   }
 
   // Migrates any threads that can run on other CPUs off of the current CPU.
@@ -443,12 +424,6 @@ class Scheduler {
     rust_scheduler_update_processing_limits(limits.data(), limits.size());
   }
 
-  // Set/clears the current cpu's bit in the global mp_active_mask.  Holds the
-  // scheduler's queue lock while the bit is changed, enforcing the invariant
-  // that a scheduler's active bit can only ever change while holding that
-  // scheduler's lock.
-  static void SetCurrCpuActive(bool is_active) { rust_scheduler_set_curr_cpu_active(is_active); }
-
   // Peek at the current active mask for all schedulers.
   //
   // Note that this is just a lockless atomic load.  Baring special
@@ -463,9 +438,6 @@ class Scheduler {
     const cpu_mask_t mask = cpu_num_to_mask(cpu);
     return (PeekActiveMask() & mask) != 0;
   }
-
-  // Accessors for the "idle" state mask; similar to the active state mask.
-  void SetIdle(bool is_idle) const { rust_scheduler_set_idle(this, is_idle); }
 
   using PowerDomain = power_management::PowerDomain;
   using PowerDomainSet = power_management::PowerDomainSet;
