@@ -14,10 +14,30 @@
 #include <zircon/types.h>
 
 #include <fbl/canary.h>
-#include <kernel/event_ffi.h>
+#include <kernel/deadline.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
+#include <kernel/wait.h>
 #include <ktl/atomic.h>
+
+class Event;
+class OwnedWaitQueue;
+
+extern "C" {
+
+// Rust implementations of the Event methods (kernel/event.rs). The C++ methods of the same name
+// are thin forwarders to these and carry the lock annotations; none may be called with a
+// ChainLockTransaction active.
+zx_status_t rust_event_wait_worker(Event* event, const Deadline* deadline,
+                                   Interruptible interruptible, uint32_t signal_mask);
+// |queue_to_own| may be null; otherwise its lock must not be held and it must not be downstream
+// of the event's waiters' PI chains.
+void rust_event_signal(Event* event, zx_status_t wait_result, OwnedWaitQueue* queue_to_own);
+zx_status_t rust_event_unsignal(Event* event);
+// ~Event: asserts the magic and resets the fields; the embedded WaitQueue is destroyed by C++.
+void rust_event_destroy_fields(Event* event);
+
+}  // extern "C"
 
 // Rules for Events and AutounsignalEvents:
 // - Events may be signaled from interrupt context *but* preemption must be
@@ -41,7 +61,7 @@ class Event {
  public:
   constexpr explicit Event(bool initial = false) : Event(initial, Flags::NONE) {}
 
-  ~Event() { rust_event_destroy(this); }
+  ~Event() { rust_event_destroy_fields(this); }
 
   Event(const Event&) = delete;
   Event& operator=(const Event&) = delete;

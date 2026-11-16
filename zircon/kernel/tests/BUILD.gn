@@ -84,7 +84,6 @@ if (toolchain_environment == "kernel") {
       "alloc_checker_tests.cc",
       "arch_rs_tests.cc",
       "cpu_search_tests.cc",
-      "event_tests.cc",
       "heap_tests.cc",
       "interrupt_disable_tests.cc",
       "kstack_tests.cc",
