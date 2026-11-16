@@ -193,18 +193,6 @@ pub extern "C" fn rust_thread_dispatcher_resume(thread: &ThreadDispatcher) {
     thread.resume();
 }
 
-/// Callback from the kernel when the thread is suspending.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_suspending(thread: &ThreadDispatcher) {
-    thread.suspending();
-}
-
-/// Callback from the kernel when the thread is resuming.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_resuming(thread: &ThreadDispatcher) {
-    thread.resuming();
-}
-
 /// Called when the current thread is exiting.
 ///
 /// # Safety

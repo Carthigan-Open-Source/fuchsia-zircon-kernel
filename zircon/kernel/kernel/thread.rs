@@ -23,7 +23,7 @@ use lazy_init::LazyInit;
 use pin_init::{PinInit, pin_data, pinned_drop};
 use thread_layout_bindings as layout;
 use thread_lock_guard_bindings as lock_guard_bindings;
-use zr::{Opaque, OpaqueBytes, static_assert};
+use zr::{Opaque, static_assert};
 use zx_status::Status;
 use zx_types::{
     ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_rseq_t, zx_status_t,
@@ -56,6 +56,8 @@ use crate::kconcurrent::{
     single_chain_lock_guard,
 };
 
+const LOCAL_TRACE: u32 = 0;
+
 /// Lock class for data guarded by a [`Thread`]'s chain lock.
 ///
 /// A marker only: tokens of this class exist solely inside a [`ChainLockProof`] for a [`Thread`]
@@ -71,11 +73,7 @@ unsafe extern "C" {
         name_len: usize,
     );
     fn cpp_thread_destroy(thread: *mut Thread);
-    fn cpp_thread_kill(thread: *mut Thread);
-    fn cpp_thread_suspend(thread: *mut Thread) -> zx_status_t;
-    fn cpp_thread_restricted_kick(thread: *mut Thread) -> zx_status_t;
     fn cpp_thread_current_exit(retcode: i32) -> !;
-    fn cpp_thread_current_kill();
     fn cpp_thread_lock_guard_init(
         guard: *mut lock_guard_bindings::ThreadLockGuard,
         thread: *mut Thread,
@@ -95,17 +93,6 @@ unsafe extern "C" {
         source: crate::arch_rs::GeneralRegsSource,
         gregs: *mut c_void,
     );
-    fn cpp_thread_current_check_for_restricted_kick() -> bool;
-    fn cpp_thread_current_signal_policy_exception(
-        policy_exception_code: u32,
-        policy_exception_data: u32,
-    );
-    fn cpp_thread_current_signal_policy_kill();
-    fn cpp_scoped_thread_exception_context_init(
-        storage: *mut core::mem::MaybeUninit<CppScopedThreadExceptionContext>,
-        context: *const crate::arch_rs::ArchExceptionContext,
-    );
-    fn cpp_scoped_thread_exception_context_destroy(context: *mut CppScopedThreadExceptionContext);
     fn cpp_thread_delete(thread: *mut Thread);
     // TODO: Remove these test-only shims once `Thread` construction and destruction are ported to
     // Rust.
@@ -499,6 +486,10 @@ crate::counters::define_kcounter!(THREAD_CREATE_COUNT, "thread.create", Sum);
 crate::counters::define_kcounter!(THREAD_JOIN_COUNT, "thread.join", Sum);
 // counts the number of calls to resume() that succeeded.
 crate::counters::define_kcounter!(THREAD_RESUME_COUNT, "thread.resume", Sum);
+// counts the number of calls to suspend() that succeeded.
+crate::counters::define_kcounter!(THREAD_SUSPEND_COUNT, "thread.suspend", Sum);
+// counts the number of calls to restricted_kick() that succeeded.
+crate::counters::define_kcounter!(THREAD_RESTRICTED_KICK_COUNT, "thread.restricted_kick", Sum);
 
 /// Per-thread preemption state.
 #[repr(C)]
@@ -2208,6 +2199,49 @@ impl Thread {
             self.flags.fetch_or(THREAD_FLAG_VCPU);
         } else {
             self.flags.fetch_and(!THREAD_FLAG_VCPU);
+        }
+    }
+
+    /// Whether a restricted kick is pending for the next attempt to enter restricted mode, without
+    /// forming a `&Thread`.
+    ///
+    /// These should only be accessed from the current thread; lock-free `Relaxed` accesses to
+    /// `THREAD_FLAG_RESTRICTED_KICK_PENDING` do not race because only the thread itself reads or
+    /// updates this bit.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to the valid, live current [`Thread`].
+    #[inline]
+    unsafe fn restricted_kick_pending(this: *const Self) -> bool {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `flags` field place without forming a reference to the whole `Thread`.
+        let flags = unsafe { &raw const (*this).flags };
+        // SAFETY: `flags` is the live `Thread`'s `flags` field (see above).
+        unsafe { ((*flags).load() & THREAD_FLAG_RESTRICTED_KICK_PENDING) != 0 }
+    }
+
+    /// Sets or clears the restricted kick pending flag, without forming a `&Thread`.
+    ///
+    /// These should only be accessed from the current thread; lock-free `Relaxed` RMWs on
+    /// `THREAD_FLAG_RESTRICTED_KICK_PENDING` do not race because only the thread itself updates
+    /// this bit.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to the valid, live current [`Thread`].
+    #[inline]
+    unsafe fn set_restricted_kick_pending(this: *const Self, value: bool) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `flags` field place without forming a reference to the whole `Thread`.
+        let flags = unsafe { &raw const (*this).flags };
+        // SAFETY: `flags` is the live `Thread`'s `flags` field (see above).
+        unsafe {
+            if value {
+                (*flags).fetch_or(THREAD_FLAG_RESTRICTED_KICK_PENDING);
+            } else {
+                (*flags).fetch_and(!THREAD_FLAG_RESTRICTED_KICK_PENDING);
+            }
         }
     }
 
@@ -3966,6 +4000,13 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { *self.state_ptr() = ThreadStateKind::Sleeping };
     }
 
+    /// Sets the thread's state to `ThreadStateKind::Suspended`.
+    #[inline]
+    fn set_suspended(&mut self) {
+        // SAFETY: As in `set_blocked`.
+        unsafe { *self.state_ptr() = ThreadStateKind::Suspended };
+    }
+
     /// Sets the thread's scheduling state (for unit tests).
     #[cfg(ktest)]
     #[inline]
@@ -4215,30 +4256,32 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { Pin::new_unchecked(thread.owned_wait_queues.get_mut(token)) }
     }
 
-    /// Returns the policy exception code saved by `SignalPolicyException()`.
-    pub(crate) fn extra_policy_exception_code(&self) -> u32 {
+    /// Returns the policy exception code saved by [`signal_policy_exception`].
+    #[cfg(ktest)]
+    fn extra_policy_exception_code(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_code`.
         *unsafe { self.owner().extra_policy_exception_code.get(self.token()) }
     }
 
     /// Returns the policy exception code mutably.
-    pub(crate) fn extra_policy_exception_code_mut(&mut self) -> &mut u32 {
+    fn extra_policy_exception_code_mut(&mut self) -> &mut u32 {
         let (thread, token) = self.split_mut();
         // SAFETY: As in `extra_policy_exception_code`; the unique borrow of `self` ensures no
         // other reference is live.
         unsafe { thread.extra_policy_exception_code.get_mut(token) }
     }
 
-    /// Returns the policy exception data saved by `SignalPolicyException()`.
-    pub(crate) fn extra_policy_exception_data(&self) -> u32 {
+    /// Returns the policy exception data saved by [`signal_policy_exception`].
+    #[cfg(ktest)]
+    fn extra_policy_exception_data(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_data`.
         *unsafe { self.owner().extra_policy_exception_data.get(self.token()) }
     }
 
     /// Returns the policy exception data mutably.
-    pub(crate) fn extra_policy_exception_data_mut(&mut self) -> &mut u32 {
+    fn extra_policy_exception_data_mut(&mut self) -> &mut u32 {
         let (thread, token) = self.split_mut();
         // SAFETY: As in `extra_policy_exception_data`; the unique borrow of `self` ensures no
         // other reference is live.
@@ -4261,18 +4304,85 @@ impl<'p> ChainLockProof<'p, Thread> {
     }
 
     /// Returns whether user register state has been saved to the thread's `arch_thread`.
-    pub(crate) fn user_state_saved(&self) -> bool {
+    fn user_state_saved(&self) -> bool {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `user_state_saved`.
         *unsafe { self.owner().user_state_saved.get(self.token()) }
     }
 
     /// Returns whether user register state has been saved mutably.
-    pub(crate) fn user_state_saved_mut(&mut self) -> &mut bool {
+    fn user_state_saved_mut(&mut self) -> &mut bool {
         let (thread, token) = self.split_mut();
         // SAFETY: As in `user_state_saved`; the unique borrow of `self` ensures no other
         // reference is live.
         unsafe { thread.user_state_saved.get_mut(token) }
+    }
+
+    /// Saves the current user thread's register state into its `arch_thread` if not already saved
+    /// (`Thread::SaveUserStateLocked`).
+    ///
+    /// Returns `true` if the state was saved by this call, or `false` if it was already saved.
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must be disabled (`ints_disabled()`).
+    /// - `current` must equal `self.owner()` and point to the currently executing user thread
+    ///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
+    ///   storage and original mutable provenance for `arch_save_user_state`.
+    #[inline]
+    #[must_use]
+    unsafe fn save_user_state_locked(&mut self, current: *mut Thread) -> bool {
+        debug_assert!(core::ptr::eq(self.owner(), current));
+        debug_assert!(core::ptr::eq(current, current_get()));
+        debug_assert!(!self.owner().user_thread().is_null());
+
+        if self.user_state_saved() {
+            core::hint::cold_path();
+            return false;
+        }
+        *self.user_state_saved_mut() = true;
+        // SAFETY: Interrupts are disabled, `current` is the currently executing user thread with
+        // initialized architectural user-state storage, and `self` proves its lock is held.
+        unsafe { crate::arch_rs::save_user_state(current) };
+        true
+    }
+
+    /// Restores the current user thread's register state from its `arch_thread`
+    /// (`Thread::RestoreUserStateLocked`).
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must be disabled (`ints_disabled()`).
+    /// - `current` must equal `self.owner()` and point to the currently executing user thread
+    ///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
+    ///   storage, original mutable provenance for `arch_restore_user_state`, and
+    ///   `self.user_state_saved() == true` from a prior [`Self::save_user_state_locked`] call.
+    #[inline]
+    unsafe fn restore_user_state_locked(&mut self, current: *mut Thread) {
+        debug_assert!(core::ptr::eq(self.owner(), current));
+        debug_assert!(core::ptr::eq(current, current_get()));
+        debug_assert!(!self.owner().user_thread().is_null());
+
+        debug_assert!(self.user_state_saved());
+        *self.user_state_saved_mut() = false;
+        // SAFETY: Interrupts are disabled, `current` is the currently executing user thread whose
+        // register state was saved, and `self` proves its lock is held.
+        unsafe { crate::arch_rs::restore_user_state(current) };
+    }
+
+    /// Returns `true` if it decides to kill the thread, which must be the current thread.
+    ///
+    /// TODO: move this to CurrentThread, once that becomes a subclass of Thread.
+    #[inline]
+    fn check_kill_signal(&self) -> bool {
+        if (self.owner().signals() & THREAD_SIGNAL_KILL) != 0 {
+            core::hint::cold_path();
+            // Ensure we don't recurse into thread_exit.
+            debug_assert!(self.state() != ThreadStateKind::Death);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns whether a migration is in progress for this thread (`Thread::migrate_pending`).
@@ -4442,6 +4552,13 @@ enum DetachResult {
     /// The thread had already exited, so it has been joined and its memory has
     /// been released.  The caller must not touch the thread again.
     Joined,
+}
+
+/// Operation selector for [`ThreadPtr::suspend_or_kill_internal`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuspendOrKillOp {
+    Suspend,
+    Kill,
 }
 
 impl ThreadPtr {
@@ -4948,13 +5065,287 @@ impl ThreadPtr {
         unsafe { free_thread_resources(self.as_raw()) };
     }
 
+    /// Suspends or kills an initialized/ready/running thread.
+    ///
+    /// Returns `Ok(())` on success, or `Err(Status::BAD_STATE)` if the thread is dead.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure `self` points to a valid, live non-idle [`Thread`].
+    /// - Neither `self`'s lock nor an active `ChainLockTransaction` may be held on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    unsafe fn suspend_or_kill_internal(self, op: SuspendOrKillOp) -> Result<(), Status> {
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+        unsafe {
+            Thread::assert_canary_ptr(self.as_raw());
+            debug_assert!(!Thread::is_idle_ptr(self.as_raw()));
+        }
+
+        let suspend_op = op == SuspendOrKillOp::Suspend;
+        let wakeup_status =
+            if suspend_op { ZX_ERR_INTERNAL_INTR_RETRY } else { ZX_ERR_INTERNAL_INTR_KILLED };
+        let set_signals = |this: &Thread| {
+            if suspend_op {
+                this.set_signals(THREAD_SIGNAL_SUSPEND);
+                THREAD_SUSPEND_COUNT.add(1);
+            } else {
+                this.set_signals(THREAD_SIGNAL_KILL);
+            }
+        };
+
+        enum LockedAction {
+            Return(Result<(), Status>),
+            Backoff,
+            Unblock,
+            Ipi(cpu_mask_t),
+            UnblockFromWaitQueue(NonNull<WaitQueueBase>),
+            Unsleep,
+        }
+
+        // Disable preemption to defer rescheduling until the transaction is completed.
+        let do_transaction =
+            |token: &ChainLockTransactionToken| -> TransactionResult<Result<(), Status>> {
+                // SAFETY: `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION` disables preemption for the
+                // duration of this transaction.
+                let preempt_disabled = unsafe { PreemptDisabledToken::new() };
+                let action = {
+                    // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+                    // `this` and `thread_guard` are scoped to this block so no `&Thread` or guard
+                    // remains live across the lock release or unblock operations below.
+                    let this = unsafe { self.as_ref() };
+                    let mut thread_guard = OwnerGuard::new(this, token);
+                    let cur_state = thread_guard.proof().state();
+
+                    // If this is a kill operation, and we are killing ourself, just set our
+                    // signal bits and get out.  We will process the pending signal (eventually)
+                    // as we unwind.
+                    if !suspend_op && core::ptr::eq(this, current_get()) {
+                        debug_assert!(cur_state == ThreadStateKind::Running);
+                        ChainLockTransaction::finalize(token);
+                        set_signals(this);
+                        let _ = thread_guard.into_unguarded();
+                        LockedAction::Return(Ok(()))
+                    }
+                    // If the thread is in the DEATH state, it cannot be suspended.  Do not set
+                    // any signals, or increment any kcounters on our way out.
+                    else if cur_state == ThreadStateKind::Death {
+                        core::hint::cold_path();
+                        ChainLockTransaction::finalize(token);
+                        let _ = thread_guard.into_unguarded();
+                        LockedAction::Return(Err(Status::BAD_STATE))
+                    } else {
+                        // If the thread is sleeping, or it is blocked, then we can only wake it up
+                        // for the kill or suspend operation if it is currently interruptible.
+                        // Check this; if the thread is not interruptible, simply set the signals
+                        // and get out. Someday, when the thread finally unblocks, it can deal with
+                        // the signals.
+                        let is_blocked = cur_state == ThreadStateKind::Blocked
+                            || cur_state == ThreadStateKind::BlockedReadLock;
+                        if (is_blocked || cur_state == ThreadStateKind::Sleeping) && {
+                            let proof = thread_guard.proof();
+                            proof.wait_queue_state().interruptible(proof.token())
+                                == Interruptible::No
+                        } {
+                            ChainLockTransaction::finalize(token);
+                            set_signals(this);
+                            let _ = thread_guard.into_unguarded();
+                            LockedAction::Return(Ok(()))
+                        }
+                        // Unblocking a thread who is blocked in a wait queue requires that we hold
+                        // the entire PI chain starting from the thread before proceeding.
+                        // Attempting to obtain this chain of locks might result in a conflict which
+                        // requires us to back off, releasing all locks (including the initial
+                        // thread's) before trying again.
+                        else if is_blocked
+                            // SAFETY: The transaction is not yet finalized and no downstream locks
+                            // in `this`'s PI chain are held yet; if `Ok` is returned,
+                            // `WaitQueueBase::unblock_thread` below unlocks all downstream locks.
+                            && unsafe {
+                                OwnedWaitQueue::lock_pi_chain_from_thread(
+                                    &mut thread_guard.proof(),
+                                    token,
+                                )
+                            } == crate::kconcurrent::ChainLockResult::Backoff
+                        {
+                            let _ = thread_guard.into_unguarded();
+                            LockedAction::Backoff
+                        } else {
+                            // OK, we have now obtained all of our locks and are committed to the
+                            // operation.  We can go ahead and set our signal state and increment
+                            // our kcounters now.
+                            ChainLockTransaction::finalize(token);
+                            set_signals(this);
+
+                            let action = match cur_state {
+                                ThreadStateKind::Initial => {
+                                    // TODO(johngro); Figure out what to do about this.  The
+                                    // original versions of suspend and kill seem to disagree about
+                                    // whether or not it is safe to be suspending or killing a
+                                    // thread at this point.  The original suspend had the comment
+                                    // below, indicating that it should be OK to unblock the thread.
+                                    // The Kill code, however, had this comment:
+                                    //
+                                    // ```
+                                    // thread hasn't been started yet.
+                                    // not really safe to wake it up, since it's only in this state
+                                    // because it's under construction by the creator thread.
+                                    // ```
+                                    //
+                                    // indicating that the thread was not yet safe to wake.  It
+                                    // really feels like this should be an ASSERT (people should not
+                                    // be suspending/killing threads in the initial state), or it
+                                    // should just leave the thread as is.  The signal is set, and
+                                    // will be handled when the thread ends up running for the first
+                                    // time.
+
+                                    // Thread hasn't been started yet, add it to the run queue to
+                                    // transition properly through the INITIAL -> READY state
+                                    // machine first, then it will see the signal and go to SUSPEND
+                                    // before running user code.
+                                    //
+                                    // Though the state here is still INITIAL, the higher-level code
+                                    // has already executed ThreadDispatcher::start() so all the
+                                    // userspace entry data has been initialized and will be ready
+                                    // to go as soon as the thread is unsuspended.
+                                    LockedAction::Unblock
+                                }
+                                ThreadStateKind::Ready => {
+                                    // thread is ready to run and not blocked or suspended.
+                                    // will wake up and deal with the signal soon.
+                                    LockedAction::Return(Ok(()))
+                                }
+                                ThreadStateKind::Running => {
+                                    // thread is running (on another cpu)
+                                    // The following call is not essential.  It just makes the
+                                    // thread suspension/kill happen sooner rather than at the next
+                                    // timer interrupt or syscall.
+                                    let curr_cpu =
+                                        thread_guard.proof().scheduler_state().curr_cpu();
+                                    LockedAction::Ipi(crate::kernel::types::cpu_num_to_mask(
+                                        curr_cpu,
+                                    ))
+                                }
+                                ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock => {
+                                    // thread is blocked on something and marked interruptible.  We
+                                    // are holding the entire PI chain at this point, and calling
+                                    // unblock_thread on our blocking wait queue will release the
+                                    // entire PI chain for us as part of the unblock operation.
+                                    let proof = thread_guard.proof();
+                                    let wq = proof
+                                        .wait_queue_state()
+                                        .blocking_wait_queue(proof.token())
+                                        .unwrap();
+                                    LockedAction::UnblockFromWaitQueue(wq)
+                                }
+                                ThreadStateKind::Sleeping => {
+                                    // thread is sleeping and interruptible
+                                    LockedAction::Unsleep
+                                }
+                                ThreadStateKind::Suspended => {
+                                    // If this is a kill operation, and the thread is suspended,
+                                    // resume it so it can get the kill signal.  Otherwise, do
+                                    // nothing.  The thread was already suspended, and it still is.
+                                    if !suspend_op {
+                                        LockedAction::Unblock
+                                    } else {
+                                        LockedAction::Return(Ok(()))
+                                    }
+                                }
+                                ThreadStateKind::Death => {
+                                    core::hint::cold_path();
+                                    panic!("Unexpected thread state {}", cur_state as u32);
+                                }
+                            };
+                            let _ = thread_guard.into_unguarded();
+                            action
+                        }
+                    }
+                };
+
+                match action {
+                    LockedAction::Return(_) | LockedAction::Backoff | LockedAction::Ipi(_) => {
+                        // SAFETY: `self.as_raw()` is the locked thread (`lock_pi_chain_from_thread`
+                        // released any downstream locks on `Backoff`), and `this` and
+                        // `thread_guard` ended with the block above, so no guard, proof, or
+                        // `&Thread` reference is live across the unlock.
+                        unsafe {
+                            (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token)
+                        };
+                        match action {
+                            LockedAction::Return(res) => TransactionResult::Value(res),
+                            LockedAction::Backoff => {
+                                core::hint::cold_path();
+                                Action::Backoff.into()
+                            }
+                            LockedAction::Ipi(mask) => {
+                                crate::kernel::mp::interrupt(
+                                    crate::kernel::mp::MpIpiTarget::Mask,
+                                    mask,
+                                );
+                                TransactionResult::Value(Ok(()))
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    LockedAction::Unblock => {
+                        // SAFETY: `self` is a live, non-idle thread in `Initial` or `Suspended`
+                        // whose lock is held as the sole lock in the finalized transaction `token`
+                        // with no conflicting reference, guard, or proof live; interrupts and local
+                        // preemption are disabled by `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`.
+                        unsafe { scheduler::unblock(self, token) };
+                        TransactionResult::Value(Ok(()))
+                    }
+                    LockedAction::UnblockFromWaitQueue(wq) => {
+                        // SAFETY: `self` is a live, non-idle thread blocked in `wq`, the
+                        // transaction is finalized with `self` and its entire downstream PI chain
+                        // (including `wq`) locked, no conflicting reference, guard, or proof is
+                        // live, and interrupts and preemption are disabled by
+                        // `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`.
+                        let _ = unsafe {
+                            WaitQueueBase::unblock_thread(
+                                wq,
+                                self,
+                                Err(wakeup_status),
+                                token,
+                                &preempt_disabled,
+                            )
+                        };
+                        TransactionResult::Value(Ok(()))
+                    }
+                    LockedAction::Unsleep => {
+                        // SAFETY: `self` is a live, non-idle sleeping thread not in any run queue
+                        // or wait queue, its lock is held as the sole lock in the finalized
+                        // transaction `token` with no conflicting reference, guard, or proof live,
+                        // and interrupts and preemption are disabled by
+                        // `PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION`.
+                        unsafe { ThreadState::unsleep(self, Err(wakeup_status), token) };
+                        TransactionResult::Value(Ok(()))
+                    }
+                }
+            };
+
+        ChainLockTransaction::until_done(
+            PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+            clt_tag!("Thread::SuspendOrKillInternal"),
+            do_transaction,
+        )
+    }
+
     /// Delivers a kill signal to a thread.
     ///
     /// # Safety
     ///
-    /// The caller must ensure the thread is still valid.
+    /// - The caller must ensure `self` points to a valid, live non-idle [`Thread`] (`!is_idle()`).
+    /// - Neither `self`'s lock nor an active `ChainLockTransaction` may be held on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn kill(self) {
-        unsafe { cpp_thread_kill(self.as_raw()) }
+        // Ignore the result here; the target thread may already be entering the
+        // `ThreadStateKind::Death` state (if it is racing with us, and calling `current_exit`),
+        // in which case, mission accomplished.
+        //
+        // SAFETY: Forwarded from the caller.
+        let _ = unsafe { self.suspend_or_kill_internal(SuspendOrKillOp::Kill) };
     }
 
     /// Suspends an initialized/ready/running thread.
@@ -4963,10 +5354,13 @@ impl ThreadPtr {
     ///
     /// # Safety
     ///
-    /// The caller must ensure the thread is still valid.
+    /// - The caller must ensure `self` points to a valid, live non-idle [`Thread`] (`!is_idle()`).
+    /// - Neither `self`'s lock nor an active `ChainLockTransaction` may be held on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn suspend(self) -> Result<(), Status> {
-        let status = unsafe { cpp_thread_suspend(self.as_raw()) };
-        Status::ok(status)
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.suspend_or_kill_internal(SuspendOrKillOp::Suspend) }
     }
 
     /// Kicks the thread out of restricted mode into normal mode if it is currently in restricted
@@ -4974,11 +5368,76 @@ impl ThreadPtr {
     ///
     /// # Safety
     ///
-    /// The caller must ensure the thread is still valid.
+    /// - The caller must ensure `self` points to a valid, live non-idle [`Thread`] (`!is_idle()`).
+    /// - Neither `self`'s lock nor an active `ChainLockTransaction` may be held on the current CPU
+    ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
     pub unsafe fn restricted_kick(self) -> Result<(), Status> {
-        // SAFETY: The caller guarantees self.as_raw() points to a valid, live kernel thread.
-        let status = unsafe { cpp_thread_restricted_kick(self.as_raw()) };
-        Status::ok(status)
+        debug::ltrace_entry!();
+        // SAFETY: The caller guarantees `self.as_raw()` points to a valid, live kernel thread.
+        unsafe {
+            Thread::assert_canary_ptr(self.as_raw());
+            debug_assert!(!Thread::is_idle_ptr(self.as_raw()));
+        }
+
+        let kicking_myself = core::ptr::eq(current_get(), self.as_raw());
+
+        // Hold the thread's lock while we examine its state and figure out what to
+        // do.
+        let mut ipi_mask: cpu_mask_t = 0;
+        let status = ChainLockTransaction::until_done(
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::RestrictedKick"),
+            |token| -> TransactionResult<Result<(), Status>> {
+                let res = {
+                    // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
+                    // `this` and `guard` are scoped to this block so no `&Thread` is live across
+                    // the lock release below.
+                    let this = unsafe { self.as_ref() };
+                    let mut guard = OwnerGuard::new(this, token);
+                    ChainLockTransaction::finalize(token);
+
+                    let cur_state = guard.proof().state();
+                    if cur_state == ThreadStateKind::Death {
+                        core::hint::cold_path();
+                        let _ = guard.into_unguarded();
+                        Err(Status::BAD_STATE)
+                    } else {
+                        this.set_signals(THREAD_SIGNAL_RESTRICTED_KICK);
+
+                        if cur_state == ThreadStateKind::Running && !kicking_myself {
+                            // thread is running (on another cpu)
+                            // Send an IPI after dropping this thread's lock to make sure that the
+                            // thread processes the new signals. If the thread executes a regular
+                            // syscall or is rescheduled the signals will also be processed then,
+                            // but there's no upper bound on how long that could take.
+                            //
+                            // TODO(johngro) - what about a thread which is in a transient state
+                            // (active migration or being stolen).  Should we skip the IPI and just
+                            // make sure to force the scheduler to always re-evaluate pending
+                            // signals after exiting a transient state?
+                            ipi_mask = crate::kernel::types::cpu_num_to_mask(
+                                guard.proof().scheduler_state().curr_cpu(),
+                            );
+                        }
+                        let _ = guard.into_unguarded();
+                        Ok(())
+                    }
+                };
+                // SAFETY: `self.as_raw()` is the locked thread and `this` and `guard` ended with
+                // the block above, so no guard, proof, or `&Thread` reference is live across the
+                // unlock.
+                unsafe { (*Thread::lock_ptr(self.as_raw())).as_chain_lock().release(token) };
+                TransactionResult::Value(res)
+            },
+        );
+        status?;
+
+        if ipi_mask != 0 {
+            crate::kernel::mp::interrupt(crate::kernel::mp::MpIpiTarget::Mask, ipi_mask);
+        }
+
+        THREAD_RESTRICTED_KICK_COUNT.add(1);
+        Ok(())
     }
 
     /// Starts memory stall accounting for the thread by moving it out of the
@@ -5823,9 +6282,157 @@ pub fn current_exit(retcode: i32) -> ! {
 
 /// Marks the current thread for termination. The thread will actually terminate when the kernel
 /// stack unwinds.
-pub fn current_kill() {
-    // SAFETY: `Thread::Current::Kill` only raises a signal on the calling thread.
-    unsafe { cpp_thread_current_kill() }
+///
+/// # Safety
+///
+/// - The calling CPU's current `Thread` pointer must be initialized (after `ConstructFirstThread`)
+///   and point to a valid, live non-idle [`Thread`].
+/// - Neither the current thread's lock nor an active `ChainLockTransaction` may be held on the
+///   calling CPU (`TA_EXCL(chainlock_transaction_token, current_thread->get_lock())`).
+pub unsafe fn current_kill() {
+    // SAFETY: Caller guarantees `current_get()` points to a valid, live non-idle current `Thread`.
+    let current = unsafe { &*current_get() };
+    current.assert_canary();
+    debug_assert!(!current.is_idle());
+    crate::kconcurrent::single_chain_lock_guard_owned!(
+        guard,
+        current,
+        IRQ_SAVE_OPTION,
+        clt_tag!("Thread::Current::Kill")
+    );
+    debug_assert!(guard.proof().state() == ThreadStateKind::Running);
+    current.set_signals(THREAD_SIGNAL_KILL);
+}
+
+/// Finish suspending the current thread (`Thread::Current::DoSuspend`).
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's current `Thread` pointer is initialized and points to a valid, running
+///   non-idle thread.
+/// - Interrupts are enabled (`!ints_disabled()`), blocking is permitted (`!blocking_disallowed()`),
+///   and no spinlocks are held (`num_spinlocks_held() == 0`).
+/// - Neither the current thread's lock nor an active `ChainLockTransaction` is held on the
+///   current CPU (`TA_EXCL(chainlock_transaction_token, current_thread->get_lock())`).
+unsafe fn current_do_suspend() {
+    let current_thread = current_get();
+
+    // SAFETY: `current_thread` is a valid, live `Thread`, and its `user_thread_` `RefPtr` (if any)
+    // is immutable while `current_thread` is running and keeps the `ThreadDispatcher` alive.
+    let user_thread = unsafe { Thread::user_thread_ptr(current_thread).as_ref() };
+
+    // Note: After calling this callback, we must not return without
+    // calling `user_thread.resuming()`.  That is because those callbacks act
+    // as barriers which control when it is safe for the
+    // zx_thread_read_state()/zx_thread_write_state() syscalls to access the
+    // userland register state kept by Thread.
+    if let Some(user_thread) = user_thread {
+        debug_assert!(!crate::arch_rs::ints_disabled());
+        user_thread.suspending();
+    }
+
+    let mut do_exit = false;
+    {
+        // Hold the thread's lock while we set up the suspend operation.
+        ChainLockTransaction::until_done(
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Current::DoSuspend"),
+            |token| {
+                let should_suspend = {
+                    // SAFETY: `current_thread` is the valid, live current thread. `current` and
+                    // `guard` are scoped to this block so neither a `&Thread` nor an `OwnerGuard`
+                    // is held across `scheduler::reschedule_internal` (which drops and
+                    // re-acquires `current_thread`'s lock while suspended).
+                    let current: &Thread = unsafe { &*current_thread };
+                    let mut guard = OwnerGuard::new(current, token);
+                    ChainLockTransaction::finalize(token);
+                    let mut proof = guard.proof();
+
+                    // Load `signals` once under the thread lock to check kill and suspend without
+                    // a second atomic load.
+                    let signals = current.signals();
+
+                    // make sure we haven't been killed while the lock was dropped for the user
+                    // callback
+                    let suspend = if (signals & THREAD_SIGNAL_KILL) != 0 {
+                        core::hint::cold_path();
+                        // Ensure we don't recurse into thread_exit.
+                        debug_assert!(proof.state() != ThreadStateKind::Death);
+                        // Exit the thread, but only after we have dropped our locks and
+                        // re-enabled IRQs.
+                        do_exit = true;
+                        false
+                    }
+                    // Make sure the suspend signal wasn't cleared while we were running the
+                    // callback.
+                    else if (signals & THREAD_SIGNAL_SUSPEND) != 0 {
+                        scheduler::Scheduler::run_in_locked_current_scheduler(|_sched| {
+                            proof.set_suspended();
+                        });
+                        current.clear_signals(THREAD_SIGNAL_SUSPEND);
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = guard.into_unguarded();
+                    suspend
+                };
+
+                if should_suspend {
+                    // directly invoke the context switch, since we've already manipulated
+                    // this thread's state. Note that our thread's lock will be dropped and
+                    // re-acquired as we block and later become re-scheduled.
+                    //
+                    // SAFETY: `current_thread` is the valid, running current thread whose state
+                    // was set to `Suspended` above, its lock is held as the sole lock in the
+                    // finalized transaction `token` with no live `&Thread`, guard, or proof,
+                    // interrupts are disabled by `IRQ_SAVE_OPTION`, and the caller guarantees
+                    // `num_spinlocks_held() == 0` and `!blocking_disallowed()`.
+                    unsafe {
+                        scheduler::reschedule_internal(current_thread, token);
+                    }
+
+                    // If the thread was killed while we were suspended, we should not allow
+                    // it to resume.  We shouldn't call `user_thread.resuming()` in this
+                    // case, because there might not have been any request to resume the
+                    // thread.
+                    {
+                        // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
+                        // `current_thread` is valid and its lock is re-acquired as the sole lock
+                        // in `token`.
+                        let current: &Thread = unsafe { &*current_thread };
+                        current.lock().assert_held(token);
+                        // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
+                        // `current.lock()` is held under `token` with no conflicting
+                        // `ChainLockProof` live.
+                        let proof = unsafe { ChainLockProof::assume_held_unchecked(current) };
+                        if proof.check_kill_signal() {
+                            core::hint::cold_path();
+                            // Exit the thread, but only after we have dropped our locks and
+                            // re-enabled IRQs.
+                            do_exit = true;
+                        }
+                    }
+                }
+
+                // SAFETY: `current_thread`'s lock is held under `token` (either from the initial
+                // acquisition or re-acquired by `scheduler::reschedule_internal`), and no
+                // `&Thread`, guard, or proof is live.
+                unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock().release(token) };
+                DONE
+            },
+        );
+    }
+
+    if do_exit {
+        current_exit(0);
+    }
+
+    if let Some(user_thread) = user_thread {
+        debug_assert!(!crate::arch_rs::ints_disabled());
+        user_thread.resuming();
+    }
 }
 
 /// The current thread's [`PreemptionState`] (`Thread::Current::preemption_state()`), as a pointer
@@ -6185,36 +6792,104 @@ impl Drop for ScopedMemoryStall {
     }
 }
 
-/// Opaque inline backing storage matching C++ `ScopedThreadExceptionContext`.
-#[repr(C, align(8))]
-struct CppScopedThreadExceptionContext(OpaqueBytes<24>);
-
-/// Private RAII wrapper around C++ `ScopedThreadExceptionContext`.
+/// RAII helper that installs/removes an exception context and saves/restores user register state.
+/// The struct operates on the current thread.
+///
+/// When a thread takes an exception, this struct is used to make user register state available to
+/// debuggers and exception handlers.
+///
+/// Note, `ScopedThreadExceptionContext` keeps track of whether the state has already been saved so
+/// it's safe to nest calls to [`with_exception_context`]:
+///
+/// ```ignore
+/// fn foo() {
+///     with_exception_context(context, || {
+///         bar();
+///     });
+/// }
+///
+/// fn bar() {
+///     with_exception_context(context, || {
+///         baz();
+///     });
+/// }
+/// ```
 ///
 /// Kept private behind [`with_exception_context`] so safe code cannot call `core::mem::forget` on
 /// the guard and leave `Thread::arch().suspended_general_regs` dangling into popped stack memory.
-#[repr(C)]
 struct ScopedThreadExceptionContext {
-    storage: core::mem::MaybeUninit<CppScopedThreadExceptionContext>,
-    _not_send_sync: PhantomData<*mut ()>,
+    // Safety invariant: points to the valid, currently executing user `Thread` on the calling CPU
+    // (`NonNull<Thread>` is `!Send + !Sync`).
+    thread: NonNull<Thread>,
+    need_to_remove: bool,
+    need_to_restore: bool,
 }
 
-zr::static_assert!(
-    core::mem::size_of::<ScopedThreadExceptionContext>() == 3 * core::mem::size_of::<usize>()
-);
-zr::static_assert!(
-    core::mem::align_of::<ScopedThreadExceptionContext>() == core::mem::align_of::<usize>()
-);
+impl ScopedThreadExceptionContext {
+    /// Installs `context` and saves user state on the current thread.
+    ///
+    /// # Safety
+    ///
+    /// Same requirements as [`with_exception_context`].
+    unsafe fn new(context: &crate::arch_rs::ArchExceptionContext) -> Self {
+        // SAFETY: Caller guarantees `current_get()` is a valid, non-null running user `Thread`.
+        let thread = unsafe { NonNull::new_unchecked(current_get()) };
+        // SAFETY: `thread` is the valid, live current user thread.
+        let thread_ref = unsafe { thread.as_ref() };
+        let (need_to_remove, need_to_restore) = {
+            crate::kconcurrent::single_chain_lock_guard_owned!(
+                guard,
+                thread_ref,
+                IRQ_SAVE_OPTION,
+                clt_tag!("ScopedThreadExceptionContext")
+            );
+            let mut proof = guard.proof();
+
+            // It's possible that the context and state have been installed/saved earlier in the
+            // call chain. If so, then it's some other object's responsibility to remove/restore.
+            //
+            // SAFETY: `thread` is the valid current thread with its lock held, and the caller
+            // guarantees `context` (and any non-null `context.frame`) is valid and outlives this
+            // guard.
+            let need_to_remove =
+                unsafe { crate::arch_rs::arch_install_exception_context(thread.as_ptr(), context) };
+            // SAFETY: Interrupts are disabled by `IRQ_SAVE_OPTION`, `thread` is the current user
+            // thread with initialized user-state storage, and `proof` proves its lock is held.
+            let need_to_restore = unsafe { proof.save_user_state_locked(thread.as_ptr()) };
+            (need_to_remove, need_to_restore)
+        };
+        Self { thread, need_to_remove, need_to_restore }
+    }
+}
 
 impl Drop for ScopedThreadExceptionContext {
-    #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.storage` was initialized by `cpp_scoped_thread_exception_context_init` in
-        // `with_exception_context` and has not yet been destroyed, and the caller of
-        // `with_exception_context` guarantees neither the current thread's lock nor an active
-        // `ChainLockTransaction` is held when the scope exits.
-        unsafe {
-            cpp_scoped_thread_exception_context_destroy(self.storage.as_mut_ptr());
+        let thread = self.thread;
+        let need_to_restore = self.need_to_restore;
+        let need_to_remove = self.need_to_remove;
+        // SAFETY: By `self.thread`'s safety invariant, `thread` points to the valid, live current
+        // user thread on this CPU.
+        let thread_ref = unsafe { thread.as_ref() };
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            thread_ref,
+            IRQ_SAVE_OPTION,
+            clt_tag!("~ScopedThreadExceptionContext")
+        );
+        let mut proof = guard.proof();
+
+        // Did we save the state?  If so, then it's our job to restore it.
+        if need_to_restore {
+            // SAFETY: Interrupts are disabled by `IRQ_SAVE_OPTION`, and `need_to_restore` is true
+            // only when `save_user_state_locked()` in `ScopedThreadExceptionContext::new` saved
+            // the user state on `thread`.
+            unsafe { proof.restore_user_state_locked(thread.as_ptr()) };
+        }
+        // Did we install the exception context? If so, then it's our job to remove it.
+        if need_to_remove {
+            // SAFETY: `need_to_remove` is true only when `arch_install_exception_context` in
+            // `ScopedThreadExceptionContext::new` installed the exception context on `thread`.
+            unsafe { crate::arch_rs::arch_remove_exception_context(thread.as_ptr()) };
         }
     }
 }
@@ -6224,29 +6899,22 @@ impl Drop for ScopedThreadExceptionContext {
 ///
 /// # Safety
 ///
-/// * `context` must point to a valid, initialized `arch_exception_context_t` for the current
-///   thread that outlives this call.
-/// * If `(*context).frame` is non-null, it must point to a valid, initialized, writable `iframe_t`
+/// * `current_get()` must point to a valid, initialized running user [`Thread`]
+///   (`!user_thread().is_null()`).
+/// * `context` must be a valid, initialized `arch_exception_context_t` for the current thread.
+/// * If `context.frame` is non-null, it must point to a valid, initialized, writable `iframe_t`
 ///   that outlives this call with no conflicting Rust references while installed.
-/// * The current thread must be a user thread (`user_thread_ != nullptr`).
 /// * Neither the current thread's lock nor an active `ChainLockTransaction` may be held on the
-///   current CPU when entering `with_exception_context` or when `f` returns (or unwinds).
+///   current CPU when entering `with_exception_context` or when `f` returns (or unwinds), and `f`
+///   must not leave the current thread's saved user state or installed exception context
+///   unbalanced when `f` returns (or unwinds).
 #[inline]
 pub unsafe fn with_exception_context<R>(
-    context: *const crate::arch_rs::ArchExceptionContext,
+    context: &crate::arch_rs::ArchExceptionContext,
     f: impl FnOnce() -> R,
 ) -> R {
-    let mut guard = ScopedThreadExceptionContext {
-        storage: core::mem::MaybeUninit::uninit(),
-        _not_send_sync: PhantomData,
-    };
-    // SAFETY: `guard.storage` has the verified size and alignment of C++
-    // `ScopedThreadExceptionContext` (which is non-self-referential), and the caller guarantees
-    // `context` (and any non-null `(*context).frame`) is valid for the current user thread and
-    // outlives this call with neither the thread lock nor an active `ChainLockTransaction` held.
-    unsafe {
-        cpp_scoped_thread_exception_context_init(&raw mut guard.storage, context);
-    }
+    // SAFETY: Forwarded from the caller of `with_exception_context`.
+    let guard = unsafe { ScopedThreadExceptionContext::new(context) };
     let result = f();
     drop(guard);
     result
@@ -7078,10 +7746,31 @@ pub fn current_is_signaled() -> bool {
 /// If a restricted kick is pending on the current thread, clears it and returns `true`.
 /// Otherwise returns `false`.
 ///
-/// Must be called with interrupts disabled.
-pub fn current_check_for_restricted_kick() -> bool {
-    // SAFETY: Foreign function wrapper for Thread::Current::CheckForRestrictedKick().
-    unsafe { cpp_thread_current_check_for_restricted_kick() }
+/// Must be called with interrupts disabled (semantic correctness requirement to avoid losing a
+/// pending kick before entering restricted mode).
+///
+/// # Safety
+///
+/// The calling CPU's current `Thread` pointer must have been initialized (i.e., after
+/// `ConstructFirstThread` on the calling CPU).
+#[inline]
+#[must_use]
+pub unsafe fn current_check_for_restricted_kick() -> bool {
+    debug::ltrace_entry!();
+    debug_assert!(crate::arch_rs::ints_disabled());
+
+    let current_thread = current_get();
+    // SAFETY: Caller guarantees `current_thread` is a valid pointer to the running thread on the
+    // calling CPU.
+    if unsafe { Thread::restricted_kick_pending(current_thread) } {
+        core::hint::cold_path();
+        // SAFETY: Caller guarantees `current_thread` is a valid pointer to the running thread on
+        // the calling CPU.
+        unsafe { Thread::set_restricted_kick_pending(current_thread, false) };
+        return true;
+    }
+
+    false
 }
 
 /// The current thread's [`MemoryAllocationState`] (`Thread::Current::memory_allocation_state()`),
@@ -7118,10 +7807,18 @@ pub fn current_memory_allocation_state_is_enabled() -> bool {
 ///
 /// `policy_exception_code` should be a `ZX_EXCP_POLICY_CODE_*` value.
 pub fn signal_policy_exception(policy_exception_code: u32, policy_exception_data: u32) {
-    // SAFETY: Foreign function wrapper for Thread::Current::SignalPolicyException.
-    unsafe {
-        cpp_thread_current_signal_policy_exception(policy_exception_code, policy_exception_data)
-    }
+    // SAFETY: `current_get()` returns a valid pointer to the running thread on the calling CPU.
+    let t: &Thread = unsafe { &*current_get() };
+    crate::kconcurrent::single_chain_lock_guard_owned!(
+        guard,
+        t,
+        IRQ_SAVE_OPTION,
+        clt_tag!("Thread::Current::SignalPolicyException")
+    );
+    t.set_signals(THREAD_SIGNAL_POLICY_EXCEPTION);
+    let mut proof = guard.proof();
+    *proof.extra_policy_exception_code_mut() = policy_exception_code;
+    *proof.extra_policy_exception_data_mut() = policy_exception_data;
 }
 
 /// Signals that the current process should be killed when the current syscall exits, because a
@@ -7129,9 +7826,15 @@ pub fn signal_policy_exception(policy_exception_code: u32, policy_exception_data
 ///
 /// Like [`signal_policy_exception`], this is synchronous: the thread signals itself.
 pub fn signal_policy_kill() {
-    // SAFETY: Foreign function wrapper for Thread::Current::SignalPolicyKill, which only raises a
-    // signal on the calling thread.
-    unsafe { cpp_thread_current_signal_policy_kill() }
+    // SAFETY: `current_get()` returns a valid pointer to the running thread on the calling CPU.
+    let t: &Thread = unsafe { &*current_get() };
+    crate::kconcurrent::single_chain_lock_guard_owned!(
+        _guard,
+        t,
+        IRQ_SAVE_OPTION,
+        clt_tag!("Thread::Current::SignalPolicyKill")
+    );
+    t.set_signals(THREAD_SIGNAL_POLICY_KILL);
 }
 
 /// Migrates the current thread to the CPU identified by `target_cpu`, and hard-pins it there.
@@ -8153,6 +8856,67 @@ pub extern "C" fn rust_preemption_state_evaluate_timeslice_extension(
 pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &PreemptionState) {
     // SAFETY: The caller guarantees the owning thread is halted with no live token.
     unsafe { preemption_state.reset() };
+}
+
+/// Forwards C++ `Thread::SaveUserStateLocked`.
+///
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - `thread` must be non-null, aligned, and point to the currently executing user thread
+///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
+///   storage.
+/// - The caller must hold `(*thread).lock()` (`TA_REQ(get_lock())`) in an active
+///   `ChainLockTransaction`, with no conflicting [`ChainLockProof`] or live mutable borrow of
+///   `thread`'s lock-protected state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_save_user_state_locked(thread: *mut Thread) -> bool {
+    // SAFETY: Caller guarantees `thread` is a valid, aligned pointer to the current user thread
+    // with initialized user-state storage, interrupts are disabled, and `(*thread).lock()` is held
+    // in an active `ChainLockTransaction` with no conflicting `ChainLockProof` or mutable borrow.
+    unsafe {
+        let thread_ref = &*thread;
+        let clt = ChainLockTransaction::assert_active();
+        thread_ref.lock().assert_held(&clt);
+        let mut proof = ChainLockProof::assume_held_unchecked(thread_ref);
+        proof.save_user_state_locked(thread)
+    }
+}
+
+/// Forwards C++ `Thread::RestoreUserStateLocked`.
+///
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - `thread` must be non-null, aligned, and point to the currently executing user thread
+///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
+///   storage and saved user state from a prior `rust_thread_save_user_state_locked` call.
+/// - The caller must hold `(*thread).lock()` (`TA_REQ(get_lock())`) in an active
+///   `ChainLockTransaction`, with no conflicting [`ChainLockProof`] or live mutable borrow of
+///   `thread`'s lock-protected state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_restore_user_state_locked(thread: *mut Thread) {
+    // SAFETY: Caller guarantees `thread` is a valid, aligned pointer to the current user thread
+    // with saved user state, interrupts are disabled, and `(*thread).lock()` is held in an active
+    // `ChainLockTransaction` with no conflicting `ChainLockProof` or mutable borrow.
+    unsafe {
+        let thread_ref = &*thread;
+        let clt = ChainLockTransaction::assert_active();
+        thread_ref.lock().assert_held(&clt);
+        let mut proof = ChainLockProof::assume_held_unchecked(thread_ref);
+        proof.restore_user_state_locked(thread);
+    }
+}
+
+/// Forwards C++ `Thread::Current::DoSuspend`.
+///
+/// # Safety
+///
+/// Same requirements as [`current_do_suspend`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_current_do_suspend() {
+    // SAFETY: Forwarded from C++ `Thread::Current::DoSuspend` caller.
+    unsafe { current_do_suspend() };
 }
 
 /// Unit tests for Thread.

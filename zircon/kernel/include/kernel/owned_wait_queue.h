@@ -19,16 +19,7 @@
 
 class OwnedWaitQueue;
 
-// The `ChainLock::Result` values returned by the Rust implementation cross the FFI boundary as
-// `int32_t`s, so make sure that the enumerator values match those of the Rust `ChainLockResult`.
-static_assert(static_cast<int32_t>(ChainLock::Result::Ok) == 0);
-static_assert(static_cast<int32_t>(ChainLock::Result::Retry) == 1);
-static_assert(static_cast<int32_t>(ChainLock::Result::Backoff) == 2);
-static_assert(static_cast<int32_t>(ChainLock::Result::Cycle) == 3);
-
 extern "C" {
-int32_t rust_owned_wait_queue_lock_pi_chain_thread(Thread* start);
-int32_t rust_owned_wait_queue_lock_pi_chain_wait_queue(WaitQueueBase* start);
 void rust_owned_wait_queue_assert_not_owned(const OwnedWaitQueue* wait_queue);
 void rust_owned_wait_queue_assert_safe_for_pooling(const OwnedWaitQueue* wait_queue);
 }  // extern "C"
@@ -71,18 +62,6 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
   // profile changes or transitive propagation of upstream profile changes from
   // owned wait queues that they own.
   SchedulerState::EffectiveProfile GetEffectiveProfile() const TA_REQ(get_lock());
-
-  // Attempt to lock the rest of a PI chain, starting from the (already locked)
-  // node given by |start|.
-  static ChainLock::Result LockPiChain(Thread& start)
-      TA_REQ(chainlock_transaction_token, start.get_lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return static_cast<ChainLock::Result>(rust_owned_wait_queue_lock_pi_chain_thread(&start));
-  }
-
-  static ChainLock::Result LockPiChain(WaitQueueBase& start)
-      TA_REQ(chainlock_transaction_token, start.get_lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return static_cast<ChainLock::Result>(rust_owned_wait_queue_lock_pi_chain_wait_queue(&start));
-  }
 
   // const accessor for the owner member.
   Thread* owner() const TA_REQ(get_lock()) { return owner_; }

@@ -1217,8 +1217,8 @@ pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
 ///
 /// As for [`arch_set_suspended_general_regs`], and `thread`'s debug state is the caller's too.
 /// `context.frame` is null or stays valid until [`arch_remove_exception_context`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_install_exception_context(
+#[must_use]
+pub unsafe fn arch_install_exception_context(
     thread: *mut c_void,
     context: &ArchExceptionContext,
 ) -> bool {
@@ -1247,8 +1247,7 @@ pub unsafe extern "C" fn arch_install_exception_context(
 /// # Safety
 ///
 /// As for [`arch_reset_suspended_general_regs`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_remove_exception_context(thread: *mut c_void) {
+pub unsafe fn arch_remove_exception_context(thread: *mut c_void) {
     // SAFETY: The caller's guarantees are the callee's.
     unsafe { arch_reset_suspended_general_regs(thread) };
 }

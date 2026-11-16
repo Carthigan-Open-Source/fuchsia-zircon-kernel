@@ -31,8 +31,6 @@ struct RestrictedState;
 
 extern "C" {
 
-bool cpp_thread_current_check_for_restricted_kick();
-
 void rust_restricted_state_destroy(RestrictedState* ptr);
 bool rust_restricted_state_in_restricted(const RestrictedState* state);
 

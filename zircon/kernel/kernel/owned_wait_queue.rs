@@ -44,14 +44,6 @@ use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 pub const OWNED_MAGIC: u32 = fbl::magic(b"ownq");
 static_assert!(OWNED_MAGIC == bindings::OwnedWaitQueue_kOwnedMagic);
 
-// `ChainLockResult` crosses the FFI boundary as the `int32_t` value of the C++
-// `ChainLock::Result` enumerator, which is checked by matching `static_assert`s in
-// `owned_wait_queue.h`.
-static_assert!(ChainLockResult::Ok as i32 == 0);
-static_assert!(ChainLockResult::Retry as i32 == 1);
-static_assert!(ChainLockResult::Backoff as i32 == 2);
-static_assert!(ChainLockResult::Cycle as i32 == 3);
-
 static_assert!(
     size_of::<EffectiveProfile>() == size_of::<bindings::SchedulerState_EffectiveProfile>()
 );
@@ -5716,79 +5708,6 @@ impl OwnedWaitQueue {
         guard.release();
         wtr
     }
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::LockPiChain(Thread&)`.
-///
-/// # Safety
-///
-/// `start` must point to a live [`Thread`] whose lock is held by the active, unfinalized
-/// transaction, and the preconditions of [`OwnedWaitQueue::lock_pi_chain_from_thread`] must hold.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_lock_pi_chain_thread(
-    start: *mut bindings::Thread,
-) -> i32 {
-    debug_assert!(!start.is_null());
-    // SAFETY: C++ passes a non-null reference (`Thread& start`) to a live `Thread`.
-    let thread: &Thread = unsafe { &*start.cast::<Thread>() };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`, so a transaction
-    // is active on this CPU.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(start.get_lock())`, and no other Rust proof or guard
-    // for `thread` exists.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(thread) };
-    // SAFETY: The caller upholds the preconditions of `lock_pi_chain_from_thread` (the
-    // transaction is not finalized and no downstream locks are held).
-    let res = unsafe { OwnedWaitQueue::lock_pi_chain_from_thread(&mut proof, &token) };
-    res as i32
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::LockPiChain(WaitQueueBase&)`.
-///
-/// # Safety
-///
-/// `start` must point to a live [`WaitQueueBase`] whose lock is held by the active, unfinalized
-/// transaction, and the preconditions of [`OwnedWaitQueue::lock_pi_chain_from_wait_queue`] must
-/// hold.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_lock_pi_chain_wait_queue(
-    start: *mut bindings::WaitQueueBase,
-) -> i32 {
-    debug_assert!(!start.is_null());
-    // SAFETY: C++ passes a non-null reference (`WaitQueueBase& start`) to a live wait queue; the
-    // raw pointer carries provenance over the full (possibly `OwnedWaitQueue`) object.
-    let wq = unsafe { NonNull::new_unchecked(start.cast::<WaitQueueBase>()) };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`, so a transaction
-    // is active on this CPU.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // Downcast the raw pointer before forming any reference, so that an `OwnedWaitQueue` is
-    // accessed with provenance over the whole object.
-    // SAFETY: `wq` points to a live wait queue, with provenance over the enclosing object.
-    let res = if let Some(owq) = unsafe { OwnedWaitQueue::downcast_ptr(wq) } {
-        // SAFETY: `owq` points to the live `OwnedWaitQueue` which encloses `wq`.
-        let owq: &OwnedWaitQueue = unsafe { owq.as_ref() };
-        // SAFETY: The C++ declaration is `TA_REQ(start.get_lock())`, and no other Rust proof or
-        // guard for `owq` exists.
-        let mut proof = unsafe { ChainLockProof::assume_held_unchecked(owq) };
-        // SAFETY: The caller upholds the preconditions of `lock_pi_chain` (the transaction is not
-        // finalized and no downstream locks are held).
-        unsafe { OwnedWaitQueue::lock_pi_chain(&mut proof, &token) }
-    } else {
-        // SAFETY: `wq` points to a live wait queue.
-        let wq: &WaitQueueBase = unsafe { wq.as_ref() };
-        // SAFETY: The C++ declaration is `TA_REQ(start.get_lock())`, and no other Rust proof or
-        // guard for `wq` exists.
-        let mut proof = unsafe { ChainLockProof::assume_held_unchecked(wq) };
-        // SAFETY: The caller upholds the preconditions of `lock_pi_chain_from_wait_queue` (the
-        // transaction is not finalized and no downstream locks are held), and `wq` is not an
-        // `OwnedWaitQueue`.
-        unsafe { OwnedWaitQueue::lock_pi_chain_from_wait_queue(&mut proof, &token) }
-    };
-    res as i32
 }
 
 /// C++ FFI entry point for `OwnedWaitQueue::AssertNotOwned()`.

@@ -44,8 +44,6 @@ void rust_wait_queue_base_destroy(WaitQueueBase* wait_queue);
 uint32_t rust_wait_queue_base_magic(const WaitQueueBase* wait_queue);
 bool rust_wait_queue_base_is_empty(const WaitQueueBase* wait_queue);
 uint32_t rust_wait_queue_base_count(const WaitQueueBase* wait_queue);
-zx_status_t rust_wait_queue_base_unblock_thread(WaitQueueBase* wait_queue, Thread* t,
-                                                zx_status_t wait_queue_error);
 zx_status_t rust_wait_queue_base_block_etc_preamble(WaitQueueBase* wait_queue,
                                                     Thread* current_thread,
                                                     const Deadline* deadline, uint32_t signal_mask,
@@ -71,8 +69,6 @@ bool rust_wait_queue_wake_one_locked(WaitQueue* wait_queue, zx_status_t wait_que
 bool rust_wait_queue_wake_all_locked(WaitQueue* wait_queue, zx_status_t wait_queue_error,
                                      uint32_t* out_woken);
 void rust_wait_queue_move_thread(WaitQueue* source, WaitQueue* dest, Thread* t);
-void rust_wait_queue_thread_state_unsleep(Thread* thread, zx_status_t status)
-    TA_REQ(chainlock_transaction_token) TA_REL(ChainLockable::GetLock(*thread));
 }  // extern "C"
 
 // The collection of threads currently blocked in a wait queue.
@@ -99,11 +95,6 @@ class WaitQueueCollection {
     ThreadState& operator=(const ThreadState&) = delete;
 
     bool InWaitQueue() const { return blocked_threads_tree_node_.InContainer(); }
-
-    void Unsleep(Thread* thread, zx_status_t status) TA_REQ(chainlock_transaction_token)
-        TA_REL(ChainLockable::GetLock(*thread)) {
-      rust_wait_queue_thread_state_unsleep(thread, status);
-    }
 
     void AssertNoOwnedWaitQueues() const {}
 
@@ -200,22 +191,6 @@ class WaitQueueBase : public ChainLockable {
   uint32_t magic() const { return rust_wait_queue_base_magic(this); }
   bool IsEmpty() const TA_REQ_SHARED(get_lock()) { return rust_wait_queue_base_is_empty(this); }
   uint32_t Count() const TA_REQ_SHARED(get_lock()) { return rust_wait_queue_base_count(this); }
-
-  // Remove a specific thread out of the wait queue it's blocked on, and deal
-  // with any PI side effects.  Note: when calling this function:
-  //
-  // 1) The thread |t| must be actively blocked in the WaitQueue instance
-  //    indicated by |this|.
-  // 2) In addition to |t|'s lock, all of the ChainLocks downstream of |t|
-  //    (starting from |t| and ending at the target of |t|'s PI graph) must be
-  //    held.  Note that we are only able to statically assert that the first
-  //    two of these locks; |t|'s lock, and the lock of the wait queue |t| is
-  //    currently blocked in.
-  // 3) During the call UnblockThread, all of the locks identified in #2 (above)
-  //    will be released.
-  zx_status_t UnblockThread(Thread* t, zx_status_t wait_queue_error)
-      TA_REL(get_lock(), ChainLockable::GetLock(*t))
-          TA_REQ(chainlock_transaction_token, preempt_disabled_token);
 
  protected:
   friend class Scheduler;

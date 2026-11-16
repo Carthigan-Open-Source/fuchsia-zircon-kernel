@@ -144,32 +144,6 @@ void WaitQueue::MoveThread(WaitQueue* source, WaitQueue* dest, Thread* t) {
  */
 WaitQueueBase::~WaitQueueBase() { rust_wait_queue_base_destroy(this); }
 
-/**
- * @brief  Wake a specific thread from a specific wait queue
- *
- * TODO(johngro): Update this comment.  UnblockThread does not actually remove
- * the thread from the wait queue, it simply finishes the unblock operation,
- * propagating any PI effects and dropping the PI lock chain starting from the
- * wait queue in the processes.
- *
- * This function extracts a specific thread from a wait queue, wakes it, puts it
- * into a Scheduler's run queue, and does a reschedule if necessary.  Callers of
- * this function must be sure that they are holding the locks for all of the
- * nodes in the PI chain, starting from the thread, before calling the function.
- * Static analysis can only ensure that the thread and its immediately
- * downstream blocking wait queue are locked.
- *
- * @param t  The thread to wake
- * @param wait_queue_error  The return value which the new thread will receive from
- * wait_queue_block().
- *
- * @return ZX_ERR_BAD_STATE if thread was not in any wait queue.
- */
-zx_status_t WaitQueueBase::UnblockThread(Thread* t, zx_status_t wait_queue_error)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return rust_wait_queue_base_unblock_thread(this, t, wait_queue_error);
-}
-
 void WaitQueueBase::UpdateBlockedThreadEffectiveProfile(Thread& t) {
   rust_wait_queue_base_update_blocked_thread_effective_profile(this, &t);
 }

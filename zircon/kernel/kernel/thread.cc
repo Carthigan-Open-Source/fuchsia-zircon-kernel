@@ -17,7 +17,6 @@
 #include <debug.h>
 #include <lib/arch/intrin.h>
 #include <lib/counters.h>
-#include <lib/fit/defer.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
@@ -26,7 +25,6 @@
 #include <platform.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
@@ -60,17 +58,11 @@
 
 #include <ktl/enforce.h>
 
-#define LOCAL_TRACE 0
-
 // kernel counters.
 // The counters below never decrease.
 //
 // counts the number of detached Threads that exited. Never decreases.
 KCOUNTER(thread_detached_exit_count, "thread.detached_exit")
-// counts the number of calls to suspend() that succeeded.
-KCOUNTER(thread_suspend_count, "thread.suspend")
-// counts the number of calls to restricted_kick() that succeeded.
-KCOUNTER(thread_restricted_kick_count, "thread.restricted_kick")
 // counts the number of failed samples
 KCOUNTER(thread_sampling_failed, "thread.sampling_failed")
 KCOUNTER(rseq_bad_ip, "rseq.bad_ip")
@@ -182,223 +174,6 @@ Thread::Thread(ktl::string_view name) {
 #if WITH_LOCK_DEP
   lockdep::SystemInitThreadLockState(&lock_state());
 #endif
-}
-
-/**
- * @brief  Suspend or Kill an initialized/ready/running thread
- *
- * @return ZX_OK on success, ZX_ERR_BAD_STATE if the thread is dead
- */
-zx_status_t Thread::SuspendOrKillInternal(SuspendOrKillOp op) {
-  canary_.Assert();
-  DEBUG_ASSERT(!IsIdle());
-
-  const bool suspend_op = op == SuspendOrKillOp::Suspend;
-  const zx_status_t wakeup_status =
-      suspend_op ? ZX_ERR_INTERNAL_INTR_RETRY : ZX_ERR_INTERNAL_INTR_KILLED;
-  auto set_signals = fit::defer([this, suspend_op]() {
-    if (suspend_op) {
-      this->set_signals(THREAD_SIGNAL_SUSPEND);
-      kcounter_add(thread_suspend_count, 1);
-    } else {
-      this->set_signals(THREAD_SIGNAL_KILL);
-    }
-  });
-
-  // Disable preemption to defer rescheduling until the transaction is completed.
-  const auto do_transaction =
-      [&]() TA_REQ(chainlock_transaction_token,
-                   preempt_disabled_token) -> ChainLockTransaction::Result<zx_status_t> {
-    ChainLockGuard thread_guard{get_lock()};
-    const thread_state cur_state = state();
-
-    // If this is a kill operation, and we are killing ourself, just set our
-    // signal bits and get out.  We will process the pending signal (eventually)
-    // as we unwind.
-    if ((suspend_op == false) && (this == Thread::Current::Get())) {
-      DEBUG_ASSERT(cur_state == THREAD_RUNNING);
-      set_signals.call();
-      return ZX_OK;
-    }
-
-    // If the thread is in the DEATH state, it cannot be suspended.  Do not set
-    // any signals, or increment any kcounters on our way out.
-    if (cur_state == THREAD_DEATH) {
-      set_signals.cancel();
-      return ZX_ERR_BAD_STATE;
-    }
-
-    // If the thread is sleeping, or it is blocked, then we can only wake it up
-    // for the kill or suspend operation if it is currently interruptible.
-    // Check this; if the thread is not interruptible, simply set the signals
-    // and get out. Someday, when the thread finally unblocks, it can deal with
-    // the signals.
-    const bool is_blocked =
-        (cur_state == THREAD_BLOCKED) || (cur_state == THREAD_BLOCKED_READ_LOCK);
-    if ((is_blocked || (cur_state == THREAD_SLEEPING)) &&
-        (wait_queue_state_.interruptible() == Interruptible::No)) {
-      set_signals.call();
-      return ZX_OK;
-    }
-
-    // Unblocking a thread who is blocked in a wait queue requires that we hold
-    // the entire PI chain starting from the thread before proceeding.
-    // Attempting to obtain this chain of locks might result in a conflict which
-    // requires us to back off, releasing all locks (including the initial
-    // thread's) before trying again.
-    WaitQueueBase* const wq = wait_queue_state_.blocking_wait_queue();
-    if (is_blocked && OwnedWaitQueue::LockPiChain(*this) == ChainLock::Result::Backoff) {
-      return ChainLockTransaction::Action::Backoff;
-    }
-
-    // OK, we have now obtained all of our locks and are committed to the
-    // operation.  We can go ahead and set our signal state and increment our
-    // kcounters now.
-    ChainLockTransaction::Finalize();
-    set_signals.call();
-
-    switch (cur_state) {
-      case THREAD_INITIAL:
-        // TODO(johngro); Figure out what to do about this.  The original
-        // versions of suspend and kill seem to disagree about whether or not it
-        // is safe to be suspending or killing a thread at this point.  The
-        // original suspend had the comment below, indicating that it should be
-        // OK to unblock the thread. The Kill code, however, had this comment:
-        //
-        // ```
-        // thread hasn't been started yet.
-        // not really safe to wake it up, since it's only in this state because it's under
-        // construction by the creator thread.
-        // ```
-        //
-        // indicating that the thread was not yet safe to wake.  It really feels
-        // like this should be an ASSERT (people should not be
-        // suspending/killing threads in the initial state), or it should just
-        // leave the thread as is.  The signal is set, and will be handled when
-        // the thread ends up running for the first time.
-
-        // Thread hasn't been started yet, add it to the run queue to transition
-        // properly through the INITIAL -> READY state machine first, then it
-        // will see the signal and go to SUSPEND before running user code.
-        //
-        // Though the state here is still INITIAL, the higher-level code has
-        // already executed ThreadDispatcher::Start() so all the userspace
-        // entry data has been initialized and will be ready to go as soon as
-        // the thread is unsuspended.
-        thread_guard.Unguard();
-        Scheduler::Unblock(this);
-        return ZX_OK;
-      case THREAD_READY:
-        // thread is ready to run and not blocked or suspended.
-        // will wake up and deal with the signal soon.
-        break;
-      case THREAD_RUNNING:
-        // thread is running (on another cpu)
-        // The following call is not essential.  It just makes the
-        // thread suspension/kill happen sooner rather than at the next
-        // timer interrupt or syscall.
-        mp_interrupt(mp_ipi_target::MASK, cpu_num_to_mask(scheduler_state_.curr_cpu_));
-        break;
-      case THREAD_BLOCKED:
-      case THREAD_BLOCKED_READ_LOCK:
-        // thread is blocked on something and marked interruptible.  We are
-        // holding the entire PI chain at this point, and calling UnblockThread
-        // on our blocking wait queue will release then entire PI chain for us
-        // as part of the unblock operation.
-        wq->get_lock().AssertAcquired();
-        thread_guard.Unguard();
-        wq->UnblockThread(this, wakeup_status);
-        return ZX_OK;
-      case THREAD_SLEEPING:
-        // thread is sleeping and interruptible
-        thread_guard.Unguard();
-        wait_queue_state_.Unsleep(this, wakeup_status);
-        return ZX_OK;
-      case THREAD_SUSPENDED:
-        // If this is a kill operation, and the thread is suspended, resume it
-        // so it can get the kill signal.  Otherwise, do nothing.  The thread
-        // was already suspended, and it still is.
-        if (suspend_op == false) {
-          thread_guard.Unguard();
-          Scheduler::Unblock(this);
-          return ZX_OK;
-        }
-        break;
-      default:
-        panic("Unexpected thread state %u", cur_state);
-    }
-
-    return ZX_OK;
-  };
-
-  return ChainLockTransaction::UntilDone(PreemptDisableAndIrqSaveOption,
-                                         CLT_TAG("Thread::SuspendOrKillInternal"), do_transaction);
-}
-
-zx_status_t Thread::RestrictedKick() {
-  LTRACE_ENTRY;
-
-  canary_.Assert();
-  DEBUG_ASSERT(!IsIdle());
-
-  bool kicking_myself = (Thread::Current::Get() == this);
-
-  // Hold the thread's lock while we examine its state and figure out what to
-  // do.
-  cpu_mask_t ipi_mask{0};
-  {
-    SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::RestrictedKick")};
-
-    if (state() == THREAD_DEATH) {
-      return ZX_ERR_BAD_STATE;
-    }
-
-    set_signals(THREAD_SIGNAL_RESTRICTED_KICK);
-
-    if (state() == THREAD_RUNNING && !kicking_myself) {
-      // thread is running (on another cpu)
-      // Send an IPI after dropping this thread's lock to make sure that the
-      // thread processes the new signals. If the thread executes a regular
-      // syscall or is rescheduled the signals will also be processed then, but
-      // there's no upper bound on how long that could take.
-      //
-      // TODO(johngro) - what about a thread which is in a transient state
-      // (active migration or being stolen).  Should we skip the IPI and just
-      // make sure to force the scheduler to always re-evaluate pending signals
-      // after exiting a transient state?
-      ipi_mask = cpu_num_to_mask(scheduler_state_.curr_cpu_);
-    }
-  }
-
-  if (ipi_mask != 0) {
-    mp_interrupt(mp_ipi_target::MASK, ipi_mask);
-  }
-
-  kcounter_add(thread_restricted_kick_count, 1);
-  return ZX_OK;
-}
-
-// Signal an exception on the current thread, to be handled when the
-// current syscall exits.  Unlike other signals, this is synchronous, in
-// the sense that a thread signals itself.  This exists primarily so that
-// we can unwind the stack in order to get the state of userland's
-// callee-saved registers at the point where userland invoked the
-// syscall.
-void Thread::Current::SignalPolicyException(uint32_t policy_exception_code,
-                                            uint32_t policy_exception_data) {
-  Thread* t = Thread::Current::Get();
-  SingleChainLockGuard guard{IrqSaveOption, t->get_lock(),
-                             CLT_TAG("Thread::Current::SignalPolicyException")};
-  t->set_signals(THREAD_SIGNAL_POLICY_EXCEPTION);
-  t->extra_policy_exception_code_ = policy_exception_code;
-  t->extra_policy_exception_data_ = policy_exception_data;
-}
-
-void Thread::Current::SignalPolicyKill() {
-  Thread* t = Thread::Current::Get();
-  SingleChainLockGuard guard{IrqSaveOption, t->get_lock(),
-                             CLT_TAG("Thread::Current::SignalPolicyKill")};
-  t->set_signals(THREAD_SIGNAL_POLICY_KILL);
 }
 
 /**
@@ -579,88 +354,6 @@ __NO_RETURN void Thread::Current::Exit(int retcode) {
   panic("somehow fell through thread_exit()\n");
 }
 
-void Thread::Current::Kill() {
-  Thread* current_thread = Thread::Current::Get();
-
-  current_thread->canary_.Assert();
-  DEBUG_ASSERT(!current_thread->IsIdle());
-
-  current_thread->Kill();
-}
-
-bool Thread::CheckKillSignal() {
-  if (signals() & THREAD_SIGNAL_KILL) {
-    // Ensure we don't recurse into thread_exit.
-    DEBUG_ASSERT(state() != THREAD_DEATH);
-    return true;
-  } else {
-    return false;
-  }
-}
-
-// finish suspending the current thread
-void Thread::Current::DoSuspend() {
-  Thread* const current_thread = Thread::Current::Get();
-
-  // Note: After calling this callback, we must not return without
-  // calling the callback with THREAD_USER_STATE_RESUME.  That is
-  // because those callbacks act as barriers which control when it is
-  // safe for the zx_thread_read_state()/zx_thread_write_state()
-  // syscalls to access the userland register state kept by Thread.
-  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
-    DEBUG_ASSERT(!arch_ints_disabled());
-    user_thread->Suspending();
-  }
-
-  bool do_exit{false};
-  {
-    // Hold the thread's lock while we set up the suspend operation.
-    SingleChainLockGuard guard{IrqSaveOption, current_thread->get_lock(),
-                               CLT_TAG("Thread::Current::DoSuspend")};
-
-    // make sure we haven't been killed while the lock was dropped for the user callback
-    if (current_thread->CheckKillSignal()) {
-      // Exit the thread, but only after we have dropped our locks and
-      // re-enabled IRQs.
-      do_exit = true;
-    }
-    // Make sure the suspend signal wasn't cleared while we were running the
-    // callback.
-    else if (current_thread->signals() & THREAD_SIGNAL_SUSPEND) {
-      Scheduler::RunInLockedCurrentScheduler([current_thread](Scheduler&) {
-        ChainLockTransaction::AssertActive();
-        current_thread->get_lock().AssertHeld();
-        current_thread->set_suspended();
-      });
-      current_thread->clear_signals(THREAD_SIGNAL_SUSPEND);
-
-      // directly invoke the context switch, since we've already manipulated
-      // this thread's state. Note that our thread's lock will be dropped and
-      // re-acquired as we block and later become re-scheduled.
-      Scheduler::RescheduleInternal(current_thread);
-
-      // If the thread was killed while we were suspended, we should not allow
-      // it to resume.  We shouldn't call user_callback() with
-      // THREAD_USER_STATE_RESUME in this case, because there might not have
-      // been any request to resume the thread.
-      if (current_thread->CheckKillSignal()) {
-        // Exit the thread, but only after we have dropped our locks and
-        // re-enabled IRQs.
-        do_exit = true;
-      }
-    }
-  }
-
-  if (do_exit) {
-    Thread::Current::Exit(0);
-  }
-
-  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
-    DEBUG_ASSERT(!arch_ints_disabled());
-    user_thread->Resuming();
-  }
-}
-
 void Thread::SignalSampleStack(Timer* timer, zx_instant_mono_t, void* session_id) {
   // Regardless of if the thread is marked to be sampled or not we'll set the sample_stack thread
   // signal. This reduces the time we spend in the interrupt context and means we don't need to grab
@@ -699,52 +392,6 @@ void Thread::Current::DoSampleStack(GeneralRegsSource source, void* gregs) {
     if (sampler_result.is_error()) {
       kcounter_add(thread_sampling_failed, 1);
     }
-  }
-}
-
-bool Thread::SaveUserStateLocked() {
-  DEBUG_ASSERT(this == Thread::Current::Get());
-  DEBUG_ASSERT(user_thread() != nullptr);
-
-  if (user_state_saved_) {
-    return false;
-  }
-  user_state_saved_ = true;
-  arch_save_user_state(this);
-  return true;
-}
-
-void Thread::RestoreUserStateLocked() {
-  DEBUG_ASSERT(this == Thread::Current::Get());
-  DEBUG_ASSERT(user_thread() != nullptr);
-
-  DEBUG_ASSERT(user_state_saved_);
-  user_state_saved_ = false;
-  arch_restore_user_state(this);
-}
-
-ScopedThreadExceptionContext::ScopedThreadExceptionContext(const arch_exception_context_t* context)
-    : thread_(Thread::Current::Get()), context_(context) {
-  SingleChainLockGuard guard{IrqSaveOption, thread_->get_lock(),
-                             CLT_TAG("ScopedThreadExceptionContext")};
-
-  // It's possible that the context and state have been installed/saved earlier in the call chain.
-  // If so, then it's some other object's responsibility to remove/restore.
-  need_to_remove_ = arch_install_exception_context(thread_, context_);
-  need_to_restore_ = thread_->SaveUserStateLocked();
-}
-
-ScopedThreadExceptionContext::~ScopedThreadExceptionContext() {
-  SingleChainLockGuard guard{IrqSaveOption, thread_->get_lock(),
-                             CLT_TAG("~ScopedThreadExceptionContext")};
-
-  // Did we save the state?  If so, then it's our job to restore it.
-  if (need_to_restore_) {
-    thread_->RestoreUserStateLocked();
-  }
-  // Did we install the exception context? If so, then it's out job to remove it.
-  if (need_to_remove_) {
-    arch_remove_exception_context(thread_);
   }
 }
 
@@ -960,20 +607,6 @@ __NO_INLINE void Thread::Current::ProcessPendingSignals(GeneralRegsSource source
         DEBUG_ASSERT_MSG(false, "invalid source %u\n", static_cast<uint32_t>(source));
     }
   }
-}
-
-bool Thread::Current::CheckForRestrictedKick() {
-  LTRACE_ENTRY;
-
-  DEBUG_ASSERT(arch_ints_disabled());
-
-  Thread* current_thread = Thread::Current::Get();
-  if (current_thread->restricted_kick_pending()) {
-    current_thread->set_restricted_kick_pending(false);
-    return true;
-  }
-
-  return false;
 }
 
 /**

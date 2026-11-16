@@ -38,10 +38,11 @@ pub mod debugger;
 pub mod exception;
 pub use exception::{
     ArchExceptionContext, arch_dump_exception_context, arch_fill_in_exception_context,
+    arch_install_exception_context, arch_remove_exception_context,
 };
 
 pub mod ops;
-pub use ops::{enter_idle_state, flush_state_and_halt};
+pub use ops::{enter_idle_state, flush_state_and_halt, restore_user_state, save_user_state};
 
 #[cfg(target_arch = "aarch64")]
 assert_arch_signatures!(arm64);

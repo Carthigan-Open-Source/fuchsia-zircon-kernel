@@ -12872,6 +12872,28 @@ impl Scheduler {
         callable(self)
     }
 
+    /// Run the passed callable while holding the current CPU's scheduler's lock
+    /// (`Scheduler::RunInLockedCurrentScheduler`).
+    ///
+    /// Used by routines in `kernel/thread.rs` who need to change the current thread's state, but
+    /// need to be holding the current scheduler's lock in order to do so.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are not disabled (`!ints_disabled()`), or deadlocks / triggers a
+    /// lockdep violation if the current CPU's `queue_lock_` is already held.
+    #[inline]
+    pub fn run_in_locked_current_scheduler<R, F: FnOnce(&Self) -> R>(callable: F) -> R {
+        debug_assert!(crate::arch_rs::ints_disabled());
+        let scheduler = &PerCpu::get_current().scheduler;
+        ksync::lock!(
+            let _queue_guard = scheduler
+                .queue_lock()
+                .lock_policy_with::<crate::ksync_kernel::NoIrqSavePolicy>(ksync::source_tag!())
+        );
+        callable(scheduler)
+    }
+
     /// Finds an appropriate CPU for `thread`, locks that scheduler, confirms that it
     /// is either active or is `thread`'s sole hard-pinned CPU while offline, and
     /// invokes `action(thread, target)` with `target`'s `queue_lock_` held.
@@ -14031,16 +14053,43 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     }
 }
 
-/// Internal reschedule entry point used for initial thread startup and exit.
+/// Internal reschedule entry point used for initial thread startup, suspension, and exit
+/// (`Scheduler::RescheduleInternal`).
+///
+/// On return, `current_thread`'s lock has been re-acquired as the sole lock in the active,
+/// finalized `clt_token`, with interrupts still disabled.
 ///
 /// # Safety
-/// - `current_thread` must be the current CPU's active thread (`current_get()`),
-///   and its lock must be the sole lock held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`),
-///   with no conflicting `ChainLockProof` or live borrow of `current_thread`'s
-///   lock-protected state.
-/// - Interrupts must be disabled and the current CPU's `queue_lock_` must not be held.
-unsafe fn reschedule_internal(current_thread: *mut Thread) {
+///
+/// - `current_thread` must be the current CPU's active thread (`current_get()`), in a valid
+///   reschedule-entry [`ThreadStateKind`](crate::kernel::scheduler_state::ThreadStateKind)
+///   (not `Initial` or `Ready`), and its lock must be the sole lock held by the active, finalized
+///   `ChainLockTransaction` `clt_token`
+///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), with no conflicting
+///   `ChainLockProof` or live borrow of `current_thread` or its lock-protected state.
+/// - Interrupts must be disabled, `num_spinlocks_held() == 0` (including the current CPU's
+///   `queue_lock_`), and `!blocking_disallowed()`.
+#[inline]
+pub unsafe fn reschedule_internal(
+    current_thread: *mut Thread,
+    clt_token: &ChainLockTransactionToken,
+) {
+    assert_transaction_active(clt_token);
+    // SAFETY: Forwarded from the caller.
+    unsafe { reschedule_internal_raw(current_thread) };
+}
+
+/// Internal reschedule entry point used for initial thread startup, suspension, and exit.
+///
+/// # Safety
+/// - `current_thread` must be the current CPU's active thread (`current_get()`), in a valid
+///   reschedule-entry state (not `Initial` or `Ready`), and its lock must be the sole lock held
+///   by an active, finalized `ChainLockTransaction`
+///   (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`), with no conflicting
+///   `ChainLockProof` or live borrow of `current_thread`'s lock-protected state.
+/// - Interrupts must be disabled, `num_spinlocks_held() == 0` (including the current CPU's
+///   `queue_lock_`), and `!blocking_disallowed()`.
+unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_resched_internal");
     let current_cpu = crate::arch_rs::curr_cpu_num();
     // SAFETY: `current_cpu` is a valid CPU number.
@@ -14103,7 +14152,7 @@ pub unsafe extern "C" fn rust_scheduler_unblock_idle(thread: *mut Thread) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_reschedule_internal(current_thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
-    unsafe { reschedule_internal(current_thread) };
+    unsafe { reschedule_internal_raw(current_thread) };
 }
 
 impl Scheduler {

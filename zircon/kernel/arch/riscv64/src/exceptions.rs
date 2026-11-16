@@ -929,8 +929,8 @@ pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
 /// The caller must ensure that `thread` points to a valid, live `Thread` with exclusive access to
 /// its `suspended_general_regs` state, and that any non-null `context.frame` points to a valid,
 /// writable [`Iframe`] that outlives the installed context until [`arch_remove_exception_context`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_install_exception_context(
+#[must_use]
+pub unsafe fn arch_install_exception_context(
     thread: *mut core::ffi::c_void,
     context: &ArchExceptionContext,
 ) -> bool {
@@ -955,8 +955,7 @@ pub unsafe extern "C" fn arch_install_exception_context(
 ///
 /// The caller must ensure that `thread` points to a valid, live `Thread` with exclusive access to
 /// its `suspended_general_regs` state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_remove_exception_context(thread: *mut core::ffi::c_void) {
+pub unsafe fn arch_remove_exception_context(thread: *mut core::ffi::c_void) {
     // SAFETY: `thread` comes from the caller under this function`s contract.
     unsafe { super::thread::arch_reset_suspended_general_regs(thread) };
 }

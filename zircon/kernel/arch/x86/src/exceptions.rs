@@ -1295,7 +1295,7 @@ pub(super) unsafe fn dispatch_user_policy_exception(
 /// - If `context.frame` is non-null, it points to a valid, writable [`Iframe`] that outlives the
 ///   installed exception context until [`remove_exception_context`] is called on `thread`.
 #[must_use]
-pub(super) unsafe fn install_exception_context(
+pub unsafe fn install_exception_context(
     thread: *mut Thread,
     context: &ArchExceptionContext,
 ) -> bool {
@@ -1324,7 +1324,7 @@ pub(super) unsafe fn install_exception_context(
 ///
 /// The caller must ensure that `thread` points to a valid, live (not freed) [`Thread`] with
 /// exclusive access to its `arch.general_regs_source` and `arch.suspended_general_regs` fields.
-pub(super) unsafe fn remove_exception_context(thread: *mut Thread) {
+pub unsafe fn remove_exception_context(thread: *mut Thread) {
     // SAFETY: Discharged by `# Safety`: `thread` is valid and live with exclusive access to
     // `general_regs_source` and `suspended_general_regs`.
     unsafe {

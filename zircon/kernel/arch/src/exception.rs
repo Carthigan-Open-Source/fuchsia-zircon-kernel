@@ -52,3 +52,73 @@ pub unsafe fn arch_fill_in_exception_context(
         crate::arch_rs::exceptions::arch_fill_in_exception_context(context, report);
     }
 }
+
+/// Records `context`'s registers as `thread`'s suspended general/debug registers while `thread` is
+/// stopped in an exception (`arch_install_exception_context`).
+///
+/// Returns `true` if the exception context was installed and must later be removed with
+/// [`arch_remove_exception_context`], or `false` if `context` has no frame (e.g., a synthetic
+/// exception).
+///
+/// # Safety
+///
+/// - `thread` must point to the valid, currently executing user
+///   [`Thread`](crate::kernel::thread::Thread) with its lock held (`thread.lock()`).
+/// - `context` must be a valid, initialized `arch_exception_context_t` for `thread` whose `frame`
+///   (if non-null) points to a valid, writable `iframe_t` that remains valid with no conflicting
+///   references until [`arch_remove_exception_context`] is called.
+#[inline]
+#[must_use]
+pub unsafe fn arch_install_exception_context(
+    thread: *mut crate::kernel::thread::Thread,
+    context: &ArchExceptionContext,
+) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees `thread` is valid with its lock held, `context` is a shared
+        // reference to a valid, initialized `ArchExceptionContext`, and any non-null
+        // `context.frame` remains valid with no conflicting references while installed.
+        unsafe { super::arm64::arch_install_exception_context(thread.cast(), context) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller guarantees `thread` and `context` (and any non-null `context.frame`) are
+        // valid and `thread`'s lock is held.
+        unsafe {
+            super::riscv64::exceptions::arch_install_exception_context(thread.cast(), context)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller guarantees `thread` and `context` (and any non-null `context.frame`) are
+        // valid and `thread`'s lock is held.
+        unsafe { super::x86::exceptions::install_exception_context(thread, context) }
+    }
+}
+
+/// Undoes a prior call to [`arch_install_exception_context`] that returned `true`
+/// (`arch_remove_exception_context`).
+///
+/// # Safety
+///
+/// `thread` must point to a valid [`Thread`](crate::kernel::thread::Thread) with its lock held
+/// (`thread.lock()`) whose exception context was previously installed via
+/// [`arch_install_exception_context`].
+#[inline]
+pub unsafe fn arch_remove_exception_context(thread: *mut crate::kernel::thread::Thread) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees `thread` is valid with its lock held.
+        unsafe { super::arm64::arch_remove_exception_context(thread.cast()) }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller guarantees `thread` is valid with its lock held.
+        unsafe { super::riscv64::exceptions::arch_remove_exception_context(thread.cast()) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller guarantees `thread` is valid with its lock held.
+        unsafe { super::x86::exceptions::remove_exception_context(thread) }
+    }
+}

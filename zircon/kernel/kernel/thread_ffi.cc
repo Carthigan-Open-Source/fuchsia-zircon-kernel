@@ -13,7 +13,6 @@
 #include <lib/stall.h>
 #include <zircon/types.h>
 
-#include <arch/exception.h>
 #include <arch/ops.h>
 #include <arch/regs.h>
 #include <fbl/alloc_checker.h>
@@ -100,12 +99,7 @@ static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_sl
 static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_slice_used_ns) == 56,
               "WaitQueueInheritedSchedulerState time_slice_used_ns offset mismatch");
 
-void cpp_thread_kill(Thread* thread);
-zx_status_t cpp_thread_suspend(Thread* thread);
 Thread* cpp_thread_current_get();
-
-void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
-                                                uint32_t policy_exception_data);
 
 static_assert(sizeof(ffi::Uninitialized<Thread>) == sizeof(Thread));
 static_assert(alignof(ffi::Uninitialized<Thread>) == alignof(Thread));
@@ -127,28 +121,7 @@ FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage,
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread) { ktl::destroy_at(thread); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_kill(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  thread->Kill();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_suspend(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  return thread->Suspend();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_thread_restricted_kick(Thread* thread) {
-  DEBUG_ASSERT(thread != nullptr);
-  return thread->RestrictedKick();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) { Thread::Current::Exit(retcode); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_kill() { Thread::Current::Kill(); }
 
 static_assert(sizeof(ffi::Uninitialized<ThreadLockGuard>) == sizeof(ThreadLockGuard));
 static_assert(alignof(ffi::Uninitialized<ThreadLockGuard>) == alignof(ThreadLockGuard));
@@ -183,24 +156,8 @@ FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource sour
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_thread_current_check_for_restricted_kick() {
-  return Thread::Current::CheckForRestrictedKick();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace) {
   return Thread::Current::switch_aspace(aspace);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
-                                                                  uint32_t policy_exception_data) {
-  Thread::Current::SignalPolicyException(policy_exception_code, policy_exception_data);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_kill() {
-  Thread::Current::SignalPolicyKill();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -258,26 +215,6 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num) {
 }
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
-
-static_assert(sizeof(ScopedThreadExceptionContext) == 3 * sizeof(uintptr_t));
-static_assert(alignof(ScopedThreadExceptionContext) == alignof(uintptr_t));
-static_assert(sizeof(ffi::Uninitialized<ScopedThreadExceptionContext>) ==
-              sizeof(ScopedThreadExceptionContext));
-static_assert(alignof(ffi::Uninitialized<ScopedThreadExceptionContext>) ==
-              alignof(ScopedThreadExceptionContext));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
-    ffi::Uninitialized<ScopedThreadExceptionContext>* storage,
-    const arch_exception_context_t* context) {
-  storage->Initialize(context);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_destroy(
-    ScopedThreadExceptionContext* context) {
-  ktl::destroy_at(context);
-}
 
 void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id) {
   Thread::SignalSampleStack(timer, now, session_id);

@@ -41,6 +41,9 @@ pub struct CpuAlignMarker;
 
 pub use arch::arm64_allow_pct_in_el0;
 pub use cache::clean_dcache_range;
+pub use exceptions::{
+    ArchExceptionContext, arch_install_exception_context, arch_remove_exception_context,
+};
 pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;

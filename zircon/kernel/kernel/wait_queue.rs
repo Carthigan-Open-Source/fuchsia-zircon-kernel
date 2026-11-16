@@ -1223,7 +1223,6 @@ impl WaitQueueBase {
     /// - If `wq`'s magic is `OWNED_MAGIC`, `wq` is the `base` subobject of a live
     ///   [`OwnedWaitQueue`](crate::kernel::owned_wait_queue::OwnedWaitQueue) and carries
     ///   provenance over the enclosing `OwnedWaitQueue`.
-    #[inline(always)]
     pub unsafe fn unblock_thread(
         wq: NonNull<Self>,
         t: ThreadPtr,
@@ -2795,50 +2794,6 @@ pub unsafe extern "C" fn rust_wait_queue_base_count(
     proof.count()
 }
 
-/// C++ FFI entry point for `WaitQueueBase::UnblockThread()`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `wait_queue` and `t` are valid non-null pointers to a live [`WaitQueueBase`] and [`Thread`];
-///   if `wait_queue` has `magic == OWNED_MAGIC`, it must carry provenance over the enclosing
-///   [`OwnedWaitQueue`].
-/// - An active [`ChainLockTransaction`] is finalized on the current CPU with preemption disabled.
-/// - Both `wait_queue`'s lock and `t`'s lock (as well as any downstream `ChainLock`s in `t`'s PI
-///   graph) are held by the active transaction, and ownership of releasing them is transferred to
-///   this function.
-/// - All other preconditions of [`WaitQueueBase::unblock_thread`] are satisfied.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_base_unblock_thread(
-    wait_queue: *mut bindings::WaitQueueBase,
-    t: *mut bindings::Thread,
-    wait_queue_error: zx_status_t,
-) -> zx_status_t {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!t.is_null());
-    // SAFETY: The caller guarantees `wait_queue` is non-null.
-    let wq = unsafe { NonNull::new_unchecked(wait_queue.cast::<WaitQueueBase>()) };
-    // SAFETY: The caller guarantees `t` is a valid non-null pointer to a live `Thread`.
-    let t = unsafe { ThreadPtr::from_raw(t.cast::<Thread>()).unwrap_unchecked() };
-    // SAFETY: The C++ declaration is `TA_REQ(chainlock_transaction_token, ...)`.
-    let token = unsafe { ChainLockTransaction::mark_active() };
-    // SAFETY: The C++ declaration is `TA_REQ(preempt_disabled_token)`.
-    let preempt_disabled = unsafe { PreemptDisabledToken::new() };
-    // SAFETY: The caller upholds the preconditions of `WaitQueueBase::unblock_thread`.
-    let res = unsafe {
-        WaitQueueBase::unblock_thread(
-            wq,
-            t,
-            Status::ok(wait_queue_error),
-            &token,
-            &preempt_disabled,
-        )
-    };
-    Status::result_into_raw(res)
-}
-
 /// C++ FFI entry point for `WaitQueueBase::BlockEtcPreamble()`.
 ///
 /// # Safety
@@ -3242,39 +3197,6 @@ pub unsafe extern "C" fn rust_wait_queue_move_thread(
         let mut dst_proof = ChainLockProof::assume_held_unchecked(dst_wq);
         let mut t_proof = ChainLockProof::assume_held_unchecked(thread);
         WaitQueue::move_thread(&mut src_proof, &mut dst_proof, &mut t_proof);
-    }
-}
-
-/// C++ FFI entry point for `WaitQueueCollection::ThreadState::Unsleep()`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `thread` is a valid non-null pointer to a live, non-idle [`Thread`] that is not currently
-///   running and is in no run queue or wait queue.
-/// - An active, finalized [`ChainLockTransaction`] is in progress on the current CPU with
-///   interrupts disabled, holding `thread`'s lock as the sole held chain lock (or with local
-///   preemption disabled), with no `&mut Thread`, guard, or proof for `thread` live, and no
-///   `&Thread` live unless the caller otherwise keeps the thread alive; this call takes over
-///   releasing `thread`'s lock.
-/// - `thread` is not dereferenced after this call unless the caller otherwise keeps the thread
-///   alive.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_thread_state_unsleep(
-    thread: *mut Thread,
-    status: zx_status_t,
-) {
-    debug_assert!(!thread.is_null());
-    // SAFETY: The caller guarantees `thread` is non-null and valid on entry (`from_raw` /
-    // `unwrap_unchecked`), and that an active, finalized transaction is in progress on the current
-    // CPU holding `thread`'s lock (`mark_active`), with all other `ThreadState::unsleep`
-    // preconditions satisfied.
-    unsafe {
-        let thread_ptr = ThreadPtr::from_raw(thread).unwrap_unchecked();
-        let token = ChainLockTransaction::mark_active();
-        ThreadState::unsleep(thread_ptr, Status::ok(status), &token);
     }
 }
 

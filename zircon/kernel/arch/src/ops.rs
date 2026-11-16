@@ -281,3 +281,38 @@ pub unsafe fn thread_get_blocked_fp(thread: *const crate::kernel::thread::Thread
     // saved register state valid under `thread`'s lock for `arch_thread_get_blocked_fp`.
     unsafe { super::arch_thread_get_blocked_fp(thread) }
 }
+
+/// Saves the current user thread's non-general-purpose architectural user register state (FPU,
+/// vector, debug registers, etc.) into `thread`'s `arch_thread` (`arch_save_user_state`).
+///
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - `thread` must point to the valid, currently executing user
+///   [`Thread`](crate::kernel::thread::Thread) (`thread == current_get()`,
+///   `is_user_thread(thread)`) with initialized architectural user-state storage, and the caller
+///   must hold `thread`'s lock (`thread.lock()`).
+#[inline(always)]
+pub unsafe fn save_user_state(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: Caller guarantees interrupts are disabled and `thread` is the valid, currently
+    // executing user `Thread` with initialized architectural user-state storage and its lock held.
+    unsafe { super::arch_save_user_state(thread.cast()) }
+}
+
+/// Restores the current user thread's non-general-purpose architectural user register state (FPU,
+/// vector, debug registers, etc.) from `thread`'s `arch_thread` (`arch_restore_user_state`).
+///
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - `thread` must point to the valid, currently executing user
+///   [`Thread`](crate::kernel::thread::Thread) (`thread == current_get()`,
+///   `is_user_thread(thread)`) with initialized architectural user-state storage whose user
+///   register state was previously saved by [`save_user_state`], and the caller must hold
+///   `thread`'s lock (`thread.lock()`).
+#[inline(always)]
+pub unsafe fn restore_user_state(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: Caller guarantees interrupts are disabled and `thread` is the valid, currently
+    // executing user `Thread` with previously saved user register state and its lock held.
+    unsafe { super::arch_restore_user_state(thread.cast()) }
+}

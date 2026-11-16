@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::exceptions::{self, ArchExceptionContext};
-use super::{Iframe, SyscallRegs};
-use crate::kernel::thread::Thread;
+use super::{Iframe, SyscallRegs, exceptions};
 use zx_status::Status;
 
 /// Dispatches an exception raised by a syscall using `thread::signal_policy_exception`
@@ -30,46 +28,6 @@ pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
     unsafe {
         exceptions::dispatch_user_policy_exception(policy_exception_code, policy_exception_data)
     }
-}
-
-/// Records registers in `context` as available to `zx_thread_read_state` / `zx_thread_write_state`
-/// prior to `thread` stopping in an exception (`arch_install_exception_context`).
-///
-/// Returns `true` if register state was installed on `thread` (requiring a paired call to
-/// [`arch_remove_exception_context`] before `thread` resumes execution), or `false` if no
-/// registers were recorded.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `thread` points to a valid, live (not freed) [`Thread`] with exclusive access to its
-///   `arch.general_regs_source` and `arch.suspended_general_regs` fields.
-/// - If `context.frame` is non-null, it points to a valid, writable [`Iframe`] that outlives the
-///   installed exception context until [`arch_remove_exception_context`] is called on `thread`.
-// SAFETY: The symbol name is unique and matches the C FFI declaration in `<arch/exception.h>`.
-#[must_use]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_install_exception_context(
-    thread: *mut Thread,
-    context: &ArchExceptionContext,
-) -> bool {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::install_exception_context` verbatim.
-    unsafe { exceptions::install_exception_context(thread, context) }
-}
-
-/// Undoes a previous call to [`arch_install_exception_context`] (`arch_remove_exception_context`).
-///
-/// # Safety
-///
-/// The caller must ensure that `thread` points to a valid, live (not freed) [`Thread`] with
-/// exclusive access to its `arch.general_regs_source` and `arch.suspended_general_regs` fields.
-// SAFETY: The symbol name is unique and matches the C FFI declaration in `<arch/exception.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_remove_exception_context(thread: *mut Thread) {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::remove_exception_context` verbatim.
-    unsafe { exceptions::remove_exception_context(thread) };
 }
 
 /// Wrapper for assembly caller (`x86_syscall_process_pending_signals`).

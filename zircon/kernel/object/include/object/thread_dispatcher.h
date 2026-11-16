@@ -69,8 +69,6 @@ zx_status_t rust_thread_dispatcher_get_name(const ThreadDispatcher* thread,
 void rust_thread_dispatcher_kill(const ThreadDispatcher* thread);
 zx_status_t rust_thread_dispatcher_suspend(const ThreadDispatcher* thread);
 void rust_thread_dispatcher_resume(const ThreadDispatcher* thread);
-void rust_thread_dispatcher_suspending(const ThreadDispatcher* thread);
-void rust_thread_dispatcher_resuming(const ThreadDispatcher* thread);
 bool rust_thread_dispatcher_handle_single_shot_exception(
     ThreadDispatcher* thread, Exceptionate* exceptionate, zx_excp_type_t exception_type,
     const arch_exception_context_t* arch_context);
@@ -206,11 +204,6 @@ class ThreadDispatcher final : public Dispatcher {
   // This is called from Thread as it is exiting, just before it stops for good.
   // It is an error to call this on anything other than the current thread.
   void ExitingCurrent() { rust_thread_dispatcher_exiting_current(this); }
-
-  // callback from kernel when thread is suspending
-  void Suspending() { rust_thread_dispatcher_suspending(this); }
-  // callback from kernel when thread is resuming
-  void Resuming() { rust_thread_dispatcher_resuming(this); }
 
   class CoreThreadObservation {
    public:

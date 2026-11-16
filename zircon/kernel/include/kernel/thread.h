@@ -28,7 +28,6 @@
 #include <zircon/types.h>
 
 #include <arch/arch_thread.h>
-#include <arch/exception.h>
 #include <arch/ops.h>
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
@@ -610,10 +609,9 @@ zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
 // thread locks held and interrupts disabled (it releases both locks) and never returns.
 void rust_thread_trampoline() __NO_RETURN;
 
-// Rust implementations of the Thread lifecycle methods. The C++ methods of the same name below
-// (CreateEtc, Resume, Detach, DetachAndResume, Join, Forget, EraseFromListsLocked and FreeDpc) are
-// thin forwarders to these. rust_thread_create_etc returns null on failure, and rust_thread_join
-// stores the return code through |out_retcode| (if non-null) on success.
+// Rust implementations of Thread and Thread::Current methods. The C++ methods of the same name
+// below are thin forwarders to these. rust_thread_create_etc returns null on failure, and
+// rust_thread_join stores the return code through |out_retcode| (if non-null) on success.
 Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
                                thread_start_routine entry, void* arg,
                                const SchedulerState::BaseProfile& profile,
@@ -658,6 +656,9 @@ void rust_thread_call_migrate_fn_locked(Thread* thread, ThreadMigrateStage stage
 void rust_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
 void rust_thread_set_context_switch_fn(Thread* thread, void (*func)(void* ctx), void* ctx);
 void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
+bool rust_thread_save_user_state_locked(Thread* thread);
+void rust_thread_restore_user_state_locked(Thread* thread);
+void rust_thread_current_do_suspend();
 
 }  // extern "C"
 
@@ -748,9 +749,7 @@ struct Thread : public ChainLockable {
 
   // Called to mark a thread as schedulable.
   void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
-  zx_status_t Suspend() { return SuspendOrKillInternal(SuspendOrKillOp::Suspend); }
   void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
-  zx_status_t RestrictedKick();
   // Marks a thread as detached, in this state its memory will be released once
   // execution is done.
   zx_status_t Detach() TA_EXCL(chainlock_transaction_token) { return rust_thread_detach(this); }
@@ -761,8 +760,6 @@ struct Thread : public ChainLockable {
   zx_status_t Join(int* retcode, zx_instant_mono_t deadline) TA_EXCL(chainlock_transaction_token) {
     return rust_thread_join(this, retcode, deadline);
   }
-  // Deliver a kill signal to a thread.
-  void Kill() { SuspendOrKillInternal(SuspendOrKillOp::Kill); }
 
   // Checks whether the kill or suspend signal has been raised. If kill has been
   // raised, then `ZX_ERR_INTERNAL_INTR_KILLED` will be returned. If suspend has
@@ -907,7 +904,6 @@ struct Thread : public ChainLockable {
     static void Yield() { rust_thread_current_yield(); }
     static void Preempt() { rust_thread_current_preempt(); }
     static void Exit(int retcode) __NO_RETURN;
-    static void Kill();
     static void BecomeIdle() __NO_RETURN;
 
     // Wait until the deadline has occurred (non-interruptible).
@@ -920,17 +916,10 @@ struct Thread : public ChainLockable {
     }
 
     // Transition the current thread to the THREAD_SUSPENDED state.
-    static void DoSuspend();
+    static void DoSuspend() { rust_thread_current_do_suspend(); }
 
     // Write the current thread's stack to the assigned sampler buffers
     static void DoSampleStack(GeneralRegsSource source, void* gregs);
-
-    // |policy_exception_code| should be a ZX_EXCP_POLICY_CODE_* value.
-    static void SignalPolicyException(uint32_t policy_exception_code,
-                                      uint32_t policy_exception_data);
-
-    // Raise a thread signal that when processed, will kill the calling thread.
-    static void SignalPolicyKill();
 
     // Process any pending thread signals.
     //
@@ -959,11 +948,6 @@ struct Thread : public ChainLockable {
     static cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) {
       return Thread::Current::Get()->SetCpuAffinity(affinity);
     }
-
-    // If a restricted kick is pending on this thread, clear it and return true.
-    // Otherwise return false.
-    // Must be called with interrupts disabled.
-    [[nodiscard]] static bool CheckForRestrictedKick();
 
     static RestrictedState* restricted_state() {
       return Thread::Current::Get()->restricted_state();
@@ -1043,7 +1027,6 @@ struct Thread : public ChainLockable {
     scheduler_state_.set_state(THREAD_BLOCKED_READ_LOCK);
   }
   void set_death() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_DEATH); }
-  void set_suspended() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_SUSPENDED); }
 
   // Accessors for specific flags_ bits.
   bool detached() const { return rust_thread_detached(this); }
@@ -1195,10 +1178,6 @@ struct Thread : public ChainLockable {
   // OwnedWaitQueues manipulate wait queue state.
   friend class OwnedWaitQueue;
 
-  // ScopedThreadExceptionContext is the only public way to call
-  // SaveUserStateLocked and RestoreUserStateLocked.
-  friend class ScopedThreadExceptionContext;
-
   // Packs a C++ callable (or nullptr) into a `(func, ctx)` pair for the Rust
   // `zr::SendInlineFnMut` FFI setter shims.
   template <typename... Args>
@@ -1228,38 +1207,20 @@ struct Thread : public ChainLockable {
       };
     }
   };
-
-  // Type used to select which operation (suspend or kill) we want during a call
-  // to SuspendOrKillInternal.
-  enum class SuspendOrKillOp { Suspend, Kill };
-
   // Dpc callback used for cleaning up a detached Thread's resources.
   static void FreeDpc(Dpc* dpc) { rust_thread_free_dpc(*dpc); }
 
   // Save the arch-specific user state.
   //
   // Returns true when the user state will later need to be restored.
-  [[nodiscard]] bool SaveUserStateLocked() TA_REQ(get_lock());
+  [[nodiscard]] bool SaveUserStateLocked() TA_REQ(get_lock()) {
+    return rust_thread_save_user_state_locked(this);
+  }
 
   // Restore the arch-specific user state.
-  void RestoreUserStateLocked() TA_REQ(get_lock());
+  void RestoreUserStateLocked() TA_REQ(get_lock()) { rust_thread_restore_user_state_locked(this); }
 
-  // Common implementation of Suspend and Kill.
-  zx_status_t SuspendOrKillInternal(SuspendOrKillOp op) TA_EXCL(chainlock_transaction_token);
-
-  // Returns true if it decides to kill the thread, which must be the
-  // current thread. The thread_lock must be held when calling this
-  // function.
-  //
-  // TODO: move this to CurrentThread, once that becomes a subclass of
-  // Thread.
-  bool CheckKillSignal() TA_REQ(get_lock());
-
-  // These should only be accessed from the current thread. The kick-pending flag stays
-  // C++-owned, so both accessors work on |flags_| directly.
-  bool restricted_kick_pending() const {
-    return (flags_.load(ktl::memory_order_relaxed) & THREAD_FLAG_RESTRICTED_KICK_PENDING) != 0;
-  }
+  // This should only be accessed from the current thread.
   void set_restricted_kick_pending(bool value) {
     if (value) {
       flags_.fetch_or(THREAD_FLAG_RESTRICTED_KICK_PENDING, ktl::memory_order_relaxed);
@@ -1427,45 +1388,6 @@ extern "C" void thread_secondary_cpu_entry() __NO_RETURN;
 
 // Call the arch-specific signal handler.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);
-
-// RAII helper that installs/removes an exception context and saves/restores user register state.
-// The class operates on the current thread.
-//
-// When a thread takes an exception, this class is used to make user register state available to
-// debuggers and exception handlers.
-//
-// Example Usage:
-//
-// {
-//   ScopedThreadExceptionContext context(...);
-//   HandleException();
-// }
-//
-// Note, ScopedThreadExceptionContext keeps track of whether the state has already been saved so
-// it's safe to nest them:
-//
-// void Foo() {
-//   ScopedThreadExceptionContext context(...);
-//   Bar();
-// }
-//
-// void Bar() {
-//   ScopedThreadExceptionContext context(...);
-//   Baz();
-// }
-//
-class ScopedThreadExceptionContext {
- public:
-  explicit ScopedThreadExceptionContext(const arch_exception_context_t* context);
-  ~ScopedThreadExceptionContext();
-  DISALLOW_COPY_ASSIGN_AND_MOVE(ScopedThreadExceptionContext);
-
- private:
-  Thread* thread_;
-  const arch_exception_context_t* context_;
-  bool need_to_remove_;
-  bool need_to_restore_;
-};
 
 // RAII helper to enforce that a block of code does not allocate memory.
 //

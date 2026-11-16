@@ -173,7 +173,9 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
     rs.set_vector_ptr(vector_table_ptr);
     rs.set_context(context);
 
-    if crate::kernel::thread::current_check_for_restricted_kick() {
+    // SAFETY: `ConstructFirstThread` has completed on the calling CPU and interrupts were disabled
+    // above.
+    if unsafe { crate::kernel::thread::current_check_for_restricted_kick() } {
         ktrace_rs::duration_end!("kernel:syscall", "restricted_enter");
         crate::arch_rs::enter_full(
             rs.arch_normal_state(),

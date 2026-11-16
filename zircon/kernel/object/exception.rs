@@ -265,6 +265,7 @@ unsafe fn exception_handler_worker(
 
         // ZX_ERR_STOP means the handler wants to kill the thread.
         if result == Err(Status::STOP) {
+            core::hint::cold_path();
             processed = true;
             debug_assert!(thread.is_current());
             ThreadDispatcher::kill_current();
@@ -392,7 +393,7 @@ pub unsafe fn dispatch_user_exception(
     // `with_exception_context` saves user state and releases the thread lock before invoking
     // `exception_handler_worker`.
     let (result, processed) = unsafe {
-        with_exception_context(core::ptr::from_ref(arch_context), || {
+        with_exception_context(arch_context, || {
             exception_handler_worker(exception_type, arch_context, &thread)
         })
     };

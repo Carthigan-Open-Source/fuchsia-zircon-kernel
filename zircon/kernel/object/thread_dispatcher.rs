@@ -808,7 +808,9 @@ impl ThreadDispatcher {
     /// Marks the current thread for termination. The thread will actually terminate when the
     /// kernel stack unwinds.
     pub fn kill_current() {
-        crate::kernel::thread::current_kill();
+        // SAFETY: Called on a running non-idle user thread after `ConstructFirstThread`, with
+        // neither its thread lock nor an active `ChainLockTransaction` held.
+        unsafe { crate::kernel::thread::current_kill() };
     }
 
     /// Kills this thread.
@@ -1728,7 +1730,7 @@ impl ThreadDispatcher {
         // non-null `arch_context.frame`) is valid without conflicting references, and no
         // dispatcher lock, thread lock, spinlock, or active `ChainLockTransaction` is held.
         unsafe {
-            with_exception_context(core::ptr::from_ref(arch_context), || {
+            with_exception_context(arch_context, || {
                 let _cleanup = zr::defer(|| exception.clear());
                 let (_result, sent) = self.handle_exception(exceptionate, &exception);
                 sent
