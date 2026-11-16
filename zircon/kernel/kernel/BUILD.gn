@@ -506,6 +506,7 @@ kernel_rust_mod("kernel-rs") {
     "koid.rs",
     "lazy_owned_wait_queue.rs",
     "lock_trace.rs",
+    "loop_limiter.rs",
     "mod.rs",
     "mp.rs",
     "mutex.rs",
