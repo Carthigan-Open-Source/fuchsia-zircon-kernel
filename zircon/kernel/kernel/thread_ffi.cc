@@ -176,11 +176,6 @@ FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource sour
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_dump_during_panic(bool full) {
-  Thread::Current::DumpDuringPanic(full);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE bool cpp_thread_current_check_for_restricted_kick() {
   return Thread::Current::CheckForRestrictedKick();
 }
@@ -258,51 +253,8 @@ FFI_ALWAYS_INLINE void cpp_stall_accumulator_apply_context_switch(
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt) {
-  thread->GetBacktrace(*out_bt);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace(Backtrace* out_bt) {
-  Thread::Current::GetBacktrace(*out_bt);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace* out_bt) {
-  Thread::Current::GetBacktrace(fp, *out_bt);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full) { thread->Dump(full); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock() TA_NO_THREAD_SAFETY_ANALYSIS {
   return &Thread::get_list_lock();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_id_to_thread_slow(zx_koid_t tid) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return thread_id_to_thread_slow(tid);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump_tid(zx_koid_t tid, bool full) { Thread::DumpTid(tid, full); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump_tid_during_panic(zx_koid_t tid,
-                                                        bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
-  Thread::DumpTidDuringPanic(tid, full);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump_all(const char* match_owner, bool full) {
-  Thread::DumpAll(match_owner, full);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump_all_during_panic(const char* match_owner,
-                                                        bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
-  Thread::DumpAllDuringPanic(match_owner, full);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

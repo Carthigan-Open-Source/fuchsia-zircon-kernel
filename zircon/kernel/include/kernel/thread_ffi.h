@@ -48,11 +48,6 @@ FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock();
 // The global thread list (Thread::List), which stays a C++ object, for the Rust lifecycle methods.
 // It is guarded by Thread::get_list_lock().
 FFI_ALWAYS_INLINE void* cpp_thread_get_thread_list();
-FFI_ALWAYS_INLINE Thread* cpp_thread_id_to_thread_slow(zx_koid_t tid);
-FFI_ALWAYS_INLINE void cpp_thread_dump_tid(zx_koid_t tid, bool full);
-FFI_ALWAYS_INLINE void cpp_thread_dump_tid_during_panic(zx_koid_t tid, bool full);
-FFI_ALWAYS_INLINE void cpp_thread_dump_all(const char* match_owner, bool full);
-FFI_ALWAYS_INLINE void cpp_thread_dump_all_during_panic(const char* match_owner, bool full);
 FFI_ALWAYS_INLINE zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
 void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id);
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
@@ -60,10 +55,6 @@ FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
 FFI_ALWAYS_INLINE zx_status_t cpp_thread_restricted_kick(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) __NO_RETURN;
 FFI_ALWAYS_INLINE void cpp_thread_current_kill();
-FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace(Backtrace* out_bt);
-FFI_ALWAYS_INLINE void cpp_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace* out_bt);
-FFI_ALWAYS_INLINE void cpp_thread_get_backtrace(Thread* thread, Backtrace* out_bt);
-FFI_ALWAYS_INLINE void cpp_thread_dump(const Thread* thread, bool full);
 FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() __NO_RETURN;
 FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num);
 void rust_thread_invoke_migrate_fn(void* ctx, Thread* thread, Thread::MigrateStage stage);
@@ -85,7 +76,6 @@ FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage,
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
 void cpp_thread_secondary_cpu_init_early(Thread* thread);
-FFI_ALWAYS_INLINE void cpp_thread_current_dump_during_panic(bool full);
 FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource source, void* gregs);
 
 // Signals a policy-kill of the current thread; used by ProcessDispatcher::enforce_basic_policy.

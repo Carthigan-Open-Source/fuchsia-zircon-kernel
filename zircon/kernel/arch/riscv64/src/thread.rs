@@ -124,6 +124,17 @@ pub unsafe fn thread_arch(thread: *mut core::ffi::c_void) -> *mut ArchThread {
     unsafe { crate::kernel::thread::get_arch(thread.cast()).cast() }
 }
 
+/// [`thread_arch`] for a `*const Thread`, whose arch state is only read.
+///
+/// # Safety
+///
+/// Caller guarantees `thread` points to a C++ `Thread`; the result is only an offset of `thread`.
+#[inline(always)]
+unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
+    // SAFETY: As for `thread_arch`, which only offsets the pointer; nothing is written through it.
+    unsafe { crate::kernel::thread::get_arch(thread.cast_mut()).cast::<ArchThread>().cast_const() }
+}
+
 /// Returns the architectural state of the thread whose lock `guard` holds.
 ///
 /// # Safety
@@ -449,15 +460,18 @@ pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thre
 }
 
 /// Dump architecture thread info to console.
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dump_thread(thread: *const core::ffi::c_void) {
+///
+/// `thread` must point to a valid, live, initialized [`Thread`]. The caller must either hold
+/// `thread`'s lock or be in a kernel panic, where the reads are best effort and may observe
+/// concurrent updates.
+pub unsafe fn arch_dump_thread(thread: *const Thread) {
     debug_assert!(!thread.is_null());
-    // SAFETY: Reads thread running status and arch sp.
+    // SAFETY: Caller guarantees `thread` is valid and either holds its lock or is in a panic.
     unsafe {
-        if !crate::kernel::thread::is_running(thread.cast()) {
-            let arch = thread_arch(thread as *mut _);
+        if !crate::kernel::thread::is_running(thread) {
+            let arch = thread_arch_const(thread);
             dprintf!(INFO, "\tarch: ");
             dprintf!(INFO, "sp {:#x}\n", (*arch).__bindgen_anon_1.sp);
         }
@@ -465,24 +479,26 @@ pub unsafe extern "C" fn arch_dump_thread(thread: *const core::ffi::c_void) {
 }
 
 /// Get the blocked frame pointer of a thread.
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_thread_get_blocked_fp(thread: *mut core::ffi::c_void) -> usize {
+///
+/// `thread` must point to a valid, live, blocked [`Thread`] whose lock the caller holds and whose
+/// saved `sp` points to a valid `Riscv64ContextSwitchFrame`.
+pub unsafe fn arch_thread_get_blocked_fp(thread: *const Thread) -> usize {
     debug_assert!(!thread.is_null());
     if !crate::arch_rs::with_frame_pointers() {
         return 0;
     }
-    // SAFETY: Reads thread frame pointer when frame pointers are enabled.
+    // SAFETY: Caller guarantees `thread` is a valid blocked thread with its lock held.
     unsafe {
-        let arch = thread_arch(thread);
+        let arch = thread_arch_const(thread);
         let sp = (*arch).__bindgen_anon_1.sp;
         debug_assert!(sp != 0);
         if sp == 0 {
             return 0;
         }
-        let frame = &*(sp as *const Riscv64ContextSwitchFrame);
-        frame.s0 as usize
+        let frame = core::ptr::with_exposed_provenance::<Riscv64ContextSwitchFrame>(sp);
+        (*frame).s0 as usize
     }
 }
 

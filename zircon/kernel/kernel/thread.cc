@@ -10,15 +10,11 @@
  * @brief  Kernel threading
  *
  * This file is the core kernel threading interface.
- *
- * @defgroup thread Threads
- * @{
  */
 #include "kernel/thread.h"
 
 #include <assert.h>
 #include <debug.h>
-#include <inttypes.h>
 #include <lib/arch/intrin.h>
 #include <lib/counters.h>
 #include <lib/fit/defer.h>
@@ -31,10 +27,8 @@
 #include <platform.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
-#include <zircon/time.h>
 #include <zircon/types.h>
 
 #include <arch/debugger.h>
@@ -58,10 +52,8 @@
 #include <ktl/atomic.h>
 #include <lk/main.h>
 #include <lockdep/lockdep.h>
-#include <object/job_dispatcher.h>
 #include <object/process_dispatcher.h>
 #include <object/thread_dispatcher.h>
-#include <pretty/hexdump.h>
 #include <vm/kstack.h>
 #include <vm/vm.h>
 #include <vm/vm_address_region.h>
@@ -1327,278 +1319,4 @@ void Thread::CheckRestartableSequence(GeneralRegsSource source, void* gregs) {
     // instruction pointer. Perhaps raise a policy exception?
     kcounter_add(rseq_bad_ip, 1);
   }
-}
-
-/**
- * @brief Return the name of the "owner" of the thread.
- *
- * Returns "kernel" if there is no owner.
- */
-
-void Thread::OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const {
-  if (const ThreadDispatcher* ut = user_thread(); ut != nullptr) {
-    [[maybe_unused]] zx_status_t status = ut->process()->get_name(out_name);
-    DEBUG_ASSERT(status == ZX_OK);
-    return;
-  }
-  memcpy(out_name, "kernel", 7);
-}
-
-static const char* thread_state_to_str(enum thread_state state) {
-  switch (state) {
-    case THREAD_INITIAL:
-      return "init";
-    case THREAD_SUSPENDED:
-      return "susp";
-    case THREAD_READY:
-      return "rdy";
-    case THREAD_RUNNING:
-      return "run";
-    case THREAD_BLOCKED:
-    case THREAD_BLOCKED_READ_LOCK:
-      return "blok";
-    case THREAD_SLEEPING:
-      return "slep";
-    case THREAD_DEATH:
-      return "deth";
-    default:
-      return "unkn";
-  }
-}
-
-/**
- * @brief  Dump debugging info about the specified thread.
- */
-void ThreadDumper::DumpLocked(const Thread* t, const char* match_owner, bool full_dump) {
-  if (!t->canary().Valid()) {
-    dprintf(INFO, "dump_thread WARNING: thread at %p has bad magic\n", t);
-  }
-
-  char oname[ZX_MAX_NAME_LEN];
-  t->OwnerName(oname);
-  if (match_owner && strcmp(oname, match_owner) != 0) {
-    return;
-  }
-
-  zx_duration_mono_t runtime = t->scheduler_state().runtime_ns();
-  if (t->state() == THREAD_RUNNING) {
-    zx_duration_mono_t recent =
-        zx_time_sub_time(current_mono_time(), t->scheduler_state().last_started_running());
-    runtime = zx_duration_add_duration(runtime, recent);
-  }
-
-  char profile_str[64]{0};
-  if (const SchedulerState::EffectiveProfile& ep = t->scheduler_state().effective_profile();
-      ep.IsFair()) {
-    snprintf(profile_str, sizeof(profile_str), "Fair (w %ld)", ep.weight().raw_value());
-  } else {
-    DEBUG_ASSERT(ep.IsDeadline());
-    snprintf(profile_str, sizeof(profile_str), "Deadline (c,d = %ld,%ld)",
-             ep.deadline().capacity_ns.raw_value(), ep.deadline().deadline_ns.raw_value());
-  }
-
-  if (full_dump) {
-    dprintf(INFO, "dump_thread: t %p (%s:%s)\n", t, oname, t->name());
-    dprintf(INFO,
-            "\tstate %s, curr/last cpu %d/%d, hard_affinity %#x, soft_cpu_affinity %#x, "
-            "%s, remaining time slice %" PRIi64 "\n",
-            thread_state_to_str(t->state()), (int)t->scheduler_state().curr_cpu(),
-            (int)t->scheduler_state().last_cpu(), t->scheduler_state().hard_affinity(),
-            t->scheduler_state().soft_affinity(), profile_str,
-            t->scheduler_state().remaining_time_slice_ns().raw_value());
-    dprintf(INFO, "\truntime_ns %" PRIi64 ", runtime_s %" PRIi64 "\n", runtime,
-            runtime / 1000000000);
-    t->stack().DumpInfo(INFO);
-    const unsigned int flags = t->flags_.load(ktl::memory_order_relaxed);
-    dprintf(INFO, "\tentry %p, arg %p, flags 0x%x %s%s%s%s\n", t->task_state_.entry_,
-            t->task_state_.arg_, flags, (flags & THREAD_FLAG_DETACHED) ? "Dt" : "",
-            (flags & THREAD_FLAG_FREE_STRUCT) ? "Ft" : "", (flags & THREAD_FLAG_IDLE) ? "Id" : "",
-            (flags & THREAD_FLAG_VCPU) ? "Vc" : "");
-
-    dprintf(INFO, "\twait queue %p, blocked_status %d, interruptible %s, wait queues owned %s\n",
-            t->wait_queue_state().blocking_wait_queue_, t->wait_queue_state().blocked_status_,
-            t->wait_queue_state().interruptible_ == Interruptible::Yes ? "yes" : "no",
-            t->owned_wait_queues_.is_empty() ? "no" : "yes");
-
-    dprintf(INFO, "\taspace %p\n", t->GetAspaceRefLocked().get());
-    dprintf(INFO, "\tuser_thread %p, pid %" PRIu64 ", tid %" PRIu64 "\n", t->user_thread(),
-            t->pid(), t->tid());
-    arch_dump_thread(t);
-  } else {
-    printf("thr %p st %4s owq %d %s pid %" PRIu64 " tid %" PRIu64 " run_ns %" PRIi64 " (%s:%s)\n",
-           t, thread_state_to_str(t->state()), !t->owned_wait_queues_.is_empty(), profile_str,
-           t->pid(), t->tid(), runtime, oname, t->name());
-  }
-}
-
-void Thread::Dump(bool full) const {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::Dump")};
-  ThreadDumper::DumpLocked(this, nullptr, full);
-}
-
-/**
- * @brief  Dump debugging info about all threads
- */
-void Thread::DumpAllLocked(const char* match_owner, bool full) {
-  for (const Thread& t : thread_list.Get()) {
-    if (!t.canary().Valid()) {
-      dprintf(INFO, "bad magic on thread struct %p, aborting.\n", &t);
-      hexdump(&t, sizeof(Thread));
-      break;
-    }
-
-    {
-      SingleChainLockGuard guard{IrqSaveOption, t.get_lock(), CLT_TAG("Thread::DumpAllLocked")};
-      ThreadDumper::DumpLocked(&t, match_owner, full);
-    }
-  }
-}
-
-void Thread::DumpAll(const char* match_owner, bool full) {
-  Guard<SpinLock, IrqSave> list_guard{&list_lock_};
-  DumpAllLocked(match_owner, full);
-}
-
-void Thread::DumpTid(zx_koid_t tid, bool full) {
-  Guard<SpinLock, IrqSave> list_guard{&list_lock_};
-  DumpTidLocked(tid, full);
-}
-
-void Thread::DumpTidLocked(zx_koid_t tid, bool full) {
-  for (const Thread& t : thread_list.Get()) {
-    if (t.tid() != tid) {
-      continue;
-    }
-
-    if (!t.canary().Valid()) {
-      dprintf(INFO, "bad magic on thread struct %p, aborting.\n", &t);
-      hexdump(&t, sizeof(Thread));
-      break;
-    }
-
-    // TODO(johngro): Is it ok to stop searching now?  In theory, no two threads
-    // should share a TID.
-    t.Dump(full);
-    break;
-  }
-}
-
-Thread* thread_id_to_thread_slow(zx_koid_t tid) {
-  for (Thread& t : thread_list.Get()) {
-    if (t.tid() == tid) {
-      return &t;
-    }
-  }
-
-  return nullptr;
-}
-
-/** @} */
-
-// Used by ktrace at the start of a trace to ensure that all
-// the running threads, processes, and their names are known
-void ktrace_report_live_threads() {
-  Guard<SpinLock, IrqSave> guard{&Thread::get_list_lock()};
-  for (Thread& t : thread_list.Get()) {
-    t.canary().Assert();
-    const ThreadDispatcher* ut = t.user_thread();
-    const zx_koid_t job_koid = ut ? ut->process()->job()->get_koid() : 0u;
-    KTRACE_KERNEL_OBJECT_ALWAYS(t.tid(), ZX_OBJ_TYPE_THREAD, t.name(),
-                                ("process", ktrace::Koid(t.pid())),
-                                ("job", ktrace::Koid(job_koid)));
-  }
-}
-
-namespace {
-
-// TODO(maniscalco): Consider moving this method to the KernelStack class.
-// That's probably a better home for it.
-zx_status_t ReadStack(Thread* thread, vaddr_t ptr, vaddr_t* out, size_t sz) {
-  if (!is_kernel_address(ptr) || (ptr < thread->stack().base()) || (sz > thread->stack().top()) ||
-      (ptr > (thread->stack().top() - sz))) {
-    return ZX_ERR_NOT_FOUND;
-  }
-  memcpy(out, reinterpret_cast<const void*>(ptr), sz);
-  return ZX_OK;
-}
-
-void GetBacktraceCommon(Thread* thread, vaddr_t fp, Backtrace& out_bt) {
-  // Be sure that all paths out of this function leave with |out_bt| either
-  // properly filled in or empty.
-  out_bt.reset();
-
-  // Without frame pointers, dont even try.  The compiler should optimize out
-  // the body of all the callers if it's not present.
-  if (!WITH_FRAME_POINTERS) {
-    return;
-  }
-
-  // Perhaps we don't yet have a thread context?
-  if (thread == nullptr) {
-    return;
-  }
-
-  if (fp == 0) {
-    return;
-  }
-
-  vaddr_t pc;
-  size_t n = 0;
-  for (; n < Backtrace::kMaxSize; n++) {
-    vaddr_t actual_fp = fp;
-
-    // RISC-V has a nonstandard frame pointer which points to the CFA instead of
-    // the previous frame pointer. Since the frame pointer and return address are
-    // always just below the CFA, subtract 16 bytes to get to the actual frame pointer.
-#if __riscv
-    actual_fp -= 16;
-#endif
-
-    if (ReadStack(thread, actual_fp + 8, &pc, sizeof(vaddr_t))) {
-      break;
-    }
-    out_bt.push_back(pc);
-    if (ReadStack(thread, actual_fp, &fp, sizeof(vaddr_t))) {
-      break;
-    }
-  }
-}
-
-}  // namespace
-
-void Thread::Current::GetBacktrace(Backtrace& out_bt) {
-  auto fp = reinterpret_cast<vaddr_t>(__GET_FRAME(0));
-  GetBacktraceCommon(Thread::Current::Get(), fp, out_bt);
-
-  // (https://fxbug.dev/42179766): Force the function to not tail call GetBacktraceCommon.
-  // This will make sure the frame pointer we grabbed at the top
-  // of the function is still valid across the call.
-  __asm__ volatile("");
-}
-
-void Thread::Current::GetBacktrace(vaddr_t fp, Backtrace& out_bt) {
-  GetBacktraceCommon(Thread::Current::Get(), fp, out_bt);
-}
-
-void Thread::GetBacktrace(Backtrace& out_bt) {
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::GetBacktrace")};
-
-  // Get the starting point if it's in a usable state.
-  vaddr_t fp = 0;
-  switch (state()) {
-    case THREAD_BLOCKED:
-    case THREAD_BLOCKED_READ_LOCK:
-    case THREAD_SLEEPING:
-    case THREAD_SUSPENDED:
-      // Thread is blocked, so ask the arch code to get us a starting point.
-      fp = arch_thread_get_blocked_fp(this);
-      break;
-    default:
-      // Not in a valid state, can't get a backtrace.  Reset it so the caller
-      // doesn't inadvertently use a previous value.
-      out_bt.reset();
-      return;
-  }
-
-  GetBacktraceCommon(this, fp, out_bt);
 }

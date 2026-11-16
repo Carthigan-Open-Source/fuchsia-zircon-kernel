@@ -23,8 +23,7 @@ use crate::kernel::percpu::{CpuStats, PerCpu};
 use crate::kernel::recurring_callback::StaticRecurringCallback;
 use crate::kernel::scheduler;
 use crate::kernel::thread::{
-    Backtrace, DEFAULT_PRIORITY, Thread, ThreadPtr, create_with_priority, reschedule,
-    thread_id_to_thread_slow,
+    Backtrace, DEFAULT_PRIORITY, Thread, create_with_priority, reschedule, thread_id_to_thread_slow,
 };
 use crate::kernel::types::cpu_num_t;
 use crate::platform_rs::timer::{InstantMono, current_mono_time, zx_sec};
@@ -64,16 +63,14 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
             // Note that the practice of dumping info about a thread by direct kernel
             // address is inherently dangerous.  No validation of the pointer is
             // currently done.
-            ksync::lock!(let _list_lock_guard = Thread::get_list_lock().lock());
-            // SAFETY: `_list_lock_guard` holds `Thread::get_list_lock()`, and diagnostic command
+            ksync::lock!(let list_lock_guard = Thread::get_list_lock().lock());
+            // SAFETY: `list_lock_guard` holds `Thread::get_list_lock()`, and diagnostic command
             // inspects `t` while holding the list lock.
             unsafe {
                 let t = if is_kernel_address(argv[2].arg_uint as usize) {
-                    ThreadPtr::from_raw(ptr::with_exposed_provenance_mut::<Thread>(
-                        argv[2].arg_uint as usize,
-                    ))
+                    ptr::with_exposed_provenance::<Thread>(argv[2].arg_uint as usize).as_ref()
                 } else {
-                    thread_id_to_thread_slow(argv[2].arg_uint as zx_koid_t)
+                    thread_id_to_thread_slow(argv[2].arg_uint as zx_koid_t, list_lock_guard.token())
                 };
                 if let Some(t) = t {
                     let mut bt = Backtrace::default();
@@ -92,9 +89,9 @@ unsafe extern "C" fn cmd_thread(argc: c_int, argv: *const CmdArgs, flags: u32) -
         // calls `dump_tid_during_panic` when `CMD_FLAG_PANIC` is set.
         unsafe {
             if is_kernel_address(argv[2].arg_uint as usize) {
-                if let Some(t) = ThreadPtr::from_raw(ptr::with_exposed_provenance_mut::<Thread>(
-                    argv[2].arg_uint as usize,
-                )) {
+                if let Some(t) =
+                    ptr::with_exposed_provenance::<Thread>(argv[2].arg_uint as usize).as_ref()
+                {
                     t.dump(true);
                 }
             } else if (flags & CMD_FLAG_PANIC) != 0 {

@@ -424,20 +424,18 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
 
 /// Prints `thread`'s saved stack pointer if it is not running.
 ///
-/// `Thread::Dump*DuringPanic` call this without the lock, as the C++ did; that read is best
-/// effort.
-///
 /// # Safety
 ///
-/// `thread` points to a live `Thread` whose lock the caller holds, shared or exclusive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dump_thread(thread: *const c_void) {
-    let t: *const Thread = thread.cast();
-    // SAFETY: The caller guarantees `t` and holds its lock.
-    if unsafe { !is_running(t) } {
+/// `thread` must point to a valid, live, initialized [`Thread`]. The caller must either hold
+/// `thread`'s lock or be in a kernel panic, where the reads are best effort and may observe
+/// concurrent updates.
+pub unsafe fn arch_dump_thread(thread: *const Thread) {
+    // SAFETY: Caller guarantees `thread` is valid and either holds its lock or is in a panic.
+    if unsafe { !is_running(thread) } {
         dprintf!(INFO, "\tarch: ");
-        // SAFETY: As above, so nothing writes `t`'s saved `sp`.
-        dprintf!(INFO, "sp {:#x}\n", unsafe { (*thread_arch_const(t)).__bindgen_anon_1.sp });
+        // SAFETY: As above, so nothing writes `thread`'s saved `sp` (or reads are best effort in a
+        // panic).
+        dprintf!(INFO, "sp {:#x}\n", unsafe { (*thread_arch_const(thread)).__bindgen_anon_1.sp });
     }
 }
 
@@ -448,17 +446,15 @@ pub unsafe extern "C" fn arch_dump_thread(thread: *const c_void) {
 ///
 /// `thread` points to a live `Thread` whose lock the caller holds and which is blocked, so its
 /// `sp` points at the context switch frame its last switch away saved.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_thread_get_blocked_fp(thread: *mut c_void) -> usize {
-    let t: *mut Thread = thread.cast();
+pub unsafe fn arch_thread_get_blocked_fp(thread: *const Thread) -> usize {
     if !crate::arch_rs::with_frame_pointers() {
         return 0;
     }
 
-    // SAFETY: The caller guarantees `t`.
-    let frame = unsafe { arm64_get_context_switch_frame(t) };
-    // SAFETY: The caller guarantees that `t` is blocked, so `frame` is the frame its switch away
-    // saved, and the stack it lives on is not in use.
+    // SAFETY: The caller guarantees `thread`.
+    let frame = unsafe { arm64_get_context_switch_frame(thread) };
+    // SAFETY: The caller guarantees that `thread` is blocked, so `frame` is the frame its switch
+    // away saved, and the stack it lives on is not in use.
     unsafe { (*frame).r29 as usize }
 }
 
@@ -468,9 +464,9 @@ pub unsafe extern "C" fn arch_thread_get_blocked_fp(thread: *mut c_void) -> usiz
 ///
 /// `thread` points to a live `Thread` whose lock the caller holds.
 #[inline(always)]
-unsafe fn arm64_get_context_switch_frame(thread: *mut Thread) -> *mut Arm64ContextSwitchFrame {
+unsafe fn arm64_get_context_switch_frame(thread: *const Thread) -> *const Arm64ContextSwitchFrame {
     // SAFETY: The caller guarantees `thread` and holds its lock, so nothing writes `sp`.
-    with_exposed_provenance_mut(unsafe { (*thread_arch_const(thread)).__bindgen_anon_1.sp })
+    with_exposed_provenance(unsafe { (*thread_arch_const(thread)).__bindgen_anon_1.sp })
 }
 
 /// Saves the calling CPU's user-mode FPU state and thread pointers into `thread`.

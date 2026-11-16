@@ -92,7 +92,6 @@ unsafe extern "C" {
         session_id: *mut c_void,
     );
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
-    fn cpp_thread_current_dump_during_panic(full: bool);
     fn cpp_thread_process_pending_signals(
         source: crate::arch_rs::GeneralRegsSource,
         gregs: *mut c_void,
@@ -104,15 +103,6 @@ unsafe extern "C" {
     );
     fn cpp_thread_current_signal_policy_kill();
     fn cpp_thread_get_list_lock() -> *mut crate::ksync_kernel::KSpinlock<ThreadListLockClass>;
-    fn cpp_thread_id_to_thread_slow(tid: zx_koid_t) -> *mut Thread;
-    fn cpp_thread_get_backtrace(thread: *mut Thread, out_bt: *mut Backtrace);
-    fn cpp_thread_current_get_backtrace(out_bt: *mut Backtrace);
-    fn cpp_thread_current_get_backtrace_with_fp(fp: usize, out_bt: *mut Backtrace);
-    fn cpp_thread_dump(thread: *const Thread, full: bool);
-    fn cpp_thread_dump_tid(tid: zx_koid_t, full: bool);
-    fn cpp_thread_dump_tid_during_panic(tid: zx_koid_t, full: bool);
-    fn cpp_thread_dump_all(match_owner: *const c_char, full: bool);
-    fn cpp_thread_dump_all_during_panic(match_owner: *const c_char, full: bool);
     fn cpp_thread_set_migrate_fn(thread: *mut Thread, ctx: *mut c_void);
     fn cpp_thread_clear_migrate_fn(thread: *mut Thread);
     fn cpp_thread_set_context_switch_fn(thread: *mut Thread, ctx: *mut c_void);
@@ -421,6 +411,16 @@ const ZX_ERR_INTERNAL_INTR_RETRY: Status = Status::INTERRUPTED_RETRY;
 pub struct FxtRef {
     pub pid: u64,
     pub tid: u64,
+}
+
+/// Returns the slice of `buf` preceding the first NUL byte.
+#[inline]
+pub(crate) fn name_buf_as_bytes(buf: &[u8; ZX_MAX_NAME_LEN]) -> &[u8] {
+    let mut len = 0;
+    while len < ZX_MAX_NAME_LEN && buf[len] != 0 {
+        len += 1;
+    }
+    &buf[..len]
 }
 
 /// Snapshot of a thread's name buffer.
@@ -1988,6 +1988,19 @@ impl Thread {
         unsafe { (*canary).assert() };
     }
 
+    /// Checks whether `this`'s canary magic value is valid, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must be aligned and point to readable memory of at least `size_of::<Thread>()` bytes
+    /// (for example, a node linked in the global thread list).
+    #[inline]
+    unsafe fn canary_valid_ptr(this: *const Self) -> bool {
+        // SAFETY: `this` is aligned and points to readable `Thread` storage per the caller, and
+        // `fbl::Canary` is `#[repr(C)]` with a single `u32` `magic` field at offset 0.
+        unsafe { (&raw const (*this).canary).cast::<u32>().read_volatile() == fbl::magic(b"thrd") }
+    }
+
     /// Like [`Self::is_idle`], for a raw pointer, without forming a `&Thread`.
     ///
     /// # Safety
@@ -2228,11 +2241,7 @@ impl Thread {
         let mut res = ThreadName::empty();
         // SAFETY: `this` points to a valid, live `Thread` per the caller.
         unsafe { Self::name_bytes_ptr(this, &mut res.buf) };
-        let mut len = 0;
-        while len < ZX_MAX_NAME_LEN && res.buf[len] != 0 {
-            len += 1;
-        }
-        res.len = len;
+        res.len = name_buf_as_bytes(&res.buf).len();
         res
     }
 
@@ -2311,13 +2320,16 @@ impl Thread {
     /// while the returned reference is live.
     #[inline(always)]
     unsafe fn stack<'a>(this: *const Self) -> &'a KernelStack {
+        debug_assert!(!this.is_null() && this.is_aligned());
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `stack` field place without forming a reference to the whole `Thread`.
         let stack = unsafe { &raw const (*this).stack };
-        // SAFETY: `stack` holds the thread's `KernelStack`. C++ constructed it in place, and its
-        // size and alignment are asserted after the struct definition. The caller ensures it is
-        // not mutated while the reference is live.
-        unsafe { &*(*stack).get().cast::<KernelStack>() }
+        // SAFETY: `KCell` is `#[repr(transparent)]` over `UnsafeCell<KernelStackStorage>`, and
+        // `stack` holds the thread's `KernelStack` constructed in place by C++ (with size and
+        // alignment asserted after the struct definition). Casting `stack` directly avoids forming
+        // an intermediate `&KCell`. The caller ensures it is not mutated while the reference is
+        // live.
+        unsafe { &*stack.cast::<KernelStack>() }
     }
 
     /// Allocates a default-constructed, unscheduled test-only [`Thread`] on the heap, returning
@@ -2365,47 +2377,218 @@ impl Thread {
         unsafe { &*cpp_thread_get_list_lock() }
     }
 
-    /// Finds a thread whose `tid()` matches `tid` and dumps it (`Thread::DumpTid`).
-    #[inline]
-    pub fn dump_tid(tid: zx_koid_t, full: bool) {
-        // SAFETY: Safe FFI call into `Thread::DumpTid`.
-        unsafe { cpp_thread_dump_tid(tid, full) };
+    /// Dump the information of a single thread (`Thread::Dump`).
+    ///
+    /// If `full` is true then a multi-line verbose dump of much information is performed, otherwise
+    /// a single short summary line is dumped.
+    pub fn dump(&self, full: bool) {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            _guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Dump")
+        );
+        // SAFETY: `self` is a valid `Thread` with its lock held by `_guard`.
+        unsafe { dump_thread_raw(core::ptr::from_ref(self), None, full) };
     }
 
-    /// Dumps the thread with `tid` without acquiring locks during a panic
-    /// (`Thread::DumpTidDuringPanic`).
+    /// Dump the information of a single thread without acquiring its lock during a panic
+    /// (`Thread::DumpDuringPanic`).
     ///
     /// # Safety
     ///
-    /// Because this method bypasses `Thread::list_lock_` and per-thread locks, it must only be
-    /// called during a kernel panic when normal locking is unsafe or unavailable.
+    /// `this` must point to a valid, live, initialized [`Thread`] whose `user_thread`, if non-null,
+    /// points to a live `ThreadDispatcher`, and this function must only be called during a kernel
+    /// panic, where normal locking is unsafe or unavailable and reads are best effort.
     #[inline]
-    pub unsafe fn dump_tid_during_panic(tid: zx_koid_t, full: bool) {
-        // SAFETY: Caller guarantees the system is in a panic context.
-        unsafe { cpp_thread_dump_tid_during_panic(tid, full) };
+    pub unsafe fn dump_during_panic(this: *const Self, full: bool) {
+        // SAFETY: Caller guarantees `this` is a valid, live, initialized `Thread` (with live
+        // `user_thread` if non-null) and we are in a kernel panic.
+        unsafe { dump_thread_raw(this, None, full) };
     }
 
-    /// Dumps all threads matching `match_owner` (or all threads if `None`) (`Thread::DumpAll`).
-    #[inline]
+    /// Dump debugging info about all threads (`Thread::DumpAllLocked`).
+    fn dump_all_locked(
+        match_owner: Option<&CStr>,
+        full: bool,
+        _list_token: &LockToken<'_, ThreadListLockClass>,
+    ) {
+        let visitor = |t: *const Thread| {
+            // SAFETY: `_list_token` keeps `t` live on `thread_list`, and `for_each_thread_raw`
+            // validated `t`'s alignment and canary before invoking this closure.
+            let thread = unsafe { &*t };
+            {
+                crate::kconcurrent::single_chain_lock_guard_owned!(
+                    _guard,
+                    thread,
+                    IRQ_SAVE_OPTION,
+                    clt_tag!("Thread::DumpAllLocked")
+                );
+                // SAFETY: `t` is a valid, live `Thread` in `thread_list` with its lock held by
+                // `_guard`.
+                unsafe { dump_thread_raw(t, match_owner, full) };
+            }
+            core::ops::ControlFlow::Continue(())
+        };
+        // SAFETY: `_list_token` proves `Thread::get_list_lock()` is held, keeping `thread_list`
+        // and every `Thread` node on it live and unmodified for the duration of the walk.
+        unsafe { for_each_thread_raw(visitor) };
+    }
+
+    /// Finds all threads whose [`Self::owner_name`] is the same as `match_owner`, or just all
+    /// threads if `match_owner` is `None`, and calls [`Self::dump`] on them (`Thread::DumpAll`).
     pub fn dump_all(match_owner: Option<&CStr>, full: bool) {
-        let ptr = match_owner.map_or(core::ptr::null(), CStr::as_ptr);
-        // SAFETY: `ptr` is either null or a valid null-terminated C string.
-        unsafe { cpp_thread_dump_all(ptr, full) };
+        ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
+        Self::dump_all_locked(match_owner, full, list_guard.token());
     }
 
-    /// Dumps all threads matching `match_owner` (or all threads if `None`) during a panic
-    /// (`Thread::DumpAllDuringPanic`).
+    /// Dumps all threads matching `match_owner` (or all threads if `None`) without acquiring
+    /// `Thread::list_lock_` or per-thread locks during a panic (`Thread::DumpAllDuringPanic`).
     ///
     /// # Safety
     ///
-    /// Because this method bypasses `Thread::list_lock_` and per-thread locks, it must only be
-    /// called during a kernel panic when normal locking is unsafe or unavailable.
-    #[inline]
+    /// Because this method bypasses `Thread::list_lock_` and per-thread chain locks, it must only
+    /// be called during a kernel panic when normal locking is unsafe or unavailable and reads are
+    /// best effort.
     pub unsafe fn dump_all_during_panic(match_owner: Option<&CStr>, full: bool) {
-        let ptr = match_owner.map_or(core::ptr::null(), CStr::as_ptr);
-        // SAFETY: `ptr` is null or a valid C string and the caller guarantees the system is in a
-        // panic context.
-        unsafe { cpp_thread_dump_all_during_panic(ptr, full) };
+        // Skip grabbing the list lock and per-thread locks if we are panic'ing.
+        let visitor = |t: *const Thread| {
+            // SAFETY: `t` is a `Thread` node in `thread_list` whose canary passed, and caller
+            // guarantees panic context where unlocked best-effort reads are permitted.
+            unsafe { dump_thread_raw(t, match_owner, full) };
+            core::ops::ControlFlow::Continue(())
+        };
+        // SAFETY: Caller guarantees we are in a kernel panic where list and thread locking are
+        // bypassed and traversal/dump reads are best effort.
+        unsafe { for_each_thread_raw(visitor) };
+    }
+
+    /// Finds a thread whose `tid()` matches the provided `tid` and calls `dump` on it
+    /// (`Thread::DumpTid`).
+    pub fn dump_tid(tid: zx_koid_t, full: bool) {
+        ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
+        Self::dump_tid_locked(tid, full, list_guard.token());
+    }
+
+    /// Finds a thread whose `tid()` matches `tid` while holding `list_lock_` and dumps it
+    /// (`Thread::DumpTidLocked`).
+    fn dump_tid_locked(
+        tid: zx_koid_t,
+        full: bool,
+        _list_token: &LockToken<'_, ThreadListLockClass>,
+    ) {
+        let visitor = |t: *const Thread| {
+            // SAFETY: `_list_token` keeps `t` live on `thread_list`, and `for_each_thread_raw`
+            // validated `t`'s alignment and canary before invoking this closure.
+            if unsafe { Thread::tid_ptr(t) } != tid {
+                return core::ops::ControlFlow::Continue(());
+            }
+
+            // TODO(https://fxbug.dev/584127903): Is it ok to stop searching now? In theory, no
+            // two threads should share a TID.
+            // SAFETY: `_list_token` keeps `t` live on `thread_list` and its canary passed.
+            unsafe { &*t }.dump(full);
+            core::ops::ControlFlow::Break(())
+        };
+        // SAFETY: `_list_token` proves `Thread::get_list_lock()` is held, keeping `thread_list`
+        // and every `Thread` node on it live and unmodified for the duration of the walk.
+        unsafe { for_each_thread_raw(visitor) };
+    }
+
+    /// Dumps the thread with `tid` without acquiring `Thread::list_lock_` or the thread's lock
+    /// during a panic (`Thread::DumpTidDuringPanic`).
+    ///
+    /// # Safety
+    ///
+    /// Because this method bypasses `Thread::list_lock_` and per-thread chain locks, it must only
+    /// be called during a kernel panic when normal locking is unsafe or unavailable and reads are
+    /// best effort.
+    pub unsafe fn dump_tid_during_panic(tid: zx_koid_t, full: bool) {
+        // Skip grabbing the list lock and per-thread locks if we are panic'ing.
+        let visitor = |t: *const Thread| {
+            // SAFETY: `t` is a `Thread` node in `thread_list` whose canary passed, and caller
+            // guarantees panic context.
+            if unsafe { Thread::tid_ptr(t) } != tid {
+                return core::ops::ControlFlow::Continue(());
+            }
+            // SAFETY: `t` is a `Thread` node in `thread_list` whose canary passed, and caller
+            // guarantees panic context where unlocked best-effort reads are permitted.
+            unsafe { dump_thread_raw(t, None, full) };
+            core::ops::ControlFlow::Break(())
+        };
+        // SAFETY: Caller guarantees we are in a kernel panic where list and thread locking are
+        // bypassed and traversal/dump reads are best effort.
+        unsafe { for_each_thread_raw(visitor) };
+    }
+
+    /// Return the name of the "owner" of the thread (`Thread::OwnerName`).
+    ///
+    /// Returns "kernel" if there is no owner.
+    #[inline]
+    pub fn owner_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        // SAFETY: `self` is a valid, live `Thread`.
+        unsafe { Self::owner_name_ptr(core::ptr::from_ref(self), out_name) };
+    }
+
+    /// Like [`Self::owner_name`], for a raw pointer, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn owner_name_ptr(this: *const Self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and projecting the
+        // `user_thread` field place avoids forming a reference to the whole `Thread`. `Acquire`
+        // ordering synchronizes with `set_usermode_thread`'s `Release` store when called from
+        // cross-thread `thread_list` readers.
+        let ut = unsafe {
+            (*this).user_thread.load(Ordering::Acquire).cast::<crate::object::ThreadDispatcher>()
+        };
+        if !ut.is_null() {
+            // SAFETY: `ut` holds a strong `RefPtr<ThreadDispatcher>` for the lifetime of `this`.
+            let status = unsafe { (*ut).process().get_name(out_name) };
+            debug_assert!(status.is_ok());
+            return;
+        }
+        out_name[..7].copy_from_slice(b"kernel\0");
+    }
+
+    /// Generate a backtrace for `self` (`Thread::GetBacktrace`).
+    ///
+    /// `self` must be blocked, sleeping or suspended (i.e. not running).
+    ///
+    /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot be
+    /// obtained, it will be left empty.
+    pub fn get_backtrace(&self, out_bt: &mut Backtrace) {
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::GetBacktrace")
+        );
+
+        // Get the starting point if it's in a usable state.
+        let fp = match guard.proof().state() {
+            ThreadStateKind::Blocked
+            | ThreadStateKind::BlockedReadLock
+            | ThreadStateKind::Sleeping
+            | ThreadStateKind::Suspended => {
+                // Thread is blocked, so ask the arch code to get us a starting point.
+                // SAFETY: `self` is a valid, non-running thread in a blocked/sleeping/suspended
+                // state with its lock held by `guard`.
+                unsafe { crate::arch_rs::ops::thread_get_blocked_fp(self) }
+            }
+            _ => {
+                // Not in a valid state, can't get a backtrace.  Reset it so the caller
+                // doesn't inadvertently use a previous value.
+                out_bt.reset();
+                return;
+            }
+        };
+
+        // SAFETY: `self` is a valid, non-running thread with its lock held by `guard`, so its
+        // stack is not concurrently mutated.
+        unsafe { get_backtrace_common(core::ptr::from_ref(self), fp, out_bt) };
     }
 
     /// Changes the base profile of the thread to `profile`, propagating any priority inheritance
@@ -2580,7 +2763,7 @@ impl Thread {
     ///
     /// `this` must point to a valid, live [`Thread`].
     #[inline]
-    unsafe fn user_thread_ptr(this: *const Self) -> *mut crate::object::ThreadDispatcher {
+    pub unsafe fn user_thread_ptr(this: *const Self) -> *mut crate::object::ThreadDispatcher {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `user_thread` field place without forming a reference to the whole `Thread`. `Relaxed`
         // ordering suffices because `set_usermode_thread` runs once under `self.get_lock()` while
@@ -2832,6 +3015,76 @@ impl Thread {
     }
 }
 
+/// Returns a shared reference to the global thread list (`thread_list` in `thread.cc`).
+///
+/// `_list_token` proves that `Thread::get_list_lock()`, which guards the list, is held; the
+/// returned borrow is bounded by the shared borrow of the token.
+#[inline]
+fn thread_list_ref<'a>(_list_token: &'a LockToken<'_, ThreadListLockClass>) -> &'a ThreadList {
+    // SAFETY: `cpp_thread_get_thread_list` returns the static C++ list, constructed during
+    // `thread_init_early` before any thread is created or joined. C++ and Rust only mutate it
+    // under `Thread::get_list_lock()`, which `_list_token` proves is held.
+    unsafe { &*cpp_thread_get_thread_list() }
+}
+
+/// Walks the global thread list via raw pointers without forming `&ThreadList` or `&Thread`
+/// before validating each node's canary.
+///
+/// If a node pointer is misaligned or outside kernel virtual address space, or fails its canary
+/// check, diagnostic output is printed (with a hexdump for an aligned kernel pointer with bad
+/// magic) and iteration stops. Otherwise `f` is invoked with the node pointer; returning
+/// `ControlFlow::Break(())` stops iteration.
+///
+/// # Safety
+///
+/// The caller must either hold `Thread::get_list_lock()` (preventing concurrent mutation or
+/// deallocation of nodes in `thread_list`) or be in a kernel panic where normal list locking is
+/// unavailable and traversal is best effort.
+unsafe fn for_each_thread_raw(mut f: impl FnMut(*const Thread) -> core::ops::ControlFlow<()>) {
+    // Read `head` directly through the raw `*mut ThreadList` pointer so we never form a
+    // `&ThreadList` (which could alias a live `Pin<&mut ThreadList>` if a panic struck mid-update).
+    // SAFETY: `cpp_thread_get_thread_list` returns the static global `thread_list` initialized
+    // during `thread_init_early`, and `ThreadList` is `#[repr(C)]` with `head: *mut Thread` as its
+    // only non-ZST field (asserted via `size_of::<ThreadList>() == size_of::<*mut c_void>()`).
+    let mut cur: *const Thread = unsafe {
+        cpp_thread_get_thread_list().cast_const().cast::<*mut Thread>().read().cast_const()
+    };
+
+    while fbl::valid_sentinel_ptr(cur) {
+        if !cur.is_aligned() || !crate::arch_rs::vm::is_kernel_address(cur.addr()) {
+            debug::dprintf!(INFO, "bad thread pointer {:p} in thread_list, aborting.\n", cur);
+            break;
+        }
+        // SAFETY: `cur` is an aligned kernel address linked in `thread_list`; the caller holds
+        // `Thread::get_list_lock()` or is in a kernel panic.
+        if !unsafe { Thread::canary_valid_ptr(cur) } {
+            debug::dprintf!(INFO, "bad magic on thread struct {:p}, aborting.\n", cur);
+            // SAFETY: `cur` is an aligned kernel address from `thread_list`; reading
+            // `size_of::<Thread>()` bytes is in-bounds for a `Thread` allocation (and best effort
+            // during a kernel panic).
+            unsafe {
+                let _ = pretty::hexdump_very_ex_raw(
+                    &mut debug::dprintf::KernelConsoleWriter,
+                    cur.cast::<u8>(),
+                    size_of::<Thread>(),
+                    cur.addr() as u64,
+                );
+            }
+            break;
+        }
+        // Read `next` before invoking `f`. `UnsafeCell<*mut Thread>` is `#[repr(transparent)]`,
+        // so casting `&raw const (*cur).thread_list_node.next` avoids forming any reference.
+        // SAFETY: `cur` is an aligned kernel `Thread` node in `thread_list` whose canary passed.
+        let next = unsafe {
+            (&raw const (*cur).thread_list_node.next).cast::<*mut Thread>().read().cast_const()
+        };
+        if f(cur).is_break() {
+            break;
+        }
+        cur = next;
+    }
+}
+
 /// Returns the global thread list (`thread_list` in `thread.cc`).
 ///
 /// `_list_token` proves that `Thread::get_list_lock()`, which guards the list, is held; the
@@ -2887,17 +3140,385 @@ unsafe fn free_thread_resources(t: *mut Thread) {
     }
 }
 
-/// Finds a thread based on the thread ID (`thread_id_to_thread_slow`).
+/// Converts a raw scheduling state byte to its short display string (`thread_state_to_str`).
+fn thread_state_to_str(raw_state: u8) -> &'static str {
+    match ThreadStateKind::try_from(raw_state) {
+        Ok(ThreadStateKind::Initial) => "init",
+        Ok(ThreadStateKind::Suspended) => "susp",
+        Ok(ThreadStateKind::Ready) => "rdy",
+        Ok(ThreadStateKind::Running) => "run",
+        Ok(ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock) => "blok",
+        Ok(ThreadStateKind::Sleeping) => "slep",
+        Ok(ThreadStateKind::Death) => "deth",
+        Err(_) => "unkn",
+    }
+}
+
+/// Emits the verbose multi-line thread dump (`full_dump == true` path of [`dump_thread_raw`]).
+///
+/// Outlined so the verbose multi-line dump stays off [`dump_thread_raw`]'s stack frame on the
+/// summary path.
 ///
 /// # Safety
 ///
-/// The caller must hold [`Thread::get_list_lock`], and the returned pointer is only guaranteed to
-/// remain valid while that lock is held.
+/// Same requirements as [`dump_thread_raw`], and `ss` must point to `t`'s `SchedulerState`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dump_thread_full_raw(
+    t: *const Thread,
+    ss: *const scheduler::SchedulerState,
+    oname_bytes: &[u8],
+    tname_bytes: &[u8],
+    raw_state: u8,
+    state: Result<ThreadStateKind, u8>,
+    profile_bytes: &[u8],
+    runtime: i64,
+    owq_empty: bool,
+    pid: zx_koid_t,
+    tid: zx_koid_t,
+) {
+    // Dominating alignment checks fold repeated raw-pointer dereference UB checks in debug builds.
+    debug_assert!(!t.is_null() && t.is_aligned());
+    debug_assert!(!ss.is_null() && ss.is_aligned());
+
+    if debug::dprintf::dprintf_enabled(debug::dprintf::INFO) {
+        // SAFETY: `ss` points to `t`'s `SchedulerState` storage; fields are read by value through
+        // the raw pointer.
+        let (curr_cpu, last_cpu, hard_affinity, soft_affinity, remaining_time_slice) = unsafe {
+            (
+                (*ss).curr_cpu as i32,
+                (*ss).last_cpu as i32,
+                (*ss).hard_affinity,
+                (*ss).soft_affinity,
+                ((*ss).time_slice_ns - (*ss).time_slice_used_ns).raw_value(),
+            )
+        };
+        kprint::kprint!("dump_thread: t {:p} ({:s}:{:s})\n", t, oname_bytes, tname_bytes);
+        kprint::kprint!(
+            "\tstate {:s}, curr/last cpu {}/{}, hard_affinity {:#x}, soft_cpu_affinity {:#x}, \
+             {:s}, remaining time slice {}\n",
+            thread_state_to_str(raw_state),
+            curr_cpu,
+            last_cpu,
+            hard_affinity,
+            soft_affinity,
+            profile_bytes,
+            remaining_time_slice,
+        );
+        kprint::kprint!(
+            "\truntime_ns {}, runtime_s {}\n",
+            runtime,
+            runtime / DurationMono::from_seconds(1).into_nanos(),
+        );
+    }
+
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+    unsafe { Thread::stack(t) }.dump_info(debug::dprintf::INFO);
+
+    if debug::dprintf::dprintf_enabled(debug::dprintf::INFO) {
+        // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller; `entry` is an
+        // `Option<ThreadStartRoutine>` (guaranteed null-pointer optimized to pointer size) read as
+        // a raw `*const c_void` for diagnostic printing.
+        let (flags, entry, arg) = unsafe {
+            (
+                (*t).flags.load(),
+                (&raw const (*t).task_state.entry).cast::<*const c_void>().read(),
+                (*t).task_state.arg,
+            )
+        };
+        // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+        let (blocking_wq, blocked_status, interruptible) =
+            unsafe { ThreadState::dump_fields_raw(&raw const (*t).wait_queue_state) };
+        // Read the raw `aspace` pointer directly (returning null if in `Death`, matching
+        // `GetAspaceRefLocked().get()`) without bumping/dropping the `RefPtr` refcount during a
+        // potentially unlocked panic dump.
+        let aspace = if state == Ok(ThreadStateKind::Death) {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+            unsafe { (*t).aspace.load(Ordering::Relaxed) }
+        };
+        // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+        let user_thread = unsafe { Thread::user_thread_ptr(t) };
+        kprint::kprint!(
+            "\tentry {:p}, arg {:p}, flags 0x{:x} {:s}{:s}{:s}{:s}\n",
+            entry,
+            arg,
+            flags,
+            if (flags & THREAD_FLAG_DETACHED) != 0 { "Dt" } else { "" },
+            if (flags & THREAD_FLAG_FREE_STRUCT) != 0 { "Ft" } else { "" },
+            if (flags & THREAD_FLAG_IDLE) != 0 { "Id" } else { "" },
+            if (flags & THREAD_FLAG_VCPU) != 0 { "Vc" } else { "" },
+        );
+        kprint::kprint!(
+            "\twait queue {:p}, blocked_status {}, interruptible {:s}, wait queues owned {:s}\n",
+            blocking_wq,
+            blocked_status,
+            if interruptible { "yes" } else { "no" },
+            if owq_empty { "no" } else { "yes" },
+        );
+        kprint::kprint!("\taspace {:p}\n", aspace);
+        kprint::kprint!("\tuser_thread {:p}, pid {:u}, tid {:u}\n", user_thread, pid, tid);
+    }
+
+    // SAFETY: `t` points to a valid, live, initialized `Thread` and the caller either holds `t`'s
+    // lock or is in a kernel panic.
+    unsafe { crate::arch_rs::ops::dump_thread(t) };
+}
+
+/// Dump debugging info about the specified thread (`ThreadDumper::DumpLocked`).
+///
+/// Operates via raw-pointer field projections on `t` without forming a whole-struct `&Thread` or
+/// `&SchedulerState`, as this function is called both with `t`'s lock held (`Thread::dump`,
+/// `Thread::dump_all`, `Thread::dump_tid`) and unlocked during a panic
+/// (`Thread::dump_during_panic`, `Thread::dump_all_during_panic`, `Thread::dump_tid_during_panic`).
+///
+/// # Safety
+///
+/// `t` must point to a valid, live, initialized [`Thread`] whose `user_thread`, if non-null,
+/// points to a live `ThreadDispatcher`. The caller must either hold `t`'s lock or be in a kernel
+/// panic, where the reads are best effort and may observe concurrent updates.
+#[inline(never)]
+unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dump: bool) {
+    // Dominating alignment check folds repeated raw-pointer dereference UB checks in debug builds.
+    debug_assert!(!t.is_null() && t.is_aligned());
+
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+    if !unsafe { Thread::canary_valid_ptr(t) }
+        && debug::dprintf::dprintf_enabled(debug::dprintf::INFO)
+    {
+        kprint::kprint!("dump_thread WARNING: thread at {:p} has bad magic\n", t);
+    }
+
+    let mut oname = [0u8; ZX_MAX_NAME_LEN];
+    // SAFETY: `t` points to a valid, live, initialized `Thread` whose `user_thread`, if non-null,
+    // points to a live `ThreadDispatcher`.
+    unsafe { Thread::owner_name_ptr(t, &mut oname) };
+    let oname_bytes = name_buf_as_bytes(&oname);
+    if let Some(match_owner) = match_owner
+        && oname_bytes != match_owner.to_bytes()
+    {
+        return;
+    }
+    let mut tname = [0u8; ZX_MAX_NAME_LEN];
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+    unsafe { Thread::name_bytes_ptr(t, &mut tname) };
+    let tname_bytes = name_buf_as_bytes(&tname);
+
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller; projecting
+    // `scheduler_state` via raw pointer avoids forming a whole-struct `&SchedulerState`.
+    let ss = unsafe { (*t).scheduler_state.get().cast::<scheduler::SchedulerState>() };
+    debug_assert!(!ss.is_null() && ss.is_aligned());
+    // SAFETY: Reading `state` as a raw `u8` avoids enum discriminant UB if `t` is corrupted during
+    // a panic dump.
+    let raw_state = unsafe { (&raw const (*ss).state).cast::<u8>().read() };
+    let state = ThreadStateKind::try_from(raw_state);
+
+    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; copy the `Copy` value out before
+    // calling `.raw_value()` so no reference into `*ss` is formed.
+    let mut runtime = DurationMono(unsafe { (*ss).runtime_ns }.raw_value());
+    if state == Ok(ThreadStateKind::Running) {
+        // SAFETY: `ss` points to `t`'s `SchedulerState` storage; copy the `Copy` value out before
+        // calling `.raw_value()` so no reference into `*ss` is formed.
+        let recent =
+            current_mono_time() - InstantMono(unsafe { (*ss).last_started_running }.raw_value());
+        runtime = runtime + recent;
+    }
+    let runtime = runtime.0;
+
+    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; `EffectiveProfile` raw helpers read
+    // individual fields without forming `&EffectiveProfile`.
+    let ep = unsafe { &raw const (*ss).effective_profile };
+    let mut profile_buf = [0u8; 64];
+    // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
+    let profile_bytes = if unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
+        == scheduler::SchedDiscipline::Fair
+    {
+        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage; copy the `Copy` value out
+        // before calling `.raw_value()` so no reference into `*ep` is formed.
+        let weight = unsafe { (*ep).weight }.raw_value();
+        kprint::kformat!(&mut profile_buf, "Fair (w {})", weight)
+    } else {
+        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
+        debug_assert!(
+            unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
+                == scheduler::SchedDiscipline::Deadline
+        );
+        // SAFETY: `ep` is a deadline `EffectiveProfile`.
+        let dl = unsafe { scheduler::EffectiveProfile::deadline_raw(ep) };
+        let capacity = dl.capacity_ns.raw_value();
+        let deadline = dl.deadline_ns.raw_value();
+        kprint::kformat!(&mut profile_buf, "Deadline (c,d = {},{})", capacity, deadline)
+    };
+
+    // Read `head` directly through the raw pointer so we never form an `&OwnedWaitQueueList`
+    // (which could alias a live `Pin<&mut OwnedWaitQueueList>` if a panic struck mid-update).
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller, `KCell` is
+    // `#[repr(transparent)]` over `OwnedWaitQueueList`, and `OwnedWaitQueueList` is `#[repr(C)]`
+    // with `head: *mut OwnedWaitQueue` as its only non-ZST field (asserted above).
+    let owq_empty = fbl::is_sentinel_ptr(unsafe {
+        (&raw const (*t).owned_wait_queues).cast::<*const OwnedWaitQueue>().read()
+    });
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+    let pid = unsafe { Thread::pid_ptr(t) };
+    // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
+    let tid = unsafe { Thread::tid_ptr(t) };
+
+    if full_dump {
+        // SAFETY: Forwarded from caller; `ss` is `t`'s `SchedulerState`.
+        unsafe {
+            dump_thread_full_raw(
+                t,
+                ss,
+                oname_bytes,
+                tname_bytes,
+                raw_state,
+                state,
+                profile_bytes,
+                runtime,
+                owq_empty,
+                pid,
+                tid,
+            );
+        }
+    } else {
+        kprint::kprint!(
+            "thr {:p} st {:>4s} owq {} {:s} pid {:u} tid {:u} run_ns {} ({:s}:{:s})\n",
+            t,
+            thread_state_to_str(raw_state),
+            u8::from(!owq_empty),
+            profile_bytes,
+            pid,
+            tid,
+            runtime,
+            oname_bytes,
+            tname_bytes,
+        );
+    }
+}
+
+/// Finds a thread based on the thread ID (`thread_id_to_thread_slow`).
+///
+/// NOTE: Used only for debugging; it's a slow linear search through the
+/// global thread list.
+///
+/// Note: Any thread reference borrowed by this function is only guaranteed to be
+/// alive as long as [`Thread::get_list_lock`] is held.
 #[inline]
-pub unsafe fn thread_id_to_thread_slow(tid: zx_koid_t) -> Option<ThreadPtr> {
-    // SAFETY: Caller holds `Thread::get_list_lock()`, and `ThreadPtr::from_raw` wraps the raw
-    // pointer without dereferencing it.
-    unsafe { ThreadPtr::from_raw(cpp_thread_id_to_thread_slow(tid)) }
+pub fn thread_id_to_thread_slow<'a>(
+    tid: zx_koid_t,
+    list_token: &'a LockToken<'_, ThreadListLockClass>,
+) -> Option<&'a Thread> {
+    thread_list_ref(list_token).forward_iter().find(|t| t.tid() == tid)
+}
+
+/// Used by ktrace at the start of a trace to ensure that all
+/// the running threads, processes, and their names are known.
+pub fn ktrace_report_live_threads() {
+    ksync::lock!(let guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
+    for t in thread_list_ref(guard.token()).forward_iter() {
+        t.assert_canary();
+        let ut = t.user_thread();
+        let job_koid = if !ut.is_null() {
+            // SAFETY: `t` holds a strong `RefPtr<ThreadDispatcher>` in `user_thread` for its
+            // lifetime.
+            unsafe { (*ut).process().job().get_koid() }
+        } else {
+            0
+        };
+        let name = t.name();
+        crate::ktrace_rs::kernel_object_always!(
+            t.tid(),
+            ZX_OBJ_TYPE_THREAD,
+            name.as_bytes(),
+            "process" => crate::ktrace_rs::Koid(t.pid()),
+            "job" => crate::ktrace_rs::Koid(job_koid)
+        );
+    }
+}
+
+/// Reads a `usize` word at `ptr` from a kernel stack with bounds
+/// `[stack_base, stack_max + size_of::<usize>())` if `ptr` lies within `[stack_base, stack_max]`
+/// (`ReadStack`).
+///
+/// # Safety
+///
+/// `[stack_base, stack_max + size_of::<usize>())` must be the live kernel stack range of a
+/// [`Thread`] whose stack is not concurrently being torn down or mutated at
+/// `[ptr, ptr + size_of::<usize>())` (e.g., the calling thread or a locked non-running thread).
+// TODO(https://fxbug.dev/584127903): Consider moving this method to the KernelStack class. That's
+// probably a better home for it.
+#[inline]
+unsafe fn read_stack(stack_base: usize, stack_max: usize, ptr: usize) -> Option<usize> {
+    if !crate::arch_rs::vm::is_kernel_address(ptr) || ptr < stack_base || ptr > stack_max {
+        return None;
+    }
+    // SAFETY: `[ptr, ptr + size_of::<usize>())` was just verified to be in-bounds of the live
+    // kernel stack; `read_unaligned` does not require `ptr` to be aligned to `usize`.
+    Some(unsafe { core::ptr::with_exposed_provenance::<usize>(ptr).read_unaligned() })
+}
+
+/// Unwinds `thread`'s stack starting from `fp` and populates `out_bt` (`GetBacktraceCommon`).
+///
+/// # Safety
+///
+/// If `thread` is non-null and `fp != 0`, `thread` must point to a valid, live [`Thread`] whose
+/// stack is not concurrently being torn down or mutated in the unwound frames (e.g., `thread` is
+/// the calling thread or a locked non-running thread).
+unsafe fn get_backtrace_common(thread: *const Thread, mut fp: usize, out_bt: &mut Backtrace) {
+    // Be sure that all paths out of this function leave with `out_bt` either
+    // properly filled in or empty.
+    out_bt.reset();
+
+    // Without frame pointers, don't even try.  The compiler should optimize out
+    // the body of all the callers if it's not present.
+    if !crate::arch_rs::with_frame_pointers() {
+        return;
+    }
+
+    // Perhaps we don't yet have a thread context?
+    if thread.is_null() {
+        return;
+    }
+
+    if fp == 0 {
+        return;
+    }
+
+    // SAFETY: `thread` is a valid, live `Thread` per the caller, and its `KernelStack` bounds
+    // remain invariant across the unwind loop.
+    let stack = unsafe { Thread::stack(thread) };
+    let stack_base = stack.base();
+    // Guard against zero or tiny stack bounds (e.g., CPU 0's bootstrap idle thread has an
+    // unmapped `KernelStack` with base and top equal to 0).
+    let Some(stack_max) = stack.top().checked_sub(size_of::<usize>()) else {
+        return;
+    };
+
+    for _ in 0..Backtrace::MAX_SIZE {
+        #[allow(unused_mut)]
+        let mut actual_fp = fp;
+
+        // RISC-V has a nonstandard frame pointer which points to the CFA instead of
+        // the previous frame pointer. Since the frame pointer and return address are
+        // always just below the CFA, subtract 16 bytes to get to the actual frame pointer.
+        #[cfg(target_arch = "riscv64")]
+        {
+            actual_fp = actual_fp.wrapping_sub(16);
+        }
+
+        // SAFETY: `[stack_base, stack_max + size_of::<usize>())` is `thread`'s live kernel stack.
+        let Some(pc) = (unsafe { read_stack(stack_base, stack_max, actual_fp.wrapping_add(8)) })
+        else {
+            break;
+        };
+        out_bt.push_back(pc);
+        // SAFETY: `[stack_base, stack_max + size_of::<usize>())` is `thread`'s live kernel stack.
+        let Some(next_fp) = (unsafe { read_stack(stack_base, stack_max, actual_fp) }) else {
+            break;
+        };
+        fp = next_fp;
+    }
 }
 
 /// Accessors and locked operations for a [`Thread`] guarded by its chain lock.
@@ -4240,9 +4861,9 @@ impl ThreadPtr {
     /// transaction.
     #[inline]
     pub unsafe fn get_backtrace(self, out_bt: &mut Backtrace) {
-        // SAFETY: `self` points to a valid `Thread`, `out_bt` is a valid `Backtrace`, and the
-        // caller upholds the thread state and locking preconditions.
-        unsafe { cpp_thread_get_backtrace(self.as_raw(), out_bt) }
+        // SAFETY: `self` points to a valid `Thread`, and the caller upholds the thread state and
+        // locking preconditions.
+        unsafe { self.as_ref() }.get_backtrace(out_bt);
     }
 
     /// Dump the information of a single thread. If `full` is true then a multi-line verbose dump of
@@ -4256,7 +4877,7 @@ impl ThreadPtr {
     pub unsafe fn dump(self, full: bool) {
         // SAFETY: `self` points to a valid `Thread` and the caller upholds the locking
         // preconditions.
-        unsafe { cpp_thread_dump(self.as_ptr(), full) }
+        unsafe { self.as_ref() }.dump(full);
     }
 
     /// Sets or clears the migrate callback invoked when this thread is migrated between CPUs or
@@ -5781,7 +6402,7 @@ pub unsafe fn current_dump_during_panic(full: bool) {
     // SAFETY: Discharged by this function's `# Safety` contract: the calling CPU has interrupts
     // disabled and a valid, constructed current `Thread`, and peer CPUs are halted in panic
     // context so lock-skipping reads do not race with concurrent mutations.
-    unsafe { cpp_thread_current_dump_during_panic(full) };
+    unsafe { Thread::dump_during_panic(current_get(), full) };
 }
 
 /// Returns `true` if `thread`'s user state has been saved.
@@ -5808,10 +6429,13 @@ pub unsafe fn is_user_state_saved_locked(thread: *const Thread) -> bool {
 pub unsafe fn is_running(thread: *const Thread) -> bool {
     debug_assert!(!thread.is_null());
     // SAFETY: Caller guarantees `thread` points to a valid `Thread`. Projecting the `state` field
-    // through raw pointers avoids forming a `&SchedulerState` reference.
-    let state =
-        unsafe { (*(*thread).scheduler_state.get().cast::<scheduler::SchedulerState>()).state };
-    state == ThreadStateKind::Running
+    // through raw pointers as a `u8` avoids forming a `&SchedulerState` reference or materializing
+    // an invalid enum discriminant if inspected during a panic dump.
+    let raw_state = unsafe {
+        let ss = (*thread).scheduler_state.get().cast::<scheduler::SchedulerState>();
+        (&raw const (*ss).state).cast::<u8>().read()
+    };
+    raw_state == ThreadStateKind::Running as u8
 }
 
 /// Checks whether `thread` is executing in restricted mode.
@@ -6064,17 +6688,26 @@ pub unsafe fn migrate_to_cpu(target_cpu: cpu_num_t) {
     };
 }
 
-/// Generate a backtrace for the calling thread.
+/// Generate a backtrace for the calling thread (`Thread::Current::GetBacktrace`).
 ///
 /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot
 /// be obtained, it will be left empty.
-#[inline]
+#[inline(never)]
 pub fn current_get_backtrace(out_bt: &mut Backtrace) {
-    // SAFETY: `out_bt` is a valid, writable `Backtrace` on the current stack.
-    unsafe { cpp_thread_current_get_backtrace(out_bt) };
+    let fp = crate::get_frame!() as usize;
+    // SAFETY: `current_get()` is either null (handled by `get_backtrace_common`) or the running
+    // calling thread whose stack frames at and above `fp` are live for the duration of this call.
+    unsafe { get_backtrace_common(current_get(), fp, out_bt) };
+
+    // (https://fxbug.dev/42179766): Force the function to not tail call `get_backtrace_common`.
+    // This will make sure the frame pointer we grabbed at the top
+    // of the function is still valid across the call.
+    // SAFETY: Empty inline assembly has no side effects.
+    unsafe { core::arch::asm!("", options(nomem, nostack, preserves_flags)) };
 }
 
-/// Generate a backtrace for the calling thread starting from frame pointer `fp`.
+/// Generate a backtrace for the calling thread starting from frame pointer `fp`
+/// (`Thread::Current::GetBacktrace`).
 ///
 /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot
 /// be obtained, it will be left empty.
@@ -6091,10 +6724,10 @@ pub fn current_get_backtrace(out_bt: &mut Backtrace) {
 ///   `[stack.base(), stack.top())`).
 #[inline]
 pub unsafe fn current_get_backtrace_with_fp(fp: usize, out_bt: &mut Backtrace) {
-    // SAFETY: `out_bt` is a valid, writable `Backtrace` on the current stack, and the caller
-    // guarantees per-CPU/thread initialization and that `fp` satisfies `ReadStack`'s stack
-    // initialization and non-aliasing requirements.
-    unsafe { cpp_thread_current_get_backtrace_with_fp(fp, out_bt) };
+    // SAFETY: `current_get()` is either null or the calling thread, and the caller guarantees
+    // per-CPU/thread initialization and that `fp` satisfies `read_stack`'s stack initialization
+    // and non-aliasing requirements.
+    unsafe { get_backtrace_common(current_get(), fp, out_bt) };
 }
 
 /// Forwards C++ `Thread::set_signals`.
@@ -6516,6 +7149,63 @@ pub extern "C" fn rust_thread_current_sleep_relative(delay: DurationMono) -> zx_
     Status::result_into_raw(sleep_relative(delay))
 }
 
+/// Forwards C++ `Thread::OwnerName`.
+///
+/// # Safety
+///
+/// `out_name` must point to writable, non-null storage of `ZX_MAX_NAME_LEN` bytes (which may be
+/// uninitialized).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_owner_name(
+    thread: &Thread,
+    out_name: *mut [core::mem::MaybeUninit<u8>; ZX_MAX_NAME_LEN],
+) {
+    let mut buf = [0u8; ZX_MAX_NAME_LEN];
+    thread.owner_name(&mut buf);
+    // SAFETY: Caller guarantees `out_name` points to `ZX_MAX_NAME_LEN` writable bytes that do not
+    // alias local stack buffer `buf`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), out_name.cast::<u8>(), ZX_MAX_NAME_LEN);
+    }
+}
+
+/// Forwards C++ `Thread::Dump`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_thread_dump(thread: &Thread, full: bool) {
+    thread.dump(full);
+}
+
+/// Forwards C++ `Thread::DumpDuringPanic`.
+///
+/// # Safety
+///
+/// Same requirements as [`Thread::dump_during_panic`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_dump_during_panic(thread: *const Thread, full: bool) {
+    // SAFETY: Forwarded from C++ caller in panic context.
+    unsafe { Thread::dump_during_panic(thread, full) };
+}
+
+/// Forwards C++ `Thread::Current::GetBacktrace(vaddr_t, Backtrace&)`.
+///
+/// # Safety
+///
+/// Same requirements as [`current_get_backtrace_with_fp`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_thread_current_get_backtrace_with_fp(
+    fp: usize,
+    out_bt: &mut Backtrace,
+) {
+    // SAFETY: Forwarded from C++ caller.
+    unsafe { current_get_backtrace_with_fp(fp, out_bt) };
+}
+
+/// Forwards C++ `ktrace_report_live_threads`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_ktrace_report_live_threads() {
+    ktrace_report_live_threads();
+}
+
 /// Forwards C++ `TaskState::Init`.
 ///
 /// # Safety
@@ -6785,7 +7475,7 @@ mod tests {
         current_exit, current_get, current_get_backtrace, current_get_backtrace_with_fp,
         current_memory_allocation_state, current_runtime, eager_resched_disable_count, layout,
         page_fault, reschedule, sleep, sleep_etc, sleep_interruptible, sleep_relative, sleep_slack,
-        soft_fault, soft_fault_in_range, r#yield,
+        soft_fault, soft_fault_in_range, thread_id_to_thread_slow, thread_state_to_str, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -7600,11 +8290,9 @@ mod tests {
     /// Returns whether a thread with `tid` is on the global thread list.
     fn on_thread_list(tid: zx_types::zx_koid_t) -> bool {
         ksync::lock!(
-            let _list_guard = Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
+            let list_guard = Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
         );
-        // SAFETY: `_list_guard` holds `Thread::get_list_lock()`, and the result is not
-        // dereferenced.
-        unsafe { super::thread_id_to_thread_slow(tid) }.is_some()
+        super::thread_id_to_thread_slow(tid, list_guard.token()).is_some()
     }
 
     /// Verifies `create` lists the thread globally and `forget` unlists and frees it.
@@ -9029,6 +9717,43 @@ mod tests {
 
         // Short real sleep to exercise timer setup, block, handle_sleep, and unsleep.
         expect_true!(sleep_relative(DurationMono::from_micros(50)).is_ok());
+    }
+
+    /// Verifies `Thread::owner_name`, `thread_state_to_str`, and `thread_id_to_thread_slow`.
+    #[test]
+    fn owner_name_state_str_and_id_lookup() {
+        expect_true!(thread_state_to_str(ThreadStateKind::Initial as u8) == "init");
+        expect_true!(thread_state_to_str(ThreadStateKind::Suspended as u8) == "susp");
+        expect_true!(thread_state_to_str(ThreadStateKind::Ready as u8) == "rdy");
+        expect_true!(thread_state_to_str(ThreadStateKind::Running as u8) == "run");
+        expect_true!(thread_state_to_str(ThreadStateKind::Blocked as u8) == "blok");
+        expect_true!(thread_state_to_str(ThreadStateKind::BlockedReadLock as u8) == "blok");
+        expect_true!(thread_state_to_str(ThreadStateKind::Sleeping as u8) == "slep");
+        expect_true!(thread_state_to_str(ThreadStateKind::Death as u8) == "deth");
+        expect_true!(thread_state_to_str(u8::MAX) == "unkn");
+
+        // SAFETY: Called in a running kernel test thread context.
+        let current = unsafe { ThreadPtr::current() };
+        let mut owner = [0xffu8; ZX_MAX_NAME_LEN];
+        // SAFETY: `current` points to the valid current thread.
+        unsafe { current.as_ref() }.owner_name(&mut owner);
+        expect_true!(&owner[..7] == b"kernel\0");
+
+        // SAFETY: `current` points to the valid current thread.
+        let current_tid = unsafe { current.tid() };
+        let (found_ptr, invalid_none) = {
+            ksync::lock!(
+                let list_guard =
+                    Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
+            );
+            let found_ptr = thread_id_to_thread_slow(current_tid, list_guard.token())
+                .map_or(core::ptr::null(), core::ptr::from_ref);
+            let invalid_none =
+                thread_id_to_thread_slow(ZX_KOID_INVALID, list_guard.token()).is_none();
+            (found_ptr, invalid_none)
+        };
+        expect_eq!(found_ptr, current.as_ptr());
+        expect_true!(invalid_none);
     }
 }
 

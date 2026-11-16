@@ -31,8 +31,8 @@ pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_voi
 pub type ArchContextSwitchFn = unsafe fn(*mut Thread, *mut Thread);
 pub type ArchSaveUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchRestoreUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-pub type ArchDumpThreadFn = unsafe extern "C" fn(*const core::ffi::c_void);
-pub type ArchThreadGetBlockedFpFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> usize;
+pub type ArchDumpThreadFn = unsafe fn(*const Thread);
+pub type ArchThreadGetBlockedFpFn = unsafe fn(*const Thread) -> usize;
 pub type ArchSetSuspendedGeneralRegsFn =
     unsafe extern "C" fn(*mut core::ffi::c_void, GeneralRegsSource, *mut core::ffi::c_void);
 pub type ArchResetSuspendedGeneralRegsFn = unsafe extern "C" fn(*mut core::ffi::c_void);

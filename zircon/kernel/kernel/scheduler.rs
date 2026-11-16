@@ -28,6 +28,7 @@ use crate::ktrace_rs;
 use crate::platform_rs::timer::InstantMono;
 use crate::power_management::ControlInterface;
 use crate::vm::vm_aspace::VmAspace;
+use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use fbl::{
@@ -2497,7 +2498,6 @@ unsafe extern "C" {
         owq: *const OwnedWaitQueue,
     ) -> *const WaitQueueInheritedSchedulerState;
     fn cpp_scheduler_get_normalized_utilization(sched: *const Scheduler) -> SchedUtilization;
-    fn cpp_thread_dump_active(thread: *const Thread, output_target: *mut libc::stdio::FILE);
 
     fn cpp_scheduler_get(cpu: CpuNum) -> *mut Scheduler;
     fn cpp_thread_has_migrate_fn(thread: *const Thread) -> bool;
@@ -14413,9 +14413,9 @@ struct RawFileWriter(*mut libc::stdio::FILE);
 
 impl core::fmt::Write for RawFileWriter {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        // SAFETY: Construction of `RawFileWriter` in `dump_header` and `dump_thread` requires
-        // `self.0` to point to a valid, initialized `FILE` whose `write` callback is sound to
-        // invoke for the duration of the call.
+        // SAFETY: Construction of `RawFileWriter` in `dump_header`, `dump_thread`, and
+        // `dump_active_thread_to` requires `self.0` to point to a valid, initialized `FILE` whose
+        // `write` callback is sound to invoke for the duration of the call.
         if unsafe { libc::stdio::FILE::write_raw(self.0, s.as_bytes()) } < 0 {
             Err(core::fmt::Error)
         } else {
@@ -14535,7 +14535,6 @@ impl Scheduler {
         thread: *const Thread,
         is_active: bool,
     ) {
-        use core::fmt::Write;
         // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held.
         // We project fields through raw pointers rather than forming `&SchedulerState`
         // or `&EffectiveProfile` because `dirty_flags` and profile inputs may be
@@ -14718,7 +14717,25 @@ impl Scheduler {
                     let active_thread = (*self.state.get()).active_thread;
                     if !active_thread.is_null() {
                         self.assert_in_scheduler(active_thread);
-                        cpp_thread_dump_active(active_thread, output_target);
+                        let mut writer = RawFileWriter(output_target);
+                        let _ = writeln!(
+                            writer,
+                            "thread: pid={} tid={}",
+                            Thread::pid_ptr(active_thread),
+                            Thread::tid_ptr(active_thread),
+                        );
+                        let ut = Thread::user_thread_ptr(active_thread);
+                        if !ut.is_null() {
+                            let mut name = [0u8; zx_types::ZX_MAX_NAME_LEN];
+                            let status = (*ut).process().get_name(&mut name);
+                            debug_assert!(status.is_ok());
+                            let name_bytes = crate::kernel::thread::name_buf_as_bytes(&name);
+                            let _ = writeln!(
+                                writer,
+                                "process: name={}",
+                                zr::from_utf8_lossy(name_bytes)
+                            );
+                        }
                     }
                 }
                 DONE

@@ -94,39 +94,6 @@ pub unsafe extern "C" fn arch_thread_construct_first(t: *mut c_void) {
     unsafe { thread::thread_construct_first(t.cast::<Thread>()) };
 }
 
-/// Dumps architecture-specific thread state for `t` (`arch_dump_thread`).
-///
-/// # Safety
-///
-/// The caller must ensure that `t` points to a live (not freed), valid `Thread`, and that the
-/// caller either holds `t`'s lock (shared or exclusive) or ensures no other CPU can concurrently
-/// modify `t`'s scheduler state or saved `arch.sp` (for example, `t` is the current thread on the
-/// calling CPU with interrupts disabled, or all other CPUs have been halted during a panic or crash
-/// dump).
-// SAFETY: Unique symbol name and C ABI signature matches kernel/thread.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dump_thread(t: *const c_void) {
-    // SAFETY: Caller guarantees `t` is a valid `Thread` and either holds `t`'s lock or ensures no
-    // other CPU can concurrently modify `t`'s scheduler state or saved `arch.sp`.
-    unsafe { thread::dump_thread(t.cast::<Thread>()) };
-}
-
-/// Returns the frame pointer of a blocked thread `t`, or `0` if frame pointers are disabled
-/// (`arch_thread_get_blocked_fp`).
-///
-/// # Safety
-///
-/// The caller must ensure that `t` points to a live (not freed), valid blocked `Thread` whose saved
-/// `arch.sp` points to a valid `X86ContextSwitchFrame`, and that the caller holds `t`'s lock (or
-/// otherwise ensures `t` remains blocked for the duration of the call).
-// SAFETY: Unique symbol name and C ABI signature matches arch/thread.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_thread_get_blocked_fp(t: *mut c_void) -> usize {
-    // SAFETY: Caller guarantees `t` is a valid blocked `Thread` with a valid saved `arch.sp` for
-    // the duration of this call.
-    unsafe { thread::thread_get_blocked_fp(t.cast::<Thread>().cast_const()) }
-}
-
 /// Saves `thread`'s user extended register and segment selector state (`arch_save_user_state`).
 ///
 /// # Safety

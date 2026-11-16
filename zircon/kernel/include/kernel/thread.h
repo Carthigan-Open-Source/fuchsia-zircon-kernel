@@ -59,10 +59,6 @@ class ThreadDispatcher;
 class VmAspace;
 struct WaitQueueLockOps;
 struct Thread;
-class ThreadDumper;  // A class which is a friend of the various internal thread
-                     // state classes and structures, allowing it to access
-                     // private variables for debugging purposes during debug
-                     // dumps of thread state.
 
 // These forward declarations are needed so that Thread can friend
 // them before they are defined.
@@ -495,9 +491,6 @@ class TaskState {
   }
 
  private:
-  // Dumping routines are allowed to see inside us.
-  friend class ThreadDumper;
-
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
   friend struct TaskStateLayout;
 
@@ -637,6 +630,10 @@ void rust_thread_current_yield();
 void rust_thread_current_preempt();
 zx_status_t rust_thread_current_sleep(zx_instant_mono_t deadline);
 zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
+void rust_thread_owner_name(const Thread* thread, char (*out_name)[ZX_MAX_NAME_LEN]);
+void rust_thread_dump(const Thread* thread, bool full);
+void rust_thread_dump_during_panic(const Thread* thread, bool full);
+void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 
 // Thread::migrate_list_ (Thread::MigrateList), which stays a C++ object, for the Rust lifecycle
 // methods above. It is guarded by Thread::get_list_lock(). Declared here rather than in
@@ -692,18 +689,12 @@ struct Thread : public ChainLockable {
 
   // Dump the information of a single thread. If |full| is true then a multi-line verbose dump of
   // much information is performed, otherwise a single short summary line is dumped.
-  void Dump(bool full) const TA_EXCL(get_lock());
-  // Finds all threads whose |OwnerName| is the same as |match_owner|, or just all thread if
-  // |match_owner| is nullptr, and call |Dump| on them.
-  static void DumpAll(const char* match_owner, bool full) TA_EXCL(list_lock_);
-  // Finds a thread whose |tid()| matches the provided |tid| and calls |Dump| on it.
-  static void DumpTid(zx_koid_t tid, bool full) TA_EXCL(list_lock_);
+  void Dump(bool full) const TA_EXCL(get_lock()) { rust_thread_dump(this, full); }
 
   // Same stuff, but skip the locks when we are panic'ing
-  inline void DumpDuringPanic(bool full) const TA_NO_THREAD_SAFETY_ANALYSIS;
-  static inline void DumpAllDuringPanic(const char* match_owner,
-                                        bool full) TA_NO_THREAD_SAFETY_ANALYSIS;
-  static inline void DumpTidDuringPanic(zx_koid_t tid, bool full) TA_NO_THREAD_SAFETY_ANALYSIS;
+  void DumpDuringPanic(bool full) const TA_NO_THREAD_SAFETY_ANALYSIS {
+    rust_thread_dump_during_panic(this, full);
+  }
 
   // Internal initialization routines. Eventually, these should be private.
   void SecondaryCpuInitEarly();
@@ -874,7 +865,9 @@ struct Thread : public ChainLockable {
 
   void CheckRestartableSequence(GeneralRegsSource source, void* gregs);
 
-  void OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const;
+  void OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const {
+    rust_thread_owner_name(this, &out_name);
+  }
 
   // Last cpu this thread was running on, or INVALID_CPU if it has never run.
   cpu_num_t LastCpu() const TA_EXCL(get_lock()) { return rust_thread_last_cpu(this); }
@@ -985,17 +978,13 @@ struct Thread : public ChainLockable {
       return rust_thread_current_soft_fault_in_range(va, flags, len);
     }
 
-    // Generate a backtrace for the calling thread.
-    //
-    // |out_bt| will be reset() prior to be filled in and if a backtrace cannot
-    // be obtained, it will be left empty.
-    static void GetBacktrace(Backtrace& out_bt);
-
     // Generate a backtrace for the calling thread starting at frame pointer |fp|.
     //
     // |out_bt| will be reset() prior to be filled in and if a backtrace cannot
     // be obtained, it will be left empty.
-    static void GetBacktrace(vaddr_t fp, Backtrace& out_bt);
+    static void GetBacktrace(vaddr_t fp, Backtrace& out_bt) {
+      rust_thread_current_get_backtrace_with_fp(fp, out_bt);
+    }
 
     static void Dump(bool full) { Thread::Current::Get()->Dump(full); }
     static void DumpDuringPanic(bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1194,14 +1183,6 @@ struct Thread : public ChainLockable {
   using Canary = fbl::Canary<fbl::magic("thrd")>;
   const Canary& canary() const { return canary_; }
 
-  // Generate a backtrace for |this| thread.
-  //
-  // |this| must be blocked, sleeping or suspended (i.e. not running).
-  //
-  // |out_bt| will be reset() prior to be filled in and if a backtrace cannot be
-  // obtained, it will be left empty.
-  void GetBacktrace(Backtrace& out_bt) TA_EXCL(get_lock());
-
   void RecomputeEffectiveProfile() TA_REQ(get_lock()) {
     scheduler_state_.RecomputeEffectiveProfile();
   }
@@ -1218,9 +1199,6 @@ struct Thread : public ChainLockable {
   // ScopedThreadExceptionContext is the only public way to call
   // SaveUserStateLocked and RestoreUserStateLocked.
   friend class ScopedThreadExceptionContext;
-
-  // Dumping routines are allowed to see inside us.
-  friend class ThreadDumper;
 
   // Type used to select which operation (suspend or kill) we want during a call
   // to SuspendOrKillInternal.
@@ -1262,9 +1240,6 @@ struct Thread : public ChainLockable {
   }
 
   __NO_RETURN void ExitLocked(int retcode) TA_REQ(get_lock());
-
-  static void DumpAllLocked(const char* match_owner, bool full) TA_REQ(list_lock_);
-  static void DumpTidLocked(zx_koid_t tid, bool full) TA_REQ(list_lock_);
 
  private:
   struct MigrateListTrait {
@@ -1428,45 +1403,12 @@ struct Thread : public ChainLockable {
 #include <arch/current_thread.h>
 Thread* Thread::Current::Get() { return arch_get_current_thread(); }
 
-extern "C" void arch_dump_thread(const Thread* t) TA_REQ_SHARED(t->get_lock());
-
-class ThreadDumper {
- public:
-  static void DumpLocked(const Thread* t, const char* match_owner, bool full)
-      TA_REQ_SHARED(t->get_lock());
-};
-
-inline void Thread::DumpDuringPanic(bool full) const TA_NO_THREAD_SAFETY_ANALYSIS {
-  ThreadDumper::DumpLocked(this, nullptr, full);
-}
-
-inline void Thread::DumpAllDuringPanic(const char* match_owner,
-                                       bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
-  // Skip grabbing the lock if we are panic'ing
-  DumpAllLocked(match_owner, full);
-}
-
-inline void Thread::DumpTidDuringPanic(zx_koid_t tid, bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
-  // Skip grabbing the lock if we are panic'ing
-  DumpTidLocked(tid, full);
-}
-
 // Other thread-system bringup functions.
 extern "C" void thread_init_early();
 extern "C" void thread_secondary_cpu_entry() __NO_RETURN;
 
 // Call the arch-specific signal handler.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);
-
-// find a thread based on the thread id
-// NOTE: used only for debugging, its a slow linear search through the
-// global thread list
-//
-// Note: any thread pointer borrowed by this function is only guaranteed to be
-// alive as long as the Thread::list_lock is held.  Once this is dropped, the
-// thread could cease to exist at any time, and the pointer must be considered
-// to be invalid.
-Thread* thread_id_to_thread_slow(zx_koid_t tid) TA_REQ(Thread::get_list_lock());
 
 // RAII helper that installs/removes an exception context and saves/restores user register state.
 // The class operates on the current thread.

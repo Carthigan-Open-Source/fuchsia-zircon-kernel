@@ -101,7 +101,6 @@ cpu_stats* cpp_get_cpu_stats(cpu_num_t cpu_num);
 uint64_t cpp_scheduler_power_state_active_power_coefficient_nw(const Scheduler* sched);
 uint64_t cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(const Scheduler* sched);
 
-void cpp_thread_dump_active(const Thread* thread, FILE* output_target);
 void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);

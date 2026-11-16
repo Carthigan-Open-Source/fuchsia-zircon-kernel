@@ -646,7 +646,6 @@ class SchedulerState {
   // TODO(eieio): Remove these once all of the members accessed by Thread are
   // moved to accessors.
   friend void thread_construct_first(Thread*, const char*);
-  friend void dump_thread_locked(const Thread*, bool);
 
   // RecomputeEffectiveProfile should only ever be called from the accessor in
   // Thread (where we can use static analysis to ensure that we are holding the

@@ -655,7 +655,8 @@ using fxt::Scope;
 using fxt::operator""_category;
 using fxt::operator""_intern;
 
-void ktrace_report_live_threads();
+extern "C" void rust_ktrace_report_live_threads();
+inline void ktrace_report_live_threads() { rust_ktrace_report_live_threads(); }
 
 class KTrace {
  public:

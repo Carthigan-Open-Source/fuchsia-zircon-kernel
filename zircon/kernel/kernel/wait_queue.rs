@@ -516,6 +516,27 @@ impl ThreadState {
         // SAFETY: `UnsafeCell::get` never returns a null pointer.
         unsafe { NonNull::new_unchecked(self.inherited_scheduler_state_storage.get()) }
     }
+
+    /// Reads `(blocking_wait_queue, blocked_status, interruptible)` via raw pointers without
+    /// requiring a [`LockToken`] or materializing an [`Interruptible`] enum (so an invalid
+    /// discriminant in a corrupted [`Thread`] during panic does not cause UB).
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to readable [`ThreadState`] storage (either under the enclosing
+    /// [`Thread`]'s lock or during a kernel panic dump).
+    #[inline]
+    pub unsafe fn dump_fields_raw(this: *const Self) -> (*const WaitQueueBase, zx_status_t, bool) {
+        // SAFETY: `KCell` is `#[repr(transparent)]` over `UnsafeCell<T>`; the caller guarantees
+        // `this` points to readable storage, and reading `interruptible` as a `u8` avoids enum
+        // discriminant UB if the struct is corrupted during panic.
+        unsafe {
+            let wq = (&raw const (*this).blocking_wait_queue).cast::<*const WaitQueueBase>().read();
+            let status = (&raw const (*this).blocked_status).cast::<zx_status_t>().read();
+            let intr = (&raw const (*this).interruptible).cast::<u8>().read();
+            (wq, status, intr == Interruptible::Yes as u8)
+        }
+    }
 }
 
 impl Drop for ThreadState {

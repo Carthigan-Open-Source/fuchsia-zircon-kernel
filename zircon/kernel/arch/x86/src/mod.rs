@@ -81,11 +81,13 @@ pub use spinlock::{
     arch_spin_lock_non_instrumented, arch_spin_lock_trace_instrumented, arch_spin_trylock,
     arch_spin_unlock,
 };
-pub use thread::context_switch as arch_context_switch;
+pub use thread::{
+    context_switch as arch_context_switch, dump_thread as arch_dump_thread,
+    thread_get_blocked_fp as arch_thread_get_blocked_fp,
+};
 pub use thread_ffi::{
-    arch_dump_thread, arch_reset_suspended_general_regs, arch_restore_user_state,
-    arch_save_user_state, arch_set_suspended_general_regs, arch_thread_construct_first,
-    arch_thread_get_blocked_fp, arch_thread_initialize,
+    arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,
+    arch_set_suspended_general_regs, arch_thread_construct_first, arch_thread_initialize,
 };
 pub use user_copy::{
     arch_copy_from_user, arch_copy_from_user_capture_faults, arch_copy_to_user,

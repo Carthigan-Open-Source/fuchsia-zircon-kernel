@@ -253,3 +253,31 @@ pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entr
     // and `entry_point` is a valid non-returning trampoline.
     unsafe { super::arch_thread_initialize(thread.cast(), entry_point) }
 }
+
+/// Dumps architecture-specific state for `thread` (`arch_dump_thread`).
+///
+/// # Safety
+///
+/// `thread` must point to a valid, live, initialized [`Thread`](crate::kernel::thread::Thread).
+/// The caller must either hold `thread`'s lock or be in a kernel panic, where the reads are best
+/// effort and may observe concurrent updates.
+#[inline(always)]
+pub unsafe fn dump_thread(thread: *const crate::kernel::thread::Thread) {
+    // SAFETY: Caller guarantees `thread` points to a valid, live, initialized `Thread` and either
+    // holds `thread`'s lock or is in a kernel panic.
+    unsafe { super::arch_dump_thread(thread) }
+}
+
+/// Returns the saved frame pointer of a blocked `thread` (`arch_thread_get_blocked_fp`).
+///
+/// # Safety
+///
+/// `thread` must point to an initialized [`Thread`](crate::kernel::thread::Thread) in a blocked,
+/// sleeping, or suspended state with its saved architecture register state valid under `thread`'s
+/// lock (`thread.lock()`).
+#[inline(always)]
+pub unsafe fn thread_get_blocked_fp(thread: *const crate::kernel::thread::Thread) -> usize {
+    // SAFETY: Caller guarantees `thread` is an initialized blocked/sleeping/suspended `Thread` with
+    // saved register state valid under `thread`'s lock for `arch_thread_get_blocked_fp`.
+    unsafe { super::arch_thread_get_blocked_fp(thread) }
+}

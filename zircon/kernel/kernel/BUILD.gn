@@ -76,7 +76,6 @@ source_set("kernel") {
     "//zircon/kernel/vm",
     "//zircon/system/ulib/affine",
     "//zircon/system/ulib/explicit-memory",
-    "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
@@ -569,6 +568,7 @@ kernel_rust_mod("kernel-rs") {
     "//zircon/kernel/lib/wake-vector:wake-vector-rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/fbl/rust:fbl",
+    "//zircon/system/ulib/pretty/rust:pretty",
   ]
   test_deps = [
     "//third_party/rust_crates:rand",

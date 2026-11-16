@@ -37,25 +37,9 @@
 #include <ktl/span.h>
 #include <ktl/tuple.h>
 #include <ktl/utility.h>
-#include <object/process_dispatcher.h>
-#include <object/thread_dispatcher.h>
 #include <vm/vm.h>
 
 #include <ktl/enforce.h>
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_dump_active(const Thread* thread,
-                                              FILE* output_target) TA_NO_THREAD_SAFETY_ANALYSIS {
-  fprintf(output_target, "thread: pid=%lu tid=%lu\n", thread->pid(), thread->tid());
-  const ThreadDispatcher* user_thread = thread->user_thread();
-  if (user_thread != nullptr) {
-    const ProcessDispatcher* process = user_thread->process();
-    char name[ZX_MAX_NAME_LEN]{};
-    [[maybe_unused]] zx_status_t status = process->get_name(name);
-    DEBUG_ASSERT(status == ZX_OK);
-    fprintf(output_target, "process: name=%s\n", name);
-  }
-}
 
 Scheduler* Scheduler::Get() { return Get(arch_curr_cpu_num()); }
 

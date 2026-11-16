@@ -121,9 +121,6 @@ class WaitQueueCollection {
     friend class WaitQueueCollection;
     friend struct WaitQueueCollection::BlockedThreadTreeTraits;
 
-    // Dumping routines are allowed to see inside us.
-    friend class ThreadDumper;
-
     // If blocked, a pointer to the WaitQueue the Thread is on.
     WaitQueueBase* blocking_wait_queue_ = nullptr;
 
