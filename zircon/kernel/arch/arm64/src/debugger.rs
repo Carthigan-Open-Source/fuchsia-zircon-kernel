@@ -29,6 +29,7 @@ use super::registers::{
     arm64_set_debug_state_for_thread, arm64_validate_debug_state,
 };
 use super::thread::locked_thread_arch;
+use super::vm::is_valid_user_pc;
 use super::{
     ARM_NCZV_FLAGS, ARM_USER_RESTRICTED_VISIBLE_FLAGS, ARM64_USER_VISIBLE_FLAGS, GeneralRegsSource,
     Iframe, arm64_feature_test,
@@ -137,6 +138,11 @@ pub unsafe extern "C" fn arch_get_general_regs(
 /// The caller is responsible for making sure the thread is in an exception or is suspended, and
 /// stays so.
 ///
+/// # Errors
+///
+/// Returns `Status::NOT_SUPPORTED` if general registers are unavailable for `thread`, or
+/// `Status::INVALID_ARGS` if `in_.pc` is not a valid userspace PC.
+///
 /// # Safety
 ///
 /// `thread` points to a live `Thread` that is in an exception or suspended, so its user state is
@@ -168,14 +174,21 @@ pub unsafe extern "C" fn arch_set_general_regs(
         return Err(Status::NOT_SUPPORTED);
     }
 
+    // SAFETY: The caller guarantees `in_`.
+    let in_ = unsafe { &*in_ };
+
+    // Disallow setting PC to a non-userspace address; `arch_enter_uspace` asserts that the entry
+    // PC is valid for userspace, and there is no use case for setting PC to a kernel address.
+    if !is_valid_user_pc(in_.pc as usize) {
+        return Err(Status::INVALID_ARGS);
+    }
+
     let out = suspended_general_regs.cast::<Iframe>();
     debug_assert!(!out.is_null());
     // SAFETY: `out` is the `iframe_t` that `arch_set_suspended_general_regs` recorded, which stays
     // live, and is not otherwise accessed, while the thread's user state stays saved. mod.rs pins
     // `Iframe`'s size and every field offset to the values regs.h asserts for `iframe_t`.
     let out = unsafe { &mut *out };
-    // SAFETY: The caller guarantees `in_`.
-    let in_ = unsafe { &*in_ };
 
     out.r = in_.r;
     out.lr = in_.lr;

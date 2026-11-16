@@ -431,7 +431,7 @@ pub unsafe fn set_general_regs(
         //
         // The code also restricts the RIP to userspace addresses. There is no use
         // case for setting the RIP to a kernel address.
-        if !vm::is_ip_canonical(in_.rip as usize) {
+        if !vm::is_valid_user_pc(in_.rip as usize) {
             core::hint::cold_path();
             return Err(Status::INVALID_ARGS);
         }

@@ -11,6 +11,7 @@ use super::feature;
 use super::restricted::Iframe;
 use super::thread::{GeneralRegsSource, locked_thread_arch, locked_thread_arch_mut};
 use super::vector::riscv64_vlmax;
+use super::vm::is_valid_user_pc;
 use crate::clt_tag;
 use crate::kernel::thread::ThreadLockGuard;
 use core::ffi::c_void;
@@ -181,6 +182,10 @@ pub unsafe extern "C" fn arch_get_general_regs(
 /// The caller is responsible for making sure the thread is in an exception or is suspended, and
 /// stays so.
 ///
+/// # Errors
+/// Returns `Status::NOT_SUPPORTED` if general registers are unavailable for `thread`, or
+/// `Status::INVALID_ARGS` if `in_.pc` is not a valid userspace PC.
+///
 /// # Safety
 /// `thread` must point to a live `Thread`, and `in_` to a readable
 /// `zx_thread_state_general_regs_t`.
@@ -208,10 +213,19 @@ pub unsafe extern "C" fn arch_set_general_regs(
         return Err(Status::NOT_SUPPORTED);
     }
 
+    // SAFETY: the caller guarantees `in_`.
+    let in_ = unsafe { &*in_ };
+
+    // Disallow setting PC to a non-userspace address; `arch_enter_uspace` asserts that the entry
+    // PC is in userspace, and there is no use case for setting PC to a kernel address.
+    if !is_valid_user_pc(in_.pc as usize) {
+        return Err(Status::INVALID_ARGS);
+    }
+
     let out = arch.suspended_general_regs;
     debug_assert!(!out.is_null());
 
-    // SAFETY: `out` is the suspended thread's saved iframe, and the caller guarantees `in_`.
+    // SAFETY: `out` is the suspended thread's saved iframe.
     unsafe { (*out).regs = *in_ };
 
     Ok(())

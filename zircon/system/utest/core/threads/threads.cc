@@ -1891,6 +1891,161 @@ TEST(Threads, ThreadStartInvalidEntry) {
 #endif  // defined(__x86_64__)
 }
 
+void ExpectInvalidPcsRejected(const zx::thread& thread,
+                              const zx_thread_state_general_regs_t& orig_regs) {
+#ifdef __x86_64__
+  uintptr_t non_canonical = 0;
+  ASSERT_NO_FATAL_FAILURE(core_test_utils::X86LowestNonCanonicalAddr(non_canonical));
+  const uintptr_t kInvalidPcs[] = {
+      non_canonical,         // lowest non-canonical (1<<47 or 1<<56 w/ LA57)
+      ~(non_canonical - 1),  // lowest canonical upper half (0xffff800000000000 w/o LA57)
+      0xffffff8000000000UL,  // KERNEL_ASPACE_BASE
+      ~0UL,
+  };
+#elifdef __aarch64__
+  constexpr uintptr_t kInvalidPcs[] = {
+      0x1UL << 55u,
+      0xffff000000000000UL,  // KERNEL_ASPACE_BASE
+      ~0UL,
+  };
+#elifdef __riscv
+  constexpr uintptr_t kInvalidPcs[] = {
+      0x1UL << 38u,          // first invalid, Sv39 hole
+      0xffffffc000000000UL,  // KERNEL_ASPACE_BASE
+      ~0UL,
+  };
+#endif
+  for (uintptr_t invalid_pc : kInvalidPcs) {
+    zx_thread_state_general_regs_t bad_regs = orig_regs;
+    bad_regs.REG_PC = invalid_pc;
+    bad_regs.REG_STACK_PTR -= 16;
+#ifdef __x86_64__
+    bad_regs.fs_base = orig_regs.fs_base + 0x1000;
+    bad_regs.gs_base = orig_regs.gs_base + 0x1000;
+#elifdef __aarch64__
+    bad_regs.tpidr = orig_regs.tpidr + 0x1000;
+#endif
+    EXPECT_EQ(thread.write_state(ZX_THREAD_STATE_GENERAL_REGS, &bad_regs, sizeof(bad_regs)),
+              ZX_ERR_INVALID_ARGS);
+
+    zx_thread_state_general_regs_t current_regs{};
+    ASSERT_OK(thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &current_regs, sizeof(current_regs)));
+    ASSERT_NO_FATAL_FAILURE(general_regs_expect_eq(current_regs, orig_regs));
+#ifdef __x86_64__
+    EXPECT_EQ(current_regs.fs_base, orig_regs.fs_base);
+    EXPECT_EQ(current_regs.gs_base, orig_regs.gs_base);
+#elifdef __aarch64__
+    EXPECT_EQ(current_regs.tpidr, orig_regs.tpidr);
+#endif
+  }
+}
+
+// Regression test for https://fxbug.dev/505360538: setting PC to a kernel or
+// non-userspace address via zx_thread_write_state() during
+// ZX_EXCP_THREAD_STARTING must fail with ZX_ERR_INVALID_ARGS without mutating
+// the saved register state or panicking the kernel on userspace entry.
+TEST(Threads, WriteGeneralRegsInvalidPcOnThreadStarting) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  zx::channel exception_channel;
+  ASSERT_OK(zx::process::self()->create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER,
+                                                          &exception_channel));
+
+  TestThread test_thread;
+  ASSERT_NO_FATAL_FAILURE(test_thread.Init("WriteGeneralRegsInvalidPcOnThreadStarting"));
+  ASSERT_NO_FATAL_FAILURE(test_thread.Start(threads_test_wait_fn, event.get()));
+
+  zx::exception exception;
+  ASSERT_NO_FATAL_FAILURE(wait_thread_excp_type(test_thread.thread().get(), exception_channel.get(),
+                                                ZX_EXCP_THREAD_STARTING, 0,
+                                                exception.reset_and_get_address()));
+
+  zx_thread_state_general_regs_t orig_regs{};
+  ASSERT_OK(
+      test_thread.thread().read_state(ZX_THREAD_STATE_GENERAL_REGS, &orig_regs, sizeof(orig_regs)));
+  ASSERT_NO_FATAL_FAILURE(ExpectInvalidPcsRejected(test_thread.thread(), orig_regs));
+
+  // Close the debugger exception channel before resuming so ZX_EXCP_THREAD_EXITING
+  // does not hold the thread in the dying state.
+  exception_channel.reset();
+
+  uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
+  ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)));
+  exception.reset();
+
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(event.wait_one(ZX_USER_SIGNAL_1, zx::time::infinite(), nullptr));
+  ASSERT_NO_FATAL_FAILURE(test_thread.Wait());
+}
+
+// Verify that zx_thread_write_state() rejects kernel and non-userspace PC
+// values on a suspended thread across all architectures while still permitting
+// valid edge-case PCs (such as 0 and Top-Byte-Ignore tagged user pointers on
+// arm64).
+TEST(Threads, WriteGeneralRegsInvalidPcSuspended) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  TestThread test_thread;
+  ASSERT_NO_FATAL_FAILURE(test_thread.Init("WriteGeneralRegsInvalidPcSuspended"));
+  ASSERT_NO_FATAL_FAILURE(test_thread.Start(threads_test_wait_fn, event.get()));
+
+  wait_thread_blocked(test_thread.thread().get(), ZX_THREAD_STATE_BLOCKED_WAIT_ONE);
+
+  zx::suspend_token suspend_token;
+  ASSERT_NO_FATAL_FAILURE(suspend_thread_synchronous(test_thread.thread().get(),
+                                                     suspend_token.reset_and_get_address()));
+
+  zx_thread_state_general_regs_t orig_regs{};
+  ASSERT_OK(
+      test_thread.thread().read_state(ZX_THREAD_STATE_GENERAL_REGS, &orig_regs, sizeof(orig_regs)));
+  ASSERT_NO_FATAL_FAILURE(ExpectInvalidPcsRejected(test_thread.thread(), orig_regs));
+
+  // Zero is accepted as a valid user PC on all architectures (used for tests
+  // that intentionally fault on execution).
+  zx_thread_state_general_regs_t valid_regs = orig_regs;
+  valid_regs.REG_PC = 0;
+  EXPECT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &valid_regs,
+                                             sizeof(valid_regs)));
+
+  // Verify the highest valid userspace PC is accepted (catches off-by-one at
+  // the upper userspace boundary).
+#ifdef __x86_64__
+  uintptr_t non_canonical = 0;
+  ASSERT_NO_FATAL_FAILURE(core_test_utils::X86LowestNonCanonicalAddr(non_canonical));
+  valid_regs = orig_regs;
+  valid_regs.rip = non_canonical - 1;
+  EXPECT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &valid_regs,
+                                             sizeof(valid_regs)));
+#elifdef __aarch64__
+  valid_regs = orig_regs;
+  valid_regs.pc = (0x1UL << 55u) - 4;
+  EXPECT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &valid_regs,
+                                             sizeof(valid_regs)));
+
+  // Top-Byte-Ignore (TBI) tagged userspace addresses (bit 55 == 0, non-zero top
+  // byte) remain valid userspace PCs on arm64.
+  valid_regs = orig_regs;
+  valid_regs.pc = (0xaaUL << 56u) | (orig_regs.pc & ~(0xffUL << 56u));
+  EXPECT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &valid_regs,
+                                             sizeof(valid_regs)));
+#elifdef __riscv
+  valid_regs = orig_regs;
+  valid_regs.pc = (0x1UL << 38u) - 4;
+  EXPECT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &valid_regs,
+                                             sizeof(valid_regs)));
+#endif
+
+  // Restore original registers and let the thread exit cleanly.
+  ASSERT_OK(test_thread.thread().write_state(ZX_THREAD_STATE_GENERAL_REGS, &orig_regs,
+                                             sizeof(orig_regs)));
+  suspend_token.reset();
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(event.wait_one(ZX_USER_SIGNAL_1, zx::time::infinite(), nullptr));
+  ASSERT_NO_FATAL_FAILURE(test_thread.Wait());
+}
+
 #if defined(__x86_64__)
 
 // Test that zx_thread_write_state() does not allow setting RIP to a
