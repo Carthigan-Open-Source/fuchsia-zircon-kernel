@@ -7,6 +7,7 @@
 #include "pool-ffi.h"
 
 #include <new>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -43,6 +44,32 @@ void cpp_pool_begin(const Pool* pool, PoolIteratorState* out) {
 
 const Range* cpp_pool_iter_next(const Pool* pool, PoolIteratorState* state) {
   return state->it == pool->end() ? nullptr : &*state->it++;
+}
+
+bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
+                       const uint64_t* min_addr, const uint64_t* max_addr, uint64_t* out_addr) {
+  std::optional<uint64_t> min = min_addr ? std::optional(*min_addr) : std::nullopt;
+  std::optional<uint64_t> max = max_addr ? std::optional(*max_addr) : std::nullopt;
+  auto result = pool->Allocate(type, size, alignment, min, max);
+  if (result.is_error()) {
+    return false;
+  }
+  *out_addr = result.value();
+  return true;
+}
+
+bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size) {
+  return pool->Free(addr, size).is_ok();
+}
+
+bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,
+                     uint64_t* out_addr) {
+  auto result = pool->Resize(*original, new_size, min_alignment);
+  if (result.is_error()) {
+    return false;
+  }
+  *out_addr = result.value();
+  return true;
 }
 
 }  // extern "C"
