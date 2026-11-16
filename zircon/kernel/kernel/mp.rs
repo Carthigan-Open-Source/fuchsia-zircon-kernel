@@ -252,8 +252,10 @@ impl MpIpiTask {
 // `set_cpu_online` acquires this lock on secondary CPUs during bringup before per-CPU lockdep
 // state is initialized.
 ksync::declare_singleton_lock!(IpiTaskLock, crate::kernel::spinlock::SpinLock, cpu_align_exclusive,);
-// lock for serializing CPU hotplug/unplug operations
-crate::ksync_kernel::declare_singleton_mutex!(HotplugLock);
+crate::ksync_kernel::declare_singleton_mutex!(
+    /// Lock for serializing CPU hotplug, unplug, and system-suspend CPU offline/online operations.
+    pub HotplugLock
+);
 
 // Global mp state to track what the cpus are up to.
 #[repr(C)]
@@ -779,7 +781,7 @@ pub unsafe fn unplug_current_cpu() -> ! {
 /// This should be called in a thread context
 pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
     debug_assert!(!ints_disabled());
-    ksync::lock!(let _lock = HotplugLock::lock());
+    ksync::lock!(let lock = HotplugLock::lock());
 
     // Make sure all of the requested CPUs are offline
     if (cpu_mask & get_online_mask()) != 0 {
@@ -790,9 +792,8 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
         let cpu_id = highest_cpu_set(cpu_mask);
         cpu_mask &= !cpu_num_to_mask(cpu_id);
 
-        // SAFETY: `HotplugLock` serializes all hotplug and unplug operations, and `cpu_id` was
-        // verified offline above.
-        unsafe { platform_mp_cpu_hotplug(cpu_id) }?;
+        // SAFETY: `cpu_id` was verified offline under `HotplugLock` above.
+        unsafe { platform_mp_cpu_hotplug(cpu_id, lock.token()) }?;
     }
 
     Ok(())
@@ -974,10 +975,14 @@ pub fn mbx_interrupt_irq() {
 ///
 /// # Safety
 ///
-/// The caller must serialize this with every other hotplug and unplug of `cpu_id`, and `cpu_id`
-/// must be fully stopped (not still booting and not partway through halting).
-pub unsafe fn platform_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
-    // SAFETY: Caller upholds the serialization and stopped-CPU preconditions.
+/// `cpu_id` must be fully stopped (not still booting and not partway through halting).
+pub unsafe fn platform_mp_cpu_hotplug(
+    cpu_id: cpu_num_t,
+    _token: &LockToken<'_, HotplugLock>,
+) -> Result<(), Status> {
+    // SAFETY: `_token` proves `HotplugLock` is held (serializing all hotplug, unplug, and
+    // system-suspend CPU offline/online operations), and the caller guarantees `cpu_id` is fully
+    // stopped.
     unsafe { crate::arch_rs::mp_cpu_hotplug(cpu_id) }
 }
 

@@ -204,14 +204,24 @@ enum PowerOffConfirmation {
 }
 
 /// How `suspend_all_active` suspends the system.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum SuspendMode {
+#[derive(Copy, Clone)]
+enum SuspendMode<'a> {
     /// Transition the active non-boot CPUs to `Suspend`, then suspend the boot CPU with
     /// `platform_suspend_cpu`. See [`IdlePowerThread::transition_all_active_to_suspend`].
     Cpu,
     /// Transition the active non-boot CPUs to `Offline`, then suspend the system from the boot
     /// CPU with `platform_suspend_system`. See [`IdlePowerThread::suspend_system`].
-    System,
+    ///
+    /// Carries proof that [`mp::HotplugLock`] is held across the entire operation.
+    System(&'a LockToken<'a, mp::HotplugLock>),
+}
+
+impl SuspendMode<'_> {
+    /// Returns `true` if `self` is [`Self::System`].
+    #[inline]
+    const fn is_system(self) -> bool {
+        matches!(self, Self::System(_))
+    }
 }
 
 /// Pair of `(current, target)` states stored atomically in [`IdlePowerThread::state`].
@@ -305,10 +315,13 @@ crate::ksync_kernel::declare_singleton_mutex!(
     /// `transition_all_active_to_suspend` itself ignores additional active CPUs after its
     /// participating set is acquired.
     ///
-    /// Note: `suspend_system` cannot ignore additional active CPUs, since
-    /// `platform_suspend_system` requires that all secondary CPUs be powered off. If a secondary
-    /// CPU is brought online concurrently with `suspend_system`, `platform_suspend_system` will
-    /// fail with `Status::BAD_STATE` and the boot CPU will fall back to `platform_suspend_cpu`.
+    /// Note: `suspend_system` also acquires [`mp::HotplugLock`] (before `TransitionLock`) to
+    /// serialize secondary CPU offline and [`platform_mp_cpu_hotplug`] resume transitions with
+    /// [`mp::hotplug_cpu_mask`] and [`mp::unplug_cpu_mask`]. Because `platform_suspend_system`
+    /// requires that all secondary CPUs be powered off, if a secondary CPU started before
+    /// `HotplugLock` was acquired finishes coming online concurrently with `suspend_system`,
+    /// `platform_suspend_system` will fail with `Status::BAD_STATE` and the boot CPU will fall
+    /// back to `platform_suspend_cpu`.
     TransitionLock
 );
 
@@ -1093,21 +1106,22 @@ impl IdlePowerThread {
     /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and
     ///   `resume_timer_wake_vector_` initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
-    ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held.
-    /// - No concurrent CPU hotplug or unplug operations may occur for the duration of the call.
+    ///   permitted, with no spinlocks, [`mp::HotplugLock`], `TransitionLock`, or active
+    ///   `ChainLockTransaction` held.
     pub unsafe fn suspend_system(resume_at: zx_instant_boot_t) -> zx_instant_boot_t {
+        ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
         // System suspend requires that the platform both support it and be able to confirm that
         // the non-boot CPUs have powered off (see `suspend_all_active`).
         let can_confirm_power_off =
             platform_get_cpu_state(BOOT_CPU_ID) != Err(Status::NOT_SUPPORTED);
         let supports_system = platform_supports_suspend_system();
-        // SAFETY: Caller upholds the post-`LK_INIT_LEVEL_PLATFORM`, normal-thread, lock-free,
-        // and serialized hotplug/unplug preconditions.
+        // SAFETY: Caller upholds the post-`LK_INIT_LEVEL_PLATFORM`, normal-thread, and lock-free
+        // preconditions (`HotplugLock` is acquired above before `TransitionLock`).
         unsafe {
             Self::suspend_all_active(
                 resume_at,
                 if supports_system && can_confirm_power_off {
-                    SuspendMode::System
+                    SuspendMode::System(hotplug_guard.token())
                 } else {
                     SuspendMode::Cpu
                 },
@@ -1122,12 +1136,12 @@ impl IdlePowerThread {
     /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and
     ///   `resume_timer_wake_vector_` initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
-    ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held.
-    /// - When `mode == SuspendMode::System`, no concurrent CPU hotplug or unplug operations may
-    ///   occur for the duration of the call.
+    ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held
+    ///   (when `mode` is [`SuspendMode::System`], [`mp::HotplugLock`] is held as proven by its
+    ///   token).
     unsafe fn suspend_all_active(
         resume_at: zx_instant_boot_t,
-        mode: SuspendMode,
+        mode: SuspendMode<'_>,
     ) -> zx_instant_boot_t {
         // Ensure CPUs in `cpus_active_before_suspend` are not modified during the execution of
         // `suspend_all_active`.
@@ -1217,7 +1231,7 @@ impl IdlePowerThread {
         dprintf!(
             INFO,
             "{} non-boot CPUs...\n",
-            if mode == SuspendMode::System { "Taking offline" } else { "Suspending" },
+            if mode.is_system() { "Taking offline" } else { "Suspending" },
         );
 
         let suspend_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
@@ -1231,7 +1245,7 @@ impl IdlePowerThread {
             // For a system suspend, it is critical that each CPU has finished powering off (i.e.
             // completed PSCI CPU_OFF) before the boot CPU calls `platform_suspend_system`, so
             // require confirmation from the platform. If it cannot be confirmed, abort.
-            let active_to_suspend_result = if mode == SuspendMode::System {
+            let active_to_suspend_result = if mode.is_system() {
                 // SAFETY: `idle_power_thread` is an initialized `'static` per-CPU
                 // `IdlePowerThread` for non-boot CPU `cpu_id`, and `suspend_system`'s caller
                 // guarantees normal thread context with blocking permitted and no spinlocks or
@@ -1262,7 +1276,7 @@ impl IdlePowerThread {
                 // reported to be powered off before the timeout), or the request may still be
                 // pending (if the transition itself timed out), in which case the CPU may yet go
                 // offline. Either way, try to bring it back online (see below).
-                if mode == SuspendMode::System {
+                if mode.is_system() {
                     // `Acquire` synchronizes with state updates on `cpu_id`.
                     let state = idle_power_thread.state.load(Ordering::Acquire);
                     if state.current == State::Offline || state.target == State::Offline {
@@ -1272,7 +1286,7 @@ impl IdlePowerThread {
                 kernel_oops!(
                     "Failed to transition CPU {} to {:s}: {}\n",
                     cpu_id,
-                    if mode == SuspendMode::System { "offline" } else { "suspend" },
+                    if mode.is_system() { "offline" } else { "suspend" },
                     err.into_raw(),
                 );
                 break;
@@ -1288,7 +1302,7 @@ impl IdlePowerThread {
             dprintf!(
                 INFO,
                 "Done {} non-boot CPUs.\n",
-                if mode == SuspendMode::System { "taking offline" } else { "suspending" },
+                if mode.is_system() { "taking offline" } else { "suspending" },
             );
 
             // Set the resume timer before suspending the boot CPU.
@@ -1307,7 +1321,7 @@ impl IdlePowerThread {
 
             // For a system suspend, have the boot CPU's idle/power thread suspend the system
             // rather than just the boot CPU. See `run`.
-            if mode == SuspendMode::System {
+            if mode.is_system() {
                 // `Relaxed` suffices because `transition_from_to` below performs an `AcqRel`
                 // RMW on `boot_idle_power_thread.state`.
                 SYSTEM_SUSPEND_REQUESTED.store(true, Ordering::Relaxed);
@@ -1316,7 +1330,7 @@ impl IdlePowerThread {
             dprintf!(
                 INFO,
                 "Attempting to suspend {}...\n",
-                if mode == SuspendMode::System { "system from boot CPU" } else { "boot CPU" },
+                if mode.is_system() { "system from boot CPU" } else { "boot CPU" },
             );
 
             // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
@@ -1392,7 +1406,7 @@ impl IdlePowerThread {
         dprintf!(INFO, "Resuming non-boot CPUs...\n");
 
         let resume_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
-        if mode == SuspendMode::System {
+        if let SuspendMode::System(hotplug_token) = mode {
             // The CPUs were taken offline via their idle/power threads rather than unplugged (see
             // `suspend_system`), so their `TimerQueue`s, `DpcRunner`s, and pinned threads stayed
             // with them. If a CPU cannot be brought back online, migrate its timers to this CPU
@@ -1441,12 +1455,9 @@ impl IdlePowerThread {
                     continue;
                 }
 
-                // SAFETY: Running in a normal thread context with interrupts enabled where memory
-                // allocation and sleeping are permitted, serialized against concurrent
-                // hotplug/unplug operations by the caller's contract and `TransitionLock`, and
-                // `cpu_id` is a valid non-boot CPU ID confirmed powered off by
-                // `wait_for_cpu_power_off`.
-                if let Err(err) = unsafe { platform_mp_cpu_hotplug(cpu_id) } {
+                // SAFETY: `hotplug_token` proves `HotplugLock` is held, and `cpu_id` was confirmed
+                // powered off above by `wait_for_cpu_power_off`.
+                if let Err(err) = unsafe { platform_mp_cpu_hotplug(cpu_id, hotplug_token) } {
                     kernel_oops!(
                         "Failed to hotplug CPU {}: {}.  Leaving it offline.\n",
                         cpu_id,
@@ -1809,12 +1820,88 @@ crate::console::static_command!(
 #[cfg(ktest)]
 #[unittest::suite(name = "idle_power_thread_rust")]
 mod tests {
-    #[cfg(not(target_arch = "riscv64"))]
-    use crate::kernel::thread::sleep_relative;
-    #[cfg(not(target_arch = "riscv64"))]
-    use unittest::expect_eq;
+    use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
+    use unittest::{expect_eq, expect_false, expect_ge, expect_le, expect_true, unwrap_ok};
+    use zx_types::ZX_TIME_INFINITE_PAST;
+
+    /// Verifies that `IdlePowerThread::suspend_system` serializes against `mp::HotplugLock`.
+    #[test]
+    fn suspend_system_serializes_with_hotplug_lock() {
+        struct WorkerState {
+            entered: AtomicBool,
+            completed: AtomicBool,
+            suspend_start: AtomicU64,
+        }
+
+        extern "C" fn worker_entry(arg: *mut c_void) -> c_int {
+            // SAFETY: `arg` points to `state` on the stack of
+            // `suspend_system_serializes_with_hotplug_lock`, which joins this thread before
+            // `state` goes out of scope.
+            let state = unsafe { &*(arg as *const WorkerState) };
+            // `Release` pairs with `Acquire` in the test thread's wait loop.
+            state.entered.store(true, Ordering::Release);
+            // SAFETY: Runs on a normal kernel thread after `LK_INIT_LEVEL_PLATFORM` with no locks
+            // held.
+            let start = unsafe { IdlePowerThread::suspend_system(ZX_TIME_INFINITE_PAST) };
+            // `Relaxed` suffices because `completed.store(..., Release)` below publishes `start`.
+            state.suspend_start.store(start as u64, Ordering::Relaxed);
+            // `Release` pairs with `Acquire` loads of `completed` (and `worker.join`) on the test
+            // thread.
+            state.completed.store(true, Ordering::Release);
+            0
+        }
+
+        let had_unreported = WakeEvent::has_pending_wake_events();
+        let _cleanup = zr::defer(|| {
+            if !had_unreported {
+                WakeEvent::discard_wake_event_report();
+            }
+        });
+
+        let before = current_boot_time().0;
+        let state = WorkerState {
+            entered: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            suspend_start: AtomicU64::new(0),
+        };
+        let state_ref = &state;
+
+        let worker = {
+            ksync::lock!(let _hotplug_guard = mp::HotplugLock::get().lock());
+
+            // SAFETY: `worker_entry` and `state_ref` are valid, and `worker` is joined below
+            // before `state` goes out of scope.
+            let worker = unwrap_ok!(unsafe {
+                create_with_priority(
+                    c"suspend_hotplug_lock".as_ptr(),
+                    worker_entry,
+                    (&raw const *state_ref).cast_mut().cast::<c_void>(),
+                    DEFAULT_PRIORITY,
+                )
+            });
+            // SAFETY: `worker` was just created and has not been resumed or joined yet.
+            unsafe { worker.resume() };
+
+            while !state_ref.entered.load(Ordering::Acquire) {
+                let _ = sleep_relative(DurationMono(zx_usec(200)));
+            }
+            // Give the worker thread time to reach `HotplugLock::lock()` and verify it cannot
+            // complete `suspend_system` while `_hotplug_guard` is held.
+            let _ = sleep_relative(DurationMono(zx_msec(10)));
+            expect_false!(state_ref.completed.load(Ordering::Acquire));
+            worker
+        };
+
+        // SAFETY: `worker` was created above and has not been joined yet.
+        let ret = unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) });
+        expect_eq!(ret, 0);
+        expect_true!(state_ref.completed.load(Ordering::Acquire));
+        let suspend_start = state_ref.suspend_start.load(Ordering::Relaxed) as zx_instant_boot_t;
+        expect_ge!(suspend_start, before);
+        expect_le!(suspend_start, current_boot_time().0);
+    }
 
     /// Verifies that `SuspendMode::System` restores all active CPUs after system suspend/resume.
     #[test]
@@ -1844,13 +1931,16 @@ mod tests {
             let online_before = mp::get_online_mask();
             let active_before = peek_active_mask();
 
-            // SAFETY: Kernel unit tests run in normal thread context after
-            // `LK_INIT_LEVEL_PLATFORM` with no locks held.
-            unsafe {
-                IdlePowerThread::suspend_all_active(
-                    current_boot_time().0.saturating_add(zx_msec(100)),
-                    SuspendMode::System,
-                );
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_msec(100)),
+                        SuspendMode::System(hotplug_guard.token()),
+                    );
+                }
             }
 
             // `suspend_all_active` waits for each CPU's idle/power thread to become active again,
