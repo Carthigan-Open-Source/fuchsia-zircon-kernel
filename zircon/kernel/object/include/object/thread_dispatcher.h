@@ -75,8 +75,6 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
 
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 
-void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);
-
 uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
 }
 
@@ -114,9 +112,6 @@ class ThreadDispatcher final : public Dispatcher {
 
   static ThreadDispatcher* GetCurrent() { return rust_thread_current_user_thread(); }
 
-  // Terminates the current thread. Does not return.
-  static void ExitCurrent() __NO_RETURN { Thread::Current::Exit(0); }
-
   // Asserts that the Rust ThreadDispatcherState's canary is valid.
   void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
 
@@ -152,7 +147,7 @@ class ThreadDispatcher final : public Dispatcher {
   ProcessDispatcher* process() const { return rust_thread_dispatcher_get_process(this); }
 
   // Returns the lower level kernel thread backing this dispatcher, or nullptr once
-  // ExitingCurrent() has cleared it.
+  // ThreadDispatcher::exiting_current() has cleared it.
   Thread* core_thread() const TA_REQ(get_lock()) { return core_thread_; }
 
   // Stores the register values userspace will start executing with. Only meaningful before the
@@ -200,10 +195,6 @@ class ThreadDispatcher final : public Dispatcher {
     return static_cast<Blocked>(
         rust_thread_dispatcher_set_blocked_reason(static_cast<uint32_t>(reason)));
   }
-
-  // This is called from Thread as it is exiting, just before it stops for good.
-  // It is an error to call this on anything other than the current thread.
-  void ExitingCurrent() { rust_thread_dispatcher_exiting_current(this); }
 
   class CoreThreadObservation {
    public:

@@ -5768,25 +5768,6 @@ pub unsafe extern "C" fn rust_owned_wait_queue_destroy(wait_queue: *mut bindings
     unsafe { owq.teardown() };
 }
 
-/// C++ FFI entry point for `OwnedWaitQueue::DisownAllQueues()`.
-///
-/// # Safety
-///
-/// `t` must point to a live [`Thread`] satisfying the preconditions of
-/// [`OwnedWaitQueue::disown_all_queues`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_disown_all_queues(t: *mut bindings::Thread) {
-    debug_assert!(!t.is_null());
-    // SAFETY: C++ passes a non-null pointer to a live `Thread`.
-    let thread: &Thread = unsafe { &*t.cast::<Thread>() };
-    // SAFETY: The C++ declaration is `TA_EXCL(chainlock_transaction_token, t->get_lock())`, and
-    // the caller (the exiting thread) upholds the remaining preconditions of
-    // `disown_all_queues`.
-    unsafe { OwnedWaitQueue::disown_all_queues(thread) };
-}
-
 /// C++ FFI entry point for `OwnedWaitQueue::GetEffectiveProfile()`.
 ///
 /// # Safety

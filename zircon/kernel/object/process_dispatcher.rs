@@ -696,10 +696,19 @@ impl ProcessDispatcher {
     /// # Panics
     ///
     /// Panics if the calling thread is not a user thread.
-    pub fn exit_current(retcode: i64) -> ! {
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold the [`ThreadDispatcher::exit_current`] preconditions (the calling
+    /// thread is a valid, live, non-idle running user thread after `ConstructFirstThread`,
+    /// interrupts are enabled, blocking is permitted, and no `ChainLockTransaction`, thread lock,
+    /// `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU).
+    pub unsafe fn exit_current(retcode: i64) -> ! {
         let current = ThreadDispatcher::try_get_current()
             .expect("ProcessDispatcher::exit_current called on a non-user thread");
-        current.process().exit(retcode)
+        // SAFETY: `current.process()` is the current process, and the caller upholds the
+        // `ThreadDispatcher::exit_current` preconditions.
+        unsafe { current.process().exit(retcode) }
     }
 
     /// Returns whether this `ProcessDispatcher` is the current process.
@@ -1014,7 +1023,12 @@ impl ProcessDispatcher {
     /// Exits this process with the given return code. It is an error to call this on anything
     /// other than the current process. Please use `exit_current()` instead of calling this
     /// directly.
-    fn exit(&self, retcode: i64) -> ! {
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the current process, and the caller must uphold the
+    /// [`ThreadDispatcher::exit_current`] preconditions.
+    unsafe fn exit(&self, retcode: i64) -> ! {
         ltrace_entry_obj!(self);
 
         debug_assert!(self.is_current());
@@ -1053,7 +1067,8 @@ impl ProcessDispatcher {
             self.set_state_locked(guard.as_mut(), ProcessState::Dying);
         }
 
-        ThreadDispatcher::exit_current()
+        // SAFETY: Forwarded from the caller; `guard` was dropped above.
+        unsafe { ThreadDispatcher::exit_current() }
     }
 
     /// Kills this process with the given return code.

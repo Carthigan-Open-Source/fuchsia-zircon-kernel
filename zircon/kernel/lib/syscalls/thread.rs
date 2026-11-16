@@ -112,7 +112,10 @@ pub fn sys_thread_start_regs(
 #[syscall]
 pub fn sys_thread_exit() {
     ltrace_entry!();
-    ThreadDispatcher::exit_current();
+    // SAFETY: Syscalls execute on a running user thread after `ConstructFirstThread` with
+    // interrupts enabled, blocking permitted, and no spinlocks, thread locks, or
+    // `ChainLockTransaction` held.
+    unsafe { ThreadDispatcher::exit_current() };
 }
 
 #[syscall]

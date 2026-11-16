@@ -117,9 +117,6 @@ FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage,
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread) { ktl::destroy_at(thread); }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) { Thread::Current::Exit(retcode); }
-
 static_assert(sizeof(ffi::Uninitialized<ThreadLockGuard>) == sizeof(ThreadLockGuard));
 static_assert(alignof(ffi::Uninitialized<ThreadLockGuard>) == alignof(ThreadLockGuard));
 

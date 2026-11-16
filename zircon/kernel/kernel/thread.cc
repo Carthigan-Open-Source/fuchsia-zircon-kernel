@@ -14,49 +14,26 @@
 #include "kernel/thread.h"
 
 #include <assert.h>
-#include <debug.h>
-#include <lib/arch/intrin.h>
-#include <lib/counters.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
-#include <lib/zircon-internal/macros.h>
-#include <platform.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <zircon/errors.h>
 #include <zircon/types.h>
 
-#include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <arch/thread.h>
-#include <kernel/auto_preempt_disabler.h>
 #include <kernel/cpu.h>
 #include <kernel/dpc.h>
-#include <kernel/ffi.h>
 #include <kernel/idle_power_thread.h>
-#include <kernel/lazy_owned_wait_queue.h>
 #include <kernel/lockdep.h>
 #include <kernel/mp.h>
 #include <kernel/percpu.h>
 #include <kernel/scheduler.h>
-#include <kernel/thread_ffi.h>
 #include <ktl/atomic.h>
-#include <lk/main.h>
 #include <lockdep/lockdep.h>
 #include <object/thread_dispatcher.h>
-#include <vm/kstack.h>
-#include <vm/vm.h>
-#include <vm/vm_address_region.h>
-#include <vm/vm_aspace.h>
 
 #include <ktl/enforce.h>
-
-// kernel counters.
-// The counters below never decrease.
-//
-// counts the number of detached Threads that exited. Never decreases.
-KCOUNTER(thread_detached_exit_count, "thread.detached_exit")
 
 namespace {
 
@@ -165,184 +142,6 @@ Thread::Thread(ktl::string_view name) {
 #if WITH_LOCK_DEP
   lockdep::SystemInitThreadLockState(&lock_state());
 #endif
-}
-
-/**
- * @brief  Terminate the current thread
- *
- * Current thread exits with the specified return code.
- *
- * This function does not return.
- */
-__NO_RETURN void Thread::Current::Exit(int retcode) {
-  Thread* const current_thread = Thread::Current::Get();
-  current_thread->canary_.Assert();
-  DEBUG_ASSERT(!current_thread->IsIdle());
-
-  if (ThreadDispatcher* user_thread = current_thread->user_thread()) {
-    DEBUG_ASSERT(!arch_ints_disabled());
-    user_thread->ExitingCurrent();
-  }
-
-  // Start by locking this thread, and setting the flag which indicates that it
-  // can no longer be the owner of any OwnedWaitQueues in the system.  This will
-  // ensure that the OWQ code no longer allows the thread to become the owner of
-  // any queues.
-  //
-  AnnotatedAutoPreemptDisabler aapd;
-  InterruptDisableGuard irqd;
-  {
-    SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                               CLT_TAG("Thread::Current::Exit deny WQ ownership")};
-    current_thread->can_own_wait_queues_ = false;
-  }
-
-  // Now that that we can no longer own queues, we can disown any queues that we
-  // currently happen to own.
-  OwnedWaitQueue::DisownAllQueues(current_thread);
-
-  // Now, to complete the exit operation, we must be holding this thread's lock in
-  // addition to the global thread list lock.
-  bool queue_free_dpc{false};
-  {
-    Guard<SpinLock, NoIrqSave> list_guard{&get_list_lock()};
-    SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                               CLT_TAG("Thread::Current::Exit finish in list_guard")};
-
-    // enter the dead state and finish any migration.
-    Scheduler::RunInLockedCurrentScheduler([current_thread](Scheduler&) {
-      ChainLockTransaction::AssertActive();
-      current_thread->get_lock().AssertHeld();
-      current_thread->set_death();
-    });
-    current_thread->task_state_.set_retcode(retcode);
-    current_thread->CallMigrateFnLocked(Thread::MigrateStage::Exiting);
-
-    // if we're detached, then do our teardown here
-    if (current_thread->flags_.load(ktl::memory_order_relaxed) & THREAD_FLAG_DETACHED) {
-      kcounter_add(thread_detached_exit_count, 1);
-
-      // remove it from global lists and drop the global list lock.
-      current_thread->EraseFromListsLocked();
-      list_guard.Release();
-
-      // Remember to queue a dpc to free the stack and, optionally, the thread
-      // structure
-      //
-      // We are detached and will need to queue a DPC in order to clean up our
-      // thread structure and stack after we are gone.  Queueing a DPC will
-      // involve signaling the DPC thread, so we (technically) need to drop our
-      // thread's lock and end our current chain lock transaction  before doing
-      // so.
-      //
-      // Preemption is disabled, interrupts are off, and DPC threads always run
-      // on the CPU they were queued from.  Because of this, we can be sure that
-      // the DPC thread is not going to preempt us and free our stack out from
-      // under us before we manage to complete our final reschedule and context
-      // switch.
-      //
-      // TODO(johngro): I cannot think of a way where waking up a DPC thread
-      // should result in us deadlocking in a lock cycle.  Logically, our
-      // current thread is no longer visible to anyone.
-      //
-      // 1) We are the currently running thread in a scheduler which cannot
-      //    currently reschedule (until we drop into our final reschedule).
-      // 2) We are not in any wait queues.
-      // 3) We have become disconnected from our ThreadDispatcher and all
-      //    handles referring to it.
-      //
-      // Waking the DPC thread would involve holding the DPC thread's lock and
-      // its wait queues lock in order to remove the thread from the queue,
-      // followed by holding our schedulers lock to insert the DPC thread.
-      //
-      // In _theory_ it should be OK to use our existing ChainLockTransaction to
-      // queue the DPC while holding our thread's lock.  If we can prove that
-      // this is safe, it may be a good idea to come back here later and queue
-      // the DPC while holding the thread's lock, just to simplify the structure
-      // of the code around here.
-      if (current_thread->stack_.base() ||
-          (current_thread->flags_.load(ktl::memory_order_relaxed) & THREAD_FLAG_FREE_STRUCT)) {
-        queue_free_dpc = true;
-      }
-    } else {
-      // Looks like we didn't need the global list lock after all.  Drop it and
-      // signal anyone who is waiting to join us.
-      list_guard.Release();
-
-      // Our thread is both running, and exiting.  It is not a member of any
-      // wait queue, and cannot be rescheduled (preemption is disabled).  It
-      // should not be possible for it to be involved in any lock cycles, so we
-      // are free to keep trying to to wake our joiners until we finally
-      // succeed.
-      //
-      // Do not drop our thread's lock here, we *must* hold it until after the
-      // final reschedule is complete.  Failure to do this means that a joiner
-      // thread might wake up and free our stack out from under us before our
-      // final reschedule.
-      //
-      // TODO(johngro): TryWakeJoiners may need to lock a wait queue and more
-      // than one thread in order to wake the current set of joiners.  We have
-      // already finalized our transaction at this point, and are still holding
-      // a lock.  Bending the rules here requires that we do something we really
-      // don't want to be doing, which is to undo the Finalized state of the
-      // transaction while we are still holding a lock.
-      //
-      // It would be *much* cleaner if we didn't have to do this.  We would
-      // rather be in a position to drop our thread's lock and allow an
-      // unconditional wake of our joiners instead.
-      //
-      // So, look introducing a new lock (the thread cleanup spinlock?) which
-      // could provide us the protection we would need.  The idea would be:
-      //
-      // 1) Earlier in this function, obtain this new cleanup lock.
-      // 2) When we get to here, drop the thread's lock for the wakeup
-      //    operation.
-      // 3) Once wakeup is complete, re-obtain the thread's lock.
-      // 4) Drop the cleanup lock.
-      // 5) Enter the final reschedule.
-      //
-      // On the joiner/cleanup side of things, the last joiner out of the door
-      // would just need to:
-      //
-      // 1) Obtain the cleanup lock.
-      // 2) Obtain the thread's lock.
-      // 3) Drop all locks.  We have now synced up with everyone else and should
-      //    be free to cleanup the memory now.
-      ChainLockTransaction& active_clt = ChainLockTransaction::ActiveRef();
-      active_clt.Restart(CLT_TAG("Thread::Current::Exit wake joiners"));
-      while (current_thread->task_state_.TryWakeJoiners(ZX_OK) == false) {
-        // Note, we are still holding the current thread's lock, so we cannot
-        // fully relax the active CLT (which would demand that we hold zero
-        // locks).  See the note above about potentially finding a way to be
-        // able to drop the current thread's lock here.
-        arch::Yield();
-      }
-    }
-
-    if (!queue_free_dpc) {
-      // Drop into the final reschedule while still holding our lock.  There
-      // should be no coming back from this.  We may have gotten here because we
-      // were still joinable, or because we were detached but had a statically
-      // allocated stack/thread-struct, but either way, we don't need to drop and
-      // re-acquire our thread's lock in order to finish exiting at this point.
-      Scheduler::RescheduleInternal(current_thread);
-      panic("somehow fell through thread_exit()\n");
-    }
-  }
-
-  // It should not be possible to get to this point without needing to drop our
-  // locks and queue a DPC to clean ourselves up.
-  ASSERT(queue_free_dpc);
-  Dpc free_dpc(&Thread::FreeDpc, current_thread);
-  [[maybe_unused]] zx_status_t status = DpcRunner::Enqueue(free_dpc);
-  DEBUG_ASSERT(status == ZX_OK);
-
-  // Relock our thread one last time before dropping into our final reschedule
-  // operation.
-  SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                             CLT_TAG("Thread::Current::Exit final reschedule")};
-  Scheduler::RescheduleInternal(current_thread);
-  panic("somehow fell through thread_exit()\n");
 }
 
 /**

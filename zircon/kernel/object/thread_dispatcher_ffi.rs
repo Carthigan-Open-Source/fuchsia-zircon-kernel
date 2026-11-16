@@ -72,7 +72,7 @@ unsafe extern "C" {
     );
 
     /// Loads the lower level kernel thread from a ThreadDispatcher, which is null once
-    /// `ExitingCurrent()` has cleared it.
+    /// `ThreadDispatcher::exiting_current()` has cleared it.
     ///
     /// # Safety
     ///
@@ -191,22 +191,6 @@ pub extern "C" fn rust_thread_dispatcher_suspend(thread: &ThreadDispatcher) -> z
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_dispatcher_resume(thread: &ThreadDispatcher) {
     thread.resume();
-}
-
-/// Called when the current thread is exiting.
-///
-/// # Safety
-///
-/// `thread` must be the `ThreadDispatcher` of the currently running user thread, which is exiting
-/// (from `Thread::Current::Exit`) and will never reenter userspace, and the calling thread must
-/// hold no spinlocks or chain locks and be in a valid state to block.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_exiting_current(thread: &ThreadDispatcher) {
-    // SAFETY: `Thread::Current::Exit` calls this (via `ThreadDispatcher::ExitingCurrent`) on the
-    // exiting current thread's own `user_thread_` with interrupts enabled, before disabling
-    // preemption or acquiring any spinlocks or chain locks, and the thread never returns to
-    // userspace afterwards.
-    unsafe { thread.exiting_current() };
 }
 
 /// Sets the blocked reason of the current thread and returns the previous one.

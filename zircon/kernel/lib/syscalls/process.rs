@@ -214,7 +214,10 @@ pub fn sys_process_start(
 #[syscall]
 pub fn sys_process_exit(retcode: i64) {
     ltracef!("retcode {}\n", retcode);
-    ProcessDispatcher::exit_current(retcode)
+    // SAFETY: Syscalls execute on a running user thread after `ConstructFirstThread` with
+    // interrupts enabled, blocking permitted, and no spinlocks, thread locks, or
+    // `ChainLockTransaction` held.
+    unsafe { ProcessDispatcher::exit_current(retcode) }
 }
 
 #[syscall]

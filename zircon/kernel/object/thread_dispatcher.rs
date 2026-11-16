@@ -709,7 +709,7 @@ impl ThreadDispatcher {
         } else {
             // core_thread.suspend() only fails if the underlying thread is already dead,
             // which we should ignore here to match the behavior of core_thread.resume();
-            // our ExitingCurrent() callback will run shortly to clean us up
+            // our `exiting_current()` callback will run shortly to clean us up
             // SAFETY: `core_thread` is live; this dispatcher holds it until it exits.
             let _ = unsafe { core_thread.suspend() };
         }
@@ -718,8 +718,19 @@ impl ThreadDispatcher {
     }
 
     /// Terminates the current thread. Does not return.
-    pub fn exit_current() -> ! {
-        crate::kernel::thread::current_exit(0)
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - The calling CPU's per-CPU state is initialized and `ConstructFirstThread` has completed,
+    ///   with the current thread being a valid, live, non-idle user [`Thread`] in
+    ///   `ThreadStateKind::Running`.
+    /// - Interrupts are enabled (`!ints_disabled()`), blocking is permitted
+    ///   (`!blocking_disallowed()`), and no `ChainLockTransaction`, thread lock,
+    ///   `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU.
+    pub unsafe fn exit_current() -> ! {
+        // SAFETY: Forwarded from the caller's preconditions.
+        unsafe { crate::kernel::thread::current_exit(0) }
     }
 
     /// Sets the exception dispatcher and exceptionate type for the thread.

@@ -12872,8 +12872,7 @@ impl Scheduler {
         callable(self)
     }
 
-    /// Run the passed callable while holding the current CPU's scheduler's lock
-    /// (`Scheduler::RunInLockedCurrentScheduler`).
+    /// Run the passed callable while holding the current CPU's scheduler's lock.
     ///
     /// Used by routines in `kernel/thread.rs` who need to change the current thread's state, but
     /// need to be holding the current scheduler's lock in order to do so.
@@ -14053,8 +14052,7 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     }
 }
 
-/// Internal reschedule entry point used for initial thread startup, suspension, and exit
-/// (`Scheduler::RescheduleInternal`).
+/// Internal reschedule entry point used for initial thread startup, suspension, and exit.
 ///
 /// On return, `current_thread`'s lock has been re-acquired as the sole lock in the active,
 /// finalized `clt_token`, with interrupts still disabled.
@@ -14139,20 +14137,6 @@ pub unsafe extern "C" fn rust_scheduler_unblock_list(list: *mut UnblockList) {
 pub unsafe extern "C" fn rust_scheduler_unblock_idle(thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
     unsafe { unblock_idle(thread) };
-}
-
-/// Reschedules `current_thread` unconditionally during thread startup or exit.
-///
-/// # Safety
-/// `current_thread` must be the current CPU's active thread, with its lock the sole
-/// lock held by an active, finalized `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token, current_thread->get_lock())`) and no
-/// conflicting `ChainLockProof` or live borrow of `current_thread`'s lock-protected
-/// state; interrupts must be disabled and no `queue_lock_` may be held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_reschedule_internal(current_thread: *mut Thread) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { reschedule_internal_raw(current_thread) };
 }
 
 impl Scheduler {

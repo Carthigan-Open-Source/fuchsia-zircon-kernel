@@ -48,12 +48,6 @@ class OwnedWaitQueue : public WaitQueueBase, public fbl::DoublyLinkedListable<Ow
   // No copy or move is permitted.
   DISALLOW_COPY_ASSIGN_AND_MOVE(OwnedWaitQueue);
 
-  // Release ownership of all wait queues currently owned by |t| and update
-  // bookkeeping as appropriate.  This is meant to be called from the thread
-  // itself and therefore it is assumed that the thread in question is not
-  // blocked on any other wait queues.
-  static void DisownAllQueues(Thread* t) TA_EXCL(chainlock_transaction_token, t->get_lock());
-
   // Get the effective profile of an OwnedWaitQueue. The effective profile of an
   // OwnedWaitQueue is the composition of the effective profiles of all the
   // threads currently waiting in that queue. As such, the effective profile may
@@ -137,7 +131,6 @@ void cpp_thread_unblock_list_init(ffi::Uninitialized<Thread::UnblockList>* list)
 void cpp_thread_unblock_list_destroy(Thread::UnblockList* list);
 
 void rust_owned_wait_queue_destroy(OwnedWaitQueue* wait_queue);
-void rust_owned_wait_queue_disown_all_queues(Thread* t);
 void rust_owned_wait_queue_get_effective_profile(const OwnedWaitQueue* wait_queue,
                                                  SchedulerState::EffectiveProfile* out_profile);
 }  // extern "C"

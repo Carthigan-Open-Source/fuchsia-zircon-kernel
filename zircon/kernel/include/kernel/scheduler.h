@@ -158,7 +158,6 @@ Thread* cpp_unblock_list_pop_back(Thread::UnblockList* list);
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);
 void rust_scheduler_unblock_idle(Thread* thread);
-void rust_scheduler_reschedule_internal(Thread* current_thread);
 cpu_mask_t rust_scheduler_peek_active_mask();
 void rust_scheduler_set_idle(const Scheduler* sched, bool is_idle);
 void rust_scheduler_set_curr_cpu_active(bool is_active);
@@ -365,10 +364,6 @@ class Scheduler {
       TA_REQ(chainlock_transaction_token, thread->get_lock()) {
     rust_kernel_scheduler_remove_first_thread(thread);
   }
-  static void RescheduleInternal(Thread* current_thread)
-      TA_REQ(chainlock_transaction_token, current_thread->get_lock()) {
-    rust_scheduler_reschedule_internal(current_thread);
-  }
 
   // Finish unblocking a thread.  This function expects the thread to be locked
   // when called.  It will:
@@ -446,19 +441,6 @@ class Scheduler {
   // Requires limits.size() <= num CPUs.
   static void UpdateProcessingLimits(ktl::span<zx_cpu_perf_limit_t> limits) TA_EXCL(queue_lock_) {
     rust_scheduler_update_processing_limits(limits.data(), limits.size());
-  }
-
-  // Run the passed callable while holding the current CPU's scheduler's lock.
-  // Used by routines in thread.cc who need to change the current thread's
-  // state, but need to be holding the current scheduler's lock in order to do
-  // so.
-  template <typename Callable>
-    requires requires(Scheduler& scheduler, Callable callable) { callable(scheduler); }
-  static auto RunInLockedCurrentScheduler(Callable callable) {
-    DEBUG_ASSERT(arch_ints_disabled());
-    Scheduler& scheduler = *Get();
-    Guard<MonitoredSpinLock, NoIrqSave> queue_guard{&scheduler.queue_lock_, SOURCE_TAG};
-    return callable(scheduler);
   }
 
   // Set/clears the current cpu's bit in the global mp_active_mask.  Holds the

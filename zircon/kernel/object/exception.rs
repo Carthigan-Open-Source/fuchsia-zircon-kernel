@@ -446,7 +446,10 @@ pub unsafe fn dispatch_user_exception(
 
     // Either the current thread or its whole process was killed, we can now stop
     // it from running.
-    ThreadDispatcher::exit_current();
+    // SAFETY: Discharged by `dispatch_user_exception`'s `# Safety` contract (running user thread
+    // after `ConstructFirstThread` with interrupts enabled, blocking permitted, and no locks or
+    // `ChainLockTransaction` held).
+    unsafe { ThreadDispatcher::exit_current() };
 }
 
 /// Prints the common architecture-independent fields in `arch_exception_context`.

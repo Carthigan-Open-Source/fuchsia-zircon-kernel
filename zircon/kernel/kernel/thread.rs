@@ -31,7 +31,7 @@ use zx_types::{
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
-use crate::kernel::dpc::Dpc;
+use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32, RelaxedAtomicU64};
@@ -73,7 +73,6 @@ unsafe extern "C" {
         name_len: usize,
     );
     fn cpp_thread_destroy(thread: *mut Thread);
-    fn cpp_thread_current_exit(retcode: i32) -> !;
     fn cpp_thread_lock_guard_init(
         guard: *mut lock_guard_bindings::ThreadLockGuard,
         thread: *mut Thread,
@@ -467,6 +466,8 @@ static_assert!(align_of::<MigrateList>() == align_of::<*mut c_void>());
 //
 // counts the number of Threads successfully created.
 crate::counters::define_kcounter!(THREAD_CREATE_COUNT, "thread.create", Sum);
+// counts the number of detached Threads that exited. Never decreases.
+crate::counters::define_kcounter!(THREAD_DETACHED_EXIT_COUNT, "thread.detached_exit", Sum);
 // counts the number of Threads joined. Never decreases.
 crate::counters::define_kcounter!(THREAD_JOIN_COUNT, "thread.join", Sum);
 // counts the number of calls to resume() that succeeded.
@@ -1420,11 +1421,10 @@ impl TaskState {
     /// caller needs to back off (drop all currently held chain locks) and try
     /// again.
     ///
-    /// `Thread::Current::Exit` restarts its finalized transaction before calling this in a loop
-    /// with its own lock held. On `true`, `wake_all_locked` finalizes the transaction and
-    /// `guard.release()` drops the queue lock (`ChainLock::release` does not require an
-    /// unfinalized transaction); on `false`, either `acquire_or_backoff` or `wake_all_locked`
-    /// backed off without finalizing.
+    /// [`current_exit`] restarts its finalized transaction before calling this in a loop with its
+    /// own lock held. On `true`, `wake_all_locked` finalizes the transaction and `guard.release()`
+    /// drops the queue lock (`ChainLock::release` does not require an unfinalized transaction); on
+    /// `false`, either `acquire_or_backoff` or `wake_all_locked` backed off without finalizing.
     ///
     /// # Safety
     ///
@@ -1436,7 +1436,7 @@ impl TaskState {
     ///   `self.retcode_wait_queue` is live across this call, and no `&Thread` for any joiner
     ///   thread in `self.retcode_wait_queue` is live across this call unless the caller otherwise
     ///   keeps that thread alive.
-    pub unsafe fn try_wake_joiners(
+    unsafe fn try_wake_joiners(
         &self,
         status: impl Into<Result<(), Status>>,
         clt_token: &ChainLockTransactionToken,
@@ -3158,13 +3158,13 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// `dpc` must be the `Dpc` that `Thread::Current::Exit` queued for its detached thread (as
-    /// copied and invoked by the DPC worker), whose `arg` is that exiting thread; nothing else
-    /// may free that thread.
+    /// `dpc` must be the `Dpc` that [`current_exit`] queued for its detached thread (as copied and
+    /// invoked by the DPC worker), whose `arg` is that exiting thread; nothing else may free that
+    /// thread.
     unsafe fn free_dpc(dpc: &Dpc) {
         let t = dpc
             .arg::<Thread>()
-            .expect("Thread::FreeDpc is always queued with the exiting thread as its argument");
+            .expect("Thread::free_dpc is always queued with the exiting thread as its argument");
 
         {
             // SAFETY: `t` is the exiting thread, which stays allocated until
@@ -3318,8 +3318,7 @@ impl Thread {
         drop(old);
     }
 
-    /// Invokes the thread's migrate callback (if set) for `stage` (`Thread::CallMigrateFnLocked`),
-    /// without forming a `&Thread`.
+    /// Invokes the thread's migrate callback (if set) for `stage`, without forming a `&Thread`.
     ///
     /// # Safety
     ///
@@ -6424,14 +6423,293 @@ pub unsafe fn spawn(
     Ok(thread)
 }
 
-/// Terminates the current thread with the given return code. Does not return.
+/// Terminate the current thread (`Thread::Current::Exit`).
 ///
-/// Nothing on the current stack is dropped, since control never comes back. That is a leak
-/// rather than unsoundness, so this is a safe function, matching [`r#yield`].
-pub fn current_exit(retcode: i32) -> ! {
-    // SAFETY: `Thread::Current::Exit` unwinds the kernel stack of the calling thread and never
-    // returns, which is what the `!` return type on the declaration states.
-    unsafe { cpp_thread_current_exit(retcode) }
+/// Current thread exits with the specified return code.
+///
+/// This function does not return.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's per-CPU state is initialized and `ConstructFirstThread` has completed, with
+///   the current thread being a valid, live, non-idle [`Thread`] in `ThreadStateKind::Running`.
+/// - Blocking is permitted (`!blocking_disallowed()`), and no [`ChainLockTransaction`], thread
+///   lock, `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU.
+/// - If the current thread has an attached `user_thread` (`ThreadDispatcher`), interrupts are
+///   enabled (`!ints_disabled()`).
+pub unsafe fn current_exit(retcode: i32) -> ! {
+    let current_thread = current_get();
+    debug_assert!(!current_thread.is_null() && current_thread.is_aligned());
+    // SAFETY: Caller guarantees `current_thread` points to a valid, live, non-idle `Thread`.
+    unsafe { Thread::assert_canary_ptr(current_thread) };
+    // SAFETY: `current_thread` is a valid, live `Thread`.
+    debug_assert!(!unsafe { Thread::is_idle_ptr(current_thread) });
+
+    // SAFETY: `current_thread` is a valid, live `Thread`, and its `user_thread` holds a strong
+    // `fbl::RefPtr<ThreadDispatcher>` that stays alive until `Thread::~Thread()` runs in
+    // `free_thread_resources`.
+    if let Some(user_thread) = unsafe { Thread::user_thread_ptr(current_thread).as_ref() } {
+        debug_assert!(!crate::arch_rs::ints_disabled());
+        // SAFETY: `user_thread` is the `ThreadDispatcher` of the currently exiting user thread,
+        // which will never reenter userspace, and the caller guarantees interrupts are enabled,
+        // blocking is permitted, and no spinlocks or chain locks are held.
+        unsafe { user_thread.exiting_current() };
+    }
+
+    // Start by locking this thread, and setting the flag which indicates that it
+    // can no longer be the owner of any OwnedWaitQueues in the system.  This will
+    // ensure that the OWQ code no longer allows the thread to become the owner of
+    // any queues.
+    //
+    let aapd = AnnotatedAutoPreemptDisabler::new();
+    let _irqd = crate::arch_rs::InterruptDisableGuard::new();
+    {
+        // SAFETY: `current_thread` is the valid, live running thread; `&Thread` is scoped to this
+        // block and does not escape to any callback or reschedule.
+        let thread_ref: &Thread = unsafe { &*current_thread };
+        single_chain_lock_guard_owned!(
+            guard,
+            thread_ref,
+            NO_IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Current::Exit deny WQ ownership")
+        );
+        *guard.proof().can_own_wait_queues_mut() = false;
+    }
+
+    // Now that we can no longer own queues, we can disown any queues that we
+    // currently happen to own.
+    // SAFETY: `current_thread` is the exiting running thread with `can_own_wait_queues == false`
+    // and is not blocked in any wait queue; no `ChainLockTransaction` is active.
+    unsafe {
+        OwnedWaitQueue::disown_all_queues(&*current_thread);
+    }
+
+    // Now, to complete the exit operation, we must be holding this thread's lock in
+    // addition to the global thread list lock.
+    let mut queue_free_dpc = false;
+    {
+        ksync::lock!(
+            let mut list_guard = Thread::get_list_lock().lock_policy::<NoIrqSavePolicy>()
+        );
+        // SAFETY: Project only `current_thread`'s `lock` field without forming a whole-struct
+        // `&Thread` across `call_migrate_fn_locked_ptr`, `try_wake_joiners`, or
+        // `scheduler::reschedule_internal`. No `ChainLockProof`, `OwnerGuard`,
+        // `OwnedSingleChainLockScope`, or `ThreadLockGuard` for `current_thread` is live, and the
+        // returned `&ChainLock` is only passed to `single_chain_lock_guard!` below.
+        let lock: &ChainLock = unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock() };
+        single_chain_lock_guard!(
+            guard,
+            NO_IRQ_SAVE_OPTION,
+            lock,
+            clt_tag!("Thread::Current::Exit finish in list_guard")
+        );
+
+        // enter the dead state and finish any migration.
+        scheduler::Scheduler::run_in_locked_current_scheduler(|_sched| {
+            // SAFETY: `guard` holds `current_thread`'s lock in the active, finalized
+            // `ChainLockTransaction` (`guard.token()`), and the current scheduler's lock is held.
+            unsafe {
+                let ss =
+                    (*current_thread).scheduler_state.get().cast::<scheduler::SchedulerState>();
+                (*ss).state = ThreadStateKind::Death;
+            }
+        });
+        // SAFETY: `guard` holds `current_thread`'s lock exclusively; writing `retcode` via raw
+        // field projection forms no `&Thread`.
+        unsafe {
+            let task_state = &raw const (*current_thread).task_state;
+            (*task_state).retcode.get().write(retcode);
+        }
+        // SAFETY: `current_thread` is a valid, live exiting `Thread`, interrupts are disabled,
+        // `guard` holds `current_thread`'s lock, `list_guard` holds `Thread::get_list_lock()`,
+        // and no `&Thread` or conflicting reference is live across the callback.
+        unsafe { Thread::call_migrate_fn_locked_ptr(current_thread, MigrateStage::Exiting) };
+
+        // if we're detached, then do our teardown here
+        // SAFETY: `current_thread` is valid and `flags` is an atomic field. `Relaxed` ordering is
+        // sufficient because `THREAD_FLAG_DETACHED` and `THREAD_FLAG_FREE_STRUCT` are synchronized
+        // by `current_thread`'s lock, which `guard` holds exclusively.
+        let flags = unsafe {
+            let flags_ptr = &raw const (*current_thread).flags;
+            (*flags_ptr).load()
+        };
+        if (flags & THREAD_FLAG_DETACHED) != 0 {
+            THREAD_DETACHED_EXIT_COUNT.add(1);
+
+            // remove it from global lists and drop the global list lock.
+            // SAFETY: `current_thread` is still alive and linked in `THREAD_LIST` (not yet
+            // erased, no `SetMigrateFn` can run again), and `list_guard` holds
+            // `Thread::get_list_lock()`. The temporary `&Thread` ends before `list_guard` is
+            // released or `reschedule_internal` runs.
+            unsafe {
+                (*current_thread).erase_from_lists_locked(list_guard.as_mut().token_mut());
+            }
+            list_guard.as_mut().release();
+
+            // Remember to queue a dpc to free the stack and, optionally, the thread
+            // structure
+            //
+            // We are detached and will need to queue a DPC in order to clean up our
+            // thread structure and stack after we are gone.  Queueing a DPC will
+            // involve signaling the DPC thread, so we (technically) need to drop our
+            // thread's lock and end our current chain lock transaction before doing
+            // so.
+            //
+            // Preemption is disabled, interrupts are off, and DPC threads always run
+            // on the CPU they were queued from.  Because of this, we can be sure that
+            // the DPC thread is not going to preempt us and free our stack out from
+            // under us before we manage to complete our final reschedule and context
+            // switch.
+            //
+            // TODO(https://fxbug.dev/584127903): I cannot think of a way where waking up a DPC
+            // thread should result in us deadlocking in a lock cycle.  Logically, our
+            // current thread is no longer visible to anyone.
+            //
+            // 1) We are the currently running thread in a scheduler which cannot
+            //    currently reschedule (until we drop into our final reschedule).
+            // 2) We are not in any wait queues.
+            // 3) We have become disconnected from our ThreadDispatcher and all
+            //    handles referring to it.
+            //
+            // Waking the DPC thread would involve holding the DPC thread's lock and
+            // its wait queues lock in order to remove the thread from the queue,
+            // followed by holding our schedulers lock to insert the DPC thread.
+            //
+            // In _theory_ it should be OK to use our existing ChainLockTransaction to
+            // queue the DPC while holding our thread's lock.  If we can prove that
+            // this is safe, it may be a good idea to come back here later and queue
+            // the DPC while holding the thread's lock, just to simplify the structure
+            // of the code around here.
+            // SAFETY: `current_thread` is valid and its stack is not concurrently initialized or
+            // torn down while it is running and exiting.
+            let has_stack_or_free_struct = unsafe { Thread::stack(current_thread).base() != 0 }
+                || (flags & THREAD_FLAG_FREE_STRUCT) != 0;
+            if has_stack_or_free_struct {
+                queue_free_dpc = true;
+            }
+        } else {
+            // Looks like we didn't need the global list lock after all.  Drop it and
+            // signal anyone who is waiting to join us.
+            list_guard.as_mut().release();
+
+            // Our thread is both running, and exiting.  It is not a member of any
+            // wait queue, and cannot be rescheduled (preemption is disabled).  It
+            // should not be possible for it to be involved in any lock cycles, so we
+            // are free to keep trying to wake our joiners until we finally succeed.
+            //
+            // Do not drop our thread's lock here, we *must* hold it until after the
+            // final reschedule is complete.  Failure to do this means that a joiner
+            // thread might wake up and free our stack out from under us before our
+            // final reschedule.
+            //
+            // TODO(https://fxbug.dev/584127903): `TaskState::try_wake_joiners` may need to lock a
+            // wait queue and more than one thread in order to wake the current set of joiners.
+            // We have already finalized our transaction at this point, and are still holding
+            // a lock.  Bending the rules here requires that we do something we really
+            // don't want to be doing, which is to undo the Finalized state of the
+            // transaction while we are still holding a lock.
+            //
+            // It would be *much* cleaner if we didn't have to do this.  We would
+            // rather be in a position to drop our thread's lock and allow an
+            // unconditional wake of our joiners instead.
+            //
+            // So, look into introducing a new lock (the thread cleanup spinlock?) which
+            // could provide us the protection we would need.  The idea would be:
+            //
+            // 1) Earlier in this function, obtain this new cleanup lock.
+            // 2) When we get to here, drop the thread's lock for the wakeup
+            //    operation.
+            // 3) Once wakeup is complete, re-obtain the thread's lock.
+            // 4) Drop the cleanup lock.
+            // 5) Enter the final reschedule.
+            //
+            // On the joiner/cleanup side of things, the last joiner out of the door
+            // would just need to:
+            //
+            // 1) Obtain the cleanup lock.
+            // 2) Obtain the thread's lock.
+            // 3) Drop all locks.  We have now synced up with everyone else and should
+            //    be free to cleanup the memory now.
+            ChainLockTransaction::active_ref(guard.token())
+                .restart(clt_tag!("Thread::Current::Exit wake joiners"), guard.token());
+            // SAFETY: Project only the `task_state` field without forming a whole-struct
+            // `&Thread`; this borrow ends at the close of this `else` block before
+            // `scheduler::reschedule_internal` runs.
+            let task_state: &TaskState = unsafe {
+                let task_state_ptr = &raw const (*current_thread).task_state;
+                &*task_state_ptr
+            };
+            // SAFETY: The active transaction was restarted above (not finalized), preemption is
+            // disabled (`aapd.token()`), neither `task_state`'s queue lock nor any joiner's lock
+            // is held, and no `&Thread` or lock proof for any joiner is live across this call.
+            while !unsafe { task_state.try_wake_joiners(Ok(()), guard.token(), aapd.token()) } {
+                core::hint::cold_path();
+                // Note, we are still holding the current thread's lock, so we cannot
+                // fully relax the active CLT (which would demand that we hold zero
+                // locks).  See the note above about potentially finding a way to be
+                // able to drop the current thread's lock here.
+                libarch::r#yield();
+            }
+        }
+
+        if !queue_free_dpc {
+            // Drop into the final reschedule while still holding our lock.  There
+            // should be no coming back from this.  We may have gotten here because we
+            // were still joinable, or because we were detached but had a statically
+            // allocated stack/thread-struct, but either way, we don't need to drop and
+            // re-acquire our thread's lock in order to finish exiting at this point.
+            // SAFETY: `current_thread` is the current running thread now in `Death` state, its
+            // lock is the sole lock held in the finalized transaction `guard.token()` with no live
+            // `&Thread` or `ChainLockProof` (only the projected `&ChainLock` guard), interrupts
+            // are disabled (`_irqd`), `list_guard` has been released (`num_spinlocks_held() == 0`),
+            // and `reschedule_internal` never returns.
+            unsafe {
+                scheduler::reschedule_internal(current_thread, guard.token());
+            }
+            panic!("somehow fell through thread_exit()");
+        }
+    }
+
+    // It should not be possible to get to this point without needing to drop our
+    // locks and queue a DPC to clean ourselves up.
+    assert!(queue_free_dpc);
+    extern "C" fn free_dpc_callback(dpc: &Dpc) {
+        // SAFETY: Only passed to `Dpc::new` below for the detached exiting `current_thread`
+        // (already unlinked from global lists, so nothing else may free it), and invoked by the
+        // DPC worker thread on its local copy of `dpc`.
+        unsafe { Thread::free_dpc(dpc) };
+    }
+    let free_dpc = Dpc::new(free_dpc_callback, NonNull::new(current_thread));
+    // SAFETY: Preemption is disabled (`aapd`), interrupts are disabled (`_irqd`), and DPC worker
+    // threads run on the CPU they were queued from, so `free_dpc` cannot be dequeued before we
+    // enter `reschedule_internal` below and never return (keeping `free_dpc` pinned on this stack
+    // until the DPC worker copies it out under `DpcLock` and synchronizes on `current_thread`'s
+    // lock before freeing the stack).
+    let status = unsafe { DpcRunner::enqueue(&free_dpc, QueueType::General) };
+    debug_assert!(status.is_ok());
+
+    // Relock our thread one last time before dropping into our final reschedule
+    // operation.
+    // SAFETY: Project only `current_thread`'s `lock` field without forming a whole-struct
+    // `&Thread` across `scheduler::reschedule_internal`. No `ChainLockProof`, `OwnerGuard`,
+    // `OwnedSingleChainLockScope`, or `ThreadLockGuard` for `current_thread` is live, and the
+    // returned `&ChainLock` is only passed to `single_chain_lock_guard!` below.
+    let lock: &ChainLock = unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock() };
+    single_chain_lock_guard!(
+        guard,
+        NO_IRQ_SAVE_OPTION,
+        lock,
+        clt_tag!("Thread::Current::Exit final reschedule")
+    );
+    // SAFETY: `current_thread` is the current running thread in `Death` state, its lock is the
+    // sole lock held in the finalized transaction `guard.token()` with no live `&Thread` or
+    // `ChainLockProof` (only the projected `&ChainLock` guard), interrupts are disabled (`_irqd`),
+    // `num_spinlocks_held() == 0`, and `reschedule_internal` never returns.
+    unsafe {
+        scheduler::reschedule_internal(current_thread, guard.token());
+    }
+    panic!("somehow fell through thread_exit()");
 }
 
 /// Marks the current thread for termination. The thread will actually terminate when the kernel
@@ -6580,7 +6858,9 @@ unsafe fn current_do_suspend() {
     }
 
     if do_exit {
-        current_exit(0);
+        // SAFETY: Interrupts are enabled, blocking is permitted, no locks or transactions are
+        // held, and the current thread is a live running non-idle thread.
+        unsafe { current_exit(0) };
     }
 
     if let Some(user_thread) = user_thread {
@@ -7754,11 +8034,13 @@ unsafe fn process_pending_signals_slow(
                 }
             }
 
-            // Thread::Current::Exit may only be called with interrupts enabled.  Note, this is
+            // Thread::Current::Exit may only be called with interrupts enabled.  Note, this
             // thread is committed to terminating and will never return so we don't need to worry
             // about disabling interrupts post-Exit.
             enable_ints();
-            current_exit(0);
+            // SAFETY: Interrupts were just enabled, blocking is permitted, no locks or
+            // transactions are held, and the current thread is a live running non-idle thread.
+            unsafe { current_exit(0) };
         }
 
         // SAFETY: `current_thread` is the valid, live running thread.
@@ -8753,31 +9035,16 @@ pub unsafe extern "C" fn rust_thread_forget(thread: *mut Thread) {
     unsafe { thread.forget() };
 }
 
-/// Forwards C++ `Thread::EraseFromListsLocked`.
+/// Forwards C++ `Thread::Current::Exit`.
 ///
 /// # Safety
 ///
-/// `thread` must point to a live `Thread` being torn down (called at most once, while still linked
-/// in `thread_list`, with no subsequent `Thread::SetMigrateFn` calls), and the caller must hold
-/// `Thread::get_list_lock()` (`TA_REQ(get_list_lock())`) for the duration of the call.
+/// Same requirements as [`current_exit`].
+// SAFETY: Symbol name is unique and matches the C++ `extern "C"` declaration in `thread.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_erase_from_lists_locked(thread: &Thread) {
-    // SAFETY: The caller holds `Thread::get_list_lock()`, and the token does not outlive this call.
-    let mut list_token = unsafe { LockToken::<ThreadListLockClass>::new() };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { thread.erase_from_lists_locked(&mut list_token) };
-}
-
-/// Forwards C++ `Thread::FreeDpc`.
-///
-/// # Safety
-///
-/// Callers must uphold the `Thread::free_dpc` preconditions: `dpc` is the `Dpc` that
-/// `Thread::Current::Exit` queued for its detached thread, as invoked by the DPC worker.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_free_dpc(dpc: &Dpc) {
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { Thread::free_dpc(dpc) };
+pub unsafe extern "C" fn rust_thread_current_exit(retcode: i32) -> ! {
+    // SAFETY: Forwarded from C++ `Thread::Current::Exit` caller.
+    unsafe { current_exit(retcode) }
 }
 
 /// Forwards C++ `Thread::user_thread`.
@@ -9131,20 +9398,6 @@ pub unsafe extern "C" fn rust_thread_set_migrate_fn_locked(
     }
 }
 
-/// Forwards C++ `Thread::CallMigrateFnLocked`.
-///
-/// # Safety
-///
-/// Same requirements as [`Thread::call_migrate_fn_locked_ptr`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_call_migrate_fn_locked(
-    thread: *mut Thread,
-    stage: MigrateStage,
-) {
-    // SAFETY: Forwarded from C++ `Thread::CallMigrateFnLocked` caller.
-    unsafe { Thread::call_migrate_fn_locked_ptr(thread, stage) };
-}
-
 /// Forwards C++ `Thread::CallMigrateFnForCpu`.
 ///
 /// # Safety
@@ -9279,28 +9532,6 @@ pub unsafe extern "C" fn rust_task_state_join(
     Status::result_into_raw(res)
 }
 
-/// Forwards C++ `TaskState::TryWakeJoiners`.
-///
-/// # Safety
-///
-/// - A `ChainLockTransaction` must be active and not finalized on this CPU (`assert_active` is
-///   debug-only; calling with no active transaction is UB in release).
-/// - Preemption must be disabled (`TA_REQ(preempt_disabled_token)`).
-/// - Neither `task_state`'s queue lock nor any joiner thread's lock in `task_state` may already be
-///   held by this transaction.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_task_state_try_wake_joiners(
-    task_state: &TaskState,
-    status: zx_status_t,
-) -> bool {
-    // SAFETY: A transaction is active by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY: Preemption is disabled by precondition (`TA_REQ(preempt_disabled_token)`).
-    let preempt_disabled_token = unsafe { PreemptDisabledToken::new() };
-    // SAFETY: Forwarded from the caller.
-    unsafe { task_state.try_wake_joiners(Status::ok(status), &token, &preempt_disabled_token) }
-}
-
 /// The default trampoline used when running the Thread. This can be
 /// replaced by the `alt_trampoline` parameter to `CreateEtc()`.
 ///
@@ -9355,7 +9586,9 @@ pub unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // `kernel/thread.h` is `[[clang::cfi_unchecked_callee]]`. Rust has no equivalent opt-out;
     // revisit this indirect call if kernel Rust ever enables KCFI.
     let ret = entry(arg);
-    current_exit(ret)
+    // SAFETY: `entry` has returned in normal running non-idle thread context with interrupts
+    // enabled, blocking permitted, and no locks or `ChainLockTransaction` held.
+    unsafe { current_exit(ret) }
 }
 
 /// Slow path for C++ `PreemptionState::PreemptReenable`.
@@ -9482,12 +9715,13 @@ mod tests {
         AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
         ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY,
         MAX_SLEEP_SLACK, MIN_SLEEP_SLACK, MigrateFn, MigrateStage, SchedulerStateBaseProfile,
-        ScopedMemoryAllocationDisabled, ScopedMemoryStall, Thread, ThreadLockGuard, ThreadPtr,
-        ThreadStallState, ThreadStateKind, accessed_fault, create_etc, create_with_priority,
-        current_exit, current_get, current_get_backtrace, current_get_backtrace_with_fp,
-        current_memory_allocation_state, current_runtime, eager_resched_disable_count, layout,
-        page_fault, reschedule, sleep, sleep_etc, sleep_interruptible, sleep_relative, sleep_slack,
-        soft_fault, soft_fault_in_range, thread_id_to_thread_slow, thread_state_to_str, r#yield,
+        ScopedMemoryAllocationDisabled, ScopedMemoryStall, THREAD_DETACHED_EXIT_COUNT, Thread,
+        ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, accessed_fault, create_etc,
+        create_with_priority, current_exit, current_get, current_get_backtrace,
+        current_get_backtrace_with_fp, current_memory_allocation_state, current_runtime,
+        eager_resched_disable_count, layout, page_fault, reschedule, sleep, sleep_etc,
+        sleep_interruptible, sleep_relative, sleep_slack, soft_fault, soft_fault_in_range,
+        thread_id_to_thread_slow, thread_state_to_str, r#yield,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -9498,12 +9732,13 @@ mod tests {
     use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::event::Event;
     use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
+    use crate::kernel::owned_wait_queue::{DefaultWakeHooks, OwnedWaitQueue};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
     use crate::kernel::types::{
         BOOT_CPU_ID, cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set,
     };
     use crate::kernel::wait_queue::{
-        BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
+        BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO, ResourceOwnership,
     };
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use core::cell::Cell;
@@ -10247,7 +10482,7 @@ mod tests {
         let joiner = joiner.expect("checked above");
         // No early returns from here until the joiner is joined.
         let joiner_blocked = wait_until_blocked(joiner);
-        // Let the target exit; its `Thread::Current::Exit` wakes the joiner with its retcode.
+        // Let the target exit; its `current_exit` wakes the joiner with its retcode.
         event.signal();
         // SAFETY: The joiner is joined exactly once.
         let joiner_retcode = unsafe { joiner.join(InstantMono::INFINITE) };
@@ -10258,6 +10493,162 @@ mod tests {
         expect_true!(joiner_blocked);
         expect_eq!(joiner_retcode.unwrap_or(ZX_ERR_BAD_STATE), 7);
         expect_true!(target_joined);
+    }
+
+    /// Verifies that a detached exiting thread unlinks itself and cleans up via `free_dpc`.
+    #[test]
+    fn test_thread_detached_exit_runs_free_dpc() {
+        let before_detached_exits = THREAD_DETACHED_EXIT_COUNT.sum_across_all_cpus();
+        let started = AtomicBool::new(false);
+
+        extern "C" fn detached_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `started`, which the parent does not drop until this
+            // `Release` store is observed via `Acquire` load.
+            let started = unsafe { &*arg.cast::<AtomicBool>() };
+            started.store(true, Ordering::Release);
+            0
+        }
+
+        let started_ptr: *mut c_void = core::ptr::from_ref(&started).cast_mut().cast();
+        // SAFETY: `detached_entry` performs a single `Release` store to `started`, and the parent
+        // waits unconditionally to observe it via `Acquire` load before dropping `started`.
+        let thread =
+            unsafe { super::create(c"thread_detached_exit".as_ptr(), detached_entry, started_ptr) };
+        assert_true!(thread.is_ok(), "failed to create detached thread");
+        let thread = thread.expect("checked above");
+        // SAFETY: `thread` has not been resumed or detached yet.
+        let tid = unsafe { thread.tid() };
+        expect_true!(on_thread_list(tid));
+        // SAFETY: `thread` has been neither joined nor detached, and is not used afterwards if
+        // `detach_and_resume` succeeds.
+        let detach_res = unsafe { thread.detach_and_resume() };
+        expect_ok!(detach_res);
+        if detach_res.is_err() {
+            // SAFETY: `detach_and_resume` failed before resuming `thread`, so it is still in
+            // `Initial` state and owned solely by this test.
+            unsafe { thread.forget() };
+        } else {
+            // Wait unconditionally until `detached_entry` finishes its sole access to `started` so
+            // `started` can never be dropped while the detached thread still holds a pointer to
+            // it.
+            wait_for_cond(|| started.load(Ordering::Acquire));
+
+            let poll_deadline =
+                InstantMono(current_mono_time().0 + DurationMono::from_seconds(10).0);
+            while on_thread_list(tid) && current_mono_time().0 < poll_deadline.0 {
+                let _ = sleep_relative(DurationMono::from_millis(1));
+            }
+            expect_false!(on_thread_list(tid));
+            expect_ge!(THREAD_DETACHED_EXIT_COUNT.sum_across_all_cpus(), before_detached_exits + 1);
+        }
+    }
+
+    /// Verifies that `current_exit` disowns any `OwnedWaitQueue` owned by the exiting thread.
+    #[test]
+    fn test_thread_exit_disowns_owned_wait_queues() {
+        pin_init::stack_pin_init!(let owq = OwnedWaitQueue::init());
+        pin_init::stack_pin_init!(let owner_release = Event::init_unsignaled());
+
+        let owner_ctx = WaitCtx {
+            event: core::ptr::from_ref(&*owner_release),
+            deadline: InstantMono::INFINITE,
+            retcode: ZX_OK,
+        };
+        let owner = ParkedWaiter::spawn(&owner_ctx);
+        assert_true!(owner.is_some(), "failed to spawn and park owner");
+        let owner = owner.expect("checked above");
+        let owner_ptr = owner.ptr();
+
+        struct WaiterCtx<'a> {
+            owq: &'a OwnedWaitQueue,
+            owner: ThreadPtr,
+        }
+
+        extern "C" fn owq_waiter_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `waiter_ctx`, which outlives this thread (joined below).
+            let ctx = unsafe { &*arg.cast::<WaiterCtx<'_>>() };
+            let aapd = AnnotatedAutoPreemptDisabler::new();
+            // SAFETY: `ctx.owner` is a joinable thread that remains allocated until joined after
+            // this thread returns.
+            let owner_ref = unsafe { ctx.owner.as_ref() };
+            let deadline = Deadline::no_slack(
+                InstantMono(current_mono_time().0 + DurationMono::from_seconds(30).0).into(),
+            );
+            // SAFETY: `ctx.owq` is pinned on the test stack and outlives this thread, `owner_ref`
+            // is a valid live `Thread`, preemption is disabled (`aapd.token()`), and no locks or
+            // `ChainLockTransaction` are held.
+            let res = unsafe {
+                ctx.owq.block_and_assign_owner(
+                    &deadline,
+                    Some(owner_ref),
+                    ResourceOwnership::Normal,
+                    Interruptible::No,
+                    aapd.token(),
+                )
+            };
+            Status::result_into_raw(res)
+        }
+
+        let waiter_ctx = WaiterCtx { owq: &owq, owner: owner_ptr };
+        // SAFETY: `waiter_ctx` outlives `waiter`, which is joined below before returning.
+        let waiter = unsafe {
+            super::spawn(
+                c"thread_owq_waiter".as_ptr(),
+                owq_waiter_entry,
+                core::ptr::from_ref(&waiter_ctx).cast_mut().cast(),
+            )
+        };
+        assert_true!(waiter.is_ok(), "failed to spawn owq waiter");
+        let waiter = waiter.expect("checked above");
+
+        let observe_owner = || {
+            single_chain_lock_guard_owned!(
+                scope,
+                &*owq,
+                IRQ_SAVE_OPTION,
+                clt_tag!("thread_exit_owq_observe_owner")
+            );
+            scope.proof().queue_owner()
+        };
+
+        let waiter_blocked = wait_until_blocked(waiter);
+        expect_true!(waiter_blocked);
+        expect_true!(observe_owner() == Some(owner_ptr));
+
+        // Let the owner exit while still owning `owq`. Do not join `owner` until after `waiter`
+        // returns from `block_and_assign_owner`, so `owner` remains allocated for that call.
+        owner_release.signal();
+        let death_deadline = InstantMono(current_mono_time().0 + DurationMono::from_seconds(10).0);
+        let mut owner_dead = false;
+        while current_mono_time().0 < death_deadline.0 {
+            let is_dead = {
+                // SAFETY: `owner` is joinable and has not been joined yet.
+                let owner_ref = unsafe { owner_ptr.as_ref() };
+                single_chain_lock_guard_owned!(
+                    scope,
+                    owner_ref,
+                    IRQ_SAVE_OPTION,
+                    clt_tag!("thread_exit_owq_wait_death")
+                );
+                scope.proof().state() == ThreadStateKind::Death
+            };
+            if is_dead {
+                owner_dead = true;
+                break;
+            }
+            let _ = sleep_relative(DurationMono::from_millis(1));
+        }
+        expect_true!(owner_dead);
+        expect_true!(observe_owner().is_none());
+
+        let mut hooks = DefaultWakeHooks;
+        let wake_res = owq.wake_threads(1, &mut hooks);
+        expect_eq!(wake_res.woken, 1);
+
+        // SAFETY: `waiter` is joined exactly once.
+        let waiter_ret = unsafe { waiter.join(InstantMono::INFINITE) };
+        expect_eq!(waiter_ret.unwrap_or(ZX_ERR_BAD_STATE), 0);
+        // `owner` is joined by `ParkedWaiter::drop` here.
     }
 
     /// Verifies that `TaskState::join` with an already-past deadline fails with `ZX_ERR_TIMED_OUT`.
@@ -11059,7 +11450,9 @@ mod tests {
                 Scheduler::set_curr_cpu_active(true);
                 enable_ints();
             }
-            current_exit(0);
+            // SAFETY: Running non-idle thread with interrupts enabled, blocking permitted, and no
+            // locks or `ChainLockTransaction` held.
+            unsafe { current_exit(0) };
         }
         let profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);
         // SAFETY: `migrate_body` is a valid alternate trampoline that performs lock handoff and

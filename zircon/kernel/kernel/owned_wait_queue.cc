@@ -16,7 +16,3 @@ SchedulerState::EffectiveProfile OwnedWaitQueue::GetEffectiveProfile() const
 }
 
 OwnedWaitQueue::~OwnedWaitQueue() { rust_owned_wait_queue_destroy(this); }
-
-void OwnedWaitQueue::DisownAllQueues(Thread* t) TA_NO_THREAD_SAFETY_ANALYSIS {
-  rust_owned_wait_queue_disown_all_queues(t);
-}

@@ -53,7 +53,6 @@
 #include <lockdep/thread_lock_state.h>
 #include <vm/kstack.h>
 
-class Dpc;
 class OwnedWaitQueue;
 class ThreadDispatcher;
 class VmAspace;
@@ -442,15 +441,13 @@ class TaskState;
 
 extern "C" {
 
-// Rust implementations of TaskState::Init, Join and TryWakeJoiners; the C++ methods of the same
-// name in TaskState are thin forwarders to these. Unlike the rust_thread_* accessor entries, the
-// last two deal with chain locks: Join is entered with the queue's lock and the current thread's
-// lock held and releases the queue's lock; TryWakeJoiners acquires (or backs off from) the queue's
-// lock itself.
+// Rust implementations of TaskState::Init and Join; the C++ methods of the same name in TaskState
+// are thin forwarders to these. Unlike the rust_thread_* accessor entries, Join deals with chain
+// locks: it is entered with the queue's lock and the current thread's lock held and releases the
+// queue's lock.
 void rust_task_state_init(TaskState* task_state, thread_start_routine entry, void* arg);
 zx_status_t rust_task_state_join(TaskState* task_state, Thread* current_thread,
                                  zx_instant_mono_t deadline);
-bool rust_task_state_try_wake_joiners(const TaskState* task_state, zx_status_t status);
 
 }  // extern "C"
 
@@ -471,20 +468,10 @@ class TaskState {
     return status;
   }
 
-  // Attempt to wake all of our joiners.  This operation might fail because of a
-  // conflict while attempting to obtain the required locks, in which case the
-  // caller needs to back off (drop all currently held chain locks) and try
-  // again.
-  bool TryWakeJoiners(zx_status_t status)
-      TA_REQ(chainlock_transaction_token, preempt_disabled_token) {
-    return rust_task_state_try_wake_joiners(this, status);
-  }
-
   thread_start_routine entry() const { return entry_; }
   void* arg() const { return arg_; }
 
   int retcode() const { return retcode_; }
-  void set_retcode(int retcode) { retcode_ = retcode; }
 
   ChainLock& get_lock() TA_RET_CAP(retcode_wait_queue_.get_lock()) {
     return retcode_wait_queue_.get_lock();
@@ -621,8 +608,7 @@ zx_status_t rust_thread_detach(Thread* thread);
 zx_status_t rust_thread_detach_and_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
-void rust_thread_erase_from_lists_locked(Thread* thread);
-void rust_thread_free_dpc(const Dpc& dpc);
+void rust_thread_current_exit(int retcode) __NO_RETURN;
 void rust_thread_set_base_profile(Thread* thread, const SchedulerState::BaseProfile& profile);
 ThreadDispatcher* rust_thread_user_thread(const Thread* thread);
 ThreadDispatcher* rust_thread_current_user_thread();
@@ -652,7 +638,6 @@ void rust_thread_set_migrate_fn(Thread* thread,
                                 void* ctx);
 void rust_thread_set_migrate_fn_locked(
     Thread* thread, void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage), void* ctx);
-void rust_thread_call_migrate_fn_locked(Thread* thread, ThreadMigrateStage stage);
 void rust_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
 void rust_thread_set_context_switch_fn(Thread* thread, void (*func)(void* ctx), void* ctx);
 void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
@@ -766,9 +751,6 @@ struct Thread : public ChainLockable {
     return rust_thread_check_kill_or_suspend_signal(this);
   }
 
-  // Erase this thread from all global lists, where applicable.
-  void EraseFromListsLocked() TA_REQ(get_list_lock()) { rust_thread_erase_from_lists_locked(this); }
-
   /**
    * @brief Set the base profile for this thread.
    *
@@ -833,9 +815,6 @@ struct Thread : public ChainLockable {
     CppCallback<Thread*, MigrateStage> fn(ktl::forward<F>(migrate_fn));
     rust_thread_set_migrate_fn_locked(this, fn.func, fn.ctx);
   }
-  void CallMigrateFnLocked(MigrateStage stage) TA_REQ(get_lock()) {
-    rust_thread_call_migrate_fn_locked(this, stage);
-  }
 
   // Call |migrate_fn| for each thread that was last run on the current CPU.
   // Note: no locks should be held during this operation, and interrupts need to
@@ -883,7 +862,7 @@ struct Thread : public ChainLockable {
     // Scheduler routines to be used by regular kernel code.
     static void Yield() { rust_thread_current_yield(); }
     static void Preempt() { rust_thread_current_preempt(); }
-    static void Exit(int retcode) __NO_RETURN;
+    static void Exit(int retcode) __NO_RETURN { rust_thread_current_exit(retcode); }
     static void BecomeIdle() __NO_RETURN;
 
     // Wait until the deadline has occurred (non-interruptible).
@@ -989,7 +968,6 @@ struct Thread : public ChainLockable {
   void set_blocked_read_lock() TA_REQ(get_lock()) {
     scheduler_state_.set_state(THREAD_BLOCKED_READ_LOCK);
   }
-  void set_death() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_DEATH); }
 
   // Accessors for specific flags_ bits.
   bool detached() const { return rust_thread_detached(this); }
@@ -1170,10 +1148,6 @@ struct Thread : public ChainLockable {
       };
     }
   };
-  // Dpc callback used for cleaning up a detached Thread's resources.
-  static void FreeDpc(Dpc* dpc) { rust_thread_free_dpc(*dpc); }
-
-  __NO_RETURN void ExitLocked(int retcode) TA_REQ(get_lock());
 
  private:
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
