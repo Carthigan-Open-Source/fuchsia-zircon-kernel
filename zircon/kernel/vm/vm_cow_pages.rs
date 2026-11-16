@@ -9,7 +9,7 @@ use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
-use super::page_source::PageSource;
+use super::page_source::{MultiPageRequest, PageSource, PagedVmoMutexClass};
 use super::page_state::VmPageState;
 use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_ptr};
 use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
@@ -24,11 +24,10 @@ use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::arch_rs::ops::zero_page as arch_zero_page;
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
+use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
 use crate::page_cache::{PageCache, PageList};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
-use crate::vm::page_source::MultiPageRequest;
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
 use boot_options::BootOptions;
@@ -46,7 +45,7 @@ use fbl::{
     RefCounted, RefPtr,
 };
 use kalloc::AllocError;
-use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
+use ksync::{Adoptable, KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;
 use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init};
 use vm_constants_rs as constants;
@@ -54,8 +53,8 @@ use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_paddr_t,
-    zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_KOID_INVALID, ZX_PAGER_VMO_STATS_MODIFIED,
+    zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -560,35 +559,323 @@ struct DeferredRangeOp {
     range: VmCowRange,
 }
 
-/// C++-owned holder of the page source lock (`Guard<Mutex>` + `RefPtr<PageSource>`) acquired for
-/// the lifetime of a [`DeferredOps`]; see the `page_source_lock` field for why it is held.
-///
-/// TODO(https://fxbug.dev/531878739): Port the lock walk and replace this with a Rust guard.
-#[pin_data(PinnedDrop)]
-#[repr(transparent)]
+/// Guard holding a [`PageSource`]'s `paged_vmo_lock()` on behalf of a [`DeferredPageSourceLock`].
+/// `'static` because the mutex is kept alive by the `RefPtr<PageSource>` stored alongside the
+/// guard rather than by a borrow.
+type PageSourceLockGuard = KMutexGuard<'static, PagedVmoMutexClass, TrackedMutex>;
+
+/// Holder of the page source lock (`KMutexGuard` + `RefPtr<PageSource>`) acquired for the
+/// lifetime of a [`DeferredOps`]; see the `page_source_lock` field for why it is held.
+#[pin_data]
+#[repr(C)]
 struct DeferredPageSourceLock {
+    // Safety invariant: `guard` holds `source`'s `paged_vmo_lock()` if `source` is `Some`, and is
+    // empty otherwise. `source` keeps the `PageSource` (and so the mutex `guard` points at) alive
+    // until after `guard` has released the lock.
+    //
+    // The declaration order of these two fields is load-bearing. Fields are dropped in declaration
+    // order, and as we could be holding the last reference to the object the mutex must be
+    // released first (`guard`), prior to potentially destroying the object by releasing the
+    // refptr (`source`).
     #[pin]
-    opaque: Opaque<bindings::DeferredPageSourceLock>,
+    guard: PageSourceLockGuard,
+    source: Option<RefPtr<PageSource>>,
 }
 
-// SAFETY: `DeferredPageSourceLock` is `#[repr(transparent)]` over `opaque`, which
-// `cpp_vm_cow_pages_deferred_ops_init_page_source_lock` always initializes (even on the dead-VMO
-// early return), so the destroy shim always sees a constructed C++ object.
-unsafe_pinned_drop_ffi!(
-    DeferredPageSourceLock,
-    bindings::cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock
-);
-
 impl DeferredPageSourceLock {
+    /// Walks up from `cow`, whose hierarchy has a page source, to the root of the hierarchy to
+    /// obtain the `RefPtr<PageSource>` whose lock serializes operations on the hierarchy. Returns
+    /// `None` if `cow` is no longer alive. `cow`'s lock must not be held.
+    fn find_root_page_source(cow: &VmCowPages) -> Option<RefPtr<PageSource>> {
+        debug_assert!(cow.root_has_page_source());
+        ksync::lock!(let guard = cow
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(cow.lock_order() as usize));
+        let guard_tok = guard.token();
+        if cow.life_cycle_locked(guard_tok) != LifeCycle::Alive {
+            core::hint::cold_path();
+            // Although the object is guaranteed to be valid by the caller, it's possible that the
+            // VMO has transitioned into a dead state. This race can occur typically due to
+            // reclamation having to first acquire a RefPtr, then acquire the lock, then check if
+            // the page is still present in the VMO. If the VMO has transitioned to dead then its
+            // pages will have been cleared, and so the operation will get skipped.
+            // Unfortunately at this point the main lock acquisition and check has not been
+            // performed. This is a problem since when dead transitioning the parent reference is
+            // cleared, meaning we will find a 'fake' root, that will consequently not have a valid
+            // page_source. So to avoid failing to find a root page_source we make sure to terminate
+            // if this object is dead.
+            // As it is dead and no longer connected to the tree, there is no rest of the hierarchy
+            // to synchronize with and so failing to acquire the lock is safe.
+            return None;
+        }
+        ksync::lock!(let current = LockedPtr::empty());
+        while current.as_mut().step_to_parent(cow, guard_tok) {}
+        let (root, _tok) = current.locked_or(cow, guard_tok);
+        let source = root.state().page_source.clone();
+        debug_assert!(source.is_some());
+        source
+    }
+
     /// Acquires the page source lock for `cow`'s hierarchy (if any) in place. `cow`'s lock must
     /// not be held.
     #[inline]
     fn new(cow: &VmCowPages) -> impl PinInit<Self> + '_ {
-        // SAFETY: `cow.as_raw()` is a valid `VmCowPages` for the duration of the initializer, and
-        // `cpp_vm_cow_pages_deferred_ops_init_page_source_lock` always initializes the
-        // `DeferredPageSourceLock` in place (it takes `cow`'s lock itself, which the caller does
-        // not hold).
-        pin_init_ffi!(bindings::cpp_vm_cow_pages_deferred_ops_init_page_source_lock, cow.as_raw())
+        let init = move |slot: *mut Self| -> Result<(), Infallible> {
+            // If we are referencing a pager backed object then we must acquire the pager hierarchy
+            // lock, which requires walking up to the root to find the page_source. That walk is
+            // kept out of line so that the anonymous case, which has no lock to acquire, can be
+            // initialized inline by the caller.
+            if cow.root_has_page_source() {
+                // SAFETY: `slot` points to valid, pinned, uninitialized storage for `Self`.
+                unsafe { Self::init_pager_backed(cow, slot) };
+                return Ok(());
+            }
+            // SAFETY: `slot` points to valid, pinned, uninitialized storage for `Self`, so
+            // `guard_slot` is valid, pinned, uninitialized storage for its `guard` field.
+            let guard_slot = unsafe { &raw mut (*slot).guard };
+            // SAFETY: `guard_slot` is valid per above.
+            let Ok(()) = unsafe { PageSourceLockGuard::empty().__pinned_init(guard_slot) };
+            // SAFETY: `slot` is valid for writing its `source` field.
+            unsafe { (&raw mut (*slot).source).write(None) };
+            Ok(())
+        };
+        // SAFETY: `init` initializes both `guard` and `source` in place before returning `Ok(())`,
+        // on either path, and `guard` holds the lock if and only if `source` is `Some`,
+        // establishing the struct's safety invariant.
+        unsafe { pin_init_from_closure(init) }
+    }
+
+    /// Initializes `slot` for a `cow` whose hierarchy has a page source: finds the root page
+    /// source and acquires its lock. `cow`'s lock must not be held.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to valid, pinned, uninitialized storage for `Self`. Both fields are
+    /// initialized when this returns.
+    #[inline(never)]
+    unsafe fn init_pager_backed(cow: &VmCowPages, slot: *mut Self) {
+        let source = Self::find_root_page_source(cow);
+        // SAFETY: Per caller `slot` points to valid, pinned, uninitialized storage for `Self`, so
+        // `guard_slot` is valid, pinned, uninitialized storage for its `guard` field.
+        let guard_slot = unsafe { &raw mut (*slot).guard };
+        let Ok(()) = match &source {
+            // SAFETY: `guard_slot` is valid per above. The mutex is a subobject of `*ps`, which
+            // `source` (stored alongside `guard`) keeps alive until after `guard` has been
+            // dropped, and nothing borrowed for the guard's `'static` lifetime escapes
+            // this struct. The caller does not hold `cow`'s lock, and `find_root_page_source`
+            // released `cow`'s lock and every ancestor lock before returning, so this thread may
+            // block on the mutex and holds none of this hierarchy's locks while acquiring it, as
+            // the `paged_vmo_lock` lock ordering requires. Not holding any other `VmCowPages` lock
+            // is a requirement on the caller of `DeferredOps::new`.
+            Some(ps) => unsafe {
+                PageSourceLockGuard::from_raw(ptr::from_ref(ps.paged_vmo_lock()))
+                    .__pinned_init(guard_slot)
+            },
+            // SAFETY: `guard_slot` is valid per above.
+            None => unsafe { PageSourceLockGuard::empty().__pinned_init(guard_slot) },
+        };
+        // SAFETY: Per caller `slot` is valid for writing its `source` field.
+        unsafe { (&raw mut (*slot).source).write(source) };
+    }
+}
+
+/// Pinned guard holding a `VmCowPages` lock on behalf of a [`LockedPtr`], mirroring the
+/// `Guard<CriticalMutex>::Adoptable` member of the C++ `LockedPtr`.
+type CowLockGuard<'a> =
+    Adoptable<'a, VmCowPagesLockClass, TrackedCriticalMutex, CriticalMutexOrderedPolicy>;
+
+/// Helper struct for managing a locked `VmCowPages` referenced by a pointer. This helper makes it
+/// easy to pass around references to locked objects while retaining static lock-token enforcement.
+///
+/// `'a` bounds the borrow of the `VmCowPages` this `LockedPtr` was created from; for a parent
+/// acquired through a hierarchy walk `'a` is unconstrained, and validity comes from the lock hold
+/// alone (see the safety invariant). References and `LockToken`s handed out by a `LockedPtr` are
+/// bounded by the borrow of the `LockedPtr` itself, so they can never outlive the lock hold.
+///
+/// The C++ `LockedPtr` is movable because `Guard::Adoptable`'s move constructor relocates the
+/// lockdep `AcquiredLockEntry`; Rust moves are bitwise, so a `LockedPtr` is pinned instead
+/// ([`Adoptable`] is `!Unpin`): construct it in place with [`ksync::lock!`] (which, unlike
+/// `stack_pin_init!`, keeps the acquisition inlined) or as a `#[pin]` field, and transfer a held
+/// lock between slots with [`LockedPtr::move_from`], the equivalent of C++
+/// `LockedPtr::operator=(LockedPtr&&)`.
+#[pin_data]
+struct LockedPtr<'a> {
+    // Underlying object pointer and lock. The invariant that this struct maintains is that if
+    // `ptr` is `None`, then `guard` is empty, otherwise if `ptr` is `Some` then `guard` holds the
+    // adoptable lock acquisition of that object.
+    //
+    // Safety invariant: while `guard` holds the lock, the object `ptr` points to remains valid: a
+    // `VmCowPages` cannot be unlinked from its hierarchy (`DeadTransitionLocked`,
+    // `MergeContentWithChildLocked`, `RemoveChildLocked`) and so cannot lose its last `RefPtr`
+    // without its own lock being held, and code that does hold that lock must not drop the last
+    // `RefPtr` while a `LockedPtr` holds it (see `set_parent_locked` and `take_parent_locked`).
+    // Nothing else keeps the object alive: another thread may destroy it as soon as the lock is
+    // released, so `ptr` is never used after `guard` has released the lock. `release` and
+    // `move_from` clear it first; when a `LockedPtr` is dropped nothing can read `ptr` again.
+    #[pin]
+    guard: CowLockGuard<'a>,
+    ptr: Option<NonNull<VmCowPages>>,
+}
+
+impl<'a> LockedPtr<'a> {
+    /// Creates an empty `LockedPtr` that holds no lock.
+    #[inline]
+    fn empty() -> impl PinInit<Self> {
+        pin_init!(Self { guard <- CowLockGuard::empty(), ptr: None })
+    }
+
+    /// Acquires `cow`'s lock using `cow.lock_order()`. `cow`'s lock must not already be held.
+    #[inline]
+    fn new(cow: &'a VmCowPages) -> impl PinInit<Self> {
+        Self::with_order(cow, cow.lock_order())
+    }
+
+    /// Acquires `cow`'s lock with an explicit `lock_order`. `cow`'s lock must not already be held.
+    #[inline]
+    fn with_order(cow: &'a VmCowPages, lock_order: u64) -> impl PinInit<Self> {
+        // SAFETY: `cow` is borrowed for `'a`, so `cow` is valid during acquisition and for the
+        // whole lock hold. The lock is acquired as a `lock_policy_with` call on `cow.lock_ref()`
+        // would acquire it, with the same requirements on whoever runs the initializer.
+        unsafe { Self::acquire_raw(NonNull::from(cow), lock_order) }
+    }
+
+    /// Returns an initializer that acquires `cow`'s lock with `lock_order` when run.
+    ///
+    /// # Safety
+    ///
+    /// * `cow` must point to a valid `VmCowPages` when this is called (it is accessed immediately
+    ///   to locate the lock) and until the initializer has run, and the pointee must then remain
+    ///   valid for as long as the initialized `LockedPtr` (or any `LockedPtr` the lock is moved
+    ///   into) holds its lock.
+    /// * When the initializer runs, the acquisition preconditions of `CriticalMutexOrderedPolicy`
+    ///   must hold: the thread is in a blockable context with no spinlocks held and no active
+    ///   `ChainLockTransaction`, it does not already hold `cow`'s lock, and (under lockdep) every
+    ///   `VmCowPages` lock it holds has a lock order below `lock_order`.
+    #[inline]
+    unsafe fn acquire_raw(cow: NonNull<VmCowPages>, lock_order: u64) -> impl PinInit<Self> {
+        // SAFETY: `cow` is valid per caller.
+        let lock = ptr::from_ref(unsafe { cow.as_ref() }.lock_ref());
+        pin_init!(Self {
+            // SAFETY: `lock` is a subobject of `*cow`, which per caller remains valid for the
+            // duration of the lock hold (if the guard is forgotten without dropping, the lock
+            // remains held forever so `*cow` is never destroyed). No reference or `LockToken`
+            // with lifetime `'a` ever escapes `LockedPtr`. The policy's acquisition preconditions
+            // hold when this runs, also per caller.
+            guard <- unsafe { CowLockGuard::from_raw_with_args(lock, lock_order as usize) },
+            ptr: Some(cow),
+        })
+    }
+
+    /// Releases any lock held by `self`, then moves the lock held by `other` (if any) into `self`,
+    /// leaving `other` empty. Mirrors C++ `LockedPtr::operator=(LockedPtr&&)`.
+    #[inline]
+    fn move_from(self: Pin<&mut Self>, other: Pin<&mut Self>) {
+        let this = self.project();
+        let other = other.project();
+        // Whatever ptr and guard are they come from a LockedPtr that is assumed to be valid, and
+        // so assigning them into ourselves is assumed to be valid and maintain our lock invariant.
+        // Both pointers are cleared before the guards change so that a `Some` pointer always has
+        // its lock held.
+        let ptr = other.ptr.take();
+        *this.ptr = None;
+        this.guard.move_from(other.guard);
+        *this.ptr = ptr;
+    }
+
+    /// Steps `self` up to the parent of the node it holds (or of `cow`, whose lock is proven held
+    /// by `cow_token`, if `self` is empty): acquires the parent's lock, then releases the lock
+    /// `self` held. Returns `false`, leaving `self` unchanged, if there is no parent.
+    #[inline(always)]
+    fn step_to_parent(
+        self: Pin<&mut Self>,
+        cow: &'a VmCowPages,
+        cow_token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> bool {
+        let (cur, tok) = self.locked_or(cow, cow_token);
+        // SAFETY: Nothing here releases a reference to `cur`'s parent, and holding a `LockedPtr`
+        // gives no safe way to do so afterwards: a parent link can only be dropped through the
+        // `unsafe` `set_parent_locked` and `take_parent_locked`, whose contracts forbid releasing
+        // the last reference while a `LockedPtr` holds that parent's lock.
+        let Some(parent) = (unsafe { cur.parent_lock_init_locked(tok) }) else {
+            return false;
+        };
+        // `cur`'s lock is still held by `self` (or `cow_token`) while `parent` acquires the
+        // parent's lock, as `parent_lock_init_locked` requires.
+        ksync::lock!(let parent = parent);
+        self.move_from(parent);
+        true
+    }
+
+    /// Provides locked access to the underlying `VmCowPages` and its `LockToken`.
+    ///
+    /// Must not be empty.
+    #[inline]
+    fn locked<'s>(&'s self) -> (&'s VmCowPages, &'s LockToken<'s, VmCowPagesLockClass>) {
+        let ptr = self.ptr.expect("LockedPtr::locked called on empty LockedPtr");
+        // SAFETY: Per the struct safety invariant, `guard` holds a lock (so `token_unchecked` is
+        // allowed) and `ptr` is valid for as long as it does, which is at least the borrow `'s` of
+        // `self`. `LockToken` is covariant in its lifetime parameter, so the token shrinks from
+        // `'a` to `'s`.
+        unsafe { (ptr.as_ref(), self.guard.token_unchecked()) }
+    }
+
+    /// Provides locked access to the underlying `VmCowPages` and an exclusive `LockToken`.
+    ///
+    /// Must not be empty.
+    #[inline]
+    fn locked_mut<'s>(
+        self: Pin<&'s mut Self>,
+    ) -> (&'s VmCowPages, &'s mut LockToken<'s, VmCowPagesLockClass>) {
+        let this = self.project();
+        let ptr = this.ptr.expect("LockedPtr::locked_mut called on empty LockedPtr");
+        // SAFETY: Per the struct safety invariant, `guard` holds a lock (so `token_mut_unchecked`
+        // is allowed) and `ptr` is valid for as long as it does, which is at least the borrow `'s`
+        // of `self`.
+        unsafe { (ptr.as_ref(), this.guard.token_mut_unchecked().reborrow()) }
+    }
+
+    /// Returns a shared `LockToken` for the held lock. Must not be empty.
+    #[inline]
+    fn locked_token<'s>(&'s self) -> &'s LockToken<'s, VmCowPagesLockClass> {
+        self.locked().1
+    }
+
+    /// Provides locked access to the underlying `VmCowPages`, or if empty, to `cow`.
+    #[inline]
+    fn locked_or<'s>(
+        &'s self,
+        cow: &'s VmCowPages,
+        cow_token: &'s LockToken<'_, VmCowPagesLockClass>,
+    ) -> (&'s VmCowPages, &'s LockToken<'s, VmCowPagesLockClass>) {
+        // `LockToken` is covariant in its lifetime, so `cow_token` shrinks to `'s` safely.
+        if self.ptr.is_some() { self.locked() } else { (cow, cow_token) }
+    }
+
+    /// Releases the lock, leaving this `LockedPtr` empty.
+    #[inline]
+    fn release(self: Pin<&mut Self>) {
+        let this = self.project();
+        *this.ptr = None;
+        this.guard.release();
+    }
+
+    /// Returns the locked `VmCowPages`, if any. The reference cannot outlive the borrow of `self`,
+    /// and so cannot outlive the lock hold.
+    #[inline]
+    fn get(&self) -> Option<&VmCowPages> {
+        // SAFETY: Per the struct safety invariant, `ptr` is valid while `guard` holds its lock,
+        // which is for at least the borrow of `self`.
+        self.ptr.as_ref().map(|p| unsafe { p.as_ref() })
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.ptr.is_some()
+    }
+
+    #[inline]
+    fn is_none(&self) -> bool {
+        self.ptr.is_none()
     }
 }
 
@@ -650,6 +937,7 @@ impl<'a> DeferredOps<'a> {
     /// Construct a `DeferredOps` for the given `VmCowPages`. Must be constructed, and
     /// deconstructed, without the lock held. It is the caller's responsibility to ensure the
     /// pointer remains valid over the lifetime of the object.
+    #[inline]
     pub fn new(cow: &'a VmCowPages) -> impl PinInit<Self> {
         pin_init!(&_this in Self {
             cow,
@@ -1548,7 +1836,7 @@ struct VmCowPagesState {
     pmm_alloc_flags: u32,
     options: VmCowPagesOptions,
 
-    /// length of children_list_
+    /// length of children_list
     children_list_len: KCell<u32, VmCowPagesLockClass>,
 
     /// Counts the total number of pages pinned by `commit_range`. If one page is pinned n times, it
@@ -1622,6 +1910,17 @@ struct VmCowPagesState {
 
     /// a tree of pages
     page_list: KCell<VmPageList, VmCowPagesLockClass>,
+
+    /// As lock orders are only validated when lockdep is enabled, the storage is only defined if
+    /// lockdep is enabled.
+    #[cfg(with_lock_dep)]
+    lock_order: u64,
+
+    /// parent pointer (may be null)
+    parent: KCell<Option<RefPtr<VmCowPages>>, VmCowPagesLockClass>,
+
+    /// The page source, if any.
+    page_source: Option<RefPtr<PageSource>>,
 }
 
 ::zr::static_assert_size_and_align!(
@@ -1681,8 +1980,11 @@ pub struct VmCowPages {
 
 impl HasRefCount for VmCowPages {
     fn ref_count(&self) -> &RefCounted {
+        // SAFETY: `self.as_raw()` points to a live C++ `VmCowPages`.
         let raw = unsafe { bindings::cpp_vm_cow_pages_get_ref_counted(self.as_raw()) };
-        unsafe { &*(raw.cast::<RefCounted>()) }
+        // SAFETY: `raw` points to the `fbl::RefCounted` base of `self`, which is suitably aligned
+        // and lives as long as `self`.
+        unsafe { raw.cast::<RefCounted>().as_ref_unchecked() }
     }
 }
 
@@ -1776,9 +2078,11 @@ impl VmCowPages {
     fn state(&self) -> &VmCowPagesState {
         // SAFETY: `self.as_raw()` points to a live `VmCowPages`. `cpp_vm_cow_pages_state` returns
         // a non-null, suitably aligned pointer to the `VmCowPagesState` that the C++ constructor
-        // initialised via `rust_vm_cow_pages_state_init`. It lives as long as `self`, and all
-        // fields mutated after construction (`KCell` and `AtomicBool`) wrap `UnsafeCell`, so
-        // creating a shared reference is sound.
+        // initialized via `rust_vm_cow_pages_state_init`. It lives as long as `self`: `canary`,
+        // `options`, `pmm_alloc_flags`, `lock_order`, and `page_source` are immutable after
+        // construction (until `rust_vm_cow_pages_destruct`), and all fields mutated after
+        // construction (`KCell` and `AtomicBool`) wrap `UnsafeCell`, so creating a shared
+        // reference is sound.
         unsafe {
             bindings::cpp_vm_cow_pages_state(self.as_raw())
                 .cast::<VmCowPagesState>()
@@ -1849,18 +2153,130 @@ impl VmCowPages {
         }
     }
 
-    /// Returns true if the `VmCowPages` is capable of borrowing pages.
+    /// When acquiring multiple locks they must be acquired in order from lowest to highest. To
+    /// support unidirectional clones, where nodes gain new children, and bidirectional clones,
+    /// where nodes gain new parents, lock ordering is determined using the following scheme:
+    ///  * A node with a page source, as it will always be the root, is given the highest order of
+    ///    `LOCK_ORDER_ROOT`.
+    ///  * The first anonymous node in a chain is given a lock order in the middle of
+    ///    `LOCK_ORDER_FIRST_ANON`. This is nodes such as:
+    ///    - Direct child of a root page source node.
+    ///    - Direct Child of a hidden node.
+    ///    - New anonymous root node.
+    ///  * Children of visible anonymous nodes, i.e. unidirectional clones of a non-hidden non pager
+    ///    backed node, take their parents lock order minus `LOCK_ORDER_DELTA`.
+    ///  * Hidden nodes take either `LOCK_ORDER_ROOT`, if they are becoming the root node, or their
+    ///    parents lock order minus `LOCK_ORDER_DELTA`.
+    ///
+    /// The goal of this scheme is to provide room in the numbering for both unidirectional children
+    /// to grow down at the bottom, and hidden nodes to grow down in the middle, without colliding.
+    /// If children of hidden nodes did not start at `LOCK_ORDER_FIRST_ANON`, but instead just took
+    /// a minimum lock order, then a collision would occur if:
+    ///  1. A pager backed node is created that then has a hidden node below it, with two anonymous
+    ///     leaf nodes below it.
+    ///  2. A new clone is created from one of those leafs that can hang directly off the hidden
+    ///     node.
+    ///  3. Both the original leaf nodes are closed, merging the remaining child with the hidden
+    ///     node.
+    ///  4. A unidirectional clone is now created from what is now a unidirectional hierarchy.
+    ///
+    /// Here, space is needed to grow down, as we have effectively found a way to promote a leaf
+    /// child of a hidden node to being part of a unidirectional clone chain.
+    ///
+    /// Having a non-contiguous numbering allows for using an alternate lock ordering scheme during
+    /// clone construction and dead transitions. When creating new nodes since there are no other
+    /// references the lock cannot be held and so we cannot deadlock. However we still need to
+    /// provide a lock order to satisfy lockdep. Here the gaps created by `LOCK_ORDER_DELTA` can be
+    /// used as the order for these newly created nodes.
+    ///
+    /// During a dead transition we potentially need to hold locks of three nodes: the parent node
+    /// and two of its children. Here the order is that the children must be acquired in list order,
+    /// and then the parent. When acquiring the second child, since its lock order would be equal to
+    /// the first child, the guaranteed gap between the first child and the parent lock order is
+    /// used instead.
+    const LOCK_ORDER_DELTA: u64 = 3;
+    const LOCK_ORDER_ROOT: u64 = u64::MAX - Self::LOCK_ORDER_DELTA;
+    const LOCK_ORDER_FIRST_ANON: u64 = u64::MAX / 2;
+
+    /// Returns whether this cow pages node is ultimately backed by a user pager to fulfill initial
+    /// content, and not zero pages. Contiguous VMOs have `page_source` set, but are not pager
+    /// backed in this sense.
+    ///
+    /// This should only be used to report to user mode whether a VMO is user-pager backed, not for
+    /// any other purpose.
+    #[inline]
+    pub fn is_root_source_user_pager_backed(&self) -> bool {
+        self.options().contains(VmCowPagesOptions::USER_PAGER_BACKED_ROOT)
+    }
+
+    #[inline]
+    pub fn is_parent_hidden_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+        self.parent_locked(token).is_some_and(Self::is_hidden)
+    }
+
+    /// `can_borrow()` returns true if the `VmCowPages` is capable of borrowing pages, but whether
+    /// the `VmCowPages` should actually borrow pages also depends on a borrowing-site-specific flag
+    /// that the caller is responsible for checking (in addition to checking `can_borrow()`). Only
+    /// if both are true should the caller actually borrow at the caller's specific potential
+    /// borrowing site.
+    /// Aside from the general borrowing in the `PhysicalPageBorrowingConfig` being turned on and
+    /// off, the ability to borrow is constant over the lifetime of the `VmCowPages`.
     #[inline]
     pub fn can_borrow(&self) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_can_borrow(self.as_raw()) }
+        // TODO(dustingreen): Or rashaeqbal@. We can only borrow while the page is not dirty.
+        // Currently we enforce this by checking should_trap_dirty_transitions() below and leaning
+        // on the fact that !should_trap_dirty_transitions() dirtying isn't implemented yet. We
+        // currently evict to reclaim instead of replacing the page, and we can't evict a dirty page
+        // since the contents would be lost. Option 1: When a loaned page is about to become dirty,
+        // we could replace it with a non-loaned page. Option 2: When reclaiming a loaned page we
+        // could replace instead of evicting (this may be simpler).
+
+        // Currently there needs to be a page source for any borrowing to be possible, due to
+        // requirements of a backlink and other assumptions in the VMO code. Returning early here in
+        // the absence of a page source simplifies the rest of the logic.
+        let Some(page_source) = self.page_source() else {
+            return false;
+        };
+
+        let source_is_suitable = page_source.properties().is_user_pager;
+
+        // Avoid borrowing and trapping dirty transitions overlapping for now; nothing really stops
+        // these from being compatible AFAICT - we're just avoiding overlap of these two things
+        // until later.
+        let overlapping_with_other_features = page_source.should_trap_dirty_transitions();
+
+        source_is_suitable && !overlapping_with_other_features
     }
 
     /// Returns true if the `VmCowPages` can evict pages (i.e. is user-pager backed).
     #[inline]
     pub fn can_evict(&self) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_can_evict(self.as_raw()) }
+        self.page_source().is_some_and(|ps| ps.properties().is_user_pager)
+    }
+
+    /// Returns whether this cow pages node is dirty tracked.
+    #[inline]
+    pub fn is_dirty_tracked(&self) -> bool {
+        // Pager-backed VMOs require dirty tracking either if they are directly backed by the pager,
+        // i.e. the root VMO.
+        self.page_source().is_some_and(|ps| ps.properties().is_user_pager)
+    }
+
+    /// The modified state is only supported for root pager-backed VMOs, and will get queried (and
+    /// possibly reset) on the next `query_pager_vmo_stats_locked()` call. Although the modified
+    /// state is only tracked for the root VMO.
+    #[inline]
+    pub fn mark_modified_locked(&self, token: &mut LockToken<'_, VmCowPagesLockClass>) {
+        if !self.is_dirty_tracked() {
+            return;
+        }
+        debug_assert!(self.page_source_type() == PageSourceType::UserPager);
+        self.set_pager_stats_modified_locked(token, true);
+    }
+
+    #[inline]
+    pub fn get_page_source_koid(&self) -> Option<zx_koid_t> {
+        self.page_source()?.get_provider_koid()
     }
 
     /// Returns true if the `VmCowPages` is discardable.
@@ -1987,13 +2403,25 @@ impl VmCowPages {
         if self.ever_pinned() { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default }
     }
 
-    /// Returns the parent `VmCowPages` in the COW hierarchy, if any.
+    /// Returns the parent of this cow pages, may be null. Generally the parent should never be
+    /// directly accessed externally, but this is exposed specifically for tests.
     pub fn debug_get_parent(&self) -> Option<RefPtr<VmCowPages>> {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        let raw = unsafe { bindings::cpp_vm_cow_pages_debug_get_parent(self.as_raw()) };
-        // SAFETY: cpp_vm_cow_pages_debug_get_parent returns a valid exported `VmCowPages` pointer,
-        // or null if there is no parent.
-        unsafe { Self::from_raw(raw) }
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        self.parent_ref_locked(guard.token()).cloned()
+    }
+
+    /// See `VmObject::DebugLookupDepth`.
+    pub fn debug_lookup_depth_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> u32 {
+        self.assert_canary();
+        // Count the number of parents we need to traverse to find the root, and call this our
+        // lookup depth.
+        let mut depth: u32 = 0;
+        ksync::lock!(let ptr = LockedPtr::empty());
+        while ptr.as_mut().step_to_parent(self, token) {
+            depth += 1;
+        }
+        depth
     }
 
     /// Deduplicates a committed zero page at `offset`.
@@ -2246,8 +2674,16 @@ impl VmCowPages {
 
     #[inline]
     pub fn lock_order(&self) -> u64 {
-        // SAFETY: `self.as_raw()` points to a live VmCowPages.
-        unsafe { bindings::cpp_vm_cow_pages_lock_order(self.as_raw()) }
+        #[cfg(with_lock_dep)]
+        {
+            self.state().lock_order
+        }
+        #[cfg(not(with_lock_dep))]
+        {
+            // When the lock order isn't in use just return a garbage value, whatever is calculated
+            // using it will get thrown away regardless.
+            0
+        }
     }
 
     /// Adds a set of pages consecutively starting from the given offset. Regardless of the
@@ -3172,8 +3608,14 @@ impl VmCowPages {
 
     #[inline]
     fn page_source_type(&self) -> PageSourceType {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_page_source_type(self.as_raw()) }.into()
+        let Some(ps) = self.page_source() else {
+            return PageSourceType::Anonymous;
+        };
+        if ps.properties().is_user_pager {
+            PageSourceType::UserPager
+        } else {
+            PageSourceType::Contiguous
+        }
     }
 
     #[inline]
@@ -3197,16 +3639,7 @@ impl VmCowPages {
     /// The page source, if any.
     #[inline]
     fn page_source(&self) -> Option<&PageSource> {
-        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer, and `page_source_` is const
-        // for the lifetime of `VmCowPages`.
-        let ptr = unsafe { bindings::cpp_vm_cow_pages_page_source(self.as_raw()) };
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: `ptr` points to a live `PageSource` owned by `self.page_source_`, which is a
-            // `const fbl::RefPtr<PageSource>` member, so the pointee outlives `&self`.
-            Some(unsafe { PageSource::from_raw_ref(ptr.cast_const()) })
-        }
+        self.state().page_source.as_deref()
     }
 
     #[inline]
@@ -4485,10 +4918,108 @@ impl VmCowPages {
         unsafe { self.state().page_list.get_mut(token) }
     }
 
+    /// Parent of this node, if any.
     #[inline]
-    fn has_parent_locked(&self, _token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
-        // SAFETY: `self.as_raw()` is a valid `VmCowPages` and `self.lock()` is held.
-        unsafe { bindings::cpp_vm_cow_pages_has_parent_locked(self.as_raw()) }
+    fn parent_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<&'a VmCowPages> {
+        // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held.
+        unsafe { self.state().parent.get(token) }.as_deref()
+    }
+
+    #[inline]
+    fn parent_ref_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<&'a RefPtr<VmCowPages>> {
+        // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held.
+        unsafe { self.state().parent.get(token) }.as_ref()
+    }
+
+    #[inline]
+    fn has_parent_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+        // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held.
+        unsafe { self.state().parent.get(token) }.is_some()
+    }
+
+    /// Unlinks and returns the parent of this node, if any.
+    ///
+    /// # Safety
+    ///
+    /// A `LockedPtr`, in Rust or in C++, keeps no reference to the node whose lock it holds, and
+    /// relies on that node not being destroyed while its lock is held. Unlinking therefore
+    /// follows the protocol of the C++ callers: the caller must hold the parent's lock as well as
+    /// `self`'s, so that no other thread is using the parent through a `LockedPtr`, and must not
+    /// drop the returned `RefPtr`, if that could release the last reference to the parent, until
+    /// this thread has released the parent's lock.
+    #[inline]
+    unsafe fn take_parent_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<RefPtr<VmCowPages>> {
+        // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held exclusively.
+        unsafe { self.state().parent.get_mut(token) }.take()
+    }
+
+    /// Replaces the parent of this node, dropping the reference to the previous parent, if any.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::take_parent_locked`]: if there is a previous parent, the caller must hold
+    /// its lock, and this call must not release the last reference to it.
+    #[inline]
+    unsafe fn set_parent_locked(
+        &self,
+        parent: Option<RefPtr<VmCowPages>>,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+    ) {
+        // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held exclusively.
+        let old = mem::replace(unsafe { self.state().parent.get_mut(token) }, parent);
+        // Releasing the last reference runs `~VmCowPages`, so only drop the previous parent once
+        // the borrow of the `parent` cell has ended.
+        drop(old);
+    }
+
+    /// Returns an initializer that acquires the lock of `self`'s parent (if any) into a
+    /// `LockedPtr`. The parent's lock is not acquired until the initializer is run. The
+    /// initializer borrows `token`, so it can only be run while `self`'s lock is still held.
+    ///
+    /// The initialized `LockedPtr` is not tied to the borrow of `self`: the parent stays alive for
+    /// as long as its lock is held (see the `LockedPtr` safety invariant), independent of `self`,
+    /// so `'a` is chosen by the caller.
+    ///
+    /// # Safety
+    ///
+    /// The initialized `LockedPtr` keeps no reference to the parent. While it (or any `LockedPtr`
+    /// the lock is moved into) holds the parent's lock, the caller must not release the last
+    /// reference to the parent, for example with [`Self::set_parent_locked`] or by dropping the
+    /// result of [`Self::take_parent_locked`]. When the initializer runs, the acquisition
+    /// preconditions listed on [`LockedPtr::acquire_raw`] must hold.
+    #[inline]
+    unsafe fn parent_lock_init_locked<'a, 't>(
+        &'t self,
+        token: &'t LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<impl PinInit<LockedPtr<'a>> + use<'a, 't>> {
+        let parent_ref = self.parent_ref_locked(token)?;
+        // Take the pointer stored in the `RefPtr` rather than going through a `&VmCowPages`, so
+        // that the `LockedPtr` does not derive its access from a shared reference.
+        // SAFETY: A `RefPtr` is never null.
+        let parent_ptr = unsafe { NonNull::new_unchecked(RefPtr::as_ptr(parent_ref).cast_mut()) };
+        let order = parent_ref.lock_order();
+        // SAFETY: The initializer borrows `self` and `token` (`'t`), so `self` is live and its
+        // lock is held from here until the initializer has run, keeping `parent_ref`
+        // (`RefPtr<VmCowPages>`) alive during lock acquisition.
+        // Once `parent`'s lock is acquired, `parent` cannot undergo `DeadTransitionLocked` or lose
+        // its last child `RefPtr` until `parent`'s lock is released (`DeadTransitionLocked`,
+        // `MergeContentWithChildLocked`, and `DetachSource` all either require `parent`'s lock or
+        // transfer the `RefPtr` into a locked child without dropping the last reference, and
+        // per `# Safety` the caller does not drop it either), so `parent_ptr` remains valid for
+        // at least as long as the `LockedPtr` holds `parent`'s lock.
+        // The acquisition preconditions are the caller's, per `# Safety`. The lock order is
+        // respected because a parent always has a higher lock order than its children, and
+        // `self`'s lock, a child's, is the one `token` shows is held.
+        Some(unsafe { LockedPtr::acquire_raw(parent_ptr, order) })
     }
 
     #[inline]
@@ -5064,17 +5595,40 @@ init::lk_init_hook!(vm_cow_pages_cache_init, initialize_page_cache, init::LK_INI
 ///
 /// * The pointer passed for `storage` must be non-null, suitably aligned, point to
 ///   `kVmCowPagesStateSize` bytes of storage, and must not be aliased for the duration of the call.
+/// * `page_source` must be either null or an owned raw `PageSource` pointer exported via
+///   `fbl::ExportToRawPtr`, whose reference is transferred to the initialized state.
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_cow_pages_state_init(
+unsafe extern "C" fn rust_vm_cow_pages_state_init(
     storage: &mut MaybeUninit<VmCowPagesState>,
     pmm_alloc_flags: u32,
     options: u32,
     size: u64,
+    page_source: *mut page_source_bindings::PageSource,
+    #[cfg_attr(not(with_lock_dep), allow(unused_variables))] lock_order: u64,
 ) {
+    let options = VmCowPagesOptions::from_bits_retain(options);
+    // SAFETY: Caller guarantees `page_source` is null or an exported `RefPtr<PageSource>`.
+    let page_source = unsafe { RefPtr::try_from_raw(page_source.cast::<PageSource>()) };
+    debug_assert!(::page::is_page_rounded(size as usize));
+    // If we are tracking correct lock orders then add some asserts that nodes are created with lock
+    // orders that at least vaguely make sense.
+    #[cfg(with_lock_dep)]
+    {
+        let is_hidden = options.contains(VmCowPagesOptions::HIDDEN);
+        // Nodes with a page source must always be the root, and have the respective lock order.
+        debug_assert!(page_source.is_none() || lock_order == VmCowPages::LOCK_ORDER_ROOT);
+        // Hidden nodes must always have a lock order above the anonymous numbering area.
+        debug_assert!(!is_hidden || lock_order > VmCowPages::LOCK_ORDER_FIRST_ANON);
+        // First anonymous nodes (i.e. not hidden and not with a direct page source) should fall
+        // into the anonymous numbering area.
+        debug_assert!(
+            page_source.is_some() || is_hidden || lock_order <= VmCowPages::LOCK_ORDER_FIRST_ANON
+        );
+    }
     storage.write(VmCowPagesState {
         canary: Canary::default(),
         pmm_alloc_flags,
-        options: VmCowPagesOptions::from_bits_retain(options),
+        options,
         children_list_len: KCell::new(0),
         pinned_page_count: KCell::new(0),
         reclamation_event_count: KCell::new(0),
@@ -5088,6 +5642,10 @@ extern "C" fn rust_vm_cow_pages_state_init(
         root_parent_offset: KCell::new(0),
         continuous_attribution_tracker: KCell::new(AttributionTracker::new()),
         page_list: KCell::new(VmPageList::new()),
+        #[cfg(with_lock_dep)]
+        lock_order,
+        parent: KCell::new(None),
+        page_source,
     });
 }
 
@@ -6414,17 +6972,206 @@ unsafe extern "C" fn rust_vm_cow_pages_unlock_range_locked(
     this.unlock_range_locked(&mut token, range)
 }
 
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lock_order(cow: &VmCowPages) -> u64 {
+    cow.lock_order()
+}
+
+/// Returns a borrowed pointer to the parent (null if there is none). No reference is transferred:
+/// the pointer is valid for as long as the caller continues to hold `cow.lock()`.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
+///   conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_parent_locked(
+    cow: &VmCowPages,
+) -> *mut bindings::VmCowPages {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    // Hand out the pointer stored in the `RefPtr` rather than one derived from a `&VmCowPages`,
+    // as C++ mutates through it.
+    cow.parent_ref_locked(&token)
+        .map_or(ptr::null_mut(), |parent| RefPtr::as_ptr(parent).cast_mut().cast())
+}
+
+/// Returns an owned pointer to the previous parent (null if there was none), which the caller
+/// must adopt with `fbl::ImportFromRawPtr`.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
+///   with no conflicting Rust borrow of the state it guards live.
+/// * The caller must uphold the contract of [`VmCowPages::take_parent_locked`] for the returned
+///   reference.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_take_parent_locked(
+    cow: &VmCowPages,
+) -> *mut bindings::VmCowPages {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: Per `# Safety`, the caller upholds the contract for the returned reference.
+    match unsafe { cow.take_parent_locked(&mut token) } {
+        Some(parent) => RefPtr::into_raw(parent).cast_mut().cast::<bindings::VmCowPages>(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
+///   with no conflicting Rust borrow of the state it guards live.
+/// * `parent` must be either null or an owned raw `VmCowPages` pointer exported via
+///   `fbl::ExportToRawPtr`, whose reference is transferred to `cow`.
+/// * The caller must uphold the contract of [`VmCowPages::set_parent_locked`] for the previous
+///   parent, whose reference is dropped.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_set_parent_locked(
+    cow: &VmCowPages,
+    parent: *mut bindings::VmCowPages,
+) {
+    // SAFETY: Caller guarantees `parent` is null or an exported `RefPtr<VmCowPages>`.
+    let parent = unsafe { VmCowPages::from_raw(parent) };
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: Per `# Safety`, the caller upholds the contract for the previous parent.
+    unsafe { cow.set_parent_locked(parent, &mut token) };
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
+///   conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_is_parent_hidden_locked(cow: &VmCowPages) -> bool {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    cow.is_parent_hidden_locked(&token)
+}
+
+/// Returns a borrowed pointer to the page source (null if there is none). No reference is
+/// transferred: the pointer is valid for the lifetime of `cow`.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_page_source(
+    cow: &VmCowPages,
+) -> *mut page_source_bindings::PageSource {
+    // Hand out the pointer stored in the `RefPtr` rather than one derived from a `&PageSource`,
+    // as C++ mutates through it.
+    cow.state()
+        .page_source
+        .as_ref()
+        .map_or(ptr::null_mut(), |source| RefPtr::as_ptr(source).cast_mut().cast())
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_page_source_type(
+    cow: &VmCowPages,
+) -> bindings::PageSourceType {
+    cow.page_source_type().into()
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_can_evict(cow: &VmCowPages) -> bool {
+    cow.can_evict()
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_can_borrow(cow: &VmCowPages) -> bool {
+    cow.can_borrow()
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_is_dirty_tracked(cow: &VmCowPages) -> bool {
+    cow.is_dirty_tracked()
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
+///   with no conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_mark_modified_locked(cow: &VmCowPages) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    cow.mark_modified_locked(&mut token);
+}
+
+/// Returns an owned pointer to the parent (null if there is none), which the caller must adopt
+/// with `fbl::ImportFromRawPtr`.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+/// * This acquires `cow.lock()`, so the caller must not hold it and must be in a blockable thread
+///   context, with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(
+    cow: &VmCowPages,
+) -> *mut bindings::VmCowPages {
+    match cow.debug_get_parent() {
+        Some(parent) => RefPtr::into_raw(parent).cast_mut().cast::<bindings::VmCowPages>(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Returns `ZX_KOID_INVALID` if `cow` has no page source, or its page provider has no koid.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_get_page_source_koid(cow: &VmCowPages) -> zx_koid_t {
+    cow.get_page_source_koid().unwrap_or(ZX_KOID_INVALID)
+}
+
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
+///   conflicting Rust borrow of the state it guards live.
+/// * This acquires the lock of each ancestor of `cow` in turn, so the caller must not hold any of
+///   them and must be in a blockable thread context, with no spinlocks held and no active
+///   `ChainLockTransaction`. Under lockdep, the caller must not hold any `VmCowPages` lock whose
+///   order is at or above the `lock_order()` of `cow`'s parent.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_lookup_depth_locked(cow: &VmCowPages) -> u32 {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    cow.debug_lookup_depth_locked(&token)
+}
+
 #[cfg(ktest)]
 #[unittest::suite]
-/// Tests for the Rust port of VmCowRange and the Rust `LookupCursor` wrapper.
+/// Tests for the Rust port of VmCowRange, LockedPtr, and the Rust `LookupCursor` wrapper.
 mod vm_cow_pages_rs {
-    use super::VmCowRange;
+    use super::{LockedPtr, VmCowPages, VmCowRange};
     use crate::kernel::types::PAddr;
     use crate::vm::page_source::MultiPageRequest;
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_object::{Resizability, SnapshotType, VmObject};
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::mem::MaybeUninit;
+    use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
     use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
     use zx_status::Status;
@@ -6635,5 +7382,135 @@ mod vm_cow_pages_rs {
                 expect_false!(readable.writable);
             }
         }
+    }
+
+    /// Tests `LockedPtr` acquire, `locked_or`, `move_from`, `step_to_parent`, and release/drop.
+    #[test]
+    fn locked_ptr_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+        let vmo1 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+        let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page_size));
+        let cow1 = vmo1.cow_pages();
+        let cow2 = vmo2.cow_pages();
+        // Both are anonymous roots and so share a lock order; holding both at once (as `move_from`
+        // below does) needs `cow2` acquired with a strictly greater order.
+        let cow2_order = cow1.lock_order() + VmCowPages::LOCK_ORDER_DELTA;
+
+        expect_false!(vmo1.lock_is_held());
+        ksync::lock!(let lp = LockedPtr::empty());
+        expect_true!(lp.is_none());
+        expect_false!(lp.is_some());
+        expect_true!(lp.get().is_none());
+        lp.as_mut().release();
+        expect_true!(lp.is_none());
+
+        // `locked_or` falls back to `cow1` when `lp` is empty.
+        {
+            ksync::lock!(let guard = cow1.lock());
+            let (target, tok) = lp.locked_or(cow1, guard.token());
+            expect_eq!(target.size_locked(tok), page_size);
+        }
+        expect_false!(vmo1.lock_is_held());
+
+        // A root has no parent to step to.
+        {
+            ksync::lock!(let guard = cow1.lock());
+            expect_false!(lp.as_mut().step_to_parent(cow1, guard.token()));
+            expect_true!(lp.is_none());
+        }
+
+        // Move a freshly acquired `cow1` into `lp`, test `locked` and `locked_mut`.
+        {
+            ksync::lock!(let held = LockedPtr::new(cow1));
+            expect_true!(held.is_some());
+            lp.as_mut().move_from(held.as_mut());
+            expect_true!(held.is_none());
+        }
+        expect_true!(lp.is_some());
+        expect_true!(vmo1.lock_is_held());
+        {
+            let (target, tok) = lp.locked();
+            expect_eq!(target.size_locked(tok), page_size);
+        }
+        {
+            let (target, tok) = lp.as_mut().locked_mut();
+            expect_eq!(target.size_locked(tok), page_size);
+        }
+
+        // `move_from` releases `cow1` and takes over `cow2`, acquired before `cow1` is released.
+        {
+            ksync::lock!(let held = LockedPtr::with_order(cow2, cow2_order));
+            expect_true!(vmo1.lock_is_held());
+            expect_true!(vmo2.lock_is_held());
+            lp.as_mut().move_from(held.as_mut());
+            expect_true!(held.is_none());
+        }
+        expect_false!(vmo1.lock_is_held());
+        expect_true!(vmo2.lock_is_held());
+        {
+            let (target, tok) = lp.locked();
+            expect_eq!(target.size_locked(tok), 2 * page_size);
+        }
+
+        // Moving from an empty `LockedPtr` releases the lock and leaves `lp` empty.
+        {
+            ksync::lock!(let none = LockedPtr::empty());
+            lp.as_mut().move_from(none);
+        }
+        expect_true!(lp.is_none());
+        expect_false!(vmo2.lock_is_held());
+
+        // Explicit release of a held `LockedPtr` drops the lock.
+        {
+            ksync::lock!(let held = LockedPtr::new(cow2));
+            expect_true!(vmo2.lock_is_held());
+            held.as_mut().release();
+            expect_true!(held.is_none());
+            expect_false!(vmo2.lock_is_held());
+        }
+
+        // Dropping a held `LockedPtr` releases the lock.
+        {
+            ksync::lock!(let held = LockedPtr::new(cow2));
+            expect_true!(vmo2.lock_is_held());
+        }
+        expect_false!(vmo2.lock_is_held());
+
+        // `step_to_parent` acquires the parent before releasing the child, and leaves the child's
+        // lock (held by the caller's token) alone.
+        let child = unwrap_ok!(vmo1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            page_size,
+            false,
+        ));
+        let child = VmObject::downcast_paged(child).expect("clone is paged");
+        let child_cow = child.cow_pages();
+        let parent = child_cow.debug_get_parent().expect("clone has a parent");
+        // The lockdep precondition for acquiring the parent while holding the child (without
+        // lockdep `lock_order()` is a placeholder).
+        if cfg!(with_lock_dep) {
+            expect_true!(parent.lock_order() > child_cow.lock_order());
+        }
+        {
+            // Acquire the child with its lock order, as a hierarchy walk does, so that lockdep
+            // checks the ordered child-to-parent acquisition.
+            ksync::lock!(let guard = LockedPtr::new(child_cow));
+            ksync::lock!(let walker = LockedPtr::empty());
+            expect_true!(walker.as_mut().step_to_parent(child_cow, guard.locked_token()));
+            expect_true!(walker.get().is_some_and(|p| ptr::eq(p, &*parent)));
+            expect_true!(parent.lock_is_held());
+            expect_true!(child.lock_is_held());
+            // The hidden root has no parent to step to. `walker` holds the parent, so the
+            // fallback node and token passed here are not used.
+            expect_false!(walker.as_mut().step_to_parent(child_cow, guard.locked_token()));
+            expect_true!(walker.get().is_some_and(|p| ptr::eq(p, &*parent)));
+            walker.as_mut().release();
+            expect_false!(parent.lock_is_held());
+            expect_true!(child.lock_is_held());
+        }
+        expect_false!(child.lock_is_held());
     }
 }

@@ -195,8 +195,7 @@ impl VmObjectPaged {
 
     #[inline]
     pub(super) fn lock_order(&self) -> u64 {
-        // SAFETY: `self.as_raw()` is a valid `VmObjectPaged` pointer.
-        unsafe { bindings::cpp_vm_object_paged_lock_order(self.as_raw()) }
+        self.cow_pages().lock_order()
     }
 
     /// See the comments on `PriorityChanger` for how to use this object.
@@ -214,9 +213,8 @@ impl VmObjectPaged {
     /// Marks the VMO as modified if the VMO tracks modified state (only supported for pager-backed
     /// VMOs).
     #[inline]
-    pub fn mark_modified_locked(&self, _token: &mut LockToken<'_, VmObjectLockClass>) {
-        // SAFETY: `self.as_raw()` is a valid `VmObjectPaged` pointer and the VMO lock is held.
-        unsafe { bindings::cpp_vm_object_paged_mark_modified_locked(self.as_raw()) }
+    pub fn mark_modified_locked(&self, token: &mut LockToken<'_, VmObjectLockClass>) {
+        self.cow_pages().mark_modified_locked(token)
     }
 
     /// Gets a reference to a [`LookupCursor`] for the specified range in the VMO. The returned

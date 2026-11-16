@@ -231,13 +231,13 @@ class LockedParentWalker {
   // Walk up the hierarchy, changing the current node to the current nodes parent. It is an error to
   // call this if current has no parent.
   void WalkUp(const VmCowPages* self) TA_REQ(self->lock()) {
-    VmCowPages* next = current(self).parent_.get();
+    VmCowPages* next = current(self).parent_locked();
     DEBUG_ASSERT(next);
     // If the next node in the chain matches the pre locked parent, then use that, otherwise move
     // current_ up and acquire the lock.
     if (next == pre_locked_parent_.get()) {
       // Double check that the pre_locked_parent_ is actually the immediate parent.
-      DEBUG_ASSERT(self->parent_.get() == next);
+      DEBUG_ASSERT(self->parent_locked() == next);
       current_is_pre_locked_parent_ = true;
     } else {
       current_is_pre_locked_parent_ = false;
@@ -449,7 +449,7 @@ class VmCowPages::TreeWalkCursor
   void MoveToSibling(VmCowPages* cur, VmCowPages* sibling) TA_REQ(cur->lock())
       TA_REQ(sibling->lock()) {
     Guard<CriticalMutex> guard{&lock_};
-    DEBUG_ASSERT(cur->parent_ && cur->parent_ == sibling->parent_);
+    DEBUG_ASSERT(cur->parent_locked() && cur->parent_locked() == sibling->parent_locked());
     // If current was the root, then do not move to the sibling, as that would be outside our
     // iteration tree, erase instead.
     if (cur == root_) {
@@ -477,7 +477,7 @@ class VmCowPages::TreeWalkCursor
       TA_REQ(child->lock()) {
     Guard<CriticalMutex> guard{&lock_};
     DEBUG_ASSERT(root == root_);
-    DEBUG_ASSERT(child->parent_.get() == root);
+    DEBUG_ASSERT(child->parent_locked() == root);
     // If the cursor was still pointing at the root then also move it. Although this would get
     // updated by a separate call to MergeToChild anyway, it's preferable to maintain the invariant.
     if (cur_ == root) {
@@ -494,7 +494,7 @@ class VmCowPages::TreeWalkCursor
   // Inform the cursor that the current node is merging with its child.
   void MergeToChild(VmCowPages* cur, VmCowPages* child) TA_REQ(cur->lock()) TA_REQ(child->lock()) {
     Guard<CriticalMutex> guard{&lock_};
-    DEBUG_ASSERT(child->parent_.get() == cur);
+    DEBUG_ASSERT(child->parent_locked() == cur);
 
     DEBUG_ASSERT(cur != root_);
     uint32_t new_depth = (cur == root_) ? debug_depth_ : (debug_depth_ - 1);
@@ -510,7 +510,7 @@ class VmCowPages::TreeWalkCursor
   // already held, and hence directly using MoveToNextSibling would cause a double lock acquisition.
   void MoveToSiblingOfParent(VmCowPages* cur, VmCowPages* parent) TA_REQ(cur->lock())
       TA_REQ(parent->lock()) {
-    DEBUG_ASSERT(cur->parent_.get() == parent);
+    DEBUG_ASSERT(cur->parent_locked() == parent);
     // Not trying to be efficient, as this method is only used for cleaning up when racing
     // deletion with a cursor traversal, so just move the cursor to the parent, then move to the
     // sibling.
@@ -551,8 +551,8 @@ class VmCowPages::TreeWalkCursor
         LockedPtr child(child_ref.get());
         // While the locks were dropped things could have changed, so check that the child still has
         // a parent before attempting to acquire the parents lock.
-        if (child.locked().parent_) {
-          LockedPtr parent(child.locked().parent_.get());
+        if (VmCowPages* child_parent = child.locked().parent_locked()) {
+          LockedPtr parent(child_parent);
           Guard<CriticalMutex> guard{&lock_};
           // If nothing raced then the parent of child should still be cur_.
           if (parent.get() == cur_) {
@@ -637,11 +637,11 @@ class VmCowPages::TreeWalkCursor
     LockedPtr cur;
     while (true) {
       // If we aren't at the root then, by definition, we are in a subtree and must have a parent.
-      DEBUG_ASSERT(cur.locked_or(start).parent_.get());
+      DEBUG_ASSERT(cur.locked_or(start).parent_locked());
       fbl::RefPtr<VmCowPages> sibling_ref;
       {
         // Acquire the parent lock and check for a sibling.
-        LockedPtr parent(cur.locked_or(start).parent_.get());
+        LockedPtr parent(cur.locked_or(start).parent_locked());
         auto iter = ++parent.locked().children_list_.make_iterator(cur.locked_or(start));
         if (!iter.IsValid()) {
           // If no sibling then walk up to the parent, ensuring we do not walk past the root.
@@ -668,7 +668,7 @@ class VmCowPages::TreeWalkCursor
       LockedPtr sibling(sibling_ref.get(), cur.locked_or(start).lock_order() + 1);
       // If the sibling is still from the same parent then no race occurred and sibling must still
       // be alive.
-      if (sibling.locked().parent_ == cur.locked_or(start).parent_) {
+      if (sibling.locked().parent_locked() == cur.locked_or(start).parent_locked()) {
         Guard<CriticalMutex> guard{&lock_};
         DEBUG_ASSERT(start == cur_);
         MoveCurLocked(start, &sibling.locked(),
@@ -810,26 +810,9 @@ VmCowPages::VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint
                        fbl::RefPtr<PageSource> page_source,
                        ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker,
                        uint64_t lock_order)
-    :
-#if (LOCK_DEP_ENABLED_FEATURE_LEVEL > 0)
-      lock_order_(lock_order),
-#endif
-      page_source_(ktl::move(page_source)),
-      discardable_tracker_(ktl::move(discardable_tracker)) {
+    : discardable_tracker_(ktl::move(discardable_tracker)) {
   rust_vm_cow_pages_state_init(&opaque_storage_, pmm_alloc_flags, static_cast<uint32_t>(options),
-                               size);
-  DEBUG_ASSERT(IsPageRounded(size));
-  // If we are tracking correct lock orders then add some asserts that nodes are created with lock
-  // orders that at least vaguely make sense.
-#if (LOCK_DEP_ENABLED_FEATURE_LEVEL > 0)
-  // Nodes with a page source must always be the root, and have the respective lock order.
-  DEBUG_ASSERT(!page_source_ || lock_order_ == kLockOrderRoot);
-  // Hidden nodes must always have a lock order above the anonymous numbering area.
-  DEBUG_ASSERT(!is_hidden() || lock_order_ > kLockOrderFirstAnon);
-  // First anonymous nodes (i.e. not hidden and not with a direct page source) should fall into the
-  // anonymous numbering area.
-  DEBUG_ASSERT(page_source_ || is_hidden() || lock_order_ <= kLockOrderFirstAnon);
-#endif
+                               size, fbl::ExportToRawPtr(&page_source), lock_order);
 }
 
 void VmCowPages::MaybeDeadTransition() {
@@ -840,7 +823,7 @@ void VmCowPages::MaybeDeadTransition() {
   }
   // If no parent, then there can be no sibling, so we can transition directly without allocating
   // parent/sibling LockedPtrs or walking ancestors.
-  if (likely(!parent_)) {
+  if (likely(!parent_locked())) {
     DeadTransitionRootLocked();
     return;
   }
@@ -856,7 +839,7 @@ void VmCowPages::MaybeDeadTransitionWithParent(Guard<CriticalMutex>::Adoptable a
     if (!cur->should_dead_transition_locked()) {
       return;
     }
-    if (!cur->parent_) {
+    if (!cur->parent_locked()) {
       cur->DeadTransitionRootLocked();
       return;
     }
@@ -892,8 +875,8 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
     // Callers verify |should_dead_transition_locked()| and |parent_| under |lock()| and transfer
     // the held lock here without dropping it.
     DEBUG_ASSERT(should_dead_transition_locked());
-    DEBUG_ASSERT(parent_);
-    LockedPtr parent(parent_.get());
+    DEBUG_ASSERT(parent_locked());
+    LockedPtr parent(parent_locked());
     // If we are the only child, then no need to check for siblings.
     if (parent.locked().children_list_len_locked() == 1) {
       return DeadTransitionLocked(parent, LockedPtr());
@@ -909,7 +892,7 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
       sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&*sibling_iter, parent.locked().lock());
       parent.release();
       LockedPtr sibling = LockedPtr(sibling_ref.get(), lock_order() + 1);
-      LockedPtr parent2(parent_.get());
+      LockedPtr parent2(parent_locked());
       // We have continuously held our lock, so we know that parent_ is unchanged for us, but
       // check if this is still our sibling or not by recalculating and comparing.
       sibling_iter = ++parent2.locked().children_list_.make_iterator(*this);
@@ -930,7 +913,7 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
     sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&parent.locked().children_list_.front(),
                                                 parent.locked().lock());
     DEBUG_ASSERT(sibling_ref.get() != this);
-    parent_raw = parent_.get();
+    parent_raw = parent_locked();
   }
 
   // Reacquire the locks, sibling first as it is to the 'left' in list order.
@@ -948,11 +931,11 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
   // we both have the same original parent. This check failing would imply that our sibling got
   // dead transitioned and we merged with the parent. We might still need a dead transition, but
   // the locks we need are now all different so we just retry from the top.
-  if (parent_.get() != parent_raw || sibling.locked().parent_.get() != parent_raw) {
+  if (parent_locked() != parent_raw || sibling.locked().parent_locked() != parent_raw) {
     *out_retry = true;
     return nullptr;
   }
-  LockedPtr parent(parent_.get());
+  LockedPtr parent(parent_locked());
   // Even if parent didn't change it could have gained new children and we might be needing to
   // acquire a right sibling instead. For simplicity just retry.
   if (parent.locked().children_list_len_locked() != 2) {
@@ -966,14 +949,14 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
 void VmCowPages::DeadTransitionRootLocked() {
   // Root-only fast path of DeadTransitionLocked; see DeadTransitionLocked for general lifecycle
   // and locking details.
-  DEBUG_ASSERT(!parent_);
+  DEBUG_ASSERT(!parent_locked());
   AssertCanary();
   DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Alive);
   set_life_cycle_locked(LifeCycle::Dying);
 
   // Close any PageSource before removing pages (see DeadTransitionLocked).
-  if (page_source_) {
-    page_source_->Close();
+  if (PageSource* ps = page_source()) {
+    ps->Close();
   }
 
   // With no mappings or children referencing us, our priority count must be zero.
@@ -1013,8 +996,8 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
   // Close any PageSource. It does not matter if we do this before or after removing the pages, as
   // we hold the lock continuously, but it makes more sense (and is slightly more efficient for the
   // PhysicalPageProvider) to notify the close before.
-  if (page_source_) {
-    page_source_->Close();
+  if (PageSource* ps = page_source()) {
+    ps->Close();
   }
 
   // To prevent races with a hidden parent creation or merging, it is necessary to hold the lock
@@ -1038,15 +1021,15 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
     DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
   }
 
-  DEBUG_ASSERT(parent_);
-  DEBUG_ASSERT(parent.get() == parent_.get());
+  DEBUG_ASSERT(parent_locked());
+  DEBUG_ASSERT(parent.get() == parent_locked());
   parent.locked().RemoveChildLocked(this, sibling);
 
   // We removed a child from the parent, and so it may also need to be cleaned.
   // Avoid recursing destructors and dead transitions when we delete our parent by using the
   // deferred deletion method, i.e. return the parent_ and have the caller call dead transition
   // on it.
-  fbl::RefPtr<VmCowPages> deferred = ktl::move(parent_);
+  fbl::RefPtr<VmCowPages> deferred = take_parent_locked();
 
   DEBUG_ASSERT(root_cursor_list_.is_empty());
   DEBUG_ASSERT(cur_cursor_list_.is_empty());
@@ -1398,7 +1381,7 @@ void VmCowPages::AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t par
     pc.ChangeSingleHighPriorityCountLocked();
   }
 
-  child->parent_ = fbl::RefPtr(this);
+  child->set_parent_locked(fbl::RefPtr(this));
   children_list_.push_front(child);
   set_children_list_len_locked(children_list_len_locked() + 1);
 }
@@ -1415,7 +1398,7 @@ VmCowPages::ParentAndRange VmCowPages::FindParentAndRangeForCloneLocked(
   LockedPtr grandparent;
 
   // Walk up the hierarchy until we find the last node which can correctly be the clone's parent.
-  while (VmCowPages* next_parent = parent.locked_or(this).parent_.get()) {
+  while (VmCowPages* next_parent = parent.locked_or(this).parent_locked()) {
     grandparent = LockedPtr(next_parent);
 
     // `parent` will always satisfy `parent_must_be_hidden` at this point.
@@ -1479,7 +1462,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
     // As this node was just constructed we know the lock is free, use one of the lock order gap
     // values to acquire without a lockdep violation. If we have a parent, and hence hold its lock,
     // then we must set the lock order after it.
-    DEBUG_ASSERT(parent_.get() == parent.get());
+    DEBUG_ASSERT(parent_locked() == parent.get());
     const uint64_t order = (parent ? parent->lock_order() : lock_order()) + 1;
     cow_clone = LockedRefPtr(ktl::move(cow_clone_ref), order);
   }
@@ -1504,9 +1487,10 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
     // Lock order for a new hidden parent is either derived from its parent, or if no parent
     // starts kLockOrderRoot. Cow creation rules state that our parent is either hidden, or a page
     // root node ensuring that our derived lock order will still be in the hidden range.
-    DEBUG_ASSERT(!parent_ || parent_->is_hidden() || parent_->page_source_);
+    DEBUG_ASSERT(!parent_locked() || parent_locked()->is_hidden() ||
+                 parent_locked()->page_source());
     const uint64_t hidden_lock_order =
-        parent_ ? parent_->lock_order() - kLockOrderDelta : kLockOrderRoot;
+        parent_locked() ? parent_locked()->lock_order() - kLockOrderDelta : kLockOrderRoot;
     auto hidden_parent_ref = fbl::AdoptRef<VmCowPages>(
         new (&ac) VmCowPages(options | VmCowPagesOptions::kHidden, pmm_alloc_flags(), size_locked(),
                              nullptr, nullptr, hidden_lock_order));
@@ -1617,8 +1601,8 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
 
   // If the current object is not the root of the tree, then we need to replace ourselves in our
   // parent's child list with the new hidden node before we can becomes its child.
-  if (parent_) {
-    DEBUG_ASSERT(parent && parent.get() == parent_.get());
+  if (parent_locked()) {
+    DEBUG_ASSERT(parent && parent.get() == parent_locked());
     // Copy the offsets and limits from the current node to the newly created parent.
     // This logic is similar to AddChildLocked, except that we don't need to recompute these
     // values.
@@ -1630,7 +1614,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
     // will initialize high_priority_count_ for hidden_parent.
 
     parent.locked().ReplaceChildLocked(this, hidden_parent.get());
-    hidden_parent.locked().parent_ = ktl::move(parent_);
+    hidden_parent.locked().set_parent_locked(take_parent_locked());
 
     // We have lost our parent, which means we could now be violating the invariant that
     // parent_limit_ being non-zoer implies we have a parent. In practice this assignment
@@ -1681,9 +1665,9 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneChildLocked(
     //  * This is a hidden node, we are creating first visible anonymous node
     //  * Unidirectional clone chain (we have parent and are not hidden), creating derived visible
     //    anonymous node.
-    // See comment above lock_order_ definition for more details.
+    // See comment above kLockOrderDelta definition for more details.
     const uint64_t clone_order =
-        (parent_ && !is_hidden()) ? lock_order() - kLockOrderDelta : kLockOrderFirstAnon;
+        (parent_locked() && !is_hidden()) ? lock_order() - kLockOrderDelta : kLockOrderFirstAnon;
     auto cow_clone_ref = fbl::AdoptRef<VmCowPages>(
         new (&ac) VmCowPages(options, pmm_alloc_flags(), size, nullptr, nullptr, clone_order));
     if (!ac.check()) {
@@ -1692,7 +1676,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneChildLocked(
     // As this node was just constructed we know the lock is free, use one of the lock order gap
     // values to acquire without a lockdep violation. If we have a parent, and hence hold its lock,
     // then we must set the lock order after it.
-    DEBUG_ASSERT(parent_.get() == parent.get());
+    DEBUG_ASSERT(parent_locked() == parent.get());
     cow_clone =
         LockedRefPtr(ktl::move(cow_clone_ref), (parent ? parent->lock_order() : lock_order()) + 1);
   }
@@ -1749,7 +1733,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
         // If there is a parent then a bidirectional clone is required in order to produce a
         // snapshot of any of the pages we have modified with respect to our parent. In the absence
         // of a parent there is no restriction.
-        return !!parent_;
+        return !!parent_locked();
       case SnapshotType::OnWrite:
         // Any kind of clone implements on copy-on-write, so no restriction.
         return false;
@@ -1967,8 +1951,8 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   // Similarly if we have a priority count, and we have a parent, then our parent must have a
   // non-zero count.
   LockedPtr locked_parent;
-  if (parent_) {
-    locked_parent = LockedPtr(parent_.get());
+  if (VmCowPages* parent = parent_locked()) {
+    locked_parent = LockedPtr(parent);
   }
   if (locked_parent) {
     DEBUG_ASSERT(high_priority_count_locked() == 0 ||
@@ -1993,7 +1977,7 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   if (locked_parent) {
     locked_parent.locked().ReplaceChildLocked(this, &sibling.locked());
   }
-  sibling.locked().parent_ = ktl::move(parent_);
+  sibling.locked().set_parent_locked(take_parent_locked());
   // We just removed our parent, and so we have no parent and no sibling. Performing this dead
   // transition here ensures that we are not in an alive state, despite being detached from the
   // rest of the tree.
@@ -2170,14 +2154,14 @@ void VmCowPages::DumpLocked(uint depth, bool verbose) const {
   printf("cow_pages %p %ssize %#" PRIx64 " offset %#" PRIx64 " limit %#" PRIx64
          " content pages %zu compressed pages %zu ref %d parent %p num children %u\n",
          this, node_type, size_locked(), parent_offset_locked(), parent_limit_locked(), page_count,
-         compressed_count, ref_count_debug(), parent_.get(), children_list_len_locked());
+         compressed_count, ref_count_debug(), parent_locked(), children_list_len_locked());
 
-  if (page_source_) {
+  if (PageSource* ps = page_source()) {
     for (uint i = 0; i < depth + 1; ++i) {
       printf("  ");
     }
     printf("page_source is user pager %d\n", page_source_type() == PageSourceType::UserPager);
-    page_source_->Dump(depth + 1, UINT32_MAX);
+    ps->Dump(depth + 1, UINT32_MAX);
   }
 
   if (verbose) {
@@ -2209,20 +2193,6 @@ void VmCowPages::DumpLocked(uint depth, bool verbose) const {
     };
     page_list_locked().ForEveryPage(f);
   }
-}
-
-uint32_t VmCowPages::DebugLookupDepthLocked() const {
-  AssertCanary();
-
-  // Count the number of parents we need to traverse to find the root, and call this our lookup
-  // depth.
-  uint32_t depth = 0;
-  LockedPtr ptr;
-  while (VmCowPages* parent = ptr.locked_or(this).parent_.get()) {
-    depth++;
-    ptr = LockedPtr(parent);
-  }
-  return depth;
 }
 
 VmCowPages::AttributionCounts VmCowPages::GetAttributedMemoryInRangeLocked(VmCowRange range) const {
@@ -2296,7 +2266,7 @@ zx_status_t VmCowPages::CloneCowPageLocked(uint64_t offset, VmPageDoublyLinkedLi
                                            AnonymousPageRequest* page_request,
                                            vm_page_t** out_page) {
   DEBUG_ASSERT(page != vm_get_zero_page());
-  DEBUG_ASSERT(parent_);
+  DEBUG_ASSERT(parent_locked());
   DEBUG_ASSERT(page_request);
   // We only clone pages from hidden to visible nodes.
   DEBUG_ASSERT(page_owner->is_hidden());
@@ -2380,7 +2350,7 @@ zx_status_t VmCowPages::ForkMarkerLocked(uint64_t offset, VmPageDoublyLinkedList
                                          AnonymousPageRequest* page_request, vm_page_t** out_page) {
   DEBUG_ASSERT(marker->IsMarker());
 
-  DEBUG_ASSERT(parent_);
+  DEBUG_ASSERT(parent_locked());
   DEBUG_ASSERT(page_request);
   // We only clone pages from hidden to visible nodes.
   DEBUG_ASSERT(marker_owner->is_hidden());
@@ -2463,7 +2433,7 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
 
 void VmCowPages::ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list) {
   DEBUG_ASSERT(!is_hidden());
-  DEBUG_ASSERT(!parent_);
+  DEBUG_ASSERT(!parent_locked());
   DEBUG_ASSERT(parent_limit_locked() == 0);
 
   uint32_t populated_slots_removed_from_this = 0;
@@ -2610,7 +2580,7 @@ VmCowPages::PageLookup VmCowPages::FindPageContentLocked(uint64_t offset,
   // a committed page or when that offset can't reach into the parent.
   LockedPtr cur;
   while (offset < cur.locked_or(this).parent_limit_locked()) {
-    VmCowPages* parent = cur.locked_or(this).parent_.get();
+    VmCowPages* parent = cur.locked_or(this).parent_locked();
     DEBUG_ASSERT(parent);
 
     __UNINITIALIZED VMPLCursor cursor =
@@ -2683,8 +2653,8 @@ VmCowPages::PageLookup VmCowPages::FindPageContentLocked(uint64_t offset,
 }
 
 VmCowPages::PageLookup VmCowPages::FindInitialPageContentLocked(uint64_t offset) {
-  if (parent_ && offset < parent_limit_locked()) {
-    LockedPtr parent = LockedPtr(parent_.get());
+  if (parent_locked() && offset < parent_limit_locked()) {
+    LockedPtr parent = LockedPtr(parent_locked());
     PageLookup out =
         parent.locked().FindPageContentLocked(offset + parent_offset_locked(), kPageSize);
     if (!out.owner) {
@@ -2700,7 +2670,7 @@ zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range, LazyPageRequest*
   DEBUG_ASSERT(range.is_page_aligned());
   DEBUG_ASSERT(range.IsBoundedBy(size_locked()));
 
-  DEBUG_ASSERT(page_source_);
+  DEBUG_ASSERT(page_source());
   DEBUG_ASSERT(page_source_type() == PageSourceType::UserPager);
 
   uint64_t dirty_len = 0;
@@ -2713,7 +2683,7 @@ zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range, LazyPageRequest*
   // source, which might fail and terminate the lookup early. Any zero page markers and zero
   // intervals might need to be forked, which can fail too. Only mark those pages dirty that the
   // lookup is guaranteed to return successfully.
-  if (!page_source_->ShouldTrapDirtyTransitions()) {
+  if (!page_source()->ShouldTrapDirtyTransitions()) {
     zx_status_t status = page_list_locked().ForEveryPageAndGapInRange(
         [this, &dirty_len, start_offset](const VmPageOrMarker* p, uint64_t off) {
           // TODO(johngro): remove this explicit unused-capture warning suppression
@@ -2925,8 +2895,8 @@ zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range, LazyPageRequest*
     paged_ref_->self_locked()->get_name_locked(vmo_debug_info.vmo_name,
                                                sizeof(vmo_debug_info.vmo_name));
   }
-  status = page_source_->RequestDirtyTransition(page_request->get(), start_offset,
-                                                pages_to_dirty_len, vmo_debug_info);
+  status = page_source()->RequestDirtyTransition(page_request->get(), start_offset,
+                                                 pages_to_dirty_len, vmo_debug_info);
   // The page source will never succeed synchronously.
   DEBUG_ASSERT(status != ZX_OK);
   return status;
@@ -2971,7 +2941,7 @@ bool VmCowPages::LookupCursor::CursorIsContentZero() const {
     return true;
   }
 
-  if (owner_info_.owner.locked_or(target_).page_source_) {
+  if (owner_info_.owner.locked_or(target_).page_source()) {
     // With a page source emptiness implies needing to request content, however we can have zero
     // intervals which do start as zero content.
     return CursorIsInIntervalZero();
@@ -3128,7 +3098,7 @@ zx_status_t VmCowPages::LookupCursor::CursorReferenceToPage(AnonymousPageRequest
 zx_status_t VmCowPages::LookupCursor::ReadRequest(uint64_t max_request_pages,
                                                   PageRequest* page_request) {
   // The owner must have a page_source_ to be doing a read request.
-  DEBUG_ASSERT(owner_info_.owner.locked_or(target_).page_source_);
+  DEBUG_ASSERT(owner_info_.owner.locked_or(target_).page_source());
   // The cursor should be explicitly empty as read requests are only for complete content absence.
   DEBUG_ASSERT(CursorIsEmpty());
   DEBUG_ASSERT(!CursorIsInIntervalZero());
@@ -3180,7 +3150,7 @@ zx_status_t VmCowPages::LookupCursor::ReadRequest(uint64_t max_request_pages,
   }
   DEBUG_ASSERT(request_size >= kPageSize);
 
-  zx_status_t status = owner_info_.owner.locked_or(target_).page_source_->GetPages(
+  zx_status_t status = owner_info_.owner.locked_or(target_).page_source()->GetPages(
       owner_info_.owner_offset, request_size, page_request, vmo_debug_info);
   // Pager page sources will never synchronously return a page.
   DEBUG_ASSERT(status != ZX_OK);
@@ -3195,8 +3165,8 @@ zx_status_t VmCowPages::LookupCursor::DirtyRequest(uint64_t max_request_pages,
   // generating this dirty request, and we do not otherwise need the cursor here.
   // So we also validate that we have no parent, and that we have a page source.
   DEBUG_ASSERT(TargetIsOwner());
-  DEBUG_ASSERT(!target_->parent_);
-  DEBUG_ASSERT(target_->page_source_);
+  DEBUG_ASSERT(!target_->parent_locked());
+  DEBUG_ASSERT(target_->page_source());
   DEBUG_ASSERT(max_request_pages > 0);
   DEBUG_ASSERT(offset_ + kPageSize * max_request_pages <= end_offset_);
 
@@ -3407,7 +3377,7 @@ zx::result<VmCowPages::LookupCursor::RequireResult> VmCowPages::LookupCursor::Re
     // however we choose to avoid the extra work only to have it be a no-op if dirty transitions
     // should not be trapped.
     const bool target_page_dirty = TargetZeroContentSupplyDirty(will_write);
-    if (target_page_dirty && target_->page_source_->ShouldTrapDirtyTransitions()) {
+    if (target_page_dirty && target_->page_source()->ShouldTrapDirtyTransitions()) {
       zx_status_t status = DirtyRequest(max_request_pages, page_request->GetLazyDirtyRequest());
       // Since we know we have a page source that traps, and page sources will never succeed
       // synchronously, our dirty request must have 'failed'.
@@ -3771,7 +3741,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesDirectUserPagerLocked(
           // range. Since we have just validated that this is a gap in the page list we can directly
           // call OnPagesSupplied, instead of iterating through the gaps using
           // InvalidateReadRequestsLocked
-          page_source_->OnPagesSupplied(gap_start, gap_end - gap_start);
+          page_source()->OnPagesSupplied(gap_start, gap_end - gap_start);
           // We have found a new zero interval to insert. Break out of the traversal.
           state = {.add_zero_interval = true,
                    .start = gap_start,
@@ -3849,9 +3819,9 @@ void VmCowPages::ZeroPagesContiguous(VmCowRange range) {
 
   // The presence of a page_source_ is inferred from
   // PageSourceType::Contiguous.
-  DEBUG_ASSERT(page_source_);
+  DEBUG_ASSERT(page_source());
   // If there is a direct page source, there is no parent.
-  DEBUG_ASSERT(!parent_);
+  DEBUG_ASSERT(!parent_locked());
 
   // There is no need to call RangeChangeUpdateLocked since we do not add or
   // remove any pages.
@@ -3877,7 +3847,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesNoDirectPageSourceLocked(
 
   // If the VMO is directly backed by a page source, it should be zeroed by
   // ZeroPagesContiguous or ZeroPagesDirectUserPagerLocked.
-  DEBUG_ASSERT(!page_source_);
+  DEBUG_ASSERT(!page_source());
 
   // Since there is no direct page_source_, it is always safe to decommit zero
   // pages.
@@ -3901,7 +3871,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesNoDirectPageSourceLocked(
   // Helper lambda to determine if this VMO can see parent contents at offset, or if a length is
   // specified as well in the range [offset, offset + length).
   auto can_see_parent = [this](uint64_t offset, uint64_t length = kPageSize) TA_REQ(lock()) {
-    if (!parent_) {
+    if (!parent_locked()) {
       return false;
     }
     return offset < parent_limit_locked() && offset + length <= parent_limit_locked();
@@ -3910,7 +3880,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesNoDirectPageSourceLocked(
   // Insert a marker at the given |offset|. If there is parent content, it must not be from a hidden
   // owner. Returns `ZX_OK` on success.
   auto replace_with_marker = [&](uint64_t offset) TA_REQ(lock()) {
-    DEBUG_ASSERT(parent_ && !node_has_parent_content_markers());
+    DEBUG_ASSERT(parent_locked() && !node_has_parent_content_markers());
     // Remove any page that could be hanging around in the slot and replace it with a marker.
     auto result =
         AddPageLocked(offset, VmPageOrMarker::Marker(), CanOverwriteSlot::PageOrRef, nullptr);
@@ -4086,7 +4056,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesNoDirectPageSourceLocked(
           }
 
           // can_see_parent implies that there is a parent_.
-          DEBUG_ASSERT(parent_);
+          DEBUG_ASSERT(parent_locked());
 
           // Need to examine each offset in the gap to determine the action to perform. As this
           // might modify the page list exit out of this iteration to ensure we do not corrupt the
@@ -4152,7 +4122,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesLocked(VmCowRange range, b
   // If the VMO is directly backed by a user pager, it should be the root
   // VMO of the hierarchy.
   DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous ||
-               page_source_type() == PageSourceType::Contiguous || !parent_);
+               page_source_type() == PageSourceType::Contiguous || !parent_locked());
 
   // The methods we call below will call RangeChangeUpdateLocked themselves if
   // needed.
@@ -4171,7 +4141,7 @@ ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesLocked(VmCowRange range, b
 
   // We already handled the non-user-pager and user-pager backed cases, so
   // there must be no pager.
-  DEBUG_ASSERT(!page_source_ && page_source_type() == PageSourceType::Anonymous);
+  DEBUG_ASSERT(!page_source() && page_source_type() == PageSourceType::Anonymous);
   return ZeroPagesNoDirectPageSourceLocked(range, deferred, page_request);
 }
 
@@ -4215,7 +4185,7 @@ zx_status_t VmCowPages::PromoteRangeForReclamation(VmCowRange range) {
       // always_need hint is sticky.
       VmCowPages* owner = reinterpret_cast<VmCowPages*>(page->object.get_object());
       DEBUG_ASSERT(owner);
-      if (owner->page_source_ && page->object.pin_count == 0 && is_page_clean(page)) {
+      if (owner->page_source() && page->object.pin_count == 0 && is_page_clean(page)) {
         pmm_page_queues()->MoveToReclaimDontNeed(page);
         vm_vmo_dont_need.Add(1);
       }
@@ -4304,7 +4274,7 @@ zx_status_t VmCowPages::ProtectRangeFromReclamation(VmCowRange range, bool set_a
         // is where the page source is. There could equivalently be no owner if this is the zero
         // page, which should also be ignored.
         VmCowPages* owner = reinterpret_cast<VmCowPages*>(page->object.get_object());
-        if (!owner || !owner->page_source_) {
+        if (!owner || !owner->page_source()) {
           // Hinting is not applicable to this page, but it might apply to following ones.
           continue;
         }
@@ -4465,8 +4435,8 @@ void PriorityChanger::PrepareMayNotAlreadyBeHighPriority() {
     // traverse up the hierarchy to find the root
     Guard<CriticalMutex> guard(target_->lock());
     VmCowPages::LockedPtr current;
-    while (current.locked_or(target_).parent_) {
-      current = VmCowPages::LockedPtr(current.locked_or(target_).parent_.get());
+    while (VmCowPages* parent = current.locked_or(target_).parent_locked()) {
+      current = VmCowPages::LockedPtr(parent);
     }
     VmCowPages& raw = current.locked_or(target_);
     AssertHeld(raw.lock_ref());
@@ -4513,7 +4483,7 @@ int64_t PriorityChanger::ChangeSingleHighPriorityCountLockedHelper(
         // loaned page. There are no loaned pages allowed in high priority VMOs.
         DEBUG_ASSERT(delta == 1);
         // we can only have loaned pages in pager-backed root VMOs
-        DEBUG_ASSERT(!current.parent_ && current.can_borrow());
+        DEBUG_ASSERT(!current.parent_locked() && current.can_borrow());
         DEBUG_ASSERT(root_deferred);
         // Populate this only once we know that we have an available DeferredOps.
         // The caller doesn't promise to provide it unless we actually have loaned pages.
@@ -4574,7 +4544,7 @@ void PriorityChanger::ChangeHighPriorityCountLocked() {
   while (delta != 0) {
     delta =
         ChangeSingleHighPriorityCountLockedHelper(cur.locked_or(target_), delta, root_deferred_);
-    VmCowPages* parent = cur.locked_or(target_).parent_.get();
+    VmCowPages* parent = cur.locked_or(target_).parent_locked();
     if (!parent) {
       break;
     }
@@ -4587,7 +4557,7 @@ void VmCowPages::InvalidateReadRequestsLocked(uint64_t offset, uint64_t len) {
   DEBUG_ASSERT(IsPageRounded(len));
   DEBUG_ASSERT(InRange(offset, len, size_locked()));
 
-  DEBUG_ASSERT(page_source_);
+  DEBUG_ASSERT(page_source());
 
   const uint64_t start = offset;
   const uint64_t end = offset + len;
@@ -4595,7 +4565,7 @@ void VmCowPages::InvalidateReadRequestsLocked(uint64_t offset, uint64_t len) {
   zx_status_t status = page_list_locked().ForEveryPageAndGapInRange(
       [](const auto* p, uint64_t off) { return ZX_ERR_NEXT; },
       [this](uint64_t gap_start, uint64_t gap_end) {
-        page_source_->OnPagesSupplied(gap_start, gap_end - gap_start);
+        page_source()->OnPagesSupplied(gap_start, gap_end - gap_start);
         return ZX_ERR_NEXT;
       },
       start, end);
@@ -4608,7 +4578,7 @@ void VmCowPages::InvalidateDirtyRequestsLocked(uint64_t offset, uint64_t len) {
   DEBUG_ASSERT(InRange(offset, len, size_locked()));
 
   DEBUG_ASSERT(page_source_type() == PageSourceType::UserPager);
-  DEBUG_ASSERT(page_source_->ShouldTrapDirtyTransitions());
+  DEBUG_ASSERT(page_source()->ShouldTrapDirtyTransitions());
 
   const uint64_t start = offset;
   const uint64_t end = offset + len;
@@ -4647,7 +4617,7 @@ void VmCowPages::InvalidateDirtyRequestsLocked(uint64_t offset, uint64_t len) {
       },
       [this](uint64_t start, uint64_t end, bool unused) {
         // Resolve any DIRTY requests in this contiguous range.
-        page_source_->OnPagesDirtied(start, end - start);
+        page_source()->OnPagesDirtied(start, end - start);
         return ZX_ERR_NEXT;
       },
       start, end);
@@ -4664,7 +4634,7 @@ void VmCowPages::InvalidateDirtyRequestsLocked(uint64_t offset, uint64_t len) {
       },
       [this](uint64_t gap_start, uint64_t gap_end) {
         // Resolve any DIRTY requests in this gap.
-        page_source_->OnPagesDirtied(gap_start, gap_end - gap_start);
+        page_source()->OnPagesDirtied(gap_start, gap_end - gap_start);
         return ZX_ERR_NEXT;
       },
       start, end);
@@ -4707,7 +4677,7 @@ zx_status_t VmCowPages::Resize(uint64_t s) {
 
       // Resolve any outstanding page requests tracked by the page source that are now
       // out-of-bounds.
-      if (page_source_) {
+      if (page_source()) {
         // Tell the page source that any non-resident pages that are now out-of-bounds
         // were supplied, to ensure that any reads of those pages get woken up.
         InvalidateReadRequestsLocked(start, len);
@@ -4716,7 +4686,7 @@ zx_status_t VmCowPages::Resize(uint64_t s) {
         // are now out-of-bounds were dirtied (without actually dirtying them), to ensure that any
         // threads blocked on DIRTY requests for those pages get woken up.
         if (page_source_type() == PageSourceType::UserPager &&
-            page_source_->ShouldTrapDirtyTransitions()) {
+            page_source()->ShouldTrapDirtyTransitions()) {
           InvalidateDirtyRequestsLocked(start, len);
         }
       }
@@ -4825,7 +4795,7 @@ zx_status_t VmCowPages::Resize(uint64_t s) {
       // Update this child and all its siblings.
       do {
         // Ensure that we are only modifying direct descendants.
-        DEBUG_ASSERT(cursor.GetCur().locked().parent_.get() == this);
+        DEBUG_ASSERT(cursor.GetCur().locked().parent_locked() == this);
         cursor.GetCur().locked().set_parent_limit_locked(
             ClampedLimit(cursor.GetCur().locked().parent_offset_locked(),
                          cursor.GetCur().locked().parent_limit_locked(), s));
@@ -4945,7 +4915,7 @@ zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset, VmPa
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  if (page_source_) {
+  if (page_source()) {
     pages->Finalize();
     return ZX_ERR_NOT_SUPPORTED;
   }
@@ -4967,7 +4937,7 @@ zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset, VmPa
   // and not have an empty splice list if the parent was concurrently closed while performing this
   // operation, in which case as its an infrequent race condition we fall through to the less
   // efficient code below.
-  if (!parent_ && pages->IsEmpty() && splice_offset == 0) {
+  if (!parent_locked() && pages->IsEmpty() && splice_offset == 0) {
     bool found_page = false;
     uint32_t populated_slots_removed = 0;
     zx_status_t status = pages->AddPagesFrom(
@@ -5184,7 +5154,7 @@ zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset, VmPa
 
 zx_status_t VmCowPages::ProcessPagesForSupply(VmPageSpliceList* pages) {
   // With a page source only actual pages are supported, so convert references to real pages.
-  if (page_source_) {
+  if (page_source()) {
     DEBUG_ASSERT(page_source_type() == PageSourceType::UserPager);
     uint64_t processed = 0;
     zx_status_t status = ZX_OK;
@@ -5226,14 +5196,14 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
   AssertCanary();
 
   DEBUG_ASSERT(range.is_page_aligned());
-  ASSERT(options != SupplyOptions::PagerSupply || page_source_);
+  ASSERT(options != SupplyOptions::PagerSupply || page_source());
 
   if (!range.IsBoundedBy(size_locked())) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
   if (options == SupplyOptions::TransferData) {
-    if (page_source_) {
+    if (page_source()) {
       return ZX_ERR_NOT_SUPPORTED;
     }
     if (AnyPagesPinnedLocked(range.offset, range.len)) {
@@ -5241,7 +5211,7 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
     }
   }
 
-  if (page_source_ && page_source_->is_detached()) {
+  if (page_source() && page_source()->is_detached()) {
     return ZX_ERR_BAD_STATE;
   }
 
@@ -5310,8 +5280,8 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
         AssertHeld(lock_ref());
         RangeChangeUpdateLocked(VmCowRange(new_pages_start, new_pages_len), RangeChangeOp::Unmap,
                                 &deferred);
-        if (page_source_) {
-          page_source_->OnPagesSupplied(new_pages_start, new_pages_len);
+        if (PageSource* ps = page_source()) {
+          ps->OnPagesSupplied(new_pages_start, new_pages_len);
         }
       }
       new_pages_start = offset + kPageSize;
@@ -5338,7 +5308,7 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
         DEBUG_ASSERT(!slot.IsEmpty());
 
         // References should have been removed if there is a page source.
-        DEBUG_ASSERT(!slot.IsReference() || !page_source_);
+        DEBUG_ASSERT(!slot.IsReference() || !page_source());
 
         const uint64_t dst_offset = start + src_offset;
 
@@ -5350,7 +5320,7 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
 
         // When being called from a pager-backed VMO, we only want to populate offsets that have
         // true absence of content, so do not overwrite anything in the page list.
-        DEBUG_ASSERT(overwrite_policy == CanOverwriteSlot::Empty || !page_source_);
+        DEBUG_ASSERT(overwrite_policy == CanOverwriteSlot::Empty || !page_source());
 
         if (options == SupplyOptions::PhysicalPageProvider) {
           // When being called from PhysicalPageProvider, we need to call InitializeVmPage so we
@@ -5430,8 +5400,8 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
   if (new_pages_len) {
     RangeChangeUpdateLocked(VmCowRange(new_pages_start, new_pages_len), RangeChangeOp::Unmap,
                             &deferred);
-    if (page_source_) {
-      page_source_->OnPagesSupplied(new_pages_start, new_pages_len);
+    if (PageSource* ps = page_source()) {
+      ps->OnPagesSupplied(new_pages_start, new_pages_len);
     }
   }
 
@@ -5462,7 +5432,7 @@ zx_status_t VmCowPages::FailPageRequestsLocked(VmCowRange range, zx_status_t err
 
   DEBUG_ASSERT(range.is_page_aligned());
 
-  ASSERT(page_source_);
+  ASSERT(page_source());
 
   if (!PageSource::IsValidInternalFailureCode(error_status)) {
     return ZX_ERR_INVALID_ARGS;
@@ -5472,11 +5442,11 @@ zx_status_t VmCowPages::FailPageRequestsLocked(VmCowRange range, zx_status_t err
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  if (page_source_->is_detached()) {
+  if (page_source()->is_detached()) {
     return ZX_ERR_BAD_STATE;
   }
 
-  page_source_->OnPagesFailed(range.offset, range.len, error_status);
+  page_source()->OnPagesFailed(range.offset, range.len, error_status);
   return ZX_OK;
 }
 
@@ -5486,9 +5456,9 @@ zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* all
 
   DEBUG_ASSERT(range.is_page_aligned());
 
-  ASSERT(page_source_);
+  ASSERT(page_source());
 
-  if (!page_source_->ShouldTrapDirtyTransitions()) {
+  if (!page_source()->ShouldTrapDirtyTransitions()) {
     return ZX_ERR_NOT_SUPPORTED;
   }
   DEBUG_ASSERT(page_source_type() == PageSourceType::UserPager);
@@ -5527,7 +5497,7 @@ zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* all
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  if (page_source_->is_detached()) {
+  if (page_source()->is_detached()) {
     return ZX_ERR_BAD_STATE;
   }
 
@@ -5761,7 +5731,7 @@ zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* all
         return ZX_ERR_NEXT;
       },
       [this](uint64_t start, uint64_t end, bool unused) {
-        page_source_->OnPagesDirtied(start, end - start);
+        page_source()->OnPagesDirtied(start, end - start);
         return ZX_ERR_NEXT;
       },
       start_offset, end_offset);
@@ -5780,7 +5750,7 @@ zx_status_t VmCowPages::WritebackBeginLocked(VmCowRange range, bool is_zero_rang
 
   DEBUG_ASSERT(range.is_page_aligned());
 
-  ASSERT(page_source_);
+  ASSERT(page_source());
 
   if (!range.IsBoundedBy(size_locked())) {
     return ZX_ERR_OUT_OF_RANGE;
@@ -5908,7 +5878,7 @@ zx_status_t VmCowPages::WritebackEndLocked(VmCowRange range) {
 
   DEBUG_ASSERT(range.is_page_aligned());
 
-  ASSERT(page_source_);
+  ASSERT(page_source());
 
   if (!range.IsBoundedBy(size_locked())) {
     return ZX_ERR_OUT_OF_RANGE;
@@ -6029,21 +5999,14 @@ zx_status_t VmCowPages::WritebackEndLocked(VmCowRange range) {
   return ZX_OK;
 }
 
-fbl::RefPtr<VmCowPages> VmCowPages::DebugGetParent() {
-  AssertCanary();
-
-  Guard<CriticalMutex> guard{lock()};
-  return parent_;
-}
-
 void VmCowPages::DetachSource() {
   AssertCanary();
 
   __UNINITIALIZED DeferredOps deferred(this);
   Guard<CriticalMutex> guard{AssertOrderedLock, lock(), lock_order()};
 
-  DEBUG_ASSERT(page_source_);
-  page_source_->Detach();
+  DEBUG_ASSERT(page_source());
+  page_source()->Detach();
 
   // We would like to remove all committed pages so that all future page faults on this VMO and its
   // clones can fail in a deterministic manner. However, if the page source is a userpager, we need
@@ -6052,7 +6015,7 @@ void VmCowPages::DetachSource() {
   // to begin with i.e. their dirty state will be Untracked, so we will end up removing all pages.
 
   // We should only be removing pages from the root VMO.
-  DEBUG_ASSERT(!parent_);
+  DEBUG_ASSERT(!parent_locked());
 
   // Even though we might end up removing only a subset of the pages, unmap them all at once as an
   // optimization. Only the userpager is expected to access (dirty) pages beyond this point, in
@@ -6439,7 +6402,7 @@ zx_status_t VmCowPages::EvictLoanedPage(vm_page_t* page, uint64_t offset) {
 VmCowReclaimResult VmCowPages::ReclaimPageForCompression(vm_page_t* page, uint64_t offset,
                                                          VmCompressor* compressor) {
   DEBUG_ASSERT(compressor);
-  DEBUG_ASSERT(!page_source_);
+  DEBUG_ASSERT(!page_source());
   DEBUG_ASSERT(!discardable_tracker_);
   DEBUG_ASSERT(can_decommit_zero_pages());
 
@@ -6628,7 +6591,7 @@ VmCowReclaimResult VmCowPages::ReclaimPage(vm_page_t* page, uint64_t offset,
     offset = ROUNDDOWN(offset, eviction_length);
     return ReclaimRangeForEviction(offset, eviction_length, hint_action);
   }
-  if (compressor && !page_source_ && !discardable_tracker_) {
+  if (compressor && !page_source() && !discardable_tracker_) {
     return ReclaimPageForCompression(page, offset, compressor);
   }
   if (discardable_tracker_) {
@@ -6900,50 +6863,4 @@ void VmCowPages::CopyPageMetadataForReplacementLocked(vm_page_t* dst_page, vm_pa
   dst_page->object.always_need = src_page->object.always_need;
   DEBUG_ASSERT(!dst_page->object.always_need || (!dst_page->is_loaned() && !src_page->is_loaned()));
   dst_page->object.dirty_state = src_page->object.dirty_state;
-}
-
-void VmCowPages::InitDeferredPageSourceLock(
-    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage) {
-  DeferredPageSourceLock* lock = &lock_storage->Initialize();
-  // If we are referencing a pager backed object then we must acquire the pager hierarchy lock,
-  // which requires walking up to the root to find the page_source_.
-  if (root_has_page_source()) {
-    fbl::RefPtr<PageSource> source;
-    {
-      Guard<CriticalMutex> guard{AssertOrderedLock, this->lock(), lock_order()};
-      if (life_cycle_locked() != LifeCycle::Alive) {
-        // Although the C++ object is guaranteed to be valid by the caller, it's possible that VMO
-        // has transitioned into a dead state. This race can occur typically due to reclamation
-        // having to first acquire a RefPtr, then check acquire the lock, then check if the page is
-        // still present in the VMO. If the VMO has transitioned to dead then its pages will have
-        // been cleared, and so the operation will get skipped.
-        // Unfortunately at this point the main lock acquisition and check has not been performed.
-        // This is a problem since when dead transitioning the parent_ reference is cleared, meaning
-        // we will find a 'fake' root, that will not consequently not have a valid page_source_.
-        // So to avoid failing to find a root page_source_ we make sure to terminate if this object
-        // is dead.
-        // As it is dead and no longer connected to the tree, there is no rest of the hierarchy to
-        // synchronize with and so failing to acquire the lock is safe.
-        return;
-      }
-      LockedPtr current;
-      while (current.locked_or(this).parent_) {
-        current = LockedPtr(current.locked_or(this).parent_.get());
-      }
-      source = current.locked_or(this).page_source_;
-    }
-    DEBUG_ASSERT(source);
-    lock->lock.emplace(source->paged_vmo_lock(), ktl::move(source));
-  }
-}
-
-DeferredPageSourceLock::~DeferredPageSourceLock() {
-  if (lock.has_value()) {
-    // When dropping the page_source_lock as we could be holding the last references to the object
-    // the mutex must be released first, prior to potentially destroying the object by releasing the
-    // refptr.
-    lock->first.Release();
-    lock->second.reset();
-    lock.reset();
-  }
 }

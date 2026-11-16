@@ -990,7 +990,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_can_dedup_zero_pages_locked",
     "cpp_vm_object_paged_as_vm_object",
     "cpp_vm_object_paged_cow_pages",
-    "cpp_vm_object_paged_lock_order",
     "cpp_vm_object_paged_create",
     "cpp_vm_object_paged_set_user_stream_size",
     "cpp_vm_object_paged_zero_range",
@@ -1006,7 +1005,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_debug_get_cow_pages",
     "cpp_vm_object_paged_debug_get_page",
     "cpp_vm_object_paged_get_lookup_cursor_locked",
-    "cpp_vm_object_paged_mark_modified_locked",
     "cpp_vm_object_paged_reset_pager_vmo_stats",
   ]
   type_allowlist = [
@@ -1190,7 +1188,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_get_ref_counted",
     "cpp_vm_cow_pages_replace_page",
     "cpp_vm_cow_pages_replace_page_with_loaned",
-    "cpp_vm_cow_pages_debug_get_parent",
     "cpp_vm_cow_pages_dedup_zero_page",
     "cpp_vm_cow_pages_evict_loaned_page",
     "cpp_vm_cow_pages_lock_is_held",
@@ -1200,9 +1197,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_get_lock",
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
-    "cpp_vm_cow_pages_lock_order",
-    "cpp_vm_cow_pages_deferred_ops_init_page_source_lock",
-    "cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock",
     "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_lookup_cursor_destroy",
     "cpp_vm_cow_pages_lookup_cursor_result_value",
@@ -1213,15 +1207,10 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_lookup_cursor_maybe_page",
     "cpp_vm_cow_pages_lookup_cursor_skip_missing_pages",
     "cpp_vm_cow_pages_lookup_cursor_if_exist_pages",
-    "cpp_vm_cow_pages_has_parent_locked",
     "cpp_vm_cow_pages_zero_pages_locked",
     "cpp_vm_cow_pages_supply_pages_locked",
-    "cpp_vm_cow_pages_can_borrow",
-    "cpp_vm_cow_pages_can_evict",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_debug_dump_reclaim_counters",
-    "cpp_vm_cow_pages_page_source_type",
-    "cpp_vm_cow_pages_page_source",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
     "cpp_priority_changer_construct",
     "cpp_priority_changer_destroy",
@@ -1231,7 +1220,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_priority_changer_lock",
   ]
   type_allowlist = [
-    "DeferredPageSourceLock",
     "DirtyState",
     "EvictionAction",
     "PageSourceType",
@@ -1256,7 +1244,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   type_blocklist = [
     "AnonymousPageRequest",
     "MultiPageRequest",
-    "PageSource",
     "ScopedPageFreedList_.*",
     "SupplyOptions",
     "VmCompressor",
@@ -1282,7 +1269,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   ]
   var_allowlist = [ "VmCowPagesOptions_.*" ]
   opaque_types = [
-    "DeferredPageSourceLock",
     "DiscardableVmoTracker",
     "PriorityChanger",
     "ScopedPageFreedList",
@@ -1301,7 +1287,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowReclaimSuccess_Type",
   ]
   function_blocklist = [
-    "DeferredPageSourceLock_.*",
     "PriorityChanger_.*",
     "ScopedPageFreedList_.*",
     "VmCompressor_.*",
@@ -1331,7 +1316,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use compressor_bindings::VmCompressor;",
     "use page_bindings::vm_page_t;",
-    "use page_source_bindings::{MultiPageRequest, PageSource};",
+    "use page_source_bindings::MultiPageRequest;",
     "pub use vm_object_bindings::{SupplyOptions, VmObject_RangeChangeOp};",
     "use vm_page_list_bindings::VmPageSpliceList;",
     "use zx_types::zx_paddr_t as paddr_t;",

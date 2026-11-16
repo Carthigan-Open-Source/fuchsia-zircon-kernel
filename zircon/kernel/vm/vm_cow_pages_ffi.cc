@@ -38,11 +38,6 @@ FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow) 
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_free(VmCowPages* cow) { delete cow; }
 
-FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_debug_get_parent(VmCowPages* cow) {
-  auto parent = cow->DebugGetParent();
-  return fbl::ExportToRawPtr(&parent);
-}
-
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_dedup_zero_page(VmCowPages* cow, vm_page_t* page,
                                                         uint64_t offset) {
   return cow->DedupZeroPage(page, offset);
@@ -93,20 +88,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_r
                                                                    bool range_is_zero) {
   return (*static_cast<VmCowPages::DirtyRangeEnumerateFunction*>(dirty_range_fn))(
       range_offset, range_len, range_is_zero);
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lock_order(const VmCowPages* cow) {
-  return cow->lock_order();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
-    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow) {
-  cow->InitDeferredPageSourceLock(lock_storage);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_deferred_ops_destroy_page_source_lock(
-    DeferredPageSourceLock* lock_storage) {
-  ktl::destroy_at(lock_storage);
 }
 
 // The range is passed as (offset, len) rather than a VmCowRange by value: Clang lowers the 2-field
@@ -189,11 +170,6 @@ FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lookup_cursor_if_exist_pages(
   return cursor->IfExistPages(will_write, max_pages, paddrs);
 }
 
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return static_cast<bool>(cow->parent_);
-}
-
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_zero_pages_locked(
     VmCowPages* cow, VmCowRange range, bool dirty_track, VmCowPages::DeferredOps* deferred,
     MultiPageRequest* page_request, uint64_t* out_zeroed_bytes) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -207,14 +183,6 @@ cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range, VmPageSp
                                      SupplyOptions options, VmCowPages::DeferredOps* deferred,
                                      MultiPageRequest* page_request) TA_NO_THREAD_SAFETY_ANALYSIS {
   return cow->SupplyPagesLocked(range, pages, options, *deferred, page_request);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_can_borrow(const VmCowPages* cow) {
-  return cow->can_borrow();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_can_evict(const VmCowPages* cow) {
-  return cow->can_evict();
 }
 
 FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow) {
@@ -253,14 +221,6 @@ FFI_ALWAYS_INLINE void* cpp_priority_changer_lock(const PriorityChanger* pc)
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_debug_dump_reclaim_counters() {
   VmCowPages::DebugDumpReclaimCounters();
-}
-
-FFI_ALWAYS_INLINE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) {
-  return cow->page_source_type();
-}
-
-FFI_ALWAYS_INLINE PageSource* cpp_vm_cow_pages_page_source(const VmCowPages* cow) {
-  return cow->page_source_.get();
 }
 
 FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow)

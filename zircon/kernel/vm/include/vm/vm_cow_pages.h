@@ -126,7 +126,7 @@ enum class VmCowReclaimFailure : uint8_t {
 using VmCowReclaimResult = fit::result<VmCowReclaimFailure, VmCowReclaimSuccess>;
 
 enum class PageSourceType : uint8_t {
-  // The VmCowPages is not directly backed by a page_source_.
+  // The VmCowPages is not directly backed by a page_source().
   Anonymous = 0,
   // The VmCowPages is directly backed by a contiguous page source. That has the following
   // implications:
@@ -146,28 +146,14 @@ using AttributionTracker = StubContinuousAttributionTracker;
 #endif  // EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
 
 class ScopedPageFreedList;
-// Holds the page source lock (and a RefPtr keeping the PageSource alive) on behalf of the Rust
-// VmCowPages::DeferredOps. See the |page_source_lock| field comment on DeferredOps in
-// vm_cow_pages.rs.
-// TODO(https://fxbug.dev/531878739): Remove once the page source lock walk is ported to Rust.
-struct DeferredPageSourceLock {
-  DeferredPageSourceLock() = default;
-  ~DeferredPageSourceLock();
-  ktl::optional<ktl::pair<Guard<Mutex>, fbl::RefPtr<PageSource>>> lock;
-};
 
 extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
 extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
-extern "C" __PURE PageSourceType cpp_vm_cow_pages_page_source_type(const VmCowPages* cow);
 extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
     const VmCowPages* cow);
-extern "C" __PURE PageSource* cpp_vm_cow_pages_page_source(const VmCowPages* cow);
-extern "C" void cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
-    ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
 extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
-extern "C" __PURE bool cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow);
 extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
@@ -204,14 +190,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   Lock<CriticalMutex>* lock() const TA_RET_CAP(lock_) { return &lock_; }
   Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(lock_) { return lock_; }
 
-  uint64_t lock_order() const {
-#if (LOCK_DEP_ENABLED_FEATURE_LEVEL > 0)
-    return lock_order_;
-#endif
-    // When the lock order isn't in use just return a garbage value, whatever is calculated using it
-    // will get thrown away regardless.
-    return 0;
-  }
+  uint64_t lock_order() const;
 
   // Similar to LockedPtr, but holds a RefPtr instead of a raw pointer.
   class LockedRefPtr {
@@ -257,7 +236,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   // Creates a copy-on-write clone with the desired parameters. This can fail due to various
   // internal states not being correct.
-  zx::result<LockedRefPtr> CreateCloneLocked(SnapshotType type, bool require_unidirection,
+  zx::result<LockedRefPtr> CreateCloneLocked(SnapshotType type, bool require_unidirectional,
                                              VmCowRange range, DeferredOps& ops) TA_REQ(lock());
 
   // VmCowPages are initially created in the Init state and need to be transitioned to Alive prior
@@ -299,13 +278,13 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
     return !!(options() & VmCowPagesOptions::kUserPagerBackedRoot);
   }
 
-  bool is_parent_hidden_locked() const TA_REQ(lock()) { return parent_ && parent_->is_hidden(); }
+  bool is_parent_hidden_locked() const TA_REQ(lock());
 
   bool has_no_children_locked() const TA_REQ(lock());
 
   bool is_discardable() const { return !!discardable_tracker_; }
 
-  bool can_evict() const { return page_source_ && page_source_->properties().is_user_pager; }
+  bool can_evict() const;
 
   bool can_root_source_evict() const {
     bool result = is_root_source_preserving_page_content();
@@ -320,31 +299,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // site.
   // Aside from the general borrowing in the PhysicalPageBorrowingConfig being turned on and
   // off, the ability to borrow is constant over the lifetime of the VmCowPages.
-  bool can_borrow() const {
-    // TODO(dustingreen): Or rashaeqbal@.  We can only borrow while the page is not dirty.
-    // Currently we enforce this by checking ShouldTrapDirtyTransitions() below and leaning on the
-    // fact that !ShouldTrapDirtyTransitions() dirtying isn't implemented yet.  We currently evict
-    // to reclaim instead of replacing the page, and we can't evict a dirty page since the contents
-    // would be lost.  Option 1: When a loaned page is about to become dirty, we could replace it
-    // with a non-loaned page.  Option 2: When reclaiming a loaned page we could replace instead of
-    // evicting (this may be simpler).
-
-    // Currently there needs to be a page source for any borrowing to be possible, due to
-    // requirements of a backlink and other assumptions in the VMO code. Returning early here in the
-    // absence of a page source simplifies the rest of the logic.
-    if (!page_source_) {
-      return false;
-    }
-
-    bool source_is_suitable = page_source_->properties().is_user_pager;
-
-    // Avoid borrowing and trapping dirty transitions overlapping for now; nothing really stops
-    // these from being compatible AFAICT - we're just avoiding overlap of these two things until
-    // later.
-    bool overlapping_with_other_features = page_source_->ShouldTrapDirtyTransitions();
-
-    return source_is_suitable && !overlapping_with_other_features;
-  }
+  bool can_borrow() const;
 
   // In addition to whether a VmCowPages is allowed, for correctness reasons, to borrow pages there
   // are other, potentially variable, factors that influence whether it's considered a good idea for
@@ -367,11 +322,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   }
 
   // Returns whether this cow pages node is dirty tracked.
-  bool is_dirty_tracked() const {
-    // Pager-backed VMOs require dirty tracking either if they are directly backed by the pager,
-    // i.e. the root VMO.
-    return page_source_ && page_source_->properties().is_user_pager;
-  }
+  bool is_dirty_tracked() const;
 
   // If true this node, and all nodes in this hierarchy, are using parent content markers to
   // indicate when a leaf node may need to walk up the tree to find content.
@@ -408,13 +359,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // The modified state is only supported for root pager-backed VMOs, and will get queried (and
   // possibly reset) on the next QueryPagerVmoStatsLocked() call. Although the modified state is
   // only tracked for the root VMO.
-  void mark_modified_locked() TA_REQ(lock()) {
-    if (!is_dirty_tracked()) {
-      return;
-    }
-    DEBUG_ASSERT(page_source_type() == PageSourceType::UserPager);
-    set_pager_stats_modified_locked(true);
-  }
+  void mark_modified_locked() TA_REQ(lock());
 
   bool is_high_memory_priority_locked() const TA_REQ(lock());
 
@@ -434,12 +379,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   void DetachSource();
 
-  ktl::optional<zx_koid_t> GetPageSourceKoid() const {
-    if (!page_source_) {
-      return ktl::nullopt;
-    }
-    return page_source_->GetProviderKoid();
-  }
+  ktl::optional<zx_koid_t> GetPageSourceKoid() const;
 
   // Resizes the range of this cow pages. |size| must be a multiple of the page size.
   zx_status_t Resize(uint64_t size);
@@ -839,7 +779,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   // Returns the parent of this cow pages, may be null. Generally the parent should never be
   // directly accessed externally, but this exposed specifically for tests.
-  fbl::RefPtr<VmCowPages> DebugGetParent();
+  fbl::RefPtr<VmCowPages> DebugGetParent() const TA_EXCL(lock());
 
   // Unlocked wrapper around ReplacePageLocked, exposed for the physical page provider to cancel
   // loans with.
@@ -914,16 +854,10 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   friend class PriorityChanger;
   friend void ::cpp_vm_cow_pages_free(VmCowPages*);
   friend void* ::cpp_vm_cow_pages_state(VmCowPages* cow);
-  // Trailing return type: `PageSourceType ::cpp_...` would parse as a qualified name.
-  friend auto ::cpp_vm_cow_pages_page_source_type(const VmCowPages* cow) -> PageSourceType;
   friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
-  friend PageSource* ::cpp_vm_cow_pages_page_source(const VmCowPages* cow);
-  friend void ::cpp_vm_cow_pages_deferred_ops_init_page_source_lock(
-      ffi::Uninitialized<DeferredPageSourceLock>* lock_storage, VmCowPages* cow);
   friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
-  friend __PURE bool ::cpp_vm_cow_pages_has_parent_locked(const VmCowPages* cow);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -1034,24 +968,16 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   bool is_hidden() const;
   bool can_decommit_zero_pages() const;
 
-  PageSourceType page_source_type() const {
-    if (!page_source_) {
-      return PageSourceType::Anonymous;
-    }
-    if (page_source_->properties().is_user_pager) {
-      return PageSourceType::UserPager;
-    }
-    return PageSourceType::Contiguous;
-  }
+  PageSourceType page_source_type() const;
 
   // Returns whether or not performing a bidirectional clone would result in a valid tree structure.
   // This does not perform checks on whether there are pinned pages, or if a bidirectional clone
   // would semantically make sense. Additionally the target |parent| for the new node should be
-  // passed in, which may or may not be the same as |parent_|.
+  // passed in, which may or may not be the same as |parent_locked()|.
   bool can_bidirectional_clone_locked(const LockedPtr& parent) const TA_REQ(lock()) {
     // If the immediate node has a page source of any kind then bidirectional cloning is not
     // possible. A page source is otherwise permitted in the tree.
-    if (page_source_) {
+    if (page_source()) {
       return false;
     }
 
@@ -1064,7 +990,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
     // If there is a parent then either that parent is hidden, or the parent is the root of the
     // tree. This forbids creating a bi-directional clone at the end of chain of unidirectional
     // clones.
-    if (parent && parent.locked().parent_ && !parent->is_hidden()) {
+    if (parent && parent.locked().parent_locked() && !parent->is_hidden()) {
       return false;
     }
 
@@ -1081,7 +1007,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
     // Any parent must not be hidden. This transitively ensures that there is a never a
     // unidirectional clone anywhere below a hidden parent.
-    if (parent_ && is_parent_hidden_locked()) {
+    if (is_parent_hidden_locked()) {
       return false;
     }
 
@@ -1607,14 +1533,13 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   static constexpr uint64_t kLockOrderDelta = 3;
   static constexpr uint64_t kLockOrderRoot = UINT64_MAX - kLockOrderDelta;
   static constexpr uint64_t kLockOrderFirstAnon = UINT64_MAX / 2;
-  // As lock orders are only validated when lockdep is enabled, the storage is only defined if
-  // lockdep is enabled.
-#if (LOCK_DEP_ENABLED_FEATURE_LEVEL > 0)
-  const uint64_t lock_order_;
-#endif
 
-  // parent pointer (may be null)
-  fbl::RefPtr<VmCowPages> parent_ TA_GUARDED(lock());
+  // Parent of this node (may be null). The reference itself is owned by the Rust state.
+  VmCowPages* parent_locked() const TA_REQ(lock());
+  fbl::RefPtr<VmCowPages> take_parent_locked() TA_REQ(lock());
+  void set_parent_locked(fbl::RefPtr<VmCowPages> parent) TA_REQ(lock());
+  // The page source, if any.
+  PageSource* page_source() const;
 
   // list of every child
   fbl::TaggedDoublyLinkedList<VmCowPages*, internal::ChildListTag> children_list_
@@ -1634,9 +1559,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   class TreeWalkCursor;
   fbl::TaggedDoublyLinkedList<TreeWalkCursor*, RootListTag> root_cursor_list_ TA_GUARDED(lock());
   fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag> cur_cursor_list_ TA_GUARDED(lock());
-
-  // The page source, if any.
-  const fbl::RefPtr<PageSource> page_source_;
 
   VmPageList& page_list_locked() TA_REQ(lock());
   const VmPageList& page_list_locked() const TA_REQ(lock());
@@ -1688,11 +1610,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   bool ever_pinned() const;
   bool ever_pinned_locked() const TA_REQ(lock());
   void set_ever_pinned_locked(bool v) TA_REQ(lock());
-  // Constructs |lock_storage|, acquiring the page source lock of the root of this hierarchy if it
-  // has a page source. Called from the Rust DeferredOps constructor.
-  // TODO(https://fxbug.dev/531878739): Remove once the page source lock walk is ported to Rust.
-  void InitDeferredPageSourceLock(ffi::Uninitialized<DeferredPageSourceLock>* lock_storage)
-      TA_EXCL(lock());
 };
 
 // Implements a cursor that allows for retrieving successive pages over a range in a VMO. The
@@ -1873,7 +1790,7 @@ class VmCowPages::LookupCursor {
       //  2. Either the slot is empty, meaning we see the parent, and the node does not use parent
       //     content markers. Or there is a parent content marker.
       auto can_see_parent = [&]() TA_REQ(lock()) -> bool {
-        if (!owner_info_.owner.locked_or(target_).parent_) {
+        if (!owner_info_.owner.locked_or(target_).parent_locked()) {
           return false;
         }
         if (owner_info_.owner_offset >=
@@ -2107,9 +2024,9 @@ class VmCowPages::DeferredOps {
   const VmCowPages* self() const;
 
 #if defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 2
-  [[maybe_unused]] OpaqueStorage<136, 8> storage_{};
+  [[maybe_unused]] OpaqueStorage<128, 8> storage_{};
 #else
-  [[maybe_unused]] OpaqueStorage<104, 8> storage_{};
+  [[maybe_unused]] OpaqueStorage<88, 8> storage_{};
 #endif
 };
 
@@ -2229,7 +2146,7 @@ class PriorityChanger {
 
 extern "C" {
 void rust_vm_cow_pages_state_init(void* storage, uint32_t pmm_alloc_flags, uint32_t options,
-                                  uint64_t size);
+                                  uint64_t size, PageSource* page_source, uint64_t lock_order);
 void rust_vm_cow_pages_destruct(void* storage);
 void rust_vm_cow_pages_assert_canary(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_pmm_alloc_flags(const VmCowPages* cow);
@@ -2362,6 +2279,20 @@ zx_status_t rust_vm_cow_pages_lock_range_locked(VmCowPages* cow, VmCowRange rang
                                                 zx_vmo_lock_state_t* lock_state_out);
 zx_status_t rust_vm_cow_pages_try_lock_range_locked(VmCowPages* cow, VmCowRange range);
 zx_status_t rust_vm_cow_pages_unlock_range_locked(VmCowPages* cow, VmCowRange range);
+__PURE uint64_t rust_vm_cow_pages_lock_order(const VmCowPages* cow);
+__PURE VmCowPages* rust_vm_cow_pages_parent_locked(const VmCowPages* cow);
+VmCowPages* rust_vm_cow_pages_take_parent_locked(VmCowPages* cow);
+void rust_vm_cow_pages_set_parent_locked(VmCowPages* cow, VmCowPages* parent);
+__PURE bool rust_vm_cow_pages_is_parent_hidden_locked(const VmCowPages* cow);
+__PURE PageSource* rust_vm_cow_pages_page_source(const VmCowPages* cow);
+__PURE PageSourceType rust_vm_cow_pages_page_source_type(const VmCowPages* cow);
+__PURE bool rust_vm_cow_pages_can_evict(const VmCowPages* cow);
+__PURE bool rust_vm_cow_pages_can_borrow(const VmCowPages* cow);
+__PURE bool rust_vm_cow_pages_is_dirty_tracked(const VmCowPages* cow);
+void rust_vm_cow_pages_mark_modified_locked(VmCowPages* cow);
+VmCowPages* rust_vm_cow_pages_debug_get_parent(const VmCowPages* cow);
+zx_koid_t rust_vm_cow_pages_get_page_source_koid(const VmCowPages* cow);
+uint32_t rust_vm_cow_pages_debug_lookup_depth_locked(const VmCowPages* cow);
 }
 
 // VmPageOrMarkerRef is passed by value to Rust (`rust_vm_cow_pages_make_page_from_reference`,
@@ -2661,6 +2592,42 @@ inline zx_status_t VmCowPages::TryLockRangeLocked(VmCowRange range) {
 }
 inline zx_status_t VmCowPages::UnlockRangeLocked(VmCowRange range) {
   return rust_vm_cow_pages_unlock_range_locked(this, range);
+}
+inline uint64_t VmCowPages::lock_order() const { return rust_vm_cow_pages_lock_order(this); }
+inline VmCowPages* VmCowPages::parent_locked() const {
+  return rust_vm_cow_pages_parent_locked(this);
+}
+inline fbl::RefPtr<VmCowPages> VmCowPages::take_parent_locked() {
+  return fbl::ImportFromRawPtr(rust_vm_cow_pages_take_parent_locked(this));
+}
+inline void VmCowPages::set_parent_locked(fbl::RefPtr<VmCowPages> parent) {
+  rust_vm_cow_pages_set_parent_locked(this, fbl::ExportToRawPtr(&parent));
+}
+inline bool VmCowPages::is_parent_hidden_locked() const {
+  return rust_vm_cow_pages_is_parent_hidden_locked(this);
+}
+inline PageSource* VmCowPages::page_source() const { return rust_vm_cow_pages_page_source(this); }
+inline PageSourceType VmCowPages::page_source_type() const {
+  return rust_vm_cow_pages_page_source_type(this);
+}
+inline bool VmCowPages::can_evict() const { return rust_vm_cow_pages_can_evict(this); }
+inline bool VmCowPages::can_borrow() const { return rust_vm_cow_pages_can_borrow(this); }
+inline bool VmCowPages::is_dirty_tracked() const {
+  return rust_vm_cow_pages_is_dirty_tracked(this);
+}
+inline void VmCowPages::mark_modified_locked() { rust_vm_cow_pages_mark_modified_locked(this); }
+inline fbl::RefPtr<VmCowPages> VmCowPages::DebugGetParent() const {
+  return fbl::ImportFromRawPtr(rust_vm_cow_pages_debug_get_parent(this));
+}
+inline ktl::optional<zx_koid_t> VmCowPages::GetPageSourceKoid() const {
+  const zx_koid_t koid = rust_vm_cow_pages_get_page_source_koid(this);
+  if (koid == ZX_KOID_INVALID) {
+    return ktl::nullopt;
+  }
+  return koid;
+}
+inline uint32_t VmCowPages::DebugLookupDepthLocked() const {
+  return rust_vm_cow_pages_debug_lookup_depth_locked(this);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
