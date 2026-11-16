@@ -469,9 +469,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   static bool is_page_clean(const vm_page_t* page) {
     return DirtyState(page->object.dirty_state) == DirtyState::Clean;
   }
-  static bool is_page_awaiting_clean(const vm_page_t* page) {
-    return DirtyState(page->object.dirty_state) == DirtyState::AwaitingClean;
-  }
   static bool is_page_reclaimable(const vm_page_t* page) {
     return PageQueues::IsPageReclaimable(page);
   }
@@ -2268,6 +2265,15 @@ zx_status_t rust_vm_cow_pages_add_new_pages_locked(VmCowPages* cow, uint64_t sta
                                                    VmCowPages::CanOverwriteSlot overwrite,
                                                    bool zero, VmCowPages::DeferredOps* deferred);
 zx_status_t rust_vm_cow_pages_decommit_range(VmCowPages* cow, VmCowRange range);
+zx_status_t rust_vm_cow_pages_prepare_for_write_locked(VmCowPages* cow, VmCowRange range,
+                                                       LazyPageRequest* page_request,
+                                                       uint64_t* dirty_len_out);
+zx_status_t rust_vm_cow_pages_fail_page_requests_locked(VmCowPages* cow, VmCowRange range,
+                                                        zx_status_t error_status);
+zx_status_t rust_vm_cow_pages_writeback_begin_locked(VmCowPages* cow, VmCowRange range,
+                                                     bool is_zero_range);
+zx_status_t rust_vm_cow_pages_writeback_end_locked(VmCowPages* cow, VmCowRange range);
+void rust_vm_cow_pages_detach_source(VmCowPages* cow);
 zx_status_t rust_vm_cow_pages_unmap_and_free_pages_locked(VmCowPages* cow, uint64_t offset,
                                                           uint64_t len,
                                                           VmCowPages::DeferredOps* deferred,
@@ -2567,6 +2573,21 @@ inline zx_status_t VmCowPages::AddNewPagesLocked(uint64_t start_offset,
 inline zx_status_t VmCowPages::DecommitRange(VmCowRange range) {
   return rust_vm_cow_pages_decommit_range(this, range);
 }
+inline zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range,
+                                                     LazyPageRequest* page_request,
+                                                     uint64_t* dirty_len_out) {
+  return rust_vm_cow_pages_prepare_for_write_locked(this, range, page_request, dirty_len_out);
+}
+inline zx_status_t VmCowPages::FailPageRequestsLocked(VmCowRange range, zx_status_t error_status) {
+  return rust_vm_cow_pages_fail_page_requests_locked(this, range, error_status);
+}
+inline zx_status_t VmCowPages::WritebackBeginLocked(VmCowRange range, bool is_zero_range) {
+  return rust_vm_cow_pages_writeback_begin_locked(this, range, is_zero_range);
+}
+inline zx_status_t VmCowPages::WritebackEndLocked(VmCowRange range) {
+  return rust_vm_cow_pages_writeback_end_locked(this, range);
+}
+inline void VmCowPages::DetachSource() { rust_vm_cow_pages_detach_source(this); }
 inline zx::result<uint64_t> VmCowPages::UnmapAndFreePagesLocked(uint64_t offset, uint64_t len,
                                                                 DeferredOps& deferred) {
   uint64_t freed_count = 0;

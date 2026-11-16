@@ -9,7 +9,9 @@ use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
-use super::page_source::{MultiPageRequest, PageSource, PagedVmoMutexClass};
+use super::page_source::{
+    LazyPageRequest, MultiPageRequest, PageSource, PagedVmoMutexClass, VmoDebugInfo,
+};
 use super::page_state::VmPageState;
 use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_ptr};
 use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
@@ -1330,10 +1332,10 @@ impl<'a> LookupCursor<'a> {
     }
 }
 
-/// The value of 64 was chosen as there is minimal performance gains originally measured by using
+/// The value of 32 was chosen as there is minimal performance gains originally measured by using
 /// higher values. There is an incentive on this being as small as possible due to this typically
 /// being created on the stack, and our stack space is limited.
-const BATCH_PQ_REMOVE_MAX_PAGES: usize = 64;
+const BATCH_PQ_REMOVE_MAX_PAGES: usize = 32;
 
 /// Helper class for collecting pages to perform batched removes from the page queue so as not to
 /// incur its spinlock overhead for every single page. Pages that it removes from the page queue
@@ -3361,6 +3363,823 @@ impl VmCowPages {
         Ok(freed_count)
     }
 
+    /// Tries to prepare the range [offset, offset + len) for writing by marking pages dirty or
+    /// verifying that they are already dirty. It is possible for only some or none of the pages in
+    /// the range to be dirtied at the end of this call. The returned (page-aligned) length starting
+    /// at `offset` contains dirty pages, either already dirty before making the call or dirtied
+    /// during the call. In other words, the range [offset, offset + dirty_len) will be dirty when
+    /// this call returns, i.e. prepared for the write to proceed, where `dirty_len <= len`.
+    ///
+    /// If the specified range starts with pages that are not already dirty and need to request the
+    /// page source before transitioning to dirty, a DIRTY page request will be forwarded to the
+    /// page source. In this case `Err(Status::SHOULD_WAIT)` will be returned and the caller should
+    /// wait on `page_request`. If no page requests need to be generated, i.e. we could find some
+    /// pages that are already dirty at the start of the range, or if the VMO does not require dirty
+    /// transitions to be trapped, `Ok(dirty_len)` is returned.
+    ///
+    /// `offset` and `len` should be page-aligned.
+    pub fn prepare_for_write_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        page_request: Pin<&LazyPageRequest>,
+    ) -> Result<u64, Status> {
+        debug_assert!(range.is_page_aligned());
+        debug_assert!(range.is_bounded_by(self.size_locked(token)));
+
+        let page_source =
+            self.page_source().expect("prepare_for_write_locked requires a page source");
+        debug_assert!(self.page_source_type() == PageSourceType::UserPager);
+
+        let start_offset = range.offset;
+        let end_offset = range.end();
+
+        // If the VMO does not require us to trap dirty transitions, simply mark the pages dirty,
+        // and move them to the dirty page queue. Do this only for the first consecutive run of
+        // committed pages within the range starting at offset. Any absent pages will need to be
+        // provided by the page source, which might fail and terminate the lookup early. Any zero
+        // page markers and zero intervals might need to be forked, which can fail too. Only mark
+        // those pages dirty that the lookup is guaranteed to return successfully.
+        if !page_source.should_trap_dirty_transitions() {
+            let mut dirty_len: u64 = 0;
+            // Capture `self`, `token` and `start_offset` by value and `dirty_len` by `&mut`, so
+            // that the closure does not reload them through an extra pointer on every page.
+            let dirty_len_ref = &mut dirty_len;
+            let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+                start_offset,
+                end_offset,
+                move |p, off| {
+                    if p.is_marker() || p.is_interval_zero() {
+                        // Found a marker or zero interval. End the traversal.
+                        return Status::STOP;
+                    }
+                    // VMOs with a page source will never have compressed references, so this
+                    // should be a real page.
+                    debug_assert!(p.is_page());
+                    let page = p.page();
+                    // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and `token`
+                    // proves `self`'s lock is held, serializing all accesses to its object state.
+                    unsafe {
+                        debug_assert!(Self::is_page_dirty_tracked(page));
+                        debug_assert!(page.get_object() == self.as_raw().cast::<c_void>());
+                        debug_assert!(page.get_page_offset() == off);
+
+                        // End the traversal if we encounter a loaned page. We reclaim loaned
+                        // pages by evicting them, and dirty pages cannot be evicted.
+                        if page.is_loaned() {
+                            core::hint::cold_path();
+                            // If this is a loaned page, it should be clean.
+                            debug_assert!(Self::is_page_clean(page));
+                            return Status::STOP;
+                        }
+                        debug_assert!(!page.is_loaned());
+
+                        // Mark the page dirty.
+                        if !Self::is_page_dirty(page) {
+                            self.update_dirty_state_locked(
+                                token,
+                                page,
+                                off,
+                                DirtyState::Dirty,
+                                /*is_pending_add=*/ false,
+                            );
+                        }
+                    }
+                    // The page was either already dirty, or we just marked it dirty. Proceed to
+                    // the next one.
+                    debug_assert!(start_offset + *dirty_len_ref == off);
+                    *dirty_len_ref += ::page::SIZE as u64;
+                    Status::NEXT
+                },
+                |_start, _end| {
+                    // We found a gap. End the traversal.
+                    Status::STOP
+                },
+            );
+            // We don't expect a failure from the traversal.
+            debug_assert!(status.is_ok());
+
+            return Ok(dirty_len);
+        }
+
+        // Otherwise, generate a DIRTY page request for pages in the range which need to transition
+        // to Dirty. Pages that qualify are:
+        //  - Any contiguous run of non-Dirty pages (committed pages as well as zero page markers).
+        //  For the purpose of generating DIRTY requests, both Clean and AwaitingClean pages are
+        //  considered equivalent. This is because pages that are in AwaitingClean will need
+        //  another acknowledgment from the user pager before they can be made Dirty (the
+        //  filesystem might need to reserve additional space for them etc.).
+        //  - Any zero intervals are implicit zero pages, i.e. the kernel supplies zero pages when
+        //  they are accessed. Since these pages are not supplied by the user pager via
+        //  zx_pager_supply_pages, we will need to wait on a DIRTY request before the sparse range
+        //  can be replaced by an actual page for writing (the filesystem might need to reserve
+        //  additional space).
+
+        // Helpers used in the page list traversal below. Both helpers (and the traversal) update
+        // `dirty_len` and `pages_to_dirty_len`, so they are held together in one struct, along
+        // with the rest of the state that the page callback updates. This way the page callback
+        // captures a single pointer.
+        struct DirtyRuns {
+            start_offset: u64,
+            dirty_len: u64,
+            pages_to_dirty_len: u64,
+            // This tracks the beginning of an interval that falls in the specified range. Since we
+            // might start partway inside an interval, this is initialized to start_offset so that
+            // we only consider the portion of the interval inside the range. If we did not start
+            // inside an interval, we will end up reinitializing this when we do find an interval
+            // start, before this value is used, so it is safe to initialize to start_offset in all
+            // cases.
+            interval_start_off: u64,
+            // This tracks whether we saw an interval start sentinel in the traversal, but have not
+            // yet encountered a matching interval end sentinel. Should we end the traversal
+            // partway in an interval, we will need to handle the portion of the interval between
+            // the interval start and the end of the specified range.
+            unmatched_interval_start: bool,
+            // Whether the page callback ran. The gap callback tracks `found_gap` separately, as
+            // the two callbacks cannot share one `&mut` flag.
+            found_page: bool,
+        }
+        impl DirtyRuns {
+            /// Try to add pages in the range [dirty_pages_start, dirty_pages_end) to the run of
+            /// dirty pages being tracked. Return codes are the same as those used by
+            /// `VmPageList::for_every_page_and_gap_in_range` to continue or terminate traversal.
+            #[inline]
+            fn accumulate_dirty_pages(
+                &mut self,
+                dirty_pages_start: u64,
+                dirty_pages_end: u64,
+            ) -> Status {
+                // Bail if we were tracking a non-zero run of pages to be dirtied as we cannot
+                // extend pages_to_dirty_len anymore.
+                if self.pages_to_dirty_len > 0 {
+                    return Status::STOP;
+                }
+                // Append the page to the dirty range being tracked if it immediately follows it.
+                if self.start_offset + self.dirty_len == dirty_pages_start {
+                    self.dirty_len += dirty_pages_end - dirty_pages_start;
+                    return Status::NEXT;
+                }
+                // Otherwise we cannot accumulate any more contiguous dirty pages.
+                Status::STOP
+            }
+
+            /// Try to add pages in the range [to_dirty_start, to_dirty_end) to the run of
+            /// to-be-dirtied pages being tracked. Return codes are the same as those used by
+            /// `VmPageList::for_every_page_and_gap_in_range` to continue or terminate traversal.
+            #[inline]
+            fn accumulate_pages_to_dirty(
+                &mut self,
+                to_dirty_start: u64,
+                to_dirty_end: u64,
+            ) -> Status {
+                // Bail if we were already accumulating a non-zero run of Dirty pages.
+                if self.dirty_len > 0 {
+                    return Status::STOP;
+                }
+                // Append the pages to the range being tracked if they immediately follow it.
+                if self.start_offset + self.pages_to_dirty_len == to_dirty_start {
+                    self.pages_to_dirty_len += to_dirty_end - to_dirty_start;
+                    return Status::NEXT;
+                }
+                // Otherwise we cannot accumulate any more contiguous to-dirty pages.
+                Status::STOP
+            }
+        }
+        let mut runs = DirtyRuns {
+            start_offset,
+            dirty_len: 0,
+            pages_to_dirty_len: 0,
+            interval_start_off: start_offset,
+            unmatched_interval_start: false,
+            found_page: false,
+        };
+        let mut found_gap = false;
+        let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+            start_offset,
+            end_offset,
+            |p, off| {
+                runs.found_page = true;
+                if p.is_page() {
+                    let page = p.page();
+                    // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and `token`
+                    // proves `self`'s lock is held, serializing all accesses to its object state.
+                    unsafe {
+                        debug_assert!(Self::is_page_dirty_tracked(page));
+                        // VMOs that trap dirty transitions should not have loaned pages.
+                        debug_assert!(!page.is_loaned());
+                        // Page is already dirty. Try to add it to the dirty run.
+                        if Self::is_page_dirty(page) {
+                            return runs.accumulate_dirty_pages(off, off + (::page::SIZE as u64));
+                        }
+                        // If the page is clean, mark it accessed to grant it some protection from
+                        // eviction until the pager has a chance to respond to the DIRTY request.
+                        if Self::is_page_clean(page) {
+                            pmm_page_queues().mark_accessed(page);
+                        }
+                    }
+                } else if p.is_interval_zero() {
+                    if p.is_interval_start() || p.is_interval_slot() {
+                        runs.unmatched_interval_start = true;
+                        runs.interval_start_off = off;
+                    }
+                    if p.is_interval_end() || p.is_interval_slot() {
+                        runs.unmatched_interval_start = false;
+                        // We need to commit pages if this is an interval, irrespective of the
+                        // dirty state.
+                        return runs.accumulate_pages_to_dirty(
+                            runs.interval_start_off,
+                            off + (::page::SIZE as u64),
+                        );
+                    }
+                    return Status::NEXT;
+                }
+
+                // We don't compress pages in pager-backed VMOs.
+                debug_assert!(!p.is_reference());
+                // Parent content markers do not appear in pager-backed hierarchies.
+                debug_assert!(!p.is_parent_content());
+                // This is a either a zero page marker (which represents a clean zero page) or a
+                // committed page which is not already Dirty. Try to add it to the range of pages
+                // to be dirtied.
+                // SAFETY: Any page here is in `self`'s page list under `self`'s lock (see above).
+                debug_assert!(p.is_marker() || !unsafe { Self::is_page_dirty(p.page()) });
+                runs.accumulate_pages_to_dirty(off, off + (::page::SIZE as u64))
+            },
+            |_start, _end| {
+                found_gap = true;
+                // We found a gap. End the traversal.
+                Status::STOP
+            },
+        );
+
+        // We don't expect an error from the traversal above. If an incompatible contiguous page or
+        // a gap is encountered, we will simply terminate early.
+        debug_assert!(status.is_ok());
+
+        // Process the last remaining interval if there is one.
+        if runs.unmatched_interval_start {
+            core::hint::cold_path();
+            runs.accumulate_pages_to_dirty(runs.interval_start_off, end_offset);
+        }
+        let DirtyRuns { dirty_len, mut pages_to_dirty_len, found_page, .. } = runs;
+
+        // Account for the case where we started and ended in unpopulated slots inside an interval,
+        // i.e we did not find either a page or a gap in the traversal. We would not have
+        // accumulated any pages in that case.
+        if !(found_page || found_gap) {
+            core::hint::cold_path();
+            debug_assert!(self.page_list_locked(token).is_offset_in_zero_interval(start_offset));
+            debug_assert!(
+                self.page_list_locked(token)
+                    .is_offset_in_zero_interval(end_offset - (::page::SIZE as u64))
+            );
+            debug_assert!(dirty_len == 0);
+            debug_assert!(pages_to_dirty_len == 0);
+            // The entire range falls in an interval so it needs a DIRTY request.
+            pages_to_dirty_len = end_offset - start_offset;
+        }
+
+        // We should either have found dirty pages or pages that need to be dirtied, but not both.
+        debug_assert!(dirty_len == 0 || pages_to_dirty_len == 0);
+        // Check that dirty_len and pages_to_dirty_len both specify valid ranges.
+        debug_assert!(start_offset + dirty_len <= end_offset);
+        debug_assert!(pages_to_dirty_len == 0 || start_offset + pages_to_dirty_len <= end_offset);
+
+        // No pages need to transition to Dirty.
+        if pages_to_dirty_len == 0 {
+            return Ok(dirty_len);
+        }
+
+        // Found a contiguous run of pages that need to transition to Dirty. There might be more
+        // such pages later in the range, but we will come into this call again for them via
+        // another LookupCursor call after the waiting caller is unblocked for this range.
+
+        let mut vmo_debug_info = VmoDebugInfo { vmo_id: 0, vmo_name: [0; _] };
+        // We have a page source so this cannot be a hidden node, but the VmObjectPaged could have
+        // been destroyed. We could be looking up a page via a lookup in a child (slice) after the
+        // parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
+        // handle any failures requesting the dirty transition.
+        if let Some(paged_ref) = self.get_paged_backlink_locked(token) {
+            vmo_debug_info.vmo_id = paged_ref.user_id();
+            // Write the name in place, rather than into a second buffer that is then copied.
+            paged_ref.get_name_locked(
+                zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
+                token,
+            );
+        }
+        let status = page_source.request_dirty_transition(
+            page_request.get(),
+            start_offset,
+            pages_to_dirty_len,
+            vmo_debug_info,
+        );
+        // The page source will never succeed synchronously.
+        debug_assert!(status.is_err());
+        status.map(|()| dirty_len)
+    }
+
+    /// See `VmObject::fail_page_requests`.
+    ///
+    /// This is a transient operation used only to fail currently outstanding page requests. It
+    /// does not alter the state of the VMO, or any pages that might have already been populated
+    /// within the specified range.
+    ///
+    /// If certain pages in this range are populated, we must have done so via a previous
+    /// `supply_pages` call that succeeded. So it might be fine for clients to continue accessing
+    /// them, despite the larger range having failed.
+    pub fn fail_page_requests_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        error_status: Status,
+    ) -> Result<(), Status> {
+        // TODO(rashaeqbal): If we support a more permanent failure mode in the future, we will
+        // need to free populated pages in the specified range, and possibly detach the VMO from
+        // the page source.
+        self.assert_canary();
+
+        debug_assert!(range.is_page_aligned());
+
+        let page_source =
+            self.page_source().expect("fail_page_requests_locked requires a page source");
+
+        if !PageSource::is_valid_internal_failure_code(error_status) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        if page_source.is_detached() {
+            core::hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+
+        page_source.on_pages_failed(range.offset, range.len, error_status);
+        Ok(())
+    }
+
+    /// See `VmObject::writeback_begin`.
+    pub fn writeback_begin_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        is_zero_range: bool,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+
+        debug_assert!(range.is_page_aligned());
+
+        assert!(self.page_source().is_some());
+
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        if self.page_source_type() != PageSourceType::UserPager {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        let start_offset = range.offset;
+        let end_offset = range.end();
+        // We only need to consider transitioning committed pages if the caller has specified that
+        // this is not a zero range. For a zero range, we cannot start cleaning any pages because
+        // the caller has expressed intent to write back zeros in this range; any pages we clean
+        // might get evicted and incorrectly supplied again as zero pages, leading to data loss.
+        //
+        // When querying dirty ranges, zero page intervals are indicated as dirty zero ranges. So
+        // it's perfectly reasonable for the user pager to write back these zero ranges efficiently
+        // without having to read the actual contents of the range, which would read zeroes anyway.
+        // There can exist a race however, where the user pager has just discovered a dirty zero
+        // range, and before it starts writing it out, an actual page gets dirtied in that range.
+        // Consider the following example that demonstrates the race:
+        //  1. The zero interval [5, 10) is indicated as a dirty zero range when the user pager
+        //  queries dirty ranges.
+        //  2. A write comes in for page 7 and it is marked Dirty. The interval is split up into
+        //  two: [5, 7) and [8, 10).
+        //  3. The user pager prepares to write the range [5, 10) with `writeback_begin_locked`.
+        //  4. Both the intervals as well as page 7 are marked AwaitingClean.
+        //  5. The user pager still thinks that [5, 10) is zero and writes back zeroes for the
+        //  range.
+        //  6. The user pager does a `writeback_end_locked` on [5, 10), and page 7 gets marked
+        //  Clean.
+        //  7. At some point in the future, page 7 gets evicted. The data on page 7 (which was
+        //  prematurely marked Clean) is now lost.
+        //
+        // This race occurred because there was a mismatch between what the user pager and the
+        // kernel think the contents of the range being written back are. The user pager intended
+        // to mark only zero ranges clean, not actual pages. The is_zero_range flag captures this
+        // intent, so that the kernel does not incorrectly clean actual committed pages. Committed
+        // dirty pages will be returned as actual dirty pages (not dirty zero ranges) on a
+        // subsequent call to query dirty ranges, and can be cleaned then.
+
+        // The start sentinel of the dirty interval currently being tracked, and its offset. Held
+        // as the raw slot pointer handed out by the traversal rather than a `VmPageOrMarkerRef`
+        // because it outlives the callback that received it.
+        let mut interval_start: Option<(NonNull<VmPageOrMarker>, u64)> = None;
+        // SAFETY: The traversal below is the only page list access until it returns and the
+        // post-loop fix-up of `interval_start` (see below); the callback reaches `token` only via
+        // `update_dirty_state_locked`, which does not touch the page list. The pointer is valid
+        // while the lock is held, which `token` proves.
+        let page_list = unsafe { &mut *self.page_list_locked_ptr(token) };
+        // Capture the `Copy` state by value and the interval tracker by `&mut`, so that the
+        // closure does not reload constants through pointers on every page.
+        let per_page = {
+            let interval_start = &mut interval_start;
+            let token = &*token;
+            move |slot: NonNull<VmPageOrMarker>, off: u64| {
+                // SAFETY: `slot` points to a live slot of `self`'s page list. It is only read
+                // through `p`, and nothing writes to it while `p` is in use: the traversal holds
+                // no reference to it, and the only other page list pointer kept here,
+                // `interval_start`, is not written through until after the last use of `p` (see
+                // below).
+                let p = unsafe { slot.as_ref() };
+                // VMOs with a page source should never have references.
+                debug_assert!(!p.is_reference());
+                if p.is_page() {
+                    // If the caller indicates that they're only cleaning zero pages, any committed
+                    // pages need to be left dirty. This is checked first as it does not need the
+                    // page to be looked up.
+                    if is_zero_range {
+                        return Status::NEXT;
+                    }
+                    let page = p.page();
+                    // If the page is pinned we have to leave it Dirty in case it is still being
+                    // written to via DMA. The VM system will be unaware of these writes, and so we
+                    // choose to be conservative here and might end up with pinned pages being left
+                    // dirty for longer, until a writeback is attempted after the unpin.
+                    // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and `token`
+                    // proves `self`'s lock is held, serializing all accesses to its object state.
+                    if unsafe { page.get_pin_count() } > 0 {
+                        return Status::NEXT;
+                    }
+                    // Transition pages from Dirty to AwaitingClean.
+                    // SAFETY: See above.
+                    if unsafe { Self::is_page_dirty(page) } {
+                        // SAFETY: See above; the page is already in `self`'s page list.
+                        unsafe {
+                            self.update_dirty_state_locked(
+                                token,
+                                page,
+                                off,
+                                DirtyState::AwaitingClean,
+                                /*is_pending_add=*/ false,
+                            );
+                        }
+                    }
+                    // The page is not Dirty at this point: either it was not, or it has just been
+                    // transitioned.
+                    // SAFETY: See above.
+                    debug_assert!(!unsafe { Self::is_page_dirty(page) });
+                    return Status::NEXT;
+                }
+                // Transition dirty zero intervals to AwaitingClean.
+                if p.is_interval_zero() {
+                    if !p.is_zero_interval_dirty() {
+                        // The only other state we support is Untracked.
+                        debug_assert!(p.is_zero_interval_untracked());
+                        return Status::NEXT;
+                    }
+                    if p.is_interval_start() || p.is_interval_slot() {
+                        // Start tracking a dirty interval. It will only transition once the end is
+                        // encountered.
+                        debug_assert!(interval_start.is_none());
+                        *interval_start = Some((slot, off));
+                    }
+                    if p.is_interval_end() || p.is_interval_slot() {
+                        // Now that we've encountered the end, the entire interval can be
+                        // transitioned to AwaitingClean. This is done by setting the
+                        // `zero_interval_awaiting_clean_length` of the start sentinel.
+                        // TODO: If the writeback began partway into the interval, try to coalesce
+                        // the start's awaiting clean length with the range being cleaned here if it
+                        // immediately follows.
+                        // Taking the start also resets it so we can track a new one later.
+                        if let Some((mut start, start_off)) = interval_start.take() {
+                            // Set the new AwaitingClean length to the max of the old value and the
+                            // new one. See comments in writeback_end_locked for an explanation.
+                            // SAFETY: `start` is a slot pointer handed out by this traversal (to
+                            // an earlier callback, or to this one for an interval slot). The
+                            // traversal frees no nodes, so the slot is live, and nothing else
+                            // accesses it: the traversal holds no reference to it, and `p`, which
+                            // for an interval slot refers to the same slot, is not used again.
+                            let start = unsafe { start.as_mut() };
+                            let old_len = start.zero_interval_awaiting_clean_length();
+                            start.set_zero_interval_awaiting_clean_length(cmp::max(
+                                off - start_off + (::page::SIZE as u64),
+                                old_len,
+                            ));
+                        }
+                    }
+                    return Status::NEXT;
+                }
+                // This was a marker (which is already clean).
+                debug_assert!(p.is_marker());
+                Status::NEXT
+            }
+        };
+        let status = page_list.for_every_page_in_range_ptr(start_offset, end_offset, per_page);
+        // We don't expect a failure from the traversal.
+        debug_assert!(status.is_ok());
+
+        // Process the last partial interval.
+        if let Some((mut start, start_off)) = interval_start {
+            // SAFETY: `start` is a slot pointer handed out by the traversal above, which freed no
+            // nodes, and nothing has touched the page list since it returned, so the slot is live
+            // and no reference to it exists.
+            let start = unsafe { start.as_mut() };
+            debug_assert!(start.is_interval_start());
+            let old_len = start.zero_interval_awaiting_clean_length();
+            start
+                .set_zero_interval_awaiting_clean_length(cmp::max(end_offset - start_off, old_len));
+        }
+
+        // Set any mappings for this range to read-only, so that a permission fault is triggered
+        // the next time the page is written to in order for us to track it as dirty. This might
+        // cover more pages than the Dirty pages found in the page list traversal above, but we
+        // choose to do this once for the entire range instead of per page; pages in the
+        // AwaitingClean and Clean states will already have their write permission removed, so this
+        // is a no-op for them.
+        let range_update = VmCowRange::new(start_offset, end_offset - start_offset);
+        self.range_change_update_locked(token, range_update, RangeChangeOp::RemoveWrite, None);
+        // No range change needs to be processed for the children since children, by virtue of
+        // being copy-on-write, cannot have a writable mapping.
+
+        self.continuous_attribution_validation_assert(token);
+        Ok(())
+    }
+
+    /// See `VmObject::writeback_end`.
+    pub fn writeback_end_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+
+        debug_assert!(range.is_page_aligned());
+
+        assert!(self.page_source().is_some());
+
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        if self.page_source_type() != PageSourceType::UserPager {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        let start_offset = range.offset;
+        let end_offset = range.end();
+
+        // This tracks the end offset until which all zero intervals can be marked clean. This is a
+        // running counter that is maintained across multiple zero intervals. Each time we
+        // encounter a new interval start, we take the max of the existing value and the
+        // `zero_interval_awaiting_clean_length` of the new interval. This is because when zero
+        // intervals are truncated at the end or split, their awaiting clean length does not get
+        // updated, even if it's larger than the current interval length. This is an optimization
+        // to avoid having to potentially walk to another node to find the relevant start to
+        // update. The reason it is safe to leave the awaiting clean length unchanged is that it
+        // should be possible to apply it to any new zero intervals that get added later beyond the
+        // truncated interval. The user pager has indicated its intent to write a range as zeros,
+        // so until the point that it actually completes the writeback, it doesn't matter if zero
+        // intervals are removed and re-added, as long as they fall in the range that was initially
+        // indicated as being written back as zeros.
+        let mut interval_awaiting_clean_end: u64 = 0;
+
+        // Mark any AwaitingClean pages Clean. Remove AwaitingClean intervals that can be fully
+        // cleaned, otherwise clip the interval start removing the part that has been cleaned. Any
+        // intervals are handled outside the remove_pages callback in the main loop body to allow
+        // for safely modifying the page_list.
+        let mut remove_start = start_offset;
+        while remove_start < end_offset {
+            let mut interval_offset = u64::MAX;
+            {
+                // SAFETY: This traversal is the only page list access until it returns; the
+                // callback reaches `token` only via `update_dirty_state_locked`, which does not
+                // touch the page list. The pointer is valid while the lock is held, which `token`
+                // proves.
+                let page_list = unsafe { &mut *self.page_list_locked_ptr(token) };
+                let _ = page_list.remove_pages(remove_start, end_offset, |p, off| {
+                    // VMOs with a page source should never have references.
+                    debug_assert!(!p.is_reference());
+                    if p.is_page() {
+                        let page = p.page();
+                        // Transition pages from AwaitingClean to Clean.
+                        // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and
+                        // `token` proves `self`'s lock is held, serializing all accesses to its
+                        // object state.
+                        if unsafe { Self::is_page_awaiting_clean(page) } {
+                            // SAFETY: See above; the page is already in `self`'s page list.
+                            unsafe {
+                                self.update_dirty_state_locked(
+                                    token,
+                                    page,
+                                    off,
+                                    DirtyState::Clean,
+                                    /*is_pending_add=*/ false,
+                                );
+                            }
+                        }
+                        // The page is not AwaitingClean at this point: either it was not, or it
+                        // has just been transitioned.
+                        // SAFETY: See above.
+                        debug_assert!(!unsafe { Self::is_page_awaiting_clean(page) });
+                        return Status::NEXT;
+                    }
+                    // Exit out to handle any zero intervals.
+                    if p.is_interval_zero() {
+                        if !p.is_zero_interval_dirty() {
+                            // The only other state we support is Untracked.
+                            debug_assert!(p.is_zero_interval_untracked());
+                            return Status::NEXT;
+                        }
+                        // If we see an end interval then we have started processing somewhere
+                        // inside a zero interval. In this case there's nothing for us to do.
+                        if p.is_interval_end() {
+                            return Status::NEXT;
+                        }
+                        interval_offset = off;
+                        return Status::STOP;
+                    }
+                    // This was a marker (which is already clean).
+                    debug_assert!(p.is_marker());
+                    Status::NEXT
+                });
+            }
+            // If no interval found then we are done.
+            if interval_offset >= end_offset {
+                break;
+            }
+            let page_list = self.page_list_locked(token);
+            let interval = page_list
+                .lookup(interval_offset)
+                .expect("interval sentinel found by the traversal above");
+            debug_assert!(
+                interval.is_interval_zero()
+                    && interval.is_zero_interval_dirty()
+                    && !interval.is_interval_end()
+            );
+            // First determine where this interval ends, which includes where we would resume
+            // iteration from.
+            let mut interval_end = interval_offset;
+            if interval.is_interval_start() {
+                let _ = page_list.for_every_page_in_range(
+                    interval_offset + (::page::SIZE as u64),
+                    VmPageList::MAX_SIZE,
+                    |slot, offset| {
+                        debug_assert!(slot.is_interval_end());
+                        interval_end = offset;
+                        Status::STOP
+                    },
+                );
+                debug_assert!(interval_end > interval_offset);
+            }
+            remove_start = interval_end + (::page::SIZE as u64);
+
+            // See if we can advance interval_awaiting_clean_end to include the
+            // `zero_interval_awaiting_clean_length` of this interval.
+            interval_awaiting_clean_end = cmp::max(
+                interval_awaiting_clean_end,
+                interval_offset + interval.zero_interval_awaiting_clean_length(),
+            );
+
+            // Handle interval slots separately for simplicity.
+            if interval.is_interval_slot() {
+                if interval_offset < interval_awaiting_clean_end {
+                    self.page_list_locked_mut(token).remove_content(interval_offset);
+                }
+                continue;
+            }
+            debug_assert!(interval.is_interval_start());
+
+            if interval_end <= end_offset && interval_awaiting_clean_end > interval_end {
+                // The entire interval is clean (and within the range of our operation), so can
+                // remove it.
+                let page_list = self.page_list_locked_mut(token);
+                page_list.remove_content(interval_offset);
+                page_list.remove_content(interval_end);
+            } else {
+                // The entire interval cannot be marked clean. Move forward the start by awaiting
+                // clean length, which will also set the `zero_interval_awaiting_clean_length` for
+                // the resulting interval.
+                let clean_length =
+                    cmp::min(interval_awaiting_clean_end, end_offset) - interval_offset;
+                // Ignore any errors. Cleaning is best effort. If this fails, the interval will
+                // remain as is and get retried on another writeback attempt.
+                let _ = self
+                    .page_list_locked_mut(token)
+                    .clip_interval_start(interval_offset, clean_length);
+            }
+        }
+
+        self.continuous_attribution_validation_assert(token);
+        Ok(())
+    }
+
+    /// Detaches the page source and removes all pages except those that are pinned or
+    /// dirty-tracked and not Clean.
+    pub fn detach_source(&self) {
+        self.assert_canary();
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+
+        let page_source = self.page_source().expect("detach_source requires a page source");
+        page_source.detach();
+
+        // We would like to remove all committed pages so that all future page faults on this VMO
+        // and its clones can fail in a deterministic manner. However, if the page source is a
+        // userpager, we need to hold on to un-Clean (Dirty and AwaitingClean pages) so that they
+        // can be written back by the page source. If the page source is not a userpager, its pages
+        // will not be dirty tracked to begin with i.e. their dirty state will be Untracked, so we
+        // will end up removing all pages.
+
+        // We should only be removing pages from the root VMO.
+        debug_assert!(!self.has_parent_locked(token));
+
+        // Even though we might end up removing only a subset of the pages, unmap them all at once
+        // as an optimization. Only the userpager is expected to access (dirty) pages beyond this
+        // point, in order to write back their contents, where the cost of the writeback is
+        // presumably much larger than page faults to update hardware page table mappings for
+        // resident pages.
+        let size = self.size_locked(token);
+        self.range_change_update_locked(
+            token,
+            VmCowRange::new(0, size),
+            RangeChangeOp::Unmap,
+            Some(deferred.as_mut()),
+        );
+
+        let mut populated_slots_removed: u32 = 0;
+        {
+            let freed_list = deferred.as_mut().freed_list(self);
+            let mut page_remover = BatchPQRemove::new(freed_list);
+
+            // Remove all clean (or untracked) pages.
+            // TODO(rashaeqbal): Pages that linger after this will be written back and marked clean
+            // at some point, and will age through the pager-backed queues and eventually get
+            // evicted. We could adopt an eager approach instead, and decommit those pages as soon
+            // as they get marked clean. If we do that, we could also extend the eager approach to
+            // supply_pages, where pages get decommitted on supply, i.e. the supply is a no-op.
+            let _ = self.page_list_locked_mut(token).remove_pages(0, size, |p, _off| {
+                // A marker is a clean zero page. Replace it with an empty slot.
+                if p.is_marker() {
+                    *p = VmPageOrMarker::empty();
+                    return Status::NEXT;
+                }
+
+                // Zero intervals are dirty so they cannot be removed.
+                if p.is_interval_zero() {
+                    // TODO: Remove clean intervals once they are supported.
+                    debug_assert!(!p.is_zero_interval_clean());
+                    return Status::NEXT;
+                }
+
+                // VMOs with a page source cannot have references.
+                debug_assert!(p.is_page());
+                let page = p.page();
+
+                // We cannot remove the page if it is dirty-tracked but not clean.
+                // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and the lock is
+                // held by `guard`, serializing all accesses to its object state.
+                if unsafe { Self::is_page_dirty_tracked(page) && !Self::is_page_clean(page) } {
+                    // SAFETY: See above.
+                    debug_assert!(!unsafe { page.is_loaned() });
+                    return Status::NEXT;
+                }
+
+                // We cannot remove the page if it's pinned.
+                // SAFETY: See above.
+                if unsafe { page.get_pin_count() } > 0 {
+                    return Status::NEXT;
+                }
+
+                // SAFETY: `page` is released from a populated slot of `self`'s page list under
+                // `self`'s lock, so it is owned by `self` and present in the page queues.
+                unsafe { page_remover.push(p.release_page()) };
+                populated_slots_removed += 1;
+                Status::NEXT
+            });
+
+            page_remover.flush();
+        }
+        if populated_slots_removed > 0 {
+            self.continuous_attribution_tracker_locked_mut(token)
+                .decrement(populated_slots_removed);
+        }
+    }
+
     /// After successful completion the range of pages will all read as zeros. The mechanism used
     /// to achieve this is not guaranteed to decommit, but it will try to.
     ///
@@ -3712,6 +4531,8 @@ impl VmCowPages {
     /// Updates the page queue of an existing non-pinned page, moving it to whichever queue is
     /// appropriate.
     ///
+    /// Does not access `self`'s page list, so callers may hold an exclusive page list borrow.
+    ///
     /// # Safety
     ///
     /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and already in a page
@@ -3916,6 +4737,8 @@ impl VmCowPages {
     /// `AwaitingClean`, or `Dirty`, or if the requested transition is not valid for the page's
     /// current dirty state (see the per-state assertions below).
     ///
+    /// Does not access `self`'s page list, so callers may hold an exclusive page list borrow.
+    ///
     /// # Safety
     ///
     /// `page` must be a valid `VmPage` in the `OBJECT` state that is either owned by `self` and
@@ -4013,7 +4836,7 @@ impl VmCowPages {
                 // SAFETY: As above.
                 debug_assert!(!unsafe { page.is_loaned() });
                 // No page queue update. Leave the page in the Dirty queue for now as it is not
-                // clean yet; it will be moved out on WritebackEnd.
+                // clean yet; it will be moved out on `writeback_end_locked`.
                 // SAFETY: `page` is in the `OBJECT` state and, being `!is_pending_add`, already
                 // assigned to a page queue; the read of `page_queue_priv` is atomic.
                 debug_assert!(unsafe { pmm_page_queues().debug_page_is_pager_backed_dirty(page) });
@@ -5012,7 +5835,7 @@ impl VmCowPages {
         // (`RefPtr<VmCowPages>`) alive during lock acquisition.
         // Once `parent`'s lock is acquired, `parent` cannot undergo `DeadTransitionLocked` or lose
         // its last child `RefPtr` until `parent`'s lock is released (`DeadTransitionLocked`,
-        // `MergeContentWithChildLocked`, and `DetachSource` all either require `parent`'s lock or
+        // `MergeContentWithChildLocked`, and `detach_source` all either require `parent`'s lock or
         // transfer the `RefPtr` into a locked child without dropping the last reference, and
         // per `# Safety` the caller does not drop it either), so `parent_ptr` remains valid for
         // at least as long as the `LockedPtr` holds `parent`'s lock.
@@ -6881,6 +7704,86 @@ unsafe extern "C" fn rust_vm_cow_pages_decommit_range(
     range: VmCowRange,
 ) -> Result<(), Status> {
     this.decommit_range(range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * `page_request` must point to a valid `LazyPageRequest` that no other code accesses until
+///   this call either returns or queues its inner `PageRequest` with the page source (which it
+///   does when returning `ZX_ERR_SHOULD_WAIT`), after which the page source may access it from
+///   other threads. The `LazyPageRequest` must not be moved until it is destroyed.
+/// * `dirty_len_out` must be non-null, properly aligned, and valid for writing a `u64`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_prepare_for_write_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    page_request: Pin<&LazyPageRequest>,
+    dirty_len_out: &mut MaybeUninit<u64>,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    match this.prepare_for_write_locked(&token, range, page_request) {
+        Ok(dirty_len) => {
+            dirty_len_out.write(dirty_len);
+            Ok(())
+        }
+        Err(status) => {
+            dirty_len_out.write(0);
+            Err(status)
+        }
+    }
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_fail_page_requests_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    error_status: zx_status_t,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    // `ZX_OK` cannot be represented as a `Status`; `err_from_raw` maps it to `INTERNAL`, which,
+    // like `ZX_OK`, `is_valid_internal_failure_code` rejects after the same precondition checks.
+    this.fail_page_requests_locked(&token, range, Status::err_from_raw(error_status))
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_writeback_begin_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    is_zero_range: bool,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.writeback_begin_locked(&mut token, range, is_zero_range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_writeback_end_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let mut token = unsafe { LockToken::new() };
+    this.writeback_end_locked(&mut token, range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and `this.lock()` must not be held.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_detach_source(this: &VmCowPages) {
+    this.detach_source();
 }
 
 /// # Safety

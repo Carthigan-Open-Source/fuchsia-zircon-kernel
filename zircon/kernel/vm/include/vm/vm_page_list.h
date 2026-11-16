@@ -288,22 +288,6 @@ class VmPageOrMarker {
     static_assert(kAwaitingCleanLengthShift >= kDirtyStateShift + kDirtyStateBits);
     static_assert(kAwaitingCleanLengthShift <= kPageShift);
 
-    // The AwaitingCleanLength will always be a page-aligned length, so we can mask out the low
-    // kPageShift bits and store only the upper bits.
-    void SetAwaitingCleanLength(uint64_t len) {
-      DEBUG_ASSERT(len == 0 || GetDirtyState() == DirtyState::Dirty);
-      DEBUG_ASSERT(IS_ROUNDED(len, kPageSize));
-      len = (len >> kPageShift) << kAwaitingCleanLengthShift;
-      // Clear the old value.
-      value_ &= BIT_MASK32(kAwaitingCleanLengthShift);
-      // Set the new value.
-      value_ |= static_cast<uint32_t>(len);
-    }
-    uint64_t GetAwaitingCleanLength() const {
-      uint64_t len = value_ & ~BIT_MASK32(kAwaitingCleanLengthShift);
-      return (len >> kAwaitingCleanLengthShift) << kPageShift;
-    }
-
    private:
     uint32_t value_;
   };
@@ -320,36 +304,9 @@ class VmPageOrMarker {
   bool IsIntervalZero() const { return IsInterval() && GetIntervalType() == IntervalType::Zero; }
 
   // Getters and setter for the zero interval type.
-  bool IsZeroIntervalClean() const {
-    DEBUG_ASSERT(IsIntervalZero());
-    return ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits)).GetDirtyState() ==
-           ZeroRange::DirtyState::Clean;
-  }
-  bool IsZeroIntervalDirty() const {
-    DEBUG_ASSERT(IsIntervalZero());
-    return ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits)).GetDirtyState() ==
-           ZeroRange::DirtyState::Dirty;
-  }
-  bool IsZeroIntervalUntracked() const {
-    DEBUG_ASSERT(IsIntervalZero());
-    return ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits)).GetDirtyState() ==
-           ZeroRange::DirtyState::Untracked;
-  }
   ZeroRange::DirtyState GetZeroIntervalDirtyState() const {
     DEBUG_ASSERT(IsIntervalZero());
     return ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits)).GetDirtyState();
-  }
-  void SetZeroIntervalAwaitingCleanLength(uint64_t len) {
-    DEBUG_ASSERT(IsIntervalZero());
-    DEBUG_ASSERT(IsIntervalStart() || IsIntervalSlot());
-    auto interval = ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits));
-    interval.SetAwaitingCleanLength(len);
-    raw_ = (raw_ & BIT_MASK32(kIntervalBits)) | interval.value();
-  }
-  uint64_t GetZeroIntervalAwaitingCleanLength() const {
-    DEBUG_ASSERT(IsIntervalZero());
-    DEBUG_ASSERT(IsIntervalStart() || IsIntervalSlot());
-    return ZeroRange(raw_ & ~BIT_MASK32(kIntervalBits)).GetAwaitingCleanLength();
   }
 
  private:
@@ -464,12 +421,6 @@ class VmPageOrMarkerRef {
     DEBUG_ASSERT(!content.IsEmpty());
     DEBUG_ASSERT(page_or_marker_);
     return page_or_marker_->Swap(ktl::move(content));
-  }
-
-  // Forward dirty state updates as an allowed mutation.
-  void SetZeroIntervalAwaitingCleanLength(uint64_t len) {
-    DEBUG_ASSERT(page_or_marker_);
-    page_or_marker_->SetZeroIntervalAwaitingCleanLength(len);
   }
 
   uint32_t GetMarkerShareCount() {
@@ -1237,10 +1188,6 @@ class VmPageList final {
   // Helper to return an unused interval slot so that it can be merged back into the interval it was
   // populated/split from.
   void ReturnIntervalSlot(uint64_t offset);
-
-  // Clips an interval from the start by len, i.e. moves the start from interval_start to
-  // interval_start + len. The total length of the interval must be larger than len.
-  zx_status_t ClipIntervalStart(uint64_t interval_start, uint64_t len);
 
   // Clips an interval from the end by len, i.e. moves the end from interval_end to
   // interval_end - len. The total length of the interval must be larger than len.
