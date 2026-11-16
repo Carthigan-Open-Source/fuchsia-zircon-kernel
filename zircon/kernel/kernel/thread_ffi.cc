@@ -97,8 +97,6 @@ void cpp_thread_kill(Thread* thread);
 zx_status_t cpp_thread_suspend(Thread* thread);
 Thread* cpp_thread_current_get();
 
-void cpp_thread_process_pending_signals(void* frame);
-
 void cpp_thread_current_signal_policy_exception(uint32_t policy_exception_code,
                                                 uint32_t policy_exception_data);
 
@@ -173,8 +171,13 @@ FFI_ALWAYS_INLINE void cpp_thread_secondary_cpu_init_early(Thread* thread) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(void* frame) {
-  Thread::Current::ProcessPendingSignals(GeneralRegsSource::Iframe, static_cast<iframe_t*>(frame));
+FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource source, void* gregs) {
+  Thread::Current::ProcessPendingSignals(source, gregs);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_thread_current_dump_during_panic(bool full) {
+  Thread::Current::DumpDuringPanic(full);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

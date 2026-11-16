@@ -37,9 +37,6 @@ void rust_mp_interrupt(uint8_t target, cpu_mask_t mask);
 void rust_mp_sync_exec(uint8_t target, cpu_mask_t mask, mp_sync_task_t task, void* context);
 zx_status_t rust_mp_hotplug_cpu_mask(cpu_mask_t mask);
 zx_status_t rust_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline);
-void rust_mp_mbx_reschedule_irq();
-void rust_mp_mbx_generic_irq();
-void rust_mp_mbx_interrupt_irq();
 void rust_mp_set_cpu_online(cpu_num_t cpu, bool online);
 cpu_mask_t rust_mp_get_online_mask();
 bool rust_mp_is_cpu_online(cpu_num_t cpu);
@@ -85,12 +82,6 @@ zx_status_t mp_hotplug_cpu_mask(cpu_mask_t mask) { return rust_mp_hotplug_cpu_ma
 zx_status_t mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline) {
   return rust_mp_unplug_cpu_mask(mask, deadline);
 }
-
-void mp_mbx_reschedule_irq() { rust_mp_mbx_reschedule_irq(); }
-
-void mp_mbx_generic_irq() { rust_mp_mbx_generic_irq(); }
-
-void mp_mbx_interrupt_irq() { rust_mp_mbx_interrupt_irq(); }
 
 void mp_set_cpu_online(cpu_num_t cpu, bool online) { rust_mp_set_cpu_online(cpu, online); }
 

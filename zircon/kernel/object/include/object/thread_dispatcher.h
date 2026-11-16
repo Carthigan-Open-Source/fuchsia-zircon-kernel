@@ -75,7 +75,6 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
     ThreadDispatcher* thread, Exceptionate* exceptionate, zx_excp_type_t exception_type,
     const arch_exception_context_t* arch_context);
 
-void cpp_thread_handle_single_shot_exiting(ProcessDispatcher* process, ThreadDispatcher* thread);
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 
 void rust_thread_dispatcher_exiting_current(const ThreadDispatcher* thread);

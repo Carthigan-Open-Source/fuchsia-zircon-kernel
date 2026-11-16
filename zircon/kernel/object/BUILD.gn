@@ -133,7 +133,6 @@ kernel_rust_mod("object-rs") {
     "exception.rs",
     "exception_dispatcher.rs",
     "exception_dispatcher_ffi.rs",
-    "exception_ffi.rs",
     "exceptionate.rs",
     "exceptionate_ffi.rs",
     "executor.rs",

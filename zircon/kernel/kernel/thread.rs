@@ -92,7 +92,11 @@ unsafe extern "C" {
         session_id: *mut c_void,
     );
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
-    fn cpp_thread_process_pending_signals(frame: *mut c_void);
+    fn cpp_thread_current_dump_during_panic(full: bool);
+    fn cpp_thread_process_pending_signals(
+        source: crate::arch_rs::GeneralRegsSource,
+        gregs: *mut c_void,
+    );
     fn cpp_thread_current_check_for_restricted_kick() -> bool;
     fn cpp_thread_current_signal_policy_exception(
         policy_exception_code: u32,
@@ -5623,7 +5627,8 @@ pub unsafe fn dump_current_stack() {
     unsafe { Thread::stack(current_get()) }.dump_info(debug::dprintf::CRITICAL);
 }
 
-/// Processes any pending thread signals on the current thread using the given `frame`.
+/// Processes any pending thread signals on the current thread using user register state `gregs`
+/// of kind `source` (`Thread::Current::ProcessPendingSignals`).
 ///
 /// This function may never return if the thread has a pending kill signal.
 ///
@@ -5635,11 +5640,24 @@ pub unsafe fn dump_current_stack() {
 ///
 /// # Safety
 ///
-/// Caller must ensure `frame` points to a valid architectural `iframe_t` and that interrupts are
-/// disabled.
-pub unsafe fn process_pending_signals(frame: *mut c_void) {
-    // SAFETY: Forwarded to C++ Thread::Current::ProcessPendingSignals with caller-verified frame.
-    unsafe { cpp_thread_process_pending_signals(frame) }
+/// The caller must ensure that:
+/// - The calling CPU's per-CPU state (`%gs.base` on x86-64) is initialized and
+///   `ConstructFirstThread` has completed, with the current thread in the `THREAD_RUNNING` state.
+/// - Interrupts are disabled on entry.
+/// - `gregs` is non-null, aligned, and points to a valid, initialized, writable architectural
+///   register frame matching `source` (`Iframe` for `GeneralRegsSource::Iframe`, `SyscallRegs` for
+///   `GeneralRegsSource::Syscall`) on the current thread's kernel stack with no conflicting Rust
+///   references for the duration of the call (debuggers may inspect or mutate `*gregs` via
+///   `suspended_general_regs` while stopped).
+/// - Blocking is permitted once interrupts are re-enabled, and no spinlocks, thread lock,
+///   dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction` are held.
+pub unsafe fn process_pending_signals(
+    source: crate::arch_rs::GeneralRegsSource,
+    gregs: *mut c_void,
+) {
+    // SAFETY: Discharged by this function's `# Safety` contract, forwarded 1:1 to C++
+    // `Thread::Current::ProcessPendingSignals`.
+    unsafe { cpp_thread_process_pending_signals(source, gregs) }
 }
 
 /// Byte offset of the architecture-specific state (`arch`) within [`Thread`].
@@ -5667,10 +5685,22 @@ pub unsafe fn get_arch(thread: *mut Thread) -> *mut c_void {
 /// `thread` must point to a valid, constructed `Thread` that meets the requirements of
 /// `Thread::stack`, so that its stack is not concurrently initialized or torn down.
 #[inline(always)]
-pub unsafe fn get_stack_top(thread: *mut Thread) -> usize {
+pub unsafe fn get_stack_top(thread: *const Thread) -> usize {
     // SAFETY: The caller guarantees `thread` is valid and that the requirements of
     // `Thread::stack` hold.
     unsafe { Thread::stack(thread) }.top()
+}
+
+/// Returns the base of the stack for `thread` (`Thread::stack().base()`).
+///
+/// # Safety
+///
+/// As for [`get_stack_top`].
+#[inline(always)]
+pub unsafe fn get_stack_base(thread: *const Thread) -> usize {
+    // SAFETY: The caller guarantees `thread` is valid and that the requirements of
+    // `Thread::stack` hold.
+    unsafe { Thread::stack(thread) }.base()
 }
 
 /// Returns the shadow call stack base for `thread`, or 0 if shadow call stacks are disabled.
@@ -5679,7 +5709,7 @@ pub unsafe fn get_stack_top(thread: *mut Thread) -> usize {
 ///
 /// As for [`get_stack_top`].
 #[inline(always)]
-pub unsafe fn get_shadow_call_base(thread: *mut Thread) -> usize {
+pub unsafe fn get_shadow_call_base(thread: *const Thread) -> usize {
     #[cfg(sanitize = "shadow-call-stack")]
     {
         // SAFETY: As for `get_stack_top`.
@@ -5698,7 +5728,7 @@ pub unsafe fn get_shadow_call_base(thread: *mut Thread) -> usize {
 ///
 /// As for [`get_stack_top`].
 #[inline(always)]
-pub unsafe fn get_unsafe_stack_top(thread: *mut Thread) -> usize {
+pub unsafe fn get_unsafe_stack_top(thread: *const Thread) -> usize {
     #[cfg(sanitize = "safestack")]
     {
         // SAFETY: As for `get_stack_top`.
@@ -5709,6 +5739,49 @@ pub unsafe fn get_unsafe_stack_top(thread: *mut Thread) -> usize {
         let _ = thread;
         0
     }
+}
+
+/// Returns the unsafe stack base for `thread`, or 0 if safe-stack is disabled
+/// (`Thread::stack().unsafe_base()`).
+///
+/// # Safety
+///
+/// As for [`get_stack_top`].
+#[inline(always)]
+pub unsafe fn get_unsafe_stack_base(thread: *const Thread) -> usize {
+    #[cfg(sanitize = "safestack")]
+    {
+        // SAFETY: As for `get_stack_top`.
+        unsafe { Thread::stack(thread) }.unsafe_base()
+    }
+    #[cfg(not(sanitize = "safestack"))]
+    {
+        let _ = thread;
+        0
+    }
+}
+
+/// Dumps the information of the current thread during a panic (`Thread::Current::DumpDuringPanic`),
+/// skipping thread locks.
+///
+/// If `full` is `true`, a multi-line verbose dump of thread information is performed; otherwise a
+/// single short summary line is dumped.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's per-CPU state (`%gs.base` on x86-64) is initialized and
+///   `ConstructFirstThread` has completed (`!current_get().is_null()` on x86-64).
+/// - Interrupts are disabled on the calling CPU, and this function is called during a kernel panic
+///   after peer CPUs have been halted (e.g., after `platform_panic_start()`), so no local IRQ or
+///   other CPU can concurrently mutate the current thread's fields while `DumpDuringPanic` reads
+///   them without acquiring `Thread::get_lock()`.
+#[inline]
+pub unsafe fn current_dump_during_panic(full: bool) {
+    // SAFETY: Discharged by this function's `# Safety` contract: the calling CPU has interrupts
+    // disabled and a valid, constructed current `Thread`, and peer CPUs are halted in panic
+    // context so lock-skipping reads do not race with concurrent mutations.
+    unsafe { cpp_thread_current_dump_during_panic(full) };
 }
 
 /// Returns `true` if `thread`'s user state has been saved.
@@ -6008,13 +6081,19 @@ pub fn current_get_backtrace(out_bt: &mut Backtrace) {
 ///
 /// # Safety
 ///
-/// `fp` must either lie outside the calling thread's stack bounds (such as `0`) or be a valid,
-/// aligned, initialized frame pointer on the calling thread's stack (e.g., returned by
-/// [`crate::get_frame!`]).
+/// The caller must ensure that:
+/// - On ARM64 and RISC-V, `ConstructFirstThread` has completed on the calling CPU; on x86-64,
+///   `%gs.base` is initialized and `%gs:current_thread` is either null or points to a valid,
+///   constructed `Thread` whose `KernelStack` metadata is not concurrently modified.
+/// - Whenever `fp` falls within `[stack.base(), stack.top())` on the calling thread, `fp` is a
+///   valid, aligned, initialized frame pointer on the calling thread's stack (or mapped stack
+///   memory read during crash/panic/NMI dumping with no conflicting live `&mut` borrows over
+///   `[stack.base(), stack.top())`).
 #[inline]
 pub unsafe fn current_get_backtrace_with_fp(fp: usize, out_bt: &mut Backtrace) {
     // SAFETY: `out_bt` is a valid, writable `Backtrace` on the current stack, and the caller
-    // guarantees `fp` is either out of stack bounds or a valid initialized frame pointer.
+    // guarantees per-CPU/thread initialization and that `fp` satisfies `ReadStack`'s stack
+    // initialization and non-aliasing requirements.
     unsafe { cpp_thread_current_get_backtrace_with_fp(fp, out_bt) };
 }
 

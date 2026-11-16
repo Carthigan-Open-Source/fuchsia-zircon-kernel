@@ -25,7 +25,9 @@ struct UserEntryState {
   uint64_t abi_reg = 0;
 };
 
+#ifdef __aarch64__
 void PrintFrame(const iframe_t&, FILE* = stdout);
+#endif
 
 extern "C" {
 // Fill in *|out| with the iframe_t that should be passed to arch_enter_uspace()

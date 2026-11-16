@@ -165,7 +165,7 @@ pub unsafe extern "C" fn arch_thread_initialize(
 
     // create a default stack frame on the stack
     // SAFETY: The caller guarantees `thread` is valid.
-    let mut stack_top = unsafe { crate::kernel::thread::get_stack_top(thread.cast()) };
+    let mut stack_top = unsafe { crate::kernel::thread::get_stack_top(thread.cast_const().cast()) };
 
     // Always leave space at the very top for an iframe.
     stack_top -= core::mem::size_of::<Iframe>();
@@ -188,7 +188,8 @@ pub unsafe extern "C" fn arch_thread_initialize(
 
     // shadow call stack grows up
     // SAFETY: The caller guarantees `thread` is valid.
-    frame.gp = unsafe { crate::kernel::thread::get_shadow_call_base(thread.cast()) } as u64;
+    frame.gp =
+        unsafe { crate::kernel::thread::get_shadow_call_base(thread.cast_const().cast()) } as u64;
 
     // set the thread pointer that will be restored on the first context switch
     // SAFETY: `arch` was initialized in place above; taking a field address reads nothing.

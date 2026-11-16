@@ -37,8 +37,7 @@ pub mod debugger;
 
 pub mod exception;
 pub use exception::{
-    ArchExceptionContext, arch_dump_exception_context, arch_exception_context_user_synth_code,
-    arch_exception_context_user_synth_data, arch_fill_in_exception_context,
+    ArchExceptionContext, arch_dump_exception_context, arch_fill_in_exception_context,
 };
 
 pub mod ops;

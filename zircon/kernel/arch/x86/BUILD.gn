@@ -187,7 +187,6 @@ source_set("x86") {
   sources = [
     "asm.S",
     "exceptions.S",
-    "exceptions_c.cc",
     "gdt.S",
     "mmu.cc",
     "ops.S",
@@ -199,28 +198,23 @@ source_set("x86") {
     ":syscall",
     "retpoline",
     "user-copy",
-    "//sdk/lib/fit",
     "//zircon/kernel/dev/hw_rng",
     "//zircon/kernel/dev/iommu/stub",
     "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/backtrace",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/counters",
-    "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/id_allocator",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/instrumentation",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/root_resource_filter",
     "//zircon/kernel/object",
     "//zircon/kernel/phys/handoff",
     "//zircon/kernel/platform:headers",
-    "//zircon/system/ulib/pretty",
   ]
   public_deps = [ ":headers" ]
 }
@@ -285,23 +279,13 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
     "KERNEL_ASPACE_BASE",
     "KERNEL_ASPACE_SIZE",
     "MMU_GUEST_SIZE_SHIFT",
+    "PFEX_.*",
     "USER_ASPACE_BASE",
     "USER_ASPACE_SIZE",
     "USER_RESTRICTED_ASPACE_SIZE",
     "X86_PAT_.*",
   ]
   notice_year = 2026
-}
-
-kernel_bindgen_crate("x86-crashlog-bindings") {
-  headers = [ "include/arch/crashlog_regs.h" ]
-  cpp = true
-  non_rust_deps = [ ":headers" ]
-  notice_year = 2026
-  raw_lines = [ "#![no_std]" ]
-  type_allowlist = [ "crashlog_regs_t" ]
-  opaque_types = [ "iframe_t" ]
-  explicit_padding = false
 }
 
 kernel_bindgen_crate("x86-idle-states-bindings") {
@@ -395,6 +379,7 @@ kernel_bindgen_crate("x86-registers-bindings") {
   visibility = [ ":*" ]
   headers = [
     "include/arch/arch_thread.h",
+    "include/arch/x86.h",
     "include/arch/x86/registers.h",
     "//zircon/system/public/zircon/syscalls/debug.h",
   ]
@@ -408,11 +393,10 @@ kernel_bindgen_crate("x86-registers-bindings") {
     "pub use arch_types_bindings::GeneralRegsSource;",
   ]
   deps = [ "//zircon/kernel/arch:arch-types-bindings" ]
-  rustified_enum = [ "x86_extended_register_feature" ]
   type_allowlist = [
+    "arch_exception_context",
     "arch_thread",
     "x86_debug_state",
-    "x86_extended_register_feature",
     "x86_xsave_legacy_area",
     "x86_xsave_area",
     "zx_thread_state_debug_regs_t",
@@ -420,6 +404,7 @@ kernel_bindgen_crate("x86-registers-bindings") {
     "zx_thread_state_vector_regs_t",
   ]
   type_blocklist = [ "GeneralRegsSource" ]
+  explicit_padding = false
   std_derives = [
     "default",
     "eq",
@@ -464,6 +449,8 @@ kernel_rust_mod("arch-x86-rs") {
     "src/debugger_ffi.rs",
     "src/descriptor.rs",
     "src/descriptor_ffi.rs",
+    "src/exceptions.rs",
+    "src/exceptions_ffi.rs",
     "src/fake_msr_access.rs",
     "src/feature.rs",
     "src/feature_ffi.rs",
@@ -508,7 +495,6 @@ kernel_rust_mod("arch-x86-rs") {
   deps = [
     ":arch-x86-aspace-bindings",
     ":arch-x86-vm-bindings",
-    ":x86-crashlog-bindings",
     ":x86-feature-bindings",
     ":x86-idle-states-bindings",
     ":x86-registers-bindings",
@@ -537,6 +523,7 @@ kernel_rust_mod("arch-x86-rs") {
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/bitmap/rust:bitmap",
     "//zircon/system/ulib/fbl/rust:fbl",
+    "//zircon/system/ulib/pretty/rust:pretty",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }

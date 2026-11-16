@@ -1181,29 +1181,6 @@ pub extern "C" fn rust_mp_unplug_cpu_mask(
 
 /// # Safety
 ///
-/// The caller must uphold the safety preconditions of [`mbx_reschedule_irq`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_mbx_reschedule_irq() {
-    // SAFETY: Caller upholds the safety requirements of `mbx_reschedule_irq`.
-    unsafe { mbx_reschedule_irq() };
-}
-
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`mbx_generic_irq`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_mbx_generic_irq() {
-    // SAFETY: Caller upholds the safety requirements of `mbx_generic_irq`.
-    unsafe { mbx_generic_irq() };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_mbx_interrupt_irq() {
-    mbx_interrupt_irq();
-}
-
-/// # Safety
-///
 /// The caller must uphold the safety preconditions of [`set_cpu_online`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_mp_set_cpu_online(cpu: cpu_num_t, online: bool) {

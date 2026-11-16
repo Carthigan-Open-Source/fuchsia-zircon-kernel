@@ -30,7 +30,6 @@ mod event_pair_dispatcher_ffi;
 mod exception;
 mod exception_dispatcher;
 mod exception_dispatcher_ffi;
-mod exception_ffi;
 mod exceptionate;
 #[allow(improper_ctypes)]
 mod exceptionate_ffi;

@@ -56,13 +56,6 @@ inline zx_status_t mp_unplug_cpu(cpu_num_t cpu) {
   return mp_unplug_cpu_mask(cpu_num_to_mask(cpu), ZX_TIME_INFINITE);
 }
 
-// called from arch code during reschedule irq
-void mp_mbx_reschedule_irq();
-// called from arch code during generic task irq
-void mp_mbx_generic_irq();
-// called from arch code during interrupt irq
-void mp_mbx_interrupt_irq();
-
 // tracks if a cpu is online and initialized
 //
 // |cpu| must be a valid CPU number.

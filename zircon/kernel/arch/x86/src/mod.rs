@@ -18,6 +18,8 @@ pub mod debugger;
 mod debugger_ffi;
 mod descriptor;
 mod descriptor_ffi;
+pub mod exceptions;
+mod exceptions_ffi;
 pub mod fake_msr_access;
 pub mod feature;
 mod feature_ffi;

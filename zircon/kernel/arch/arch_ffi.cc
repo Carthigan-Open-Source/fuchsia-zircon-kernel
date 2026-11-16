@@ -10,7 +10,6 @@
 #include <zircon/types.h>
 
 #include <arch/arch_ops.h>
-#include <arch/exception.h>
 #include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <kernel/ffi.h>
@@ -49,11 +48,6 @@ bool cpp_with_frame_pointers();
 void cpp_arch_set_blocking_disallowed(bool value);
 __attribute__((returns_nonnull, assume_aligned(alignof(percpu)))) void* cpp_arch_get_curr_percpu();
 
-#ifndef __riscv
-uint32_t cpp_arch_exception_context_user_synth_code(const arch_exception_context_t* context);
-uint32_t cpp_arch_exception_context_user_synth_data(const arch_exception_context_t* context);
-#endif
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_arch_yield() { arch::Yield(); }
 FFI_ALWAYS_INLINE bool cpp_arch_blocking_disallowed() { return arch_blocking_disallowed(); }
@@ -88,15 +82,5 @@ FFI_ALWAYS_INLINE uint32_t cpp_arch_cpu_features() { return arch_cpu_features();
 FFI_ALWAYS_INLINE uint32_t cpp_arch_cpu_sve_features() { return arch_cpu_sve_features(); }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_dcache_line_size() { return arch_dcache_line_size(); }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_icache_line_size() { return arch_icache_line_size(); }
-#ifndef __riscv
-FFI_ALWAYS_INLINE uint32_t
-cpp_arch_exception_context_user_synth_code(const arch_exception_context_t* context) {
-  return context->user_synth_code;
-}
-FFI_ALWAYS_INLINE uint32_t
-cpp_arch_exception_context_user_synth_data(const arch_exception_context_t* context) {
-  return context->user_synth_data;
-}
-#endif
 
 }  // extern "C"

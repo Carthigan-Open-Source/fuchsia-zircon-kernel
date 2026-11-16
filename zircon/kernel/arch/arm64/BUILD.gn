@@ -131,7 +131,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/code-patching",
       "//zircon/kernel/lib/console",
       "//zircon/kernel/lib/counters",
-      "//zircon/kernel/lib/crashlog",
       "//zircon/kernel/lib/heap",
       "//zircon/kernel/lib/init",
       "//zircon/kernel/lib/instrumentation",
@@ -237,17 +236,6 @@ if (toolchain_environment == "kernel.phys" ||
     notice_year = 2026
   }
 
-  kernel_bindgen_crate("arm64-crashlog-bindings") {
-    headers = [ "include/arch/crashlog_regs.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    notice_year = 2026
-    raw_lines = [ "#![no_std]" ]
-    type_allowlist = [ "crashlog_regs_t" ]
-    opaque_types = [ "iframe_t" ]
-    explicit_padding = false
-  }
-
   kernel_bindgen_crate("arm64-feature-bindings") {
     headers = [ "include/arch/arm64/feature.h" ]
     cpp = true
@@ -286,6 +274,7 @@ if (toolchain_environment == "kernel.phys" ||
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
     explicit_padding = false
+    std_derives = [ "default" ]
 
     # arch_exception_context and ARM64_EXCEPTION_FLAG_LOWER_EL come from
     # arch/arm64.h, which mp.h includes.
@@ -404,7 +393,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [
       ":arch-arm64-aspace-bindings",
       ":arch-arm64-vm-bindings",
-      ":arm64-crashlog-bindings",
       ":arm64-feature-bindings",
       ":arm64-mp-bindings",
       ":arm64-restricted-bindings",

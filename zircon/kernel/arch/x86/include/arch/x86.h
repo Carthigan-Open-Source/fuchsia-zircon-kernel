@@ -22,7 +22,6 @@
 #include <kernel/cpu.h>
 
 struct iframe_t;
-struct syscall_regs_t;
 
 // Currently, we assume at compile time that we are operating in a mode where we
 // have 48 active virtual address bits.  If/when this changes, we need to come
@@ -41,13 +40,6 @@ static constexpr uint8_t kX86VAddrBits = 48;
 // an address might be a user-mode address ((addr & Mask) == 0), or might be a
 // kernel address ((addr & Mask) == Mask).
 static constexpr uint64_t kX86CanonicalAddressMask = ~((uint64_t{1} << (kX86VAddrBits - 1)) - 1);
-
-#define X86_8BYTE_MASK 0xFFFFFFFF
-
-// Called by assembly.
-extern "C" void x86_exception_handler(struct iframe_t* frame);
-extern "C" void x86_nmi_handler(struct iframe_t* frame);
-extern "C" void platform_irq(struct iframe_t* frame);
 
 struct arch_exception_context {
   struct iframe_t* frame;
@@ -68,6 +60,9 @@ struct arch_exception_context {
   bool is_page_fault;
 };
 
+static_assert(sizeof(arch_exception_context) == 32);
+static_assert(alignof(arch_exception_context) == 8);
+
 // Implemented in or called from assembly.
 extern "C" {
 
@@ -78,8 +73,6 @@ void x86_uspace_entry(const struct iframe_t* iframe) __NO_RETURN;
 #endif
 
 void x86_syscall();
-
-void x86_syscall_process_pending_signals(struct syscall_regs_t* gregs);
 
 }  // extern C
 
@@ -168,14 +161,6 @@ static inline void cpuid(uint32_t sel, uint32_t* a, uint32_t* b, uint32_t* c, ui
 static inline void cpuid_c(uint32_t sel, uint32_t sel_c, uint32_t* a, uint32_t* b, uint32_t* c,
                            uint32_t* d) {
   __cpuid_count(sel, sel_c, *a, *b, *c, *d);
-}
-
-static inline ulong x86_get_cr2() {
-  ulong rv;
-
-  __asm__ __volatile__("mov %%cr2, %0" : "=r"(rv));
-
-  return rv;
 }
 
 static inline ulong x86_get_cr3() {

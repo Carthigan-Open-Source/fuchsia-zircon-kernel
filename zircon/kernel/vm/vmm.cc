@@ -97,7 +97,9 @@ class FlagsString {
   char string_[5];
 };
 
-zx_status_t vmm_page_fault_handler(vaddr_t addr, uint flags) {
+// Enforce stack-frame isolation here so full-LTO never inlines `vmm_page_fault_handler`'s stack
+// frame into top-level `exception_handler`, whose stack frame remains live across nested IRQs.
+__NO_INLINE zx_status_t vmm_page_fault_handler(vaddr_t addr, uint flags) {
   // hardware fault, mark it as such
   flags |= VMM_PF_FLAG_HW_FAULT;
 
@@ -147,6 +149,11 @@ void vmm_set_active_aspace(VmAspace* aspace) {
 }
 
 extern "C" {
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_vmm_page_fault_handler(vaddr_t addr, uint32_t pf_flags) {
+  return vmm_page_fault_handler(addr, pf_flags);
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_vmm_set_active_aspace(VmAspace* aspace) {

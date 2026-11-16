@@ -21,6 +21,7 @@ unsafe extern "C" {
         timeout: zx_duration_mono_t,
         context: *mut CpuContext,
     ) -> zx_status_t;
+    fn cpp_global_cpu_context_exchange_handle_request(fp: usize, frame: *const Iframe);
 }
 
 /// `CpuContext` contains the execution state of a CPU (`<lib/backtrace/cpu_context_exchange.h>`).
@@ -60,6 +61,29 @@ impl GlobalCpuContextExchange {
             cpp_global_cpu_context_exchange_request_context(target_cpu, timeout, &mut context)
         })?;
         Ok(context)
+    }
+
+    /// Synchronously replies to a pending cross-CPU context request from interrupt/NMI context
+    /// (`CpuContextExchange::HandleRequest`).
+    ///
+    /// This method is a no-op if there is no active request targeting the calling CPU, and is safe
+    /// for use in interrupt/NMI context without acquiring spinlocks.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - CPL is 0, interrupts are disabled on the calling CPU, and `%gs.base` points to the
+    ///   calling CPU's `x86_percpu`.
+    /// - `%gs:current_thread` is either null or points to a valid, constructed `Thread` whose
+    ///   `KernelStack` metadata is not concurrently modified; whenever `fp` falls within
+    ///   `[stack.base(), stack.top())`, `fp` is a valid, initialized frame pointer on the thread's
+    ///   stack with no conflicting live `&mut` stack borrows.
+    #[inline]
+    pub unsafe fn handle_request(&self, fp: usize, frame: &Iframe) {
+        // SAFETY: Discharged by this method's `# Safety` contract: interrupts are disabled with
+        // `%gs.base` initialized, `fp` satisfies `GetBacktrace`'s stack preconditions, and `frame`
+        // references a valid, initialized `Iframe`.
+        unsafe { cpp_global_cpu_context_exchange_handle_request(fp, frame) };
     }
 }
 

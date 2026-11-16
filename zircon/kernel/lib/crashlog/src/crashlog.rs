@@ -12,6 +12,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::fmt::{self, Write as _};
 use core::slice;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::ksync_kernel::declare_singleton_mutex;
 use affine::Round;
@@ -75,23 +76,18 @@ pub(crate) const DLOG_DUMP_END: &[u8] = b"--- END DLOG DUMP ---";
 /// false. Lets `mapped_crashlog` distinguish a disabled dump from a real debuglog dump.
 pub(crate) const DLOG_DUMP_DISABLED: &[u8] = b"DLOG -> Crashlog disabled";
 
-/// The C++ `crashlog_t`.
-#[repr(C)]
+/// Crashlog state holding architecture-specific exception registers.
 struct Crashlog {
     regs: CrashlogRegs,
 }
 
-/// Holder for the global [`Crashlog`], which C++ exception handlers write directly through the
-/// `g_crashlog` symbol.
-///
-/// This cannot be a `LazyInit`: the C++ code accesses the object by symbol name with no
-/// initialization step, so it must be statically zero-initialized.
+/// Holder for the global [`Crashlog`], synchronized by [`CRASHLOG_STATE`].
 #[repr(transparent)]
 struct CrashlogCell(UnsafeCell<Crashlog>);
 
-// SAFETY: `CrashlogCell` only exposes its contents through the raw pointer returned by
-// `regs_ptr()`, so sharing it is sound by itself; code that dereferences that pointer must not
-// race with the C++ exception-path writes.
+// SAFETY: `CrashlogCell` only exposes its contents through the raw pointers returned by
+// `regs_ptr()` and `regs_mut_ptr()`, synchronized via `CRASHLOG_STATE` (`set_crashlog_regs` and
+// `is_crashlog_ready`).
 unsafe impl Sync for CrashlogCell {}
 
 impl CrashlogCell {
@@ -101,15 +97,66 @@ impl CrashlogCell {
         // address without creating a reference.
         unsafe { &raw const (*self.0.get()).regs }
     }
+
+    /// Returns a mutable pointer to the global crashlog's registers.
+    fn regs_mut_ptr(&self) -> *mut CrashlogRegs {
+        // SAFETY: `self.0.get()` is a valid pointer to the `Crashlog`; this only computes a field
+        // address without creating a reference.
+        unsafe { &raw mut (*self.0.get()).regs }
+    }
 }
 
-/// The global crashlog, exported to C++ as `g_crashlog`.
-#[unsafe(export_name = "g_crashlog")]
-static G_CRASHLOG: CrashlogCell = CrashlogCell(UnsafeCell::new(Crashlog {
-    // SAFETY: `CrashlogRegs` holds only integers and raw pointers, for which all-zero bytes are
-    // valid.
-    regs: unsafe { core::mem::zeroed() },
-}));
+const CRASHLOG_STATE_EMPTY: u8 = 0;
+const CRASHLOG_STATE_WRITING: u8 = 1;
+const CRASHLOG_STATE_READY: u8 = 2;
+
+/// One-shot synchronization state (`EMPTY -> WRITING -> READY`) for [`G_CRASHLOG`].
+///
+/// Multiple CPUs may enter fatal exception or watchdog paths concurrently before secondary CPUs are
+/// halted (or a nested fault may occur while dumping the initial fault), so atomic synchronization
+/// ensures only the first crashing CPU writes [`G_CRASHLOG`] and readers (`crashlog_to_string`)
+/// observe fully initialized register state without data races.
+static CRASHLOG_STATE: AtomicU8 = AtomicU8::new(CRASHLOG_STATE_EMPTY);
+
+/// Writes `regs` to the global crashlog and marks it ready.
+///
+/// # Safety
+///
+/// The caller must ensure that `regs.iframe` is either null or points to a valid, aligned,
+/// initialized `Iframe` that remains live and unmutated for the remainder of the kernel's
+/// execution (since `CRASHLOG_STATE_READY` is permanent and [`crashlog_to_string`] may read it at
+/// any subsequent point during panic/reboot handling).
+#[inline]
+pub unsafe fn set_crashlog_regs(regs: CrashlogRegs) {
+    // We use Relaxed for the EMPTY -> WRITING claim transition because CRASHLOG_STATE never resets
+    // to EMPTY, and publication of G_CRASHLOG is ordered by the subsequent Release store of
+    // CRASHLOG_STATE_READY, paired with is_crashlog_ready()'s Acquire load.
+    if CRASHLOG_STATE
+        .compare_exchange(
+            CRASHLOG_STATE_EMPTY,
+            CRASHLOG_STATE_WRITING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        // SAFETY: `CRASHLOG_STATE` transitions `EMPTY -> WRITING` at most once across the lifetime
+        // of the kernel, giving this invocation exclusive write access to `G_CRASHLOG.regs`, while
+        // `is_crashlog_ready()` returns `false` until the `Release` store of `READY` below.
+        unsafe { G_CRASHLOG.regs_mut_ptr().write(regs) };
+        // Release synchronizes with Acquire in is_crashlog_ready to ensure writes to G_CRASHLOG are
+        // visible.
+        CRASHLOG_STATE.store(CRASHLOG_STATE_READY, Ordering::Release);
+    }
+}
+
+fn is_crashlog_ready() -> bool {
+    CRASHLOG_STATE.load(Ordering::Acquire) == CRASHLOG_STATE_READY
+}
+
+/// The global crashlog.
+static G_CRASHLOG: CrashlogCell =
+    CrashlogCell(UnsafeCell::new(Crashlog { regs: CrashlogRegs::empty() }));
 
 /// Holder for [`STDOUT_PANIC_BUFFER`], which hands out raw mutable [`FILE`] pointers for
 /// `fprintf` without forming Rust references to the `FILE`.
@@ -326,11 +373,14 @@ pub(crate) fn crashlog_to_string(target: &mut [u8], reason: u32) -> usize {
         // Note: it is the architecture specific implementation which is responsible
         // for determining if the crashlog registers are valid, and what (if
         // anything) to print.
-        // SAFETY: `regs_ptr()` is valid and aligned for reads of an initialized `CrashlogRegs`.
-        // Copying them out keeps a nested fault while rendering, which rewrites the global
-        // registers, from writing under a live reference.
-        let regs = unsafe { G_CRASHLOG.regs_ptr().read() };
-        // SAFETY: `regs.iframe` is null or points to the `iframe_t` of the crashing CPU, on the
+        let regs = if is_crashlog_ready() {
+            // SAFETY: `is_crashlog_ready`'s Acquire load synchronizes with the Release store in
+            // `set_crashlog_regs`, ensuring `regs_ptr()` points to initialized, immutable data.
+            unsafe { G_CRASHLOG.regs_ptr().read() }
+        } else {
+            CrashlogRegs::empty()
+        };
+        // SAFETY: `regs.iframe` is null or points to the `Iframe` of the crashing CPU, on the
         // stack of an exception handler that does not return, so it stays live and unwritten.
         unsafe { render_crashlog_registers(&mut outfile, &regs) };
 

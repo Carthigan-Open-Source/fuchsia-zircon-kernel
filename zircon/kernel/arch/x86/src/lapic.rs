@@ -471,8 +471,16 @@ pub extern "C" fn apic_send_mask_ipi(vector: u8, mask: u32, dm: ApicInterruptDel
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_issue_eoi() {
+/// Issues an End-Of-Interrupt (EOI) to the local APIC.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - CPL is 0, interrupts are disabled on the calling CPU in an active local APIC interrupt
+///   service context, and `%gs.base` points to the calling CPU's `x86_percpu`.
+/// - Local APIC initialization (`apic_vm_init` and `apic_local_init`) has completed on the calling
+///   CPU.
+pub unsafe fn apic_issue_eoi() {
     if pv::PvEoi::get().eoi() {
         return;
     }
@@ -581,9 +589,17 @@ pub extern "C" fn apic_timer_set_tsc_deadline(deadline: u64) {
     unsafe { write_msr(X86_MSR_IA32_TSC_DEADLINE, deadline) };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_interrupt_handler() {
-    // SAFETY: Calling C FFI to handle APIC timer tick.
+/// Handles a local APIC timer interrupt tick.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - CPL is 0, interrupts are disabled in the APIC timer interrupt handler, and `%gs.base` and
+///   `PerCpu` are initialized on the calling CPU.
+/// - `TimerLock` is not currently held on the calling CPU.
+pub(super) unsafe fn apic_timer_interrupt_handler() {
+    // SAFETY: Discharged by this function's `# Safety` contract: called from the APIC timer
+    // interrupt handler with interrupts disabled, `PerCpu` initialized, and `TimerLock` not held.
     unsafe { platform_handle_apic_timer_tick() };
 }
 
@@ -593,8 +609,13 @@ fn apic_error_init() {
     lapic_reg_write(LAPIC_REG_ERROR_STATUS, 0);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_error_interrupt_handler() {
+/// Handles a local APIC error interrupt.
+///
+/// # Safety
+///
+/// The caller must ensure that CPL is 0, interrupts are disabled on the calling CPU, and local APIC
+/// initialization (`apic_vm_init` and `apic_local_init`) has completed.
+pub(super) unsafe fn apic_error_interrupt_handler() {
     debug_assert!(crate::arch_rs::ints_disabled());
 
     // This write doesn't effect the subsequent read, but is required prior to

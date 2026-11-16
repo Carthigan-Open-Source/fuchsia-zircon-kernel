@@ -16,7 +16,7 @@ use super::thread_dispatcher_ffi::{
     cpp_thread_dispatcher_lock_release, cpp_thread_dispatcher_release_core_thread_observation,
     cpp_thread_dispatcher_reset_core_thread, cpp_thread_dispatcher_set_core_thread,
     cpp_thread_dispatcher_set_is_initial_thread, cpp_thread_dispatcher_set_user_entry,
-    cpp_thread_handle_single_shot_exiting, cpp_thread_start_routine_entry,
+    cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
@@ -1409,12 +1409,15 @@ impl ThreadDispatcher {
         //
         // Thread exit exceptions don't currently provide an iframe.
         if self.process().debug_exceptionate().has_valid_channel() {
-            // SAFETY: `self` and `self.process()` are valid references, making the underlying
-            // pointers valid.
+            let context = ArchExceptionContext::default();
+            // SAFETY: Per the caller, `self` is the currently exiting user thread in a valid state
+            // to block with no dispatcher lock, thread lock, spinlock, or active
+            // `ChainLockTransaction` held, and `context` has a null `frame` pointer.
             unsafe {
-                cpp_thread_handle_single_shot_exiting(
-                    self.process().as_ffi_mut(),
-                    self as *const _ as *mut ThreadDispatcher,
+                self.handle_single_shot_exception(
+                    self.process().debug_exceptionate(),
+                    zx_types::ZX_EXCP_THREAD_EXITING,
+                    &context,
                 );
             }
         }
@@ -1673,15 +1676,14 @@ impl ThreadDispatcher {
     /// * `self` must be the currently executing user thread (`self.is_current()`).
     /// * `self`'s dispatcher lock (`state().lock`) must not be held (`TA_EXCL(get_lock())`), nor
     ///   any thread lock, spinlock, or active `ChainLockTransaction`.
-    /// * `arch_context` must point to a valid, initialized `arch_exception_context_t` for the
-    ///   current thread that outlives this call, and if `(*arch_context).frame` is non-null, it
-    ///   must point to a valid, initialized, writable `iframe_t` for the duration of the call
+    /// * `arch_context` must describe the current thread, and if `arch_context.frame` is non-null,
+    ///   it must point to a valid, initialized, writable `Iframe` for the duration of the call
     ///   without conflicting Rust references.
     pub unsafe fn handle_single_shot_exception(
         &self,
         exceptionate: &Exceptionate,
         exception_type: zx_excp_type_t,
-        arch_context: *const ArchExceptionContext,
+        arch_context: &ArchExceptionContext,
     ) -> bool {
         self.state().canary.assert();
         ltrace_entry_obj!(self);
@@ -1695,7 +1697,7 @@ impl ThreadDispatcher {
             return false;
         }
 
-        // SAFETY: Caller guarantees `arch_context` points to a valid `arch_exception_context_t`.
+        // SAFETY: Caller guarantees any non-null `arch_context.frame` points to a valid `Iframe`.
         let report =
             unsafe { ExceptionDispatcher::build_arch_report(exception_type, arch_context) };
 
@@ -1706,7 +1708,7 @@ impl ThreadDispatcher {
                 RefPtr::from_ref(self),
                 exception_type,
                 &report,
-                arch_context,
+                core::ptr::from_ref(arch_context),
             )
         }) else {
             core::hint::cold_path();
@@ -1723,10 +1725,10 @@ impl ThreadDispatcher {
         // current thread to make its user register state available to debuggers and exception
         // handlers while the thread is "in exception".
         // SAFETY: Caller guarantees `self` is the current user thread, `arch_context` (and any
-        // non-null `(*arch_context).frame`) is valid without conflicting references, and no
+        // non-null `arch_context.frame`) is valid without conflicting references, and no
         // dispatcher lock, thread lock, spinlock, or active `ChainLockTransaction` is held.
         unsafe {
-            with_exception_context(arch_context, || {
+            with_exception_context(core::ptr::from_ref(arch_context), || {
                 let _cleanup = zr::defer(|| exception.clear());
                 let (_result, sent) = self.handle_exception(exceptionate, &exception);
                 sent
@@ -1963,23 +1965,6 @@ mod tests {
     use zerocopy::FromZeros;
     use zx_status::Status;
     use zx_types::zx_info_task_runtime_t;
-
-    /// Sized, aligned stack storage matching C++ `arch_exception_context_t` for tests.
-    ///
-    /// Rust's [`ArchExceptionContext`] is a zero-sized facade on `x86_64` and `aarch64`, whereas
-    /// C++ `ExceptionDispatcher` dereferences a full 32-byte, 8-byte-aligned
-    /// `arch_exception_context_t`.
-    // LINT.IfChange(arch_exception_context)
-    #[repr(C, align(8))]
-    struct DummyArchExceptionContext([u64; 4]);
-    // LINT.ThenChange(//zircon/kernel/object/thread_dispatcher_ffi.cc:arch_exception_context)
-
-    #[cfg(target_arch = "riscv64")]
-    zr::static_assert_size_and_align!(
-        DummyArchExceptionContext,
-        core::mem::size_of::<ArchExceptionContext>(),
-        core::mem::align_of::<ArchExceptionContext>(),
-    );
 
     /// Tests creating and destroying a thread without initializing it.
     #[test]
@@ -2416,16 +2401,15 @@ mod tests {
             },
             context: zx_types::zx_exception_context_t::new_zeroed(),
         };
-        let dummy_arch_context = DummyArchExceptionContext([0; 4]);
-        // SAFETY: `report` and `dummy_arch_context` match the size and alignment of C++
-        // `arch_exception_context_t` and remain valid on this stack frame until `exception.clear()`
-        // is called below.
+        let arch_context = ArchExceptionContext::default();
+        // SAFETY: `report` and `arch_context` remain valid on this stack frame until
+        // `exception.clear()` is called below.
         let exception = unsafe {
             ExceptionDispatcher::create(
                 thread.clone(),
                 zx_types::ZX_EXCP_GENERAL,
                 &raw const report,
-                (&raw const dummy_arch_context).cast::<ArchExceptionContext>(),
+                &raw const arch_context,
             )
         }
         .expect("exception created");
@@ -2574,16 +2558,15 @@ mod tests {
             },
             context: zx_types::zx_exception_context_t::new_zeroed(),
         };
-        let dummy_arch_context = DummyArchExceptionContext([0; 4]);
-        // SAFETY: `report` and `dummy_arch_context` match the size and alignment of C++
-        // `arch_exception_context_t` and remain valid on this stack frame until `exception.clear()`
-        // is called below.
+        let arch_context = ArchExceptionContext::default();
+        // SAFETY: `report` and `arch_context` remain valid on this stack frame until
+        // `exception.clear()` is called below.
         let exception = unsafe {
             ExceptionDispatcher::create(
                 thread.clone(),
                 zx_types::ZX_EXCP_GENERAL,
                 &raw const report,
-                (&raw const dummy_arch_context).cast::<ArchExceptionContext>(),
+                &raw const arch_context,
             )
         }
         .expect("exception created");

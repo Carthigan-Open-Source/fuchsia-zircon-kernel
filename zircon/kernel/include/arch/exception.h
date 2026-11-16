@@ -7,20 +7,14 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_ARCH_EXCEPTION_H_
 #define ZIRCON_KERNEL_INCLUDE_ARCH_EXCEPTION_H_
 
-#include <sys/types.h>
+#include <stdint.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
 struct Thread;
 typedef struct arch_exception_context arch_exception_context_t;
-typedef struct zx_exception_report zx_exception_report_t;
 
 extern "C" {
-// Called by arch code when it cannot handle an exception.
-// |context| is architecture-specific, and can be dumped to the console
-// using arch_dump_exception_context(). Implemented by non-arch code.
-zx_status_t dispatch_user_exception(uint exception_type, const arch_exception_context_t* context);
-
 // Dispatches an exception that was raised by a syscall using
 // thread_signal_policy_exception() (see <kernel/thread.h>), causing
 // dispatch_user_exception() to be called with the current context. Implemented
@@ -28,20 +22,6 @@ zx_status_t dispatch_user_exception(uint exception_type, const arch_exception_co
 // which is stored into the zx_exception_report_t.
 zx_status_t arch_dispatch_user_policy_exception(uint32_t policy_exception_code,
                                                 uint32_t policy_exception_data);
-
-// Dumps architecture-specific state to the console. |context| typically comes
-// from a call to dispatch_user_exception(). Implemented by arch code.
-// The context is always describing an exception on the current thread.
-void arch_dump_exception_context(const arch_exception_context_t* context);
-
-// Helper to dump fields in |context| that are not architecture-specific. Called from
-// arch_dump_exception_context().
-void dump_common_exception_context(const arch_exception_context_t* context);
-
-// Sets |report| using architecture-specific information from |context|.
-// Implemented by arch code.
-void arch_fill_in_exception_context(const arch_exception_context_t* context,
-                                    zx_exception_report_t* report);
 
 // Record registers in |context| as being available to |zx_thread_read_state(),
 // zx_thread_write_state()|.

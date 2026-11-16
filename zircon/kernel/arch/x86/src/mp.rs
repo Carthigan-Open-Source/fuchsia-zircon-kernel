@@ -37,10 +37,10 @@ use super::mp_ffi::x86_enable_ints_and_hlt;
 
 use super::mwait_monitor::{MwaitMonitor, MwaitMonitorArray};
 use super::registers::{
-    self, X86_CR4_FSGSBASE, X86_CR4_UMIP, X86_EFER_SCE, X86_FLAGS_AC, X86_FLAGS_IOPL_MASK,
-    X86_FLAGS_NT, X86_FLAGS_STATUS_MASK, X86_MSR_IA32_EFER, X86_MSR_IA32_FMASK,
-    X86_MSR_IA32_GS_BASE, X86_MSR_IA32_KERNEL_GS_BASE, X86_MSR_IA32_LSTAR, X86_MSR_IA32_STAR,
-    X86_MSR_IA32_SYSENTER_CS, X86_MSR_IA32_TSC_AUX, x86_extended_register_feature,
+    self, ExtendedRegisterFeature, X86_CR4_FSGSBASE, X86_CR4_UMIP, X86_EFER_SCE, X86_FLAGS_AC,
+    X86_FLAGS_IOPL_MASK, X86_FLAGS_NT, X86_FLAGS_STATUS_MASK, X86_MSR_IA32_EFER,
+    X86_MSR_IA32_FMASK, X86_MSR_IA32_GS_BASE, X86_MSR_IA32_KERNEL_GS_BASE, X86_MSR_IA32_LSTAR,
+    X86_MSR_IA32_STAR, X86_MSR_IA32_SYSENTER_CS, X86_MSR_IA32_TSC_AUX,
 };
 use super::x86::{
     read_msr, wbinvd, write_msr, x86_cli, x86_enable_ints_and_mwait, x86_get_cr4, x86_hlt,
@@ -575,12 +575,8 @@ pub unsafe fn init_percpu(cpu_num: cpu_num_t) {
         feature::early_init_percpu();
 
         registers::extended_register_init();
-        registers::extended_register_enable_feature(
-            x86_extended_register_feature::X86_EXTENDED_REGISTER_SSE,
-        );
-        registers::extended_register_enable_feature(
-            x86_extended_register_feature::X86_EXTENDED_REGISTER_AVX,
-        );
+        registers::extended_register_enable_feature(ExtendedRegisterFeature::Sse);
+        registers::extended_register_enable_feature(ExtendedRegisterFeature::Avx);
 
         descriptor::gdt_load(descriptor::gdt_get());
 
@@ -1033,13 +1029,14 @@ pub fn mp_send_ipi(target: MpIpiTarget, mask: cpu_mask_t, ipi: MpIpi) {
     }
 }
 
-/// Halts the current CPU upon receiving an `X86_INT_IPI_HALT` IPI (`x86_ipi_halt_handler`).
+/// Halts the current CPU upon receiving an `X86_INT_IPI_HALT` IPI.
 ///
 /// # Safety
 ///
 /// The caller must ensure that CPL is 0.
-#[inline(always)]
-pub unsafe fn ipi_halt_handler() -> ! {
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn ipi_halt_handler() -> ! {
     kprintln!("halting cpu {}", crate::arch_rs::curr_cpu_num());
 
     crate::platform_pc::power::platform_halt_cpu();
@@ -1205,6 +1202,9 @@ pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut c_void) {
                 || (*arch_percpu).high_level_percpu == percpu
         );
         let _ = percpu.expose_provenance();
+        // Ensure prior `PerCpu` initialization is not reordered past publishing `high_level_percpu`
+        // with respect to same-CPU NMI handlers under full LTO.
+        core::sync::atomic::compiler_fence(Ordering::Release);
         (*arch_percpu).high_level_percpu = percpu;
     }
 }

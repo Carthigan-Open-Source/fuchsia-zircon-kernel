@@ -7,14 +7,16 @@
 import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-static_library("backtrace") {
+group("backtrace") {
   public_deps = [ ":headers" ]
+  deps = [ ":backtrace-rs" ]
+}
 
-  complete_static_lib = true
-
+source_set("ffi") {
+  visibility = [ ":*" ]
   sources = [ "backtrace_ffi.cc" ]
   deps = [
-    ":backtrace-rs",
+    ":headers",
     "//zircon/kernel/lib/object-constants:headers",
   ]
 }
@@ -26,6 +28,7 @@ kernel_rust_mod("backtrace-rs") {
     "src/tests.rs",
   ]
   deps = [
+    ":ffi",
     "//src/lib/zr",
 
     # Provides crate `libc`, for libc::stdio::{FILE, fprintf, stdout}.

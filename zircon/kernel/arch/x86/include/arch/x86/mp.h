@@ -182,9 +182,6 @@ inline cpu_num_t arch_curr_cpu_num() { return READ_PERCPU_FIELD(cpu_num); }
 extern "C" uint8_t x86_num_cpus;
 inline uint arch_max_num_cpus() { return x86_num_cpus; }
 
-// TODO(https://fxbug.dev/540178114): Remove once exceptions_c.cc is ported to Rust.
-extern "C" [[noreturn]] void x86_ipi_halt_handler();
-
 inline void arch_set_restricted_flag(bool restricted) {
   WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
 }

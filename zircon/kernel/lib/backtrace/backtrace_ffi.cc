@@ -13,6 +13,7 @@
 #if defined(__x86_64__)
 #include <lib/backtrace/global_cpu_context_exchange.h>
 
+#include <arch/regs.h>
 #include <kernel/ffi.h>
 #endif
 
@@ -45,6 +46,12 @@ extern "C" {
 FFI_ALWAYS_INLINE zx_status_t cpp_global_cpu_context_exchange_request_context(
     cpu_num_t target_cpu, zx_duration_mono_t timeout, CpuContext* context) {
   return g_cpu_context_exchange.RequestContext(target_cpu, timeout, *context);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_global_cpu_context_exchange_handle_request(uintptr_t fp,
+                                                                      const iframe_t* frame) {
+  g_cpu_context_exchange.HandleRequest(fp, *frame);
 }
 
 }  // extern "C"

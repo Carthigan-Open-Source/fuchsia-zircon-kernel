@@ -100,17 +100,6 @@ unsafe extern "C" {
     /// `thread` must point to a valid `ThreadDispatcher`.
     pub(crate) fn cpp_thread_start_routine_entry(thread: *mut core::ffi::c_void) -> i32;
 
-    /// Sends the `ZX_EXCP_THREAD_EXITING` single-shot exception to the process debugger.
-    ///
-    /// TRANSITIONAL: while `arch_exception_context_t` remains a C++ type on x86_64 and arm64.
-    ///
-    /// # Safety
-    ///
-    /// `process` and `thread` must be valid `ProcessDispatcher` and `ThreadDispatcher` pointers.
-    pub(crate) fn cpp_thread_handle_single_shot_exiting(
-        process: *mut ProcessDispatcher,
-        thread: *mut ThreadDispatcher,
-    );
     /// Takes the core thread spinlock and clears the linked core thread.
     ///
     /// TRANSITIONAL: while `core_thread_` remains a C++ field.
@@ -259,16 +248,15 @@ pub extern "C" fn rust_thread_dispatcher_get_core_thread_lock(
 /// * `thread` must be the currently executing user thread (`thread.is_current()`).
 /// * `thread`'s dispatcher lock must not be held (`TA_EXCL(get_lock())`), nor any thread lock,
 ///   spinlock, or active `ChainLockTransaction`.
-/// * `arch_context` must point to a valid, initialized `arch_exception_context_t` for the current
-///   thread that outlives this call, and if `(*arch_context).frame` is non-null, it must point to
-///   a valid, initialized, writable `iframe_t` for the duration of the call without conflicting
-///   Rust references.
+/// * `arch_context` must describe the current thread, and if `arch_context.frame` is non-null, it
+///   must point to a valid, initialized, writable `Iframe` for the duration of the call without
+///   conflicting Rust references.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_thread_dispatcher_handle_single_shot_exception(
     thread: &ThreadDispatcher,
     exceptionate: &Exceptionate,
     exception_type: zx_excp_type_t,
-    arch_context: *const ArchExceptionContext,
+    arch_context: &ArchExceptionContext,
 ) -> bool {
     // SAFETY: Caller upholds all preconditions of `handle_single_shot_exception`.
     unsafe { thread.handle_single_shot_exception(exceptionate, exception_type, arch_context) }

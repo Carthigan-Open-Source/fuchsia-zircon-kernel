@@ -14,12 +14,6 @@
 static_assert(sizeof(ThreadDispatcher::CoreThreadObservation) == 2 * sizeof(uintptr_t));
 static_assert(alignof(ThreadDispatcher::CoreThreadObservation) == alignof(uintptr_t));
 
-// Keep in sync with `DummyArchExceptionContext` in `thread_dispatcher.rs` tests.
-// LINT.IfChange(arch_exception_context)
-static_assert(sizeof(arch_exception_context_t) == 32);
-static_assert(alignof(arch_exception_context_t) == 8);
-// LINT.ThenChange(//zircon/kernel/object/thread_dispatcher.rs:arch_exception_context)
-
 // The blocked reason crosses the FFI as a raw uint32_t in both directions (SetBlockedReason and
 // rust_thread_dispatcher_set_blocked_reason), and the mapping to zx_thread_state_t lives on the
 // Rust side, so the C++ enum is held to the Rust numbering here.
@@ -135,14 +129,6 @@ zx_status_t cpp_sys_thread_raise_exception(uint32_t options, zx_excp_type_t type
   auto thread = ThreadDispatcher::GetCurrent();
   thread->process()->OnUserExceptionForJobDebugger(thread, &context);
   return ZX_OK;
-}
-
-// TRANSITIONAL: while arch_exception_context_t remains a C++ type on x86_64 and arm64.
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_handle_single_shot_exiting(ProcessDispatcher* process,
-                                                             ThreadDispatcher* thread) {
-  arch_exception_context_t context{};
-  thread->HandleSingleShotException(process->debug_exceptionate(), ZX_EXCP_THREAD_EXITING, context);
 }
 
 // TRANSITIONAL: while `core_thread_` remains a C++ field. The core thread spinlock already lives

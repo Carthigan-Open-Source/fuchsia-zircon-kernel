@@ -12,7 +12,7 @@ mod coresight;
 pub mod crashlog;
 pub mod dap;
 pub mod debugger;
-mod exceptions;
+pub mod exceptions;
 mod feature;
 mod fpu;
 mod mmu;

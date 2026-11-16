@@ -45,6 +45,12 @@ const fn tss_selector(i: u32) -> u16 {
     (0x38 + 16 * i) as u16
 }
 
+/// Extracts the privilege level (`RPL`, bits `0..2`) of a segment selector (`SELECTOR_PL`).
+#[inline(always)]
+pub const fn selector_pl(selector: u16) -> u8 {
+    (selector & 3) as u8
+}
+
 /// Disables the Local Descriptor Table (`LDT`) by loading a null selector into the
 /// `LDTR` (`arch::DisableLdt`).
 ///

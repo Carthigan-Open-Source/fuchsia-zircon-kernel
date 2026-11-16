@@ -876,7 +876,9 @@ ScopedThreadExceptionContext::~ScopedThreadExceptionContext() {
   }
 }
 
-void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* gregs) {
+// Enforce stack-frame isolation here so full-LTO never inlines `ProcessPendingSignals`'s stack
+// frame into top-level `exception_handler`, whose stack frame remains live across nested IRQs.
+__NO_INLINE void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* gregs) {
   // Prior to calling this method, interrupts must be disabled.  This method may enable interrupts,
   // but if it does, it will disable them prior to returning.
   //
@@ -1512,7 +1514,7 @@ namespace {
 // TODO(maniscalco): Consider moving this method to the KernelStack class.
 // That's probably a better home for it.
 zx_status_t ReadStack(Thread* thread, vaddr_t ptr, vaddr_t* out, size_t sz) {
-  if (!is_kernel_address(ptr) || (ptr < thread->stack().base()) ||
+  if (!is_kernel_address(ptr) || (ptr < thread->stack().base()) || (sz > thread->stack().top()) ||
       (ptr > (thread->stack().top() - sz))) {
     return ZX_ERR_NOT_FOUND;
   }

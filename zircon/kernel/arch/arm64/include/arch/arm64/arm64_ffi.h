@@ -26,8 +26,6 @@ void cpp_arm64_set_tpidr_regs(uint64_t tpidr_el0, uint64_t tpidrro_el0);
 void cpp_arm64_enter_restricted_tpidr(uint64_t tpidr_el0, bool is_arm32);
 uint64_t cpp_arm64_get_tpidr_el0();
 void cpp_arm64_print_frame(const iframe_t* frame);
-void cpp_arm64_set_crashlog_regs(iframe_t* iframe, uint32_t esr, uint64_t far, uint64_t tpidr_el0,
-                                 uint64_t tpidr_el1, uint64_t tpidrro_el0);
 bool cpp_arm64_dap_is_enabled();
 zx_status_t cpp_arm64_dap_read_processor_state(cpu_num_t victim, arm64_dap_processor_state* state);
 void cpp_arm64_dap_processor_state_dump(const arm64_dap_processor_state* state, FILE* fp);

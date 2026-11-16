@@ -10,7 +10,6 @@ use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use debug::ltracef;
-pub use x86_registers_bindings::x86_extended_register_feature;
 use x86_registers_bindings::{x86_debug_state, x86_xsave_area, x86_xsave_legacy_area};
 
 use super::feature::{self, X86CpuidLeafNum};
@@ -342,22 +341,6 @@ const XSAVE_MAX_COMPONENTS: usize = 63;
 /// Bit in `XCOMP_BV` field of xsave indicating compacted format.
 const XSAVE_XCOMP_BV_COMPACT: u64 = 1u64 << 63;
 
-/// Converts a raw `u32` discriminant into an [`x86_extended_register_feature`].
-pub(super) const fn extended_register_feature_from_raw(
-    raw: u32,
-) -> Option<x86_extended_register_feature> {
-    match raw {
-        0 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_X87),
-        1 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_SSE),
-        2 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_AVX),
-        3 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_MPX),
-        4 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_AVX512),
-        5 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_PT),
-        6 => Some(x86_extended_register_feature::X86_EXTENDED_REGISTER_PKRU),
-        _ => None,
-    }
-}
-
 /// Legacy x87/SSE save area.
 pub type X86XsaveLegacyArea = x86_xsave_legacy_area;
 
@@ -503,12 +486,8 @@ unsafe fn extended_register_cpu_init(info: &ExtendedRegisterInfo) {
     // Enable the FPU.
     // SAFETY: Caller guarantees CPL 0, `CR0.TS` is 0, and interrupts disabled, and `CR4.OSXSAVE`
     // was just enabled above when `info.xsave_supported` is true.
-    let enabled = unsafe {
-        extended_register_enable_feature_with_info(
-            info,
-            x86_extended_register_feature::X86_EXTENDED_REGISTER_X87,
-        )
-    };
+    let enabled =
+        unsafe { extended_register_enable_feature_with_info(info, ExtendedRegisterFeature::X87) };
     debug_assert!(enabled);
 }
 
@@ -653,12 +632,20 @@ pub unsafe fn extended_register_init() {
 /// It is currently assumed that if a feature is enabled on one CPU, the caller
 /// will ensure it is enabled on all CPUs.
 ///
+/// Extended register state features managed via `CR0`, `CR4`, and `XCR0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExtendedRegisterFeature {
+    X87,
+    Sse,
+    Avx,
+}
+
 /// # Safety
 ///
 /// The caller must ensure that [`extended_register_init`] has completed on this CPU, CPL is 0,
-/// `CR0.TS` is 0 (`CR0.EM` is 0 before enabling `SSE`, and `X87`/`SSE` are enabled before
-/// enabling `AVX`), and interrupts are disabled on the current CPU.
-pub unsafe fn extended_register_enable_feature(feature: x86_extended_register_feature) -> bool {
+/// `CR0.TS` is 0 (`CR0.EM` is 0 before enabling `Sse`, and `X87`/`Sse` are enabled before
+/// enabling `Avx`), and interrupts are disabled on the current CPU.
+pub(super) unsafe fn extended_register_enable_feature(feature: ExtendedRegisterFeature) -> bool {
     // SAFETY: Caller guarantees `extended_register_init` has completed, CPL 0, and interrupts
     // disabled.
     unsafe { extended_register_enable_feature_with_info(info(), feature) }
@@ -667,11 +654,11 @@ pub unsafe fn extended_register_enable_feature(feature: x86_extended_register_fe
 /// # Safety
 ///
 /// The caller must ensure that CPL is 0, `CR0.TS` is 0, `CR4.OSXSAVE` is 1 when
-/// `info.xsave_supported` is true (`CR0.EM` is 0 before enabling `SSE`, and `X87`/`SSE` are
-/// enabled before enabling `AVX`), and interrupts are disabled on the current CPU.
+/// `info.xsave_supported` is true (`CR0.EM` is 0 before enabling `Sse`, and `X87`/`Sse` are
+/// enabled before enabling `Avx`), and interrupts are disabled on the current CPU.
 unsafe fn extended_register_enable_feature_with_info(
     info: &ExtendedRegisterInfo,
-    feature: x86_extended_register_feature,
+    feature: ExtendedRegisterFeature,
 ) -> bool {
     // We currently assume this is only called during initialization.
     // We rely on interrupts being disabled so xgetbv/xsetbv will not be
@@ -679,7 +666,7 @@ unsafe fn extended_register_enable_feature_with_info(
     debug_assert!(crate::arch_rs::ints_disabled());
 
     match feature {
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_X87 => {
+        ExtendedRegisterFeature::X87 => {
             if !feature::x86_feature_test(feature::X86_FEATURE_FPU)
                 || (!info.fxsave_supported && !info.xsave_supported)
             {
@@ -705,7 +692,7 @@ unsafe fn extended_register_enable_feature_with_info(
                 }
             }
         }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_SSE => {
+        ExtendedRegisterFeature::Sse => {
             if !feature::x86_feature_test(feature::X86_FEATURE_SSE)
                 || !feature::x86_feature_test(feature::X86_FEATURE_FXSR)
             {
@@ -741,7 +728,7 @@ unsafe fn extended_register_enable_feature_with_info(
                 }
             }
         }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_AVX => {
+        ExtendedRegisterFeature::Avx => {
             if !info.xsave_supported || (info.xcr0_component_bitmap & X86_XSAVE_STATE_BIT_AVX) == 0
             {
                 core::hint::cold_path();
@@ -758,22 +745,6 @@ unsafe fn extended_register_enable_feature_with_info(
 
                 xsetbv(0, xgetbv(0) | X86_XSAVE_STATE_BIT_AVX);
             }
-        }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_MPX => {
-            // Currently unsupported.
-            return false;
-        }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_AVX512 => {
-            // Currently unsupported.
-            return false;
-        }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_PT => {
-            // Currently unsupported.
-            return false;
-        }
-        x86_extended_register_feature::X86_EXTENDED_REGISTER_PKRU => {
-            // Currently unsupported.
-            return false;
         }
     }
 
@@ -1570,7 +1541,7 @@ pub fn validate_debug_state(debug_state: &mut X86DebugState) -> bool {
 /// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
 /// register access does not trap.
 #[inline(always)]
-pub unsafe fn read_raw_debug_status() -> u64 {
+pub(super) unsafe fn read_raw_debug_status() -> u64 {
     let value: u64;
     // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`. Reading `%dr6` has no stack side effects.
     unsafe {
@@ -1586,7 +1557,7 @@ pub unsafe fn read_raw_debug_status() -> u64 {
 /// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
 /// register access does not trap.
 #[inline(always)]
-pub unsafe fn read_debug_status() -> u64 {
+pub(super) unsafe fn read_debug_status() -> u64 {
     // NOTE: There is a difference in bit 16 between Intel64 and AMD64.
     //       In AMD, bit 16 is reserved and always set to 0.
     //       In Intel, it can mean that a debug or breakpoint exception occurred during an RTM
@@ -1600,7 +1571,7 @@ pub unsafe fn read_debug_status() -> u64 {
 /// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
 /// register access does not trap.
 #[inline(always)]
-pub unsafe fn write_debug_status(dr6: u64) {
+pub(super) unsafe fn write_debug_status(dr6: u64) {
     // Upper 32 bits must be 0.
     let full_value = dr6 & 0x0000_0000_ffff_ffff;
     // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`. Writing `%dr6` with upper 32 bits cleared

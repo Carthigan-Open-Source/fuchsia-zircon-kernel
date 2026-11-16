@@ -308,3 +308,36 @@ mod console {
         CMD_AVAIL_NORMAL
     );
 }
+
+/// Handles a hardware page fault at `addr` with `VMM_PF_FLAG_*` `pf_flags`, called from page fault
+/// context with interrupts enabled (`vmm_page_fault_handler`).
+///
+/// Stack-frame isolation under full-LTO is enforced directly via `__NO_INLINE` on C++
+/// `vmm_page_fault_handler` so `#[inline]` here compiles to a direct call without an extra
+/// trampoline frame.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's current `Thread` has been constructed (`ConstructFirstThread` completed)
+///   and is in the `THREAD_RUNNING` state; if `addr` is a user-accessible address, the current
+///   thread is either a user thread or a kernel thread with an attached user `VmAspace`.
+/// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+///   (`!blocking_disallowed()`).
+/// - No spinlocks, active `ChainLockTransaction`, conflicting `VmAspace`/`VmObject` locks, or
+///   (when `pf_flags & super::fault::flag::ACCESS == 0`) lockdep-tracked locks are held on the
+///   calling CPU.
+#[inline]
+pub unsafe fn page_fault_handler(
+    addr: zx_types::zx_vaddr_t,
+    pf_flags: u32,
+) -> Result<(), zx_status::Status> {
+    debug_assert!(!crate::arch_rs::ints_disabled());
+    debug_assert!(!crate::arch_rs::blocking_disallowed());
+    // SAFETY: Discharged by this function's `# Safety` contract: the calling CPU has a valid
+    // running `Thread` (with an attached user `VmAspace` for user addresses), interrupts are
+    // enabled, blocking is allowed, and no spinlocks, active `ChainLockTransaction`, conflicting VM
+    // locks, or disallowed lockdep-tracked locks are held.
+    let status = unsafe { bindings::cpp_vmm_page_fault_handler(addr, pf_flags) };
+    zx_status::Status::ok(status)
+}

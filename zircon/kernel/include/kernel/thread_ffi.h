@@ -85,6 +85,8 @@ FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage,
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
 void cpp_thread_secondary_cpu_init_early(Thread* thread);
+FFI_ALWAYS_INLINE void cpp_thread_current_dump_during_panic(bool full);
+FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource source, void* gregs);
 
 // Signals a policy-kill of the current thread; used by ProcessDispatcher::enforce_basic_policy.
 FFI_ALWAYS_INLINE void cpp_thread_current_signal_policy_kill();

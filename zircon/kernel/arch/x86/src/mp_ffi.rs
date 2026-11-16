@@ -9,11 +9,10 @@ use core::ffi::c_void;
 use zx_status::Status;
 use zx_types::zx_status_t;
 
-use super::mp::{self, X86Percpu};
+use super::mp::{self, CpuidIo, X86Percpu};
 use crate::kernel::mp::{MpIpi, MpIpiTarget};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 
-use super::mp::CpuidIo;
 unsafe extern "C" {
     #[link_name = "gBootCpuid0"]
     pub static G_BOOT_CPUID_0: CpuidIo;
@@ -85,17 +84,4 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> zx_status_t {
 pub unsafe extern "C" fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut c_void) {
     // SAFETY: Caller guarantees `cpu_num` and `percpu` are valid and live.
     unsafe { mp::setup_percpu(cpu_num, percpu) };
-}
-
-// TODO(https://fxbug.dev/540178114): Remove once exceptions_c.cc is ported to Rust.
-/// Halts the calling CPU in response to an IPI halt interrupt (`x86_ipi_halt_handler`).
-///
-/// # Safety
-///
-/// The caller must ensure that CPL is 0.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_ipi_halt_handler() -> ! {
-    // SAFETY: Called when an IPI halt interrupt is delivered.
-    unsafe { mp::ipi_halt_handler() }
 }

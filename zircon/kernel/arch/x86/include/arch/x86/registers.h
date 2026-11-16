@@ -293,31 +293,7 @@
 
 // clang-format on
 
-enum x86_extended_register_feature {
-  X86_EXTENDED_REGISTER_X87,
-  X86_EXTENDED_REGISTER_SSE,
-  X86_EXTENDED_REGISTER_AVX,
-  X86_EXTENDED_REGISTER_MPX,
-  X86_EXTENDED_REGISTER_AVX512,
-  X86_EXTENDED_REGISTER_PT,
-  X86_EXTENDED_REGISTER_PKRU,
-};
-
-#ifdef __cplusplus
-static_assert(sizeof(x86_extended_register_feature) == 4);
-static_assert(alignof(x86_extended_register_feature) == 4);
-#endif
-
 __BEGIN_CDECLS
-
-/* Identify which extended registers are supported.  Also initialize
- * the FPU if present */
-void x86_extended_register_init();
-
-/* Enable the requested feature on this CPU, return true on success.
- * It is currently assumed that if a feature is enabled on one CPU, the caller
- * will ensure it is enabled on all CPUs */
-bool x86_extended_register_enable_feature(enum x86_extended_register_feature);
 
 /* Returns whether or not xsave is supported by the CPU */
 bool x86_xsave_supported();
@@ -403,16 +379,6 @@ typedef struct x86_debug_state {
 static_assert(sizeof(x86_debug_state_t) == 48);
 static_assert(alignof(x86_debug_state_t) == 8);
 #endif
-
-/* Only update the status section of |debug_state| (DR6). All other state will not be modified */
-void x86_read_debug_status(uint64_t* dr6);
-// Read the raw value of dr6 without any fixups. This is exposed for informational purposes only.
-void x86_read_raw_debug_status(uint64_t* dr6);
-
-void x86_write_debug_status(uint64_t dr6);
-
-/* Read from the CPU registers into |debug_state|. */
-void x86_read_hw_debug_regs(x86_debug_state_t* debug_state);
 
 __END_CDECLS
 
