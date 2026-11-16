@@ -34,9 +34,6 @@ struct VmCowPagesLookupCursorResult {
   zx::result<VmCowPages::LookupCursor> result;
 };
 
-typedef zx_status_t (*cpp_vm_cow_pages_lookup_readable_fn)(void* ctx, uint64_t offset,
-                                                           uint64_t paddr);
-
 zx_status_t cpp_vm_cow_pages_replace_page_with_loaned(VmCowPages* cow, vm_page_t* before_page,
                                                       uint64_t offset);
 zx_status_t cpp_vm_cow_pages_replace_page(VmCowPages* cow, vm_page_t* before_page, uint64_t offset,
@@ -52,12 +49,9 @@ bool cpp_vm_cow_pages_reclaim_page(VmCowPages* cow, vm_page_t* page, uint64_t of
                                    VmCowPages::EvictionAction eviction_action,
                                    VmCompressor* compressor, VmCowReclaimSuccess* out_success,
                                    VmCowReclaimFailure* out_failure);
-zx_status_t cpp_vm_cow_pages_debug_lookup_readable(VmCowPages* cow, VmCowRange range, void* ctx,
-                                                   cpp_vm_cow_pages_lookup_readable_fn callback);
-
 void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
-// Invoke the VmObject::LookupFunction / VmCowPages::DirtyRangeEnumerateFunction that
-// |lookup_fn| / |dirty_range_fn| point at.
+// Invoke the VmObject::LookupFunction (VmCowPages::LookupReadableFunction) /
+// VmCowPages::DirtyRangeEnumerateFunction that |lookup_fn| / |dirty_range_fn| point at.
 zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset, paddr_t pa);
 zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t range_offset,
                                                  uint64_t range_len, bool range_is_zero);

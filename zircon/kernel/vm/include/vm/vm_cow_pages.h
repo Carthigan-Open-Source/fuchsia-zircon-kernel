@@ -394,15 +394,9 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // caller.
   // Ranges of length zero are considered invalid and will return ZX_ERR_INVALID_ARGS. The lookup_fn
   // can terminate iteration early by returning ZX_ERR_STOP.
-  using LookupReadableFunction =
-      fit::inline_function<zx_status_t(uint64_t offset, paddr_t pa), 4 * sizeof(void*)>;
+  using LookupReadableFunction = VmObject::LookupFunction;
   zx_status_t LookupReadableLocked(VmCowRange range, LookupReadableFunction lookup_fn)
       TA_REQ(lock());
-
-  // This function merely calls |LookupReadableLocked| with the lock held. Note that there is no way
-  // non-test code can use this function in a correct way due to its internal locking.
-  zx_status_t DebugLookupReadable(VmCowRange range, LookupReadableFunction lookup_fn)
-      TA_EXCL(lock());
 
   // See VmObject::TakePages
   //
@@ -1010,12 +1004,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
     return true;
   }
-
-  // See |ForEveryOwnedHierarchyPageInRange|. Each entry given to `T` is constant and may not be
-  // modified in any way.
-  template <typename T>
-  zx_status_t ForEveryOwnedHierarchyPageInRangeLocked(T func, uint64_t offset, uint64_t size,
-                                                      const LockedPtr& parent) const TA_REQ(lock());
 
   // See |ForEveryOwnedHierarchyPageInRange|. Each entry given to `T` is a VmPageOrMarkerRef, which
   // supports limited mutation.
@@ -2265,6 +2253,11 @@ zx_status_t rust_vm_cow_pages_add_new_pages_locked(VmCowPages* cow, uint64_t sta
                                                    VmCowPages::CanOverwriteSlot overwrite,
                                                    bool zero, VmCowPages::DeferredOps* deferred);
 zx_status_t rust_vm_cow_pages_decommit_range(VmCowPages* cow, VmCowRange range);
+void rust_vm_cow_pages_get_attributed_memory_in_range_locked(
+    const VmCowPages* cow, VmCowRange range, VmCowPages::AttributionCounts* out_counts);
+uint8_t rust_vm_cow_pages_page_would_read_zero_locked(VmCowPages* cow, uint64_t page_offset);
+zx_status_t rust_vm_cow_pages_lookup_readable_locked(VmCowPages* cow, VmCowRange range,
+                                                     void* lookup_fn);
 zx_status_t rust_vm_cow_pages_prepare_for_write_locked(VmCowPages* cow, VmCowRange range,
                                                        LazyPageRequest* page_request,
                                                        uint64_t* dirty_len_out);
@@ -2572,6 +2565,19 @@ inline zx_status_t VmCowPages::AddNewPagesLocked(uint64_t start_offset,
 }
 inline zx_status_t VmCowPages::DecommitRange(VmCowRange range) {
   return rust_vm_cow_pages_decommit_range(this, range);
+}
+inline VmCowPages::AttributionCounts VmCowPages::GetAttributedMemoryInRangeLocked(
+    VmCowRange range) const {
+  AttributionCounts counts;
+  rust_vm_cow_pages_get_attributed_memory_in_range_locked(this, range, &counts);
+  return counts;
+}
+inline bool VmCowPages::PageWouldReadZeroLocked(uint64_t page_offset) {
+  return rust_vm_cow_pages_page_would_read_zero_locked(this, page_offset) != 0;
+}
+inline zx_status_t VmCowPages::LookupReadableLocked(VmCowRange range,
+                                                    LookupReadableFunction lookup_fn) {
+  return rust_vm_cow_pages_lookup_readable_locked(this, range, &lookup_fn);
 }
 inline zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range,
                                                      LazyPageRequest* page_request,

@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
+use super::attribution::{AttributionCounts, FractionalBytes};
 use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
@@ -19,8 +20,8 @@ use super::vm::vm_get_zero_page_paddr;
 pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
-    IntervalHandling, ReferenceValue, VmPageList, VmPageOrMarker, VmPageOrMarkerRef,
-    VmPageSpliceList,
+    IntervalHandling, ReferenceValue, VmPageList, VmPageListCursor, VmPageOrMarker,
+    VmPageOrMarkerRef, VmPageSpliceList,
 };
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::arch_rs::ops::zero_page as arch_zero_page;
@@ -33,10 +34,12 @@ use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
 use boot_options::BootOptions;
+use core::cell::Cell;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{self, MaybeUninit};
+use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -768,6 +771,24 @@ impl<'a> LockedPtr<'a> {
         })
     }
 
+    /// Runs `init` if there is one, and otherwise creates an empty `LockedPtr`. This initializes
+    /// a `LockedPtr` in place either way, without a temporary to move the lock out of.
+    #[inline]
+    fn init_or_empty(init: Option<impl PinInit<Self>>) -> impl PinInit<Self> {
+        let init = move |slot: *mut Self| -> Result<(), Infallible> {
+            match init {
+                // SAFETY: `slot` is valid, pinned, uninitialized storage for `Self`, which is
+                // what `init` requires.
+                Some(init) => unsafe { init.__pinned_init(slot) },
+                // SAFETY: As above.
+                None => unsafe { Self::empty().__pinned_init(slot) },
+            }
+        };
+        // SAFETY: Both arms fully initialize `slot` in place (neither can fail), using
+        // initializers that uphold the struct's invariants.
+        unsafe { pin_init_from_closure(init) }
+    }
+
     /// Releases any lock held by `self`, then moves the lock held by `other` (if any) into `self`,
     /// leaving `other` empty. Mirrors C++ `LockedPtr::operator=(LockedPtr&&)`.
     #[inline]
@@ -878,6 +899,193 @@ impl<'a> LockedPtr<'a> {
     #[inline]
     fn is_none(&self) -> bool {
         self.ptr.is_none()
+    }
+}
+
+/// Helper for walking up a VmCowPages hierarchy where the start node is locked, and the immediate
+/// parent may or may not be locked.
+///
+/// Pinned, as it holds a [`LockedPtr`]; construct it in place with [`ksync::lock!`] (see
+/// [`LockedPtr`]).
+#[pin_data]
+struct LockedParentWalker<'w, 'a> {
+    /// Tracks whether a call to `current` should return the `pre_locked_parent`, or the normal
+    /// `current` tracker.
+    current_is_pre_locked_parent: bool,
+    pre_locked_parent: Option<&'w LockedPtr<'a>>,
+    #[pin]
+    current: LockedPtr<'a>,
+}
+
+impl<'w, 'a> LockedParentWalker<'w, 'a> {
+    /// Construct the parent walker with a reference to a `LockedPtr` of any locked parent. This
+    /// can be `None`, or the referenced `LockedPtr` can be empty, if the immediate parent is
+    /// either not locked, or does not exist.
+    #[inline]
+    fn new(maybe_locked_parent: Option<&'w LockedPtr<'a>>) -> impl PinInit<Self> {
+        pin_init!(Self {
+            current_is_pre_locked_parent: false,
+            pre_locked_parent: maybe_locked_parent,
+            current <- LockedPtr::empty(),
+        })
+    }
+
+    /// Returns a locked reference to the current node in the walk, which is `cow` (whose lock is
+    /// proven held by `cow_token`) until the walker first walks up.
+    #[inline]
+    fn current<'s>(
+        &'s self,
+        cow: &'s VmCowPages,
+        cow_token: &'s LockToken<'_, VmCowPagesLockClass>,
+    ) -> (&'s VmCowPages, &'s LockToken<'s, VmCowPagesLockClass>) {
+        // `walk_up` only sets `current_is_pre_locked_parent` after matching `pre_locked_parent`.
+        if let Some(pre_locked_parent) = self.pre_locked_parent
+            && self.current_is_pre_locked_parent
+        {
+            return pre_locked_parent.locked();
+        }
+        self.current.locked_or(cow, cow_token)
+    }
+
+    /// Resets the walker to its initial state, allowing for a new walk.
+    #[inline]
+    fn reset(self: Pin<&mut Self>) {
+        let this = self.project();
+        this.current.release();
+        *this.current_is_pre_locked_parent = false;
+    }
+
+    /// Walk up the hierarchy, changing the current node to the current nodes parent. It is an
+    /// error to call this if current has no parent.
+    #[inline]
+    fn walk_up(
+        self: Pin<&mut Self>,
+        cow: &VmCowPages,
+        cow_token: &LockToken<'_, VmCowPagesLockClass>,
+    ) {
+        let (cur, cur_token) = self.as_ref().get_ref().current(cow, cow_token);
+        let next = cur.parent_locked(cur_token);
+        debug_assert!(next.is_some());
+        // If the next node in the chain matches the pre locked parent, then use that, otherwise
+        // move current up and acquire the lock.
+        if let Some(next) = next
+            && self
+                .pre_locked_parent
+                .and_then(LockedPtr::get)
+                .is_some_and(|pre_locked| ptr::eq(next, pre_locked))
+        {
+            // Double check that the pre_locked_parent is actually the immediate parent.
+            debug_assert!(cow.parent_locked(cow_token).is_some_and(|p| ptr::eq(p, next)));
+            *self.project().current_is_pre_locked_parent = true;
+        } else {
+            // Acquire the parent's lock while `cur`'s is still held, then move it into `current`
+            // (releasing `current`'s previous lock, if any).
+            // SAFETY: The walk never releases a reference to a parent, and gives its users no
+            // safe way to do so (see `LockedPtr::step_to_parent`).
+            let next_init = unsafe { cur.parent_lock_init_locked(cur_token) };
+            ksync::lock!(let next_locked = next_init.expect("walk_up requires a parent"));
+            let this = self.project();
+            *this.current_is_pre_locked_parent = false;
+            this.current.move_from(next_locked);
+        }
+    }
+}
+
+/// Selects the entry type (the `P` template parameter of the C++
+/// `ForEveryOwnedHierarchyPageInRange`) handed to the callbacks of
+/// `VmCowPages::for_every_owned_hierarchy_page_in_range`, and the matching page list traversal.
+trait OwnedHierarchyWalk {
+    /// The entry type handed to the callback for each slot.
+    type Entry<'s>: Deref<Target = VmPageOrMarker>;
+
+    /// Walks `[start_offset, end_offset)` of `cow`'s page list, calling `per_page_fn` for every
+    /// populated slot and `per_gap_fn` for every gap.
+    fn traverse<PageFunc, GapFunc>(
+        cow: &VmCowPages,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        start_offset: u64,
+        end_offset: u64,
+        per_page_fn: PageFunc,
+        per_gap_fn: GapFunc,
+    ) -> Result<(), Status>
+    where
+        PageFunc: for<'s> FnMut(Self::Entry<'s>, u64) -> Status,
+        GapFunc: FnMut(u64, u64) -> Status;
+}
+
+/// `P = const VmPageOrMarker*`: entries are constant and may not be modified in any way.
+struct ConstEntry;
+
+impl OwnedHierarchyWalk for ConstEntry {
+    type Entry<'s> = &'s VmPageOrMarker;
+
+    #[inline]
+    fn traverse<PageFunc, GapFunc>(
+        cow: &VmCowPages,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        start_offset: u64,
+        end_offset: u64,
+        per_page_fn: PageFunc,
+        per_gap_fn: GapFunc,
+    ) -> Result<(), Status>
+    where
+        PageFunc: for<'s> FnMut(Self::Entry<'s>, u64) -> Status,
+        GapFunc: FnMut(u64, u64) -> Status,
+    {
+        cow.page_list_locked(token).for_every_page_and_gap_in_range(
+            start_offset,
+            end_offset,
+            per_page_fn,
+            per_gap_fn,
+        )
+    }
+}
+
+/// Result of `VmCowPages::find_page_content_locked`; see that method for the meaning of the
+/// fields.
+///
+/// Pinned, as it holds a [`LockedPtr`]; construct it in place with [`ksync::lock!`] (see
+/// [`LockedPtr`]) from the initializer returned by `find_page_content_locked` or
+/// `find_initial_page_content_locked`, which acquire the owner's lock.
+#[pin_data]
+struct PageLookup<'a> {
+    // Safety invariant: `cursor` may point into the page list of the node whose lock `owner`
+    // holds, or, when `owner` is empty, of the node the lookup was started from, whose lock the
+    // caller holds for `'a`. It is only valid while that lock is held, so `cursor` must not be
+    // used after `owner` has released its lock or moved on to another node, and must not be moved
+    // out of the `PageLookup` to outlive `owner`.
+    cursor: VmPageListCursor<'a>,
+    #[pin]
+    owner: LockedPtr<'a>,
+    owner_offset: u64,
+    visible_end: u64,
+}
+
+impl<'a> PageLookup<'a> {
+    /// Creates a lookup with no content and an empty `owner`, i.e. one that refers to
+    /// `[owner_offset, visible_end)` of the `VmCowPages` it was looked up in.
+    #[inline]
+    fn empty(owner_offset: u64, visible_end: u64) -> impl PinInit<Self> {
+        pin_init!(Self {
+            cursor: VmPageListCursor::default(),
+            owner <- LockedPtr::empty(),
+            owner_offset,
+            visible_end,
+        })
+    }
+
+    /// Returns the current `VmPageOrMarker` pointed at by the lookup cursor, tied to the borrow of
+    /// `self` so that `owner`'s lock remains held for the lifetime of the returned reference.
+    #[inline]
+    fn current(&self) -> Option<&VmPageOrMarker> {
+        self.cursor.current()
+    }
+
+    /// Returns a reference to the `LockedPtr` holding the owning ancestor's lock (or an empty
+    /// `LockedPtr` when `self` is the owner).
+    #[inline]
+    fn owner(&self) -> &LockedPtr<'a> {
+        &self.owner
     }
 }
 
@@ -2597,66 +2805,6 @@ impl VmCowPages {
         }
     }
 
-    /// Similar to `LookupLocked`, but enumerates all readable pages in the hierarchy within the
-    /// requested range. The offset passed to `lookup_fn` is the offset this page is visible at
-    /// in this object, even if the page itself is committed in a parent object. The physical
-    /// addresses given to `lookup_fn` should not be retained in any way unless the range has
-    /// also been pinned by the caller.
-    ///
-    /// Ranges of length zero are considered invalid and will return `Err(Status::INVALID_ARGS)`.
-    /// Returning `Status::NEXT` from `lookup_fn` continues enumeration, `Status::STOP` stops
-    /// iteration early and returns `Ok(())`, and any other `Status` aborts early with
-    /// `Err(status)`.
-    ///
-    /// # Warning
-    ///
-    /// This function only exists for test code. There is no way non-test code can use this function
-    /// in a correct way due to its internal locking.
-    pub fn debug_lookup_readable<T: Sized>(
-        &self,
-        range: VmCowRange,
-        ctx: &mut T,
-        lookup_fn: fn(u64, PAddr, &mut T) -> Status,
-    ) -> Result<(), Status> {
-        struct LookupState<'a, T> {
-            ctx: &'a mut T,
-            lookup_fn: fn(u64, PAddr, &mut T) -> Status,
-        }
-
-        /// # Safety
-        ///
-        /// `ctx` must point to a valid `LookupState<'_, T>` created on the stack in
-        /// `debug_lookup_readable` that remains valid for the duration of the C++ FFI lookup
-        /// callback.
-        unsafe extern "C" fn lookup_callback_shim<T>(
-            ctx: *mut core::ffi::c_void,
-            offset: u64,
-            paddr: u64,
-        ) -> zx_status_t {
-            // SAFETY: `ctx` is guaranteed by `cpp_vm_cow_pages_debug_lookup_readable` to be the
-            // non-null `ctx_ptr` passed from `debug_lookup_readable`, which points to a live
-            // `LookupState<'_, T>` on the caller's stack.
-            let state = unsafe { ctx.cast::<LookupState<'_, T>>().as_mut_unchecked() };
-            (state.lookup_fn)(offset, paddr.into(), state.ctx).into_raw()
-        }
-
-        let mut state = LookupState { ctx, lookup_fn };
-        let state_ptr: *mut LookupState<'_, T> = &mut state;
-        // Erase the Rust type so we can pass our context pointer through C++'s void* argument.
-        let ctx_ptr: *mut core::ffi::c_void = state_ptr.cast();
-        // SAFETY: `self.as_raw()` is a live `VmCowPages`, and `ctx_ptr` points to `state` on the
-        // stack for the duration of this synchronous call.
-        let status = unsafe {
-            bindings::cpp_vm_cow_pages_debug_lookup_readable(
-                self.as_raw(),
-                range.into(),
-                ctx_ptr,
-                Some(lookup_callback_shim::<T>),
-            )
-        };
-        Status::ok(status)
-    }
-
     /// Acquires the lock via pin-init for use with `ksync::lock!`.
     #[inline]
     pub fn lock(
@@ -3240,6 +3388,656 @@ impl VmCowPages {
                 deferred,
             )
         }
+    }
+
+    /// See `VmObject::get_attributed_memory_in_range`.
+    #[inline]
+    pub fn get_attributed_memory_in_range_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> AttributionCounts {
+        self.assert_canary();
+
+        debug_assert!(!self.is_hidden());
+
+        let compression = pmm::get_page_compression();
+
+        // Accumulate bytes for all pages and references this node has ownership over.
+        let mut counts = AttributionCounts::zero();
+        let status = self.for_every_owned_hierarchy_page_in_range_locked(
+            token,
+            |p, owner, _this_offset, _owner_offset| {
+                // Capture `counts` as a whole, so that the closure holds a single pointer to it
+                // rather than one pointer per accumulator field used below.
+                let counts = &mut counts;
+                // The short-circuit condition of (owner == this) greatly improves performance by
+                // removing the need to dereference 'random' vm_page_ts/references in the common
+                // case, greatly reducing memory stalls. For this reason the get_share_count is a
+                // callback, and not a value.
+                #[inline]
+                fn do_attribution(
+                    owner_is_self: bool,
+                    get_share_count: impl FnOnce() -> u32,
+                    bytes: &mut usize,
+                    private_bytes: &mut usize,
+                    scaled_bytes: &mut FractionalBytes,
+                ) {
+                    let share_count = if owner_is_self { 0 } else { get_share_count() };
+                    if share_count == 0 {
+                        *bytes += ::page::SIZE;
+                        *private_bytes += ::page::SIZE;
+                        *scaled_bytes += ::page::SIZE as u64;
+                    } else {
+                        // An unshared (i.e. private) page has a share count of 0, add 1 to get the
+                        // number of owners and scale the full page by this.
+                        let scaled_contribution = FractionalBytes::from_fraction(
+                            ::page::SIZE as u64,
+                            u64::from(share_count) + 1,
+                        );
+                        *bytes += ::page::SIZE;
+                        *scaled_bytes += scaled_contribution;
+                    }
+                }
+
+                let owner_is_self = ptr::eq(owner, self);
+                if p.is_page() {
+                    do_attribution(
+                        owner_is_self,
+                        || {
+                            // SAFETY: `p` is a page in `owner`'s page list in the `OBJECT` state
+                            // and `owner`'s lock is held by the walk.
+                            unsafe { p.page().get_share_count() }
+                        },
+                        &mut counts.uncompressed_bytes,
+                        &mut counts.private_uncompressed_bytes,
+                        &mut counts.scaled_uncompressed_bytes,
+                    );
+                } else if p.is_reference() {
+                    do_attribution(
+                        owner_is_self,
+                        || {
+                            let compression = compression.expect("compression must be present");
+                            // SAFETY: `p` holds a live reference owned by `owner`'s page list, and
+                            // `owner`'s lock is held by the walk.
+                            unsafe { compression.get_metadata(p.reference()) }
+                        },
+                        &mut counts.compressed_bytes,
+                        &mut counts.private_compressed_bytes,
+                        &mut counts.scaled_compressed_bytes,
+                    );
+                }
+                Status::NEXT
+            },
+            range.offset,
+            range.len,
+            None,
+        );
+        debug_assert!(status.is_ok());
+
+        counts
+    }
+
+    /// See `for_every_owned_hierarchy_page_in_range`. Each entry given to `func` is constant and
+    /// may not be modified in any way.
+    #[inline]
+    fn for_every_owned_hierarchy_page_in_range_locked<T>(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        func: T,
+        offset: u64,
+        size: u64,
+        parent: Option<&LockedPtr<'_>>,
+    ) -> Result<(), Status>
+    where
+        T: for<'s> FnMut(&'s VmPageOrMarker, &VmCowPages, u64, u64) -> Status,
+    {
+        self.for_every_owned_hierarchy_page_in_range::<ConstEntry, T>(
+            token, func, offset, size, parent,
+        )
+    }
+
+    /// Iterates a range within a visible node, invoking a callback for every `VmPageListEntry` the
+    /// node owns (fully or partially) in that range.
+    ///
+    /// The callback is invoked at most once per each offset within the range, as the node can own
+    /// at most one entry at each offset. Either:
+    ///  * The node directly contains the first visible entry at the offset and thus fully owns it.
+    ///  * A hidden parent contains the first visible entry at the offset and thus the node
+    ///    partially owns it.
+    ///  * A visible parent contains the first visible entry at the offset and thus that parent
+    ///    fully owns it. This method doesn't evaluate such parents and skips the offset.
+    ///  * There is no visible entry at the offset. This method skips the offset.
+    ///
+    /// Prefer using the non-generic methods above over invoking this function directly.
+    ///
+    /// The caller provides:
+    ///  * `self`: Node to begin the iteration from. It must be a visible node.
+    ///  * `func`: Callback function invoked for each non-empty entry.
+    ///  * `offset`: Offset relative to `self` to begin iterating at.
+    ///  * `size`: Size of the range to iterate.
+    ///  * `parent`: If the caller has locked the immediate parent, then it can pass it in here to
+    ///    avoid double locking, otherwise if no parent or not locked `None` (or an empty
+    ///    `LockedPtr`) can be given.
+    ///
+    /// The type `P` selects the entry type handed to `func` and the matching page list traversal;
+    /// see [`OwnedHierarchyWalk`].
+    /// The type `T` must be:
+    /// `FnMut(P::Entry<'_>, owner: &VmCowPages, self_offset: u64, owner_offset: u64) -> Status`
+    ///  The return value controls whether iteration continues:
+    ///   * `Status::NEXT`: Continue iteration or stop with `Ok(())` if no more entries to iterate.
+    ///   * `Status::STOP`: Stop iteration immediately with `Ok(())`.
+    ///   * Any other code: Stop iteration immediately with that error code.
+    ///
+    /// Returns `Ok(())` if no `func` invocations returned any errors, otherwise returns the error
+    /// code from the failing `func` invocation.
+    #[inline]
+    fn for_every_owned_hierarchy_page_in_range<P: OwnedHierarchyWalk, T>(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        mut func: T,
+        offset: u64,
+        size: u64,
+        parent: Option<&LockedPtr<'_>>,
+    ) -> Result<(), Status>
+    where
+        T: for<'s> FnMut(P::Entry<'s>, &VmCowPages, u64, u64) -> Status,
+    {
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        debug_assert!(::page::is_page_rounded(size as usize));
+
+        let mut start_in_self = offset;
+        let end_in_self = {
+            let (end, overflow) = offset.overflowing_add(size);
+            debug_assert!(!overflow);
+            end
+        };
+        let mut start_in_cur = start_in_self;
+        let mut end_in_cur = end_in_self;
+
+        ksync::lock!(let walker = LockedParentWalker::new(parent));
+
+        while start_in_self < end_in_self {
+            let mut stopped_early = false;
+            // These are `Cell`s as both `page_callback` and `gap_callback` update them.
+            let parent_content_start = Cell::new(u64::MAX);
+            let parent_content_end = Cell::new(0u64);
+            let (cur, cur_token) = walker.current(self, token);
+            let page_callback = |p: P::Entry<'_>, page_offset: u64| {
+                let cur_to_self = start_in_cur - start_in_self;
+                // If we had started tracking a run of contiguous parent content then we must walk
+                // up once it stops, either due to a gap or a switch to some other entry type.
+                if parent_content_end.get() != 0
+                    && (page_offset != parent_content_end.get() || !p.is_parent_content())
+                {
+                    return Status::STOP;
+                }
+                if p.is_parent_content() {
+                    // ParentContent markers can exist spuriously (see explanation on
+                    // tree_has_parent_content_markers) and so only consider walking up if within
+                    // the parent_limit.
+                    if page_offset < cur.parent_limit_locked(cur_token) {
+                        // Either adding to or starting a new contiguous parent content run.
+                        parent_content_start.set(cmp::min(parent_content_start.get(), page_offset));
+                        parent_content_end.set(page_offset + (::page::SIZE as u64));
+                    }
+                    return Status::NEXT;
+                }
+                let status = func(p, cur, page_offset - cur_to_self, page_offset);
+                if status == Status::STOP {
+                    stopped_early = true;
+                }
+                status
+            };
+            // For efficiency of the gap_callback we pre-calculate whether or not gaps need to be
+            // considered at all. Although we could use a different kind of page_list iteration
+            // when not considering gaps, doing so creates a code branch that causes two usages of
+            // the page_callback, which greatly hurts inlining and code generation.
+            // If can see into a hidden parent, and cannot use content markers to optimize the walk
+            // up, then we need to consider any gaps.
+            let consider_gaps = cur.is_parent_hidden_locked(cur_token)
+                && start_in_cur < cur.parent_limit_locked(cur_token)
+                && !cur.node_has_parent_content_markers();
+
+            let gap_callback = |gap_start_offset: u64, gap_end_offset: u64| {
+                if !consider_gaps {
+                    return Status::NEXT;
+                }
+                // The gap is empty, so walk up if the parent is accessible from any part of it.
+                // Mark the range immediately preceding the gap as processed.
+
+                // Gaps will never be considered on nodes that have parent content markers, so
+                // should never be in the middle of calculating a parent content run.
+                debug_assert!(parent_content_end.get() == 0);
+                if gap_start_offset < cur.parent_limit_locked(cur_token) {
+                    parent_content_start.set(gap_start_offset);
+                    parent_content_end.set(gap_end_offset);
+                    return Status::STOP;
+                }
+                Status::NEXT
+            };
+
+            P::traverse(cur, cur_token, start_in_cur, end_in_cur, page_callback, gap_callback)?;
+
+            // If the page callback wanted to stop early, then do so.
+            if stopped_early {
+                return Ok(());
+            }
+
+            let parent_content_start = parent_content_start.get();
+            let parent_content_end = parent_content_end.get();
+            if parent_content_end != 0 {
+                // If we found a run of parent content, either via parent content markers or from a
+                // gap, then need to walk up and look for it.
+                start_in_self += parent_content_start - start_in_cur;
+                start_in_cur = parent_content_start + cur.parent_offset_locked(cur_token);
+                end_in_cur = cmp::min(parent_content_end, cur.parent_limit_locked(cur_token))
+                    + cur.parent_offset_locked(cur_token);
+                walker.as_mut().walk_up(self, token);
+            } else {
+                // If not walk up, then mark the entire range as processed and begin another walk
+                // up from `self`.
+                start_in_self += end_in_cur - start_in_cur;
+                start_in_cur = start_in_self;
+                end_in_cur = end_in_self;
+                walker.as_mut().reset();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Searches for the initial content, i.e. the content that would be used to initially populate
+    /// the page, of `self` at `offset`. Whether there is presently any content populated in `self`
+    /// is ignored, and if there is content then this will still return what would be used to
+    /// re-populate that slot.
+    #[inline]
+    fn find_initial_page_content_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+    ) -> impl PinInit<PageLookup<'a>> {
+        // If the parent can supply content, lock it directly into `owner` so that the search
+        // below starts from it. Otherwise the result is no cursor and no owner.
+        let parent = if self.has_parent_locked(token) && offset < self.parent_limit_locked(token) {
+            // SAFETY: The initializer is only run into `PageLookup::owner`, which the search
+            // below either keeps holding the parent's lock or walks further up with, and the
+            // returned `PageLookup` gives its users no safe way to release a parent reference
+            // while `owner` holds its lock.
+            unsafe { self.parent_lock_init_locked(token) }
+        } else {
+            None
+        };
+        let search_parent = parent.is_some();
+        pin_init!(PageLookup {
+            cursor: VmPageListCursor::default(),
+            owner <- LockedPtr::init_or_empty(parent),
+            owner_offset: offset,
+            visible_end: offset + (::page::SIZE as u64),
+        })
+        .pin_chain(move |lookup| {
+            if search_parent {
+                self.find_page_content_into_locked(
+                    token,
+                    lookup,
+                    offset + self.parent_offset_locked(token),
+                    ::page::SIZE as u64,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Searches for the content for the page in `self` at `offset`. If the offset is already
+    /// populated in `self` then that page is returned with the `owner` unset, otherwise the parent
+    /// hierarchy is searched for any content. The result could be used to initialize a commit, or
+    /// compare an existing commit with the original. The initial content is a `VmPageListCursor`
+    /// and may be invalid if there was no explicit initial content. How to interpret an absence of
+    /// content, whether it is zero or otherwise, is left up to the caller.
+    ///
+    /// If an ancestor has a committed page which corresponds to `offset`, returns a cursor with
+    /// `current()` as that page as well as a `LockedPtr` to the `VmCowPages` and offset which own
+    /// the page. If no ancestor has a committed page for the offset, returns a cursor whose
+    /// `current()` is `None` or an empty slot, as well as the `VmCowPages`/offset which need to be
+    /// queried to populate the page. If `self` needs to be queried to populate the page, `owner`
+    /// is not set, otherwise it is set to the ancestor that owns the page. The reason being that
+    /// `self` will already be externally locked by the caller, whereas an ancestor needs to be
+    /// locked inside this function.
+    ///
+    /// The returned `visible_end` represents the size of the range in the owner for which it can
+    /// be assumed that no child has content for, although for which the content might be in yet a
+    /// higher up parent. This will always be a subset of the provided `max_owner_length`, which
+    /// serves as a bound for the calculation and so passing in a smaller `max_owner_length` can
+    /// sometimes be more efficient.
+    /// It is an error for the `max_owner_length` to be < `page::SIZE`.
+    #[inline]
+    fn find_page_content_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        max_owner_length: u64,
+    ) -> impl PinInit<PageLookup<'a>> {
+        PageLookup::empty(offset, offset + max_owner_length).pin_chain(move |lookup| {
+            self.find_page_content_into_locked(token, lookup, offset, max_owner_length);
+            Ok(())
+        })
+    }
+
+    /// `find_page_content_locked` searching from `lookup.owner` (or from `self` if it is empty),
+    /// where `offset` is relative to that starting node, and filling in `lookup` with the result.
+    ///
+    /// `lookup.cursor` must be invalid on entry, as it is for a `PageLookup::empty`; it is only
+    /// assigned if content is found.
+    fn find_page_content_into_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+        lookup: Pin<&mut PageLookup<'a>>,
+        mut offset: u64,
+        mut max_owner_length: u64,
+    ) {
+        let this_offset = offset;
+        let lookup = lookup.project();
+        let mut cur = lookup.owner;
+
+        // Search up the clone chain for any committed pages. cur_offset is the offset
+        // into cur we care about. The loop terminates either when that offset contains
+        // a committed page or when that offset can't reach into the parent.
+        loop {
+            let (c, c_token) = cur.locked_or(self, token);
+            if offset >= c.parent_limit_locked(c_token) {
+                break;
+            }
+            debug_assert!(c.has_parent_locked(c_token));
+
+            // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`). The cursor is either
+            // stored in `lookup` alongside `cur`, which keeps holding that lock, or is not used
+            // again once `cur` moves on to the parent. Nothing conflicts with it: this function
+            // only reads `c`'s page list, and only through the cursor, and a caller that is handed
+            // the cursor in `lookup` holds the same locks and only reads the list while it keeps
+            // the cursor (see `page_list_locked_ptr_unchecked`).
+            let mut cursor = unsafe {
+                VmPageList::lookup_nearest_mut_cursor_raw(
+                    c.page_list_locked_ptr_unchecked(c_token),
+                    offset,
+                )
+            };
+            let p = cursor.current();
+            let has_slot = p.is_some();
+            let cursor_correct_offset = has_slot && cursor.offset() == offset;
+            // If this slot has any actual content, then can immediately return it.
+            if cursor_correct_offset
+                && p.is_some_and(|slot| !slot.is_empty() && !slot.is_parent_content())
+            {
+                *lookup.cursor = cursor;
+                *lookup.owner_offset = offset;
+                *lookup.visible_end = max_owner_length + this_offset;
+                return;
+            }
+            // If using parent content markers then unless there is a marker we can skip walking
+            // up, as we know there is no content above us.
+            if c.node_has_parent_content_markers()
+                && (!cursor_correct_offset || !p.is_some_and(|slot| slot.is_parent_content()))
+            {
+                // `lookup.cursor` is still the invalid cursor that `lookup` was created with.
+                *lookup.owner_offset = offset;
+                *lookup.visible_end = max_owner_length + this_offset;
+                return;
+            }
+
+            // Need to walk up, see if we need to trim the owner length.
+            if max_owner_length > (::page::SIZE as u64) {
+                // First trim to the parent limit.
+                max_owner_length =
+                    cmp::min(max_owner_length, c.parent_limit_locked(c_token) - offset);
+                if max_owner_length > (::page::SIZE as u64) {
+                    // There are three cases to consider for determining the range of the parent
+                    // that we can actually see. The cases are considered in order, with each case
+                    // also assuming the negation of the condition of all cases above it.
+                    //  1. Leaf node using parent content markers - Here the current cursor must be
+                    //     valid and be a ParentContent marker, otherwise we would have already
+                    //     returned with content and would not be walking up. In this case the
+                    //     visible length is the number of contiguous parentContent markers.
+                    //  2. The cursor is valid - We know that the current offset does not have
+                    //     content, but there is some content later on, and see we must find its
+                    //     offset to determine if it limits the visible range or not.
+                    //  3. The cursor is invalid - There is no content from here till the end of
+                    //     the page list, in which case the visible length extends to the parent
+                    //     limit (i.e. what was just calculated in max_owner_length), and we know
+                    //     there is no content to look for to trim this length.
+                    if c.node_has_parent_content_markers() {
+                        let mut new_owner_length: u64 = 0;
+                        let _ = cursor.for_every_contiguous(|p| {
+                            if p.is_parent_content() && new_owner_length < max_owner_length {
+                                new_owner_length += ::page::SIZE as u64;
+                                return Status::NEXT;
+                            }
+                            Status::STOP
+                        });
+                        // The first slot in the cursor was parent content, so should always have
+                        // incremented at least once.
+                        debug_assert!(new_owner_length > 0);
+                        max_owner_length = cmp::min(new_owner_length, max_owner_length);
+                    } else if has_slot {
+                        let _ = VmPageList::for_every_page_in_cursor_range(
+                            cursor,
+                            offset + max_owner_length,
+                            |slot, slot_offset| {
+                                debug_assert!(!slot.is_empty() && slot_offset >= offset);
+                                let new_owner_length = slot_offset - offset;
+                                debug_assert!(
+                                    new_owner_length > 0 && new_owner_length <= max_owner_length
+                                );
+                                max_owner_length = new_owner_length;
+                                Status::STOP
+                            },
+                        );
+                    }
+                }
+            }
+
+            offset += c.parent_offset_locked(c_token);
+            // Acquire the parent's lock before `cur`'s is released by `move_from`.
+            // SAFETY: This search never releases a reference to a parent, and the `PageLookup`
+            // it fills in gives its users no safe way to do so (see `LockedPtr::step_to_parent`).
+            let parent_init = unsafe { c.parent_lock_init_locked(c_token) };
+            ksync::lock!(let parent = parent_init.expect("asserted above"));
+            cur.as_mut().move_from(parent);
+        }
+        let (c, c_token) = cur.locked_or(self, token);
+        // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`), and `PageLookup` keeps
+        // `cursor` alongside `cur` so that it is not used past the lock hold (see the invariant on
+        // `PageLookup`). Nothing conflicts with it: no other access to `c`'s page list is made
+        // here, and a caller that is handed the cursor in `lookup` only reads the list while it
+        // keeps the cursor (see `page_list_locked_ptr_unchecked`).
+        let cursor = unsafe {
+            VmPageList::lookup_mut_cursor_raw(c.page_list_locked_ptr_unchecked(c_token), offset)
+        };
+        *lookup.cursor = cursor;
+        *lookup.owner_offset = offset;
+        *lookup.visible_end = max_owner_length + this_offset;
+    }
+
+    /// Returns true if a page is not currently committed, and if the offset were to be read from,
+    /// it would be read as zero. Requested offset must be page aligned and within range.
+    #[inline]
+    pub fn page_would_read_zero_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        page_offset: u64,
+    ) -> bool {
+        self.assert_canary();
+
+        debug_assert!(::page::is_page_rounded(page_offset as usize));
+        debug_assert!(page_offset < self.size_locked(token));
+        let page_list = self.page_list_locked(token);
+        let slot = page_list.lookup(page_offset);
+        if self.node_has_parent_content_markers() {
+            if slot.is_some_and(|slot| slot.is_page_or_ref()) {
+                return false;
+            }
+            if !slot.is_some_and(|slot| slot.is_parent_content()) {
+                return true;
+            }
+        }
+
+        if slot.is_some_and(|slot| slot.is_marker()) {
+            // This is already considered zero as there's a marker.
+            return true;
+        }
+        if self.page_source_type() == PageSourceType::UserPager
+            && (slot.is_some_and(|slot| slot.is_interval_zero())
+                || page_list.is_offset_in_zero_interval(page_offset))
+        {
+            // Pages in zero intervals are supplied as zero by the kernel.
+            return true;
+        }
+        // If we don't have a page or reference here we need to check our parent.
+        if !slot.is_some_and(|slot| slot.is_page_or_ref()) {
+            ksync::lock!(let content =
+                self.find_initial_page_content_locked(token, page_offset));
+            if content.current().is_none() {
+                // Parent doesn't have a page either, so would also read as zero, assuming no page
+                // source.
+                return !self.is_root_source_user_pager_backed();
+            }
+        }
+        // Content either locally or in our parent, assume it is non-zero and return false.
+        false
+    }
+
+    /// Similar to `lookup_locked`, but enumerate all readable pages in the hierarchy within the
+    /// requested range. The offset passed to the `lookup_fn` is the offset this page is visible at
+    /// in this object, even if the page itself is committed in a parent object. The physical
+    /// addresses given to the lookup_fn should not be retained in any way unless the range has
+    /// also been pinned by the caller.
+    /// Ranges of length zero are considered invalid and will return `Err(Status::INVALID_ARGS)`.
+    /// The lookup_fn can terminate iteration early by returning `Status::STOP`.
+    #[inline]
+    pub fn lookup_readable_locked<F>(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        mut lookup_fn: F,
+    ) -> Result<(), Status>
+    where
+        F: FnMut(u64, PAddr) -> Status,
+    {
+        self.assert_canary();
+        if range.is_empty() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // verify that the range is within the object
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let mut current_page_offset = ::page::round_down(range.offset as usize) as u64;
+        let end_page_offset = ::page::round_up(range.end() as usize) as u64;
+
+        debug_assert!(!self.is_hidden());
+
+        let mut stopped = false;
+        while current_page_offset != end_page_offset {
+            // Attempt to process any pages we have first. Skip over anything that's not a page
+            // since the lookup_fn only applies to actual pages.
+            let status = self.page_list_locked(token).for_every_page_in_range(
+                current_page_offset,
+                end_page_offset,
+                |page_or_marker, mut offset| {
+                    // The offset can advance ahead if we encounter gaps or sparse intervals.
+                    if offset != current_page_offset {
+                        if !page_or_marker.is_interval_end()
+                            && !self.node_has_parent_content_markers()
+                        {
+                            // There was a gap before this offset and the tree does not use parent
+                            // content markers so we must walk up to find the content.
+                            return Status::STOP;
+                        }
+                        // Otherwise, we can advance our cursor to the interval/gap end.
+                        offset = current_page_offset;
+                    }
+                    // Parent content is like a gap and so we need to exit and find the content.
+                    if page_or_marker.is_parent_content() {
+                        return Status::STOP;
+                    }
+                    debug_assert!(offset == current_page_offset);
+                    current_page_offset = offset + (::page::SIZE as u64);
+                    if !page_or_marker.is_page() {
+                        return Status::NEXT;
+                    }
+                    let lookup_status = lookup_fn(offset, page_or_marker.page_as_paddr());
+                    stopped = lookup_status == Status::STOP;
+                    lookup_status
+                },
+            );
+            status?;
+            if stopped {
+                return Ok(());
+            }
+
+            // Check if we've processed the whole range.
+            if current_page_offset == end_page_offset {
+                break;
+            }
+
+            // See if any of our parents have the content.
+            // Note that page intervals are only supported in root VMOs, so if we ended the page
+            // list traversal above partway into an interval, we will be able to continue the
+            // traversal over the rest of the interval after this call - since we're the root, we
+            // will be the owner and the owner length won't be clipped.
+            ksync::lock!(let content = self.find_page_content_locked(
+                token,
+                current_page_offset,
+                end_page_offset - current_page_offset,
+            ));
+
+            // This should always get filled out.
+            debug_assert!(content.visible_end > current_page_offset);
+            let owner_length = content.visible_end - current_page_offset;
+
+            // Iterate over any potential content.
+            let (owner_cow, owner_token) = content.owner().locked_or(self, token);
+            let status = owner_cow.page_list_locked(owner_token).for_every_page_in_range(
+                content.owner_offset,
+                content.owner_offset + owner_length,
+                |page_or_marker, offset| {
+                    if !page_or_marker.is_page() {
+                        return Status::NEXT;
+                    }
+                    let lookup_status = lookup_fn(
+                        offset - content.owner_offset + current_page_offset,
+                        page_or_marker.page_as_paddr(),
+                    );
+                    stopped = lookup_status == Status::STOP;
+                    lookup_status
+                },
+            );
+            status?;
+            if stopped {
+                return Ok(());
+            }
+
+            current_page_offset += owner_length;
+        }
+        Ok(())
+    }
+
+    /// This function merely calls `lookup_readable_locked` with the lock held. Note that there is
+    /// no way non-test code can use this function in a correct way due to its internal locking.
+    #[inline]
+    pub fn debug_lookup_readable<F>(&self, range: VmCowRange, lookup_fn: F) -> Result<(), Status>
+    where
+        F: FnMut(u64, PAddr) -> Status,
+    {
+        self.assert_canary();
+        #[rustfmt::skip]
+        ksync::lock!(let guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        self.lookup_readable_locked(guard.token(), range, lookup_fn)
     }
 
     /// Attempts to release pages in the page list causing the range to become copy-on-write again.
@@ -5854,6 +6652,38 @@ impl VmCowPages {
         unsafe { self.state().page_list.as_mut_ptr(token) }
     }
 
+    /// Like [`Self::page_list_locked_ptr`], but for callers that only hold a shared `token`:
+    /// `find_page_content_locked` reaches each node through a shared token (its own, or an
+    /// ancestor's from `LockedPtr::locked_or`), and still needs a mutable page list cursor. The
+    /// caller's exclusivity obligation below replaces the `&mut LockToken` that
+    /// `page_list_locked_ptr` and `page_list_locked_mut` require.
+    ///
+    /// # Safety
+    ///
+    /// The lock proven by `token` must stay held for as long as the returned pointer or anything
+    /// derived from it is used. Because the shared `token` does not make mutation exclusive, for
+    /// as long as a cursor or reference derived from the pointer is used the caller must also
+    /// ensure that:
+    ///
+    /// * From creating a derived cursor until its last use, no node is inserted or removed, and
+    ///   no slot is written while a derived cursor or shared reference is reading it, other than
+    ///   through that cursor.
+    /// * Nothing else accesses a node while a mutable reference to it derived from the pointer is
+    ///   live.
+    ///
+    /// Reading the same list through another accessor (for example
+    /// `page_list_locked(token).for_every_page_in_range(..)`) is therefore fine while a derived
+    /// cursor is held but not being used, and the `KCell` scalar accessors (`parent_limit_locked`,
+    /// `parent_offset_locked`, ...) never touch the page list.
+    #[inline]
+    unsafe fn page_list_locked_ptr_unchecked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> *mut VmPageList {
+        // SAFETY: `token` proves the lock is held; exclusivity is the caller's obligation above.
+        unsafe { self.state().page_list.as_ptr(token).cast_mut() }
+    }
+
     #[inline]
     fn continuous_attribution_tracker_locked<'a>(
         &'a self,
@@ -7704,6 +8534,73 @@ unsafe extern "C" fn rust_vm_cow_pages_decommit_range(
     range: VmCowRange,
 ) -> Result<(), Status> {
     this.decommit_range(range)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * This acquires the locks of ancestors of `this`, so the caller must not already hold the lock
+///   of any ancestor and must be in a blockable thread context.
+/// * `out_counts` must be valid for writing an `AttributionCounts`, and must not be accessed
+///   through any other pointer during the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_get_attributed_memory_in_range_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    out_counts: &mut MaybeUninit<AttributionCounts>,
+) {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    out_counts.write(this.get_attributed_memory_in_range_locked(&token, range));
+}
+
+/// Returns 1 if the page would read as zero and 0 otherwise.
+///
+/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
+/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
+/// computed from a flag test can reach C++ with bits 1..7 of `%al` set and read as true.
+///
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * This acquires the locks of ancestors of `this`, so the caller must not already hold the lock
+///   of any ancestor and must be in a blockable thread context.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_page_would_read_zero_locked(
+    this: &VmCowPages,
+    page_offset: u64,
+) -> u8 {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    u8::from(this.page_would_read_zero_locked(&token, page_offset))
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
+/// * This acquires the locks of ancestors of `this`, so the caller must not already hold the lock
+///   of any ancestor and must be in a blockable thread context.
+/// * `lookup_fn` must point to a valid `VmCowPages::LookupReadableFunction` for the duration of
+///   the call. It is called with the lock of `this`, and possibly of an ancestor, held, and must
+///   neither release those locks nor modify the page list of `this` or of any of its ancestors.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_readable_locked(
+    this: &VmCowPages,
+    range: VmCowRange,
+    lookup_fn: *mut c_void,
+) -> Result<(), Status> {
+    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.lookup_readable_locked(&token, range, move |offset, pa| {
+        // SAFETY: `lookup_fn` is a valid `LookupReadableFunction` for the duration of this call.
+        let raw = unsafe {
+            bindings::cpp_vm_cow_pages_call_lookup_fn(lookup_fn, offset, pa.0 as zx_paddr_t)
+        };
+        // `ZX_OK` is not representable as a `Status`; the only C++ caller
+        // (`VmObjectPaged::CacheOp`) returns `ZX_ERR_NEXT` to continue, so map `ZX_OK` to
+        // `Status::STOP`. All other codes map 1:1.
+        Status::try_from_raw(raw).unwrap_or(Status::STOP)
+    })
 }
 
 /// # Safety

@@ -4560,17 +4560,13 @@ mod vmo_rs {
 
         // Lookup readable on the VMO should find all 4 pages.
         let mut pages_seen = 0;
-        let lookup_fn = |_offset: u64, _pa: PAddr, pages_seen: &mut u64| {
-            *pages_seen += 1;
+        let lookup_fn = |_offset: u64, _pa: PAddr| {
+            pages_seen += 1;
             Status::NEXT
         };
 
         let vmo_cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-        let status = vmo_cow.debug_lookup_readable(
-            VmCowRange::new(0, alloc_size),
-            &mut pages_seen,
-            lookup_fn,
-        );
+        let status = vmo_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), lookup_fn);
         expect_ok!(status);
         expect_eq!(page_count, pages_seen);
     }
@@ -4613,17 +4609,13 @@ mod vmo_rs {
 
         // Lookup readable on the clone VMO should find all 4 pages.
         let mut pages_seen = 0;
-        let lookup_fn = |_offset: u64, _pa: PAddr, pages_seen: &mut u64| {
-            *pages_seen += 1;
+        let lookup_fn = |_offset: u64, _pa: PAddr| {
+            pages_seen += 1;
             Status::NEXT
         };
 
         let clone_cow = clone.debug_get_cow_pages().unwrap();
-        let status = clone_cow.debug_lookup_readable(
-            VmCowRange::new(0, alloc_size),
-            &mut pages_seen,
-            lookup_fn,
-        );
+        let status = clone_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), lookup_fn);
         expect_ok!(status);
         expect_eq!(page_count, pages_seen);
     }

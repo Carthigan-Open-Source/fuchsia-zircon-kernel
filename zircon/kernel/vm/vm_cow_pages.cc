@@ -1071,14 +1071,6 @@ VmCowPages::~VmCowPages() {
 }
 
 template <typename T>
-zx_status_t VmCowPages::ForEveryOwnedHierarchyPageInRangeLocked(T func, uint64_t offset,
-                                                                uint64_t size,
-                                                                const LockedPtr& parent) const {
-  return ForEveryOwnedHierarchyPageInRange<const VmPageOrMarker*>(const_cast<VmCowPages*>(this),
-                                                                  func, offset, size, parent);
-}
-
-template <typename T>
 zx_status_t VmCowPages::ForEveryOwnedMutableHierarchyPageInRangeLocked(T func, uint64_t offset,
                                                                        uint64_t size,
                                                                        const LockedPtr& parent) {
@@ -2195,56 +2187,6 @@ void VmCowPages::DumpLocked(uint depth, bool verbose) const {
   }
 }
 
-VmCowPages::AttributionCounts VmCowPages::GetAttributedMemoryInRangeLocked(VmCowRange range) const {
-  AssertCanary();
-
-  // Due to the need to manipulate fields in AttributionCounts that only exist based on the #define
-  // we cannot use the normal if constexpr guard and instead need a preprocessor guard.
-  DEBUG_ASSERT(!is_hidden());
-
-  VmCompression* compression = Pmm::Node().GetPageCompression();
-
-  // Accumulate bytes for all pages and references this node has ownership over.
-  AttributionCounts counts;
-  zx_status_t status = ForEveryOwnedHierarchyPageInRangeLocked(
-      [&](const VmPageOrMarker* p, const VmCowPages* owner, uint64_t this_offset,
-          uint64_t owner_offset) {
-        auto do_attribution = [&](auto get_share_count, auto& bytes, auto& private_bytes,
-                                  auto& scaled_bytes) {
-          // The short-circuit condition of (owner == this) greatly improves performance by removing
-          // the need to dereference 'random' vm_page_ts/references in the common case, greatly
-          // reducing memory stalls. For this reason the get_share_count is a callback, and not a
-          // value.
-          const uint32_t share_count = (owner == this) ? 0 : get_share_count();
-          if (share_count == 0) {
-            bytes += kPageSize;
-            private_bytes += kPageSize;
-            scaled_bytes += kPageSize;
-          } else {
-            // An unshared (i.e. private) page has a share count of 0, add 1 to get the number of
-            // owners and scale the full page by this.
-            const vm::FractionalBytes scaled_contribution =
-                vm::FractionalBytes(kPageSize, share_count + 1);
-            bytes += kPageSize;
-            scaled_bytes += scaled_contribution;
-          }
-        };
-        if (p->IsPage()) {
-          do_attribution([&]() { return p->Page()->object.share_count; }, counts.uncompressed_bytes,
-                         counts.private_uncompressed_bytes, counts.scaled_uncompressed_bytes);
-        } else if (p->IsReference()) {
-          do_attribution([&]() { return compression->GetMetadata(p->Reference()); },
-                         counts.compressed_bytes, counts.private_compressed_bytes,
-                         counts.scaled_compressed_bytes);
-        }
-        return ZX_ERR_NEXT;
-      },
-      range.offset, range.len, LockedPtr());
-  DEBUG_ASSERT(status == ZX_OK);
-
-  return counts;
-}
-
 zx::result<VmPageOrMarker> VmCowPages::AddPageLocked(uint64_t offset, VmPageOrMarker&& p,
                                                      CanOverwriteSlot overwrite,
                                                      DeferredOps* deferred) {
@@ -3312,43 +3254,6 @@ zx_status_t VmCowPages::CommitRangeLocked(VmCowRange range, DeferredOps& deferre
 
   CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
   return status;
-}
-
-bool VmCowPages::PageWouldReadZeroLocked(uint64_t page_offset) {
-  AssertCanary();
-
-  DEBUG_ASSERT(IsPageRounded(page_offset));
-  DEBUG_ASSERT(page_offset < size_locked());
-  const VmPageOrMarker* slot = page_list_locked().Lookup(page_offset);
-  if (node_has_parent_content_markers()) {
-    if (slot && slot->IsPageOrRef()) {
-      return false;
-    }
-    if (!slot || !slot->IsParentContent()) {
-      return true;
-    }
-  }
-
-  if (slot && slot->IsMarker()) {
-    // This is already considered zero as there's a marker.
-    return true;
-  }
-  if (page_source_type() == PageSourceType::UserPager &&
-      ((slot && slot->IsIntervalZero()) ||
-       page_list_locked().IsOffsetInZeroInterval(page_offset))) {
-    // Pages in zero intervals are supplied as zero by the kernel.
-    return true;
-  }
-  // If we don't have a page or reference here we need to check our parent.
-  if (!slot || !slot->IsPageOrRef()) {
-    PageLookup content = FindInitialPageContentLocked(page_offset);
-    if (!content.cursor.current()) {
-      // Parent doesn't have a page either, so would also read as zero, assuming no page source.
-      return !is_root_source_user_pager_backed();
-    }
-  }
-  // Content either locally or in our parent, assume it is non-zero and return false.
-  return false;
 }
 
 ktl::pair<zx_status_t, uint64_t> VmCowPages::ZeroPagesDirectUserPagerLocked(
@@ -4566,102 +4471,6 @@ zx_status_t VmCowPages::Resize(uint64_t s) {
     }
   }
   return ZX_OK;
-}
-
-zx_status_t VmCowPages::LookupReadableLocked(VmCowRange range, LookupReadableFunction lookup_fn) {
-  AssertCanary();
-  if (unlikely(range.is_empty())) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // verify that the range is within the object
-  if (unlikely(!range.IsBoundedBy(size_locked()))) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  uint64_t current_page_offset = RoundDownPageSize(range.offset);
-  const uint64_t end_page_offset = RoundUpPageSize(range.end());
-
-  DEBUG_ASSERT(!is_hidden());
-
-  bool stopped = false;
-  while (current_page_offset != end_page_offset) {
-    // Attempt to process any pages we have first. Skip over anything that's not a page since the
-    // lookup_fn only applies to actual pages.
-    zx_status_t status = page_list_locked().ForEveryPageInRange(
-        [&lookup_fn, &current_page_offset, &stopped, this](const VmPageOrMarker* page_or_marker,
-                                                           uint64_t offset) {
-          // The offset can advance ahead if we encounter gaps or sparse intervals.
-          if (offset != current_page_offset) {
-            if (!page_or_marker->IsIntervalEnd() && !node_has_parent_content_markers()) {
-              // There was a gap before this offset and the tree does not use parent content markers
-              // so we must walk up to find the content.
-              return ZX_ERR_STOP;
-            }
-            // Otherwise, we can advance our cursor to the interval/gap end.
-            offset = current_page_offset;
-          }
-          // Parent content is like a gap and so we need to exit and find the content.
-          if (page_or_marker->IsParentContent()) {
-            return ZX_ERR_STOP;
-          }
-          DEBUG_ASSERT(offset == current_page_offset);
-          current_page_offset = offset + kPageSize;
-          if (!page_or_marker->IsPage()) {
-            return ZX_ERR_NEXT;
-          }
-          zx_status_t lookup_status = lookup_fn(offset, page_or_marker->Page()->paddr());
-          stopped = lookup_status == ZX_ERR_STOP;
-          return lookup_status;
-        },
-        current_page_offset, end_page_offset);
-    if (status != ZX_OK || stopped) {
-      return status;
-    }
-
-    // Check if we've processed the whole range.
-    if (current_page_offset == end_page_offset) {
-      break;
-    }
-
-    // See if any of our parents have the content.
-    // Note that page intervals are only supported in root VMOs, so if we ended the page list
-    // traversal above partway into an interval, we will be able to continue the traversal over the
-    // rest of the interval after this call - since we're the root, we will be the owner and the
-    // owner length won't be clipped.
-    PageLookup content =
-        FindPageContentLocked(current_page_offset, end_page_offset - current_page_offset);
-
-    // This should always get filled out.
-    DEBUG_ASSERT(content.visible_end > current_page_offset);
-    const uint64_t owner_length = content.visible_end - current_page_offset;
-
-    // Iterate over any potential content.
-    status = content.owner.locked_or(this).page_list_locked().ForEveryPageInRange(
-        [&lookup_fn, current_page_offset, &content, &stopped](const VmPageOrMarker* page_or_marker,
-                                                              uint64_t offset) {
-          if (!page_or_marker->IsPage()) {
-            return ZX_ERR_NEXT;
-          }
-          zx_status_t lookup_status = lookup_fn(offset - content.owner_offset + current_page_offset,
-                                                page_or_marker->Page()->paddr());
-          stopped = lookup_status == ZX_ERR_STOP;
-          return lookup_status;
-        },
-        content.owner_offset, content.owner_offset + owner_length);
-    if (status != ZX_OK || stopped) {
-      return status;
-    }
-
-    current_page_offset += owner_length;
-  }
-  return ZX_OK;
-}
-
-zx_status_t VmCowPages::DebugLookupReadable(VmCowRange range, LookupReadableFunction lookup_fn) {
-  AssertCanary();
-  Guard<CriticalMutex> guard{AssertOrderedLock, lock(), lock_order()};
-  return LookupReadableLocked(range, ktl::move(lookup_fn));
 }
 
 zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset, VmPageSpliceList* pages,

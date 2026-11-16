@@ -1193,7 +1193,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_lock_is_held",
     "cpp_vm_cow_pages_discardable_tracker",
     "cpp_vm_cow_pages_reclaim_page",
-    "cpp_vm_cow_pages_debug_lookup_readable",
     "cpp_vm_cow_pages_get_lock",
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
@@ -1237,7 +1236,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowReclaimFailure",
     "VmCowReclaimSuccess",
     "VmCowReclaimSuccess_Type",
-    "cpp_vm_cow_pages_lookup_readable_fn",
     "DiscardableVmoTracker",
     "VmCowPages_DiscardablePageCounts",
   ]

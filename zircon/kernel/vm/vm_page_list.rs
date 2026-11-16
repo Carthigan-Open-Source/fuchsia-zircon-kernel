@@ -260,6 +260,7 @@ impl VmPageOrMarker {
     /// Creates an empty `VmPageOrMarker`.
     ///
     /// A `PAGE_TYPE` that otherwise holds a null pointer is considered to be Empty.
+    #[inline]
     pub fn empty() -> Self {
         Self { raw: Self::PAGE_TYPE }
     }
@@ -326,36 +327,43 @@ impl VmPageOrMarker {
     /// Returns true if this is empty.
     ///
     /// A `PAGE_TYPE` that otherwise holds a null pointer is considered to be Empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.raw == Self::PAGE_TYPE
     }
 
     /// Returns true if this is a page.
+    #[inline]
     pub fn is_page(&self) -> bool {
         !self.is_empty() && (self.get_type() == Self::PAGE_TYPE)
     }
 
     /// Returns true if this is a reference.
+    #[inline]
     pub fn is_reference(&self) -> bool {
         self.get_type() == Self::REFERENCE_TYPE
     }
 
     /// Returns true if this is a page or a reference.
+    #[inline]
     pub fn is_page_or_ref(&self) -> bool {
         self.is_page() || self.is_reference()
     }
 
     /// Returns true if this is a marker.
+    #[inline]
     pub fn is_marker(&self) -> bool {
         self.get_type() == Self::ZERO_MARKER_TYPE
     }
 
     /// Returns true if this is parent content.
+    #[inline]
     pub fn is_parent_content(&self) -> bool {
         self.get_type() == Self::PARENT_CONTENT_TYPE
     }
 
     /// Returns the marker share count.
+    #[inline]
     pub fn marker_share_count(&self) -> u32 {
         debug_assert!(self.is_marker());
         self.raw >> Self::TYPE_BITS
@@ -383,14 +391,21 @@ impl VmPageOrMarker {
     }
 
     /// Returns true if this is an interval.
+    #[inline]
     pub fn is_interval(&self) -> bool {
         self.get_type() == Self::INTERVAL_TYPE
     }
 
+    /// Returns the raw interval sentinel bits.
+    #[inline]
+    fn raw_interval_sentinel(&self) -> u32 {
+        (self.raw >> Self::INTERVAL_SENTINEL_SHIFT) & Self::INTERVAL_SENTINEL_MASK
+    }
+
     /// Returns the interval sentinel type.
+    #[inline]
     fn interval_sentinel(&self) -> SentinelType {
-        let bits = (self.raw >> Self::INTERVAL_SENTINEL_SHIFT) & Self::INTERVAL_SENTINEL_MASK;
-        match bits {
+        match self.raw_interval_sentinel() {
             0 => SentinelType::Slot,
             1 => SentinelType::Start,
             2 => SentinelType::End,
@@ -399,6 +414,7 @@ impl VmPageOrMarker {
     }
 
     /// Sets the interval sentinel type.
+    #[inline]
     fn set_interval_sentinel(&mut self, sentinel: SentinelType) {
         // Clear the old sentinel type.
         self.raw &= !(Self::INTERVAL_SENTINEL_MASK << Self::INTERVAL_SENTINEL_SHIFT);
@@ -406,35 +422,36 @@ impl VmPageOrMarker {
         self.raw |= (sentinel as u32) << Self::INTERVAL_SENTINEL_SHIFT;
     }
 
-    /// Returns the interval type.
-    fn interval_type(&self) -> IntervalType {
-        let bits = (self.raw >> Self::INTERVAL_TYPE_SHIFT) & Self::INTERVAL_TYPE_MASK;
-        match bits {
-            0 => IntervalType::Zero,
-            _ => panic!("invalid interval type"),
-        }
+    /// Returns the raw interval type bits.
+    #[inline]
+    fn raw_interval_type(&self) -> u32 {
+        (self.raw >> Self::INTERVAL_TYPE_SHIFT) & Self::INTERVAL_TYPE_MASK
     }
 
     // Getters and setters for the interval type.
 
     /// Returns true if this is the start of an interval.
+    #[inline]
     pub fn is_interval_start(&self) -> bool {
-        self.is_interval() && self.interval_sentinel() == SentinelType::Start
+        self.is_interval() && self.raw_interval_sentinel() == SentinelType::Start as u32
     }
 
     /// Returns true if this is the end of an interval.
+    #[inline]
     pub fn is_interval_end(&self) -> bool {
-        self.is_interval() && self.interval_sentinel() == SentinelType::End
+        self.is_interval() && self.raw_interval_sentinel() == SentinelType::End as u32
     }
 
     /// Returns true if this is an interval slot.
+    #[inline]
     pub fn is_interval_slot(&self) -> bool {
-        self.is_interval() && self.interval_sentinel() == SentinelType::Slot
+        self.is_interval() && self.raw_interval_sentinel() == SentinelType::Slot as u32
     }
 
     /// Returns true if this is a zero interval.
+    #[inline]
     pub fn is_interval_zero(&self) -> bool {
-        self.is_interval() && self.interval_type() == IntervalType::Zero
+        self.is_interval() && self.raw_interval_type() == IntervalType::Zero as u32
     }
 
     // Getters and setter for the zero interval type.
@@ -509,6 +526,7 @@ impl VmPageOrMarker {
     /// Returns the underlying page. Is only valid to call if `is_page` is true.
     ///
     /// Do not need to mask any bits out of raw, since PAGE_TYPE has 0's for the type anyway.
+    #[inline]
     pub fn page(&self) -> VmPagePtr {
         debug_assert!(self.is_page());
         // SAFETY: `self.raw` is guaranteed to be a valid page index when `self` is a page.
@@ -518,6 +536,7 @@ impl VmPageOrMarker {
     /// Returns the physical address of the page. Is only valid to call if `is_page` is true.
     ///
     /// Can be more efficient than performing `page().paddr()` as it saves a memory de-reference.
+    #[inline]
     pub fn page_as_paddr(&self) -> PAddr {
         debug_assert!(self.is_page());
         // SAFETY: `self.raw` is guaranteed to be a valid page index when `self` is a page.
@@ -525,6 +544,7 @@ impl VmPageOrMarker {
     }
 
     /// Returns the underlying reference.
+    #[inline]
     pub fn reference(&self) -> ReferenceValue {
         debug_assert!(self.is_reference());
         ReferenceValue::new(self.raw & !ReferenceValue::ALIGN_MASK)
@@ -780,11 +800,11 @@ impl VmPageListNode {
     }
 
     /// For every page or marker in the node call the passed in function.
-    pub fn for_every_page<F>(&self, base: u64, func: F) -> Status
+    pub fn for_every_page<F>(&self, base: u64, mut func: F) -> Status
     where
         F: FnMut(&VmPageOrMarker, u64) -> Status,
     {
-        self.for_every_page_in_range(base, base, Self::end_offset(base), func)
+        self.for_every_page_in_range(base, base, Self::end_offset(base), &mut func)
     }
 
     /// For every page or marker in the node call the passed in function.
@@ -797,13 +817,17 @@ impl VmPageListNode {
 
     /// For every page or marker in the node in the range call the passed in function. The range
     /// is assumed to be within the node's object range.
+    ///
+    /// `func` is taken as `&mut F`, rather than a by-value `F` that a list traversal would have
+    /// to instantiate with `&mut F`, so that the per-slot call below is a direct call to `F` and
+    /// can be inlined into the slot loop.
     #[inline]
     pub fn for_every_page_in_range<F>(
         &self,
         base: u64,
         start_offset: u64,
         end_offset: u64,
-        mut func: F,
+        func: &mut F,
     ) -> Status
     where
         F: FnMut(&VmPageOrMarker, u64) -> Status,
@@ -1148,8 +1172,8 @@ impl<'a> Iterator for NodeIterMut<'a> {
 }
 
 /// Cursor that can be used for iterating over contiguous blocks of entries in a page list. The
-/// underlying page list must not have any entries removed while using this cursor, as the cursor
-/// retains iterators into the page list. It is, however, safe to insert new entries.
+/// underlying page list must not have any nodes inserted or removed while using this cursor, as
+/// the cursor retains a B-tree iterator into the page list.
 ///
 /// The cursor can be used to iterate over empty contiguous slots, however iteration will always
 /// cease if entries are not contiguous.
@@ -1164,6 +1188,7 @@ pub struct VmPageListCursor<'a> {
 
 impl Default for VmPageListCursor<'_> {
     /// Constructs a cursor that is already exhausted, i.e. `current` will return `None`.
+    #[inline]
     fn default() -> Self {
         let cursor = Opaque::uninit();
         // SAFETY: `cursor.get()` is a valid pointer to be initialized to a default invalid
@@ -1178,8 +1203,18 @@ impl<'a> VmPageListCursor<'a> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `cursor` is an initialized iterator that points at a node of a
-    /// `VmPageList` that is mutably borrowed for `'a`.
+    /// `cursor` must be an initialized iterator that points at a node of a `VmPageList`. The
+    /// lifetime `'a` is chosen by the caller, and for as long as the returned cursor is used:
+    ///
+    /// * The list must remain valid, and no node may be inserted into or removed from it: the
+    ///   cursor holds a B-tree iterator, which either operation makes stale.
+    /// * Nothing else may write to a node while a reference returned by `current()` is live or
+    ///   while `for_every_contiguous()` or `VmPageList::for_every_page_in_cursor_range()` reads
+    ///   it (they hold a shared reference to the whole node), and nothing else may access a slot
+    ///   while a `current_ref()` to it is live.
+    ///
+    /// A `VmPageList` that is mutably borrowed for `'a` satisfies all of these.
+    #[inline]
     unsafe fn new(cursor: Opaque<bindings::VmPageListBtreeCursor>, index: usize) -> Self {
         debug_assert!(index < VmPageListNode::PAGE_FAN_OUT);
         Self { cursor, index, _phantom: core::marker::PhantomData }
@@ -1190,6 +1225,7 @@ impl<'a> VmPageListCursor<'a> {
     ///
     /// Note that it is up to the caller to know the offset, which it can track by remembering how
     /// many `step`s it has done.
+    #[inline]
     pub fn current(&self) -> Option<&VmPageOrMarker> {
         if !self.valid() {
             return None;
@@ -1202,19 +1238,24 @@ impl<'a> VmPageListCursor<'a> {
     }
 
     /// See `current`. Returns a `VmPageOrMarkerRef` that allows for limited mutation of the slot.
+    #[inline]
     pub fn current_ref(&mut self) -> Option<VmPageOrMarkerRef<'_>> {
         if !self.valid() {
             return None;
         }
         let entry = self.get();
-        // SAFETY: the cursor is valid, so `entry.node` is non-null and points at a live node that
-        // outlives the borrow of `self`. The cursor holds the only mutable borrow of the list.
-        let node = unsafe { entry.node.cast::<VmPageListNode>().as_mut_unchecked() };
-        Some(VmPageOrMarkerRef::new(node.lookup_mut(self.index)))
+        // SAFETY: the cursor is valid, so `entry.node` is non-null and points at a live node, and
+        // `self.index < PAGE_FAN_OUT`.
+        let slot = unsafe { VmPageListNode::slot_ptr(entry.node.cast(), self.index) };
+        // SAFETY: `slot` points into a live node that outlives the borrow of `self`. Only this one
+        // slot is borrowed mutably, not the whole node, and per the contract the cursor was
+        // constructed under nothing else accesses the slot while that borrow is live.
+        Some(VmPageOrMarkerRef::new(unsafe { slot.as_mut_unchecked() }))
     }
 
     /// Move the cursor to the next entry. The next entry can then be retrieved by calling
     /// `current`, and if there is no next entry then `current` will return `None`.
+    #[inline]
     pub fn step(&mut self) {
         if self.valid() {
             self.index += 1;
@@ -1230,6 +1271,7 @@ impl<'a> VmPageListCursor<'a> {
     ///
     /// The callback can return `Status::NEXT` to continue, `Status::STOP` to cease iteration
     /// gracefully, or any other status to terminate with that status code.
+    #[inline]
     pub fn for_every_contiguous<F>(&mut self, mut func: F) -> Result<(), Status>
     where
         F: FnMut(&VmPageOrMarker) -> Status,
@@ -1245,6 +1287,7 @@ impl<'a> VmPageListCursor<'a> {
                     if status == Status::STOP {
                         return Ok(());
                     }
+                    core::hint::cold_path();
                     return Err(status);
                 }
                 self.index += 1;
@@ -1258,6 +1301,7 @@ impl<'a> VmPageListCursor<'a> {
 
     /// Returns the offset of the `current` position of the cursor. This is invalid to call if
     /// `current` is returning `None`.
+    #[inline]
     pub fn offset(&self) -> u64 {
         debug_assert!(self.valid());
         self.get().offset + (self.index as u64) * (page::SIZE as u64)
@@ -1265,6 +1309,7 @@ impl<'a> VmPageListCursor<'a> {
 
     /// Helper to increment the underlying node, testing for contiguity. Returns whether the cursor
     /// is still valid after the increment.
+    #[inline]
     fn inc_node(&mut self) -> bool {
         // Should only be incrementing if index is at the end, as otherwise we're not being
         // contiguous.
@@ -1289,12 +1334,14 @@ impl<'a> VmPageListCursor<'a> {
     }
 
     /// Helper to check if the node is valid or not by checking index for its sentinel value.
+    #[inline]
     fn valid(&self) -> bool {
         self.index < VmPageListNode::PAGE_FAN_OUT
     }
 
     /// Returns the entry that the underlying iterator points at. This must only be called while the
     /// cursor is `valid()`, which guarantees that the iterator points at a node.
+    #[inline]
     fn get(&self) -> VmPageListBtreeNodeEntry {
         // SAFETY: `self.cursor.get()` is a valid initialized cursor pointer.
         let entry = unsafe { btree_cursor_get(self.cursor.get()) };
@@ -1549,6 +1596,7 @@ impl VmPageList {
     ///
     /// Lookup may return None if there is no slot allocated for the given offset. If Some is
     /// returned it may still be the case that `is_empty` on the returned `VmPageOrMarker` is true.
+    #[inline]
     pub fn lookup(&self, offset: u64) -> Option<&VmPageOrMarker> {
         let node_offset = VmPageListNode::node_offset(offset);
         // SAFETY: `self.list.get()` is valid and `cpp_vm_page_list_btree_find_const` returns a
@@ -1566,6 +1614,7 @@ impl VmPageList {
 
     /// Similar to `lookup` but returns a `VmPageOrMarkerRef` that allows for limited mutation of
     /// the slot. General mutation requires calling `lookup_or_allocate`.
+    #[inline]
     pub fn lookup_mut(&mut self, offset: u64) -> Option<VmPageOrMarkerRef<'_>> {
         let slot_ptr = self.lookup_slot(offset);
         if slot_ptr.is_null() {
@@ -1578,13 +1627,36 @@ impl VmPageList {
 
     /// Similar to `lookup_mut` but returns a `VmPageListCursor` that allows for iterating over any
     /// contiguous slots from the provided offset.
+    #[inline]
     pub fn lookup_mut_cursor(&mut self, offset: u64) -> VmPageListCursor<'_> {
+        // SAFETY: `self` is a valid exclusive borrow of the `VmPageList`.
+        unsafe { Self::lookup_mut_cursor_raw(self, offset) }
+    }
+
+    /// Raw-pointer variant of `lookup_mut_cursor` that avoids materializing an intermediate
+    /// `&mut VmPageList` reference when constructing the cursor.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `VmPageList`, and the conditions of
+    /// [`VmPageListCursor::new`] must hold for that list for as long as the returned cursor,
+    /// whose lifetime `'a` is chosen by the caller, is used.
+    #[inline]
+    pub(super) unsafe fn lookup_mut_cursor_raw<'a>(
+        this: *mut Self,
+        offset: u64,
+    ) -> VmPageListCursor<'a> {
         // Lookup the tree node that holds this offset.
         let cursor = Opaque::<bindings::VmPageListBtreeCursor>::uninit();
-        // SAFETY: `self.list.get()` and `cursor.get()` are valid pointers.
+        // Project to the `list` field without materializing a reference to `*this`. `Opaque` is a
+        // transparent wrapper, so a pointer to it is a pointer to the wrapped `VmPageListBtree`.
+        // SAFETY: `this` is valid per caller precondition, so the field projection is in bounds.
+        let list = unsafe { &raw mut (*this).list }.cast();
+        // SAFETY: `list` is a valid initialized `VmPageListBtree` per caller precondition, and
+        // `cursor.get()` is a valid pointer.
         let node_ptr = unsafe {
             bindings::cpp_vm_page_list_btree_find(
-                self.list.get(),
+                list,
                 VmPageListNode::node_offset(offset),
                 cursor.get(),
             )
@@ -1592,26 +1664,47 @@ impl VmPageList {
         if node_ptr.is_null() {
             return VmPageListCursor::default();
         }
-        // SAFETY: the node was found, so `cursor` was initialized to point at it. The returned
-        // cursor mutably borrows `self`, which owns the node.
+        // SAFETY: the node was found, so `cursor` was initialized to point at it.
         unsafe { VmPageListCursor::new(cursor, VmPageListNode::node_index(offset)) }
     }
 
     /// Similar to `lookup_mut_cursor` but does a lower bound search instead of a find, returning
     /// the first slot >= `offset`, if any exists.
+    #[inline]
     pub fn lookup_nearest_mut_cursor(&mut self, offset: u64) -> VmPageListCursor<'_> {
+        // SAFETY: `self` is a valid exclusive borrow of the `VmPageList`.
+        unsafe { Self::lookup_nearest_mut_cursor_raw(self, offset) }
+    }
+
+    /// Raw-pointer variant of `lookup_nearest_mut_cursor` that avoids materializing an intermediate
+    /// `&mut VmPageList` reference when constructing the cursor.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `VmPageList`, and the conditions of
+    /// [`VmPageListCursor::new`] must hold for that list for as long as the returned cursor,
+    /// whose lifetime `'a` is chosen by the caller, is used.
+    #[inline]
+    pub(super) unsafe fn lookup_nearest_mut_cursor_raw<'a>(
+        this: *mut Self,
+        offset: u64,
+    ) -> VmPageListCursor<'a> {
         // Lookup the tree node that holds this offset or a larger one.
         let node_offset = VmPageListNode::node_offset(offset);
         let cursor = Opaque::<bindings::VmPageListBtreeCursor>::uninit();
-        // SAFETY: `self.list.get()` and `cursor.get()` are valid pointers.
-        let entry = unsafe { btree_lower_bound(self.list.get(), node_offset, cursor.get()) };
+        // Project to the `list` field without materializing a reference to `*this`. `Opaque` is a
+        // transparent wrapper, so a pointer to it is a pointer to the wrapped `VmPageListBtree`.
+        // SAFETY: `this` is valid per caller precondition, so the field projection is in bounds.
+        let list = unsafe { &raw mut (*this).list }.cast();
+        // SAFETY: `list` is a valid initialized `VmPageListBtree` per caller precondition, and
+        // `cursor.get()` is a valid pointer.
+        let entry = unsafe { btree_lower_bound(list, node_offset, cursor.get()) };
         if entry.node.is_null() {
             return VmPageListCursor::default();
         }
         let index =
             if entry.offset == node_offset { VmPageListNode::node_index(offset) } else { 0 };
-        // SAFETY: a node was found, so `cursor` points at it. The returned cursor mutably borrows
-        // `self`, which owns the node.
+        // SAFETY: a node was found, so `cursor` points at it.
         unsafe { VmPageListCursor::new(cursor, index) }
     }
 
@@ -3281,6 +3374,7 @@ impl VmPageList {
     /// Internal helper for immutable range traversals.
     ///
     /// Calls the provided callback for every page in the given range.
+    #[inline]
     fn for_every_page_in_range_internal<F>(
         cursor: &Opaque<bindings::VmPageListBtreeCursor>,
         start_offset: u64,
@@ -3314,6 +3408,7 @@ impl VmPageList {
     }
 
     /// Walk the page tree, calling the passed in function on every tree node in the given range.
+    #[inline]
     pub fn for_every_page_in_range<F>(
         &self,
         start_offset: u64,
@@ -3343,12 +3438,14 @@ impl VmPageList {
             if status == Status::STOP {
                 return Ok(());
             }
+            core::hint::cold_path();
             return Err(status);
         }
         Ok(())
     }
 
     /// Similar to `for_every_page_in_range` but uses a valid `cursor` as the starting point.
+    #[inline]
     pub fn for_every_page_in_cursor_range<F>(
         cursor: VmPageListCursor<'_>,
         end_offset: u64,
@@ -3371,6 +3468,7 @@ impl VmPageList {
             if status == Status::STOP {
                 return Ok(());
             }
+            core::hint::cold_path();
             return Err(status);
         }
         Ok(())
@@ -3381,6 +3479,7 @@ impl VmPageList {
     /// `per_page_func` is called for every page/ref/marker or interval sentinel in the range with
     /// `(&VmPageOrMarker, offset)`.
     /// `per_gap_func` is called for every gap (unpopulated range) with `(gap_start, gap_end)`.
+    #[inline]
     pub fn for_every_page_and_gap_in_range<PageFunc, GapFunc>(
         &self,
         start_offset: u64,
@@ -3407,6 +3506,7 @@ impl VmPageList {
     /// pages and gaps, in the same order that `for_every_page_and_gap_in_range` calls
     /// `per_page_func` and `per_gap_func`. This allows a caller to track state across both pages
     /// and gaps in a single closure.
+    #[inline]
     fn for_every_page_and_gap_in_range_internal<F>(
         &self,
         start_offset: u64,
@@ -3416,7 +3516,6 @@ impl VmPageList {
     where
         F: FnMut(PageOrGap<'_>) -> Status,
     {
-        let page_size = page::SIZE as u64;
         let cursor = Opaque::<bindings::VmPageListBtreeCursor>::uninit();
         // Position cursor at lower bound.
         // SAFETY: `self.list.get()` and `cursor.get()` are valid pointers.
@@ -3467,7 +3566,7 @@ impl VmPageList {
                 if expected_next_off != off && !p.is_interval_end() {
                     status = func(PageOrGap::Gap(expected_next_off, off));
                 }
-                expected_next_off = off + page_size;
+                expected_next_off = off + page::SIZE as u64;
                 if status == Status::NEXT {
                     status = func(PageOrGap::Page(p, off));
                 }
@@ -3479,6 +3578,7 @@ impl VmPageList {
             if status == Status::STOP {
                 return Ok(());
             }
+            core::hint::cold_path();
             return Err(status);
         }
 
