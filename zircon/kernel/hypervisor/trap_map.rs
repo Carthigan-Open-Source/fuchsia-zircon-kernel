@@ -29,7 +29,7 @@ use crate::object::{PortAllocator, PortDispatcher, PortPacket};
 use crate::object_cache::{self, ObjectCache};
 
 use super::ktrace::{VcpuBlockOp, VcpuMeta, ktrace_vcpu};
-use super::state_invalidator::StateInvalidator;
+use super::state_invalidator::Invalidate;
 
 const MAX_PACKETS_PER_RANGE: usize = 256;
 
@@ -241,7 +241,7 @@ impl Trap {
     pub fn queue(
         &self,
         packet: &zx_port_packet_t,
-        invalidator: Option<&mut StateInvalidator>,
+        invalidator: Option<&mut dyn Invalidate>,
     ) -> Result<(), Status> {
         if let Some(invalidator) = invalidator {
             invalidator.invalidate();

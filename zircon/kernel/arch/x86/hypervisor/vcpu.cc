@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <bits.h>
 #include <lib/arch/x86/boot-cpuid.h>
 #include <lib/arch/x86/speculation.h>
 #include <lib/boot-options/boot-options.h>
@@ -13,6 +12,7 @@
 #include <lib/ktrace.h>
 #include <zircon/syscalls/hypervisor.h>
 
+#include <arch/ops.h>
 #include <arch/x86/descriptor.h>
 #include <arch/x86/feature.h>
 #include <arch/x86/hypervisor/invalidate.h>
@@ -35,72 +35,7 @@
 
 namespace {
 
-constexpr uint32_t kInterruptInfoValid = 1u << 31;
-constexpr uint32_t kInterruptInfoDeliverErrorCode = 1u << 11;
-constexpr uint32_t kInterruptTypeNmi = 2u << 8;
-constexpr uint32_t kInterruptTypeHardwareException = 3u << 8;
-constexpr uint32_t kInterruptTypeSoftwareException = 6u << 8;
 constexpr uint16_t kBaseProcessorVpid = 1;
-
-void vmptrld(paddr_t pa) {
-  uint8_t err;
-
-  __asm__ __volatile__("vmptrld %[pa]"
-                       : "=@ccna"(err)  // Set `err` on error (C or Z flag set)
-                       : [pa] "m"(pa)
-                       : "cc", "memory");
-
-  ASSERT(!err);
-}
-
-void vmclear(paddr_t pa) {
-  uint8_t err;
-
-  __asm__ __volatile__("vmclear %[pa]"
-                       : "=@ccna"(err)  // Set `err` on error (C or Z flag set)
-                       : [pa] "m"(pa)
-                       : "cc", "memory");
-
-  ASSERT(!err);
-}
-
-uint64_t vmread(uint64_t field) {
-  uint8_t err;
-  uint64_t val;
-
-  __asm__ __volatile__("vmread %[field], %[val]"
-                       : [val] "=r"(val),
-                         "=@ccna"(err)  // Set `err` on error (C or Z flag set)
-                       : [field] "r"(field)
-                       : "cc");
-  ASSERT(!err);
-  return val;
-}
-
-void vmwrite(uint64_t field, uint64_t val) {
-  uint8_t err;
-
-  __asm__ __volatile__("vmwrite %[val], %[field]"
-                       : "=@ccna"(err)  // Set `err` on error (C or Z flag set)
-                       : [val] "r"(val), [field] "r"(field)
-                       : "cc");
-  ASSERT(!err);
-}
-
-bool has_error_code(uint32_t vector) {
-  switch (vector) {
-    case X86_INT_DOUBLE_FAULT:
-    case X86_INT_INVALID_TSS:
-    case X86_INT_SEGMENT_NOT_PRESENT:
-    case X86_INT_STACK_FAULT:
-    case X86_INT_GP_FAULT:
-    case X86_INT_PAGE_FAULT:
-    case X86_INT_ALIGNMENT_CHECK:
-      return true;
-    default:
-      return false;
-  }
-}
 
 void swap_extended_registers(uint8_t* save_extended_registers, uint64_t& save_xcr0, bool save,
                              uint8_t* load_extended_registers, uint64_t& load_xcr0, bool load) {
@@ -560,149 +495,6 @@ zx::result<> local_apic_maybe_interrupt(AutoVmcs* vmcs, LocalApicState* local_ap
 }
 
 }  // namespace
-
-AutoVmcs::AutoVmcs(paddr_t vmcs_address, bool clear) : vmcs_address_(vmcs_address) {
-  DEBUG_ASSERT(!arch_ints_disabled());
-  DEBUG_ASSERT(!arch_blocking_disallowed());
-  int_state_ = arch_interrupt_save();
-  arch_set_blocking_disallowed(true);
-  apd_.Disable();
-  if (clear) {
-    vmclear(vmcs_address_);
-  }
-  vmptrld(vmcs_address_);
-}
-
-AutoVmcs::~AutoVmcs() {
-  DEBUG_ASSERT(arch_ints_disabled());
-  if (vmcs_address_ != 0) {
-    DEBUG_ASSERT(arch_blocking_disallowed());
-    arch_set_blocking_disallowed(false);
-  }
-  arch_interrupt_restore(int_state_);
-}
-
-void AutoVmcs::Invalidate() {
-  if (vmcs_address_ != 0) {
-    vmcs_address_ = 0;
-    arch_set_blocking_disallowed(false);
-    apd_.Enable();
-  }
-}
-
-void AutoVmcs::InterruptWindowExiting(bool enable) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  uint32_t controls = Read(VmcsField32::PROCBASED_CTLS);
-  if (enable) {
-    controls |= kProcbasedCtlsIntWindowExiting;
-  } else {
-    controls &= ~kProcbasedCtlsIntWindowExiting;
-  }
-  Write(VmcsField32::PROCBASED_CTLS, controls);
-}
-
-void AutoVmcs::IssueInterrupt(uint32_t vector) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  uint32_t interrupt_info = kInterruptInfoValid | (vector & UINT8_MAX);
-  if (vector == X86_INT_BREAKPOINT || vector == X86_INT_OVERFLOW) {
-    // From Volume 3, Section 24.8.3. A VMM should use type hardware exception for all
-    // exceptions other than breakpoints and overflows, which should be software exceptions.
-    interrupt_info |= kInterruptTypeSoftwareException;
-  } else if (vector == X86_INT_NMI) {
-    interrupt_info |= kInterruptTypeNmi;
-  } else if (vector <= X86_INT_VIRT) {
-    // From Volume 3, Section 6.15. All other vectors from 0 to X86_INT_VIRT are exceptions.
-    interrupt_info |= kInterruptTypeHardwareException;
-  }
-  if (has_error_code(vector)) {
-    interrupt_info |= kInterruptInfoDeliverErrorCode;
-    Write(VmcsField32::ENTRY_EXCEPTION_ERROR_CODE, 0);
-  }
-
-  DEBUG_ASSERT((Read(VmcsField32::ENTRY_INTERRUPTION_INFORMATION) & kInterruptInfoValid) == 0);
-  Write(VmcsField32::ENTRY_INTERRUPTION_INFORMATION, interrupt_info);
-}
-
-uint16_t AutoVmcs::Read(VmcsField16 field) const {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  return static_cast<uint16_t>(vmread(static_cast<uint64_t>(field)));
-}
-
-uint32_t AutoVmcs::Read(VmcsField32 field) const {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  return static_cast<uint32_t>(vmread(static_cast<uint64_t>(field)));
-}
-
-uint64_t AutoVmcs::Read(VmcsField64 field) const {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  return vmread(static_cast<uint64_t>(field));
-}
-
-uint64_t AutoVmcs::Read(VmcsFieldXX field) const {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  return vmread(static_cast<uint64_t>(field));
-}
-
-void AutoVmcs::Write(VmcsField16 field, uint16_t val) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  vmwrite(static_cast<uint64_t>(field), val);
-}
-
-void AutoVmcs::Write(VmcsField32 field, uint32_t val) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  vmwrite(static_cast<uint64_t>(field), val);
-}
-
-void AutoVmcs::Write(VmcsField64 field, uint64_t val) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  vmwrite(static_cast<uint64_t>(field), val);
-}
-
-void AutoVmcs::Write(VmcsFieldXX field, uint64_t val) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  vmwrite(static_cast<uint64_t>(field), val);
-}
-
-zx::result<> AutoVmcs::SetControl(VmcsField32 controls, uint64_t true_msr, uint64_t old_msr,
-                                  uint32_t set, uint32_t clear) {
-  DEBUG_ASSERT(vmcs_address_ != 0);
-  uint32_t allowed_0 = static_cast<uint32_t>(BITS(true_msr, 31, 0));
-  uint32_t allowed_1 = static_cast<uint32_t>(BITS_SHIFT(true_msr, 63, 32));
-  if ((allowed_1 & set) != set) {
-    dprintf(INFO, "Failed to set VMCS controls %#x, %#x != %#x\n", static_cast<uint>(controls),
-            allowed_1, set);
-    return zx::error(ZX_ERR_NOT_SUPPORTED);
-  }
-  if ((~allowed_0 & clear) != clear) {
-    dprintf(INFO, "Failed to clear VMCS controls %#x, %#x != %#x\n", static_cast<uint>(controls),
-            ~allowed_0, clear);
-    return zx::error(ZX_ERR_NOT_SUPPORTED);
-  }
-  if ((set & clear) != 0) {
-    dprintf(INFO, "Attempted to set and clear the same VMCS controls %#x\n",
-            static_cast<uint>(controls));
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-
-  // See Volume 3, Section 31.5.1, Algorithm 3, Part C. If the control can be
-  // either 0 or 1 (flexible), and the control is unknown, then refer to the
-  // old MSR to find the default value.
-  uint32_t flexible = allowed_0 ^ allowed_1;
-  uint32_t unknown = flexible & ~(set | clear);
-  uint32_t defaults = unknown & BITS(old_msr, 31, 0);
-  Write(controls, allowed_0 | defaults | set);
-  return zx::ok();
-}
-
-bool cr0_is_invalid(AutoVmcs& vmcs, uint64_t cr0_value) {
-  uint64_t check_value = cr0_value;
-  // From Volume 3, Section 26.3.1.1: PE and PG bits of CR0 are not checked when unrestricted
-  // guest is enabled. Set both here to avoid clashing with X86_MSR_IA32_VMX_CR0_FIXED1.
-  if (vmcs.Read(VmcsField32::PROCBASED_CTLS2) & kProcbasedCtls2UnrestrictedGuest) {
-    check_value |= X86_CR0_PE | X86_CR0_PG;
-  }
-  return cr_is_invalid(check_value, X86_MSR_IA32_VMX_CR0_FIXED0, X86_MSR_IA32_VMX_CR0_FIXED1);
-}
 
 // static
 zx::result<ktl::unique_ptr<Vcpu>> Vcpu::Create(Guest& guest, zx_vaddr_t entry) {

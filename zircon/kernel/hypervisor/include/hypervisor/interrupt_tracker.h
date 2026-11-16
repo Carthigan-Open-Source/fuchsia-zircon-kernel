@@ -91,8 +91,8 @@ class InterruptTracker {
   void Cancel() { rust_interrupt_tracker_cancel(this); }
 
   // Waits for an interrupt.
-  zx::result<> Wait(zx_instant_mono_t deadline, StateInvalidator* invalidator = nullptr) {
-    return zx::make_result(rust_interrupt_tracker_wait(this, deadline, invalidator));
+  zx::result<> Wait(zx_instant_mono_t deadline) {
+    return zx::make_result(rust_interrupt_tracker_wait(this, deadline));
   }
 
  private:

@@ -17,7 +17,6 @@ template <uint32_t N>
 class InterruptBitmap;
 template <uint32_t N>
 class InterruptTracker;
-struct StateInvalidator;
 }  // namespace hypervisor
 
 extern "C" {
@@ -42,8 +41,7 @@ zx_status_t rust_interrupt_tracker_interrupt(hypervisor::InterruptTracker<256>* 
                                              uint32_t vector);
 void rust_interrupt_tracker_cancel(hypervisor::InterruptTracker<256>* tracker);
 zx_status_t rust_interrupt_tracker_wait(hypervisor::InterruptTracker<256>* tracker,
-                                        zx_instant_mono_t deadline,
-                                        hypervisor::StateInvalidator* invalidator);
+                                        zx_instant_mono_t deadline);
 
 }  // extern "C"
 

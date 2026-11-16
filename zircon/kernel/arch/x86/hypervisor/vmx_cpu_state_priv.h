@@ -14,8 +14,6 @@
 
 // clang-format off
 
-#define X86_MSR_IA32_VMX_CR0_FIXED0         0x0486 // CR0 bits fixed to 1 in VMX (if 1)
-#define X86_MSR_IA32_VMX_CR0_FIXED1         0x0487 // CR0 bits fixed to 0 in VMX (if 0)
 #define X86_MSR_IA32_VMX_CR4_FIXED0         0x0488 // CR4 bits fixed to 1 in VMX (if 1)
 #define X86_MSR_IA32_VMX_CR4_FIXED1         0x0489 // CR4 bits fixed to 0 in VMX (if 0)
 

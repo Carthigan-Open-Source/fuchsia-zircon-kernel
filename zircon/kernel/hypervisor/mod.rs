@@ -17,6 +17,5 @@ mod ktrace_ffi;
 pub mod page;
 mod page_ffi;
 pub mod state_invalidator;
-mod state_invalidator_ffi;
 pub mod trap_map;
 mod trap_map_ffi;

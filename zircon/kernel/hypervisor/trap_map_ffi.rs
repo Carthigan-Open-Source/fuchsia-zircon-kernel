@@ -11,18 +11,13 @@ use zx_types::{ZX_OK, zx_gpaddr_t, zx_port_packet_t, zx_status_t};
 
 use crate::object::PortDispatcher;
 
-use super::state_invalidator::StateInvalidator;
 use super::trap_map::{Trap, TrapMap};
 
 /// Queues `packet` on a `Trap`'s port for C++ callers.
 #[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_trap_queue(
-    trap: &Trap,
-    packet: &zx_port_packet_t,
-    invalidator: Option<&mut StateInvalidator>,
-) -> zx_status_t {
-    Status::result_into_raw(trap.queue(packet, invalidator))
+pub extern "C" fn rust_trap_queue(trap: &Trap, packet: &zx_port_packet_t) -> zx_status_t {
+    Status::result_into_raw(trap.queue(packet, None))
 }
 
 /// Returns `true` if `trap` has an associated port.

@@ -27,6 +27,7 @@ kernel_bindgen_crate("guest-bindings") {
   visibility = [ ":*" ]
   headers = [
     "//zircon/kernel/arch/x86/include/arch/hypervisor.h",
+    "vcpu_priv.h",
     "vmx_cpu_state_priv.h",
   ]
   non_rust_deps = [
@@ -41,9 +42,16 @@ kernel_bindgen_crate("guest-bindings") {
   # `VmxRegion` assert their size, alignment and field offsets against the C++
   # types of the same name. The remaining field types of `Guest` are opaque C++
   # facades over Rust types, so only their sizes and alignments are taken from
-  # C++. The VMX CR0/CR4 fixed MSR numbers are shared with vcpu.cc.
+  # C++. The VMX CR4 fixed MSR numbers are shared with vcpu.cc. The C++
+  # `AutoVmcs` is an opaque facade over the Rust type, whose size and alignment
+  # are asserted against it.
   type_allowlist = [
+    "AutoVmcs",
     "Guest",
+    "VmcsField16",
+    "VmcsField32",
+    "VmcsField64",
+    "VmcsFieldXX",
     "VmxInfo",
     "VmxPage",
     "VmxRegion",
@@ -53,6 +61,7 @@ kernel_bindgen_crate("guest-bindings") {
     "hypervisor::TrapMap",
   ]
   opaque_types = [
+    "AutoVmcs",
     "VpidAllocator",
     "hypervisor::Page",
     "hypervisor::GuestPhysicalAspace",
@@ -64,7 +73,18 @@ kernel_bindgen_crate("guest-bindings") {
   function_blocklist = [ ".*" ]
   var_allowlist = [
     "Guest_kMaxGuestVcpus",
-    "X86_MSR_IA32_VMX_CR[04]_FIXED[01]",
+    "X86_MSR_IA32_VMX_CR4_FIXED[01]",
+
+    # Checked against the Rust copies in vmcs.rs while vcpu.cc and vmexit.cc
+    # still use them.
+    "X86_MSR_IA32_VMX_(TRUE_)?(PINBASED|PROCBASED|EXIT|ENTRY)_CTLS2?",
+    "kEntryCtls.*",
+    "kExitCtls.*",
+    "kGuest(Xx|Tr)AccessRights.*",
+    "kInterruptibility.*",
+    "kLinkPointerInvalidate",
+    "kPinbasedCtls.*",
+    "kProcbasedCtls.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   expect_lints = [ "non_upper_case_globals" ]
@@ -80,6 +100,8 @@ kernel_rust_mod("hypervisor-rs") {
     "mod.rs",
     "pv.rs",
     "pv_ffi.rs",
+    "vmcs.rs",
+    "vmcs_ffi.rs",
     "vmx_cpu_state.rs",
     "vmx_cpu_state_ffi.rs",
   ]

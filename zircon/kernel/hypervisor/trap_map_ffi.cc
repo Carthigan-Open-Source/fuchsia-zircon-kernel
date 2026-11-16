@@ -13,8 +13,7 @@
 
 extern "C" {
 
-zx_status_t rust_trap_queue(const hypervisor::Trap* trap, const zx_port_packet_t* packet,
-                            hypervisor::StateInvalidator* invalidator);
+zx_status_t rust_trap_queue(const hypervisor::Trap* trap, const zx_port_packet_t* packet);
 bool rust_trap_has_port(const hypervisor::Trap* trap);
 uint32_t rust_trap_kind(const hypervisor::Trap* trap);
 uint64_t rust_trap_key(const hypervisor::Trap* trap);
@@ -31,8 +30,8 @@ zx_status_t rust_trap_map_find_trap(const hypervisor::TrapMap* trap_map, uint32_
 
 namespace hypervisor {
 
-zx::result<> Trap::Queue(const zx_port_packet_t& packet, StateInvalidator* invalidator) const {
-  return zx::make_result(rust_trap_queue(this, &packet, invalidator));
+zx::result<> Trap::Queue(const zx_port_packet_t& packet) const {
+  return zx::make_result(rust_trap_queue(this, &packet));
 }
 
 bool Trap::HasPort() const { return rust_trap_has_port(this); }

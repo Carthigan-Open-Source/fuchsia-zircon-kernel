@@ -10,7 +10,6 @@
 #include <zircon/syscalls/port.h>
 
 #include <fbl/ref_ptr.h>
-#include <hypervisor/state_invalidator.h>
 #include <kernel/ffi.h>
 #include <kernel/spinlock.h>
 #include <object/port_dispatcher.h>
@@ -25,7 +24,7 @@ class Trap {
   Trap(const Trap&) = delete;
   Trap& operator=(const Trap&) = delete;
 
-  zx::result<> Queue(const zx_port_packet_t& packet, StateInvalidator* invalidator = nullptr) const;
+  zx::result<> Queue(const zx_port_packet_t& packet) const;
   bool HasPort() const;
   uint32_t kind() const;
   uint64_t key() const;

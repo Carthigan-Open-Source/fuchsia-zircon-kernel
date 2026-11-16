@@ -340,7 +340,8 @@ zx::result<> handle_cpuid(const ExitInfo& exit_info, AutoVmcs& vmcs, GuestState&
 zx::result<> handle_hlt(const ExitInfo& exit_info, AutoVmcs& vmcs,
                         LocalApicState& local_apic_state) {
   next_rip(exit_info, vmcs);
-  return local_apic_state.interrupt_tracker.Wait(ZX_TIME_INFINITE, &vmcs);
+  vmcs.Invalidate();
+  return local_apic_state.interrupt_tracker.Wait(ZX_TIME_INFINITE);
 }
 
 zx::result<> handle_cr0_write(AutoVmcs& vmcs, uint64_t val, LocalApicState& local_apic_state) {
@@ -500,7 +501,8 @@ zx::result<> handle_io_instruction(const ExitInfo& exit_info, AutoVmcs& vmcs,
   } else {
     memcpy(packet.guest_io.data, &guest_state.rax, io_info.access_size);
     if ((*trap)->HasPort()) {
-      return (*trap)->Queue(packet, &vmcs);
+      vmcs.Invalidate();
+      return (*trap)->Queue(packet);
     }
     // If there was no port for the range, then return to user-space.
   }
@@ -931,7 +933,8 @@ zx::result<> handle_trap(const ExitInfo& exit_info, AutoVmcs& vmcs, bool read,
       if (!(*trap)->HasPort()) {
         return zx::error(ZX_ERR_BAD_STATE);
       }
-      return (*trap)->Queue(packet, &vmcs);
+      vmcs.Invalidate();
+      return (*trap)->Queue(packet);
     case ZX_GUEST_TRAP_MEM:
       if (exit_info.exit_instruction_length > kMaxInstructionSize) {
         return zx::error(ZX_ERR_INTERNAL);

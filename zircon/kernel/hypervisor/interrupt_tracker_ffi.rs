@@ -13,7 +13,6 @@ use zr::static_assert;
 use zx_status::Status;
 
 use super::interrupt_tracker::{InterruptBitmap, InterruptTracker};
-use super::state_invalidator::{Invalidate, StateInvalidator};
 use crate::platform_rs::timer::InstantMono;
 
 type FfiInterruptBitmap = InterruptBitmap<8, 1>;
@@ -184,22 +183,13 @@ pub extern "C" fn rust_interrupt_tracker_cancel(tracker: &FfiInterruptTracker) {
 ///   calling thread is blocked).
 /// - The calling thread is a running thread with no spinlocks held and no `ChainLockTransaction`
 ///   active.
-/// - If `invalidator` is null, blocking is permitted (`!arch_blocking_disallowed()`, preemption
-///   enabled) on entry to this call.
-/// - If `invalidator` is non-null, it is a valid, properly aligned pointer to a live, exclusively
-///   accessed `hypervisor::StateInvalidator` subobject for the duration of this call whose
-///   `Invalidate()` preconditions hold on entry on the calling thread and whose `Invalidate()`
-///   leaves blocking permitted (`!arch_blocking_disallowed()`, preemption enabled).
+/// - Blocking is permitted (`!arch_blocking_disallowed()`, preemption enabled) on entry to this
+///   call.
 // SAFETY: Symbol name is prefixed and unique across the kernel link unit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_interrupt_tracker_wait(
     tracker: &FfiInterruptTracker,
     deadline: InstantMono,
-    invalidator: *mut StateInvalidator,
 ) -> Result<(), Status> {
-    // SAFETY: By `# Safety` precondition, `invalidator` is either null or a valid, properly aligned
-    // pointer to a live, exclusively accessed `StateInvalidator` (`StateInvalidator` is a
-    // zero-sized `OpaqueFacade`) for the duration of this call.
-    let invalidator = unsafe { invalidator.as_mut() };
-    tracker.wait(deadline, invalidator.map(|invalidator| invalidator as &mut dyn Invalidate))
+    tracker.wait(deadline, None)
 }

@@ -14,17 +14,15 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use debug::dprintf;
 use guest_bindings as bindings;
-// The CR0/CR4 fixed MSRs are shared with C++ (vcpu.cc), so they come from `vmx_cpu_state_priv.h`.
-use guest_bindings::{
-    X86_MSR_IA32_VMX_CR0_FIXED0, X86_MSR_IA32_VMX_CR0_FIXED1, X86_MSR_IA32_VMX_CR4_FIXED0,
-    X86_MSR_IA32_VMX_CR4_FIXED1,
-};
+// The CR4 fixed MSRs are shared with C++ (vcpu.cc), so they come from `vmx_cpu_state_priv.h`.
+use guest_bindings::{X86_MSR_IA32_VMX_CR4_FIXED0, X86_MSR_IA32_VMX_CR4_FIXED1};
 use lazy_init::LazyInit;
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_paddr_t;
 
 use super::invalidate::{InvEpt, invept};
+use super::vmcs::{X86_MSR_IA32_VMX_PROCBASED_CTLS, X86_MSR_IA32_VMX_PROCBASED_CTLS2};
 use crate::arch_rs::max_num_cpus;
 use crate::arch_rs::x86::feature::{X86_FEATURE_VMX, x86_feature_test};
 use crate::arch_rs::x86::registers::X86_CR4_VMXE;
@@ -40,10 +38,10 @@ use crate::ksync_kernel::declare_singleton_mutex;
 const X86_MSR_IA32_FEATURE_CONTROL: u32 = 0x003a;
 /// Basic info.
 const X86_MSR_IA32_VMX_BASIC: u32 = 0x0480;
-/// Primary processor-based VM-execution controls.
-const X86_MSR_IA32_VMX_PROCBASED_CTLS: u32 = 0x0482;
-/// Secondary processor-based VM-execution controls.
-const X86_MSR_IA32_VMX_PROCBASED_CTLS2: u32 = 0x048b;
+/// CR0 bits fixed to 1 in VMX (if 1).
+pub(super) const X86_MSR_IA32_VMX_CR0_FIXED0: u32 = 0x0486;
+/// CR0 bits fixed to 0 in VMX (if 0).
+pub(super) const X86_MSR_IA32_VMX_CR0_FIXED1: u32 = 0x0487;
 /// VPID and EPT Capabilities.
 const X86_MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x048c;
 

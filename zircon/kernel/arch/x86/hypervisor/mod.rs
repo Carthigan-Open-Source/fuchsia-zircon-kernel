@@ -12,5 +12,7 @@ pub mod invalidate;
 mod invalidate_ffi;
 pub mod pv;
 mod pv_ffi;
+pub mod vmcs;
+mod vmcs_ffi;
 pub mod vmx_cpu_state;
 mod vmx_cpu_state_ffi;

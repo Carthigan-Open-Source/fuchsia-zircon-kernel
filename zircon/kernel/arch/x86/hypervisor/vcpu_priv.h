@@ -7,9 +7,17 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_HYPERVISOR_VCPU_PRIV_H_
 #define ZIRCON_KERNEL_ARCH_X86_HYPERVISOR_VCPU_PRIV_H_
 
-#include <arch/arch_interrupt.h>
-#include <hypervisor/state_invalidator.h>
-#include <kernel/auto_preempt_disabler.h>
+#include <lib/zx/result.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <zircon/types.h>
+
+#include <kernel/ffi.h>
+
+// These constants and VMCS fields must match those in arch/x86/hypervisor/vmcs.rs.
+//
+// TODO(https://fxbug.dev/576430432): Remove these once vcpu.cc and vmexit.cc are ported to Rust.
 
 // clang-format off
 
@@ -210,38 +218,94 @@ enum class VmcsFieldXX : uint64_t {
 
 // clang-format on
 
+class AutoVmcs;
+
+// Implemented in Rust in arch/x86/hypervisor/vmcs.rs; exported from vmcs_ffi.rs.
+//
+// TODO(https://fxbug.dev/576430432): Remove these, and the wrappers below, once vcpu.cc and
+// vmexit.cc are ported to Rust.
+//
+// The Rust `rust_auto_vmcs_init`, `rust_auto_vmcs_destroy`, `rust_auto_vmcs_write*`,
+// `rust_auto_vmcs_set_control`, `rust_vmptrld`, `rust_vmclear` and `rust_vmwrite` are unsafe, so
+// callers of the corresponding `AutoVmcs` methods and wrappers below must uphold the `# Safety`
+// requirements documented for them in vmcs.rs.
+extern "C" {
+void rust_auto_vmcs_init(AutoVmcs* vmcs, paddr_t vmcs_address, bool clear);
+void rust_auto_vmcs_destroy(AutoVmcs* vmcs);
+void rust_auto_vmcs_invalidate(AutoVmcs* vmcs);
+void rust_auto_vmcs_interrupt_window_exiting(AutoVmcs* vmcs, bool enable);
+void rust_auto_vmcs_issue_interrupt(AutoVmcs* vmcs, uint32_t vector);
+uint16_t rust_auto_vmcs_read16(const AutoVmcs* vmcs, VmcsField16 field);
+uint32_t rust_auto_vmcs_read32(const AutoVmcs* vmcs, VmcsField32 field);
+uint64_t rust_auto_vmcs_read64(const AutoVmcs* vmcs, VmcsField64 field);
+uint64_t rust_auto_vmcs_read_xx(const AutoVmcs* vmcs, VmcsFieldXX field);
+void rust_auto_vmcs_write16(AutoVmcs* vmcs, VmcsField16 field, uint16_t val);
+void rust_auto_vmcs_write32(AutoVmcs* vmcs, VmcsField32 field, uint32_t val);
+void rust_auto_vmcs_write64(AutoVmcs* vmcs, VmcsField64 field, uint64_t val);
+void rust_auto_vmcs_write_xx(AutoVmcs* vmcs, VmcsFieldXX field, uint64_t val);
+zx_status_t rust_auto_vmcs_set_control(AutoVmcs* vmcs, VmcsField32 controls, uint64_t true_msr,
+                                       uint64_t old_msr, uint32_t set, uint32_t clear);
+bool rust_cr0_is_invalid(const AutoVmcs* vmcs, uint64_t cr0_value);
+void rust_vmptrld(paddr_t pa);
+void rust_vmclear(paddr_t pa);
+void rust_vmwrite(uint64_t field, uint64_t val);
+}  // extern "C"
+
+inline void vmptrld(paddr_t pa) { rust_vmptrld(pa); }
+inline void vmclear(paddr_t pa) { rust_vmclear(pa); }
+inline void vmwrite(uint64_t field, uint64_t val) { rust_vmwrite(field, val); }
+
 // A guard-like object that loads a VMCS within a given scope.
-class AutoVmcs : public hypervisor::StateInvalidator {
+//
+// This is a facade over the Rust `AutoVmcs` in arch/x86/hypervisor/vmcs.rs, which is stored in
+// place in `storage_`.
+class AutoVmcs {
  public:
   // Constructing an AutoVmcs disables interrupts, disables preemption, and
   // marks the calling thread as not being allowed to block (in order to catch
-  // programming errors).  Destroying or |Invalidate|ing restores those previous
-  // states.
-  explicit AutoVmcs(paddr_t vmcs_address_, bool clear = false);
-  ~AutoVmcs();
+  // programming errors). `Invalidate()` restores the previous preemption and
+  // blocking states, and destroying restores all of those previous states.
+  explicit AutoVmcs(paddr_t vmcs_address, bool clear = false) {
+    rust_auto_vmcs_init(this, vmcs_address, clear);
+  }
+  ~AutoVmcs() { rust_auto_vmcs_destroy(this); }
 
-  void Invalidate() override;
-  void InterruptWindowExiting(bool enable);
-  void IssueInterrupt(uint32_t vector);
+  AutoVmcs(const AutoVmcs&) = delete;
+  AutoVmcs(AutoVmcs&&) = delete;
+  AutoVmcs& operator=(const AutoVmcs&) = delete;
+  AutoVmcs& operator=(AutoVmcs&&) = delete;
 
-  uint16_t Read(VmcsField16 field) const;
-  uint32_t Read(VmcsField32 field) const;
-  uint64_t Read(VmcsField64 field) const;
-  uint64_t Read(VmcsFieldXX field) const;
-  void Write(VmcsField16 field, uint16_t val);
-  void Write(VmcsField32 field, uint32_t val);
-  void Write(VmcsField64 field, uint64_t val);
-  void Write(VmcsFieldXX field, uint64_t val);
+  void Invalidate() { rust_auto_vmcs_invalidate(this); }
+  void InterruptWindowExiting(bool enable) {
+    rust_auto_vmcs_interrupt_window_exiting(this, enable);
+  }
+  void IssueInterrupt(uint32_t vector) { rust_auto_vmcs_issue_interrupt(this, vector); }
+
+  uint16_t Read(VmcsField16 field) const { return rust_auto_vmcs_read16(this, field); }
+  uint32_t Read(VmcsField32 field) const { return rust_auto_vmcs_read32(this, field); }
+  uint64_t Read(VmcsField64 field) const { return rust_auto_vmcs_read64(this, field); }
+  uint64_t Read(VmcsFieldXX field) const { return rust_auto_vmcs_read_xx(this, field); }
+  void Write(VmcsField16 field, uint16_t val) { rust_auto_vmcs_write16(this, field, val); }
+  void Write(VmcsField32 field, uint32_t val) { rust_auto_vmcs_write32(this, field, val); }
+  void Write(VmcsField64 field, uint64_t val) { rust_auto_vmcs_write64(this, field, val); }
+  void Write(VmcsFieldXX field, uint64_t val) { rust_auto_vmcs_write_xx(this, field, val); }
 
   zx::result<> SetControl(VmcsField32 controls, uint64_t true_msr, uint64_t old_msr, uint32_t set,
-                          uint32_t clear);
+                          uint32_t clear) {
+    return zx::make_result(
+        rust_auto_vmcs_set_control(this, controls, true_msr, old_msr, set, clear));
+  }
 
  private:
-  AutoPreemptDisabler apd_{AutoPreemptDisabler::Defer};
-  paddr_t vmcs_address_;
-  interrupt_saved_state_t int_state_;
+  // The size of the Rust `AutoVmcs`, which is asserted against this type in vmcs.rs: an
+  // `AutoPreemptDisabler`, a `paddr_t` and an `interrupt_saved_state_t`.
+  static constexpr size_t kStorageSize = 24;
+
+  [[maybe_unused]] OpaqueStorage<kStorageSize, 8> storage_;
 };
 
-bool cr0_is_invalid(AutoVmcs& vmcs, uint64_t cr0_value);
+inline bool cr0_is_invalid(const AutoVmcs& vmcs, uint64_t cr0_value) {
+  return rust_cr0_is_invalid(&vmcs, cr0_value);
+}
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_HYPERVISOR_VCPU_PRIV_H_
