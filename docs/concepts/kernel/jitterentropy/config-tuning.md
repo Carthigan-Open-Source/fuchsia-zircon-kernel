@@ -19,7 +19,7 @@ or to do a more thorough job of optimizing the parameters).
 The following tunable parameters control how fast jitterentropy runs, and how fast it collects
 entropy:
 
-### [`kernel.jitterentropy.ll`](/docs/reference/kernel/kernel_cmdline.md#kernel-jitterentropy-ll-num)
+### [kernel.jitterentropy.ll](/docs/gen/boot-options.md)
 
 "`ll`" stands for "LFSR loops". Jitterentropy uses a (deliberately inefficient implementation of a)
 LFSR to exercise the CPU, as part of its noise generation. The inner loop shifts the LFSR 64 times;
@@ -35,7 +35,7 @@ loops in a "random-ish" way. As described in [the basic config doc](config-basic
 the use of `kernel.jitterentropy.ll=0`.
 
 
-### [`kernel.jitterentropy.ml`](/docs/reference/kernel/kernel_cmdline.md#kernel-jitterentropy-ml-num)
+### [kernel.jitterentropy.ml](/docs/gen/boot-options.md)
 
 "`ml`" stands for "memory access loops". Jitterentropy walks through a moderately large chunk of
 RAM, reading and writing each byte. The size of the chunk and access pattern are controlled by the
@@ -47,7 +47,7 @@ this on RPi3 and qemu-arm64 so far.
 Much like `kernel.jitterentropy.ll`, if you set `kernel.jitterentropy.ml=0`, then jitterentropy will
 choose a "random-ish" value for the memory access loop count. I also discourage this.
 
-### [`kernel.jitterentropy.bs`](/docs/reference/kernel/kernel_cmdline.md#kernel-jitterentropy-bs-num)
+### [kernel.jitterentropy.bs](/docs/gen/boot-options.md)
 
 "`bs`" stands for "block size". Jitterentropy divides its chunk of RAM into blocks of this size. The
 memory access loop starts with byte 0 of block zero, then "byte -1" of block 1 (which is actually
@@ -57,7 +57,7 @@ so on. This pattern ensures that every byte gets hit, and most accesses go into 
 I have usually tested jitterentropy with `kernel.jitterentropy.bs=64`, based on the size of a cache
 line. I haven't tested yet to see whether there's a better option on some/all platforms.
 
-### [`kernel.jitterentropy.bc`](/docs/reference/kernel/kernel_cmdline.md#kernel-jitterentropy-bc-num)
+### [kernel.jitterentropy.bc](/docs/gen/boot-options.md)
 
 "`bc`" stands for "block count". Jitterentropy uses this many blocks of RAM, each of size
 `kernel.jitterentropy.bs`, in its memory access loops.
@@ -70,7 +70,7 @@ in the comment before `jent_memaccess` suggests choosing the block size and coun
 used is bigger than L1. Confusingly, the default values in upstream jitterentropy (block size = 32,
 block count = 64) aren't big enough to overflow L1.
 
-## Tuning process
+## Tuning process {:#tuning-process}
 
 The basic idea is simple: on a particular target device, try different values for the parameters.
 Collect a large amount of data for each parameter set (ideally around 1MB), then
@@ -84,12 +84,13 @@ monotonic and has a high enough resolution and variability). A more accurate tes
 for each set of parameters: once to collect around 1MB of data for analysis, and a second time to
 boot with the "right" amount of entropy (as computed according to the entropy estimate in the first
 phase, with appropriate safety margins, etc. See
-["Determining the entropy\_per\_1000\_bytes statistic"](#determining-the-entropy_per_1000_bytes-statistic),
+["Determining the entropy\_per\_1000\_bytes
+statistic"](#determining-the-entropy-per-1000-bytes-statistic),
 below). This second phase of testing simulates a real boot, including the startup tests. After
 completing the second phase, choose the parameter set that boots fastest. Of course, each phase of
 testing should be repeated a few times to reduce random variations.
 
-## Determining the entropy\_per\_1000\_bytes statistic
+## Determining the entropy\_per\_1000\_bytes statistic {:#determining-the-entropy-per-1000-bytes-statistic}
 
 The `crypto::entropy::Collector` interface in
 [kernel/lib/crypto/include/lib/crypto/entropy/collector.h](/zircon/kernel/lib/crypto/include/lib/crypto/entropy/collector.h)

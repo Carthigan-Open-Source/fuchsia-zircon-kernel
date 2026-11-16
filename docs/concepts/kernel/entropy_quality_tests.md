@@ -147,7 +147,7 @@ under test. So far I've usually exported the data file manually via `netcp`.
 Other options include `scp` if you build with the correct Fuchsia packages, or
 saving to persistent storage.
 
-## Running the NIST test suite
+## Running the NIST test suite {:#running-the-nist-test-suite}
 
 Note: The NIST tests aren't actually mirrored in Fuchsia yet. Today, you need
 to clone the tests from the [NIST SP800-90B Entropy Assessment][nist-entropy-assessment]{:.external}
