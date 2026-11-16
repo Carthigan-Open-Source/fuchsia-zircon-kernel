@@ -18,7 +18,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "core:tests",
-    "ctor:tests",
     "debugger:tests",
     "device-enumeration:device-enumeration-tests",
     "dlopen-indirect-deps:tests",

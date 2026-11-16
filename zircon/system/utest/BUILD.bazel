@@ -11,6 +11,7 @@ test_suite(
         "//zircon/system/utest/cleanup:cleanup-test",
         "//zircon/system/utest/compiler:compiler-test",
         "//zircon/system/utest/cprng:cprng-test",
+        "//zircon/system/utest/ctor:tests",
         "//zircon/system/utest/errno:errno-test",
         "//zircon/system/utest/exit:exit-test",
         "//zircon/system/utest/fpu:fpu-test",
