@@ -37,7 +37,7 @@ use pin_init::stack_pin_init;
 use super::cmpctmalloc::cmpct_get_size;
 use super::cmpctmalloc::{
     HEAP_MAX_ALLOC_SIZE, cmpct_alloc, cmpct_free, cmpct_get_cookie, cmpct_get_info, cmpct_init,
-    cmpct_memalign, cmpct_set_cookie, cmpct_set_fill_on_alloc_threshold, cmpct_sized_free,
+    cmpct_memalign, cmpct_set_cookie, cmpct_sized_free,
 };
 #[cfg(kernel_memory_profiler)]
 use super::profile::HeapProfileMap;
@@ -727,13 +727,6 @@ pub unsafe fn heap_report_alloc_failure(size: usize) {
         size,
         free_count: 0,
     });
-}
-
-/// FFI entry point for [`cmpct_set_fill_on_alloc_threshold`].
-// SAFETY: The symbol name is unique and matches the C FFI declaration in cmpctmalloc.h.
-#[inline(always)]
-pub(crate) fn rust_cmpct_set_fill_on_alloc_threshold(size: usize) {
-    cmpct_set_fill_on_alloc_threshold(size);
 }
 
 /// Console diagnostic helpers for the kernel heap.

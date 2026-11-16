@@ -91,11 +91,3 @@ pub extern "C" fn rust_profile_track_alloc(size: usize) -> u32 {
 pub extern "C" fn rust_profile_track_free(handle: u32, size: usize) {
     super::heap_wrapper::profile_track_free(handle, size)
 }
-
-// TODO(https://fxbug.dev/565806419): Remove once all C/C++ callers are ported to Rust.
-/// C FFI entry point for [`super::heap_wrapper::rust_cmpct_set_fill_on_alloc_threshold`].
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(export_name = "rust_cmpct_set_fill_on_alloc_threshold")]
-pub extern "C" fn rust_cmpct_set_fill_on_alloc_threshold(size: usize) {
-    super::heap_wrapper::rust_cmpct_set_fill_on_alloc_threshold(size)
-}

@@ -205,7 +205,7 @@ mod platform {
 
 #[cfg(feature = "userspace")]
 mod platform {
-    pub use crate::cmpctmalloc_ffi::{heap_page_alloc, heap_page_free, heap_report_alloc_failure};
+    pub use crate::tests::{heap_page_alloc, heap_page_free, heap_report_alloc_failure};
 
     // When built in a host (aka non-kernel) environment it is assumed to be for testing and so we
     // want to make sure that debug assertions are correctly enabled. This is to prevent any
@@ -283,7 +283,6 @@ mod platform {
 
 bitflags! {
     /// Options controlling `cmpct_dump` output.
-    #[repr(transparent)]
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct CmpctDumpOptions: u8 {
         /// Standard dump output.
@@ -294,9 +293,6 @@ bitflags! {
         const VERBOSE = 0x2;
     }
 }
-
-zr::static_assert!(size_of::<CmpctDumpOptions>() == 1);
-zr::static_assert!(align_of::<CmpctDumpOptions>() == 1);
 
 use debug_fill::*;
 
