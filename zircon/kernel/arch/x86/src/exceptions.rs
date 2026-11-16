@@ -1263,8 +1263,10 @@ pub unsafe fn arch_fill_in_exception_context(
 /// `x86_percpu`, and `ConstructFirstThread` has completed, with the current thread in the
 /// `THREAD_RUNNING` state (whose `KernelStack` metadata is not concurrently modified) in a context
 /// where interrupts are enabled, blocking is permitted, and no spinlocks, thread lock, dispatcher
-/// locks, lockdep-tracked locks, or active `ChainLockTransaction` are held.
-pub(super) unsafe fn dispatch_user_policy_exception(
+/// locks, lockdep-tracked locks, or active `ChainLockTransaction` are held. Any pre-installed
+/// `suspended_general_regs` on the current thread must point to a valid, writable, unaliased
+/// general-register frame.
+pub unsafe fn dispatch_user_policy_exception(
     policy_exception_code: u32,
     policy_exception_data: u32,
 ) -> Result<(), Status> {

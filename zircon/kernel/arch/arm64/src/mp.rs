@@ -323,9 +323,15 @@ pub(super) fn arch_set_restricted_flag(restricted: bool) {
 
 /// Returns the calling CPU's flag that tracks whether it is in restricted mode.
 ///
-/// x20 points at the calling CPU's `arm64_percpu`, as for [`arch_set_restricted_flag`].
+/// Call with interrupts or preemption disabled so the calling thread cannot migrate across CPUs
+/// and observe a stale flag.
+///
+/// # Safety
+///
+/// `x20` must already point to the calling CPU's initialized `arm64_percpu` (after
+/// `arm64_init_percpu_early`).
 #[inline(always)]
-pub(super) fn arch_get_restricted_flag() -> bool {
+pub unsafe fn arch_get_restricted_flag() -> bool {
     read_percpu_field!(in_restricted_mode) != 0
 }
 

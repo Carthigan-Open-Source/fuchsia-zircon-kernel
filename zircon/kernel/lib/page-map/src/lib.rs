@@ -394,9 +394,7 @@ mod tests {
     use crate::vm::pmm;
     use fbl::HasRefCount;
     use pin_init::stack_pin_init;
-    use unittest::{
-        assert_eq, assert_err, assert_false, assert_true, expect_eq, expect_ge, unwrap_ok,
-    };
+    use unittest::{assert_eq, assert_err, assert_false, assert_true, expect_eq, expect_ge};
 
     // A helper that creates a VMO of a given size.
     fn make_vmo(size: usize) -> Result<RefPtr<VmObjectPaged>, Status> {
@@ -641,40 +639,5 @@ mod tests {
         expect_eq!(1, vmo.ref_count().ref_count_debug());
 
         assert_false!(a1.is_valid() || a2.is_valid());
-    }
-
-    /// Tests that an `Accessor` survives the `into_raw`/`from_raw` round trip used for C++.
-    #[test]
-    fn accessor_into_raw_from_raw_round_trip() {
-        let vmo = make_vmo(page::SIZE);
-        assert_true!(vmo.is_ok());
-        let vmo = vmo.unwrap();
-        stack_pin_init!(let pm = PageMap::new());
-        let accessor = unwrap_ok!(pm.as_ref().make_accessor::<SomeStruct>(vmo.clone(), 0));
-        let value = SomeStruct { field_a: 7, field_b: 8, field_c: 9 };
-        accessor.write(&value);
-        let observed = vmo.ref_count().ref_count_debug();
-
-        // `into_raw` keeps the reference on the entry, and so on the VMO.
-        let (entry, object) = accessor.into_raw();
-        assert_true!(entry.is_some() && object.is_some());
-        expect_eq!(vmo.ref_count().ref_count_debug(), observed);
-
-        // SAFETY: `entry` and `object` were just returned by `into_raw` on an `Accessor` of `pm`,
-        // which outlives the reconstructed `Accessor`.
-        let accessor = unsafe { Accessor::<SomeStruct>::from_raw(entry, object) };
-        assert_true!(accessor.is_valid());
-        assert_true!(accessor.read().as_bytes() == value.as_bytes());
-
-        // Dropping the reconstructed `Accessor` releases the reference.
-        drop(accessor);
-        expect_eq!(1, vmo.ref_count().ref_count_debug());
-
-        // An invalid `Accessor` round trips as an invalid `Accessor`.
-        let (entry, object) = Accessor::<SomeStruct>::default().into_raw();
-        assert_true!(entry.is_none() && object.is_none());
-        // SAFETY: `entry` and `object` are `None`.
-        let accessor = unsafe { Accessor::<SomeStruct>::from_raw(entry, object) };
-        assert_false!(accessor.is_valid());
     }
 }

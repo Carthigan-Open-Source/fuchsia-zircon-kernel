@@ -446,7 +446,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/cpuid.rs",
     "src/crashlog.rs",
     "src/debugger.rs",
-    "src/debugger_ffi.rs",
     "src/descriptor.rs",
     "src/descriptor_ffi.rs",
     "src/exceptions.rs",

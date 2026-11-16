@@ -36,9 +36,14 @@ pub type ArchThreadGetBlockedFpFn = unsafe fn(*const Thread) -> usize;
 pub type ArchSetSuspendedGeneralRegsFn =
     unsafe extern "C" fn(*mut core::ffi::c_void, GeneralRegsSource, *mut core::ffi::c_void);
 pub type ArchResetSuspendedGeneralRegsFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+pub type ArchGetInstructionPointerFn =
+    unsafe fn(GeneralRegsSource, *const core::ffi::c_void) -> usize;
+pub type ArchSetReturnInstructionPointerFn =
+    unsafe fn(GeneralRegsSource, *mut core::ffi::c_void, usize) -> Result<(), Status>;
 
 // Per-CPU state and spinlock function pointer type aliases (see kernel/spinlock.rs).
 pub type ArchCurrCpuNumFn = fn() -> cpu_num_t;
+pub type ArchGetRestrictedFlagFn = unsafe fn() -> bool;
 pub type ArchSpinLockNonInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t);
 pub type ArchSpinLockTraceInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t, EncodedLockId);
 pub type ArchSpinTrylockFn = unsafe fn(&AtomicU32, cpu_num_t) -> bool;
@@ -81,9 +86,12 @@ macro_rules! assert_arch_signatures {
             let _: ArchThreadGetBlockedFpFn = $arch::arch_thread_get_blocked_fp;
             let _: ArchSetSuspendedGeneralRegsFn = $arch::arch_set_suspended_general_regs;
             let _: ArchResetSuspendedGeneralRegsFn = $arch::arch_reset_suspended_general_regs;
+            let _: ArchGetInstructionPointerFn = $arch::arch_get_instruction_pointer;
+            let _: ArchSetReturnInstructionPointerFn = $arch::arch_set_return_instruction_pointer;
 
             // Per-CPU state and spinlock signatures
             let _: ArchCurrCpuNumFn = $arch::arch_curr_cpu_num;
+            let _: ArchGetRestrictedFlagFn = $arch::arch_get_restricted_flag;
             let _: ArchSpinLockNonInstrumentedFn = $arch::arch_spin_lock_non_instrumented;
             let _: ArchSpinLockTraceInstrumentedFn = $arch::arch_spin_lock_trace_instrumented;
             let _: ArchSpinTrylockFn = $arch::arch_spin_trylock;

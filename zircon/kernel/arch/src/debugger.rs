@@ -329,6 +329,43 @@ pub unsafe fn arch_set_single_step(thread: *mut Thread, in_: *const u8) -> Resul
     }
 }
 
+/// Returns the instruction pointer from `gregs` according to `source`
+/// (`arch_get_instruction_pointer`).
+///
+/// # Safety
+///
+/// `source` must be a valid non-[`None`](super::GeneralRegsSource::None)
+/// [`super::GeneralRegsSource`] supported by the target architecture (`Iframe`, or `Syscall` on
+/// `x86_64`), and `gregs` must be non-null, properly aligned, and point to a valid, initialized
+/// general register frame matching `source` that is not mutated for the duration of the call.
+#[inline(always)]
+pub unsafe fn get_instruction_pointer(
+    source: super::GeneralRegsSource,
+    gregs: *const core::ffi::c_void,
+) -> usize {
+    // SAFETY: Caller guarantees `source` and `gregs` are valid and match for reads.
+    unsafe { super::arch_get_instruction_pointer(source, gregs) }
+}
+
+/// Sets the return instruction pointer in `gregs` to `ip` (`arch_set_return_instruction_pointer`).
+///
+/// # Safety
+///
+/// `source` must be a valid non-[`None`](super::GeneralRegsSource::None)
+/// [`super::GeneralRegsSource`] supported by the target architecture (`Iframe`, or `Syscall` on
+/// `x86_64`), and `gregs` must be non-null, properly aligned, and point to a valid, initialized
+/// general register frame matching `source` with exclusive mutable access (no live references or
+/// concurrent accesses) for the duration of the call.
+#[inline(always)]
+pub unsafe fn set_return_instruction_pointer(
+    source: super::GeneralRegsSource,
+    gregs: *mut core::ffi::c_void,
+    ip: usize,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `source` and `gregs` are valid and uniquely writable.
+    unsafe { super::arch_set_return_instruction_pointer(source, gregs, ip) }
+}
+
 /// Returns whether ARM64 SVE register state is supported on this system.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]

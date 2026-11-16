@@ -656,9 +656,6 @@ void rust_thread_call_migrate_fn_locked(Thread* thread, ThreadMigrateStage stage
 void rust_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
 void rust_thread_set_context_switch_fn(Thread* thread, void (*func)(void* ctx), void* ctx);
 void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
-bool rust_thread_save_user_state_locked(Thread* thread);
-void rust_thread_restore_user_state_locked(Thread* thread);
-void rust_thread_current_do_suspend();
 
 }  // extern "C"
 
@@ -859,19 +856,6 @@ struct Thread : public ChainLockable {
     rust_thread_set_context_switch_fn_locked(this, fn.func, fn.ctx);
   }
 
-  void SignalCheckRestartableSequenceIfNeeded() {
-    if (likely(!rseq_accessor_.IsValid())) {
-      return;
-    }
-    set_signals(THREAD_SIGNAL_CHECK_RSEQ);
-  }
-
-  void set_rseq_accessor(page_map::Accessor<zx_rseq_t> accessor) {
-    rseq_accessor_ = ktl::move(accessor);
-  }
-
-  void CheckRestartableSequence(GeneralRegsSource source, void* gregs);
-
   void OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const {
     rust_thread_owner_name(this, &out_name);
   }
@@ -890,10 +874,6 @@ struct Thread : public ChainLockable {
   //
   // Caller must hold the thread's lock.
   bool IsUserStateSavedLocked() const TA_REQ(get_lock()) { return user_state_saved_; }
-
-  // Request a thread to check if it should sample its backtrace. When the thread returns to
-  // usermode, it will take a sample of its userstack if sampling is enabled.
-  static void SignalSampleStack(Timer* t, zx_instant_mono_t, void* session_id);
 
   // All of these operations implicitly operate on the current thread.
   struct Current {
@@ -914,23 +894,6 @@ struct Thread : public ChainLockable {
     static zx_status_t SleepRelative(zx_duration_mono_t delay) {
       return rust_thread_current_sleep_relative(delay);
     }
-
-    // Transition the current thread to the THREAD_SUSPENDED state.
-    static void DoSuspend() { rust_thread_current_do_suspend(); }
-
-    // Write the current thread's stack to the assigned sampler buffers
-    static void DoSampleStack(GeneralRegsSource source, void* gregs);
-
-    // Process any pending thread signals.
-    //
-    // This method may never return if the thread has a pending kill signal.
-    //
-    // Interrupt state - This method modifies interrupt state.  It is critical that this method be
-    // called with interrupts disabled to eliminate a "lost wakeup" race condition.  While
-    // interrupts must be disabled prior to call this method, the method may re-enable them during
-    // the processing of certain signals.  This method guarantees that if it does return, it will do
-    // so with interrupts disabled.
-    static void ProcessPendingSignals(GeneralRegsSource source, void* gregs);
 
     // Migrates the current thread to the CPU identified by target_cpu.
     static void MigrateToCpu(cpu_num_t target_cpu) { SetCpuAffinity(cpu_num_to_mask(target_cpu)); }
@@ -1209,25 +1172,6 @@ struct Thread : public ChainLockable {
   };
   // Dpc callback used for cleaning up a detached Thread's resources.
   static void FreeDpc(Dpc* dpc) { rust_thread_free_dpc(*dpc); }
-
-  // Save the arch-specific user state.
-  //
-  // Returns true when the user state will later need to be restored.
-  [[nodiscard]] bool SaveUserStateLocked() TA_REQ(get_lock()) {
-    return rust_thread_save_user_state_locked(this);
-  }
-
-  // Restore the arch-specific user state.
-  void RestoreUserStateLocked() TA_REQ(get_lock()) { rust_thread_restore_user_state_locked(this); }
-
-  // This should only be accessed from the current thread.
-  void set_restricted_kick_pending(bool value) {
-    if (value) {
-      flags_.fetch_or(THREAD_FLAG_RESTRICTED_KICK_PENDING, ktl::memory_order_relaxed);
-    } else {
-      flags_.fetch_and(~THREAD_FLAG_RESTRICTED_KICK_PENDING, ktl::memory_order_relaxed);
-    }
-  }
 
   __NO_RETURN void ExitLocked(int retcode) TA_REQ(get_lock());
 

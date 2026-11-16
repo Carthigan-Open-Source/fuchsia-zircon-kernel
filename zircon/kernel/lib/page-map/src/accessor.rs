@@ -5,8 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 use super::{Entry, PageMap};
+use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -19,7 +20,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// then issuing a compiler barrier to prevent copy elision.  See also `barrier_after_copy_to`.
 ///
 /// `Accessor` has the same layout as the C++ `page_map::Accessor` in `<lib/page-map/accessor.h>`,
-/// so it can be handed to C++ with `into_raw` and released from C++ with
+/// so C++ types embedding an `Accessor` field can release it in their destructor with
 /// `rust_page_map_release_entry`.
 ///
 /// Instances of `Accessor` are not safe for concurrent use (i.e. not thread-safe).
@@ -28,17 +29,23 @@ pub struct Accessor<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> {
     /// Many `Accessor` instances may refer to a single `Entry`.  `Entry` must outlive its
     /// `Accessor`s.
     ///
+    /// Stored as `NonNull<c_void>` so `Accessor` (and types embedding it, such as `Thread`)
+    /// remains FFI-safe (`improper_ctypes`-clean) without requiring `Entry` to be `#[repr(C)]`.
+    ///
     /// May be `None` if this object was used as the source of a move operation (see `take`).
-    entry: Option<NonNull<Entry>>,
+    entry: Option<NonNull<c_void>>,
     /// May be `None` if this object was used as the source of a move operation (see `take`).
     object: Option<NonNull<T>>,
     /// The `PageMap` that owns `entry` must outlive this `Accessor`.
     _page_map: PhantomData<&'a PageMap>,
 }
 
-// The C++ `page_map::Accessor` is two pointers.
+// Keep layout and field order in sync with C++ `page_map::Accessor` in
+// `//zircon/kernel/lib/page-map/include/lib/page-map/accessor.h`.
 zr::static_assert!(size_of::<Accessor<'static, u64>>() == 2 * size_of::<usize>());
 zr::static_assert!(align_of::<Accessor<'static, u64>>() == align_of::<usize>());
+zr::static_assert!(offset_of!(Accessor<'static, u64>, entry) == 0);
+zr::static_assert!(offset_of!(Accessor<'static, u64>, object) == size_of::<usize>());
 
 // SAFETY: An `Accessor` only refers to its `Entry` and object through raw pointers, and releasing
 // its `Entry` (see `Entry::release`) synchronizes through the owning `PageMap`'s `lock`, so an
@@ -65,40 +72,33 @@ impl<T: FromBytes + IntoBytes + Immutable + KnownLayout> Drop for Accessor<'_, T
 impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
     /// Construct an `Accessor` for the existing `entry` and `object`.
     ///
-    /// This is the inverse of `into_raw`.
-    ///
     /// # Safety
     ///
     /// Either `entry` and `object` must both be `None`, or both must be `Some` such that:
-    ///   - they were returned by `into_raw` on an `Accessor<'a, T>`, or obtained by incrementing
-    ///     `entry`'s accessor count for `object`, and that accessor reference has not yet been
-    ///     released
+    ///   - the caller obtained an accessor reference on `entry` for `object`, and that accessor
+    ///     reference has not yet been released
     ///   - `object` points to a properly aligned `T` wholly contained within `entry`'s mapped page
     ///   - `entry` and the `PageMap` that owns it outlive `'a`.
-    pub unsafe fn from_raw(entry: Option<NonNull<Entry>>, object: Option<NonNull<T>>) -> Self {
-        Self { entry, object, _page_map: PhantomData }
-    }
-
-    /// Consumes this `Accessor` without releasing its reference to its `Entry` and returns its
-    /// `Entry` and object pointers.
-    ///
-    /// Pass the returned pointers to `from_raw` (or to C++, which releases the reference with
-    /// `rust_page_map_release_entry`) to avoid leaking the reference.
-    pub fn into_raw(self) -> (Option<NonNull<Entry>>, Option<NonNull<T>>) {
-        let this = core::mem::ManuallyDrop::new(self);
-        (this.entry, this.object)
+    pub(super) unsafe fn from_raw(
+        entry: Option<NonNull<Entry>>,
+        object: Option<NonNull<T>>,
+    ) -> Self {
+        Self { entry: entry.map(NonNull::cast), object, _page_map: PhantomData }
     }
 
     /// Returns true if this instance is valid.
     ///
     /// Invalid instances are akin to null pointers.  Only valid instances may be read/written.
+    #[inline]
     pub fn is_valid(&self) -> bool {
-        self.entry.is_some()
+        debug_assert_eq!(self.entry.is_some(), self.object.is_some());
+        self.object.is_some()
     }
 
     /// `Accessor` is a move-only type.
     ///
     /// Moves out of this instance, which will be invalidated.
+    #[inline]
     pub fn take(&mut self) -> Self {
         core::mem::take(self)
     }
@@ -108,6 +108,7 @@ impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
     /// # Panics
     ///
     /// Panics if called on an invalid instance.
+    #[inline]
     pub fn read(&self) -> T {
         let object = self.object.expect("read() called on an invalid Accessor");
         // SAFETY: `object` points to a properly aligned `T` within the page that `entry` keeps
@@ -123,6 +124,7 @@ impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
     /// # Panics
     ///
     /// Panics if called on an invalid instance.
+    #[inline]
     pub fn write(&self, src: &T) {
         let object = self.object.expect("write() called on an invalid Accessor");
         // SAFETY: `object` points to a properly aligned `T` within the page that `entry` keeps
@@ -143,6 +145,7 @@ impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
     ///
     /// Panics if called on an invalid instance.
     #[doc(hidden)]
+    #[inline]
     pub unsafe fn read_field_raw<F: FromBytes + IntoBytes + Immutable>(
         &self,
         project: impl FnOnce(*mut T) -> *mut F,
@@ -169,6 +172,7 @@ impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
     ///
     /// Panics if called on an invalid instance.
     #[doc(hidden)]
+    #[inline]
     pub unsafe fn write_field_raw<F: FromBytes + IntoBytes + Immutable>(
         &self,
         project: impl FnOnce(*mut T) -> *mut F,
@@ -209,7 +213,7 @@ impl<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> Accessor<'a, T> {
         if let Some(entry) = self.entry {
             // SAFETY: This `Accessor` holds an accessor reference on `entry`, which it gives up
             // here and never uses again.
-            unsafe { Entry::release(entry) };
+            unsafe { Entry::release(entry.cast()) };
             self.entry = None;
             self.object = None;
         }

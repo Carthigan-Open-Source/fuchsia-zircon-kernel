@@ -20,7 +20,6 @@
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
-#include <lib/thread_sampler/thread_sampler.h>
 #include <lib/zircon-internal/macros.h>
 #include <platform.h>
 #include <stdio.h>
@@ -28,8 +27,6 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
-#include <arch/debugger.h>
-#include <arch/exception.h>
 #include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <arch/thread.h>
@@ -42,14 +39,11 @@
 #include <kernel/lockdep.h>
 #include <kernel/mp.h>
 #include <kernel/percpu.h>
-#include <kernel/restricted.h>
 #include <kernel/scheduler.h>
 #include <kernel/thread_ffi.h>
-#include <kernel/timer.h>
 #include <ktl/atomic.h>
 #include <lk/main.h>
 #include <lockdep/lockdep.h>
-#include <object/process_dispatcher.h>
 #include <object/thread_dispatcher.h>
 #include <vm/kstack.h>
 #include <vm/vm.h>
@@ -63,9 +57,6 @@
 //
 // counts the number of detached Threads that exited. Never decreases.
 KCOUNTER(thread_detached_exit_count, "thread.detached_exit")
-// counts the number of failed samples
-KCOUNTER(thread_sampling_failed, "thread.sampling_failed")
-KCOUNTER(rseq_bad_ip, "rseq.bad_ip")
 
 namespace {
 
@@ -354,261 +345,6 @@ __NO_RETURN void Thread::Current::Exit(int retcode) {
   panic("somehow fell through thread_exit()\n");
 }
 
-void Thread::SignalSampleStack(Timer* timer, zx_instant_mono_t, void* session_id) {
-  // Regardless of if the thread is marked to be sampled or not we'll set the sample_stack thread
-  // signal. This reduces the time we spend in the interrupt context and means we don't need to grab
-  // a lock here. When we handle the thread signal in ProcessPendingSignals we'll check if the
-  // thread actually needs to be sampled.
-  Thread* current_thread = Thread::Current::Get();
-  current_thread->sampling_session_.store(reinterpret_cast<uint64_t>(session_id));
-  current_thread->canary_.Assert();
-  current_thread->set_signals(THREAD_SIGNAL_SAMPLE_STACK);
-
-  // We set the timer here as opposed to when we handle the THREAD_SIGNAL_SAMPLE_STACK as a thread
-  // could be suspended or killed before the sample signal is handled.
-  sampler::gThreadSampler.RescheduleMarking();
-}
-
-void Thread::Current::DoSampleStack(GeneralRegsSource source, void* gregs) {
-  DEBUG_ASSERT(!arch_ints_disabled());
-  Thread* current_thread = Thread::Current::Get();
-
-  // Make sure the sample signal wasn't cleared while we were running the
-  // callback.
-  if (current_thread->signals() & THREAD_SIGNAL_SAMPLE_STACK) {
-    current_thread->clear_signals(THREAD_SIGNAL_SAMPLE_STACK);
-
-    if (current_thread->user_thread() == nullptr) {
-      // There's no user thread to sample, just move on.
-      return;
-    }
-
-    // If a thread was marked to be sampled but was first suspended, it may now be long after the
-    // sampling session has ended. sampler::ThreadSampler::SampleThread grabs the global state,
-    // checks if it's still valid.
-    auto sampler_result =
-        sampler::ThreadSampler::SampleThread(current_thread->pid(), current_thread->tid(), source,
-                                             gregs, current_thread->sampling_session_.load());
-    if (sampler_result.is_error()) {
-      kcounter_add(thread_sampling_failed, 1);
-    }
-  }
-}
-
-// Enforce stack-frame isolation here so full-LTO never inlines `ProcessPendingSignals`'s stack
-// frame into top-level `exception_handler`, whose stack frame remains live across nested IRQs.
-__NO_INLINE void Thread::Current::ProcessPendingSignals(GeneralRegsSource source, void* gregs) {
-  // Prior to calling this method, interrupts must be disabled.  This method may enable interrupts,
-  // but if it does, it will disable them prior to returning.
-  //
-  // TODO(maniscalco): Refer the reader to the to-be-written theory of operations documentation for
-  // kernel thread signals.
-  DEBUG_ASSERT(arch_ints_disabled());
-
-  Thread* const current_thread = Thread::Current::Get();
-
-  // IF we're currently in restricted mode, we may decide to exit to normal mode instead as part
-  // of signal processing. Store this information in a local so that we can process all signals
-  // before actually exiting.
-  bool exit_to_normal_mode = false;
-  bool sampled_stack = false;
-
-  // It's possible for certain signals to be asserted, processed, and then re-asserted during this
-  // method so loop until there are no pending signals.
-  unsigned int signals;
-  while ((signals = current_thread->signals()) != 0) {
-    // THREAD_SIGNAL_KILL
-    //
-    // We check this signal first because if asserted, the thread will terminate so there's no point
-    // in checking other signals before kill.
-    if (signals & THREAD_SIGNAL_KILL) {
-      // We're going to call Exit, which generates a user-visible exception on user threads.  If
-      // this thread has user mode component, call arch_set_suspended_general_regs() to make the
-      // general registers available to a debugger during the exception.
-      if (current_thread->user_thread() != nullptr) {
-        // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-        SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                                   CLT_TAG("Thread::Current::ProcessPendingSignals")};
-        arch_set_suspended_general_regs(current_thread, source, gregs);
-      }
-
-      // Thread::Current::Exit may only be called with interrupts enabled.  Note, this is thread is
-      // committed to terminating and will never return so we don't need to worry about disabling
-      // interrupts post-Exit.
-      arch_enable_ints();
-      Thread::Current::Exit(0);
-
-      __UNREACHABLE;
-    }
-
-    const bool has_user_thread = current_thread->user_thread() != nullptr;
-
-    // THREAD_SIGNAL_POLICY_EXCEPTION
-    //
-    if (signals & THREAD_SIGNAL_POLICY_EXCEPTION) {
-      DEBUG_ASSERT(has_user_thread);
-      // TODO(https://fxbug.dev/42077109): Consider wrapping this up in a method
-      // (e.g. Thread::Current::ClearSignals) and think hard about whether relaxed is sufficient.
-      current_thread->clear_signals(THREAD_SIGNAL_POLICY_EXCEPTION);
-
-      uint32_t policy_exception_code;
-      uint32_t policy_exception_data;
-      {
-        // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-        SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                                   CLT_TAG("Thread::Current::ProcessPendingSignals")};
-
-        // Policy exceptions are user-visible so must make the general register state available to
-        // a debugger.
-        arch_set_suspended_general_regs(current_thread, source, gregs);
-
-        policy_exception_code = current_thread->extra_policy_exception_code_;
-        policy_exception_data = current_thread->extra_policy_exception_data_;
-      }
-
-      // Call arch_dispatch_user_policy_exception with interrupts enabled, but be sure to disable
-      // them afterwards.
-      arch_enable_ints();
-      zx_status_t status =
-          arch_dispatch_user_policy_exception(policy_exception_code, policy_exception_data);
-      ZX_ASSERT_MSG(status == ZX_OK, "arch_dispatch_user_policy_exception() failed: status=%d\n",
-                    status);
-      arch_disable_ints();
-
-      {
-        // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-        SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                                   CLT_TAG("Thread::Current::ProcessPendingSignals")};
-        arch_reset_suspended_general_regs(current_thread);
-      }
-    }
-
-    // THREAD_SIGNAL_POLICY_KILL
-    //
-    if (signals & THREAD_SIGNAL_POLICY_KILL) {
-      DEBUG_ASSERT(has_user_thread);
-      // TODO(https://fxbug.dev/42077109): Consider wrapping this up in a method
-      // (e.g. Thread::Current::ClearSignals) and think hard about whether relaxed is sufficient.
-      current_thread->clear_signals(THREAD_SIGNAL_POLICY_KILL);
-
-      arch_enable_ints();
-      // Kill will begin the sequence, but won't actually terminate the calling thread.  Instead, it
-      // will raise THREAD_SIGNAL_KILL.  See that the signal was raised.  A subsequent iteration of
-      // this loop will process THREAD_SIGNAL_KILL.
-      ProcessDispatcher::GetCurrent()->Kill(ZX_TASK_RETCODE_POLICY_KILL);
-      DEBUG_ASSERT((current_thread->signals() & THREAD_SIGNAL_KILL) != 0);
-      arch_disable_ints();
-    }
-
-    // THREAD_SIGNAL_SUSPEND
-    //
-    if (signals & THREAD_SIGNAL_SUSPEND) {
-      if (has_user_thread) {
-        bool saved;
-        {
-          // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-          SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                                     CLT_TAG("Thread::Current::ProcessPendingSignals")};
-
-          // This thread has been asked to suspend.  When a user thread is suspended, its full
-          // register state (not just the general purpose registers) is accessible to a debugger.
-          arch_set_suspended_general_regs(current_thread, source, gregs);
-          saved = current_thread->SaveUserStateLocked();
-        }
-
-        // The enclosing function, is called at the boundary of kernel and user mode (e.g. just
-        // before returning from a syscall, timer interrupt, or architectural exception/fault).
-        // We're about the perform a save.  If the save fails (returns false), then we likely have a
-        // mismatched save/restore pair, which is a bug.
-        DEBUG_ASSERT(saved);
-
-        arch_enable_ints();
-        Thread::Current::DoSuspend();
-        arch_disable_ints();
-
-        {
-          // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-          SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
-                                     CLT_TAG("Thread::Current::ProcessPendingSignals")};
-
-          if (saved) {
-            current_thread->RestoreUserStateLocked();
-          }
-          arch_reset_suspended_general_regs(current_thread);
-        }
-      } else {
-        // No user mode component so we don't need to save any register state.
-        arch_enable_ints();
-        Thread::Current::DoSuspend();
-        arch_disable_ints();
-      }
-    }
-
-    // THREAD_SIGNAL_RESTRICTED_KICK
-    //
-    if (signals & THREAD_SIGNAL_RESTRICTED_KICK) {
-      current_thread->clear_signals(THREAD_SIGNAL_RESTRICTED_KICK);
-      if (arch_get_restricted_flag()) {
-        exit_to_normal_mode = true;
-      } else {
-        // If we aren't currently in restricted mode,Remember that we have a restricted kick pending
-        // for the next time we try to enter restricted mode.
-        current_thread->set_restricted_kick_pending(true);
-      }
-    }
-
-    // THREAD_SIGNAL_CHECK_RSEQ
-    //
-    if (signals & THREAD_SIGNAL_CHECK_RSEQ) {
-      DEBUG_ASSERT(has_user_thread);
-      current_thread->clear_signals(THREAD_SIGNAL_CHECK_RSEQ);
-      current_thread->CheckRestartableSequence(source, gregs);
-    }
-
-    // THREAD_SIGNAL_SAMPLE_STACK
-    //
-    if (signals & THREAD_SIGNAL_SAMPLE_STACK) {
-      if (!sampled_stack) {
-        sampled_stack = true;
-        // Sampling the user stack may page fault as we try to do usercopies.
-        arch_enable_ints();
-        Thread::Current::DoSampleStack(source, gregs);
-        arch_disable_ints();
-      }
-      // Clear any THREAD_SIGNAL_SAMPLE_STACK re-asserted by the sampling timer while interrupts
-      // were enabled. The thread has not executed any new user instructions since `gregs` was
-      // captured, and re-sampling the identical register state in a loop can livelock under
-      // high-frequency sampling (e.g. in coverage builds).
-      current_thread->clear_signals(THREAD_SIGNAL_SAMPLE_STACK);
-    }
-  }
-
-  // Interrupts must remain disabled for the remainder of this function. If for any reason we need
-  // to enable interrupts in handling we have to re-enter the loop above in order to process signals
-  // that may have been raised.
-
-  if (exit_to_normal_mode) {
-    switch (source) {
-      case GeneralRegsSource::Iframe: {
-        const iframe_t* iframe = reinterpret_cast<const iframe_t*>(gregs);
-        RestrictedLeaveIframe(iframe, ZX_RESTRICTED_REASON_KICK);
-
-        __UNREACHABLE;
-      }
-#if defined(__x86_64__)
-      case GeneralRegsSource::Syscall: {
-        const syscall_regs_t* syscall_regs = reinterpret_cast<const syscall_regs_t*>(gregs);
-        RestrictedLeaveSyscall(syscall_regs, ZX_RESTRICTED_REASON_KICK);
-
-        __UNREACHABLE;
-      }
-#endif  // defined(__x86_64__)
-      default:
-        DEBUG_ASSERT_MSG(false, "invalid source %u\n", static_cast<uint32_t>(source));
-    }
-  }
-}
-
 /**
  * @brief  Initialize threading system
  *
@@ -788,48 +524,4 @@ void Thread::ReviveIdlePowerThread(cpu_num_t cpu_num) {
 
   arch_thread_initialize(thread, reinterpret_cast<vaddr_t>(rust_thread_trampoline));
   thread->preemption_state().Reset();
-}
-
-void Thread::CheckRestartableSequence(GeneralRegsSource source, void* gregs) {
-  DEBUG_ASSERT(arch_ints_disabled());
-
-  // Check if the restartable sequence has been removed since the signal was generated.
-  //
-  // This situation can occur if the thread was processing a `zx_thread_set_rseq` syscall that was
-  // going to clear its accessor when it was preempted. When the scheduler resumes the thread, the
-  // `rseq_accessor_` will be valid, and the scheduler will raise the signal to check the
-  // restartable sequence. However, the `zx_thread_set_rseq` syscall will resume and clear the
-  // accessor before the signal handler is called, so we need to check if the accessor is still
-  // valid.
-  if (!rseq_accessor_.IsValid()) {
-    return;
-  }
-
-  // Update the CPU ID in the restartable sequence structure.
-  const cpu_num_t cpu_id = arch_curr_cpu_num();
-  rseq_accessor_.Write<&zx_rseq_t::cpu_id>(cpu_id);
-
-  const zx_vaddr_t ip = arch_get_instruction_pointer(source, gregs);
-
-  zx_vaddr_t start_ip;
-  rseq_accessor_.Read<&zx_rseq_t::start_ip>(start_ip);
-
-  zx_vaddr_t post_commit_offset;
-  rseq_accessor_.Read<&zx_rseq_t::post_commit_offset>(post_commit_offset);
-
-  if (ip - start_ip >= post_commit_offset) {
-    // The restartable sequence has completed.
-    return;
-  }
-
-  // The restartable sequence was interrupted. Restart it.
-  zx_vaddr_t abort_ip;
-  rseq_accessor_.Read<&zx_rseq_t::abort_ip>(abort_ip);
-
-  zx_status_t status = arch_set_return_instruction_pointer(source, gregs, abort_ip);
-  if (status != ZX_OK) {
-    // TODO(https://fxbug.dev/449980934): Decide what we should do if we cannot set the
-    // instruction pointer. Perhaps raise a policy exception?
-    kcounter_add(rseq_bad_ip, 1);
-  }
 }

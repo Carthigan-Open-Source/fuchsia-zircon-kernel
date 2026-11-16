@@ -219,16 +219,11 @@ pub fn sys_thread_set_rseq(vmo_handle: HandleValue, offset: u64, size: u64) -> R
     const { assert!(size_of::<usize>() == size_of::<u64>()) };
     let accessor = PageMap::get().make_accessor::<zx_rseq_t>(vmo_paged, offset as usize)?;
     // SAFETY: Multithreading is initialized when handling a syscall on the current thread,
-    // `current` is the currently executing thread (guaranteeing exclusive access to its
-    // `rseq_accessor_`), and syscall context is a normal thread context where acquiring VM locks
-    // is permitted.
-    unsafe {
-        let current = ThreadPtr::current();
-        current.set_rseq_accessor(accessor);
-        // Set the thread signal to ensure we write out the cpu_id field before returning to user
-        // mode.
-        current.signal_check_restartable_sequence_if_needed();
-    }
+    // `ThreadPtr::current()` is the currently executing thread (guaranteeing exclusive access to
+    // its `rseq_accessor_`), and syscall context is a normal thread context where acquiring VM
+    // locks is permitted. Installing a valid accessor also raises `THREAD_SIGNAL_CHECK_RSEQ` so we
+    // write out the `cpu_id` field before returning to user mode.
+    unsafe { ThreadPtr::current().set_rseq_accessor(accessor) };
     Ok(())
 }
 

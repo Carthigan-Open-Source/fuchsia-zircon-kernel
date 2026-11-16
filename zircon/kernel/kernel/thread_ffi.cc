@@ -9,16 +9,13 @@
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/object-constants.h>
-#include <lib/page-map/accessor.h>
 #include <lib/stall.h>
 #include <zircon/types.h>
 
 #include <arch/ops.h>
-#include <arch/regs.h>
 #include <fbl/alloc_checker.h>
 #include <kernel/ffi.h>
 #include <kernel/mp.h>
-#include <kernel/restricted.h>
 #include <kernel/scheduler.h>
 #include <kernel/thread.h>
 #include <kernel/thread_ffi.h>
@@ -151,11 +148,6 @@ FFI_ALWAYS_INLINE void cpp_thread_secondary_cpu_init_early(Thread* thread) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource source, void* gregs) {
-  Thread::Current::ProcessPendingSignals(source, gregs);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace) {
   return Thread::Current::switch_aspace(aspace);
 }
@@ -216,10 +208,6 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num) {
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
 
-void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id) {
-  Thread::SignalSampleStack(timer, now, session_id);
-}
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread) { delete thread; }
 
@@ -239,21 +227,5 @@ Thread* cpp_thread_create_for_test() {
 
 void cpp_thread_destroy_for_test(Thread* t) { delete t; }
 #endif
-
-static_assert(sizeof(page_map::Accessor<zx_rseq_t>) == 2 * sizeof(void*));
-static_assert(alignof(page_map::Accessor<zx_rseq_t>) == alignof(void*));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_set_rseq_accessor(Thread* thread,
-                                                    page_map::internal::Entry* entry,
-                                                    zx_rseq_t* object) {
-  thread->set_rseq_accessor(page_map::Accessor<zx_rseq_t>::FromRaw(entry, object));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  thread->SignalCheckRestartableSequenceIfNeeded();
-}
 
 }  // extern "C"

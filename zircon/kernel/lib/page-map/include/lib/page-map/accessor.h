@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_LIB_PAGE_MAP_INCLUDE_LIB_PAGE_MAP_ACCESSOR_H_
 
 #include <lib/user_copy/internal.h>
+#include <stddef.h>
 
 #include <ktl/utility.h>
 
@@ -25,8 +26,9 @@ namespace page_map {
 
 // Provides access to a single object of type |Object|.
 //
-// Use the Rust |PageMap::make_accessor| to create an Accessor, and |FromRaw| to adopt it in C++.
-// This type has the same layout as the Rust |page_map::Accessor|.
+// Use the Rust |PageMap::make_accessor| to create an Accessor.  This type has the same layout as
+// the Rust |page_map::Accessor|, allowing C++ types that embed an Accessor field to destroy it via
+// |rust_page_map_release_entry|.
 //
 // Accessors can be used in two ways Read/Write and raw.
 //
@@ -50,14 +52,6 @@ class Accessor {
   // Because a mapping may be destroyed upon the destruction of the last Accessor that references
   // it, this may only be called from thread context, where it's safe to acquire VM locks.
   ~Accessor();
-
-  // Adopt the reference on |entry| held by a Rust |page_map::Accessor| that was passed through
-  // |page_map::Accessor::into_raw|.
-  //
-  // The |PageMap| that owns |entry| and |entry| must outlive the returned Accessor.
-  static Accessor FromRaw(internal::Entry* entry, Object* object) {
-    return Accessor(entry, object);
-  }
 
   // Returns true if this instance is valid.
   //
@@ -151,11 +145,6 @@ class Accessor {
     static constexpr const Field& Of(const Struct& instance) { return (instance.*field); }
   };
 
-  // Construct an Accessor for the existing |entry|.
-  //
-  // |page_map| and |entry| must outlive this Accessor.
-  Accessor(internal::Entry* entry, Object* object) : entry_{entry}, object_{object} {}
-
   // Invalidate this accessor and release any mapping it may retain.
   //
   // After |Invalidate|, |IsValid| will return false;
@@ -177,6 +166,12 @@ class Accessor {
 
 template <typename Object>
 inline Accessor<Object>::~Accessor() {
+  // Keep layout and field order in sync with Rust `page_map::Accessor` in
+  // `//zircon/kernel/lib/page-map/src/accessor.rs`.
+  static_assert(sizeof(Accessor) == 2 * sizeof(void*));
+  static_assert(alignof(Accessor) == alignof(void*));
+  static_assert(offsetof(Accessor, entry_) == 0);
+  static_assert(offsetof(Accessor, object_) == sizeof(void*));
   Invalidate();
 }
 

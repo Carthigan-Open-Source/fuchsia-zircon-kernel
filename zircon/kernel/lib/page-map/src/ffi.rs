@@ -14,9 +14,9 @@ use core::ptr::NonNull;
 ///
 /// # Safety
 ///
-/// `entry` must point to a live `Entry` on which the caller holds an accessor reference (e.g. one
-/// returned by `Accessor::into_raw`).  The caller gives up that reference and must not use `entry`
-/// afterwards.
+/// `entry` must point to a live `Entry` on which the caller holds an accessor reference (owned by
+/// a C++ `page_map::Accessor` sharing layout with Rust `page_map::Accessor`).  The caller gives up
+/// that reference and must not use `entry` afterwards.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_page_map_release_entry(entry: NonNull<Entry>) {
     // SAFETY: The caller upholds `Entry::release`'s contract.

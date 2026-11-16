@@ -53,7 +53,7 @@ use crate::kconcurrent::{
     Action, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked,
     ClassedChainLock, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard,
     PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, acquire_both_or_backoff, clt_tag,
-    single_chain_lock_guard,
+    single_chain_lock_guard, single_chain_lock_guard_owned,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -83,16 +83,7 @@ unsafe extern "C" {
     fn cpp_thread_lock_guard_destroy(guard: *mut lock_guard_bindings::ThreadLockGuard);
     fn cpp_thread_current_get() -> *mut Thread;
     fn cpp_thread_current_switch_aspace(aspace: *mut VmAspace) -> *mut VmAspace;
-    pub fn cpp_thread_signal_sample_stack(
-        timer: *mut super::timer::Timer,
-        now: zx_instant_mono_t,
-        session_id: *mut c_void,
-    );
     fn cpp_thread_secondary_cpu_init_early(thread: *mut Thread);
-    fn cpp_thread_process_pending_signals(
-        source: crate::arch_rs::GeneralRegsSource,
-        gregs: *mut c_void,
-    );
     fn cpp_thread_delete(thread: *mut Thread);
     // TODO: Remove these test-only shims once `Thread` construction and destruction are ported to
     // Rust.
@@ -100,12 +91,6 @@ unsafe extern "C" {
     fn cpp_thread_create_for_test() -> *mut Thread;
     #[cfg(ktest)]
     fn cpp_thread_destroy_for_test(thread: *mut Thread);
-    fn cpp_thread_set_rseq_accessor(
-        thread: *mut Thread,
-        entry: Option<NonNull<crate::page_map::Entry>>,
-        object: Option<NonNull<zx_rseq_t>>,
-    );
-    fn cpp_thread_signal_check_restartable_sequence_if_needed(thread: *mut Thread);
     fn cpp_thread_current_become_idle() -> !;
     fn cpp_thread_create_idle_thread(cpu_num: cpu_num_t) -> *mut Thread;
 }
@@ -490,6 +475,9 @@ crate::counters::define_kcounter!(THREAD_RESUME_COUNT, "thread.resume", Sum);
 crate::counters::define_kcounter!(THREAD_SUSPEND_COUNT, "thread.suspend", Sum);
 // counts the number of calls to restricted_kick() that succeeded.
 crate::counters::define_kcounter!(THREAD_RESTRICTED_KICK_COUNT, "thread.restricted_kick", Sum);
+// counts the number of failed samples
+crate::counters::define_kcounter!(THREAD_SAMPLING_FAILED, "thread.sampling_failed", Sum);
+crate::counters::define_kcounter!(RSEQ_BAD_IP, "rseq.bad_ip", Sum);
 
 /// Per-thread preemption state.
 #[repr(C)]
@@ -1718,7 +1706,7 @@ pub struct Thread {
     /// kernel threads.
     ///
     /// Must be accessed only by the current thread.
-    rseq_accessor: Opaque<layout::ThreadRseqAccessorStorage>,
+    rseq_accessor: UnsafeCell<crate::page_map::Accessor<'static, zx_rseq_t>>,
 
     /// The sampling session this thread is associated with.
     sampling_session: RelaxedAtomicU64,
@@ -2220,7 +2208,6 @@ impl Thread {
         // SAFETY: `flags` is the live `Thread`'s `flags` field (see above).
         unsafe { ((*flags).load() & THREAD_FLAG_RESTRICTED_KICK_PENDING) != 0 }
     }
-
     /// Sets or clears the restricted kick pending flag, without forming a `&Thread`.
     ///
     /// These should only be accessed from the current thread; lock-free `Relaxed` RMWs on
@@ -2270,6 +2257,144 @@ impl Thread {
     #[inline]
     pub(crate) fn clear_signals(&self, bits: u32) {
         self.signals.fetch_and(!bits);
+    }
+    /// Like [`Self::signals`], for a raw pointer, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn signals_ptr(this: *const Self) -> u32 {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `signals` field place without forming a reference to the whole `Thread`.
+        let signals = unsafe { &raw const (*this).signals };
+        // SAFETY: `signals` is the live `Thread`'s `signals` field (see above).
+        unsafe { (*signals).load() }
+    }
+    /// Like [`Self::set_signals`], for a raw pointer, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn set_signals_ptr(this: *const Self, bits: u32) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `signals` field place without forming a reference to the whole `Thread`.
+        let signals = unsafe { &raw const (*this).signals };
+        // SAFETY: `signals` is the live `Thread`'s `signals` field (see above).
+        unsafe { (*signals).fetch_or(bits) };
+    }
+    /// Like [`Self::clear_signals`], for a raw pointer, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    unsafe fn clear_signals_ptr(this: *const Self, bits: u32) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `signals` field place without forming a reference to the whole `Thread`.
+        let signals = unsafe { &raw const (*this).signals };
+        // SAFETY: `signals` is the live `Thread`'s `signals` field (see above).
+        unsafe { (*signals).fetch_and(!bits) };
+    }
+
+    /// Records a failed rseq abort-IP update out of line so LLVM does not hoist the kcounter
+    /// offset calculation into the signal loop preheader.
+    #[cold]
+    #[inline(never)]
+    fn record_rseq_bad_ip() {
+        RSEQ_BAD_IP.add(1);
+    }
+
+    /// Checks whether `this` was interrupted inside a restartable sequence and restarts it if so.
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must be disabled (`ints_disabled()`).
+    /// - `this` must point to the valid, live current [`Thread`].
+    /// - `source` must be a non-[`None`](crate::arch_rs::GeneralRegsSource::None)
+    ///   [`GeneralRegsSource`](crate::arch_rs::GeneralRegsSource) supported by the target
+    ///   architecture, and `gregs` must point to a valid, properly aligned, mutable
+    ///   general-registers frame matching `source` with exclusive access (no live Rust references
+    ///   to `*gregs`).
+    unsafe fn check_restartable_sequence(
+        this: *mut Self,
+        source: crate::arch_rs::GeneralRegsSource,
+        gregs: *mut c_void,
+    ) {
+        debug_assert!(crate::arch_rs::ints_disabled());
+
+        // SAFETY: `this` points to the current `Thread`, which has exclusive access to its own
+        // `rseq_accessor` while running with interrupts disabled. `&raw const` projects the
+        // `rseq_accessor` field place without forming a reference to the whole `Thread`.
+        let rseq = unsafe {
+            let rseq_cell = &raw const (*this).rseq_accessor;
+            &*UnsafeCell::raw_get(rseq_cell)
+        };
+
+        // SAFETY: `rseq` is the current thread's `rseq_accessor`, and the caller guarantees
+        // `source` and `gregs`.
+        unsafe { Self::check_restartable_sequence_with_accessor(rseq, source, gregs) };
+    }
+
+    /// Helper for [`Self::check_restartable_sequence`] that accepts `rseq` as a shared reference
+    /// parameter so LLVM can apply `noalias` across `barrier_after_copy_to` and avoid reloading
+    /// `rseq.object` on every field access.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions on `source` and `gregs` as [`Self::check_restartable_sequence`], with
+    /// interrupts disabled.
+    #[inline]
+    unsafe fn check_restartable_sequence_with_accessor(
+        rseq: &crate::page_map::Accessor<'_, zx_rseq_t>,
+        source: crate::arch_rs::GeneralRegsSource,
+        gregs: *mut c_void,
+    ) {
+        // Check if the restartable sequence has been removed since the signal was generated.
+        //
+        // This situation can occur if the thread was processing a `zx_thread_set_rseq` syscall
+        // that was going to clear its accessor when it was preempted. When the scheduler resumes
+        // the thread, the `rseq_accessor` will be valid, and the scheduler will raise the signal
+        // to check the restartable sequence. However, the `zx_thread_set_rseq` syscall will resume
+        // and clear the accessor before the signal handler is called, so we need to check if the
+        // accessor is still valid.
+        if !rseq.is_valid() {
+            return;
+        }
+
+        // Update the CPU ID in the restartable sequence structure.
+        let cpu_id: cpu_num_t = crate::arch_rs::curr_cpu_num();
+        crate::page_map::write_field!(*rseq, cpu_id, cpu_id);
+
+        // SAFETY: The caller guarantees `gregs` points to a valid register frame matching
+        // `source`.
+        let ip: usize =
+            unsafe { crate::arch_rs::get_instruction_pointer(source, gregs.cast_const()) };
+
+        let start_ip: usize = crate::page_map::read_field!(*rseq, start_ip) as usize;
+        let post_commit_offset: usize =
+            crate::page_map::read_field!(*rseq, post_commit_offset) as usize;
+
+        if ip.wrapping_sub(start_ip) >= post_commit_offset {
+            // The restartable sequence has completed.
+            return;
+        }
+
+        // The restartable sequence was interrupted. Restart it.
+        core::hint::cold_path();
+        let abort_ip: usize = crate::page_map::read_field!(*rseq, abort_ip) as usize;
+
+        // SAFETY: The caller guarantees `gregs` points to a valid mutable register frame matching
+        // `source` with exclusive access and a non-`None` `source`.
+        let status =
+            unsafe { crate::arch_rs::set_return_instruction_pointer(source, gregs, abort_ip) };
+        if status.is_err() {
+            core::hint::cold_path();
+            // TODO(https://fxbug.dev/449980934): Decide what we should do if we cannot set the
+            // instruction pointer. Perhaps raise a policy exception?
+            Self::record_rseq_bad_ip();
+        }
     }
 
     /// Copies the name buffer (always NUL-terminated) into `out`.
@@ -4257,7 +4382,6 @@ impl<'p> ChainLockProof<'p, Thread> {
     }
 
     /// Returns the policy exception code saved by [`signal_policy_exception`].
-    #[cfg(ktest)]
     fn extra_policy_exception_code(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_code`.
@@ -4273,7 +4397,6 @@ impl<'p> ChainLockProof<'p, Thread> {
     }
 
     /// Returns the policy exception data saved by [`signal_policy_exception`].
-    #[cfg(ktest)]
     fn extra_policy_exception_data(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_data`.
@@ -4318,8 +4441,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { thread.user_state_saved.get_mut(token) }
     }
 
-    /// Saves the current user thread's register state into its `arch_thread` if not already saved
-    /// (`Thread::SaveUserStateLocked`).
+    /// Saves the current user thread's register state into its `arch_thread` if not already saved.
     ///
     /// Returns `true` if the state was saved by this call, or `false` if it was already saved.
     ///
@@ -4347,8 +4469,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         true
     }
 
-    /// Restores the current user thread's register state from its `arch_thread`
-    /// (`Thread::RestoreUserStateLocked`).
+    /// Restores the current user thread's register state from its `arch_thread`.
     ///
     /// # Safety
     ///
@@ -4575,8 +4696,12 @@ impl ThreadPtr {
     }
 
     /// Returns the raw pointer.
-    pub const fn as_raw(self) -> *mut Thread {
-        self.0.as_ptr()
+    #[inline]
+    pub fn as_raw(self) -> *mut Thread {
+        let ptr = self.0.as_ptr();
+        // SAFETY: `ThreadPtr` always points to a valid, live `Thread`, which is 64-byte aligned.
+        unsafe { core::hint::assert_unchecked(ptr.is_aligned()) };
+        ptr
     }
 
     /// Returns the raw const pointer.
@@ -5853,8 +5978,10 @@ impl ThreadPtr {
         unsafe { self.as_ref() }.set_context_switch_fn(context_switch_fn);
     }
 
-    /// Sets or clears the restartable sequence (rseq) accessor for this thread
-    /// (`Thread::set_rseq_accessor`).
+    /// Sets or clears the restartable sequence (rseq) accessor for this thread.
+    ///
+    /// When installing a valid accessor, this also raises `THREAD_SIGNAL_CHECK_RSEQ` so the
+    /// `cpu_id` field is written before returning to user mode.
     ///
     /// Because dropping the previous accessor may destroy its mapping when releasing the last
     /// reference, this may only be called from thread context where acquiring VM locks is safe.
@@ -5867,15 +5994,34 @@ impl ThreadPtr {
     /// guaranteed).
     #[inline]
     pub unsafe fn set_rseq_accessor(self, accessor: crate::page_map::Accessor<'static, zx_rseq_t>) {
-        let (entry, object) = accessor.into_raw();
-        // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with exclusive access
-        // to `rseq_accessor_` in thread context, and `(entry, object)` transfers ownership of the
-        // accessor's `Entry` reference (if any) to C++.
-        unsafe { cpp_thread_set_rseq_accessor(self.as_raw(), entry, object) };
+        let raw = self.as_raw();
+        let is_valid = accessor.is_valid();
+        // Disable interrupts across the `core::ptr::replace` so a timer preemption cannot enter
+        // `Scheduler::context_switch` -> `signal_check_restartable_sequence_if_needed()` and form
+        // `&Accessor` while `replace` holds `&mut Accessor` on the same slot. The guard is dropped
+        // before `drop(old)` so the old accessor's `page_map::Entry` reference is released with
+        // interrupts enabled in thread context.
+        let old = {
+            let _irq_guard = crate::arch_rs::InterruptDisableGuard::new();
+            // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with exclusive
+            // access to `rseq_accessor` in thread context, and interrupts are disabled above.
+            unsafe {
+                let rseq_cell = &raw const (*raw).rseq_accessor;
+                let slot = UnsafeCell::raw_get(rseq_cell);
+                let old = core::ptr::replace(slot, accessor);
+                if is_valid {
+                    // Set the thread signal to ensure we write out the cpu_id field before
+                    // returning to user mode.
+                    Thread::set_signals_ptr(raw, THREAD_SIGNAL_CHECK_RSEQ);
+                }
+                old
+            }
+        };
+        drop(old);
     }
 
     /// Raises the thread signal to check the restartable sequence before returning to usermode if
-    /// an rseq accessor is registered (`Thread::SignalCheckRestartableSequenceIfNeeded`).
+    /// an rseq accessor is registered.
     ///
     /// # Safety
     ///
@@ -5885,8 +6031,16 @@ impl ThreadPtr {
     #[inline]
     pub unsafe fn signal_check_restartable_sequence_if_needed(self) {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread` with exclusive access
-        // to `rseq_accessor_`.
-        unsafe { cpp_thread_signal_check_restartable_sequence_if_needed(self.as_raw()) };
+        // to `rseq_accessor`.
+        unsafe {
+            let rseq_cell = &raw const (*self.as_raw()).rseq_accessor;
+            let rseq = &*UnsafeCell::raw_get(rseq_cell);
+            if !rseq.is_valid() {
+                return;
+            }
+            core::hint::cold_path();
+            Thread::set_signals_ptr(self.as_raw(), THREAD_SIGNAL_CHECK_RSEQ);
+        }
     }
 }
 
@@ -6304,7 +6458,7 @@ pub unsafe fn current_kill() {
     current.set_signals(THREAD_SIGNAL_KILL);
 }
 
-/// Finish suspending the current thread (`Thread::Current::DoSuspend`).
+/// Finish suspending the current thread.
 ///
 /// # Safety
 ///
@@ -7317,7 +7471,13 @@ pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
 /// Returns the raw pointer to the current thread.
 #[inline]
 pub fn current_get() -> *mut Thread {
-    unsafe { cpp_thread_current_get() }
+    // SAFETY: `cpp_thread_current_get` returns either null (before `ConstructFirstThread`) or a
+    // pointer to a properly aligned `Thread` (64-byte aligned); null is also aligned.
+    unsafe {
+        let ptr = cpp_thread_current_get();
+        core::hint::assert_unchecked(ptr.is_aligned());
+        ptr
+    }
 }
 
 /// Returns the current thread's associated `ThreadDispatcher`, or null if the current thread
@@ -7380,37 +7540,493 @@ pub unsafe fn dump_current_stack() {
     unsafe { Thread::stack(current_get()) }.dump_info(debug::dprintf::CRITICAL);
 }
 
-/// Processes any pending thread signals on the current thread using user register state `gregs`
-/// of kind `source` (`Thread::Current::ProcessPendingSignals`).
+/// Request a thread to check if it should sample its backtrace.
 ///
-/// This function may never return if the thread has a pending kill signal.
+/// When the thread returns to usermode, it will take a sample of its userstack if sampling is
+/// enabled.
 ///
-/// Interrupt state: This function modifies interrupt state. It is critical that this function be
-/// called with interrupts disabled to eliminate a "lost wakeup" race condition. While interrupts
-/// must be disabled prior to calling this function, it may re-enable them during the processing of
-/// certain signals. This function guarantees that if it does return, it will do so with interrupts
-/// disabled.
+/// # Safety
+///
+/// - Interrupts must be disabled (`ints_disabled()`).
+/// - The calling CPU must have a valid, initialized current [`Thread`].
+/// - This must be called at most once per firing of the current CPU's `sampling_timer` callback.
+pub unsafe extern "C" fn signal_sample_stack(
+    _timer: *mut Timer,
+    _now: zx_instant_mono_t,
+    session_id: *mut c_void,
+) {
+    // Regardless of if the thread is marked to be sampled or not we'll set the sample_stack thread
+    // signal. This reduces the time we spend in the interrupt context and means we don't need to
+    // grab a lock here. When we handle the thread signal in `process_pending_signals` we'll check
+    // if the thread actually needs to be sampled.
+    let current_thread = current_get();
+    debug_assert!(!current_thread.is_null() && current_thread.is_aligned());
+    // SAFETY: `current_thread` is the valid, live running thread on the current CPU.
+    unsafe {
+        let sampling_session = &raw const (*current_thread).sampling_session;
+        (*sampling_session).store(session_id.addr() as u64);
+        Thread::assert_canary_ptr(current_thread);
+        Thread::set_signals_ptr(current_thread, THREAD_SIGNAL_SAMPLE_STACK);
+    }
+
+    // We set the timer here as opposed to when we handle the THREAD_SIGNAL_SAMPLE_STACK as a thread
+    // could be suspended or killed before the sample signal is handled.
+    // SAFETY: Interrupts are disabled in timer callback context and this is called once per
+    // firing of the current CPU's `sampling_timer` callback.
+    unsafe {
+        crate::thread_sampler::THREAD_SAMPLER.reschedule_marking();
+    }
+}
+
+/// Records a failed stack-sampling attempt out of line so LLVM does not hoist the kcounter offset
+/// calculation into the signal loop preheader.
+#[cold]
+#[inline(never)]
+fn record_thread_sampling_failed() {
+    THREAD_SAMPLING_FAILED.add(1);
+}
+
+/// Write the current thread's stack to the assigned sampler buffers.
+///
+/// # Safety
+///
+/// - Interrupts must be enabled (`!ints_disabled()`).
+/// - `current_thread` must point to the valid, live running [`Thread`] on the current CPU, and
+///   `has_user_thread` must accurately reflect
+///   `!Thread::user_thread_ptr(current_thread).is_null()`.
+/// - `gregs` must point to a valid general-registers frame matching `source` for the duration of
+///   this call.
+unsafe fn current_do_sample_stack(
+    current_thread: *mut Thread,
+    has_user_thread: bool,
+    source: crate::arch_rs::GeneralRegsSource,
+    gregs: *mut c_void,
+) {
+    debug_assert!(!crate::arch_rs::ints_disabled());
+    debug_assert!(core::ptr::eq(current_thread, current_get()));
+    debug_assert!(!current_thread.is_null() && current_thread.is_aligned());
+
+    // Make sure the sample signal wasn't cleared while we were running the
+    // callback.
+    // SAFETY: `current_thread` is the valid, live running thread.
+    if (unsafe { Thread::signals_ptr(current_thread) } & THREAD_SIGNAL_SAMPLE_STACK) != 0 {
+        // SAFETY: `current_thread` is the valid, live running thread.
+        unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_SAMPLE_STACK) };
+
+        if !has_user_thread {
+            // There's no user thread to sample, just move on.
+            return;
+        }
+
+        // If a thread was marked to be sampled but was first suspended, it may now be long after
+        // the sampling session has ended. `ThreadSampler::sample_thread` grabs the global state
+        // and checks if it's still valid.
+        // SAFETY: Interrupts are enabled, `current_thread` is the valid running thread, and
+        // `gregs` points to a valid register frame matching `source`.
+        let sampler_result = unsafe {
+            let sampling_session = &raw const (*current_thread).sampling_session;
+            crate::thread_sampler::THREAD_SAMPLER.sample_thread(
+                Thread::pid_ptr(current_thread),
+                Thread::tid_ptr(current_thread),
+                source,
+                gregs.cast_const(),
+                (*sampling_session).load(),
+            )
+        };
+        if sampler_result.is_err() {
+            core::hint::cold_path();
+            record_thread_sampling_failed();
+        }
+    }
+}
+
+/// Process any pending thread signals.
+///
+/// This method may never return if the thread has a pending kill signal.
+///
+/// Interrupt state - This method modifies interrupt state.  It is critical that this method be
+/// called with interrupts disabled to eliminate a "lost wakeup" race condition.  While
+/// interrupts must be disabled prior to calling this method, the method may re-enable them during
+/// the processing of certain signals.  This method guarantees that if it does return, it will do
+/// so with interrupts disabled.
 ///
 /// # Safety
 ///
 /// The caller must ensure that:
 /// - The calling CPU's per-CPU state (`%gs.base` on x86-64) is initialized and
-///   `ConstructFirstThread` has completed, with the current thread in the `THREAD_RUNNING` state.
-/// - Interrupts are disabled on entry.
-/// - `gregs` is non-null, aligned, and points to a valid, initialized, writable architectural
-///   register frame matching `source` (`Iframe` for `GeneralRegsSource::Iframe`, `SyscallRegs` for
-///   `GeneralRegsSource::Syscall`) on the current thread's kernel stack with no conflicting Rust
-///   references for the duration of the call (debuggers may inspect or mutate `*gregs` via
-///   `suspended_general_regs` while stopped).
-/// - Blocking is permitted once interrupts are re-enabled, and no spinlocks, thread lock,
-///   dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction` are held.
+///   `ConstructFirstThread` has completed, with the current thread being a live, non-idle
+///   [`Thread`] in the `THREAD_RUNNING` state.
+/// - Interrupts are disabled on entry (`ints_disabled()`).
+/// - `source` is a non-[`None`](crate::arch_rs::GeneralRegsSource::None)
+///   [`GeneralRegsSource`](crate::arch_rs::GeneralRegsSource) supported by the target architecture
+///   (`Iframe`, or `Syscall` on `x86_64`), and `gregs` is non-null, properly aligned, and points
+///   to a valid, initialized, writable architectural register frame matching `source` (`Iframe`
+///   for `GeneralRegsSource::Iframe`, `SyscallRegs` for `GeneralRegsSource::Syscall`) on the
+///   current thread's kernel stack with no conflicting Rust references (`&` or `&mut`) for the
+///   duration of the call (debuggers may inspect or mutate `*gregs` via `suspended_general_regs`
+///   while stopped).
+/// - Blocking is permitted once interrupts are re-enabled (`!blocking_disallowed()`), and no
+///   spinlocks, thread lock, dispatcher locks, lockdep-tracked locks, or active
+///   `ChainLockTransaction` are held on the calling CPU.
+/// - If the current thread is a user thread, its architectural user-state storage is initialized.
+///   `get_restricted_flag()` may only be set on a user thread with a bound `RestrictedState` and
+///   exclusive access.
+#[inline(always)]
 pub unsafe fn process_pending_signals(
     source: crate::arch_rs::GeneralRegsSource,
     gregs: *mut c_void,
 ) {
-    // SAFETY: Discharged by this function's `# Safety` contract, forwarded 1:1 to C++
-    // `Thread::Current::ProcessPendingSignals`.
-    unsafe { cpp_thread_process_pending_signals(source, gregs) }
+    // Prior to calling this method, interrupts must be disabled.  This method may enable
+    // interrupts, but if it does, it will disable them prior to returning.
+    //
+    // TODO(maniscalco): Refer the reader to the to-be-written theory of operations documentation
+    // for kernel thread signals.
+    debug_assert!(crate::arch_rs::ints_disabled());
+    if current_is_signaled() {
+        core::hint::cold_path();
+        // SAFETY: Upheld by caller.
+        unsafe { process_pending_signals_slow(source, gregs) };
+    }
+}
+
+/// Out-of-line slow path for [`process_pending_signals`] when at least one signal is pending.
+///
+/// Kept `#[cold] #[inline(never)]` so trap and IRQ entry frames (which share an 8 KiB stack on
+/// `arm64`/`riscv64` and run with SafeStack/ShadowCallStack) stay minimal on the `signals == 0`
+/// fast path, and so full-LTO never inlines `process_pending_signals_slow`'s stack frame into
+/// top-level exception handlers whose frames remain live across nested IRQs.
+///
+/// # Safety
+///
+/// Same requirements as [`process_pending_signals`].
+#[cold]
+#[inline(never)]
+unsafe fn process_pending_signals_slow(
+    source: crate::arch_rs::GeneralRegsSource,
+    gregs: *mut c_void,
+) {
+    debug_assert!(crate::arch_rs::ints_disabled());
+
+    let current_thread = current_get();
+    debug_assert!(!current_thread.is_null() && current_thread.is_aligned());
+    debug_assert!(!gregs.is_null() && (gregs.addr() & 7) == 0);
+
+    // IF we're currently in restricted mode, we may decide to exit to normal mode instead as part
+    // of signal processing. Store this information in a local so that we can process all signals
+    // before actually exiting.
+    let mut exit_to_normal_mode = false;
+    let mut sampled_stack = false;
+
+    // It's possible for certain signals to be asserted, processed, and then re-asserted during this
+    // method so loop until there are no pending signals.
+    let mut signals: u32;
+    while {
+        // SAFETY: `current_thread` is the valid, live running thread.
+        signals = unsafe { Thread::signals_ptr(current_thread) };
+        signals != 0
+    } {
+        // THREAD_SIGNAL_KILL
+        //
+        // We check this signal first because if asserted, the thread will terminate so there's no
+        // point in checking other signals before kill.
+        if (signals & THREAD_SIGNAL_KILL) != 0 {
+            // We're going to call Exit, which generates a user-visible exception on user threads.
+            // If this thread has user mode component, call arch_set_suspended_general_regs() to
+            // make the general registers available to a debugger during the exception.
+            // SAFETY: `current_thread` is the valid, live running thread.
+            if unsafe { !Thread::user_thread_ptr(current_thread).is_null() } {
+                // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                // scoped to this non-blocking block with interrupts disabled.
+                let thread_ref: &Thread = unsafe { &*current_thread };
+                // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                single_chain_lock_guard_owned!(
+                    guard,
+                    thread_ref,
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("Thread::Current::ProcessPendingSignals")
+                );
+                let _proof = guard.proof();
+                // SAFETY: `_proof` witnesses `current_thread`'s lock, and `gregs` lives on this
+                // thread's stack across `current_exit(0)` below, which never returns (so
+                // `reset_suspended_general_regs` is not needed).
+                unsafe {
+                    crate::arch_rs::ops::set_suspended_general_regs(current_thread, source, gregs);
+                }
+            }
+
+            // Thread::Current::Exit may only be called with interrupts enabled.  Note, this is
+            // thread is committed to terminating and will never return so we don't need to worry
+            // about disabling interrupts post-Exit.
+            enable_ints();
+            current_exit(0);
+        }
+
+        // SAFETY: `current_thread` is the valid, live running thread.
+        let has_user_thread = unsafe { !Thread::user_thread_ptr(current_thread).is_null() };
+
+        // THREAD_SIGNAL_POLICY_EXCEPTION
+        //
+        if (signals & THREAD_SIGNAL_POLICY_EXCEPTION) != 0 {
+            // Soundness upgrade from C++ DEBUG_ASSERT: policy exceptions require a user thread.
+            assert!(has_user_thread);
+            // TODO(https://fxbug.dev/42077109): Consider wrapping this up in a method
+            // (e.g. Thread::Current::ClearSignals) and think hard about whether relaxed is
+            // sufficient.
+            // SAFETY: `current_thread` is the valid, live running thread.
+            unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_POLICY_EXCEPTION) };
+
+            let (policy_exception_code, policy_exception_data) = {
+                // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                // scoped to this non-blocking block with interrupts disabled.
+                let thread_ref: &Thread = unsafe { &*current_thread };
+                // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                single_chain_lock_guard_owned!(
+                    guard,
+                    thread_ref,
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("Thread::Current::ProcessPendingSignals")
+                );
+                let proof = guard.proof();
+                // Policy exceptions are user-visible so must make the general register state
+                // available to a debugger.
+                // SAFETY: `proof` witnesses `current_thread`'s lock, and `gregs` matches `source`
+                // and remains valid until `reset_suspended_general_regs` below.
+                unsafe {
+                    crate::arch_rs::ops::set_suspended_general_regs(current_thread, source, gregs);
+                }
+                (proof.extra_policy_exception_code(), proof.extra_policy_exception_data())
+            };
+
+            // Call arch_dispatch_user_policy_exception with interrupts enabled, but be sure to
+            // disable them afterwards.
+            enable_ints();
+            // SAFETY: Interrupts are enabled and the current thread is a user thread with no locks
+            // held and `suspended_general_regs` pointing to the valid, writable, unaliased `gregs`.
+            let status = unsafe {
+                crate::arch_rs::dispatch_user_policy_exception(
+                    policy_exception_code,
+                    policy_exception_data,
+                )
+            };
+            assert!(
+                status.is_ok(),
+                "arch_dispatch_user_policy_exception() failed: status={}",
+                Status::result_into_raw(status)
+            );
+            crate::arch_rs::disable_ints();
+
+            {
+                // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                // scoped to this non-blocking block with interrupts disabled.
+                let thread_ref: &Thread = unsafe { &*current_thread };
+                // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                single_chain_lock_guard_owned!(
+                    guard,
+                    thread_ref,
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("Thread::Current::ProcessPendingSignals")
+                );
+                let _proof = guard.proof();
+                // SAFETY: `_proof` witnesses `current_thread`'s lock.
+                unsafe {
+                    crate::arch_rs::ops::reset_suspended_general_regs(current_thread);
+                }
+            }
+        }
+
+        // THREAD_SIGNAL_POLICY_KILL
+        //
+        if (signals & THREAD_SIGNAL_POLICY_KILL) != 0 {
+            // Soundness upgrade from C++ DEBUG_ASSERT: `ProcessDispatcher::get_current()` requires
+            // a user thread.
+            assert!(has_user_thread);
+            // TODO(https://fxbug.dev/42077109): Consider wrapping this up in a method
+            // (e.g. Thread::Current::ClearSignals) and think hard about whether relaxed is
+            // sufficient.
+            // SAFETY: `current_thread` is the valid, live running thread.
+            unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_POLICY_KILL) };
+
+            enable_ints();
+            // Kill will begin the sequence, but won't actually terminate the calling thread.
+            // Instead, it will raise THREAD_SIGNAL_KILL.  See that the signal was raised.  A
+            // subsequent iteration of this loop will process THREAD_SIGNAL_KILL.
+            crate::object::ProcessDispatcher::get_current()
+                .kill(zx_types::ZX_TASK_RETCODE_POLICY_KILL);
+            debug_assert!(
+                // SAFETY: `current_thread` is the valid, live running thread.
+                (unsafe { Thread::signals_ptr(current_thread) } & THREAD_SIGNAL_KILL) != 0
+            );
+            crate::arch_rs::disable_ints();
+        }
+
+        // THREAD_SIGNAL_SUSPEND
+        //
+        if (signals & THREAD_SIGNAL_SUSPEND) != 0 {
+            if has_user_thread {
+                let saved = {
+                    // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                    // scoped to this non-blocking block with interrupts disabled.
+                    let thread_ref: &Thread = unsafe { &*current_thread };
+                    // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                    single_chain_lock_guard_owned!(
+                        guard,
+                        thread_ref,
+                        NO_IRQ_SAVE_OPTION,
+                        clt_tag!("Thread::Current::ProcessPendingSignals")
+                    );
+                    let mut proof = guard.proof();
+                    // This thread has been asked to suspend.  When a user thread is suspended,
+                    // its full register state (not just the general purpose registers) is
+                    // accessible to a debugger.
+                    // SAFETY: `proof` witnesses `current_thread`'s lock, and `gregs` matches
+                    // `source` and remains valid until `reset_suspended_general_regs` below.
+                    unsafe {
+                        crate::arch_rs::ops::set_suspended_general_regs(
+                            current_thread,
+                            source,
+                            gregs,
+                        );
+                    }
+                    // SAFETY: Interrupts are disabled, `proof` witnesses `current_thread`'s lock,
+                    // and `current_thread` is the running user thread with initialized user-state
+                    // storage.
+                    unsafe { proof.save_user_state_locked(current_thread) }
+                };
+
+                // The enclosing function, is called at the boundary of kernel and user mode (e.g.
+                // just before returning from a syscall, timer interrupt, or architectural
+                // exception/fault).  We're about the perform a save.  If the save fails (returns
+                // false), then we likely have a mismatched save/restore pair, which is a bug.
+                debug_assert!(saved);
+
+                enable_ints();
+                // SAFETY: Interrupts are enabled and `current_thread` is the running non-idle
+                // thread with no locks held.
+                unsafe { current_do_suspend() };
+                crate::arch_rs::disable_ints();
+
+                {
+                    // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                    // scoped to this non-blocking block with interrupts disabled.
+                    let thread_ref: &Thread = unsafe { &*current_thread };
+                    // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                    single_chain_lock_guard_owned!(
+                        guard,
+                        thread_ref,
+                        NO_IRQ_SAVE_OPTION,
+                        clt_tag!("Thread::Current::ProcessPendingSignals")
+                    );
+                    let mut proof = guard.proof();
+                    if saved {
+                        // SAFETY: `saved` is true, so the matching `save_user_state_locked` above
+                        // saved user state; interrupts are disabled and `proof` witnesses
+                        // `current_thread`'s lock.
+                        unsafe { proof.restore_user_state_locked(current_thread) };
+                    }
+                    // SAFETY: `proof` witnesses `current_thread`'s lock.
+                    unsafe {
+                        crate::arch_rs::ops::reset_suspended_general_regs(current_thread);
+                    }
+                }
+            } else {
+                // No user mode component so we don't need to save any register state.
+                enable_ints();
+                // SAFETY: Interrupts are enabled and `current_thread` is the running non-idle
+                // thread with no locks held.
+                unsafe { current_do_suspend() };
+                crate::arch_rs::disable_ints();
+            }
+        }
+
+        // THREAD_SIGNAL_RESTRICTED_KICK
+        //
+        if (signals & THREAD_SIGNAL_RESTRICTED_KICK) != 0 {
+            // SAFETY: `current_thread` is the valid, live running thread.
+            unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_RESTRICTED_KICK) };
+            // SAFETY: Per-CPU state is initialized and interrupts are disabled.
+            if unsafe { crate::arch_rs::get_restricted_flag() } {
+                exit_to_normal_mode = true;
+            } else {
+                // If we aren't currently in restricted mode, remember that we have a restricted
+                // kick pending for the next time we try to enter restricted mode.
+                // SAFETY: `current_thread` is the valid, live running thread.
+                unsafe { Thread::set_restricted_kick_pending(current_thread, true) };
+            }
+        }
+
+        // THREAD_SIGNAL_CHECK_RSEQ
+        //
+        if (signals & THREAD_SIGNAL_CHECK_RSEQ) != 0 {
+            // Soundness upgrade from C++ DEBUG_ASSERT: rseq is only valid on user threads.
+            assert!(has_user_thread);
+            // SAFETY: `current_thread` is the valid, live running thread, interrupts are disabled,
+            // and `gregs` matches `source` with exclusive access.
+            unsafe {
+                Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_CHECK_RSEQ);
+                Thread::check_restartable_sequence(current_thread, source, gregs);
+            }
+        }
+
+        // THREAD_SIGNAL_SAMPLE_STACK
+        //
+        if (signals & THREAD_SIGNAL_SAMPLE_STACK) != 0 {
+            if !sampled_stack {
+                sampled_stack = true;
+                // Sampling the user stack may page fault as we try to do usercopies.
+                enable_ints();
+                // SAFETY: Interrupts are enabled, `current_thread` is the running thread,
+                // `has_user_thread` matches `user_thread_ptr`, and `gregs` matches `source`.
+                unsafe {
+                    current_do_sample_stack(current_thread, has_user_thread, source, gregs);
+                }
+                crate::arch_rs::disable_ints();
+            } else {
+                // Clear any THREAD_SIGNAL_SAMPLE_STACK re-asserted by the sampling timer while
+                // interrupts were enabled. The thread has not executed any new user instructions
+                // since `gregs` was captured, and re-sampling the identical register state in a
+                // loop can livelock under high-frequency sampling (e.g. in coverage builds).
+                // SAFETY: `current_thread` is the valid, live running thread.
+                unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_SAMPLE_STACK) };
+            }
+        }
+    }
+
+    // Interrupts must remain disabled for the remainder of this function. If for any reason we need
+    // to enable interrupts in handling we have to re-enter the loop above in order to process
+    // signals that may have been raised.
+
+    if exit_to_normal_mode {
+        match source {
+            crate::arch_rs::GeneralRegsSource::Iframe => {
+                // SAFETY: `source == Iframe` guarantees `gregs` points to a valid `Iframe`, and
+                // `restricted_leave_iframe` is called with interrupts disabled on a thread in
+                // restricted mode.
+                unsafe {
+                    let iframe = &*gregs.cast::<crate::arch_rs::Iframe>();
+                    crate::kernel::restricted::restricted_leave_iframe(
+                        iframe,
+                        zx_types::ZX_RESTRICTED_REASON_KICK,
+                    );
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            crate::arch_rs::GeneralRegsSource::Syscall => {
+                // SAFETY: `source == Syscall` guarantees `gregs` points to a valid `SyscallRegs`,
+                // and `restricted_leave_syscall` is called with interrupts disabled on a thread in
+                // restricted mode.
+                unsafe {
+                    let syscall_regs = &*gregs.cast::<crate::arch_rs::SyscallRegs>();
+                    crate::kernel::restricted::restricted_leave_syscall(
+                        syscall_regs,
+                        zx_types::ZX_RESTRICTED_REASON_KICK,
+                    );
+                }
+            }
+            _ => {
+                debug_assert!(false, "invalid source {}", source as u32);
+            }
+        }
+    }
 }
 
 /// Byte offset of the architecture-specific state (`arch`) within [`Thread`].
@@ -7734,7 +8350,7 @@ pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
 }
 
 /// Returns `true` if the current thread has been signaled.
-#[inline]
+#[inline(always)]
 pub fn current_is_signaled() -> bool {
     // SAFETY: `current_get()` returns the current `Thread`, and `&raw const` projects the `signals`
     // field place without forming a reference to the whole `Thread`.
@@ -8856,67 +9472,6 @@ pub extern "C" fn rust_preemption_state_evaluate_timeslice_extension(
 pub unsafe extern "C" fn rust_preemption_state_reset(preemption_state: &PreemptionState) {
     // SAFETY: The caller guarantees the owning thread is halted with no live token.
     unsafe { preemption_state.reset() };
-}
-
-/// Forwards C++ `Thread::SaveUserStateLocked`.
-///
-/// # Safety
-///
-/// - Interrupts must be disabled (`ints_disabled()`).
-/// - `thread` must be non-null, aligned, and point to the currently executing user thread
-///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
-///   storage.
-/// - The caller must hold `(*thread).lock()` (`TA_REQ(get_lock())`) in an active
-///   `ChainLockTransaction`, with no conflicting [`ChainLockProof`] or live mutable borrow of
-///   `thread`'s lock-protected state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_save_user_state_locked(thread: *mut Thread) -> bool {
-    // SAFETY: Caller guarantees `thread` is a valid, aligned pointer to the current user thread
-    // with initialized user-state storage, interrupts are disabled, and `(*thread).lock()` is held
-    // in an active `ChainLockTransaction` with no conflicting `ChainLockProof` or mutable borrow.
-    unsafe {
-        let thread_ref = &*thread;
-        let clt = ChainLockTransaction::assert_active();
-        thread_ref.lock().assert_held(&clt);
-        let mut proof = ChainLockProof::assume_held_unchecked(thread_ref);
-        proof.save_user_state_locked(thread)
-    }
-}
-
-/// Forwards C++ `Thread::RestoreUserStateLocked`.
-///
-/// # Safety
-///
-/// - Interrupts must be disabled (`ints_disabled()`).
-/// - `thread` must be non-null, aligned, and point to the currently executing user thread
-///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
-///   storage and saved user state from a prior `rust_thread_save_user_state_locked` call.
-/// - The caller must hold `(*thread).lock()` (`TA_REQ(get_lock())`) in an active
-///   `ChainLockTransaction`, with no conflicting [`ChainLockProof`] or live mutable borrow of
-///   `thread`'s lock-protected state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_restore_user_state_locked(thread: *mut Thread) {
-    // SAFETY: Caller guarantees `thread` is a valid, aligned pointer to the current user thread
-    // with saved user state, interrupts are disabled, and `(*thread).lock()` is held in an active
-    // `ChainLockTransaction` with no conflicting `ChainLockProof` or mutable borrow.
-    unsafe {
-        let thread_ref = &*thread;
-        let clt = ChainLockTransaction::assert_active();
-        thread_ref.lock().assert_held(&clt);
-        let mut proof = ChainLockProof::assume_held_unchecked(thread_ref);
-        proof.restore_user_state_locked(thread);
-    }
-}
-
-/// Forwards C++ `Thread::Current::DoSuspend`.
-///
-/// # Safety
-///
-/// Same requirements as [`current_do_suspend`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_do_suspend() {
-    // SAFETY: Forwarded from C++ `Thread::Current::DoSuspend` caller.
-    unsafe { current_do_suspend() };
 }
 
 /// Unit tests for Thread.
@@ -11317,6 +11872,70 @@ mod tests {
         };
         expect_eq!(found_ptr, current.as_ptr());
         expect_true!(invalid_none);
+    }
+
+    /// Verifies `set_rseq_accessor` and `signal_check_restartable_sequence_if_needed`.
+    #[test]
+    fn rseq_accessor_and_signal_if_needed() {
+        use crate::page_map::{Accessor, PageMap};
+        use crate::vm::pmm;
+        use crate::vm::vm_object_paged::VmObjectPaged;
+        use fbl::HasRefCount;
+        use zx_types::zx_rseq_t;
+
+        const VMO_OPTIONS: u32 = 0;
+        const PMM_ALLOC_FLAGS: u32 = pmm::ALLOC_FLAG_ANY | pmm::ALLOC_FLAG_CAN_WAIT;
+        let vmo =
+            unwrap_ok!(VmObjectPaged::create(PMM_ALLOC_FLAGS, VMO_OPTIONS, page::SIZE as u64));
+        expect_eq!(1, vmo.ref_count().ref_count_debug());
+
+        let raw = Thread::create_for_test();
+        assert_true!(!raw.is_null());
+        let cleanup = zr::defer(|| {
+            // SAFETY: `raw` was allocated by `Thread::create_for_test` and is unscheduled.
+            unsafe { Thread::destroy_for_test(raw) };
+        });
+
+        // SAFETY: `raw` is a valid, unscheduled test `Thread` owned exclusively by this test.
+        unsafe {
+            let ptr = unwrap_some!(ThreadPtr::from_raw(raw));
+
+            // Fresh thread has no valid rseq accessor and does not raise THREAD_SIGNAL_CHECK_RSEQ.
+            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            ptr.signal_check_restartable_sequence_if_needed();
+            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+
+            // Installing a valid accessor raises `THREAD_SIGNAL_CHECK_RSEQ`, and clearing it then
+            // calling `signal_check_restartable_sequence_if_needed` raises it again.
+            let accessor = unwrap_ok!(PageMap::get().make_accessor::<zx_rseq_t>(vmo.clone(), 0));
+            assert_true!(accessor.is_valid());
+            expect_ge!(vmo.ref_count().ref_count_debug(), 2);
+            ptr.set_rseq_accessor(accessor);
+            expect_ne!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            Thread::clear_signals_ptr(raw, super::THREAD_SIGNAL_CHECK_RSEQ);
+            ptr.signal_check_restartable_sequence_if_needed();
+            expect_ne!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+
+            // Clearing the accessor releases the PageMap Entry reference (returning VMO ref-count
+            // to 1), does not raise `THREAD_SIGNAL_CHECK_RSEQ`, and stops
+            // `signal_check_restartable_sequence_if_needed` from raising it.
+            Thread::clear_signals_ptr(raw, super::THREAD_SIGNAL_CHECK_RSEQ);
+            ptr.set_rseq_accessor(Accessor::default());
+            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_eq!(1, vmo.ref_count().ref_count_debug());
+            ptr.signal_check_restartable_sequence_if_needed();
+            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+
+            // Re-install a valid accessor and verify C++ `Thread::~Thread()` releases it on
+            // destruction via `page_map::Accessor::~Accessor`.
+            let accessor = unwrap_ok!(PageMap::get().make_accessor::<zx_rseq_t>(vmo.clone(), 0));
+            assert_true!(accessor.is_valid());
+            expect_ge!(vmo.ref_count().ref_count_debug(), 2);
+            ptr.set_rseq_accessor(accessor);
+        }
+
+        drop(cleanup);
+        expect_eq!(1, vmo.ref_count().ref_count_debug());
     }
 }
 

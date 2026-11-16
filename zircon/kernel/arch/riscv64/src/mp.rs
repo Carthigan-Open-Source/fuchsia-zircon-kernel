@@ -199,6 +199,22 @@ pub fn num_spinlocks_held() -> u32 {
     unsafe { read_percpu_u32::<NUM_SPINLOCKS_OFFSET>() }
 }
 
+/// Returns the calling CPU's flag that tracks whether it is in restricted mode.
+///
+/// Call with interrupts or preemption disabled so the calling thread cannot migrate across CPUs
+/// and observe a stale flag.
+///
+/// # Safety
+///
+/// `s11` must already point to the calling hart's initialized `riscv64_percpu` (after
+/// `riscv64_mp_early_init_percpu`).
+#[inline(always)]
+pub unsafe fn arch_get_restricted_flag() -> bool {
+    // SAFETY: Caller guarantees `s11` points to this hart's initialized `riscv64_percpu`, and
+    // `IN_RESTRICTED_MODE_OFFSET` is the 4-byte aligned offset of its `in_restricted_mode` field.
+    unsafe { read_percpu_u32::<IN_RESTRICTED_MODE_OFFSET>() != 0 }
+}
+
 /// Early initialization for a CPU's per-CPU structure and hart tracking.
 ///
 /// Called once per cpu, sets up the percpu structure and tracks cpu number to

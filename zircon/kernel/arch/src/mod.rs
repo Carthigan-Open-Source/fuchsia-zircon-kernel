@@ -34,11 +34,12 @@ pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
 pub mod api;
 
 pub mod debugger;
+pub use debugger::{get_instruction_pointer, set_return_instruction_pointer};
 
 pub mod exception;
 pub use exception::{
     ArchExceptionContext, arch_dump_exception_context, arch_fill_in_exception_context,
-    arch_install_exception_context, arch_remove_exception_context,
+    arch_install_exception_context, arch_remove_exception_context, dispatch_user_policy_exception,
 };
 
 pub mod ops;
@@ -82,6 +83,23 @@ unsafe extern "C" {
 pub fn set_restricted_flag(restricted: bool) {
     // SAFETY: Foreign function call into architecture-specific restricted mode flag setting.
     unsafe { cpp_arch_set_restricted_flag(restricted) }
+}
+
+/// Returns the architecture-specific restricted mode flag on the current CPU
+/// (`arch_get_restricted_flag`).
+///
+/// Call with interrupts or preemption disabled so the calling thread cannot migrate across CPUs
+/// and observe a stale flag.
+///
+/// # Safety
+///
+/// The calling CPU's per-CPU pointer register (`x20` on arm64, `s11` on riscv64, `%gs.base` on
+/// x86_64) must already be initialized to a valid per-CPU structure (i.e., after early per-CPU
+/// initialization).
+#[inline(always)]
+pub unsafe fn get_restricted_flag() -> bool {
+    // SAFETY: Caller guarantees per-CPU state is initialized on the calling CPU.
+    unsafe { arch_get_restricted_flag() }
 }
 
 /// Returns `true` if the kernel was compiled with frame pointers enabled (`WITH_FRAME_POINTERS`).

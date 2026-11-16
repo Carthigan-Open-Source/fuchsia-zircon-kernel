@@ -553,11 +553,12 @@ pub unsafe extern "C" fn arch_set_suspended_general_regs(
     debug_assert!(!thread.is_null());
     debug_assert!(!iframe.is_null());
     debug_assert_eq!(source, GeneralRegsSource::Iframe);
-    // SAFETY: Sets suspended_general_regs on the thread arch state.
+    // SAFETY: Sets suspended_general_regs on the thread arch state using raw pointer projection to
+    // avoid creating `&mut ArchThread` while a `&Thread` reference is live.
     unsafe {
-        let arch = &mut *thread_arch(thread);
-        debug_assert!(arch.suspended_general_regs.is_null());
-        arch.suspended_general_regs = iframe.cast();
+        let arch = thread_arch(thread);
+        debug_assert!((*arch).suspended_general_regs.is_null());
+        (*arch).suspended_general_regs = iframe.cast();
     }
 }
 
@@ -567,10 +568,10 @@ pub unsafe extern "C" fn arch_set_suspended_general_regs(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_reset_suspended_general_regs(thread: *mut core::ffi::c_void) {
     debug_assert!(!thread.is_null());
-    // SAFETY: Clears suspended_general_regs on thread arch state.
+    // SAFETY: Clears suspended_general_regs on thread arch state using raw pointer projection to
+    // avoid creating `&mut ArchThread` while a `&Thread` reference is live.
     unsafe {
-        let arch = &mut *thread_arch(thread);
-        arch.suspended_general_regs = core::ptr::null_mut();
+        (*thread_arch(thread)).suspended_general_regs = core::ptr::null_mut();
     }
 }
 

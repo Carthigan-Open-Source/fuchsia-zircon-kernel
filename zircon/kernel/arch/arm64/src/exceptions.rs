@@ -946,7 +946,7 @@ pub unsafe extern "C" fn arm64_sync_exception(iframe: *mut Iframe, exception_fla
         // but the scheduler would have been invoked so it's fine.
         // SAFETY: The caller guarantees `iframe`, which holds the user registers since the
         // exception came from EL0, and interrupts are disabled.
-        unsafe { arch_iframe_process_pending_signals(iframe) };
+        unsafe { iframe_process_pending_signals(iframe) };
     }
 }
 
@@ -996,7 +996,7 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
         cold_path();
         // SAFETY: The caller guarantees `iframe`, which holds the user registers since the IRQ
         // came from EL0, and interrupts are disabled.
-        unsafe { arch_iframe_process_pending_signals(iframe) };
+        unsafe { iframe_process_pending_signals(iframe) };
     }
 }
 
@@ -1060,8 +1060,6 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
 
 /// Processes the current thread's pending signals on its way back to user mode.
 ///
-/// Called from assembly.
-///
 /// # Safety
 ///
 /// The caller must ensure all preconditions of [`process_pending_signals`] for
@@ -1069,11 +1067,24 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
 /// `ConstructFirstThread` completed with a `THREAD_RUNNING` thread, interrupts disabled, `iframe`
 /// valid/aligned/writable/unaliased on the current stack, blocking permitted, and no spinlocks,
 /// thread/dispatcher/lockdep-tracked locks, or active `ChainLockTransaction` held).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
+#[inline(always)]
+unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());
     // SAFETY: Discharged by this function's `# Safety` contract.
     unsafe { process_pending_signals(GeneralRegsSource::Iframe, iframe.cast()) };
+}
+
+/// Processes the current thread's pending signals on its way back to user mode.
+///
+/// Called from assembly.
+///
+/// # Safety
+///
+/// Same preconditions as [`iframe_process_pending_signals`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
+    // SAFETY: Discharged by this function's `# Safety` contract.
+    unsafe { iframe_process_pending_signals(iframe) };
 }
 
 /// Dumps `context` to the console, with the bottom of the user stack if it is readable.
@@ -1192,9 +1203,9 @@ pub unsafe fn arch_fill_in_exception_context(
 /// The caller must ensure that the calling CPU is executing at EL1 with per-CPU state initialized
 /// and `ConstructFirstThread` completed (`THREAD_RUNNING` current thread), interrupts enabled,
 /// blocking permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked locks, or
-/// active `ChainLockTransaction` held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
+/// active `ChainLockTransaction` held. Any pre-installed `suspended_general_regs` on the current
+/// thread must point to a valid, writable, unaliased general-register frame.
+pub unsafe fn arch_dispatch_user_policy_exception(
     policy_exception_code: u32,
     policy_exception_data: u32,
 ) -> Result<(), Status> {

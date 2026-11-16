@@ -43,7 +43,6 @@ FFI_ALWAYS_INLINE void cpp_thread_lock_guard_init(ffi::Uninitialized<ThreadLockG
 FFI_ALWAYS_INLINE void cpp_thread_lock_guard_destroy(ThreadLockGuard* guard);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
 FFI_ALWAYS_INLINE zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
-void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id);
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
 
 FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) __NO_RETURN;
@@ -56,12 +55,6 @@ FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage,
 FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread);
 FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread);
 void cpp_thread_secondary_cpu_init_early(Thread* thread);
-FFI_ALWAYS_INLINE void cpp_thread_process_pending_signals(GeneralRegsSource source, void* gregs);
-
-FFI_ALWAYS_INLINE void cpp_thread_set_rseq_accessor(Thread* thread,
-                                                    page_map::internal::Entry* entry,
-                                                    zx_rseq_t* object);
-FFI_ALWAYS_INLINE void cpp_thread_signal_check_restartable_sequence_if_needed(Thread* thread);
 
 __END_CDECLS
 

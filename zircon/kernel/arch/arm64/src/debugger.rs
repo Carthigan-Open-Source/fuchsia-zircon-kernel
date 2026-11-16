@@ -181,7 +181,9 @@ pub unsafe extern "C" fn arch_set_general_regs(
     out.lr = in_.lr;
     out.usp = in_.sp;
     out.elr = in_.pc;
-    if arch_get_restricted_flag() {
+    // SAFETY: Running on a CPU after early per-CPU init with `thread_guard` held (interrupts
+    // disabled).
+    if unsafe { arch_get_restricted_flag() } {
         // Preserve all flags outside of NCZV (the directly user visible set) when
         // in restricted mode.  This allows continuity in 32-bit or 64-bit without
         // allowing direct access to mode changes.
@@ -636,10 +638,9 @@ pub unsafe extern "C" fn arch_set_debug_regs(
 ///
 /// `source` is `GeneralRegsSource::Iframe`, the only representation arm64 saves, and `gregs`
 /// points to a live `iframe_t` that nothing writes during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_get_instruction_pointer(
+pub unsafe fn arch_get_instruction_pointer(
     source: GeneralRegsSource,
-    gregs: *mut c_void,
+    gregs: *const c_void,
 ) -> usize {
     debug_assert!(source == GeneralRegsSource::Iframe, "invalid source {}\n", source as u32);
     // SAFETY: The caller guarantees that `gregs` points at a live `iframe_t` that nothing writes.
@@ -655,8 +656,7 @@ pub unsafe extern "C" fn arch_get_instruction_pointer(
 ///
 /// `source` is `GeneralRegsSource::Iframe`, the only representation arm64 saves, and `gregs`
 /// points to a live `iframe_t` that nothing else accesses during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_set_return_instruction_pointer(
+pub unsafe fn arch_set_return_instruction_pointer(
     source: GeneralRegsSource,
     gregs: *mut c_void,
     ip: usize,

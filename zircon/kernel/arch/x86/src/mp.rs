@@ -1062,6 +1062,23 @@ pub fn arch_curr_cpu_num() -> cpu_num_t {
     unsafe { x86_read_gs_offset32::<PERCPU_CPU_NUM_OFFSET>() }
 }
 
+/// Returns the calling CPU's flag that tracks whether it is in restricted mode.
+///
+/// Call with interrupts or preemption disabled so the calling thread cannot migrate across CPUs
+/// and observe a stale flag.
+///
+/// # Safety
+///
+/// `%gs.base` must already point to the calling CPU's initialized `x86_percpu` (after
+/// `post_handoff_bootstrap` / `x86_init_percpu`).
+#[inline(always)]
+pub unsafe fn arch_get_restricted_flag() -> bool {
+    // SAFETY: Caller guarantees `%gs.base` points to the calling CPU's initialized `x86_percpu`,
+    // and `PERCPU_IN_RESTRICTED_MODE` is the 4-byte aligned offset of its `in_restricted_mode`
+    // field.
+    unsafe { x86_read_gs_offset32::<PERCPU_IN_RESTRICTED_MODE>() != 0 }
+}
+
 /// Forcibly stops all other CPUs except the current one and the BSP (which is cpu 0).
 ///
 /// # Safety

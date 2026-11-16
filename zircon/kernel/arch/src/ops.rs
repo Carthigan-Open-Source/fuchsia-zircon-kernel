@@ -316,3 +316,38 @@ pub unsafe fn restore_user_state(thread: *mut crate::kernel::thread::Thread) {
     // executing user `Thread` with previously saved user register state and its lock held.
     unsafe { super::arch_restore_user_state(thread.cast()) }
 }
+
+/// Records `gregs` (with representation `source`) as `thread`'s suspended general-purpose registers
+/// (`arch_set_suspended_general_regs`).
+///
+/// # Safety
+///
+/// - `thread` must point to a valid [`Thread`](crate::kernel::thread::Thread) with exclusive access
+///   to its `arch.suspended_general_regs` field (with `thread.lock()` held).
+/// - `source` must be a valid non-`None` [`super::GeneralRegsSource`] supported by the target
+///   architecture (`Iframe` or `Syscall`), and `gregs` must point to a valid general-register frame
+///   matching `source` that remains valid until [`reset_suspended_general_regs`] is called or the
+///   thread exits.
+#[inline(always)]
+pub unsafe fn set_suspended_general_regs(
+    thread: *mut crate::kernel::thread::Thread,
+    source: super::GeneralRegsSource,
+    gregs: *mut core::ffi::c_void,
+) {
+    // SAFETY: Caller guarantees `thread` is valid with its lock held, and `gregs` is a valid frame
+    // matching `source` that outlives the suspended-general-regs registration.
+    unsafe { super::arch_set_suspended_general_regs(thread.cast(), source, gregs) }
+}
+
+/// Clears `thread`'s suspended general-purpose register pointer previously installed by
+/// [`set_suspended_general_regs`] (`arch_reset_suspended_general_regs`).
+///
+/// # Safety
+///
+/// `thread` must point to a valid [`Thread`](crate::kernel::thread::Thread) with exclusive access
+/// to its `arch.suspended_general_regs` field (with `thread.lock()` held).
+#[inline(always)]
+pub unsafe fn reset_suspended_general_regs(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: Caller guarantees `thread` is valid with its lock held.
+    unsafe { super::arch_reset_suspended_general_regs(thread.cast()) }
+}

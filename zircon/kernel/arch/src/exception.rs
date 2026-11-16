@@ -122,3 +122,52 @@ pub unsafe fn arch_remove_exception_context(thread: *mut crate::kernel::thread::
         unsafe { super::x86::exceptions::remove_exception_context(thread) }
     }
 }
+
+/// Dispatches a user-mode policy exception (`ZX_EXCP_POLICY_ERROR`) on the current thread
+/// (`arch_dispatch_user_policy_exception`).
+///
+/// # Safety
+///
+/// Must be called in normal user thread context with interrupts enabled and no spinlocks, thread
+/// locks, or active `ChainLockTransaction` held. Any pre-installed `suspended_general_regs` on the
+/// current thread must point to a valid, writable, unaliased general-register frame (because the
+/// exception context's `frame` pointer is null, debuggers read and write `suspended_general_regs`
+/// while the thread is stopped).
+pub unsafe fn dispatch_user_policy_exception(
+    policy_exception_code: u32,
+    policy_exception_data: u32,
+) -> Result<(), zx_status::Status> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Caller guarantees normal user thread context with interrupts enabled and no
+        // locks held.
+        unsafe {
+            super::arm64::arch_dispatch_user_policy_exception(
+                policy_exception_code,
+                policy_exception_data,
+            )
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Caller guarantees normal user thread context with interrupts enabled and no
+        // locks held.
+        unsafe {
+            super::riscv64::exceptions::arch_dispatch_user_policy_exception(
+                policy_exception_code,
+                policy_exception_data,
+            )
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Caller guarantees normal user thread context with interrupts enabled and no
+        // locks held.
+        unsafe {
+            super::x86::exceptions::dispatch_user_policy_exception(
+                policy_exception_code,
+                policy_exception_data,
+            )
+        }
+    }
+}

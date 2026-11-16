@@ -121,7 +121,10 @@ mod riscv64_tests {
 pub use arch::{
     arch_early_init, arch_enter_idle_state, arch_init, arch_late_init_percpu, arch_prevm_init,
 };
-pub use mp::{arch_curr_cpu_num, arch_flush_state_and_halt, arch_mp_cpu_hotplug};
+pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
+pub use mp::{
+    arch_curr_cpu_num, arch_flush_state_and_halt, arch_get_restricted_flag, arch_mp_cpu_hotplug,
+};
 pub use restricted::{
     ArchSavedNormalState, Iframe, SyscallRegs, boot_hart_id, curr_hart_id, dump, enter_full,
     enter_restricted, redirect_restricted_exception_to_normal, save_restricted_exception_state,

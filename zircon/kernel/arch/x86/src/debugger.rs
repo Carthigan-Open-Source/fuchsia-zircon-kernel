@@ -828,7 +828,7 @@ pub unsafe fn set_debug_regs(
 /// [`GeneralRegsSource::Syscall`]), `gregs` is non-null, aligned for, and points to a valid,
 /// initialized [`Iframe`] (respectively [`SyscallRegs`]) that is not mutated during the call.
 #[inline(always)]
-pub unsafe fn get_instruction_pointer(source: GeneralRegsSource, gregs: *mut c_void) -> usize {
+pub unsafe fn get_instruction_pointer(source: GeneralRegsSource, gregs: *const c_void) -> usize {
     match source {
         GeneralRegsSource::Iframe => {
             // SAFETY: Caller guarantees `gregs` points to a valid `Iframe`.

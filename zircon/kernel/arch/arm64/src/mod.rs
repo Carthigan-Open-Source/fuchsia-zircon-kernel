@@ -41,8 +41,10 @@ pub struct CpuAlignMarker;
 
 pub use arch::arm64_allow_pct_in_el0;
 pub use cache::clean_dcache_range;
+pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
 pub use exceptions::{
-    ArchExceptionContext, arch_install_exception_context, arch_remove_exception_context,
+    ArchExceptionContext, arch_dispatch_user_policy_exception, arch_install_exception_context,
+    arch_remove_exception_context,
 };
 pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
@@ -51,9 +53,9 @@ pub use mmu::{arm64_mmu_early_init, arm64_mmu_translate};
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{
-    arch_max_num_cpus, arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug, arch_mp_send_ipi,
-    arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid, arch_set_num_cpus,
-    arm64_create_secondary_stack, arm64_free_secondary_stack,
+    arch_get_restricted_flag, arch_max_num_cpus, arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug,
+    arch_mp_send_ipi, arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid,
+    arch_set_num_cpus, arm64_create_secondary_stack, arm64_free_secondary_stack,
 };
 pub use periphmap::{periph_paddr_to_vaddr, periph_vaddr_to_paddr};
 pub(crate) use registers::{arm64_hw_breakpoint_count, arm64_hw_watchpoint_count};

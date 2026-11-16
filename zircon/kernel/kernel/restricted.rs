@@ -329,36 +329,6 @@ pub unsafe extern "C" fn syscall_from_restricted(regs: *const SyscallRegs) -> ! 
     }
 }
 
-/// FFI trampoline for `restricted_leave_iframe`.
-///
-/// # Safety
-/// * `iframe` must be a valid reference to `Iframe`.
-/// * The calling thread must be an initialized user thread currently executing in restricted mode
-///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_restricted_leave_iframe(
-    iframe: &Iframe,
-    reason: zx_restricted_reason_t,
-) -> ! {
-    // SAFETY: Upheld by the caller.
-    unsafe { restricted_leave_iframe(iframe, reason) }
-}
-
-/// FFI trampoline for `restricted_leave_syscall`.
-///
-/// # Safety
-/// * `regs` must be a valid reference to `SyscallRegs`.
-/// * The calling thread must be an initialized user thread currently executing in restricted mode
-///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_restricted_leave_syscall(
-    regs: &SyscallRegs,
-    reason: zx_restricted_reason_t,
-) -> ! {
-    // SAFETY: Upheld by the caller.
-    unsafe { restricted_leave_syscall(regs, reason) }
-}
-
 /// Restricted mode kernel unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "restricted_tests")]

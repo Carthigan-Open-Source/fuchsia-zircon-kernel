@@ -42,8 +42,7 @@ pub struct zx_thread_state_debug_regs_t {
 /// `gregs` must point to a live `Iframe` that outlives the call. riscv64 only
 /// ever saves general registers into an iframe, so `source` must be
 /// `GeneralRegsSource::Iframe`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_get_instruction_pointer(
+pub unsafe fn arch_get_instruction_pointer(
     source: GeneralRegsSource,
     gregs: *const core::ffi::c_void,
 ) -> usize {
@@ -59,8 +58,7 @@ pub unsafe extern "C" fn arch_get_instruction_pointer(
 /// # Safety
 /// `gregs` must point to a live, uniquely borrowed `Iframe` that outlives the
 /// call, and `source` must be `GeneralRegsSource::Iframe`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_set_return_instruction_pointer(
+pub unsafe fn arch_set_return_instruction_pointer(
     source: GeneralRegsSource,
     gregs: *mut core::ffi::c_void,
     ip: usize,

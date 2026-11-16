@@ -8,14 +8,9 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_RESTRICTED_STATE_H_
 
 #include <assert.h>
-#include <lib/user_copy/user_ptr.h>
-#include <lib/zx/result.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <zircon/syscalls-next.h>
 
-#include <arch/exception.h>
-#include <arch/regs.h>
 #include <ktl/type_traits.h>
 #include <ktl/unique_ptr.h>
 
@@ -33,11 +28,6 @@ extern "C" {
 
 void rust_restricted_state_destroy(RestrictedState* ptr);
 bool rust_restricted_state_in_restricted(const RestrictedState* state);
-
-[[noreturn]] void rust_restricted_leave_iframe(const iframe_t* iframe,
-                                               zx_restricted_reason_t reason);
-[[noreturn]] void rust_restricted_leave_syscall(const syscall_regs_t* regs,
-                                                zx_restricted_reason_t reason);
 
 }  // extern "C"
 

@@ -15,7 +15,6 @@ mod cache_ffi;
 pub mod cpuid;
 pub mod crashlog;
 pub mod debugger;
-mod debugger_ffi;
 mod descriptor;
 mod descriptor_ffi;
 pub mod exceptions;
@@ -69,8 +68,12 @@ pub use arch::{
     init as arch_init, late_init_percpu as arch_late_init_percpu, prevm_init as arch_prevm_init,
 };
 pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
+pub use debugger::{
+    get_instruction_pointer as arch_get_instruction_pointer,
+    set_return_instruction_pointer as arch_set_return_instruction_pointer,
+};
 pub use ioport::IoBitmap;
-pub use mp::arch_curr_cpu_num;
+pub use mp::{arch_curr_cpu_num, arch_get_restricted_flag};
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
     redirect_restricted_exception_to_normal, save_restricted_exception_state,

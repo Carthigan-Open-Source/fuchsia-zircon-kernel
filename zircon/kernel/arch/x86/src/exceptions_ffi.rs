@@ -5,30 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use super::{Iframe, SyscallRegs, exceptions};
-use zx_status::Status;
-
-/// Dispatches an exception raised by a syscall using `thread::signal_policy_exception`
-/// (`arch_dispatch_user_policy_exception`).
-///
-/// # Safety
-///
-/// The caller must ensure that CPL == 0, `RFLAGS.DF == 0`, `%gs.base` points to the current CPU's
-/// `x86_percpu`, and `ConstructFirstThread` has completed, with the current thread in the
-/// `THREAD_RUNNING` state (whose `KernelStack` metadata is not concurrently modified) in a context
-/// where interrupts are enabled, blocking is permitted, and no spinlocks, thread lock, dispatcher
-/// locks, lockdep-tracked locks, or active `ChainLockTransaction` are held.
-// SAFETY: The symbol name is unique and matches the C FFI declaration in `<arch/exception.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
-    policy_exception_code: u32,
-    policy_exception_data: u32,
-) -> Result<(), Status> {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::dispatch_user_policy_exception` verbatim.
-    unsafe {
-        exceptions::dispatch_user_policy_exception(policy_exception_code, policy_exception_data)
-    }
-}
 
 /// Wrapper for assembly caller (`x86_syscall_process_pending_signals`).
 ///

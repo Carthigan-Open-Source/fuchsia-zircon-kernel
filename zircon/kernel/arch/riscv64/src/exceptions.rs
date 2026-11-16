@@ -751,7 +751,7 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
     if user {
         // SAFETY: `frame` is the live trap frame; signal processing may rewrite the
         // saved user registers in it before the return to userspace.
-        unsafe { arch_iframe_process_pending_signals(frame) };
+        unsafe { iframe_process_pending_signals(frame) };
     }
 }
 
@@ -823,13 +823,24 @@ pub unsafe extern "C" fn rust_riscv64_emergency_exception(
 ///
 /// The caller must ensure all preconditions of [`crate::kernel::thread::process_pending_signals`]
 /// for [`GeneralRegsSource::Iframe`] and `iframe`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
+#[inline(always)]
+unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());
     // SAFETY: Discharged by this function's `# Safety` contract.
     unsafe {
         crate::kernel::thread::process_pending_signals(GeneralRegsSource::Iframe, iframe.cast());
     }
+}
+
+/// Process pending signals for the current thread from an interrupt frame.
+///
+/// # Safety
+///
+/// Same preconditions as [`iframe_process_pending_signals`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
+    // SAFETY: Discharged by this function's `# Safety` contract.
+    unsafe { iframe_process_pending_signals(iframe) };
 }
 
 /// Dumps the architectural exception context and user stack bottom.
@@ -904,9 +915,9 @@ pub unsafe fn arch_fill_in_exception_context(
 /// The caller must ensure that the calling CPU is executing in S-mode with per-CPU state
 /// initialized and `ConstructFirstThread` completed (`THREAD_RUNNING` current thread), interrupts
 /// enabled, blocking permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
-/// locks, or active `ChainLockTransaction` held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_dispatch_user_policy_exception(
+/// locks, or active `ChainLockTransaction` held. Any pre-installed `suspended_general_regs` on the
+/// current thread must point to a valid, writable, unaliased general-register frame.
+pub unsafe fn arch_dispatch_user_policy_exception(
     policy_exception_code: u32,
     policy_exception_data: u32,
 ) -> Result<(), Status> {

@@ -6,8 +6,6 @@
 
 //! Periodic thread stack sampler and FXT profiler record emitter.
 
-mod thread_sampler_ffi;
-
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -27,7 +25,7 @@ use crate::arch_rs::{GeneralRegsSource, InterruptDisableGuard, curr_cpu_num, int
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::mp::{MpIpiTarget, sync_exec};
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::thread::{cpp_thread_signal_sample_stack, sleep_relative};
+use crate::kernel::thread::{signal_sample_stack, sleep_relative};
 use crate::kernel::types::cpu_num_t;
 use crate::ktrace_rs::{RecordHeader, RecordType};
 use crate::percpu_writer::Buffer;
@@ -256,7 +254,7 @@ unsafe impl Sync for ThreadSampler {}
 /// The single global [`ThreadSampler`] instance.
 pub static THREAD_SAMPLER: ThreadSampler = ThreadSampler::new();
 
-/// Joins the sampling session on the current CPU if one exists (`sampler::sampler_percpu_init`).
+/// Joins the sampling session on the current CPU if one exists.
 ///
 /// # Safety
 ///
@@ -266,8 +264,7 @@ pub unsafe fn sampler_percpu_init() {
     unsafe { THREAD_SAMPLER.schedule_marking() };
 }
 
-/// Exits the sampling session on the current CPU if one exists
-/// (`sampler::sampler_percpu_shutdown`).
+/// Exits the sampling session on the current CPU if one exists.
 ///
 /// # Safety
 ///
@@ -946,12 +943,12 @@ impl ThreadSampler {
         //   storage.
         // - Interrupts are disabled on the current CPU, preventing CPU migration and serializing
         //   all `set_deadline` and `cancel` calls on this CPU's `sampling_timer`.
-        // - `cpp_thread_signal_sample_stack` is a valid FFI timer callback, and `session_id` is
-        //   passed by value encoded via `without_provenance_mut`.
+        // - `signal_sample_stack` is a valid FFI timer callback, and `session_id` is passed by
+        //   value encoded via `without_provenance_mut`.
         unsafe {
             Pin::static_ref(&PerCpu::get_current().sampling_timer).set_deadline(
                 &deadline,
-                cpp_thread_signal_sample_stack,
+                signal_sample_stack,
                 without_provenance_mut(session_id as usize),
             );
         }
@@ -985,12 +982,12 @@ impl ThreadSampler {
         //   storage.
         // - Interrupts are disabled inside the timer callback on the current CPU, preventing CPU
         //   migration and serializing `set_deadline` and `cancel` on this CPU's `sampling_timer`.
-        // - `cpp_thread_signal_sample_stack` is a valid FFI timer callback, and `session_id` is
-        //   passed by value encoded via `without_provenance_mut`.
+        // - `signal_sample_stack` is a valid FFI timer callback, and `session_id` is passed by
+        //   value encoded via `without_provenance_mut`.
         unsafe {
             Pin::static_ref(&PerCpu::get_current().sampling_timer).set_deadline(
                 &deadline,
-                cpp_thread_signal_sample_stack,
+                signal_sample_stack,
                 without_provenance_mut(session_id as usize),
             );
         }
