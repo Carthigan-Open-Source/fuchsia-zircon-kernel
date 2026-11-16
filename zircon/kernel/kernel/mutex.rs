@@ -1532,13 +1532,15 @@ impl Default for Mutex {
 impl PinnedDrop for Mutex {
     fn drop(self: Pin<&mut Self>) {
         // SAFETY: Rust is destroying this `Mutex`, which it owns. Every thread that holds, is
-        // blocked on, or is attempting to acquire the mutex does so through a borrow of it, so
-        // none may remain once it is being dropped. Another thread may only still be finishing a
-        // release of it through a raw pointer, which `destroy` waits for; as `Mutex` is `!Unpin`,
-        // `Pin<&mut Self>` makes no uniqueness assertion that conflicts with that thread's
-        // accesses. As for the C++ `~Mutex`, a `Mutex` must be destroyed in thread context, which
-        // `destroy` debug-asserts, and `destroy` panics (when `LK_DEBUGLEVEL > 0`) if the mutex
-        // is still locked. The members are dropped after this returns.
+        // blocked on, or is attempting to acquire the mutex does so through a borrow of it, or
+        // through a raw pointer under a contract that keeps the mutex alive while it is held
+        // (`KMutexGuard::from_raw`), so none may remain once it is being dropped. Another thread
+        // may only still be finishing a release of it through a raw pointer, which `destroy`
+        // waits for; as `Mutex` is `!Unpin`, `Pin<&mut Self>` makes no uniqueness assertion that
+        // conflicts with that thread's accesses. As for the C++ `~Mutex`, a `Mutex` must be
+        // destroyed in thread context, which `destroy` debug-asserts, and `destroy` panics (when
+        // `LK_DEBUGLEVEL > 0`) if the mutex is still locked. The members are dropped after this
+        // returns.
         unsafe { self.destroy() };
     }
 }
@@ -1626,6 +1628,9 @@ impl CriticalMutex {
     /// Release the mutex. Must be held by the current thread. `should_clear` is the return value
     /// of the matching [`CriticalMutex::acquire`] call.
     ///
+    /// As for [`Mutex::release`], this holds no reference to the mutex across the point where the
+    /// release is published, and it does not access `*this` after `Mutex::release` returns.
+    ///
     /// # Safety
     ///
     /// As for [`Mutex::release`].
@@ -1697,14 +1702,31 @@ unsafe impl LockPolicy<Mutex> for Mutex {
     /// `lock` must be initialized and currently held by the calling thread with `state` produced
     /// by the corresponding `acquire` or `reacquire` call.
     #[inline]
-    unsafe fn release(lock: &Mutex, _state: &mut Self::GuardState) {
-        // SAFETY: The caller guarantees `lock` is live and held by the current thread, and the
-        // kernel only releases mutexes in blockable thread context with no `ChainLockTransaction`
-        // active (as `Mutex::release` debug-asserts). `lock` borrows the mutex for the whole call,
-        // so its storage cannot be freed or reused before the release has been published, and
-        // `destroy` waits for a contended release to stop accessing it. Holding `lock` across
-        // the point where the release is published is sound as `Mutex` has no `Freeze` bytes.
-        unsafe { Mutex::release(NonNull::from(lock)) };
+    unsafe fn release(lock: &Mutex, state: &mut Self::GuardState) {
+        // SAFETY: The caller upholds the `release_raw` contract: `lock` is live and held by the
+        // current thread, and it borrows the mutex for the whole call, so the mutex outlives the
+        // release. Holding `lock` across the point where the release is published is sound as
+        // `Mutex` has no `Freeze` bytes.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the point where the release is published. After
+    /// that point another thread may acquire, release and drop the mutex.
+    ///
+    /// # Safety
+    ///
+    /// As for `release`, except that `*lock` only needs to remain valid until the release is
+    /// published. Its storage must still not be freed or reused without first running the
+    /// `Mutex` destructor, which waits for a contended release to stop accessing it.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<Mutex>, _state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees `lock` is live until the release is published and held
+        // by the current thread, and the kernel only releases mutexes in blockable thread context
+        // with no `ChainLockTransaction` active (as `Mutex::release` debug-asserts).
+        // `Mutex::release` holds no reference to the mutex across the point where the release is
+        // published, and per the caller its storage is only freed or reused after the `Mutex`
+        // destructor, whose `destroy` waits for a contended release to stop accessing it.
+        unsafe { Mutex::release(lock) };
     }
 }
 
@@ -1764,10 +1786,24 @@ unsafe impl LockPolicy<Mutex> for MutexSpinMaxDurationPolicy {
     /// `lock` must be initialized and currently held by the calling thread with `state` produced
     /// by the corresponding `acquire` or `reacquire` call.
     #[inline]
-    unsafe fn release(lock: &Mutex, _state: &mut Self::GuardState) {
+    unsafe fn release(lock: &Mutex, state: &mut Self::GuardState) {
+        // SAFETY: As for the default `Mutex` policy's `release`.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the point where the release is published. After
+    /// that point another thread may acquire, release and drop the mutex.
+    ///
+    /// # Safety
+    ///
+    /// As for `release`, except that `*lock` only needs to remain valid until the release is
+    /// published. Its storage must still not be freed or reused without first running the
+    /// `Mutex` destructor, which waits for a contended release to stop accessing it.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<Mutex>, _state: &mut Self::GuardState) {
         // SAFETY: A lock acquired by this policy is released the same way as by the default
-        // `Mutex` policy, whose `release` justifies this call.
-        unsafe { Mutex::release(NonNull::from(lock)) };
+        // `Mutex` policy, whose `release_raw` justifies this call.
+        unsafe { Mutex::release(lock) };
     }
 }
 
@@ -1870,12 +1906,26 @@ unsafe impl LockPolicy<Mutex> for CriticalMutexPolicy {
     /// produced by the corresponding `acquire` or `reacquire` call.
     #[inline]
     unsafe fn release(lock: &Mutex, should_clear: &mut Self::GuardState) {
-        // SAFETY: As for the default `Mutex` policy's `release`. `CriticalMutex` is a
+        // SAFETY: As for the default `Mutex` policy's `release`.
+        unsafe { Self::release_raw(NonNull::from(lock), should_clear) };
+    }
+
+    /// Holds no reference to `*lock` across the point where the release is published. After
+    /// that point another thread may acquire, release and drop the mutex.
+    ///
+    /// # Safety
+    ///
+    /// As for `release`, except that `*lock` only needs to remain valid until the release is
+    /// published. Its storage must still not be freed or reused without first running the
+    /// `Mutex` destructor, which waits for a contended release to stop accessing it.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<Mutex>, should_clear: &mut Self::GuardState) {
+        // SAFETY: As for the default `Mutex` policy's `release_raw`. `CriticalMutex` is a
         // `repr(transparent)` wrapper around a `Mutex`, which was acquired as a `CriticalMutex` by
         // the matching `acquire` or `reacquire`, which returned `should_clear`.
-        unsafe {
-            CriticalMutex::release(NonNull::from(lock).cast::<CriticalMutex>(), *should_clear)
-        };
+        // `CriticalMutex::release` documents that it does not access the mutex after
+        // `Mutex::release` returns.
+        unsafe { CriticalMutex::release(lock.cast::<CriticalMutex>(), *should_clear) };
     }
 }
 
@@ -1922,10 +1972,26 @@ unsafe impl LockPolicy<CriticalMutex> for CriticalMutex {
     /// produced by the corresponding `acquire` or `reacquire` call.
     #[inline]
     unsafe fn release(lock: &CriticalMutex, should_clear: &mut Self::GuardState) {
-        // SAFETY: As for the default `Mutex` policy's `release`, with `should_clear` produced by
-        // the matching `acquire` or `reacquire`. Holding `lock` across the release is sound as
-        // `CriticalMutex` is `repr(transparent)` over `Mutex` and has no `Freeze` bytes.
-        unsafe { CriticalMutex::release(NonNull::from(lock), *should_clear) };
+        // SAFETY: As for the default `Mutex` policy's `release`. Holding `lock` across the release
+        // is sound as `CriticalMutex` is `repr(transparent)` over `Mutex` and has no `Freeze`
+        // bytes.
+        unsafe { Self::release_raw(NonNull::from(lock), should_clear) };
+    }
+
+    /// Holds no reference to `*lock` across the point where the release is published. After
+    /// that point another thread may acquire, release and drop the mutex.
+    ///
+    /// # Safety
+    ///
+    /// As for `release`, except that `*lock` only needs to remain valid until the release is
+    /// published. Its storage must still not be freed or reused without first running the
+    /// `Mutex` destructor, which waits for a contended release to stop accessing it.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<CriticalMutex>, should_clear: &mut Self::GuardState) {
+        // SAFETY: As for the default `Mutex` policy's `release_raw`, with `should_clear` produced
+        // by the matching `acquire` or `reacquire`. `CriticalMutex::release` documents that it
+        // does not access the mutex after `Mutex::release` returns.
+        unsafe { CriticalMutex::release(lock, *should_clear) };
     }
 }
 
