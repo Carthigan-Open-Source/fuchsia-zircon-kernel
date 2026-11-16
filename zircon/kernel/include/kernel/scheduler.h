@@ -106,8 +106,6 @@ void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
 int32_t cpp_thread_get_disposition(const Thread* thread);
-bool cpp_thread_has_migrate_fn(const Thread* thread);
-bool cpp_thread_migrate_pending(const Thread* thread);
 SchedulerState* cpp_thread_get_scheduler_state(Thread* t);
 void cpp_stall_accumulator_apply_context_switch(Thread* current_thread, Thread* next_thread);
 
@@ -144,14 +142,11 @@ uint64_t cpp_scheduler_lookup_power_cost(const Scheduler* sched, cpu_num_t cpu,
                                          SchedProcessingRate rate);
 SchedUtilization cpp_scheduler_lookup_total_normalized_utilization(const Scheduler* sched,
                                                                    cpu_num_t cpu);
-void cpp_thread_call_context_switch_fn_locked(Thread* thread);
 VmAspace* cpp_thread_get_aspace(Thread* thread);
 void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace);
 
 WaitQueueBase* cpp_thread_get_blocking_wait_queue(const Thread* thread);
 void cpp_wait_queue_update_blocked_thread_effective_profile(WaitQueueBase* wq, Thread* thread);
-void cpp_thread_call_migrate_fn_locked(Thread* thread, int32_t stage);
-void cpp_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
 const ChainLock* cpp_wait_queue_get_lock(const WaitQueueBase* wq);
 SchedulerState::WaitQueueInheritedSchedulerState* cpp_owq_get_inherited_state(OwnedWaitQueue* owq);
 const SchedulerState::WaitQueueInheritedSchedulerState* cpp_owq_get_inherited_state_const(
@@ -464,20 +459,6 @@ class Scheduler {
     Scheduler& scheduler = *Get();
     Guard<MonitoredSpinLock, NoIrqSave> queue_guard{&scheduler.queue_lock_, SOURCE_TAG};
     return callable(scheduler);
-  }
-
-  // Run the passed callable while holding the specified thread's scheduler's
-  // lock, if any. Used by SetMigrateFn in thread.cc.
-  template <typename Callable>
-  static auto RunInThreadsSchedulerLocked(Thread* thread, Callable callable)
-      TA_REQ(thread->get_lock()) {
-    const cpu_num_t thread_cpu = thread->scheduler_state().curr_cpu();
-    if (thread_cpu != INVALID_CPU) {
-      Scheduler& scheduler = *Get(thread_cpu);
-      Guard<MonitoredSpinLock, NoIrqSave> queue_guard{&scheduler.queue_lock_, SOURCE_TAG};
-      return callable();
-    }
-    return callable();
   }
 
   // Set/clears the current cpu's bit in the global mp_active_mask.  Holds the

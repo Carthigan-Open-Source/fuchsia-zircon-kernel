@@ -21,7 +21,6 @@
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/ktrace.h>
-#include <lib/lazy_init/lazy_init.h>
 #include <lib/thread_sampler/thread_sampler.h>
 #include <lib/zircon-internal/macros.h>
 #include <platform.h>
@@ -78,11 +77,6 @@ KCOUNTER(rseq_bad_ip, "rseq.bad_ip")
 
 namespace {
 
-// The global thread list.  This is a lazy_init type, since initial thread code
-// manipulates the list before global constructors are run.  It's initialized
-// by thread_init_early().
-lazy_init::LazyInit<Thread::List> thread_list TA_GUARDED(Thread::get_list_lock());
-
 // ConstructFirstThread() sets up the initial thread for each CPU from its
 // running state.
 //
@@ -108,7 +102,7 @@ class TA_SCOPED_CAP ConstructFirstThreadBootCpu {
       : thread_{t} {}
 
   // This happens after the Thread has been fully initialized.
-  ~ConstructFirstThreadBootCpu() TA_REL() { thread_list->push_front(thread_); }
+  ~ConstructFirstThreadBootCpu() TA_REL() { rust_thread_list_push_front(thread_); }
 
  private:
   Thread* thread_;
@@ -128,7 +122,7 @@ class TA_SCOPED_CAP ConstructFirstThreadSecondaryCpu {
 
   // This happens after the Thread has been fully initialized, with all the
   // locks still held.
-  ~ConstructFirstThreadSecondaryCpu() TA_REL() { thread_list->push_front(thread_); }
+  ~ConstructFirstThreadSecondaryCpu() TA_REL() { rust_thread_list_push_front(thread_); }
 
  private:
   Thread* thread_;
@@ -163,29 +157,10 @@ void ConstructFirstThread(Thread* t, ktl::string_view name) {
 
 }  // namespace
 
-Thread::MigrateList Thread::migrate_list_;
-
-// The Rust mirrors of Thread::List and Thread::MigrateList (ThreadList and MigrateList in
-// kernel/thread.rs) are a single head pointer, like these.
-static_assert(sizeof(Thread::List) == sizeof(void*));
-static_assert(alignof(Thread::List) == alignof(void*));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_thread_get_thread_list() TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &thread_list.Get();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_thread_get_migrate_list() TA_NO_THREAD_SAFETY_ANALYSIS {
-  static_assert(sizeof(Thread::MigrateList) == sizeof(void*));
-  static_assert(alignof(Thread::MigrateList) == alignof(void*));
-  return &Thread::migrate_list_;
-}
-
 WaitQueueCollection::ThreadState::~ThreadState() { DEBUG_ASSERT(blocking_wait_queue_ == nullptr); }
 
 // Default constructor/destructor.
-Thread::Thread() = default;
+Thread::Thread() { rust_thread_callbacks_init(&migrate_fn_, &context_switch_fn_); }
 
 Thread::~Thread() {
   // At this point, the thread must not be on the global thread list or migrate
@@ -193,12 +168,15 @@ Thread::~Thread() {
   DEBUG_ASSERT(!thread_list_node_.InContainer());
   DEBUG_ASSERT(!migrate_list_node_.InContainer());
 
+  rust_thread_callbacks_drop(&migrate_fn_, &context_switch_fn_);
+
   // owned_wait_queues_ is a fbl:: list of unmanaged pointers.  It will debug
   // assert if it is not empty when it destructs; we do not need to do so
   // here.
 }
 
 Thread::Thread(ktl::string_view name) {
+  rust_thread_callbacks_init(&migrate_fn_, &context_switch_fn_);
   set_name(name);
 
 #if WITH_LOCK_DEP
@@ -461,7 +439,7 @@ __NO_RETURN void Thread::Current::Exit(int retcode) {
   // addition to the global thread list lock.
   bool queue_free_dpc{false};
   {
-    Guard<SpinLock, NoIrqSave> list_guard{&list_lock_};
+    Guard<SpinLock, NoIrqSave> list_guard{&get_list_lock()};
     SingleChainLockGuard guard{NoIrqSaveOption, current_thread->get_lock(),
                                CLT_TAG("Thread::Current::Exit finish in list_guard")};
 
@@ -608,104 +586,6 @@ void Thread::Current::Kill() {
   DEBUG_ASSERT(!current_thread->IsIdle());
 
   current_thread->Kill();
-}
-
-void Thread::SetMigrateFn(MigrateFn migrate_fn) {
-  Guard<SpinLock, IrqSave> list_guard{&get_list_lock()};
-  SingleChainLockGuard thread_guard{NoIrqSaveOption, get_lock(), CLT_TAG("Thread::SetMigrateFn")};
-  SetMigrateFnLocked(ktl::move(migrate_fn));
-}
-
-void Thread::SetMigrateFnLocked(MigrateFn migrate_fn) {
-  Scheduler::RunInThreadsSchedulerLocked(this, [this, &migrate_fn]() {
-    ChainLockTransaction::AssertActive();
-    get_lock().AssertHeld();
-    get_list_lock().lock().AssertHeld();
-
-    // We should never be assigning a new migration function while there is a
-    // migration still in progress.
-    DEBUG_ASSERT(!migrate_fn || !migrate_pending_);
-
-    // If |migrate_fn_| was previously set, remove |this| from |migrate_list_|.
-    if (migrate_fn_) {
-      migrate_list_.erase(*this);
-    }
-
-    migrate_fn_ = ktl::move(migrate_fn);
-
-    // Clear stale state when (un) setting the migrate fn.
-    //
-    // TODO(https://fxbug.dev/42164826): Cleanup the migrate fn feature and associated state
-    // and clearly define and check invariants.
-    migrate_pending_ = false;
-
-    // If |migrate_fn_| is valid, add |this| to |migrate_list_|.
-    if (migrate_fn_) {
-      migrate_list_.push_front(this);
-    }
-  });
-}
-
-void Thread::CallMigrateFnLocked(MigrateStage stage) {
-  if (unlikely(migrate_fn_)) {
-    switch (stage) {
-      case MigrateStage::Save:
-        if (!migrate_pending_) {
-          // We are leaving our last CPU and calling our migration function as we
-          // go.  Assert that we are running on the proper CPU, and clear our last
-          // cpu bookkeeping to indicate that the migration has started.
-          DEBUG_ASSERT_MSG(scheduler_state().last_cpu_ == arch_curr_cpu_num(),
-                           "Attempting to run Before stage of migration on a CPU "
-                           "which is not the last CPU the thread ran on (last cpu = "
-                           "%u, curr cpu = %u)\n",
-                           scheduler_state().last_cpu_, arch_curr_cpu_num());
-          migrate_pending_ = true;
-          migrate_fn_(this, stage);
-        }
-        break;
-
-      case MigrateStage::Restore:
-        if (migrate_pending_) {
-          migrate_pending_ = false;
-          migrate_fn_(this, stage);
-        }
-        break;
-
-      case MigrateStage::Exiting:
-        migrate_fn_(this, stage);
-        break;
-    }
-  }
-}
-
-// Go over every non-running thread which has a migrate function assigned to it
-// and last ran on |cpu|. |cpu| is becoming unavailable, and the currently
-// running unplug thread is the last thing going to run on |cpu| before it goes
-// offline. Any blocked threads or pinned READY threads remaining queued on
-// |cpu| that need to record per-CPU state (e.g., VCPU threads) must run their
-// Save stage now before |cpu| powers down.
-void Thread::CallMigrateFnForCpu(cpu_num_t cpu) {
-  DEBUG_ASSERT(arch_ints_disabled());
-  Guard<SpinLock, NoIrqSave> list_guard{&list_lock_};
-
-  for (auto& thread : migrate_list_) {
-    SingleChainLockGuard thread_guard{NoIrqSaveOption, thread.get_lock(),
-                                      CLT_TAG("Thread::CallMigrateFnForCpu")};
-    if (thread.state() != THREAD_RUNNING && thread.scheduler_state().last_cpu_ == cpu) {
-      thread.CallMigrateFnLocked(Thread::MigrateStage::Save);
-    }
-  }
-}
-
-void Thread::SetContextSwitchFn(ContextSwitchFn context_switch_fn) {
-  canary_.Assert();
-  SingleChainLockGuard guard{IrqSaveOption, get_lock(), CLT_TAG("Thread::SetContextSwitchFn")};
-  SetContextSwitchFnLocked(ktl::move(context_switch_fn));
-}
-
-void Thread::SetContextSwitchFnLocked(ContextSwitchFn context_switch_fn) {
-  canary_.Assert();
-  context_switch_fn_ = ktl::move(context_switch_fn);
 }
 
 bool Thread::CheckKillSignal() {
@@ -1104,9 +984,9 @@ bool Thread::Current::CheckForRestrictedKick() {
 void thread_init_early() {
   DEBUG_ASSERT(arch_curr_cpu_num() == 0);
 
-  // Initialize the thread list. This needs to be done manually now, since initial thread code
-  // manipulates the list before global constructors are run.
-  []() TA_NO_THREAD_SAFETY_ANALYSIS { thread_list.Initialize(); }();
+  // Initialize the thread lists. This needs to be done manually now, since initial thread code
+  // manipulates the lists before global constructors are run.
+  rust_thread_lists_init();
 
   // Init the boot percpu data.
   percpu::InitializeBoot();

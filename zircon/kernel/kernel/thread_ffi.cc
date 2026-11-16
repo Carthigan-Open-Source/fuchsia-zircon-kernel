@@ -51,6 +51,13 @@ static_assert(static_cast<int>(ThreadStallState::Inactive) == 1);
 static_assert(static_cast<int>(ThreadStallState::Progressing) == 2);
 static_assert(static_cast<int>(ThreadStallState::Stalling) == 3);
 // LINT.ThenChange(//zircon/kernel/kernel/thread.rs:ThreadStallState)
+
+// LINT.IfChange(ThreadMigrateStage)
+static_assert(sizeof(Thread::MigrateStage) == 1);
+static_assert(static_cast<int>(Thread::MigrateStage::Save) == 0);
+static_assert(static_cast<int>(Thread::MigrateStage::Restore) == 1);
+static_assert(static_cast<int>(Thread::MigrateStage::Exiting) == 2);
+// LINT.ThenChange(//zircon/kernel/kernel/thread.rs:ThreadMigrateStage)
 // NOLINTBEGIN(bugprone-signed-bitwise)
 // LINT.IfChange(thread_flags_and_signals)
 // Keep THREAD_FLAG_* and THREAD_SIGNAL_* in sync with Rust's constants.
@@ -235,48 +242,9 @@ FFI_ALWAYS_INLINE SchedUtilization cpp_scheduler_get_normalized_utilization(cons
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_thread_has_migrate_fn(const Thread* thread)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return thread->has_migrate_fn();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_thread_migrate_pending(const Thread* thread)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return thread->migrate_pending();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_stall_accumulator_apply_context_switch(
     Thread* current_thread, Thread* next_thread) TA_NO_THREAD_SAFETY_ANALYSIS {
   StallAccumulator::ApplyContextSwitch(current_thread, next_thread);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock() TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &Thread::get_list_lock();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx) {
-  thread->SetMigrateFn([ctx](Thread* t, Thread::MigrateStage stage) {
-    rust_thread_invoke_migrate_fn(ctx, t, stage);
-  });
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread) {
-  thread->SetMigrateFn(nullptr);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx) {
-  thread->SetContextSwitchFn([ctx]() { rust_thread_invoke_context_switch_fn(ctx); });
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread) {
-  thread->SetContextSwitchFn(nullptr);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

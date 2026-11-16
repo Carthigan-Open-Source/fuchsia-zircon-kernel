@@ -38,6 +38,7 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
 #include <kernel/deadline.h>
+#include <kernel/ffi.h>
 #include <kernel/koid.h>
 #include <kernel/preempt_disabled_token.h>
 #include <kernel/restricted_state.h>
@@ -575,6 +576,15 @@ enum class ThreadStallState {
   Stalling,
 };
 
+enum class ThreadMigrateStage : uint8_t {
+  // The stage before the thread has migrated. Called from the old CPU to save state.
+  Save,
+  // The stage after the thread has migrated. Called from the new CPU to restore state.
+  Restore,
+  // The Thread is exiting. Can be called from any CPU.
+  Exiting,
+};
+
 extern "C" {
 
 // Rust implementations of the Thread flags, signals and name accessors and of
@@ -634,11 +644,20 @@ void rust_thread_owner_name(const Thread* thread, char (*out_name)[ZX_MAX_NAME_L
 void rust_thread_dump(const Thread* thread, bool full);
 void rust_thread_dump_during_panic(const Thread* thread, bool full);
 void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
-
-// Thread::migrate_list_ (Thread::MigrateList), which stays a C++ object, for the Rust lifecycle
-// methods above. It is guarded by Thread::get_list_lock(). Declared here rather than in
-// <kernel/thread_ffi.h> because Thread befriends it to reach the private list.
-void* cpp_thread_get_migrate_list();
+lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
+void rust_thread_lists_init();
+void rust_thread_list_push_front(Thread* thread);
+void rust_thread_callbacks_init(void* migrate_fn_storage, void* context_switch_fn_storage);
+void rust_thread_callbacks_drop(void* migrate_fn_storage, void* context_switch_fn_storage);
+void rust_thread_set_migrate_fn(Thread* thread,
+                                void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage),
+                                void* ctx);
+void rust_thread_set_migrate_fn_locked(
+    Thread* thread, void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage), void* ctx);
+void rust_thread_call_migrate_fn_locked(Thread* thread, ThreadMigrateStage stage);
+void rust_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
+void rust_thread_set_context_switch_fn(Thread* thread, void (*func)(void* ctx), void* ctx);
+void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
 
 }  // extern "C"
 
@@ -708,7 +727,7 @@ struct Thread : public ChainLockable {
   fbl::NullLock& get_scheduler_variable_lock() const TA_RET_CAP(scheduler_variable_lock_) {
     return scheduler_variable_lock_;
   }
-  static auto& get_list_lock() TA_RET_CAP(list_lock_) { return list_lock_; }
+  static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
 
   // Get the associated ThreadDispatcher.
   ThreadDispatcher* user_thread() const { return rust_thread_user_thread(this); }
@@ -754,7 +773,7 @@ struct Thread : public ChainLockable {
   }
 
   // Erase this thread from all global lists, where applicable.
-  void EraseFromListsLocked() TA_REQ(list_lock_) { rust_thread_erase_from_lists_locked(this); }
+  void EraseFromListsLocked() TA_REQ(get_list_lock()) { rust_thread_erase_from_lists_locked(this); }
 
   /**
    * @brief Set the base profile for this thread.
@@ -798,58 +817,49 @@ struct Thread : public ChainLockable {
     return rust_thread_set_soft_cpu_affinity(this, affinity);
   }
 
-  enum class MigrateStage {
-    // The stage before the thread has migrated. Called from the old CPU to save state.
-    Save,
-    // The stage after the thread has migrated. Called from the new CPU to restore state.
-    Restore,
-    // The Thread is exiting. Can be called from any CPU.
-    Exiting,
-  };
-  // The migrate function will be invoked twice when a thread is migrate between
-  // CPUs. Firstly when the thread is removed from the old CPUs scheduler,
-  // secondly when the thread is rescheduled on the new CPU. When the migrate
-  // function is called, |thread_lock| is held.
-  //
-  // TODO(johngro): what to do about this?  It is all fine and good to say that
-  // a MigrateFn needs to have the thread's lock held when it is called, but
-  // there does not seem to be any good way to annotate this as a property of
-  // the fit::inline function's callable type. Perhaps the best thing to do is
-  // annotate the migrate function member itself with being guarded by the
-  // thread's lock, so that invocation (at least) would require holding the
-  // lock?
-  //
-  // Implementers of migrate functions should be able to annotate their
-  // callbacks as requiring the thread's lock in order to be invoked, but
-  // unfortunately this does not work along side of the fit::inline_function's
-  // type.  If a user attempts to annotate their lambda as such, the
-  // fit::inline_function fails expansion when its `operator()` attempt to call
-  // the lambda which requires that the lock be held.  If there was some way
-  // using the static lock annotation system to have the operator() inherit
-  // these annotations from its templated target type, we could avoid the issue,
-  // but that does not seem to be an option.
+  using MigrateStage = ThreadMigrateStage;
 
-  using MigrateFn = fit::inline_function<void(Thread* thread, MigrateStage stage), sizeof(void*)>;
-  void SetMigrateFn(MigrateFn migrate_fn) TA_EXCL(list_lock_, get_lock());
-  void SetMigrateFnLocked(MigrateFn migrate_fn) TA_REQ(list_lock_, get_lock());
-  void CallMigrateFnLocked(MigrateStage stage) TA_REQ(get_lock());
+  // Inline storage size and alignment for Rust-owned `Option<MigrateFn>` /
+  // `Option<ContextSwitchFn>` (`zr::SendInlineFnMut` with 2-word inline capacity + 1-word static
+  // vtable pointer).
+  static constexpr size_t kCallbackSize = 3 * sizeof(void*);
+  static constexpr size_t kCallbackAlign = alignof(void*);
+
+  // The migrate function will be invoked twice when a thread is migrated
+  // between CPUs. Firstly when the thread is removed from the old CPU's
+  // scheduler, secondly when the thread is rescheduled on the new CPU. When the
+  // migrate function is called, `get_lock()` is held.
+  template <typename F>
+  void SetMigrateFn(F&& migrate_fn) TA_EXCL(get_list_lock(), get_lock()) {
+    CppCallback<Thread*, MigrateStage> fn(ktl::forward<F>(migrate_fn));
+    rust_thread_set_migrate_fn(this, fn.func, fn.ctx);
+  }
+  template <typename F>
+  void SetMigrateFnLocked(F&& migrate_fn) TA_REQ(get_list_lock(), get_lock()) {
+    CppCallback<Thread*, MigrateStage> fn(ktl::forward<F>(migrate_fn));
+    rust_thread_set_migrate_fn_locked(this, fn.func, fn.ctx);
+  }
+  void CallMigrateFnLocked(MigrateStage stage) TA_REQ(get_lock()) {
+    rust_thread_call_migrate_fn_locked(this, stage);
+  }
 
   // Call |migrate_fn| for each thread that was last run on the current CPU.
   // Note: no locks should be held during this operation, and interrupts need to
   // be disabled.
-  static void CallMigrateFnForCpu(cpu_num_t cpu);
+  static void CallMigrateFnForCpu(cpu_num_t cpu) { rust_thread_call_migrate_fn_for_cpu(cpu); }
 
   // The context switch function will be invoked when a thread is context
   // switched to or away from. This will be called when a thread is about to be
   // run on a CPU, after it's stopped from running on a CPU, or about to exit.
-  using ContextSwitchFn = fit::inline_function<void(), sizeof(void*)>;
-  void SetContextSwitchFn(ContextSwitchFn context_switch_fn) TA_EXCL(get_lock());
-  void SetContextSwitchFnLocked(ContextSwitchFn context_switch_fn) TA_REQ(get_lock());
-  // Call |context_switch_fn| for this thread.
-  void CallContextSwitchFnLocked() TA_REQ(get_lock()) {
-    if (unlikely(context_switch_fn_)) {
-      context_switch_fn_();
-    }
+  template <typename F>
+  void SetContextSwitchFn(F&& context_switch_fn) TA_EXCL(get_lock()) {
+    CppCallback<> fn(ktl::forward<F>(context_switch_fn));
+    rust_thread_set_context_switch_fn(this, fn.func, fn.ctx);
+  }
+  template <typename F>
+  void SetContextSwitchFnLocked(F&& context_switch_fn) TA_REQ(get_lock()) {
+    CppCallback<> fn(ktl::forward<F>(context_switch_fn));
+    rust_thread_set_context_switch_fn_locked(this, fn.func, fn.ctx);
   }
 
   void SignalCheckRestartableSequenceIfNeeded() {
@@ -992,14 +1002,6 @@ struct Thread : public ChainLockable {
     }
   };  // struct Current;
 
-  // Trait for the global Thread list.
-  struct ThreadListTrait {
-    static fbl::DoublyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
-      return thread.thread_list_node_;
-    }
-  };
-  using List = fbl::DoublyLinkedListCustomTraits<Thread*, ThreadListTrait>;
-
   // Traits for the temporary unblock list, used to batch-unblock threads.
   struct UnblockListTrait {
     static fbl::DoublyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
@@ -1062,9 +1064,6 @@ struct Thread : public ChainLockable {
   uint32_t signals() const { return signals_.load(ktl::memory_order_relaxed); }
   void set_signals(uint32_t bits) { rust_thread_set_signals(this, bits); }
   void clear_signals(uint32_t bits) { rust_thread_clear_signals(this, bits); }
-
-  bool has_migrate_fn() const TA_REQ_SHARED(get_lock()) { return migrate_fn_ != nullptr; }
-  bool migrate_pending() const TA_REQ_SHARED(get_lock()) { return migrate_pending_; }
 
   TaskState& task_state() { return task_state_; }
   const TaskState& task_state() const { return task_state_; }
@@ -1200,6 +1199,36 @@ struct Thread : public ChainLockable {
   // SaveUserStateLocked and RestoreUserStateLocked.
   friend class ScopedThreadExceptionContext;
 
+  // Packs a C++ callable (or nullptr) into a `(func, ctx)` pair for the Rust
+  // `zr::SendInlineFnMut` FFI setter shims.
+  template <typename... Args>
+  struct CppCallback {
+    using RawFn = void (*)(void* ctx, Args...);
+    RawFn func = nullptr;
+    void* ctx = nullptr;
+
+    constexpr CppCallback() = default;
+    constexpr explicit CppCallback(nullptr_t) {}
+
+    template <typename F, typename Decayed = ktl::decay_t<F>,
+              typename = ktl::enable_if_t<!ktl::is_same_v<Decayed, CppCallback> &&
+                                          !ktl::is_same_v<Decayed, nullptr_t>>>
+    explicit CppCallback(F&& f) {
+      static_assert(sizeof(Decayed) <= sizeof(void*), "Callable too large for Thread callback");
+      static_assert(alignof(Decayed) <= alignof(void*),
+                    "Callable over-aligned for Thread callback");
+      static_assert(ktl::is_trivially_copyable_v<Decayed>, "Callable must be trivially copyable");
+      static_assert(ktl::is_trivially_destructible_v<Decayed>,
+                    "Callable must be trivially destructible");
+      __builtin_memcpy(&ctx, &f, sizeof(Decayed));
+      func = [](void* c, Args... args) {
+        alignas(Decayed) unsigned char buf[sizeof(Decayed)];
+        __builtin_memcpy(buf, &c, sizeof(Decayed));
+        (*reinterpret_cast<Decayed*>(buf))(args...);
+      };
+    }
+  };
+
   // Type used to select which operation (suspend or kill) we want during a call
   // to SuspendOrKillInternal.
   enum class SuspendOrKillOp { Suspend, Kill };
@@ -1242,21 +1271,6 @@ struct Thread : public ChainLockable {
   __NO_RETURN void ExitLocked(int retcode) TA_REQ(get_lock());
 
  private:
-  struct MigrateListTrait {
-    static fbl::DoublyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
-      return thread.migrate_list_node_;
-    }
-  };
-  using MigrateList = fbl::DoublyLinkedListCustomTraits<Thread*, MigrateListTrait>;
-
-  static inline DECLARE_SPINLOCK(Thread) list_lock_ TA_ACQ_BEFORE(lock_);
-
-  // The global list of threads with migrate functions.
-  static MigrateList migrate_list_ TA_GUARDED(list_lock_);
-
-  // Hands |migrate_list_| to the Rust lifecycle methods.
-  friend void* ::cpp_thread_get_migrate_list();
-
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
   friend struct ThreadLayout;
 
@@ -1351,10 +1365,14 @@ struct Thread : public ChainLockable {
   bool migrate_pending_ TA_GUARDED(get_lock()){};
 
   // Provides a way to execute custom logic when a thread must be migrated between CPUs.
-  MigrateFn migrate_fn_ TA_GUARDED(get_lock());
+  // Rust-owned `Option<MigrateFn>` (`zr::SendInlineFnMut`), initialized and dropped via
+  // `rust_thread_callbacks_init` / `rust_thread_callbacks_drop`.
+  OpaqueStorage<kCallbackSize, kCallbackAlign> migrate_fn_ TA_GUARDED(get_lock());
 
   // Provides a way to execute custom logic when a thread is context switched to or away from.
-  ContextSwitchFn context_switch_fn_;
+  // Rust-owned `Option<ContextSwitchFn>` (`zr::SendInlineFnMut`), initialized and dropped via
+  // `rust_thread_callbacks_init` / `rust_thread_callbacks_drop`.
+  OpaqueStorage<kCallbackSize, kCallbackAlign> context_switch_fn_ TA_GUARDED(get_lock());
 
   // An Accessor for the thread's restartable sequence structure, if any.
   //
@@ -1374,10 +1392,10 @@ struct Thread : public ChainLockable {
 
   // Used to track threads that have set |migrate_fn_|. This is used to migrate
   // threads before a CPU is taken offline.
-  fbl::DoublyLinkedListNodeState<Thread*> migrate_list_node_ TA_GUARDED(list_lock_);
+  fbl::DoublyLinkedListNodeState<Thread*> migrate_list_node_ TA_GUARDED(get_list_lock());
 
   // Node storage for existing on the global thread list.
-  fbl::DoublyLinkedListNodeState<Thread*> thread_list_node_ TA_GUARDED(list_lock_);
+  fbl::DoublyLinkedListNodeState<Thread*> thread_list_node_ TA_GUARDED(get_list_lock());
 
   // Node storage for existing on the temporary batch unblock list.
   fbl::DoublyLinkedListNodeState<Thread*> unblock_list_node_ TA_GUARDED(get_lock());

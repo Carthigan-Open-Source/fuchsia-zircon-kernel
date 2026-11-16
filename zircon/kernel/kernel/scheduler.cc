@@ -262,12 +262,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_scheduler_power_state_update_active_power_leve
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_call_context_switch_fn_locked(Thread* thread)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  thread->CallContextSwitchFnLocked();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_get_aspace(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
   return thread->aspace();
 }

@@ -41,12 +41,8 @@ struct ThreadLinebufferStorage {
   alignas(Thread::Linebuffer) unsigned char bytes[sizeof(Thread::Linebuffer)];
 };
 
-struct ThreadMigrateFnStorage {
-  alignas(Thread::MigrateFn) unsigned char bytes[sizeof(Thread::MigrateFn)];
-};
-
-struct ThreadContextSwitchFnStorage {
-  alignas(Thread::ContextSwitchFn) unsigned char bytes[sizeof(Thread::ContextSwitchFn)];
+struct ThreadCallbackStorage {
+  alignas(Thread::kCallbackAlign) unsigned char bytes[Thread::kCallbackSize];
 };
 
 struct ThreadRseqAccessorStorage {
@@ -120,6 +116,10 @@ struct ThreadLayout {
   static_assert(sizeof(fbl::DoublyLinkedList<OwnedWaitQueue*>) == sizeof(void*));
   static_assert(sizeof(Thread::Canary) == sizeof(uint32_t));
   static_assert(sizeof(RelaxedAtomic<VmAspace*>) == sizeof(void*));
+  static_assert(sizeof(decltype(Thread::migrate_fn_)) == sizeof(ThreadCallbackStorage));
+  static_assert(alignof(decltype(Thread::migrate_fn_)) == alignof(ThreadCallbackStorage));
+  static_assert(sizeof(decltype(Thread::context_switch_fn_)) == sizeof(ThreadCallbackStorage));
+  static_assert(alignof(decltype(Thread::context_switch_fn_)) == alignof(ThreadCallbackStorage));
 
   // Members that Rust models as RelaxedAtomicU32 / RelaxedAtomicU64 must match in size and align.
   static_assert(sizeof(ktl::atomic<uint32_t>) == sizeof(uint32_t));

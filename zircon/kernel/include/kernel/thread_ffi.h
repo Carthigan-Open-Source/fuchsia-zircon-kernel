@@ -43,11 +43,6 @@ FFI_ALWAYS_INLINE void cpp_thread_lock_guard_init(ffi::Uninitialized<ThreadLockG
                                                   uint32_t line);
 FFI_ALWAYS_INLINE void cpp_thread_lock_guard_destroy(ThreadLockGuard* guard);
 FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_thread_get_list_lock();
-// The global thread list (Thread::List), which stays a C++ object, for the Rust lifecycle methods.
-// It is guarded by Thread::get_list_lock().
-FFI_ALWAYS_INLINE void* cpp_thread_get_thread_list();
 FFI_ALWAYS_INLINE zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
 void cpp_thread_signal_sample_stack(Timer* timer, zx_instant_mono_t now, void* session_id);
 FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace);
@@ -57,12 +52,6 @@ FFI_ALWAYS_INLINE void cpp_thread_current_exit(int retcode) __NO_RETURN;
 FFI_ALWAYS_INLINE void cpp_thread_current_kill();
 FFI_ALWAYS_INLINE void cpp_thread_current_become_idle() __NO_RETURN;
 FFI_ALWAYS_INLINE Thread* cpp_thread_create_idle_thread(cpu_num_t cpu_num);
-void rust_thread_invoke_migrate_fn(void* ctx, Thread* thread, Thread::MigrateStage stage);
-FFI_ALWAYS_INLINE void cpp_thread_set_migrate_fn(Thread* thread, void* ctx);
-FFI_ALWAYS_INLINE void cpp_thread_clear_migrate_fn(Thread* thread);
-void rust_thread_invoke_context_switch_fn(void* ctx);
-FFI_ALWAYS_INLINE void cpp_thread_set_context_switch_fn(Thread* thread, void* ctx);
-FFI_ALWAYS_INLINE void cpp_thread_clear_context_switch_fn(Thread* thread);
 
 FFI_ALWAYS_INLINE void cpp_scoped_thread_exception_context_init(
     ffi::Uninitialized<ScopedThreadExceptionContext>* storage,

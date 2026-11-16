@@ -12,7 +12,7 @@ use super::scheduler_state::{
     HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
 };
 use super::stats::CpuStats;
-use super::thread::{Thread, ThreadName, ThreadPtr};
+use super::thread::{MigrateStage, Thread, ThreadName, ThreadPtr};
 use super::types::{
     AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
     cpu_num_to_mask, remove_cpu_from_mask,
@@ -2473,7 +2473,6 @@ pub struct UnblockList(zr::Opaque<[*mut Thread; 1]>);
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn cpp_thread_call_migrate_fn_locked(thread: *mut Thread, stage: i32);
     fn cpp_wait_queue_get_lock(wq: *const WaitQueueBase) -> *const ChainLock;
     fn cpp_scheduler_save_state_list_push_front(sched: *mut Scheduler, thread: *mut Thread);
 
@@ -2500,8 +2499,6 @@ unsafe extern "C" {
     fn cpp_scheduler_get_normalized_utilization(sched: *const Scheduler) -> SchedUtilization;
 
     fn cpp_scheduler_get(cpu: CpuNum) -> *mut Scheduler;
-    fn cpp_thread_has_migrate_fn(thread: *const Thread) -> bool;
-    fn cpp_thread_migrate_pending(thread: *const Thread) -> bool;
 
     fn cpp_get_cpu_stats(cpu_num: CpuNum) -> *mut CpuStats;
     fn cpp_scheduler_power_state_active_power_coefficient_nw(sched: *const Scheduler) -> u64;
@@ -2556,7 +2553,6 @@ unsafe extern "C" {
         power_level: u8,
         out_active_rate: *mut SchedProcessingRate,
     ) -> zx_types::zx_status_t;
-    fn cpp_thread_call_context_switch_fn_locked(thread: *mut Thread);
     fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
 
@@ -2589,8 +2585,6 @@ unsafe extern "C" {
     ) -> bool;
     fn cpp_save_state_list_pop(holder: *mut SaveStateList) -> *mut Thread;
     fn cpp_save_state_list_destroy(holder: *mut SaveStateList);
-
-    fn cpp_thread_call_migrate_fn_for_cpu(cpu: CpuNum);
 }
 
 /// Returns a pointer to the `ChainLock` embedded in `thread`.
@@ -7865,7 +7859,7 @@ impl Scheduler {
             self.set_active_thread_weight(active_thread_weight);
 
             // Handle any pending migration work.
-            cpp_thread_call_migrate_fn_locked(next_thread, MIGRATE_STAGE_RESTORE);
+            Thread::call_migrate_fn_locked_ptr(next_thread, MigrateStage::Restore);
         }
 
         RustRescheduleResult {
@@ -9803,9 +9797,6 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_owq(
     }
 }
 
-const MIGRATE_STAGE_SAVE: i32 = 0;
-const MIGRATE_STAGE_RESTORE: i32 = 1;
-
 /// Reset this CPU's preemption timer to fire at `deadline`.
 ///
 /// `now` is the time that was latched when the CPU entered the scheduler.
@@ -10179,8 +10170,8 @@ impl Scheduler {
             // We invoke the context switch functions before context switching, so that
             // they have a chance to correctly perform the actions required. Doing so
             // after context switching may lead to an invalid CPU state.
-            cpp_thread_call_context_switch_fn_locked(current_thread);
-            cpp_thread_call_context_switch_fn_locked(next_thread);
+            Thread::call_context_switch_fn_locked_ptr(current_thread);
+            Thread::call_context_switch_fn_locked_ptr(next_thread);
 
             // Notes about Thread aspace rules:
             //
@@ -10472,13 +10463,13 @@ impl Scheduler {
                             target.insert(now, thread, Placement::Migration);
                         });
                     if target_cpu == current_cpu {
-                        // The thread stayed on `current_cpu`: skip `MIGRATE_STAGE_SAVE`, and
+                        // The thread stayed on `current_cpu`: skip `MigrateStage::Save`, and
                         // send a self-IPI (`mp::reschedule` masks out the local CPU) so
                         // `current_cpu` re-evaluates its run queue after the context switch
                         // below.
                         super::mp::reschedule_self();
                     } else {
-                        cpp_thread_call_migrate_fn_locked(current_thread, MIGRATE_STAGE_SAVE);
+                        Thread::call_migrate_fn_locked_ptr(current_thread, MigrateStage::Save);
                         super::mp::reschedule(cpu_num_to_mask(target_cpu), 0);
                     }
                 }
@@ -10650,6 +10641,9 @@ pub unsafe fn unblock_common(
     now: SchedTime,
     unblock_type: UnblockType,
 ) -> RescheduleTargets {
+    // Dominating alignment check folds subsequent raw-pointer dereference UB checks in debug
+    // builds (including `assert_canary_ptr` and `has_migrate_fn_ptr`).
+    debug_assert!(!thread.is_null() && thread.is_aligned());
     // SAFETY: `thread` is valid and its lock is held by the caller.
     unsafe { Thread::assert_canary_ptr(thread) };
     // SAFETY: `thread` is valid.
@@ -10673,12 +10667,16 @@ pub unsafe fn unblock_common(
             let needs_migration = !skip_migration_save
                 && last_cpu != INVALID_CPU
                 && target_cpu != last_cpu
-                && cpp_thread_has_migrate_fn(thread)
-                && !cpp_thread_migrate_pending(thread);
+                && Thread::has_migrate_fn_ptr(thread)
+                && {
+                    core::hint::cold_path();
+                    !Thread::migrate_pending_ptr(thread)
+                };
             (last_cpu, needs_migration)
         };
 
         if needs_migration {
+            core::hint::cold_path();
             target_cpu = last_cpu;
         }
         // SAFETY: `target_cpu` is an initialized CPU index (either returned by
@@ -10700,7 +10698,7 @@ pub unsafe fn unblock_common(
                 // `migrate_unpinned_threads` runs `MigrateStage::Save` on `last_cpu`
                 // and forwards `thread` to an active CPU without spinning on
                 // `thread`'s lock here. Otherwise `last_cpu` is already offline and
-                // `CallMigrateFnForCpu` already ran prior to halting (so a migration
+                // `Thread::call_migrate_fn_for_cpu` already ran prior to halting (so a migration
                 // function installed while `last_cpu` was offline has no per-CPU
                 // state to save there); skip `last_cpu` on retry and place `thread`
                 // directly onto an active CPU.
@@ -10733,6 +10731,7 @@ pub unsafe fn unblock_common(
                 cpp_thread_set_ready(thread);
                 Thread::update_runtime_stats_ptr(thread, (*state_ptr).state);
                 if needs_migration {
+                    core::hint::cold_path();
                     cpp_scheduler_save_state_list_push_front(target, thread);
                 } else {
                     (*state_ptr).curr_cpu = target_cpu;
@@ -12656,7 +12655,7 @@ impl Scheduler {
                     // is held by `_guard`.
                     unsafe {
                         debug_assert!(check_affinity(thread));
-                        debug_assert!(!cpp_thread_has_migrate_fn(thread));
+                        debug_assert!(!Thread::has_migrate_fn_ptr(thread));
                         debug_assert_eq!(
                             (*cpp_thread_get_queue_state(thread)).disposition(),
                             QueueDisposition::Enqueued
@@ -12712,7 +12711,7 @@ impl Scheduler {
                     // SAFETY: `thread` is valid and `scheduler`'s `queue_lock_` is held.
                     check_affinity(thread)
                         && is_scheduleable
-                        && !unsafe { cpp_thread_has_migrate_fn(thread) }
+                        && !unsafe { Thread::has_migrate_fn_ptr(thread) }
                 };
 
                 // Attempt to find a critical deadline thread that can run on this CPU.
@@ -12804,7 +12803,7 @@ impl Scheduler {
                             source_other_fair_util,
                             source_weight,
                         )
-                        && !unsafe { cpp_thread_has_migrate_fn(thread) }
+                        && !unsafe { Thread::has_migrate_fn_ptr(thread) }
                 };
 
                 // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
@@ -13053,7 +13052,7 @@ impl Scheduler {
             // soft-affinity or unblocking target CPUs deactivated in the interim).
             if target_cpu != current_cpu {
                 // SAFETY: `to_migrate` is valid and its lock is still held exclusively.
-                unsafe { cpp_thread_call_migrate_fn_locked(to_migrate, MIGRATE_STAGE_SAVE) };
+                unsafe { Thread::call_migrate_fn_locked_ptr(to_migrate, MigrateStage::Save) };
             }
 
             cpus_to_reschedule_mask |= cpu_num_to_mask(target_cpu);
@@ -13077,12 +13076,12 @@ impl Scheduler {
     /// # Safety
     ///
     /// The caller must ensure that the current CPU's `Scheduler` is initialized, interrupts are
-    /// disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is held
+    /// disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()` is held
     /// (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
     pub unsafe fn migrate_unpinned_threads_curr_cpu() {
         // SAFETY: The caller guarantees the current CPU's `Scheduler` is initialized, interrupts
-        // are disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is
-        // held.
+        // are disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()`
+        // is held.
         unsafe {
             let sched = cpp_scheduler_get(crate::arch_rs::curr_cpu_num());
             Self::migrate_unpinned_threads(sched);
@@ -13098,7 +13097,7 @@ impl Scheduler {
     /// - `this` points to the current CPU's initialized `Scheduler`
     ///   (`(*this).this_cpu() == curr_cpu_num()`).
     /// - Interrupts are disabled.
-    /// - No `ChainLockTransaction`, `queue_lock_`, or `Thread::list_lock_` is held
+    /// - No `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()` is held
     ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
     pub(crate) unsafe fn migrate_unpinned_threads(this: *mut Self) {
         let _trace = local_ktrace_begin_scope!(COMMON, "sched_migrate_unpinned");
@@ -13115,10 +13114,11 @@ impl Scheduler {
         // and `cpu_deactivating` is cleared below.
 
         // SAFETY: `this` is the current CPU's initialized `Scheduler`, interrupts
-        // are disabled, and neither `queue_lock_` nor `Thread::list_lock_` is held.
-        // All reads and writes of `cpu_deactivating` and `ACTIVE_SCHEDULERS` for
-        // `this` occur under `this`'s `queue_lock_`, so `Ordering::Relaxed` is
-        // synchronized by `queue_lock_`.
+        // are disabled, and neither `queue_lock_`, `Thread::get_list_lock()`, nor an
+        // active `ChainLockTransaction` is held, and `current_cpu` is the current CPU
+        // with `rust_thread_lists_init()` already completed. All reads and writes of
+        // `cpu_deactivating` and `ACTIVE_SCHEDULERS` for `this` occur under `this`'s
+        // `queue_lock_`, so `Ordering::Relaxed` is synchronized by `queue_lock_`.
         unsafe {
             {
                 let _queue_guard = QueueLockGuard::acquire(this);
@@ -13139,7 +13139,7 @@ impl Scheduler {
             // and any threads pushed onto `save_state_list_` while `cpu_deactivating`
             // is true will also have their Save stage invoked (idempotently via
             // `migrate_pending_`) as they are moved off this scheduler below.
-            cpp_thread_call_migrate_fn_for_cpu(current_cpu);
+            Thread::call_migrate_fn_for_cpu(current_cpu);
         }
 
         // Dequeue one migratable READY thread at a time under `queue_lock_` into
@@ -13196,7 +13196,7 @@ impl Scheduler {
             // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
             unsafe {
                 if (*cpp_thread_get_scheduler_state(thread)).last_cpu == current_cpu {
-                    cpp_thread_call_migrate_fn_locked(thread, MIGRATE_STAGE_SAVE);
+                    Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
                 }
             }
 
@@ -13513,24 +13513,29 @@ impl Scheduler {
                                     // local CPU. Otherwise, if the last CPU it ran on is active or
                                     // deactivating, add it to that scheduler's save state list and
                                     // reschedule if active to process the list.
-                                    let current_cpu = crate::arch_rs::curr_cpu_num();
                                     // SAFETY: `thread_lock` and `scheduler`'s `queue_lock_` are
                                     // held.
                                     unsafe {
-                                        let last_cpu = (*state_ptr).last_cpu;
-                                        let is_active = scheduler.is_scheduler_active_locked();
-                                        if cpp_thread_has_migrate_fn(thread)
-                                            && !cpp_thread_migrate_pending(thread)
-                                            && last_cpu == curr_cpu
-                                            && last_cpu != current_cpu
-                                            && (is_active || scheduler.is_cpu_deactivating_locked())
+                                        if Thread::has_migrate_fn_ptr(thread)
+                                            && {
+                                                core::hint::cold_path();
+                                                !Thread::migrate_pending_ptr(thread)
+                                            }
+                                            && (*state_ptr).last_cpu == curr_cpu
+                                            && (*state_ptr).last_cpu
+                                                != crate::arch_rs::curr_cpu_num()
                                         {
-                                            cpp_scheduler_save_state_list_push_front(
-                                                scheduler_ptr,
-                                                thread,
-                                            );
-                                            if is_active {
-                                                cpus_to_reschedule_mask |= thread_cpu_mask;
+                                            let is_active = scheduler.is_scheduler_active_locked();
+                                            if is_active || scheduler.is_cpu_deactivating_locked() {
+                                                cpp_scheduler_save_state_list_push_front(
+                                                    scheduler_ptr,
+                                                    thread,
+                                                );
+                                                if is_active {
+                                                    cpus_to_reschedule_mask |= thread_cpu_mask;
+                                                }
+                                            } else {
+                                                find_new_target_cpu = true;
                                             }
                                         } else {
                                             find_new_target_cpu = true;
@@ -13571,7 +13576,7 @@ impl Scheduler {
                         {
                             // SAFETY: `thread` is valid and `thread_lock` is held exclusively.
                             unsafe {
-                                cpp_thread_call_migrate_fn_locked(thread, MIGRATE_STAGE_SAVE);
+                                Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
                             }
                         }
 

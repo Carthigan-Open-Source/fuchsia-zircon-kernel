@@ -28,11 +28,6 @@ FFI_ALWAYS_INLINE void cpp_current_mono_time_and_boot_ticks(
   *out = Scheduler::CurrentMonoTimeAndBootTicks();
 }
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_call_migrate_fn_locked(Thread* thread, int32_t stage)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  thread->CallMigrateFnLocked(static_cast<Thread::MigrateStage>(stage));
-}
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const ChainLock* cpp_wait_queue_get_lock(const WaitQueueBase* wq)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return &wq->get_lock();
@@ -78,11 +73,6 @@ FFI_ALWAYS_INLINE Thread* cpp_save_state_list_pop(Thread::SaveStateList* holder)
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_save_state_list_destroy(Thread::SaveStateList* holder) {
   ktl::destroy_at(holder);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_call_migrate_fn_for_cpu(cpu_num_t cpu) {
-  Thread::CallMigrateFnForCpu(cpu);
 }
 
 }  // extern "C"
