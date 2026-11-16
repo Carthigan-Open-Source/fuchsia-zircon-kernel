@@ -47,6 +47,12 @@ bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size);
 bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,
                      uint64_t* out_addr);
 
+const Range* cpp_pool_find_containing_range(const Pool* pool, uint64_t addr);
+
+bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_t size);
+
+bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes);
+
 }  // extern "C"
 
 }  // namespace memalloc

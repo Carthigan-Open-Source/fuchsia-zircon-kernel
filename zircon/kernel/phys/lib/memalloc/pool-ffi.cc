@@ -72,6 +72,19 @@ bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint6
   return true;
 }
 
+const Range* cpp_pool_find_containing_range(const Pool* pool, uint64_t addr) {
+  auto it = pool->FindContainingRange(addr);
+  return it == pool->end() ? nullptr : &*it;
+}
+
+bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_t size) {
+  return pool->UpdateRamSubranges(type, addr, size).is_ok();
+}
+
+bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes) {
+  return pool->TruncateTotalRam(new_capacity_bytes).is_ok();
+}
+
 }  // extern "C"
 
 }  // namespace memalloc

@@ -59,6 +59,20 @@ unsafe extern "C" {
         min_alignment: u64,
         out_addr: *mut u64,
     ) -> bool;
+    fn cpp_pool_find_containing_range(
+        pool: *const bindings::memalloc_Pool,
+        addr: u64,
+    ) -> *const Range;
+    fn cpp_pool_update_ram_subranges(
+        pool: *mut bindings::memalloc_Pool,
+        ty: Type,
+        addr: u64,
+        size: u64,
+    ) -> bool;
+    fn cpp_pool_truncate_total_ram(
+        pool: *mut bindings::memalloc_Pool,
+        new_capacity_bytes: u64,
+    ) -> bool;
 }
 
 /// The memory pool.
@@ -286,6 +300,64 @@ impl Pool {
         };
         if ok { Ok(addr) } else { Err(PoolError) }
     }
+
+    /// Yield the range in the pool containing `addr`, or None if there is no such range.
+    pub fn find_containing_range(self: Pin<&Self>, addr: u64) -> Option<Range> {
+        let ptr = unsafe { cpp_pool_find_containing_range(&self.inner, addr) };
+        if ptr.is_null() { None } else { Some(unsafe { *ptr }) }
+    }
+
+    /// Destructively reallocate all RAM types within the given range to `ty`.
+    ///
+    /// The utility of this method lies in situations where there is a special range that we
+    /// ultimately want to reserve for another booting context that we are handing pool bookkeeping
+    /// off to.  For example when loading a fixed-address kernel image, we would want to prevent
+    /// page tables-- which persist across the boot-- from being allocated out of that load range.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There is insufficient bookkeeping to track any new ranges of memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `addr + size > u64::MAX` or if `ty` is not an allocated type.
+    pub fn update_ram_subranges(
+        self: Pin<&mut Self>,
+        ty: Type,
+        addr: u64,
+        size: u64,
+    ) -> Result<(), PoolError> {
+        assert!(ty.is_allocated());
+        assert!(addr.checked_add(size).is_some());
+        let ok = unsafe {
+            cpp_pool_update_ram_subranges(&mut self.get_unchecked_mut().inner, ty, addr, size)
+        };
+        if ok { Ok(()) } else { Err(PoolError) }
+    }
+
+    /// Truncate all of RAM (free or allocated).
+    ///
+    /// This operation will reallocate all RAM beyond the `new_capacity_bytes` as a range of the
+    /// truncated type.  This is used to simulate physical memory constraints of smaller devices.
+    /// Any allocations (including pool bookkeeping) past the cut-off aredestructively reallocated
+    /// with [`update_ram_subranges`].
+    ///
+    /// Nvram is excluded from this truncation, as such ranges are special and are of diagnostic
+    /// value even when simulating physical memory constraints.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There is insufficient bookkeeping to track any new range of memory that
+    /// would result from truncating a range.
+    pub fn truncate_total_ram(
+        self: Pin<&mut Self>,
+        new_capacity_bytes: u64,
+    ) -> Result<(), PoolError> {
+        let ok = unsafe {
+            cpp_pool_truncate_total_ram(&mut self.get_unchecked_mut().inner, new_capacity_bytes)
+        };
+        if ok { Ok(()) } else { Err(PoolError) }
+    }
 }
 
 #[pinned_drop]
@@ -353,6 +425,8 @@ mod tests {
     //   PB  - PoolBookkeeping
     //   PTP - PoolTestPayload
     //   DZ  - DataZbi
+    //   TR  - TruncatedRam
+    //   N   - Nvram
 
     const DEFAULT_MIN_ADDR: u64 = 0;
 
@@ -1297,5 +1371,306 @@ mod tests {
             // After:       Err
             assert!(pool.as_mut().resize(&original, 0x2000, 0x1000).is_err());
         }
+    }
+
+    // Basic tests for find containing range.
+    #[test]
+    fn find_containing_range() {
+        //         |-----|-----|-----|
+        //         [       FR        ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [new_zbi_range(0, 0x3000, zbi::MemType::Ram)];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        //         [ PB  |    FR     ]
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x2000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+
+        //         v
+        // Input:  [ PB  |    FR     ]
+        // Output: [ PB  ]
+        assert_eq!(
+            pool.as_ref().find_containing_range(DEFAULT_MIN_ADDR),
+            Some(Range::new(0, 0x1000, Type::PoolBookkeeping))
+        );
+
+        //              v
+        // Input:  [ PB  |    FR     ]
+        // Output: [ PB  ]
+        assert_eq!(
+            pool.as_ref().find_containing_range(0xfff),
+            Some(Range::new(0, 0x1000, Type::PoolBookkeeping))
+        );
+
+        //               v
+        // Input:  [ PB  |    FR     ]
+        // Output:       [    FR     ]
+        assert_eq!(
+            pool.as_ref().find_containing_range(0x1000),
+            Some(Range::new(0x1000, 0x2000, Type::FreeRam))
+        );
+
+        //                     v
+        // Input:  [ PB  |    FR     ]
+        // Output:       [    FR     ]
+        assert_eq!(
+            pool.as_ref().find_containing_range(0x2000),
+            Some(Range::new(0x1000, 0x2000, Type::FreeRam))
+        );
+
+        //                          v
+        // Input:  [ PB  |    FR     ]
+        // Output:       [    FR     ]
+        assert_eq!(
+            pool.as_ref().find_containing_range(0x2fff),
+            Some(Range::new(0x1000, 0x2000, Type::FreeRam))
+        );
+
+        //                           v
+        // Input:  [ PB  |    FR     ]
+        // Output: None
+        assert_eq!(pool.as_ref().find_containing_range(0x3000), None);
+    }
+
+    // Basic behavior of `update_ram_subranges()`.
+    #[test]
+    fn ram_subrange_updates() {
+        //              |-------|-------|-------|-------|-------|-------|-------|
+        // Memory map:  [          FR           |  DZ   |  FR   ]       [  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0, 0x3000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::Ram),
+            new_zbi_range(0x6000, 0x1000, zbi::MemType::Ram),
+        ];
+        let preallocated_ranges = &mut [Range::new(0x3000, 0x1000, Type::DataZbi)];
+        assert!(
+            pool.as_mut()
+                .init(zbi_ranges, preallocated_ranges, Some(DEFAULT_MIN_ADDR), None)
+                .is_ok()
+        );
+
+        // Pool:        [  PB   |      FR       |  DZ   |  FR   ]       [  FR   ]
+        {
+            let mut iter = pool.as_ref().iter();
+            assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+            assert_eq!(iter.next(), Some(Range::new(0x1000, 0x2000, Type::FreeRam)));
+            assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::DataZbi)));
+            assert_eq!(iter.next(), Some(Range::new(0x4000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), Some(Range::new(0x6000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), None);
+        }
+
+        //                          <--------------->
+        // Before:      [  PB   |      FR       |  DZ   |  FR   ]       [  FR   ]
+        // After:       [  PB   |FR |      PTP      |DZ |  FR   ]       [  FR   ]
+        {
+            assert!(
+                pool.as_mut().update_ram_subranges(Type::PoolTestPayload, 0x1800, 0x2000).is_ok()
+            );
+
+            let mut iter = pool.as_ref().iter();
+            assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+            assert_eq!(iter.next(), Some(Range::new(0x1000, 0x800, Type::FreeRam)));
+            assert_eq!(iter.next(), Some(Range::new(0x1800, 0x2000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), Some(Range::new(0x3800, 0x800, Type::DataZbi)));
+            assert_eq!(iter.next(), Some(Range::new(0x4000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), Some(Range::new(0x6000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), None);
+        }
+
+        //                      <----------------------->
+        // Before:      [  PB   |FR |      PTP      |DZ |  FR   ]       [  FR   ]
+        // After:       [  PB   |          PTP          |  FR   ]       [  FR   ]
+        {
+            assert!(
+                pool.as_mut().update_ram_subranges(Type::PoolTestPayload, 0x1000, 0x3000).is_ok()
+            );
+
+            let mut iter = pool.as_ref().iter();
+            assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+            assert_eq!(iter.next(), Some(Range::new(0x1000, 0x3000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), Some(Range::new(0x4000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), Some(Range::new(0x6000, 0x1000, Type::FreeRam)));
+            assert_eq!(iter.next(), None);
+        }
+
+        //                                              <----------------------->
+        // Before:      [  PB   |          PTP          |  FR   ]       [  FR   ]
+        // After:       [  PB   |              PTP              ]       [  PTP  ]
+        {
+            assert!(
+                pool.as_mut().update_ram_subranges(Type::PoolTestPayload, 0x4000, 0x3000).is_ok()
+            );
+
+            let mut iter = pool.as_ref().iter();
+            assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+            assert_eq!(iter.next(), Some(Range::new(0x1000, 0x4000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), Some(Range::new(0x6000, 0x1000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), None);
+        }
+
+        // Bookkeeping ranges are not safe from being updated.
+        //
+        //              <------------------------------------------------------->
+        // Before:      [  PB   |              PTP              ]       [  PTP  ]
+        // After:       [                  PTP                  ]       [  PTP  ]
+        {
+            assert!(
+                pool.as_mut()
+                    .update_ram_subranges(Type::PoolTestPayload, DEFAULT_MIN_ADDR, 0x7000)
+                    .is_ok()
+            );
+
+            let mut iter = pool.as_ref().iter();
+            assert_eq!(iter.next(), Some(Range::new(0, 0x5000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), Some(Range::new(0x6000, 0x1000, Type::PoolTestPayload)));
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    // Basic behavior of `truncate_total_ram()`.
+    #[test]
+    fn total_ram_truncation() {
+        //              |-------|-------|
+        // Pool:        [  PB   |  FR   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        // New max capacity: 2 pages
+        // Before:      [  PB   |  FR   ]
+        // After:       [  PB   |  FR   ]
+        assert!(pool.as_mut().truncate_total_ram(0x2000).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+
+        // New max capacity: 1.5 pages
+        // Before:      [  PB   |  FR   ]
+        // After:       [  PB   |FR |TR ]
+        assert!(pool.as_mut().truncate_total_ram(0x1800).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x800, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x1800, 0x800, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x800, 0x800, None, None).is_ok());
+        // New max capacity: 1 page
+        // Before:      [  PB   |PTP|TR ]
+        // After:       [  PB   |  TR   ]
+        assert!(pool.as_mut().truncate_total_ram(0x1000).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+
+        // New max capacity: 0.5 pages
+        // Before:      [  PB   |  TR   ]
+        // After:       [PB |    TR     ]
+        assert!(pool.as_mut().truncate_total_ram(0x800).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x800, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x800, 0x1800, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+
+        // New max capacity: 0 pages
+        // Before:      [PB |    TR     ]
+        // After:       [      TR       ]
+        assert!(pool.as_mut().truncate_total_ram(0).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x2000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+
+        // There is no free ram left to be allocated (or bookkeeping to track it)
+        assert!(pool.as_mut().allocate(Type::PhysScratch, 0x1000, 0x1000, None, None).is_err());
+    }
+
+    // Behavior of ram truncation when Nvram is involved.
+    #[test]
+    fn total_ram_truncation_with_peripheral_and_nvram_ranges() {
+        //              |---|---|---| ... |---|---|---| ... |---| ... |---|
+        // Pool:        [PB |FR | P ]     [  PTP  |FR ]     [ N ]     [FR ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0xc000, 0x1000, zbi::MemType::Ram),
+            new_zbi_range(0x1e000, 0x1000, zbi::MemType::Ram),
+        ];
+        let preallocated_ranges = &mut [
+            Range::new(0xa000, 0x2000, Type::PoolTestPayload),
+            Range::new(0x14000, 0x1000, Type::Nvram),
+        ];
+        assert!(
+            pool.as_mut()
+                .init(zbi_ranges, preallocated_ranges, Some(DEFAULT_MIN_ADDR), None)
+                .is_ok()
+        );
+
+        // New max capacity: 3 pages
+        // Before:      [PB |FR | P ]     [  PTP  |FR ]     [ N ]     [FR ]
+        // After:       [PB |FR | P ]     [PTP|  TR   ]     [ N ]     [TR ]
+        assert!(pool.as_mut().truncate_total_ram(0x3000).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x1000, Type::PoolTestPayload)));
+        assert_eq!(iter.next(), Some(Range::new(0xb000, 0x2000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x14000, 0x1000, Type::Nvram)));
+        assert_eq!(iter.next(), Some(Range::new(0x1e000, 0x1000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+
+        // New max capacity: 0 pages
+        // Before:      [PB |FR | P ]     [PTP|  TR   ]     [ N ]     [TR ]
+        // After:       [  TR   | P ]     [    TR     ]     [ N ]     [TR ]
+        assert!(pool.as_mut().truncate_total_ram(0).is_ok());
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x2000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(0xa000, 0x3000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x14000, 0x1000, Type::Nvram)));
+        assert_eq!(iter.next(), Some(Range::new(0x1e000, 0x1000, Type::TruncatedRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // Test behavior of operations on pool when there is no bookkeeping space.
+    #[test]
+    fn out_of_memory() {
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        // Allocate two byte ranges of different types until we cannot allocate anymore due to lack
+        // of bookkeeping capacity.
+        let types = [Type::PoolTestPayload, Type::ZbiTestPayload];
+        let mut idx = 0;
+        while pool.as_mut().allocate(types[idx % 2], 2, 1, None, None).is_ok() {
+            idx += 1;
+        }
+        assert!(idx > 0);
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 1, 1, None, None).is_err());
+
+        let allocated = pool
+            .as_ref()
+            .iter()
+            .find(|r| r.ty() != Type::PoolBookkeeping && r.ty() != Type::FreeRam && r.size() > 1)
+            .unwrap();
+        // There isn't enough bookkeeping to track the new free range introduced by this call to
+        // free.
+        assert!(pool.as_mut().free(allocated.addr(), 1).is_err());
+
+        let free_ram =
+            pool.as_ref().iter().find(|r| r.ty() == Type::FreeRam && r.size() > 1).unwrap();
+        // There is not enough bookkeeping to track the new test payload range introduced by the
+        // call to update_ram_subranges.
+        assert!(
+            pool.as_mut().update_ram_subranges(Type::PoolTestPayload, free_ram.addr(), 1).is_err()
+        );
     }
 }
