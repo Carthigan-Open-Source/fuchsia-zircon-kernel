@@ -768,7 +768,7 @@ impl VmAddressRegion {
         unsafe { RefPtr::from_raw(region_or_mapping.cast()) }
     }
 
-    fn new_root(
+    pub(crate) fn new_root(
         aspace: &VmAspace,
         base: usize,
         size: usize,
@@ -804,7 +804,7 @@ impl VmAddressRegion {
         })
     }
 
-    pub(super) fn new_child(
+    pub(crate) fn new_child(
         parent: &VmAddressRegion,
         base: usize,
         size: usize,
@@ -1806,7 +1806,8 @@ impl VmAddressRegion {
             assert!(candidate.base().0 >= self.base().0.wrapping_add(self.size()));
         }
 
-        // SAFETY: No child of `parent` has the same base as `self`.
+        // SAFETY: `self` is kept alive by another owning reference for the duration of the call,
+        // and no child of `parent` has the same base as `self`.
         unsafe { region_list::insert_region(parent, region_token, aspace_token, self)? };
         self.set_state_locked(region_token, aspace_token, LifeCycleState::Alive);
         Ok(())
@@ -2658,23 +2659,48 @@ pub trait VmEnumerator {
 /// based.
 pub(crate) mod region_list {
     use super::super::vm_aspace::{VmAspaceLockClass, VmAspaceRegionLockClass};
-    use super::{VmAddressRegion, VmAddressRegionOrMapping, bindings};
+    use super::{VmAddressRegion, VmAddressRegionOrMapping, bindings, constants};
     use crate::crypto::Prng;
     use crate::kernel::align::is_rounded;
     use crate::kernel::types::VAddr;
     use core::ffi::c_void;
     use core::marker::PhantomData;
-    use core::mem::MaybeUninit;
+    use core::mem::{MaybeUninit, align_of, size_of};
     use core::{hint, ptr};
     use ksync::LockToken;
     use zr::Opaque;
     use zx_status::Status;
+    use zx_types::zx_status_t;
 
-    /// A cursor into a VMAR's region list, valid while the aspace lock is held for `'a`.
-    pub(in crate::vm) struct Cursor<'a> {
-        raw: Opaque<bindings::VmAddressRegionSubregionsCursor>,
+    /// A cursor into a VMAR's region list, valid while the aspace lock or the region lock is held
+    /// and the region list is not modified for `'a`.
+    #[derive(Clone)]
+    #[repr(C)]
+    pub(crate) struct Cursor<'a> {
+        /// # Safety
+        ///
+        /// `raw_0` and `raw_1` hold the bytes of a cursor into the region list of a live VMAR, and
+        /// the aspace lock or the region lock is held and the region list is not modified for
+        /// `'a`.
+        raw_0: MaybeUninit<*mut c_void>,
+        raw_1: MaybeUninit<usize>,
         _vmar: PhantomData<&'a VmAddressRegion>,
     }
+
+    zr::static_assert!(
+        size_of::<bindings::VmAddressRegionSubregionsCursor>()
+            == constants::kVmAddressRegionSubregionsCursorSize
+    );
+    zr::static_assert!(
+        align_of::<bindings::VmAddressRegionSubregionsCursor>()
+            == constants::kVmAddressRegionSubregionsCursorAlign
+    );
+    zr::static_assert!(
+        size_of::<Cursor<'_>>() == size_of::<bindings::VmAddressRegionSubregionsCursor>()
+    );
+    zr::static_assert!(
+        align_of::<Cursor<'_>>() == align_of::<bindings::VmAddressRegionSubregionsCursor>()
+    );
 
     impl<'a> Cursor<'a> {
         /// # Safety
@@ -2683,34 +2709,57 @@ pub(crate) mod region_list {
         /// and the VMAR is live and its region list is not modified for `'a`.
         #[inline]
         unsafe fn new(init: impl FnOnce(*mut bindings::VmAddressRegionSubregionsCursor)) -> Self {
-            let raw = Opaque::uninit();
-            init(raw.get());
-            Self { raw, _vmar: PhantomData }
+            let mut this = Self {
+                raw_0: MaybeUninit::uninit(),
+                raw_1: MaybeUninit::uninit(),
+                _vmar: PhantomData,
+            };
+            init(this.as_ffi_mut_ptr());
+            this
         }
 
         #[inline]
-        pub(in crate::vm) fn is_valid(&self) -> bool {
-            // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
-            unsafe { bindings::cpp_vm_address_region_subregions_cursor_is_valid(self.raw.get()) }
+        fn as_ffi_ptr(&self) -> *const bindings::VmAddressRegionSubregionsCursor {
+            ptr::from_ref(self).cast()
         }
 
         #[inline]
-        pub(in crate::vm) fn get(&self) -> Option<&'a VmAddressRegionOrMapping> {
+        fn as_ffi_mut_ptr(&mut self) -> *mut bindings::VmAddressRegionSubregionsCursor {
+            ptr::from_mut(self).cast()
+        }
+
+        #[inline]
+        pub(crate) fn is_valid(&self) -> bool {
+            // SAFETY: `self` is a cursor into a live region list, and is not stale.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_is_valid(self.as_ffi_ptr()) }
+        }
+
+        #[inline]
+        pub(crate) fn get(&self) -> Option<&'a VmAddressRegionOrMapping> {
             if !self.is_valid() {
                 return None;
             }
-            // SAFETY: `self.raw` is a valid cursor into a live region list, and is not stale.
+            // SAFETY: `self` is valid.
+            Some(unsafe { self.get_unchecked() })
+        }
+
+        /// # Safety
+        ///
+        /// `self` is valid.
+        #[inline]
+        unsafe fn get_unchecked(&self) -> &'a VmAddressRegionOrMapping {
+            // SAFETY: `self` is a valid cursor into a live region list, and is not stale.
             let raw =
-                unsafe { bindings::cpp_vm_address_region_subregions_cursor_get(self.raw.get()) };
+                unsafe { bindings::cpp_vm_address_region_subregions_cursor_get(self.as_ffi_ptr()) };
             // SAFETY: `raw` points to a child of the VMAR that is live for `'a`.
-            Some(unsafe { &*raw.cast::<VmAddressRegionOrMapping>() })
+            unsafe { &*raw.cast::<VmAddressRegionOrMapping>() }
         }
 
         /// Advance to the next region in address order.
         #[inline]
         pub(in crate::vm) fn next(&mut self) {
-            // SAFETY: `self.raw` is a cursor into a live region list, and is not stale.
-            unsafe { bindings::cpp_vm_address_region_subregions_cursor_next(self.raw.get()) }
+            // SAFETY: `self` is a cursor into a live region list, and is not stale.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_next(self.as_ffi_mut_ptr()) }
         }
 
         /// # Safety
@@ -2720,7 +2769,7 @@ pub(crate) mod region_list {
         /// since `self` was made.
         #[inline]
         pub(in crate::vm) unsafe fn unbind<'b>(self) -> Cursor<'b> {
-            Cursor { raw: self.raw, _vmar: PhantomData }
+            Cursor { raw_0: self.raw_0, raw_1: self.raw_1, _vmar: PhantomData }
         }
 
         /// # Safety
@@ -2728,32 +2777,76 @@ pub(crate) mod region_list {
         /// `self` is not before the first item.
         #[inline]
         unsafe fn prev(&mut self) {
-            // SAFETY: `self.raw` is a cursor into a live region list, is not stale, and is not
-            // before the first item.
-            unsafe { bindings::cpp_vm_address_region_subregions_cursor_prev(self.raw.get()) }
-        }
-    }
-
-    impl Clone for Cursor<'_> {
-        #[inline]
-        fn clone(&self) -> Self {
-            // SAFETY: `self.raw` is a cursor into a live region list,
-            // `VmAddressRegionSubregionsCursor` is trivially copyable, and `out` is valid for
-            // writes.
-            unsafe { Self::new(|out| ptr::write(out, ptr::read(self.raw.get()))) }
+            // SAFETY: `self` is a cursor into a live region list, is not stale, and is not before
+            // the first item.
+            unsafe { bindings::cpp_vm_address_region_subregions_cursor_prev(self.as_ffi_mut_ptr()) }
         }
     }
 
     impl PartialEq for Cursor<'_> {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
-            // SAFETY: `self.raw` and `other.raw` are cursors into live region lists.
+            // SAFETY: `self` and `other` are cursors into live region lists.
             unsafe {
                 bindings::cpp_vm_address_region_subregions_cursor_eq(
-                    self.raw.get(),
-                    other.raw.get(),
+                    self.as_ffi_ptr(),
+                    other.as_ffi_ptr(),
                 )
             }
+        }
+    }
+
+    #[repr(transparent)]
+    struct ObserverState {
+        raw: Opaque<bindings::VmAddressRegionObserverState>,
+    }
+
+    impl ObserverState {
+        #[inline]
+        fn min_addr(&self) -> usize {
+            // SAFETY: `self.raw` is a live observer state.
+            unsafe { bindings::cpp_vm_address_region_observer_state_min_addr(self.raw.get()) }
+        }
+
+        #[inline]
+        fn max_gap(&self) -> Option<usize> {
+            let mut max_gap = MaybeUninit::<usize>::uninit();
+            // SAFETY: `self.raw` is a live observer state and `max_gap` is valid for writes.
+            let has_gap = unsafe {
+                bindings::cpp_vm_address_region_observer_state_max_gap(
+                    self.raw.get(),
+                    max_gap.as_mut_ptr().cast(),
+                )
+            };
+            // SAFETY: The shim initializes `max_gap` when it returns true.
+            has_gap.then(|| unsafe { max_gap.assume_init() })
+        }
+
+        #[inline]
+        fn max_addr(&self) -> usize {
+            // SAFETY: `self.raw` is a live observer state.
+            unsafe { bindings::cpp_vm_address_region_observer_state_max_addr(self.raw.get()) }
+        }
+    }
+
+    #[inline]
+    fn subregions(vmar: &VmAddressRegion) -> *mut bindings::VmAddressRegionSubregions {
+        // SAFETY: `vmar` is live.
+        unsafe { bindings::cpp_vm_address_region_subregions(vmar.as_ffi_ptr()) }
+    }
+
+    /// # Safety
+    ///
+    /// The aspace lock or the region lock is held, and the region list of `vmar` is not modified,
+    /// for `'a`.
+    #[inline]
+    unsafe fn begin_raw<'a>(vmar: &'a VmAddressRegion) -> Cursor<'a> {
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `out` is valid for
+        // writes, and the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_begin(subregions(vmar), out.cast())
+            })
         }
     }
 
@@ -2768,7 +2861,7 @@ pub(crate) mod region_list {
         unsafe {
             Cursor::new(|out| {
                 bindings::cpp_vm_address_region_subregions_upper_bound(
-                    vmar.as_ffi_ptr(),
+                    subregions(vmar),
                     key.0,
                     out.cast(),
                 )
@@ -2776,62 +2869,114 @@ pub(crate) mod region_list {
         }
     }
 
+    /// # Safety
+    ///
+    /// The aspace lock or the region lock is held, and the region list of `vmar` is not modified,
+    /// for `'a`.
+    #[inline]
+    unsafe fn find_raw<'a>(vmar: &'a VmAddressRegion, key: VAddr) -> Cursor<'a> {
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `out` is valid for
+        // writes, and the closure initializes `out` to a cursor into the region list of `vmar`.
+        unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_find(subregions(vmar), key.0, out.cast())
+            })
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The aspace lock or the region lock is held.
+    #[inline]
+    unsafe fn is_empty_raw(vmar: &VmAddressRegion) -> bool {
+        // SAFETY: `vmar` is live and the aspace lock or the region lock is held.
+        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(subregions(vmar)) }
+    }
+
     /// Find the region that covers `addr`, returns `None` if not found.
     #[inline]
-    pub(in crate::vm) fn find_region<'a>(
+    pub(crate) fn find_region<'a>(
         vmar: &'a VmAddressRegion,
-        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
         addr: VAddr,
     ) -> Option<&'a VmAddressRegionOrMapping> {
-        // SAFETY: `vmar` is live and the aspace lock is held.
-        let raw = unsafe {
-            bindings::cpp_vm_address_region_subregions_find_region(vmar.as_ffi_ptr(), addr.0)
-        };
-        // SAFETY: `raw` is null or points to a child of `vmar` that is live for `'a`.
-        unsafe { raw.cast::<VmAddressRegionOrMapping>().as_ref() }
+        // Find the first region with a base greater than `addr`. If a region
+        // exists for `addr`, it will be immediately before it.
+        let mut itr = upper_bound_locked(vmar, token, addr);
+        // SAFETY: An upper bound cursor is not before the first item.
+        unsafe { itr.prev() };
+        let region = itr.get()?;
+        // Subregion size should never be zero unless during unmapping which should never overlap
+        // with this operation.
+        debug_assert!(region.size() > 0);
+        let (region_end, overflowed) = region.base().0.overflowing_add(region.size() - 1);
+        assert!(!overflowed);
+        if region.base().0 > addr.0 || addr.0 > region_end {
+            return None;
+        }
+
+        Some(region)
     }
 
     /// Find the region that contains `base`, or if that doesn't exist, the first region that
     /// contains an address greater than `base`.
-    #[inline]
-    pub(in crate::vm) fn include_or_higher<'a>(
+    pub(crate) fn include_or_higher<'a>(
         vmar: &'a VmAddressRegion,
-        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
         base: VAddr,
     ) -> Cursor<'a> {
-        // SAFETY: `vmar` is live, the aspace lock is held for `'a`, `out` is valid for writes, and
-        // the closure initializes `out` to a cursor into the region list of `vmar`.
-        unsafe {
-            Cursor::new(|out| {
-                bindings::cpp_vm_address_region_subregions_include_or_higher(
-                    vmar.as_ffi_ptr(),
-                    base.0,
-                    out.cast(),
-                )
-            })
+        // Find the first region with a base greater than `base`. If a region
+        // exists for `base`, it will be immediately before it.
+        let mut itr = upper_bound_locked(vmar, token, base);
+        // SAFETY: An upper bound cursor is not before the first item.
+        unsafe { itr.prev() };
+        match itr.get() {
+            // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
+            None => itr = unsafe { begin_raw(vmar) },
+            Some(region) => {
+                if base.0 >= region.base().0 && base.0 - region.base().0 >= region.size() {
+                    // If `base` isn't in this region, ignore it.
+                    itr.next();
+                }
+            }
         }
+        itr
     }
 
     /// Insert `region` to the region list. On failure the region list is unmodified.
     ///
     /// # Safety
     ///
-    /// No child of `vmar` has the same base as `region`.
+    /// `region` is kept alive by another owning reference for the duration of the call, and no
+    /// child of `vmar` has the same base as `region`.
     #[inline]
-    pub(in crate::vm) unsafe fn insert_region(
+    pub(crate) unsafe fn insert_region(
         vmar: &VmAddressRegion,
         _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         _token: &mut LockToken<'_, VmAspaceLockClass>,
         region: &VmAddressRegionOrMapping,
     ) -> Result<(), Status> {
-        // SAFETY: `vmar` and `region` are live, no child of `vmar` has the same base as `region`,
-        // and the region and aspace locks are held.
-        Status::ok(unsafe {
-            bindings::cpp_vm_address_region_subregions_insert_region(
-                vmar.as_ffi_ptr(),
-                region.raw.get(),
-            )
-        })
+        let base = region.base();
+        // SAFETY: `vmar` is live, `region` is kept alive by another owning reference for the
+        // duration of the call, no child of `vmar` has base `base`, the region and aspace locks are
+        // held, `out` is valid for writes, and the closure initializes `out` to a cursor into the
+        // region list of `vmar`, which is not modified while the cursor is used.
+        let itr = unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_insert(
+                    subregions(vmar),
+                    base.0,
+                    region.raw.get(),
+                    out.cast(),
+                )
+            })
+        };
+        if itr.is_valid() {
+            Ok(())
+        } else {
+            hint::cold_path();
+            Err(Status::NO_MEMORY)
+        }
     }
 
     /// Remove `region` from the list.
@@ -2840,21 +2985,21 @@ pub(crate) mod region_list {
     ///
     /// `region` is a child of `vmar` and is kept alive by another owning reference for the
     /// duration of the call.
-    #[inline]
-    pub(in crate::vm) unsafe fn remove_region(
+    pub(crate) unsafe fn remove_region(
         vmar: &VmAddressRegion,
         _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         _token: &mut LockToken<'_, VmAspaceLockClass>,
         region: &VmAddressRegionOrMapping,
     ) {
-        // SAFETY: `vmar` is live, `region` is a child of `vmar` that is kept alive by another
-        // owning reference for the duration of the call, and the region and aspace locks are
-        // held.
+        // SAFETY: The region and aspace locks are held, and the region list is modified only by the
+        // last use of `it`.
+        let it = unsafe { find_raw(vmar, region.base()) };
+        assert!(it.is_valid());
+        // SAFETY: `vmar` is live, `it` is a valid cursor into its region list, the item it points
+        // to is kept alive by another owning reference for the duration of the call, and the
+        // region and aspace locks are held.
         unsafe {
-            bindings::cpp_vm_address_region_subregions_remove_region(
-                vmar.as_ffi_ptr(),
-                region.raw.get(),
-            )
+            bindings::cpp_vm_address_region_subregions_erase(subregions(vmar), it.as_ffi_ptr())
         }
     }
 
@@ -2863,10 +3008,8 @@ pub(crate) mod region_list {
     ///
     /// # Safety
     ///
-    /// `prev` is a child of `vmar` and is kept alive by another owning reference for the duration
-    /// of the call, and `region` has the same base as `prev` and does not overlap with any other
-    /// child of `vmar`.
-    #[inline]
+    /// `prev` is a child of `vmar`, `prev` and `region` are kept alive by other owning references
+    /// for the duration of the call, and `region` does not overlap with any other child of `vmar`.
     pub(in crate::vm) unsafe fn replace_region(
         vmar: &VmAddressRegion,
         _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -2874,14 +3017,19 @@ pub(crate) mod region_list {
         prev: &VmAddressRegionOrMapping,
         region: &VmAddressRegionOrMapping,
     ) {
-        // SAFETY: `vmar` and `region` are live, `prev` is a child of `vmar` that is kept alive by
-        // another owning reference for the duration of the call, `region` has the same base as
-        // `prev` and does not overlap with any other child of `vmar`, and the region and aspace
-        // locks are held.
+        assert!(prev.base() == region.base());
+        // SAFETY: The region and aspace locks are held, and the region list is modified only by the
+        // last use of `it`.
+        let it = unsafe { find_raw(vmar, prev.base()) };
+        assert!(it.is_valid());
+        // SAFETY: `vmar` is live, `it` is a valid cursor into the region list of `vmar`, the item
+        // it points to and `region` are kept alive by other owning references for the duration of
+        // the call, `region` has the same base as that item and does not overlap with any other
+        // child of `vmar`, and the region and aspace locks are held.
         unsafe {
-            bindings::cpp_vm_address_region_subregions_replace_region(
-                vmar.as_ffi_ptr(),
-                prev.raw.get(),
+            bindings::cpp_vm_address_region_subregions_update(
+                subregions(vmar),
+                it.as_ffi_ptr(),
                 region.raw.get(),
             )
         }
@@ -2892,25 +3040,17 @@ pub(crate) mod region_list {
     /// # Safety
     ///
     /// `region` is a child of `vmar`.
-    #[inline]
     pub(in crate::vm) unsafe fn left_of<'a>(
         vmar: &'a VmAddressRegion,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
         region: &VmAddressRegionOrMapping,
     ) -> Option<&'a VmAddressRegionOrMapping> {
-        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `region` is a child
-        // of `vmar`, the aspace lock is held for `'a`, `out` is valid for writes, and the closure
-        // initializes `out` to a cursor into the region list of `vmar`.
-        let cursor = unsafe {
-            Cursor::new(|out| {
-                bindings::cpp_vm_address_region_subregions_left_of(
-                    vmar.as_ffi_ptr(),
-                    region.raw.get(),
-                    out.cast(),
-                )
-            })
-        };
-        cursor.get()
+        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
+        let mut it = unsafe { find_raw(vmar, region.base()) };
+        debug_assert!(it.is_valid());
+        // SAFETY: `it` points to `region`, so it is not before the first item.
+        unsafe { it.prev() };
+        it.get()
     }
 
     /// Request the region to the right of the given region.
@@ -2918,25 +3058,16 @@ pub(crate) mod region_list {
     /// # Safety
     ///
     /// `region` is a child of `vmar`.
-    #[inline]
     pub(in crate::vm) unsafe fn right_of<'a>(
         vmar: &'a VmAddressRegion,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
         region: &VmAddressRegionOrMapping,
     ) -> Option<&'a VmAddressRegionOrMapping> {
-        // SAFETY: `vmar` is live and its region list is not modified for `'a`, `region` is a child
-        // of `vmar`, the aspace lock is held for `'a`, `out` is valid for writes, and the closure
-        // initializes `out` to a cursor into the region list of `vmar`.
-        let cursor = unsafe {
-            Cursor::new(|out| {
-                bindings::cpp_vm_address_region_subregions_right_of(
-                    vmar.as_ffi_ptr(),
-                    region.raw.get(),
-                    out.cast(),
-                )
-            })
-        };
-        cursor.get()
+        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
+        let mut it = unsafe { find_raw(vmar, region.base()) };
+        debug_assert!(it.is_valid());
+        it.next();
+        it.get()
     }
 
     /// Returns whether the region list is empty.
@@ -2945,8 +3076,8 @@ pub(crate) mod region_list {
         vmar: &VmAddressRegion,
         _token: &LockToken<'_, VmAspaceLockClass>,
     ) -> bool {
-        // SAFETY: `vmar` is live and the aspace lock is held.
-        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(vmar.as_ffi_ptr()) }
+        // SAFETY: The aspace lock is held.
+        unsafe { is_empty_raw(vmar) }
     }
 
     /// Returns the first element of the list.
@@ -2955,46 +3086,70 @@ pub(crate) mod region_list {
     ///
     /// The list is not empty.
     #[inline]
-    pub(in crate::vm) unsafe fn front<'a>(
+    pub(super) unsafe fn front<'a>(
         vmar: &'a VmAddressRegion,
-        _token: &'a LockToken<'_, VmAspaceLockClass>,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> &'a VmAddressRegionOrMapping {
-        // SAFETY: `vmar` is live, its list is not empty and the aspace lock is held.
-        unsafe {
-            &*bindings::cpp_vm_address_region_subregions_front(vmar.as_ffi_ptr())
-                .cast::<VmAddressRegionOrMapping>()
-        }
+        debug_assert!(!is_empty(vmar, token));
+        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
+        let it = unsafe { begin_raw(vmar) };
+        // SAFETY: The list is not empty, so `it` is valid.
+        unsafe { it.get_unchecked() }
     }
 
     #[inline]
-    pub(in crate::vm) fn size_slow(
+    pub(super) fn size_slow(
         vmar: &VmAddressRegion,
         _token: &LockToken<'_, VmAspaceLockClass>,
     ) -> usize {
         // SAFETY: `vmar` is live and the aspace lock is held.
-        unsafe { bindings::cpp_vm_address_region_subregions_size_slow(vmar.as_ffi_ptr()) }
-    }
-
-    /// Check whether it would be valid to create a child in the range [base, base+size).
-    #[inline]
-    pub(super) fn is_range_available(
-        vmar: &VmAddressRegion,
-        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-        base: VAddr,
-        size: usize,
-    ) -> bool {
-        // SAFETY: `vmar` is live and the region lock is held.
         unsafe {
-            bindings::cpp_vm_address_region_subregions_is_range_available(
-                vmar.as_ffi_ptr(),
-                base.0,
-                size,
-            )
+            bindings::cpp_vm_address_region_subregions_calculate_utilization_slow(subregions(vmar))
         }
     }
 
+    /// Check whether it would be valid to create a child in the range [base, base+size).
+    pub(crate) fn is_range_available(
+        vmar: &VmAddressRegion,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        base: VAddr,
+        size: usize,
+    ) -> bool {
+        debug_assert!(size > 0);
+
+        // Find the first region with base > `base`. Since the region list has no
+        // overlapping elements, we just need to check this one and the prior
+        // child.
+
+        let mut prev = upper_bound(vmar, region_token, base);
+        let next = prev.clone();
+        // SAFETY: An upper bound cursor is not before the first item.
+        unsafe { prev.prev() };
+
+        if let Some(p) = prev.get() {
+            let (prev_last_byte, overflowed) = p.base().0.overflowing_add(p.size() - 1);
+            if overflowed {
+                return false;
+            }
+            if prev_last_byte >= base.0 {
+                return false;
+            }
+        }
+
+        if let Some(n) = next.get() {
+            let (last_byte, overflowed) = base.0.overflowing_add(size - 1);
+            if overflowed {
+                return false;
+            }
+            if n.base().0 <= last_byte {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
-    pub(in crate::vm) fn upper_bound_locked<'a>(
+    pub(crate) fn upper_bound_locked<'a>(
         vmar: &'a VmAddressRegion,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
         addr: VAddr,
@@ -3021,93 +3176,279 @@ pub(crate) mod region_list {
         vmar: &'a VmAddressRegion,
         _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
     ) -> Cursor<'a> {
-        // SAFETY: `vmar` is live, the region lock is held for `'a`, `out` is valid for writes, and
-        // the closure initializes `out` to a cursor into the region list of `vmar`.
-        unsafe {
-            Cursor::new(|out| {
-                bindings::cpp_vm_address_region_subregions_begin(vmar.as_ffi_ptr(), out.cast())
-            })
-        }
-    }
-
-    /// Returns whether the region list is empty.
-    #[inline]
-    fn is_empty_locked_region(
-        vmar: &VmAddressRegion,
-        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-    ) -> bool {
-        // SAFETY: `vmar` is live and the region lock is held.
-        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(vmar.as_ffi_ptr()) }
+        // SAFETY: The region lock is held and the region list is not modified for `'a`.
+        unsafe { begin_raw(vmar) }
     }
 
     /// Returns the regions immediately preceding and following the `upper_bound` of `addr` (i.e.,
     /// the last region with `base <= addr` and the first region with `base > addr`), if present.
-    #[inline]
     pub(crate) fn upper_bound_neighbours<'a>(
         vmar: &'a VmAddressRegion,
         region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
         addr: VAddr,
     ) -> (Option<&'a VmAddressRegionOrMapping>, Option<&'a VmAddressRegionOrMapping>) {
         let after_iter = upper_bound(vmar, region_token, addr);
-        let before = if after_iter == begin(vmar, region_token)
-            || is_empty_locked_region(vmar, region_token)
-        {
-            None
-        } else {
-            let mut before_iter = after_iter.clone();
-            // SAFETY: `before_iter` is not at the beginning of the list or in an empty list, so
-            // it is not before the first item.
-            unsafe { before_iter.prev() };
-            let before = before_iter.get();
-            assert!(before.is_some());
-            before
-        };
-        (before, after_iter.get())
+        let mut before_iter = after_iter.clone();
+        // SAFETY: An upper bound cursor is not before the first item.
+        unsafe { before_iter.prev() };
+        (before_iter.get(), after_iter.get())
     }
 
     #[inline]
-    pub(in crate::vm) fn for_each<F: FnMut(&VmAddressRegionOrMapping)>(
+    pub(super) fn for_each<F: FnMut(&VmAddressRegionOrMapping)>(
         vmar: &VmAddressRegion,
-        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
         _token: &LockToken<'_, VmAspaceLockClass>,
         mut f: F,
     ) {
-        /// # Safety
-        ///
-        /// `child` points to a live `VmAddressRegionOrMapping` and `f` points to an `F`.
-        #[inline]
-        unsafe extern "C" fn call<F: FnMut(&VmAddressRegionOrMapping)>(
-            child: *mut bindings::VmAddressRegionOrMapping,
-            f: *mut c_void,
-        ) {
-            // SAFETY: `f` points to a valid `F` and is exclusively referenced for the call, and
-            // `child` points to a live `VmAddressRegionOrMapping`.
-            unsafe { (*f.cast::<F>())(&*child.cast::<VmAddressRegionOrMapping>()) }
-        }
-
-        // SAFETY: `vmar` is live, the region and aspace locks are held, and `f` outlives the call.
-        unsafe {
-            bindings::cpp_vm_address_region_subregions_for_each(
-                vmar.as_ffi_ptr(),
-                Some(call::<F>),
-                (&raw mut f).cast(),
-            )
+        let mut itr = begin(vmar, region_token);
+        while let Some(child) = itr.get() {
+            f(child);
+            itr.next();
         }
     }
 
-    struct FindSpotAtIndexFailed {
+    /// Walks the region list of `vmar`, calling `search.subtree` for each intermediate btree node
+    /// and `search.leaf` for each leaf node, until either returns an error.
+    #[inline]
+    fn walk<'a>(
+        vmar: &'a VmAddressRegion,
+        _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
+        search: &mut SpotSearch,
+    ) -> Result<(), Status> {
+        /// # Safety
+        ///
+        /// `ctx` is the pointer `walk` passes the C++ walk, which is derived from the `search`
+        /// borrowed for the call, and no other reference to `search` is used while the result is.
+        #[inline(always)]
+        unsafe fn search_from_ctx<'b>(ctx: *mut c_void) -> &'b mut SpotSearch {
+            // SAFETY: By the caller's obligation `ctx` is derived from a `&mut SpotSearch` that is
+            // borrowed for the whole C++ walk, which outlives the callback using the result, so it
+            // is non-null, aligned and points to a live `SpotSearch`, and nothing else accesses
+            // that `SpotSearch` while the result is used.
+            unsafe { &mut *ctx.cast::<SpotSearch>() }
+        }
+
+        /// # Safety
+        ///
+        /// `ctx` is the pointer `walk` passes the C++ walk.
+        #[inline(always)]
+        unsafe extern "C" fn call_subtree(state: &ObserverState, ctx: *mut c_void) -> zx_status_t {
+            // SAFETY: `ctx` is the pointer `walk` passes the C++ walk, and the walk does not use
+            // `search` while it runs a callback.
+            let search = unsafe { search_from_ctx(ctx) };
+            Status::result_into_raw(search.subtree(state))
+        }
+
+        /// # Safety
+        ///
+        /// `ctx` is the pointer `walk` passes the C++ walk.
+        #[inline(always)]
+        unsafe extern "C" fn call_leaf<'a>(
+            state: &ObserverState,
+            first: &Cursor<'a>,
+            last: &Cursor<'a>,
+            ctx: *mut c_void,
+        ) -> zx_status_t {
+            // SAFETY: `ctx` is the pointer `walk` passes the C++ walk, and the walk does not use
+            // `search` while it runs a callback.
+            let search = unsafe { search_from_ctx(ctx) };
+            Status::result_into_raw(search.leaf(state, first.clone(), last.clone()))
+        }
+
+        // SAFETY: The declaration matches the C++ one but for taking references, which have the
+        // ABI of pointers, to `ObserverState`, which is `#[repr(transparent)]` over the C++ type,
+        // and `Cursor`, which is layout-compatible with the C++ type.
+        unsafe extern "C" {
+            fn cpp_vm_address_region_subregions_walk<'a>(
+                subregions: *const bindings::VmAddressRegionSubregions,
+                subtree: Option<unsafe extern "C" fn(&ObserverState, *mut c_void) -> zx_status_t>,
+                leaf: Option<
+                    unsafe extern "C" fn(
+                        &ObserverState,
+                        &Cursor<'a>,
+                        &Cursor<'a>,
+                        *mut c_void,
+                    ) -> zx_status_t,
+                >,
+                ctx: *mut c_void,
+            ) -> zx_status_t;
+        }
+
+        // SAFETY: `vmar` is live and its region list is not modified for `'a`, and the region lock
+        // is held. The walk passes the callbacks a live observer state, valid cursors into the
+        // region list of `vmar`, and `ctx` unchanged, which is the pointer `walk` passes it, as
+        // `call_subtree` and `call_leaf` require. `ctx` is derived from `search`, which is
+        // borrowed for the call and used only through `ctx` during it.
+        Status::ok(unsafe {
+            cpp_vm_address_region_subregions_walk(
+                subregions(vmar),
+                Some(call_subtree),
+                Some(call_leaf),
+                ptr::from_mut(search).cast(),
+            )
+        })
+    }
+
+    pub(crate) struct FindSpotAtIndexFailed {
+        pub(crate) candidate_spot_count: usize,
+    }
+
+    struct AlignedRange {
+        base: usize,
+        size: usize,
+    }
+
+    struct SpotSearch {
+        target_index: usize,
         candidate_spot_count: usize,
+        next_gap_start: usize,
+        next_gap_overflow: bool,
+        spot: usize,
+        align_pow2: u8,
+        size: usize,
+        upper_limit: usize,
+    }
+
+    impl SpotSearch {
+        /// Returns the number of addresses that satisfy the size and alignment in the given range,
+        /// accounting for ranges that overlap the upper limit.
+        #[inline(always)]
+        fn spots_in_range(&self, aligned_base: usize, aligned_size: usize) -> usize {
+            debug_assert!(aligned_base < self.upper_limit);
+
+            let range_limit = aligned_base.saturating_add(aligned_size);
+            let clamped_range_size = if range_limit < self.upper_limit {
+                aligned_size
+            } else {
+                aligned_size - (range_limit - self.upper_limit)
+            };
+
+            if clamped_range_size >= self.size {
+                let diff = clamped_range_size - self.size;
+                return diff.wrapping_shr(u32::from(self.align_pow2)) + 1;
+            }
+            0
+        }
+
+        /// Returns the given range with the base aligned and the size adjusted to maintain the same
+        /// end address. If the aligned base address is greater than the end address, the returned
+        /// size is zero.
+        #[inline(always)]
+        fn align_range(&self, range_base: usize, range_size: usize) -> AlignedRange {
+            let align = 1usize << self.align_pow2;
+            // Rounding up wraps to 0, as C++ `ROUNDUP` does, when `range_base` is within
+            // `align - 1` of the top of the address space. `base_delta` is then
+            // `2^64 - range_base`, which is at least `range_size` because the range does not wrap,
+            // so `aligned_size` is 0 and the range holds no spot of the nonzero size searched for.
+            let aligned_base = range_base.wrapping_add(align - 1) & !(align - 1);
+            let base_delta = aligned_base.wrapping_sub(range_base);
+            let aligned_size = range_size.saturating_sub(base_delta);
+            AlignedRange { base: aligned_base, size: aligned_size }
+        }
+
+        /// Helper to process a gap and count our spots. Returns true if a spot was found.
+        #[inline(always)]
+        fn record_gap(&mut self, gap_base: usize, gap_size: usize) -> bool {
+            let aligned_gap = self.align_range(gap_base, gap_size);
+            if aligned_gap.base >= self.upper_limit {
+                return false;
+            }
+            let spot_count = self.spots_in_range(aligned_gap.base, aligned_gap.size);
+            self.candidate_spot_count += spot_count;
+            if self.target_index < spot_count {
+                self.spot = aligned_gap.base + (self.target_index << self.align_pow2);
+                return true;
+            }
+            self.target_index -= spot_count;
+            false
+        }
+
+        /// Called by the walk for handling an intermediate btree node.
+        #[inline(always)]
+        fn subtree(&mut self, state: &ObserverState) -> Result<(), Status> {
+            let min_addr = state.min_addr();
+            if self.next_gap_start < min_addr
+                && self.record_gap(self.next_gap_start, min_addr - self.next_gap_start)
+            {
+                return Err(Status::STOP);
+            }
+            if min_addr >= self.upper_limit {
+                return Err(Status::OUT_OF_RANGE);
+            }
+            if state.max_gap().is_some_and(|max_gap| max_gap < self.size) {
+                // max_addr is inclusive, but next_gap_start is exclusive, so we add 1. Should this
+                // overflow then that means we have reached the end of the possible address space
+                // and will be handled when we check for trailing gaps at the end.
+                (self.next_gap_start, self.next_gap_overflow) = state.max_addr().overflowing_add(1);
+                // This subtree has no gaps that would fit, so skip the entire subtree with
+                // `Status::NEXT`.
+                return Err(Status::NEXT);
+            }
+            // Set next_gap_start to the start of the subtree as we are about to descend into it
+            // and we previously processed any gap up to min_addr.
+            self.next_gap_start = min_addr;
+            Ok(())
+        }
+
+        /// Called by the walk for handling leaf btree nodes.
+        #[inline(always)]
+        fn leaf<'a>(
+            &mut self,
+            state: &ObserverState,
+            mut first: Cursor<'a>,
+            mut last: Cursor<'a>,
+        ) -> Result<(), Status> {
+            let min_addr = state.min_addr();
+            if self.next_gap_start < min_addr
+                && self.record_gap(self.next_gap_start, min_addr - self.next_gap_start)
+            {
+                return Err(Status::STOP);
+            }
+            if min_addr >= self.upper_limit {
+                return Err(Status::OUT_OF_RANGE);
+            }
+            // No matter what happens, we will have processed till max_addr + 1. See `subtree` for
+            // an explanation of +1 and overflow.
+            (self.next_gap_start, self.next_gap_overflow) = state.max_addr().overflowing_add(1);
+            if state.max_gap().is_some_and(|max_gap| max_gap < self.size) {
+                // No gaps in this leaf node that would fit, can skip the iteration and go to the
+                // next node.
+                return Err(Status::NEXT);
+            }
+            let mut prev = first.clone();
+            // The provided iterators are inclusive, so increment last to simplify our loop.
+            last.next();
+            first.next();
+            while first != last {
+                // SAFETY: `prev` and `first` are in the inclusive range the walk provided.
+                let (prev_region, first_region) =
+                    unsafe { (prev.get_unchecked(), first.get_unchecked()) };
+                let gap_start = prev_region.base().0.wrapping_add(prev_region.size());
+                let gap_end = first_region.base().0;
+                if gap_start < gap_end && self.record_gap(gap_start, gap_end - gap_start) {
+                    // Location found, can cease walking.
+                    return Err(Status::STOP);
+                }
+                prev = first.clone();
+                first.next();
+            }
+            // Continue to the next node.
+            Err(Status::NEXT)
+        }
     }
 
     /// Returns the base address of an available spot in the address range that satisfies the given
     /// entropy, alignment, size, and upper limit requirements. If no spot is found that satisfies
     /// the given entropy (i.e. `target_index`), the number of candidate spots encountered is
     /// returned.
+    ///
+    /// See vm/vm_address_region_observer.h for an explanation of the augmented state used by
+    /// this method to perform efficient tree traversal.
     #[expect(clippy::too_many_arguments)]
-    #[inline]
-    fn find_spot_at_index(
+    pub(crate) fn find_spot_at_index(
         vmar: &VmAddressRegion,
-        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
+        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
         target_index: usize,
         align_pow2: u8,
         size: usize,
@@ -3116,36 +3457,60 @@ pub(crate) mod region_list {
         upper_limit: VAddr,
     ) -> Result<VAddr, FindSpotAtIndexFailed> {
         assert!(u32::from(align_pow2) < usize::BITS);
-        let mut spot = MaybeUninit::uninit();
-        let mut candidate_spot_count = MaybeUninit::uninit();
-        // SAFETY: `vmar` is live, the region lock is held, `align_pow2` is less than
-        // `usize::BITS`, and `spot` and `candidate_spot_count` are valid for writes.
-        let found = unsafe {
-            bindings::cpp_vm_address_region_subregions_find_spot_at_index(
-                vmar.as_ffi_ptr(),
-                target_index,
-                align_pow2,
-                size,
-                parent_base.0,
-                parent_size,
-                upper_limit.0,
-                spot.as_mut_ptr(),
-                candidate_spot_count.as_mut_ptr(),
-            )
+        let mut search = SpotSearch {
+            target_index,
+            // Track the number of candidate spots encountered.
+            candidate_spot_count: 0,
+            // As we iterate through regions we remember the end of the last allocated region as
+            // the start of a potential gap.
+            next_gap_start: parent_base.0,
+            // Because an allocation can end at the very top of the 64-bit address space the
+            // calculation of the logical start of the next gap (end + 1) could overflow. To assist
+            // with debug validation we track this overflow explicitly.
+            next_gap_overflow: false,
+            // When we do find something record it here. Use `usize::MAX`, which can never be a
+            // valid base address, to track the difference between the walk terminating early with
+            // success, or completing with success (and hence not yet having a spot).
+            spot: usize::MAX,
+            align_pow2,
+            size,
+            upper_limit: upper_limit.0,
         };
-        if found {
-            // SAFETY: `spot` is initialized.
-            Ok(VAddr(unsafe { spot.assume_init() }))
-        } else {
-            // SAFETY: `candidate_spot_count` is initialized.
-            let candidate_spot_count = unsafe { candidate_spot_count.assume_init() };
-            Err(FindSpotAtIndexFailed { candidate_spot_count })
+
+        // Walk the btree examining the augmented state to optimally skip irrelevant subtrees.
+        let status = walk(vmar, region_token, &mut search);
+        if status.is_err_and(|status| status != Status::OUT_OF_RANGE) {
+            return Err(FindSpotAtIndexFailed {
+                candidate_spot_count: search.candidate_spot_count,
+            });
         }
+        // Check if we already found a spot or if we need to consider any trailing gap.
+        if search.spot != usize::MAX {
+            return Ok(VAddr(search.spot));
+        }
+        if search.next_gap_overflow {
+            hint::cold_path();
+            // The next gap should only overflow if the parent region is the end of the 64-bit
+            // address space. There should also, therefore, not actually be any gap.
+            let (parent_top, overflowed) = parent_base.0.overflowing_add(parent_size);
+            assert!(overflowed);
+            assert!(parent_top == search.next_gap_start);
+        } else {
+            // Any potential remaining gap has not wrapped, but the parent could still be at the end
+            // of address space, so operate on its max_byte and not its top to avoid overflow.
+            let parent_max_byte = parent_base.0 + (parent_size - 1);
+            if search.next_gap_start <= parent_max_byte {
+                let remaining_size = parent_max_byte - search.next_gap_start + 1;
+                if search.record_gap(search.next_gap_start, remaining_size) {
+                    return Ok(VAddr(search.spot));
+                }
+            }
+        }
+        Err(FindSpotAtIndexFailed { candidate_spot_count: search.candidate_spot_count })
     }
 
     /// Get the allocation spot that is free and large enough for the aligned size.
     #[expect(clippy::too_many_arguments)]
-    #[inline]
     pub(crate) fn get_alloc_spot(
         vmar: &VmAddressRegion,
         region_token: &LockToken<'_, VmAspaceRegionLockClass>,
@@ -3183,10 +3548,10 @@ pub(crate) mod region_list {
         // Since when A happens, B definitely happens, so P(AB) = P(A)
         // P(C) = P(A) / P(B) = (1 / N) / (M / N) = (1 / M)
         // which is equal to the probability of picking a specific spot in [0, M).
-        let (mut selected_index, prng_ptr) = if let Some(prng) = prng {
-            (prng.rand_int(max_candidate_spaces as u64) as usize, ptr::from_ref(prng))
+        let mut selected_index = if let Some(prng) = prng {
+            prng.rand_int(max_candidate_spaces as u64) as usize
         } else {
-            (0, ptr::null())
+            0
         };
 
         let mut allocation_result = find_spot_at_index(
@@ -3208,11 +3573,7 @@ pub(crate) mod region_list {
             // If the number of available spaces is smaller than the selected index, pick again
             // from the available range.
             debug_assert!(candidate_spot_count < max_candidate_spaces);
-            debug_assert!(!prng_ptr.is_null());
-            // SAFETY: When `prng` is `None`, `selected_index` is 0, so `find_spot_at_index` can
-            // only fail when `candidate_spot_count == 0`, which returns above. Thus `prng_ptr`
-            // came from `Some(prng)` and is valid for the duration of this call.
-            let prng = unsafe { &*prng_ptr };
+            let prng = prng.expect("index 0 failed with candidate spots");
             selected_index = prng.rand_int(candidate_spot_count as u64) as usize;
             allocation_result = find_spot_at_index(
                 vmar,

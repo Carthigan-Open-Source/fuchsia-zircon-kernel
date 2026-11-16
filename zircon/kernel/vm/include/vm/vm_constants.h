@@ -77,6 +77,10 @@ constexpr size_t kVmAspaceStateRustHeadSize = 112;
 constexpr size_t kVmAspaceCanarySize = 4;
 constexpr size_t kVmAspaceCanaryAlign = 4;
 
+// Size and alignment for VmAddressRegionSubregionsCursor stored in Rust.
+constexpr size_t kVmAddressRegionSubregionsCursorSize = 16;
+constexpr size_t kVmAddressRegionSubregionsCursorAlign = 8;
+
 // Size and alignment for VmMappingProtectionRangesCursor stored in Rust.
 constexpr size_t kVmMappingProtectionRangesCursorSize = 16;
 constexpr size_t kVmMappingProtectionRangesCursorAlign = 8;

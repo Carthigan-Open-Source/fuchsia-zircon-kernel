@@ -41,7 +41,8 @@ mod aspace_rs {
         MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
     };
     use crate::vm::vm_aspace::{
-        ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, VmUsage, vmm_flag,
+        ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass,
+        VmUsage, vmm_flag,
     };
     use crate::vm::vm_mapping::VmMapping;
     use crate::vm::vm_object::{Resizability, SnapshotType, VmObject, VmObjectReadWriteOptions};
@@ -2884,6 +2885,365 @@ mod aspace_rs {
         }
 
         expect_ok!(aspace.destroy());
+    }
+
+    struct TestRegionList {
+        aspace: RefPtr<VmAspace>,
+        regions: RefPtr<VmAddressRegion>,
+    }
+
+    impl TestRegionList {
+        fn new() -> Self {
+            let aspace = VmAspace::create(Type::User, b"test aspace").expect("aspace creation");
+            let regions = RefPtr::pin_init(VmAddressRegion::new_root(
+                &aspace,
+                aspace.base(),
+                aspace.size(),
+                0,
+            ))
+            .expect("region list allocation");
+            Self { aspace, regions }
+        }
+
+        fn insert_region(
+            &self,
+            region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+            token: &mut LockToken<'_, VmAspaceLockClass>,
+            base: usize,
+            size: usize,
+        ) {
+            let test_region = RefPtr::pin_init(VmAddressRegion::new_child(
+                &self.regions,
+                base,
+                size,
+                0,
+                c"test region",
+            ))
+            .expect("test region allocation");
+            assert!(vmar::region_list::is_range_available(
+                &self.regions,
+                region_token,
+                VAddr(base),
+                size,
+            ));
+            // SAFETY: `test_region` is kept alive by `test_region`, and no child of `self.regions`
+            // overlaps `[base, base + size)`.
+            unsafe {
+                vmar::region_list::insert_region(&self.regions, region_token, token, &test_region)
+            }
+            .expect("region insertion");
+        }
+
+        fn remove_region(
+            &self,
+            region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+            token: &mut LockToken<'_, VmAspaceLockClass>,
+            base: usize,
+        ) -> bool {
+            let Some(region) = vmar::region_list::find_region(&self.regions, token, VAddr(base))
+            else {
+                return false;
+            };
+            let region = RefPtr::from_ref(region);
+            // SAFETY: `region` is a child of `self.regions` and is kept alive by `region`.
+            unsafe {
+                vmar::region_list::remove_region(&self.regions, region_token, token, &region)
+            };
+            true
+        }
+    }
+
+    impl Drop for TestRegionList {
+        fn drop(&mut self) {
+            self.aspace.destroy().expect("aspace destroy");
+        }
+    }
+
+    /// Tests `region_list::find_spot_at_index`.
+    #[test]
+    fn region_list_find_spot_at_index_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+        let size: usize = 0x0001000000000000;
+        // Set the align to be 0x1000.
+        let align_pow2 = 12;
+        // Allocate 1 page, should be allocated at [+0, +0x1000].
+        let alloc_size = 0x1000;
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let alloc_spot = unwrap_some!(result.ok());
+        expect_eq!(base, alloc_spot.0);
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            alloc_spot.0,
+            alloc_size,
+        );
+
+        // Manually insert a sub region at [+0x2000, 0x3000].
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x2000,
+            alloc_size,
+        );
+
+        // Try to allocate 2 pages, since the gap is too small, we would allocate at
+        // [0x3000, 0x5000].
+        let alloc_size = 0x2000;
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let alloc_spot = unwrap_some!(result.ok());
+        expect_eq!(base + 0x3000, alloc_spot.0);
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            alloc_spot.0,
+            alloc_size,
+        );
+
+        expect_true!(test_list.remove_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x2000,
+        ));
+
+        // After we remove the region, we now have a gap at [0x1000, 0x3000].
+        let alloc_size = 0x2000;
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let alloc_spot = unwrap_some!(result.ok());
+        expect_eq!(base + 0x1000, alloc_spot.0);
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            alloc_spot.0,
+            alloc_size,
+        );
+
+        // Now we have filled all the gaps, next region should start at 0x5000.
+        let alloc_size = 0x1000;
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let alloc_spot = unwrap_some!(result.ok());
+        expect_eq!(base + 0x5000, alloc_spot.0);
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            alloc_spot.0,
+            alloc_size,
+        );
+
+        // Test for possible overflow cases. We try to allocate all the rest of the spaces. The
+        // last region should be from [0x6000, base + size - 1], we should be able to find this
+        // region and allocate all the size from it.
+        let alloc_size = size - 0x6000;
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let alloc_spot = unwrap_some!(result.ok());
+        expect_eq!(base + 0x6000, alloc_spot.0);
+    }
+
+    /// Tests `region_list::find_spot_at_index` finding no candidate spot.
+    #[test]
+    fn region_list_find_spot_at_index_no_memory_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+        let size: usize = 0x0001000000000000;
+        // Set the align to be 0x1000.
+        let align_pow2 = 12;
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base,
+            size - 0x1000,
+        );
+
+        let alloc_size = 0x2000;
+        // There is only a 1 page gap, and we are asking for two pages, so no candidate spot should
+        // be found.
+        let result = vmar::region_list::find_spot_at_index(
+            regions,
+            region_guard.token(),
+            /*target_index=*/ 0,
+            align_pow2,
+            alloc_size,
+            VAddr(base),
+            size,
+            VAddr(usize::MAX),
+        );
+        let failed = unwrap_some!(result.err());
+        expect_eq!(0, failed.candidate_spot_count);
+    }
+
+    /// Tests `region_list::find_region`.
+    #[test]
+    fn region_list_find_region_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+
+        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base));
+        expect_true!(region.is_none());
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x1000,
+            0x1000,
+        );
+
+        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base + 1));
+        expect_true!(region.is_none());
+
+        let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base + 0x1001));
+        let region = unwrap_some!(region);
+        expect_eq!(base + 0x1000, region.base().0);
+        expect_eq!(0x1000, region.size());
+    }
+
+    /// Tests `region_list::include_or_higher`.
+    #[test]
+    fn region_list_include_or_higher_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x1000,
+            0x1000,
+        );
+
+        let itr = vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 1));
+        let region = unwrap_some!(itr.get());
+        expect_eq!(base + 0x1000, region.base().0);
+        expect_eq!(0x1000, region.size());
+
+        let itr =
+            vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 0x1001));
+        let region = unwrap_some!(itr.get());
+        expect_eq!(base + 0x1000, region.base().0);
+        expect_eq!(0x1000, region.size());
+
+        let itr =
+            vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 0x2000));
+        expect_false!(itr.is_valid());
+    }
+
+    /// Tests `region_list::upper_bound_locked`.
+    #[test]
+    fn region_list_upper_bound_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x1000,
+            0x1000,
+        );
+
+        let itr =
+            vmar::region_list::upper_bound_locked(regions, guard.token(), VAddr(base + 0xFFF));
+        let region = unwrap_some!(itr.get());
+        expect_eq!(base + 0x1000, region.base().0);
+        expect_eq!(0x1000, region.size());
+
+        let itr =
+            vmar::region_list::upper_bound_locked(regions, guard.token(), VAddr(base + 0x1000));
+        expect_false!(itr.is_valid());
+    }
+
+    /// Tests `region_list::is_range_available`.
+    #[test]
+    fn region_list_is_range_available_test() {
+        let test_list = TestRegionList::new();
+        let regions = &*test_list.regions;
+        ksync::lock!(let mut region_guard = regions.region_lock().lock());
+        ksync::lock!(let mut guard = regions.lock().lock());
+        let base: usize = 0xFFFF000000000000;
+
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x1000,
+            0x1000,
+        );
+        test_list.insert_region(
+            region_guard.as_mut().token_mut(),
+            guard.as_mut().token_mut(),
+            base + 0x3000,
+            0x1000,
+        );
+
+        let available = |base: usize, size: usize| {
+            vmar::region_list::is_range_available(regions, region_guard.token(), VAddr(base), size)
+        };
+        expect_true!(available(base, 0x1000));
+        expect_false!(available(base, 0x1001));
+        expect_false!(available(base + 1, 0x1000));
+        expect_true!(available(base + 0x2000, 1));
+        expect_false!(available(base + 0x1FFF, 0x2000));
+
+        expect_true!(available(0xFFFFFFFFFFFFFFFF, 1));
+        expect_false!(available(base, 0x0001000000000000));
     }
 
     /// Check if a range of addresses is accessible to the user. If `spectre_validation` is true, this is

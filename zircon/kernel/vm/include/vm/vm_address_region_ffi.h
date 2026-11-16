@@ -13,6 +13,11 @@
 #include <kernel/ffi.h>
 #include <vm/vm_address_region.h>
 
+using VmAddressRegionSubregionsCursor = VmAddressRegionSubregions::const_iterator;
+static_assert(sizeof(VmAddressRegionSubregionsCursor) == kVmAddressRegionSubregionsCursorSize);
+static_assert(alignof(VmAddressRegionSubregionsCursor) == kVmAddressRegionSubregionsCursorAlign);
+using VmAddressRegionObserverState = VmAddressRegionObserver::State;
+
 using VmMappingProtectionRangesCursor = VmMappingProtectionRanges::const_iterator;
 static_assert(sizeof(VmMappingProtectionRangesCursor) == kVmMappingProtectionRangesCursorSize);
 static_assert(alignof(VmMappingProtectionRangesCursor) == kVmMappingProtectionRangesCursorAlign);
@@ -39,6 +44,50 @@ VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
 VmAddressRegionOrMapping* cpp_vm_address_region_as_vm_address_region_or_mapping(
     VmAddressRegion* vmar);
 VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_or_mapping(VmMapping* mapping);
+
+bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegionSubregions* subregions);
+void cpp_vm_address_region_subregions_begin(
+    const VmAddressRegionSubregions* subregions,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+void cpp_vm_address_region_subregions_upper_bound(
+    const VmAddressRegionSubregions* subregions, vaddr_t key,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+void cpp_vm_address_region_subregions_find(
+    const VmAddressRegionSubregions* subregions, vaddr_t key,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+void cpp_vm_address_region_subregions_insert(
+    VmAddressRegionSubregions* subregions, vaddr_t key, VmAddressRegionOrMapping* region,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
+void cpp_vm_address_region_subregions_update(VmAddressRegionSubregions* subregions,
+                                             const VmAddressRegionSubregionsCursor* cursor,
+                                             VmAddressRegionOrMapping* region);
+void cpp_vm_address_region_subregions_erase(VmAddressRegionSubregions* subregions,
+                                            const VmAddressRegionSubregionsCursor* cursor);
+size_t cpp_vm_address_region_subregions_calculate_utilization_slow(
+    const VmAddressRegionSubregions* subregions);
+// TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
+// CFI between Clang C++ and rustc is supported in the kernel.
+zx_status_t cpp_vm_address_region_subregions_walk(
+    const VmAddressRegionSubregions* subregions,
+    zx_status_t (*subtree)(const VmAddressRegionObserverState* state, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    zx_status_t (*leaf)(const VmAddressRegionObserverState* state,
+                        const VmAddressRegionSubregionsCursor* first,
+                        const VmAddressRegionSubregionsCursor* last, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    void* ctx);
+bool cpp_vm_address_region_subregions_cursor_is_valid(
+    const VmAddressRegionSubregionsCursor* cursor);
+const VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cursor_get(
+    const VmAddressRegionSubregionsCursor* cursor);
+void cpp_vm_address_region_subregions_cursor_next(VmAddressRegionSubregionsCursor* cursor);
+void cpp_vm_address_region_subregions_cursor_prev(VmAddressRegionSubregionsCursor* cursor);
+bool cpp_vm_address_region_subregions_cursor_eq(const VmAddressRegionSubregionsCursor* cursor,
+                                                const VmAddressRegionSubregionsCursor* other);
+vaddr_t cpp_vm_address_region_observer_state_min_addr(const VmAddressRegionObserverState* state);
+bool cpp_vm_address_region_observer_state_max_gap(const VmAddressRegionObserverState* state,
+                                                  ffi::Uninitialized<size_t>* out_max_gap);
+vaddr_t cpp_vm_address_region_observer_state_max_addr(const VmAddressRegionObserverState* state);
 
 void cpp_vm_mapping_construct(ffi::Uninitialized<VmMapping>* slot, VmAddressRegion* parent,
                               bool private_clone, vaddr_t base, size_t size, uint32_t vmar_flags,

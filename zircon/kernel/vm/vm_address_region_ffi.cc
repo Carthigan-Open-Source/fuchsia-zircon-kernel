@@ -4,12 +4,16 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include "vm/vm_address_region_ffi.h"
+
+#include <stddef.h>
 #include <zircon/types.h>
 
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
+#include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <vm/vm_address_region.h>
-#include <vm/vm_address_region_ffi.h>
 
 static_assert(ktl::is_trivially_copy_constructible_v<VmAddressRegionSubregionsCursor>);
 static_assert(ktl::is_trivially_move_constructible_v<VmAddressRegionSubregionsCursor>);
@@ -67,105 +71,102 @@ FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_
     VmMapping* mapping) {
   return static_cast<VmAddressRegionOrMapping*>(mapping);
 }
-FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegion* vmar)
+FFI_ALWAYS_INLINE VmAddressRegionSubregions* cpp_vm_address_region_subregions(VmAddressRegion* vmar)
     TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmar->subregions_.IsEmpty();
+  return &vmar->subregions_;
 }
-FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_front(
-    VmAddressRegion* vmar) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &vmar->subregions_.front();
+FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_is_empty(
+    const VmAddressRegionSubregions* subregions) {
+  return subregions->is_empty();
 }
-FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_find_region(
-    const VmAddressRegion* vmar, vaddr_t addr) TA_NO_THREAD_SAFETY_ANALYSIS {
-  // The subregions are const as with only holding lock_ we are not permitted to modify the
-  // subregions_ tree, but we are allowed to manipulate the objects in the tree, hence can remove
-  // const.
-  return const_cast<VmAddressRegionOrMapping*>(vmar->subregions_.FindRegion(addr));
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_begin(
+    const VmAddressRegionSubregions* subregions,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) {
+  out_cursor->Initialize(subregions->begin());
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_include_or_higher(
-    VmAddressRegion* vmar, vaddr_t base,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  out_cursor->Initialize(vmar->subregions_.IncludeOrHigher(base));
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_upper_bound(
+    const VmAddressRegionSubregions* subregions, vaddr_t key,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) {
+  out_cursor->Initialize(subregions->upper_bound(key));
 }
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_subregions_insert_region(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmar->subregions_.InsertRegion(fbl::RefPtr(region));
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_find(
+    const VmAddressRegionSubregions* subregions, vaddr_t key,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) {
+  out_cursor->Initialize(subregions->find(key));
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_remove_region(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
-  vmar->subregions_.RemoveRegion(region);
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_insert(
+    VmAddressRegionSubregions* subregions, vaddr_t key, VmAddressRegionOrMapping* region,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) {
+  out_cursor->Initialize(
+      VmAddressRegionSubregionsCursor(subregions->insert(key, fbl::RefPtr(region))));
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_replace_region(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* prev,
-    VmAddressRegionOrMapping* region) TA_NO_THREAD_SAFETY_ANALYSIS {
-  vmar->subregions_.ReplaceRegion(prev, fbl::RefPtr(region));
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_update(
+    VmAddressRegionSubregions* subregions, const VmAddressRegionSubregionsCursor* cursor,
+    VmAddressRegionOrMapping* region) {
+  subregions->update(VmAddressRegionSubregions::iterator(*cursor), fbl::RefPtr(region));
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_left_of(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  out_cursor->Initialize(vmar->subregions_.LeftOf(region));
+FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_erase(
+    VmAddressRegionSubregions* subregions, const VmAddressRegionSubregionsCursor* cursor) {
+  subregions->erase(VmAddressRegionSubregions::iterator(*cursor));
 }
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_right_of(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  out_cursor->Initialize(vmar->subregions_.RightOf(region));
+FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_calculate_utilization_slow(
+    const VmAddressRegionSubregions* subregions) {
+  return subregions->calculate_utilization_slow().stored_values;
+}
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_address_region_subregions_walk(
+    const VmAddressRegionSubregions* subregions,
+    zx_status_t (*subtree)(const VmAddressRegionObserverState* state, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    zx_status_t (*leaf)(const VmAddressRegionObserverState* state,
+                        const VmAddressRegionSubregionsCursor* first,
+                        const VmAddressRegionSubregionsCursor* last, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    void* ctx) {
+  return subregions->walk(
+      [subtree, ctx](const VmAddressRegionObserverState& state) { return subtree(&state, ctx); },
+      [leaf, ctx](const VmAddressRegionObserverState& state, VmAddressRegionSubregionsCursor first,
+                  VmAddressRegionSubregionsCursor last) {
+        return leaf(&state, &first, &last, ctx);
+      });
 }
 FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_cursor_is_valid(
     const VmAddressRegionSubregionsCursor* cursor) {
-  return cursor->iter.IsValid();
+  return cursor->IsValid();
 }
-FFI_ALWAYS_INLINE VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cursor_get(
+FFI_ALWAYS_INLINE const VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cursor_get(
     const VmAddressRegionSubregionsCursor* cursor) {
-  return (*cursor->iter).second;
+  const VmAddressRegionOrMapping* region = (**cursor).second;
+  __builtin_assume(region != nullptr);
+  return static_cast<const VmAddressRegionOrMapping*>(
+      __builtin_assume_aligned(region, alignof(VmAddressRegionOrMapping)));
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_cursor_next(
     VmAddressRegionSubregionsCursor* cursor) {
-  ++cursor->iter;
-}
-FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmar->subregions_.size_slow();
-}
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_for_each(
-    const VmAddressRegion* vmar, void (*cb)(VmAddressRegionOrMapping*, void*),
-    void* ctx) TA_NO_THREAD_SAFETY_ANALYSIS {
-  for (const auto& child : vmar->subregions_) {
-    cb(const_cast<VmAddressRegionOrMapping*>(child.second), ctx);
-  }
-}
-FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_find_spot_at_index(
-    const VmAddressRegion* vmar, vaddr_t target_index, uint8_t align_pow2, size_t size,
-    vaddr_t parent_base, size_t parent_size, vaddr_t upper_limit, vaddr_t* out_spot,
-    size_t* out_candidate_spot_count) TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto result = vmar->subregions_.FindSpotAtIndex(target_index, align_pow2, size, parent_base,
-                                                  parent_size, upper_limit);
-  if (result.is_error()) {
-    *out_candidate_spot_count = result.error_value().candidate_spot_count;
-    return false;
-  }
-  *out_spot = result.value();
-  return true;
-}
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_upper_bound(
-    VmAddressRegion* vmar, vaddr_t addr,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  out_cursor->Initialize(vmar->subregions_.UpperBound(addr));
-}
-FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_is_range_available(
-    const VmAddressRegion* vmar, vaddr_t base, size_t size) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmar->subregions_.IsRangeAvailable(base, size);
-}
-FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_begin(
-    VmAddressRegion* vmar,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  out_cursor->Initialize(vmar->subregions_.begin());
-}
-FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_cursor_eq(
-    const VmAddressRegionSubregionsCursor* cursor, const VmAddressRegionSubregionsCursor* other) {
-  return cursor->iter == other->iter;
+  ++*cursor;
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_cursor_prev(
     VmAddressRegionSubregionsCursor* cursor) {
-  --cursor->iter;
+  --*cursor;
+}
+FFI_ALWAYS_INLINE bool cpp_vm_address_region_subregions_cursor_eq(
+    const VmAddressRegionSubregionsCursor* cursor, const VmAddressRegionSubregionsCursor* other) {
+  return *cursor == *other;
+}
+FFI_ALWAYS_INLINE vaddr_t
+cpp_vm_address_region_observer_state_min_addr(const VmAddressRegionObserverState* state) {
+  return state->min_addr();
+}
+FFI_ALWAYS_INLINE bool cpp_vm_address_region_observer_state_max_gap(
+    const VmAddressRegionObserverState* state, ffi::Uninitialized<size_t>* out_max_gap) {
+  ktl::optional<size_t> gap = state->max_gap();
+  if (!gap) {
+    return false;
+  }
+  out_max_gap->Initialize(*gap);
+  return true;
+}
+FFI_ALWAYS_INLINE vaddr_t
+cpp_vm_address_region_observer_state_max_addr(const VmAddressRegionObserverState* state) {
+  return state->max_addr;
 }
 }  // extern "C"

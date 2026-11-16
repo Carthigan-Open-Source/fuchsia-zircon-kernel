@@ -2082,7 +2082,8 @@ impl VmMapping {
         // manipulation of mappings, and so the mappings being added before being in the alive
         // state is never visible.
         if let Some(right) = &right {
-            // SAFETY: No child of `parent` has the same base as `right`.
+            // SAFETY: `right` is kept alive by its `RefPtr` for the duration of the call, and no
+            // child of `parent` has the same base as `right`.
             unsafe { region_list::insert_region(parent, region_token, aspace_token, right)? };
             if let Err(status) = object.add_mapping_locked(object_token, right) {
                 hint::cold_path();
@@ -2106,8 +2107,8 @@ impl VmMapping {
             }
             // Replace can never fail as it does not need to allocate.
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference,
-            // and `left` has the same base as `this` and does not overlap with any other child of
-            // `parent`.
+            // `left` is kept alive by its `RefPtr`, and `left` has the same base as `this` and does
+            // not overlap with any other child of `parent`.
             unsafe { region_list::replace_region(parent, region_token, aspace_token, this, left) };
         } else {
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference.
@@ -2406,8 +2407,8 @@ impl VmMapping {
             // as we hold both the main lock and subregion lock over the entire operation this
             // state cannot be observed.
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference,
-            // and `new_mapping` has the same base as `this` and does not overlap with any other
-            // child of `parent`.
+            // `new_mapping` is kept alive by its `RefPtr`, and `new_mapping` has the same base as
+            // `this` and does not overlap with any other child of `parent`.
             unsafe {
                 region_list::replace_region(parent, region_token, aspace_token, this, &new_mapping)
             };
@@ -2606,7 +2607,8 @@ impl VmMapping {
         // If inserting into the regions attempt that first before modifying any state, as it can
         // fail.
         if insert_region == ActivateInsertRegions::Yes {
-            // SAFETY: No child of `parent` has the same base as `self`.
+            // SAFETY: `self` is kept alive by another owning reference for the duration of the
+            // call, and no child of `parent` has the same base as `self`.
             unsafe { region_list::insert_region(parent, region_token, aspace_token, self)? };
 
             let object = self.object_locked(aspace_token).as_ref().unwrap();
@@ -3863,8 +3865,8 @@ impl VmMapping {
                     debug_assert!(parent.lock_is_held());
                     debug_assert!(parent.region_lock_is_held());
                     // SAFETY: `this` is a child of `parent` and is kept alive by another owning
-                    // reference, and `writable` has the same base as `this` and does not overlap
-                    // with any other child of `parent`.
+                    // reference, `writable` is kept alive by its `RefPtr`, and `writable` has the
+                    // same base as `this` and does not overlap with any other child of `parent`.
                     unsafe {
                         region_list::replace_region(
                             parent,

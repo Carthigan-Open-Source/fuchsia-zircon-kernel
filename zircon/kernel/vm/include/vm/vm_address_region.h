@@ -7,9 +7,7 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 
-#include <assert.h>
 #include <lib/btree.h>
-#include <lib/fit/function.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -20,7 +18,6 @@
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <ffl/saturating_arithmetic.h>
 #include <kernel/ffi.h>
 #include <vm/vm_address_region_observer.h>
 #include <vm/vm_aspace.h>
@@ -213,388 +210,14 @@ inline void VmAddressRegionOrMapping::AssertRegionOrMappingCanary() const {
   rust_vm_address_region_or_mapping_assert_canary(this);
 }
 
-// A list of regions ordered by virtual address. Templated to allow for test code to avoid needing
-// to instantiate 'real' VmAddressRegionOrMapping instances.
-// TODO(https://fxbug.dev/503042881): The RegionList API is quite object reference focused, instead
-// of iterator focused, and this leads to a lot of theoretically redundant 'find' operations on the
-// btree. These APIs, and the VMAR logic using them, should be re-designed to be more iterator
-// based.
-template <typename T = VmAddressRegionOrMapping>
-class RegionList final {
- public:
-  using PtrType = fbl::RefPtr<T>;
-  using ChildList = btree::BTree<vaddr_t, PtrType, VmAddressRegionObserver>;
-
-  RegionList() = default;
-
-  // Remove *region* from the list, returns the removed region.
-  void RemoveRegion(T* region) {
-    auto it = regions_.find(region->base());
-    ASSERT(it.IsValid());
-    regions_.erase(it);
-  }
-
-  // Request the region to the left or right of the given region.
-  ChildList::iterator LeftOf(T* region) {
-    auto it = regions_.find(region->base());
-    DEBUG_ASSERT(it.IsValid());
-    it--;
-    return it;
-  }
-  ChildList::iterator RightOf(T* region) {
-    auto it = regions_.find(region->base());
-    DEBUG_ASSERT(it.IsValid());
-    it++;
-    return it;
-  }
-
-  // Insert *region* to the region list. On failure the region list is unmodified.
-  zx_status_t InsertRegion(fbl::RefPtr<T> region) {
-    const vaddr_t base = region->base();
-    return regions_.insert(base, ktl::move(region)).IsValid() ? ZX_OK : ZX_ERR_NO_MEMORY;
-  }
-
-  // Replaces the target region with a new region at the same address. Unlike insertion this cannot
-  // fail.
-  void ReplaceRegion(T* prev, fbl::RefPtr<T> region) {
-    ASSERT(prev->base() == region->base());
-    auto it = regions_.find(prev->base());
-    ASSERT(it.IsValid());
-    regions_.update(it, ktl::move(region));
-  }
-
-  // Use a static template to allow for returning a const and non-const pointer depending on the
-  // constness of self.
-  template <typename S>
-  static ktl::conditional_t<ktl::is_const_v<S>, const T, T>* FindRegion(S* self, vaddr_t addr) {
-    // Find the first region with a base greater than *addr*.  If a region
-    // exists for *addr*, it will be immediately before it.
-    auto itr = --self->regions_.upper_bound(addr);
-    if (!itr.IsValid()) {
-      return nullptr;
-    }
-    auto region = (*itr).second;
-    // Subregion size should never be zero unless during unmapping which should never overlap with
-    // this operation.
-    DEBUG_ASSERT(region->size() > 0);
-    vaddr_t region_end;
-    bool overflowed = add_overflow(region->base(), region->size() - 1, &region_end);
-    ASSERT(!overflowed);
-    if (region->base() > addr || addr > region_end) {
-      return nullptr;
-    }
-
-    return region;
-  }
-
-  // Find the region that covers addr, returns nullptr if not found.
-  const T* FindRegion(vaddr_t addr) const { return FindRegion(this, addr); }
-  T* FindRegion(vaddr_t addr) { return FindRegion(this, addr); }
-
-  template <typename S>
-  static ktl::conditional_t<ktl::is_const_v<S>, typename ChildList::const_iterator,
-                            typename ChildList::iterator>
-  IncludeOrHigher(S* self, vaddr_t base) {
-    // Find the first region with a base greater than *base*.  If a region
-    // exists for *base*, it will be immediately before it.
-    auto itr = self->regions_.upper_bound(base);
-    itr--;
-    if (!itr.IsValid()) {
-      itr = self->regions_.begin();
-    } else {
-      const T* region = (*itr).second;
-      if (base >= region->base() && base - region->base() >= region->size()) {
-        // If *base* isn't in this region, ignore it.
-        ++itr;
-      }
-    }
-    return itr;
-  }
-
-  // Find the region that contains |base|, or if that doesn't exist, the first region that contains
-  // an address greater than |base|.
-  ChildList::iterator IncludeOrHigher(vaddr_t base) { return IncludeOrHigher(this, base); }
-  ChildList::const_iterator IncludeOrHigher(vaddr_t base) const {
-    return IncludeOrHigher(this, base);
-  }
-
-  ChildList::iterator UpperBound(vaddr_t base) { return regions_.upper_bound(base); }
-  ChildList::const_iterator UpperBound(vaddr_t base) const { return regions_.upper_bound(base); }
-
-  // Check whether it would be valid to create a child in the range [base, base+size).
-  bool IsRangeAvailable(vaddr_t base, size_t size) const {
-    DEBUG_ASSERT(size > 0);
-
-    // Find the first region with base > *base*.  Since subregions_ has no
-    // overlapping elements, we just need to check this one and the prior
-    // child.
-
-    auto prev = regions_.upper_bound(base);
-    auto next = prev--;
-
-    if (prev.IsValid()) {
-      const T* p = (*prev).second;
-      vaddr_t prev_last_byte;
-      if (add_overflow(p->base(), p->size() - 1, &prev_last_byte)) {
-        return false;
-      }
-      if (prev_last_byte >= base) {
-        return false;
-      }
-    }
-
-    if (next.IsValid()) {
-      const T* n = (*next).second;
-      vaddr_t last_byte;
-      if (add_overflow(base, size - 1, &last_byte)) {
-        return false;
-      }
-      if (n->base() <= last_byte) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // Returns the base address of an available spot in the address range that satisfies the given
-  // entropy, alignment, size, and upper limit requirements. If no spot is found that satisfies the
-  // given entropy (i.e. target_index), the number of candidate spots encountered is returned.
-  //
-  // See vm/vm_address_region_subtree_state.h for an explanation of the augmented state used by this
-  // method to perform efficient tree traversal.
-  struct FindSpotAtIndexFailed {
-    size_t candidate_spot_count;
-  };
-  fit::result<FindSpotAtIndexFailed, vaddr_t> FindSpotAtIndex(vaddr_t target_index,
-                                                              uint8_t align_pow2, size_t size,
-                                                              vaddr_t parent_base,
-                                                              size_t parent_size,
-                                                              vaddr_t upper_limit) const {
-    // Returns the number of addresses that satisfy the size and alignment in the given range,
-    // accounting for ranges that overlap the upper limit.
-    const auto spots_in_range = [align_pow2, size, upper_limit](vaddr_t aligned_base,
-                                                                size_t aligned_size) -> size_t {
-      DEBUG_ASSERT(aligned_base < upper_limit);
-
-      const size_t range_limit = ffl::SaturateAddAs<size_t>(aligned_base, aligned_size);
-      const size_t clamped_range_size =
-          range_limit < upper_limit ? aligned_size : aligned_size - (range_limit - upper_limit);
-
-      if (clamped_range_size >= size) {
-        return ((clamped_range_size - size) >> align_pow2) + 1;
-      }
-      return 0;
-    };
-
-    // Returns the given range with the base aligned and the size adjusted to maintain the same end
-    // address. If the aligned base address is greater than the end address, the returned size is
-    // zero.
-    struct AlignedRange {
-      vaddr_t base;
-      size_t size;
-    };
-    const auto align_range = [align_pow2](vaddr_t range_base, size_t range_size) -> AlignedRange {
-      const vaddr_t aligned_base = ROUNDUP(range_base, 1UL << align_pow2);
-      const size_t base_delta = aligned_base - range_base;
-      const size_t aligned_size = ffl::SaturateSubtractAs<size_t>(range_size, base_delta);
-      return {.base = aligned_base, .size = aligned_size};
-    };
-
-    // Track the number of candidate spots encountered.
-    size_t candidate_spot_count = 0;
-
-    // As we iterate through regions we remember the end of the last allocated region as the start
-    // of a potential gap.
-    vaddr_t next_gap_start = parent_base;
-    // Because an allocation can end at the very top of the 64-bit address space the calculation of
-    // the logical start of the next gap (end + 1) could overflow. To assist with debug validation
-    // we track this overflow explicitly.
-    bool next_gap_overflow = false;
-    // When we do find something record it here. Use UINT64_MAX, which can never be a valid base
-    // address, to track the difference between the walk terminating early with success, or
-    // completing with success (and hence not yet having a spot).
-    vaddr_t spot = UINT64_MAX;
-
-    // Helper to process a gap and count our spots. Returns true if a spot was found.
-    auto record_gap = [&](vaddr_t gap_base, size_t gap_size) -> bool {
-      const AlignedRange aligned_gap = align_range(gap_base, gap_size);
-      if (aligned_gap.base >= upper_limit) {
-        return false;
-      }
-      const size_t spot_count = spots_in_range(aligned_gap.base, aligned_gap.size);
-      candidate_spot_count += spot_count;
-      if (target_index < spot_count) {
-        spot = aligned_gap.base + (target_index << align_pow2);
-        return true;
-      }
-      target_index -= spot_count;
-      return false;
-    };
-
-    // Lambda passed to the walker for handling an intermediate btree node.
-    auto examine_subtree = [&](VmAddressRegionObserver::State state) -> zx_status_t {
-      if (next_gap_start < state.min_addr()) {
-        if (record_gap(next_gap_start, state.min_addr() - next_gap_start)) {
-          return ZX_ERR_STOP;
-        }
-      }
-      if (state.min_addr() >= upper_limit) {
-        return ZX_ERR_OUT_OF_RANGE;
-      }
-      if (auto max_gap = state.max_gap(); max_gap && *max_gap < size) {
-        // max_addr is inclusive, but already_visited is exclusive, so we add 1. Should this
-        // overflow then that means we have reached the end of the possible address space and will
-        // be handled when we check for trailing gaps at the end.
-        next_gap_overflow = add_overflow(state.max_addr, 1, &next_gap_start);
-        // This subtree has no gaps that would fit, so skip the entire subtree with ZX_ERR_NEXT.
-        return ZX_ERR_NEXT;
-      }
-      // Set already_visited to the start of the subtree as we are about to descend into it and we
-      // previously processed any gap up to min_addr.
-      next_gap_start = state.min_addr();
-      return ZX_OK;
-    };
-
-    // Lambda passed to the walker for handling leaf btree nodes.
-    auto examine_leaf = [&](VmAddressRegionObserver::State state, auto first,
-                            auto last) -> zx_status_t {
-      if (next_gap_start < state.min_addr()) {
-        if (record_gap(next_gap_start, state.min_addr() - next_gap_start)) {
-          return ZX_ERR_STOP;
-        }
-      }
-      if (state.min_addr() >= upper_limit) {
-        return ZX_ERR_OUT_OF_RANGE;
-      }
-      // No matter what happens, we will have processed till max_addr + 1. See examine_subtree for
-      // why explanation of +1 and overflow.
-      next_gap_overflow = add_overflow(state.max_addr, 1, &next_gap_start);
-      if (auto max_gap = state.max_gap(); max_gap && *max_gap < size) {
-        // No gaps in this leaf node what would fit, can skip the iteration and go to the next node.
-        return ZX_ERR_NEXT;
-      }
-      auto prev = first;
-      // The provided iterators are inclusive, so increment last to simplify our loop.
-      last++;
-      for (first++; first != last; first++) {
-        vaddr_t gap_start = (*prev).second->base() + (*prev).second->size();
-        vaddr_t gap_end = (*first).second->base();
-        if (gap_start < gap_end) {
-          if (record_gap(gap_start, gap_end - gap_start)) {
-            // Location found, can cease walking.
-            return ZX_ERR_STOP;
-          }
-        }
-        prev = first;
-      }
-      // Continue to the next node.
-      return ZX_ERR_NEXT;
-    };
-
-    // Walk the btree examining the augmented state to optimally skip irrelevant subtrees.
-    zx_status_t status = regions_.walk(examine_subtree, examine_leaf);
-    if (status != ZX_OK && status != ZX_ERR_OUT_OF_RANGE) {
-      return fit::error(FindSpotAtIndexFailed{candidate_spot_count});
-    }
-    // Check if we already found a spot or if we need to consider any trailing gap.
-    if (spot != UINT64_MAX) {
-      return fit::success{spot};
-    }
-    if (unlikely(next_gap_overflow)) {
-      vaddr_t parent_top;
-      // The next gap should only overflow if the parent region is the end of the 64-bit address
-      // space. There should also, therefore, not actually be any gap.
-      ASSERT(add_overflow(parent_base, parent_size, &parent_top));
-      ASSERT(parent_top == next_gap_start);
-    } else {
-      // Any potential remaining gap has not wrapped, but the parent could still be at the end of
-      // address space, so operate on its max_byte and not its top to avoid overflow.
-      const vaddr_t parent_max_byte = parent_base + (parent_size - 1);
-      if (next_gap_start <= parent_max_byte) {
-        const size_t remaining_size = parent_max_byte - next_gap_start + 1;
-        if (record_gap(next_gap_start, remaining_size)) {
-          return fit::success{spot};
-        }
-      }
-    }
-    return fit::error(FindSpotAtIndexFailed{candidate_spot_count});
-  }
-
-  // Returns whether the region list is empty.
-  bool IsEmpty() const { return regions_.is_empty(); }
-
-  // Returns the first element of the list.
-  T& front() {
-    DEBUG_ASSERT(!IsEmpty());
-    return *(*regions_.begin()).second;
-  }
-
-  ChildList::iterator begin() { return regions_.begin(); }
-  ChildList::const_iterator begin() const { return regions_.begin(); }
-
-  ChildList::iterator end() { return regions_.end(); }
-  ChildList::const_iterator end() const { return regions_.end(); }
-
-  size_t size_slow() const { return regions_.calculate_utilization_slow().stored_values; }
-
- private:
-  // list of memory regions, indexed by base address.
-  ChildList regions_;
-};
+using VmAddressRegionSubregions =
+    btree::BTree<vaddr_t, fbl::RefPtr<VmAddressRegionOrMapping>, VmAddressRegionObserver>;
 
 using VmMappingProtectionRanges = btree::BTree<vaddr_t, arch_mmu_flags_t>;
 
-struct VmAddressRegionSubregionsCursor {
-  RegionList<VmAddressRegionOrMapping>::ChildList::iterator iter;
-};
-
 extern "C" {
 void cpp_vm_address_region_destruct(VmAddressRegion* vmar);
-VmAddressRegionOrMapping* cpp_vm_address_region_subregions_find_region(const VmAddressRegion* vmar,
-                                                                       vaddr_t addr);
-void cpp_vm_address_region_subregions_include_or_higher(
-    VmAddressRegion* vmar, vaddr_t base,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
-zx_status_t cpp_vm_address_region_subregions_insert_region(VmAddressRegion* vmar,
-                                                           VmAddressRegionOrMapping* region);
-size_t cpp_vm_address_region_subregions_size_slow(const VmAddressRegion* vmar);
-void cpp_vm_address_region_subregions_remove_region(VmAddressRegion* vmar,
-                                                    VmAddressRegionOrMapping* region);
-void cpp_vm_address_region_subregions_replace_region(VmAddressRegion* vmar,
-                                                     VmAddressRegionOrMapping* prev,
-                                                     VmAddressRegionOrMapping* region);
-void cpp_vm_address_region_subregions_left_of(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
-void cpp_vm_address_region_subregions_right_of(
-    VmAddressRegion* vmar, VmAddressRegionOrMapping* region,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
-bool cpp_vm_address_region_subregions_cursor_is_valid(
-    const VmAddressRegionSubregionsCursor* cursor);
-VmAddressRegionOrMapping* cpp_vm_address_region_subregions_cursor_get(
-    const VmAddressRegionSubregionsCursor* cursor);
-void cpp_vm_address_region_subregions_cursor_next(VmAddressRegionSubregionsCursor* cursor);
-bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegion* vmar);
-VmAddressRegionOrMapping* cpp_vm_address_region_subregions_front(VmAddressRegion* vmar);
-void cpp_vm_address_region_subregions_for_each(const VmAddressRegion* vmar,
-                                               void (*cb)(VmAddressRegionOrMapping*, void*),
-                                               void* ctx);
-bool cpp_vm_address_region_subregions_find_spot_at_index(const VmAddressRegion* vmar,
-                                                         vaddr_t target_index, uint8_t align_pow2,
-                                                         size_t size, vaddr_t parent_base,
-                                                         size_t parent_size, vaddr_t upper_limit,
-                                                         vaddr_t* out_spot,
-                                                         size_t* out_candidate_spot_count);
-void cpp_vm_address_region_subregions_upper_bound(
-    VmAddressRegion* vmar, vaddr_t addr,
-    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
-bool cpp_vm_address_region_subregions_is_range_available(const VmAddressRegion* vmar, vaddr_t base,
-                                                         size_t size);
-void cpp_vm_address_region_subregions_begin(
-    VmAddressRegion* vmar, ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
-bool cpp_vm_address_region_subregions_cursor_eq(const VmAddressRegionSubregionsCursor* cursor,
-                                                const VmAddressRegionSubregionsCursor* other);
-void cpp_vm_address_region_subregions_cursor_prev(VmAddressRegionSubregionsCursor* cursor);
+VmAddressRegionSubregions* cpp_vm_address_region_subregions(VmAddressRegion* vmar);
 VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges(VmMapping* mapping);
 const VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges_const(
     const VmMapping* mapping);
@@ -666,38 +289,7 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   ~VmAddressRegion();
   friend void ::cpp_vm_address_region_destruct(VmAddressRegion*);
   friend void* ::cpp_vm_address_region_state(VmAddressRegion*);
-  friend VmAddressRegionOrMapping* ::cpp_vm_address_region_subregions_find_region(
-      const VmAddressRegion*, vaddr_t);
-  friend void ::cpp_vm_address_region_subregions_include_or_higher(
-      VmAddressRegion*, vaddr_t, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
-  friend zx_status_t(::cpp_vm_address_region_subregions_insert_region)(VmAddressRegion*,
-                                                                       VmAddressRegionOrMapping*);
-  friend void ::cpp_vm_address_region_subregions_remove_region(VmAddressRegion*,
-                                                               VmAddressRegionOrMapping*);
-  friend void ::cpp_vm_address_region_subregions_replace_region(VmAddressRegion*,
-                                                                VmAddressRegionOrMapping*,
-                                                                VmAddressRegionOrMapping*);
-  friend void ::cpp_vm_address_region_subregions_left_of(
-      VmAddressRegion*, VmAddressRegionOrMapping*,
-      ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
-  friend void ::cpp_vm_address_region_subregions_right_of(
-      VmAddressRegion*, VmAddressRegionOrMapping*,
-      ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
-  friend size_t(::cpp_vm_address_region_subregions_size_slow)(const VmAddressRegion*);
-  friend bool ::cpp_vm_address_region_subregions_is_empty(const VmAddressRegion*);
-  friend VmAddressRegionOrMapping* ::cpp_vm_address_region_subregions_front(VmAddressRegion*);
-  friend void ::cpp_vm_address_region_subregions_for_each(
-      const VmAddressRegion*, void (*)(VmAddressRegionOrMapping*, void*), void*);
-  friend bool ::cpp_vm_address_region_subregions_find_spot_at_index(const VmAddressRegion*, vaddr_t,
-                                                                    uint8_t, size_t, vaddr_t,
-                                                                    size_t, vaddr_t, vaddr_t*,
-                                                                    size_t*);
-  friend void ::cpp_vm_address_region_subregions_upper_bound(
-      VmAddressRegion*, vaddr_t, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
-  friend bool ::cpp_vm_address_region_subregions_is_range_available(const VmAddressRegion*, vaddr_t,
-                                                                    size_t);
-  friend void ::cpp_vm_address_region_subregions_begin(
-      VmAddressRegion*, ffi::Uninitialized<VmAddressRegionSubregionsCursor>*);
+  friend VmAddressRegionSubregions* ::cpp_vm_address_region_subregions(VmAddressRegion*);
 
  private:
   friend class fbl::Recyclable<VmAddressRegion>;
@@ -707,7 +299,8 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
 
   OpaqueStorage<kVmAddressRegionStateSize, kVmAddressRegionStateAlign> opaque_storage_;
 
-  RegionList<VmAddressRegionOrMapping> subregions_ TA_GUARDED(lock()) TA_GUARDED(region_lock());
+  // list of memory regions, indexed by base address.
+  VmAddressRegionSubregions subregions_ TA_GUARDED(lock()) TA_GUARDED(region_lock());
 };
 
 extern "C" {
