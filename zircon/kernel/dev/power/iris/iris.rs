@@ -352,9 +352,13 @@ fn allocate_and_populate_from_domain_opps(
         .min(domain.opps.len())
         .min(zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize);
 
-    let mut sorted_opps =
-        [zbi::CpuEnergyModelOpp { frequency_khz: 0, capacity: 0, power_uw: 0, voltage_mv: 0 };
-            zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize];
+    let mut sorted_opps = [zbi::CpuEnergyModelOpp {
+        frequency_khz: 0,
+        capacity: 0,
+        power_uw: 0,
+        voltage_mv: 0,
+        static_power_uw: 0,
+    }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize];
     let sorted_opps_slice = if num_opps > 0 {
         // Sort OPPs in ascending order of frequency (or capacity if frequencies are equal)
         // so that power levels are strictly increasing in processing rate, regardless of
@@ -694,6 +698,7 @@ mod tests {
                 capacity: 0,
                 power_uw: 0,
                 voltage_mv: 0,
+                static_power_uw: 0,
             }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
         }; 4];
         // SAFETY: Pointer and length are valid for call duration.
@@ -716,6 +721,7 @@ mod tests {
                 capacity: 0,
                 power_uw: 0,
                 voltage_mv: 0,
+                static_power_uw: 0,
             }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
         };
         asc_domain.opps[0] = zbi::CpuEnergyModelOpp {
@@ -723,18 +729,21 @@ mod tests {
             capacity: 50,
             power_uw: 100,
             voltage_mv: 700,
+            static_power_uw: 0,
         };
         asc_domain.opps[1] = zbi::CpuEnergyModelOpp {
             frequency_khz: 1_000_000,
             capacity: 100,
             power_uw: 200,
             voltage_mv: 800,
+            static_power_uw: 0,
         };
         asc_domain.opps[2] = zbi::CpuEnergyModelOpp {
             frequency_khz: 2_000_000,
             capacity: 150,
             power_uw: 300,
             voltage_mv: 900,
+            static_power_uw: 0,
         };
 
         // Descending OPPs (2000MHz, 1000MHz, 500MHz).
@@ -748,6 +757,7 @@ mod tests {
                 capacity: 0,
                 power_uw: 0,
                 voltage_mv: 0,
+                static_power_uw: 0,
             }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
         };
         desc_domain.opps[0] = zbi::CpuEnergyModelOpp {
@@ -755,18 +765,21 @@ mod tests {
             capacity: 150,
             power_uw: 300,
             voltage_mv: 900,
+            static_power_uw: 0,
         };
         desc_domain.opps[1] = zbi::CpuEnergyModelOpp {
             frequency_khz: 1_000_000,
             capacity: 100,
             power_uw: 200,
             voltage_mv: 800,
+            static_power_uw: 0,
         };
         desc_domain.opps[2] = zbi::CpuEnergyModelOpp {
             frequency_khz: 500_000,
             capacity: 50,
             power_uw: 100,
             voltage_mv: 700,
+            static_power_uw: 0,
         };
 
         let asc_levels = super::allocate_and_populate_from_domain_opps(0, &asc_domain).unwrap();
@@ -812,6 +825,7 @@ mod tests {
                 capacity: 0,
                 power_uw: 0,
                 voltage_mv: 0,
+                static_power_uw: 0,
             }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
         };
         for (i, opp) in domain.opps.iter_mut().enumerate().take(24) {
@@ -820,6 +834,7 @@ mod tests {
                 capacity: ((i + 1) * 100) as u32,
                 power_uw: ((i + 1) * 50) as u32,
                 voltage_mv: 800,
+                static_power_uw: 0,
             };
         }
 
