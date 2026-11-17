@@ -45,8 +45,6 @@
 #include <ktl/declval.h>
 #include <ktl/type_traits.h>
 
-extern "C" struct x86_percpu* rust_x86_get_percpu_for_test(cpu_num_t cpu_num);
-
 struct Thread;
 struct percpu;
 
@@ -133,15 +131,9 @@ static_assert(__offsetof(x86_percpu, blocking_disallowed) == 0x2C);
 
 static_assert(sizeof(ktl::declval<x86_percpu>().interrupt_stacks.nmi) == INTERRUPT_STACK_SIZE);
 
-extern "C" x86_percpu bp_percpu;
-
 extern "C" {
 // Setup the high-level percpu struct pointer for |cpu_num|.
 void arch_setup_percpu(cpu_num_t cpu_num, percpu* percpu);
-}
-
-inline x86_percpu* x86_get_percpu_for_test(cpu_num_t cpu_num) {
-  return rust_x86_get_percpu_for_test(cpu_num);
 }
 
 template <typename T, size_t Offset>

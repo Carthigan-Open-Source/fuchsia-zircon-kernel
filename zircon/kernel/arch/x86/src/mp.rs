@@ -247,12 +247,14 @@ static FAKE_SUPPORTED_IDLE_STATES: x86_idle_states_t = x86_idle_states_t {
 // SAFETY: `FAKE_SUPPORTED_IDLE_STATES` contains valid NUL-terminated `'static` C strings.
 static FAKE_IDLE_STATES: X86IdleStates = unsafe { X86IdleStates::new(&FAKE_SUPPORTED_IDLE_STATES) };
 
+/// Thread-safe static wrapper around [`X86Percpu`] for the bootstrap processor.
 #[repr(transparent)]
-pub struct SyncPercpu(UnsafeCell<X86Percpu>);
+pub(super) struct SyncPercpu(UnsafeCell<X86Percpu>);
 
 impl SyncPercpu {
+    /// Returns a raw mutable pointer to the inner [`X86Percpu`].
     #[inline(always)]
-    pub const fn get(&self) -> *mut X86Percpu {
+    pub(super) const fn get(&self) -> *mut X86Percpu {
         self.0.get()
     }
 }
@@ -263,11 +265,8 @@ impl SyncPercpu {
 unsafe impl Sync for SyncPercpu {}
 
 /// Pre-initialize the per cpu structure for the boot cpu. Referenced by early boot code prior to
-/// being able to initialize via code (`bp_percpu`).
-// SAFETY: Safe to export this symbol to C++ because `bp_percpu` is a valid symbol and `SyncPercpu`
-// has standard layout compatible with `x86_percpu`.
-#[unsafe(export_name = "bp_percpu")]
-pub static BP_PERCPU: SyncPercpu = SyncPercpu(UnsafeCell::new(X86Percpu {
+/// being able to initialize via code.
+pub(super) static BP_PERCPU: SyncPercpu = SyncPercpu(UnsafeCell::new(X86Percpu {
     // This `direct` pointer will be used to derive `%gs.base` in early initialization by calling
     // `bp_percpu_ptr().expose_provenance()`, retaining the provenance of the `BP_PERCPU` object.
     direct: (&raw const BP_PERCPU).cast_mut().cast::<X86Percpu>(),
@@ -297,9 +296,9 @@ pub static BP_PERCPU: SyncPercpu = SyncPercpu(UnsafeCell::new(X86Percpu {
     },
 }));
 
-/// Returns a raw pointer to the bootstrap processor's `X86Percpu` (`&bp_percpu`).
+/// Returns a raw pointer to the bootstrap processor's [`X86Percpu`].
 #[inline(always)]
-pub fn bp_percpu_ptr() -> *mut X86Percpu {
+fn bp_percpu_ptr() -> *mut X86Percpu {
     BP_PERCPU.get()
 }
 
@@ -353,19 +352,6 @@ pub unsafe fn percpu_for(cpu_num: cpu_num_t) -> *mut X86Percpu {
     } else {
         let (ap_ptr, _ap_len) = ap_percpus_raw();
         ap_ptr.wrapping_add((cpu_num - 1) as usize)
-    }
-}
-
-/// Returns a pointer to `cpu_id`'s `X86Percpu` for testing, or null if out of range
-/// (`x86_get_percpu_for_test`).
-pub fn get_percpu_for_test(cpu_id: cpu_num_t) -> *mut X86Percpu {
-    let (ap_ptr, ap_len) = ap_percpus_raw();
-    if cpu_id == 0 {
-        bp_percpu_ptr()
-    } else if (cpu_id as usize) > ap_len {
-        ptr::null_mut()
-    } else {
-        ap_ptr.wrapping_add((cpu_id - 1) as usize)
     }
 }
 

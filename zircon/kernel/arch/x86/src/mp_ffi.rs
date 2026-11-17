@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use zx_status::Status;
 use zx_types::zx_status_t;
 
-use super::mp::{self, CpuidIo, X86Percpu};
+use super::mp::{self, CpuidIo};
 use crate::kernel::mp::{MpIpi, MpIpiTarget};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 
@@ -35,14 +35,6 @@ unsafe extern "C" {
     /// The caller must ensure that CPL is 0 and interrupts are disabled on entry.
     pub fn x86_enable_ints_and_hlt();
 }
-// TODO(https://fxbug.dev/540178114): Remove once all callers are in Rust.
-/// Returns a pointer to `cpu_num`'s [`X86Percpu`] for testing, or null if out of range
-/// (`x86_get_percpu_for_test`).
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_x86_get_percpu_for_test(cpu_num: cpu_num_t) -> *mut X86Percpu {
-    mp::get_percpu_for_test(cpu_num)
-}
 
 /// Reschedules tasks on the CPUs specified by `mask` (`arch_mp_reschedule`).
 // SAFETY: The symbol name is unique and matches the C FFI declaration.
@@ -50,8 +42,6 @@ pub extern "C" fn rust_x86_get_percpu_for_test(cpu_num: cpu_num_t) -> *mut X86Pe
 pub extern "C" fn arch_mp_reschedule(mask: cpu_mask_t) {
     mp::mp_reschedule(mask);
 }
-
-// TODO(https://fxbug.dev/540178114): Remove once all callers are in Rust.
 
 /// Sends an inter-processor interrupt `ipi` to `target` CPUs (`arch_mp_send_ipi`).
 // SAFETY: The symbol name is unique and matches the C FFI declaration.
@@ -72,7 +62,7 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> zx_status_t {
     Status::result_into_raw(unsafe { mp::mp_cpu_hotplug(cpu_id) })
 }
 
-/// Associates the high-level `percpu` pointer with `cpu_num`'s [`X86Percpu`]
+/// Associates the high-level `percpu` pointer with `cpu_num`'s [`mp::X86Percpu`]
 /// (`arch_setup_percpu`).
 ///
 /// # Safety

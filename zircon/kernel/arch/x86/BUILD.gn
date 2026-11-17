@@ -483,6 +483,7 @@ kernel_rust_mod("arch-x86-rs") {
     "src/msr_bench.rs",
     "src/mwait_monitor.rs",
     "src/platform_access.rs",
+    "src/platform_tests.rs",
     "src/pv.rs",
     "src/registers.rs",
     "src/registers_ffi.rs",
@@ -537,18 +538,11 @@ kernel_rust_mod("arch-x86-rs") {
 
 source_set("tests") {
   testonly = true
-  sources = [
-    "mmu_tests.cc",
-    "platform_tests.cc",
-  ]
+  sources = [ "mmu_tests.cc" ]
   deps = [
     ":headers",
-    "//zircon/kernel/lib/arch/testing",
-    "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/topology:headers",
     "//zircon/kernel/lib/unittest",
-    "//zircon/kernel/platform/pc:headers",
   ]
 }
 

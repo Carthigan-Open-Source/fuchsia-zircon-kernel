@@ -17,7 +17,6 @@
 #include <arch/x86/feature.h>
 #include <arch/x86/hypervisor/invalidate.h>
 #include <arch/x86/idt.h>
-#include <arch/x86/platform_access.h>
 #include <arch/x86/pv.h>
 #include <hwreg/x86msr.h>
 #include <hypervisor/cpu.h>

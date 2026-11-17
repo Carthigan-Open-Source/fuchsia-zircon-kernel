@@ -85,7 +85,8 @@ pub struct Tss64 {
     rsvd4: u32,
     rsvd5: u16,
     iomap_base: u16,
-    tss_bitmap: [u8; IO_BITMAP_BYTES + 1],
+    /// Per-CPU I/O permission bitmap plus trailing `0xff` guard byte.
+    pub(super) tss_bitmap: [u8; IO_BITMAP_BYTES + 1],
 }
 
 impl Tss64 {
@@ -128,12 +129,14 @@ struct TaskDesc {
 zr::static_assert!(size_of::<TaskDesc>() == 16);
 zr::static_assert!(core::mem::align_of::<TaskDesc>() == 1);
 
-/// Packed GDTR descriptor structure for the `lgdt` instruction.
+/// Packed GDTR descriptor structure for the `lgdt` and `sgdt` instructions.
 #[repr(C, packed)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Gdtr {
-    limit: u16,
-    address: usize,
+pub(super) struct Gdtr {
+    /// Byte limit (`size - 1`) of the GDT.
+    pub(super) limit: u16,
+    /// Virtual base address of the GDT.
+    pub(super) address: usize,
 }
 
 zr::static_assert!(size_of::<Gdtr>() == 10);
