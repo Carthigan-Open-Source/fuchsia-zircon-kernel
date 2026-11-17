@@ -121,3 +121,42 @@ pub unsafe extern "C" fn rust_page_fault_timer_destroy(timer: *mut PageFaultTime
         core::ptr::drop_in_place(timer);
     }
 }
+
+/// Task runtime timers unit tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "task_runtime_timers")]
+mod tests {
+    use core::mem::ManuallyDrop;
+
+    use unittest::expect_true;
+
+    use super::{
+        ContentionTimer, PageFaultTimer, rust_contention_timer_destroy,
+        rust_page_fault_timer_destroy,
+    };
+    use crate::kernel::thread::{ThreadPtr, current_get};
+    use crate::platform_rs::timer::timer_current_mono_ticks;
+
+    /// Verifies that runtime timers safely handle kernel-only threads without a `ThreadDispatcher`.
+    #[test]
+    fn kernel_thread_timers_test() {
+        // SAFETY: `current_get()` returns the non-null current kernel thread, which remains alive
+        // for the duration of this test.
+        let current = unsafe { &*current_get() };
+        // SAFETY: `current` is the current thread.
+        expect_true!(unsafe { ThreadPtr::from(current).user_thread_raw() }.is_null());
+
+        let start = timer_current_mono_ticks();
+        // SAFETY: `current` is the current thread and the timers are dropped on it.
+        unsafe {
+            let _contention = ContentionTimer::new(current, start);
+            let _page_fault = PageFaultTimer::new(current, start);
+
+            let mut contention_ffi = ManuallyDrop::new(ContentionTimer::new(current, start));
+            rust_contention_timer_destroy(&raw mut *contention_ffi);
+
+            let mut page_fault_ffi = ManuallyDrop::new(PageFaultTimer::new(current, start));
+            rust_page_fault_timer_destroy(&raw mut *page_fault_ffi);
+        }
+    }
+}

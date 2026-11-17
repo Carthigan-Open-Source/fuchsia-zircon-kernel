@@ -36,9 +36,11 @@
 #include <zircon/threads.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <thread>
+#include <vector>
 
 #include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
@@ -499,6 +501,85 @@ TEST(Threads, GetInfoRuntimeAfterRescheduleContinue) {
 
   ASSERT_OK(zx_futex_get_owner(&futex_word, &owner_koid));
   EXPECT_EQ(owner_koid, ZX_KOID_INVALID);
+}
+
+TEST(Threads, GetInfoRuntimePageFaultAndLockContention) {
+  zx_info_task_runtime_t before{};
+  zx_info_task_runtime_t proc_before{};
+  ASSERT_OK(zx::thread::self()->get_info(ZX_INFO_TASK_RUNTIME, &before, sizeof(before), nullptr,
+                                         nullptr));
+  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_TASK_RUNTIME, &proc_before, sizeof(proc_before),
+                                          nullptr, nullptr));
+
+  const size_t page_size = zx_system_get_page_size();
+  zx::vmo fault_vmo;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &fault_vmo));
+  zx_vaddr_t addr = 0;
+  ASSERT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, fault_vmo, 0,
+                                       page_size, &addr));
+  auto unmap = fit::defer([addr, page_size] { zx::vmar::root_self()->unmap(addr, page_size); });
+
+  // Fault in the unmapped page to exercise `vmm_page_fault_handler` and `PageFaultTimer`.
+  *reinterpret_cast<volatile uint8_t*>(addr) = 1u;
+
+  zx_info_task_runtime_t after{};
+  zx_info_task_runtime_t proc_after{};
+  ASSERT_OK(
+      zx::thread::self()->get_info(ZX_INFO_TASK_RUNTIME, &after, sizeof(after), nullptr, nullptr));
+  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_TASK_RUNTIME, &proc_after, sizeof(proc_after),
+                                          nullptr, nullptr));
+
+  EXPECT_GT(after.page_fault_time, before.page_fault_time);
+  EXPECT_GT(proc_after.page_fault_time, proc_before.page_fault_time);
+
+  // Exercise `ContentionTimer` by contending on a shared VMO's hierarchy lock across multiple
+  // threads. `VmObjectPaged::ReadWriteInternal` holds the VMO's `CriticalMutex` across 16-page
+  // batches until `guard.lock()->IsContested()` (`STATE_FLAG_CONTESTED`) becomes true, ensuring
+  // contending threads exit the adaptive spin phase, construct `ContentionTimer`, and block in the
+  // `OwnedWaitQueue` before the holder yields the lock at the next 16-page boundary.
+  if (zx_system_get_num_cpus() >= 2) {
+    const size_t vmo_size = 512 * page_size;
+    zx::vmo shared_vmo;
+    ASSERT_OK(zx::vmo::create(vmo_size, 0, &shared_vmo));
+    ASSERT_OK(shared_vmo.op_range(ZX_VMO_OP_COMMIT, 0, vmo_size, nullptr, 0));
+    std::vector<uint8_t> buf(vmo_size, 1u);
+
+    ASSERT_OK(zx::process::self()->get_info(ZX_INFO_TASK_RUNTIME, &proc_before, sizeof(proc_before),
+                                            nullptr, nullptr));
+
+    const size_t num_workers = std::clamp<size_t>(zx_system_get_num_cpus(), 4, 8);
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    workers.reserve(num_workers);
+    for (size_t i = 0; i < num_workers; ++i) {
+      workers.emplace_back([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+          shared_vmo.write(buf.data(), 0, vmo_size);
+        }
+      });
+    }
+    auto stop_workers = fit::defer([&] {
+      stop.store(true, std::memory_order_relaxed);
+      for (std::thread& worker : workers) {
+        if (worker.joinable()) {
+          worker.join();
+        }
+      }
+    });
+
+    const zx::time deadline = zx::deadline_after(zx::sec(5));
+    while (zx::clock::get_monotonic() < deadline) {
+      ASSERT_OK(shared_vmo.write(buf.data(), 0, vmo_size));
+      ASSERT_OK(zx::process::self()->get_info(ZX_INFO_TASK_RUNTIME, &proc_after, sizeof(proc_after),
+                                              nullptr, nullptr));
+      if (proc_after.lock_contention_time > proc_before.lock_contention_time) {
+        break;
+      }
+    }
+
+    stop_workers.call();
+    EXPECT_GT(proc_after.lock_contention_time, proc_before.lock_contention_time);
+  }
 }
 
 TEST(Threads, GetAffinity) {
