@@ -223,6 +223,12 @@ class ElfImage {
   void InitSelf(ktl::string_view name, elfldltl::DirectMemory& memory, uintptr_t load_bias,
                 const Elf::Phdr& load_segment, ktl::span<const ktl::byte> build_id_note);
 
+  // Removes [start, end) from the image's description of itself: those
+  // addresses are no longer considered part of the image.  This is only
+  // bookkeeping; the memory itself is untouched.  The range must be a trailing
+  // subrange of the image's final (data + bss) segment, within its bss.
+  void Prune(uint64_t start, uint64_t end);
+
   // This uses the symbolizer_markup::Writer API to emit the contextual
   // elements describing this ELF module.  The ID number should be unique among
   // modules in the same address space, i.e. since the last Reset() in the same

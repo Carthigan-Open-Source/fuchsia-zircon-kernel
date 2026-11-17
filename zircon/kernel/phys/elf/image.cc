@@ -37,6 +37,26 @@ auto PanicDiagnostics(ktl::string_view name) {
       elfldltl::DiagnosticsPanicFlags()};
 }
 
+void PruneSegment(ElfImage::LoadInfo::ZeroFillSegment& segment, ElfImage::size_type memsz) {
+  segment = ElfImage::LoadInfo::ZeroFillSegment{segment.vaddr(), memsz};
+}
+
+void PruneSegment(ElfImage::LoadInfo::DataWithZeroFillSegment& segment, ElfImage::size_type memsz) {
+  ZX_DEBUG_ASSERT(memsz >= segment.filesz());
+  segment = ElfImage::LoadInfo::DataWithZeroFillSegment{
+      segment.offset(),
+      segment.vaddr(),
+      memsz,
+      segment.filesz(),
+  };
+}
+
+void PruneSegment(auto& segment, ElfImage::size_type memsz) {
+  // The final segment being pruned should only ever be either
+  // DataWithZeroFillSegment or pure ZeroFillSegment.
+  ZX_PANIC("impossible segment type for ElfImage::Prune!");
+}
+
 }  // namespace
 
 fit::result<ElfImage::Error> ElfImage::Init(ElfImage::BootfsDir dir, ktl::string_view name,
@@ -278,6 +298,27 @@ void ElfImage::InitSelf(ktl::string_view name, elfldltl::DirectMemory& memory, u
   build_id_ = *notes.begin();
 
   name_ = name;
+}
+
+void ElfImage::Prune(uint64_t start, uint64_t end) {
+  // Modify the ZeroFillSegment or DataWithZeroFillSegment to prune the range.
+  auto adjust_memsz = [start, end, this](auto& segment) {
+    [[maybe_unused]] auto abs = segment.vaddr() + load_bias();
+    ZX_DEBUG_ASSERT(start >= abs);
+    ZX_DEBUG_ASSERT(end >= start);
+    ZX_DEBUG_ASSERT(end - abs <= segment.memsz());
+    auto rel_end = static_cast<size_type>(start - load_bias());
+    size_type new_memsz = rel_end - segment.vaddr();
+    ZX_DEBUG_ASSERT(new_memsz >= segment.filesz());
+    PruneSegment(segment, new_memsz);
+  };
+
+  // Adjusting the last segment in LoadInfo is actually done by removing the
+  // existing segment and then adding back its replacement.
+  auto segment = load_info_.RemoveLastSegment();
+  ktl::visit(adjust_memsz, segment);
+  auto diag = PanicDiagnostics(name_);
+  load_info_.AddSegment(diag, segment);
 }
 
 void ElfImage::PrintPatch(const code_patching::Directive& patch,

@@ -31,8 +31,7 @@ const ElfImage& Self();
 // addresses are no longer considered part of the program.  This is only
 // bookkeeping; the memory itself is untouched.  The range must be a trailing
 // subrange of the self image's final (data + bss) segment, within its bss.
-// Previously emitted symbolizer context for the self image is stale after
-// this, so the caller should re-emit it (see Symbolize::ContextAlways).
+// Symbolizer context for the self image is re-emitted after updating it.
 void PruneFromSelf(uint64_t start, uint64_t end);
 
 #endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_SELF_H_
