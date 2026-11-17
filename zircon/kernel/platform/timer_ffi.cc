@@ -5,9 +5,22 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/affine/ratio.h>
+#include <stddef.h>
 
 #include <kernel/ffi.h>
 #include <platform/timer.h>
+
+static_assert(sizeof(affine::Ratio) == 8 && alignof(affine::Ratio) == 4);
+static_assert(sizeof(InstantMonoAndBootTime) == 16 && alignof(InstantMonoAndBootTime) == 8);
+static_assert(offsetof(InstantMonoAndBootTime, mono_time) == 0);
+static_assert(offsetof(InstantMonoAndBootTime, boot_time) == 8);
+static_assert(sizeof(InstantMonoTimeAndBootTicks) == 16 &&
+              alignof(InstantMonoTimeAndBootTicks) == 8);
+static_assert(offsetof(InstantMonoTimeAndBootTicks, mono_time) == 0);
+static_assert(offsetof(InstantMonoTimeAndBootTicks, boot_ticks) == 8);
+static_assert(sizeof(CurrentTicksObservation) == 16 && alignof(CurrentTicksObservation) == 8);
+static_assert(offsetof(CurrentTicksObservation, mono_now) == 0);
+static_assert(offsetof(CurrentTicksObservation, boot_now) == 8);
 
 extern "C" {
 
@@ -29,21 +42,6 @@ FFI_ALWAYS_INLINE zx_instant_boot_ticks_t cpp_timer_current_boot_ticks() {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_instant_mono_t cpp_current_mono_time() { return current_mono_time(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_instant_boot_t cpp_current_boot_time() { return current_boot_time(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_ticks_t cpp_ticks_per_second() { return ticks_per_second(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE CppRatio cpp_timer_get_ticks_to_time_ratio() {
-  const affine::Ratio& r = timer_get_ticks_to_time_ratio();
-  return {.numerator = r.numerator(), .denominator = r.denominator()};
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_ticks_t cpp_timer_get_mono_ticks_offset() {
   return timer_get_mono_ticks_offset();
 }
@@ -56,13 +54,6 @@ FFI_ALWAYS_INLINE zx_ticks_t cpp_timer_get_boot_ticks_offset() {
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE CurrentTicksObservation cpp_timer_current_mono_and_boot_ticks() {
   return timer_current_mono_and_boot_ticks();
-}
-
-static_assert(sizeof(CurrentTicksObservation) == 16 && alignof(CurrentTicksObservation) == 8);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_timer_set_ticks_to_time_ratio(CppRatio ticks_to_time) {
-  timer_set_ticks_to_time_ratio({ticks_to_time.numerator, ticks_to_time.denominator});
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

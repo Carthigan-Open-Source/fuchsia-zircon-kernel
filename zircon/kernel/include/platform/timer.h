@@ -123,21 +123,11 @@ zx_status_t platform_resume_timer_curr_cpu();
 // which allow directly observing the tick counter or not.
 bool platform_usermode_can_access_tick_registers();
 
-// Current monotonic time in nanoseconds.
-zx_instant_mono_t current_mono_time();
-
-// Current boot time in nanoseconds.
-zx_instant_boot_t current_boot_time();
-
 // Monotonic and boot time representing the same instant in both timelines.
 struct InstantMonoAndBootTime {
   zx_instant_mono_t mono_time;
   zx_instant_boot_t boot_time;
 };
-
-// Current monotonic and boot time in nanoseconds, derived from a coherent
-// observation of the offsets and raw ticks.
-InstantMonoAndBootTime current_mono_and_boot_time();
 
 // Monotonic time and boot ticks representing same instant in both timelines.
 // This is primarily useful for lining up samples of monotonic time with
@@ -148,23 +138,53 @@ struct InstantMonoTimeAndBootTicks {
   zx_instant_boot_ticks_t boot_ticks;
 };
 
-// Current monotonic time in nanoseconds and boot ticks, derived from a coherent
-// observation of the offsets and raw ticks.
-InstantMonoTimeAndBootTicks current_mono_time_and_boot_ticks();
-
-// High-precision timer ticks per second.
-zx_ticks_t ticks_per_second();
-
 namespace affine {
 class Ratio;  // Fwd decl.
 }  // namespace affine
+
+// TODO(https://fxbug.dev/540178114): Remove these FFI declarations and C++ wrappers once remaining
+// C++ callers are ported to Rust.
+extern "C" {
+zx_instant_mono_t rust_current_mono_time();
+zx_instant_boot_t rust_current_boot_time();
+InstantMonoAndBootTime rust_current_mono_and_boot_time();
+InstantMonoTimeAndBootTicks rust_current_mono_time_and_boot_ticks();
+zx_ticks_t rust_ticks_per_second();
+void rust_timer_set_ticks_to_time_ratio(const affine::Ratio& ticks_to_time);
+const affine::Ratio* rust_timer_get_ticks_to_time_ratio();
+}  // extern "C"
+
+// Current monotonic time in nanoseconds.
+inline zx_instant_mono_t current_mono_time() { return rust_current_mono_time(); }
+
+// Current boot time in nanoseconds.
+inline zx_instant_boot_t current_boot_time() { return rust_current_boot_time(); }
+
+// Current monotonic and boot time in nanoseconds, derived from a coherent
+// observation of the offsets and raw ticks.
+inline InstantMonoAndBootTime current_mono_and_boot_time() {
+  return rust_current_mono_and_boot_time();
+}
+
+// Current monotonic time in nanoseconds and boot ticks, derived from a coherent
+// observation of the offsets and raw ticks.
+inline InstantMonoTimeAndBootTicks current_mono_time_and_boot_ticks() {
+  return rust_current_mono_time_and_boot_ticks();
+}
+
+// High-precision timer ticks per second.
+inline zx_ticks_t ticks_per_second() { return rust_ticks_per_second(); }
 
 // Setter/getter pair for the ratio which defines the relationship between the
 // system's tick counter, and the current_time/clock_monotonic clock.  This gets
 // set once by architecture specific platform code, after an appropriate ticks
 // source has been selected and characterized.
-void timer_set_ticks_to_time_ratio(const affine::Ratio& ticks_to_time);
-const affine::Ratio& timer_get_ticks_to_time_ratio();
+inline void timer_set_ticks_to_time_ratio(const affine::Ratio& ticks_to_time) {
+  rust_timer_set_ticks_to_time_ratio(ticks_to_time);
+}
+inline const affine::Ratio& timer_get_ticks_to_time_ratio() {
+  return *rust_timer_get_ticks_to_time_ratio();
+}
 
 // A special version of `current_ticks` which is explicitly synchronized with
 // memory loads/stores in an architecture/timer specific way.  For example, when
@@ -359,21 +379,12 @@ inline bool timer_is_monotonic_paused() {
 
 extern "C" {
 
-struct CppRatio {
-  uint32_t numerator;
-  uint32_t denominator;
-};
 zx_instant_mono_ticks_t cpp_timer_current_mono_ticks();
 zx_instant_mono_ticks_t cpp_timer_current_mono_ticks_synchronized_after_and_before_stores();
 zx_instant_boot_ticks_t cpp_timer_current_boot_ticks();
 zx_ticks_t cpp_timer_get_mono_ticks_offset();
 zx_ticks_t cpp_timer_get_boot_ticks_offset();
-zx_instant_mono_t cpp_current_mono_time();
-zx_instant_boot_t cpp_current_boot_time();
-zx_ticks_t cpp_ticks_per_second();
-CppRatio cpp_timer_get_ticks_to_time_ratio();
 CurrentTicksObservation cpp_timer_current_mono_and_boot_ticks();
-void cpp_timer_set_ticks_to_time_ratio(CppRatio ticks_to_time);
 void cpp_timer_set_initial_ticks(uint64_t ticks);
 // Returns false if the monotonic clock is paused. Otherwise, stores the result of
 // |timer_convert_mono_to_raw_ticks| in |out_raw_ticks| and returns true.
