@@ -8,6 +8,7 @@
 
 use super::crashlog::CrashlogRegs;
 use super::descriptor::selector_pl;
+pub use super::exceptions_ffi::x86_call_external_interrupt_handler;
 use super::interrupts::{
     X86_INT_ALIGNMENT_CHECK, X86_INT_APIC_ERROR, X86_INT_APIC_SPURIOUS, X86_INT_APIC_TIMER,
     X86_INT_BOUND_RANGE, X86_INT_BREAKPOINT, X86_INT_DEBUG, X86_INT_DEVICE_NA, X86_INT_DIVIDE_0,

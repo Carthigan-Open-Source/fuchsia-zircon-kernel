@@ -17,7 +17,7 @@
 
 // These constants and VMCS fields must match those in arch/x86/hypervisor/vmcs.rs.
 //
-// TODO(https://fxbug.dev/576430432): Remove these once vcpu.cc and vmexit.cc are ported to Rust.
+// TODO(https://fxbug.dev/576430432): Remove these once vcpu.cc is ported to Rust.
 
 // clang-format off
 
@@ -222,8 +222,8 @@ class AutoVmcs;
 
 // Implemented in Rust in arch/x86/hypervisor/vmcs.rs; exported from vmcs_ffi.rs.
 //
-// TODO(https://fxbug.dev/576430432): Remove these, and the wrappers below, once vcpu.cc and
-// vmexit.cc are ported to Rust.
+// TODO(https://fxbug.dev/576430432): Remove these, and the wrappers below, once vcpu.cc is ported
+// to Rust.
 //
 // The Rust `rust_auto_vmcs_init`, `rust_auto_vmcs_destroy`, `rust_auto_vmcs_write*`,
 // `rust_auto_vmcs_set_control`, `rust_vmptrld`, `rust_vmclear` and `rust_vmwrite` are unsafe, so
@@ -232,12 +232,9 @@ class AutoVmcs;
 extern "C" {
 void rust_auto_vmcs_init(AutoVmcs* vmcs, paddr_t vmcs_address, bool clear);
 void rust_auto_vmcs_destroy(AutoVmcs* vmcs);
-void rust_auto_vmcs_invalidate(AutoVmcs* vmcs);
 void rust_auto_vmcs_interrupt_window_exiting(AutoVmcs* vmcs, bool enable);
 void rust_auto_vmcs_issue_interrupt(AutoVmcs* vmcs, uint32_t vector);
-uint16_t rust_auto_vmcs_read16(const AutoVmcs* vmcs, VmcsField16 field);
 uint32_t rust_auto_vmcs_read32(const AutoVmcs* vmcs, VmcsField32 field);
-uint64_t rust_auto_vmcs_read64(const AutoVmcs* vmcs, VmcsField64 field);
 uint64_t rust_auto_vmcs_read_xx(const AutoVmcs* vmcs, VmcsFieldXX field);
 void rust_auto_vmcs_write16(AutoVmcs* vmcs, VmcsField16 field, uint16_t val);
 void rust_auto_vmcs_write32(AutoVmcs* vmcs, VmcsField32 field, uint32_t val);
@@ -263,8 +260,7 @@ class AutoVmcs {
  public:
   // Constructing an AutoVmcs disables interrupts, disables preemption, and
   // marks the calling thread as not being allowed to block (in order to catch
-  // programming errors). `Invalidate()` restores the previous preemption and
-  // blocking states, and destroying restores all of those previous states.
+  // programming errors). Destroying restores those previous states.
   explicit AutoVmcs(paddr_t vmcs_address, bool clear = false) {
     rust_auto_vmcs_init(this, vmcs_address, clear);
   }
@@ -275,15 +271,12 @@ class AutoVmcs {
   AutoVmcs& operator=(const AutoVmcs&) = delete;
   AutoVmcs& operator=(AutoVmcs&&) = delete;
 
-  void Invalidate() { rust_auto_vmcs_invalidate(this); }
   void InterruptWindowExiting(bool enable) {
     rust_auto_vmcs_interrupt_window_exiting(this, enable);
   }
   void IssueInterrupt(uint32_t vector) { rust_auto_vmcs_issue_interrupt(this, vector); }
 
-  uint16_t Read(VmcsField16 field) const { return rust_auto_vmcs_read16(this, field); }
   uint32_t Read(VmcsField32 field) const { return rust_auto_vmcs_read32(this, field); }
-  uint64_t Read(VmcsField64 field) const { return rust_auto_vmcs_read64(this, field); }
   uint64_t Read(VmcsFieldXX field) const { return rust_auto_vmcs_read_xx(this, field); }
   void Write(VmcsField16 field, uint16_t val) { rust_auto_vmcs_write16(this, field, val); }
   void Write(VmcsField32 field, uint32_t val) { rust_auto_vmcs_write32(this, field, val); }

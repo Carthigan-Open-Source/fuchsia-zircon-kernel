@@ -6,6 +6,34 @@
 
 use super::{Iframe, SyscallRegs, exceptions};
 
+unsafe extern "C" {
+    /// Invokes the host external interrupt handler for `vector`
+    /// (`x86_call_external_interrupt_handler` in `exceptions.S`).
+    ///
+    /// Constructs a synthetic kernel-mode [`Iframe`] on the current stack with `vector` and
+    /// `err_code = 0`, saves general-purpose registers, and dispatches through `interrupt_common`
+    /// into [`x86_exception_handler`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `vector` is a valid external interrupt vector (`X86_INT_PLATFORM_BASE.0 as u64 <= vector`
+    ///   and `vector <= 255`; in particular never `X86_INT_NMI`, which assumes `%rsp` is on the
+    ///   NMI IST stack).
+    /// - CPL is 0, `RFLAGS.DF == 0`, `DR7.GD` is clear, hardware interrupts are disabled, and
+    ///   `!blocking_disallowed()`.
+    /// - `%gs.base` points to the calling CPU's `x86_percpu` with `PerCpu` initialized and
+    ///   `%gs:current_thread` pointing to a valid, constructed `Thread` whose `KernelStack`
+    ///   metadata is not concurrently modified.
+    /// - The local APIC (`apic_vm_init` / `apic_local_init`) is initialized on the calling CPU,
+    ///   and `TimerLock`, `IpiTaskLock`, and `INTERRUPT_MANAGER`'s spinlock are not held.
+    /// - Whenever preemption/rescheduling is enabled on exit, the current thread is in
+    ///   `THREAD_RUNNING` state in a context where rescheduling is permitted and no spinlocks,
+    ///   thread lock, dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction`
+    ///   are held.
+    pub fn x86_call_external_interrupt_handler(vector: u64);
+}
+
 /// Wrapper for assembly caller (`x86_syscall_process_pending_signals`).
 ///
 /// # Safety

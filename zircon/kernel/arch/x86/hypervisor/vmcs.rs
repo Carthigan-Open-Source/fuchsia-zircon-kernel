@@ -7,7 +7,7 @@
 //! VMCS fields and controls, and access to a loaded VMCS.
 //!
 //! TODO(https://fxbug.dev/576430432): Remove the C++ copies of these constants in `vcpu_priv.h`,
-//! which must match these, once vcpu.cc and vmexit.cc are ported to Rust.
+//! which must match these, once vcpu.cc is ported to Rust.
 
 use core::arch::asm;
 use core::mem::{align_of, size_of};

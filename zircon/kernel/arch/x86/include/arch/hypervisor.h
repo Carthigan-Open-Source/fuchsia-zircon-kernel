@@ -146,8 +146,8 @@ struct LocalApicState {
   hypervisor::InterruptTracker<X86_INT_COUNT> interrupt_tracker;
   // LVT timer configuration
   uint32_t lvt_timer = LVT_MASKED;  // Initial state is masked (Vol 3 Section 10.12.5.1).
-  uint32_t lvt_initial_count;
-  uint32_t lvt_divide_config;
+  uint32_t lvt_initial_count = 0;
+  uint32_t lvt_divide_config = 0;
 };
 
 // Stores the para-virtualized clock for a virtual CPU.
@@ -156,7 +156,7 @@ struct LocalApicState {
 // past.
 //
 // `system_time` points into the mapping owned by `guest_ptr`; both must only be
-// modified through the pv_clock_* functions in arch/x86/hypervisor/pv_priv.h.
+// modified through the pv_clock_* functions in arch/x86/hypervisor/pv.rs.
 struct pv_clock_system_time;
 struct PvClockState {
   bool is_stable = false;

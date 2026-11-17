@@ -17,11 +17,9 @@ use super::vmcs::{
     AutoVmcs, VmcsField16, VmcsField32, VmcsField64, VmcsFieldXX, cr0_is_invalid, vmclear, vmptrld,
     vmwrite,
 };
-use crate::hypervisor::state_invalidator::Invalidate;
 use crate::kernel::types::PAddr;
 
-// TODO(https://fxbug.dev/576430432): Remove these entry points once vcpu.cc and vmexit.cc are
-// ported to Rust.
+// TODO(https://fxbug.dev/576430432): Remove these entry points once vcpu.cc is ported to Rust.
 //
 // The safe entry points below that take `&AutoVmcs` or `&mut AutoVmcs` rely on the C++ facade in
 // `vcpu_priv.h` only passing a live `AutoVmcs` that was initialized by `rust_auto_vmcs_init`, and
@@ -61,13 +59,6 @@ unsafe extern "C" fn rust_auto_vmcs_destroy(vmcs: &mut MaybeUninit<AutoVmcs>) {
     unsafe { vmcs.assume_init_drop() };
 }
 
-/// FFI entry point for `AutoVmcs::Invalidate`.
-#[inline]
-#[unsafe(no_mangle)]
-extern "C" fn rust_auto_vmcs_invalidate(vmcs: &mut AutoVmcs) {
-    vmcs.invalidate()
-}
-
 /// FFI entry point for `AutoVmcs::InterruptWindowExiting`.
 #[unsafe(no_mangle)]
 extern "C" fn rust_auto_vmcs_interrupt_window_exiting(vmcs: &mut AutoVmcs, enable: bool) {
@@ -80,24 +71,10 @@ extern "C" fn rust_auto_vmcs_issue_interrupt(vmcs: &mut AutoVmcs, vector: u32) {
     vmcs.issue_interrupt(vector)
 }
 
-/// FFI entry point for `AutoVmcs::Read(VmcsField16)`.
-#[inline]
-#[unsafe(no_mangle)]
-extern "C" fn rust_auto_vmcs_read16(vmcs: &AutoVmcs, field: VmcsField16) -> u16 {
-    vmcs.read(field)
-}
-
 /// FFI entry point for `AutoVmcs::Read(VmcsField32)`.
 #[inline]
 #[unsafe(no_mangle)]
 extern "C" fn rust_auto_vmcs_read32(vmcs: &AutoVmcs, field: VmcsField32) -> u32 {
-    vmcs.read(field)
-}
-
-/// FFI entry point for `AutoVmcs::Read(VmcsField64)`.
-#[inline]
-#[unsafe(no_mangle)]
-extern "C" fn rust_auto_vmcs_read64(vmcs: &AutoVmcs, field: VmcsField64) -> u64 {
     vmcs.read(field)
 }
 

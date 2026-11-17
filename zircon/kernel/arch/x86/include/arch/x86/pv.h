@@ -9,15 +9,6 @@
 
 #include <zircon/types.h>
 
-static constexpr uint32_t kKvmSystemTimeMsrOld = 0x12;
-static constexpr uint32_t kKvmSystemTimeMsr = 0x4b564d01;
-
-static constexpr uint32_t kKvmBootTimeOld = 0x11;
-static constexpr uint32_t kKvmBootTime = 0x4b564d00;
-
-static constexpr uint32_t kKvmFeatureClockSourceOld = 1u << 0;
-static constexpr uint32_t kKvmFeatureClockSource = 1u << 3;
-
 extern "C" {
 
 // Initialize the para-virtualized clock.
