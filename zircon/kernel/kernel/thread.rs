@@ -3450,20 +3450,8 @@ impl Thread {
         unsafe { (*user_thread).load(Ordering::Relaxed) }
     }
 
-    /// Called by the scheduler to update runtime stats (`Thread::UpdateRuntimeStats`).
-    ///
-    /// # Safety
-    ///
-    /// Interrupts must be disabled on the current CPU (`ThreadDispatcher::update_runtime_stats`
-    /// asserts `ints_disabled()` and acquires its spinlock with `NO_IRQ_SAVE`).
-    #[inline]
-    pub unsafe fn update_runtime_stats(&self, new_state: ThreadStateKind) {
-        // SAFETY: `self` is a valid, live `Thread`, and the caller guarantees interrupts are
-        // disabled on the current CPU.
-        unsafe { Self::update_runtime_stats_ptr(core::ptr::from_ref(self), new_state) };
-    }
-
-    /// Like [`Self::update_runtime_stats`], for a raw pointer, without forming a `&Thread`.
+    /// Called by the scheduler to update runtime stats for a raw pointer, without forming a
+    /// `&Thread`.
     ///
     /// # Safety
     ///
