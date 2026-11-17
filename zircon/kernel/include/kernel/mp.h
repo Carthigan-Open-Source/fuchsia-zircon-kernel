@@ -32,9 +32,6 @@ enum class mp_ipi_target : uint8_t { MASK, ALL, ALL_BUT_LOCAL };
 
 void mp_init();
 
-// Trigger a reschedule on the calling CPU using an IPI.
-void mp_reschedule_self();
-
 // Trigger an interrupt on another cpu without a corresponding reschedule.
 // Used by the hypervisor to trigger a vmexit.
 void mp_interrupt(mp_ipi_target, cpu_mask_t mask);

@@ -1174,11 +1174,6 @@ pub extern "C" fn rust_mp_init() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_reschedule_self() {
-    reschedule_self();
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_interrupt(target: u8, mask: cpu_mask_t) {
     interrupt(MpIpiTarget::from_raw(target), mask);
 }
@@ -1332,13 +1327,14 @@ crate::console::static_command!(
 
 /// Kernel MP unit tests.
 #[cfg(ktest)]
-#[unittest::suite(name = "mp_rust")]
+#[unittest::suite(name = "mp")]
 mod tests {
     use crate::arch_rs::InterruptDisableGuard;
-    use crate::kernel::thread::preempt_is_enabled;
-    use crate::platform_rs::timer::InstantUnknown;
+    use crate::kernel::thread::{preempt_is_enabled, preempts_pending};
+    use crate::platform_rs::timer::{InstantUnknown, current_mono_time};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use unittest::{assert_false, assert_true, subtest};
+    use kprint::kprintln;
+    use unittest::{assert_eq, assert_false, assert_true, subtest};
 
     /// Verifies querying online CPU mask and per-CPU online status.
     #[test]
@@ -1386,18 +1382,14 @@ mod tests {
         unittest::expect_ok!(status);
     }
 
-    // Verify that reschedule_self() ensures a preemption is pending (almost) immediately after
-    // re-enabling interrupts.
     /// mp_reschedule_self
     #[test]
     fn mp_reschedule_self() {
+        // Verify that reschedule_self() ensures a preemption is pending (almost) immediately after
+        // re-enabling interrupts.
         loop {
             let _apd = AutoPreemptDisabler::new();
             let local_mask = cpu_num_to_mask(curr_cpu_num());
-            let preempts_pending = || {
-                // SAFETY: `thread::current_get()` returns a valid pointer to the running thread.
-                unsafe { &*thread::current_get() }.preemption_state().preempts_pending()
-            };
             {
                 let _irqd = InterruptDisableGuard::new();
 
@@ -1411,16 +1403,16 @@ mod tests {
                 reschedule_self();
                 // We've just IPI'd our CPU.  However, interrupts are disabled so that IPI won't
                 // have resulted in a pending preemption just yet.
-                unittest::assert_eq!(0, local_mask & preempts_pending());
+                assert_eq!(0, local_mask & preempts_pending());
             }
             // We've just now re-enabled interrupts.  Either the IPI should have fired or it should
             // fire soon.
-            let mut last = crate::platform_rs::timer::current_mono_time();
+            let mut last = current_mono_time();
             while (local_mask & preempts_pending()) == 0 {
                 libarch::r#yield();
-                let now = crate::platform_rs::timer::current_mono_time();
+                let now = current_mono_time();
                 if now > last + DurationMono::from_seconds(5) {
-                    kprint::kprintln!("still waiting for preemption...");
+                    kprintln!("still waiting for preemption...");
                     last = now;
                 }
             }
