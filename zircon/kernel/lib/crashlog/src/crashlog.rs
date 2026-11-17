@@ -471,7 +471,7 @@ mod console {
     use core::slice;
 
     use fbl::RefPtr;
-    use kprint::kprintln;
+    use kprint::{kprint, kprintln};
     use zx_status::Status;
 
     use super::{RECOVERED_CRASHLOG, RecoveredCrashlogLock};
@@ -492,31 +492,56 @@ mod console {
             return;
         };
 
-        // Allocate a temporary buffer to read the VMO's contents into. The extra byte keeps the
-        // buffer a real heap allocation (not a dangling pointer) even when the crashlog is empty,
-        // since `read` requires a kernel address.
+        // Stream the VMO in fixed-size heap chunks so large recovered crashlogs (such as a 1 MiB
+        // persistent debuglog) never exceed `cmpctmalloc::HEAP_MAX_ALLOC_SIZE`.
+        const CHUNK_SIZE: usize = 4096;
         let crashlog_size = crashlog.size() as usize;
-        let buffer_size = crashlog_size + 1;
-        let Ok(mut buffer) = kalloc::Box::<[u8]>::try_new_uninit_slice(buffer_size) else {
-            kprintln!("error: failed to allocate {:u} for crashlog", buffer_size);
+        if crashlog_size == 0 {
+            kprintln!("recovered crashlog follows...");
+            kprintln!("");
+            kprintln!("... end of recovered crashlog");
+            return;
+        }
+
+        let Ok(mut buffer) = kalloc::Box::<[u8]>::try_new_uninit_slice(CHUNK_SIZE) else {
+            kprintln!("error: failed to allocate {:u} for crashlog", CHUNK_SIZE);
             return;
         };
 
-        let data = match crashlog.read(0, &mut buffer[..crashlog_size]) {
-            Ok(data) => data,
-            Err(status) => {
-                kprintln!(
-                    "error: failed to read from recovered crashlog vmo: {:d}",
-                    status.into_raw()
-                );
-                return;
+        let mut offset = 0usize;
+        let mut printed_header = false;
+        while offset < crashlog_size {
+            let chunk_len = core::cmp::min(CHUNK_SIZE, crashlog_size - offset);
+            let data = match crashlog.read(offset as u64, &mut buffer[..chunk_len]) {
+                Ok(data) => data,
+                Err(status) => {
+                    if printed_header {
+                        kprintln!("");
+                    }
+                    kprintln!(
+                        "error: failed to read from recovered crashlog vmo: {:d}",
+                        status.into_raw()
+                    );
+                    return;
+                }
+            };
+            if !printed_header {
+                kprintln!("recovered crashlog follows...");
+                printed_header = true;
             }
-        };
-        // The contents end at the first NUL, if any.
-        let contents = CStr::from_bytes_until_nul(data).map_or(&data[..], CStr::to_bytes);
-
-        kprintln!("recovered crashlog follows...");
-        kprintln!("{:s}", contents);
+            // The contents end at the first NUL, if any.
+            match CStr::from_bytes_until_nul(data) {
+                Ok(cstr) => {
+                    kprint!("{:s}", cstr.to_bytes());
+                    break;
+                }
+                Err(_) => {
+                    kprint!("{:s}", &*data);
+                    offset += chunk_len;
+                }
+            }
+        }
+        kprintln!("");
         kprintln!("... end of recovered crashlog");
     }
 

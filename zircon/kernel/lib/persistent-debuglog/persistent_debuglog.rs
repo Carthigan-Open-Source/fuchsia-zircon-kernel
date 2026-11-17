@@ -8,11 +8,13 @@ use core::cell::UnsafeCell;
 #[cfg(console_enabled)]
 use core::ffi::c_int;
 use core::ffi::{c_char, c_void};
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ksync_kernel::IrqSavePolicy;
+use crate::vm::heap::HEAP_MAX_ALLOC_SIZE;
 #[cfg(console_enabled)]
 use kprint::kprint;
 use kprint::kprintln;
@@ -262,7 +264,7 @@ impl RecoveredPersistentLog {
     ///
     /// # Safety
     /// If `self.data` is `Some(ptr)` and `self.capacity > 0`, `ptr` must point to a writable
-    /// allocation of at least `self.capacity` bytes.
+    /// (possibly uninitialized) allocation of at least `self.capacity` bytes.
     unsafe fn recover_from(&mut self, payload: &[u8], rd_ptr: u32) {
         self.size = 0;
         let Some(destination_ptr) = self.data else {
@@ -286,9 +288,13 @@ impl RecoveredPersistentLog {
         let mut write_offset: usize = 0;
 
         // SAFETY: Caller guarantees `destination_ptr` points to at least `self.capacity`
-        // writable bytes.
-        let destination =
-            unsafe { core::slice::from_raw_parts_mut(destination_ptr.as_ptr(), capacity) };
+        // writable (possibly uninitialized) bytes.
+        let destination = unsafe {
+            core::slice::from_raw_parts_mut(
+                destination_ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                capacity,
+            )
+        };
 
         for _ in 0..bytes_to_process {
             let byte = payload[read_offset];
@@ -302,8 +308,9 @@ impl RecoveredPersistentLog {
                 continue;
             }
 
-            destination[write_offset] =
-                if byte.is_ascii_graphic() || byte == b' ' || byte == b'\n' { byte } else { b'?' };
+            destination[write_offset].write(
+                if byte.is_ascii_graphic() || byte == b' ' || byte == b'\n' { byte } else { b'?' },
+            );
             write_offset += 1;
         }
         self.size = write_offset as u32;
@@ -511,8 +518,8 @@ impl PersistentDebugLog {
     ///
     /// # Safety
     /// Must be called before `set_location`, while still running on a single core. If `data` is
-    /// `Some(ptr)`, `ptr` must point to a writable allocation of at least `capacity` bytes that
-    /// remains valid for the life of `self`.
+    /// `Some(ptr)`, `ptr` must point to a writable (possibly uninitialized) allocation of at least
+    /// `capacity` bytes that remains valid for the life of `self`.
     unsafe fn set_recovery_buffer(&self, data: Option<NonNull<u8>>, capacity: u32) {
         // SAFETY: The caller guarantees single-core early boot, so nothing else accesses the
         // recovered log concurrently.
@@ -672,13 +679,24 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
     }
 
     /// Activates a location deferred by `set_location`, recovering the previous boot's log (if
-    /// any) into a heap buffer first.
+    /// any) into a heap buffer capped at `HEAP_MAX_ALLOC_SIZE` first.
     ///
     /// # Safety
     /// - Must be called after the heap is available.
     /// - Must be called on a single CPU, because it accesses `deferred_location` and the
     ///   recovery buffer without synchronization.
     unsafe fn init_heap(&self) {
+        // SAFETY: Our caller upholds the same preconditions.
+        unsafe { self.init_heap_with_limit(HEAP_MAX_ALLOC_SIZE) };
+    }
+
+    /// Helper for [`Self::init_heap`] parameterized by `max_recovery_bytes`.
+    ///
+    /// # Safety
+    /// - Must be called after the heap is available.
+    /// - Must be called on a single CPU, because it accesses `deferred_location` and the
+    ///   recovery buffer without synchronization.
+    unsafe fn init_heap_with_limit(&self, max_recovery_bytes: usize) {
         let instance = self.instance();
         // SAFETY: Our caller guarantees that we are on a single CPU, so nothing else accesses
         // `deferred_location` concurrently.
@@ -695,23 +713,37 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
         // the rest of the kernel's lifetime, and `LogHeader` has alignment 1.
         let header = unsafe { vaddr.cast::<LogHeader>().read() };
         if header.is_recoverable(payload_size) {
-            let Ok(buffer) = kalloc::Box::<[u8]>::try_new_zeroed_slice(payload_size as usize)
-            else {
-                // Activating the log resets the persistent RAM header and would erase the
-                // previous boot's log. Leave persistent RAM untouched so a later boot can
-                // recover it.
-                kprintln!(
-                    "pdlog: no memory to recover {} byte persistent debug log, not enabling it",
-                    payload_size
-                );
-                return;
-            };
-            let buffer = kalloc::Box::into_raw(buffer);
-            // SAFETY: `set_recovery_buffer` requires a single CPU before `set_location`, which
-            // our caller guarantees and the call order below ensures. `buffer` is a leaked heap
-            // allocation of `payload_size` bytes that is never freed, so it outlives `instance`.
-            unsafe {
-                instance.set_recovery_buffer(NonNull::new(buffer.cast::<u8>()), payload_size);
+            let max_bytes = core::cmp::min(max_recovery_bytes, HEAP_MAX_ALLOC_SIZE);
+            let recovery_capacity = core::cmp::min(payload_size as usize, max_bytes);
+            if recovery_capacity == 0 {
+                // SAFETY: `set_recovery_buffer` requires a single CPU before `set_location`, which
+                // our caller guarantees and the call order below ensures.
+                unsafe {
+                    instance.set_recovery_buffer(None, 0);
+                }
+            } else {
+                let Ok(buffer) = kalloc::Box::<[u8]>::try_new_uninit_slice(recovery_capacity)
+                else {
+                    // Activating the log resets the persistent RAM header and would erase the
+                    // previous boot's log. Leave persistent RAM untouched so a later boot can
+                    // recover it.
+                    kprintln!(
+                        "pdlog: no memory to recover {} byte persistent debug log, not enabling it",
+                        payload_size
+                    );
+                    return;
+                };
+                let buffer = kalloc::Box::into_raw(buffer);
+                // SAFETY: `set_recovery_buffer` requires a single CPU before `set_location`, which
+                // our caller guarantees and the call order below ensures. `buffer` is a leaked
+                // heap allocation of `recovery_capacity` writable bytes that is never freed, so it
+                // outlives `instance`.
+                unsafe {
+                    instance.set_recovery_buffer(
+                        NonNull::new(buffer.cast::<u8>()),
+                        recovery_capacity as u32,
+                    );
+                }
             }
         }
 
@@ -1324,5 +1356,40 @@ mod tests {
         let recovered = unwrap_some!(globals.recovered_log());
         assert_true!(recovered == b"Test pattern 1\n");
         assert_eq!(0u32, read_hdr().rd_ptr);
+    }
+
+    // Verify clamped heap recovery strips embedded nulls and keeps the newest trailing bytes up to
+    // the allocation limit, including across a ring wrap.
+    /// Tests clamped heap recovery in `init_heap_with_limit`.
+    #[test]
+    fn pdlog_clamped_heap_recovery_window_test() {
+        let mut log_buffer = unwrap_some!(Buffer::setup(64));
+        let log_ptr = log_buffer.storage.as_mut_ptr();
+        let log_len = log_buffer.capacity as usize;
+
+        // First boot: write a message with embedded nulls and wrap across the 56-byte payload.
+        {
+            let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
+            let globals = runtime.get();
+            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            unsafe { globals.set_location(log_ptr, log_len) };
+            // SAFETY: Single-threaded test.
+            unsafe { globals.init_heap() };
+            globals.write(b"0123456789abcdef0123456789abcdef0123456789\n");
+            globals.write(b"Tail\0kept!\n");
+        }
+
+        // Second boot: clamp the recovery buffer to 15 bytes (`"789\nTail\0kept!\n"`), verifying
+        // that `init_heap_with_limit` recovers the 14 non-zero trailing bytes across the ring wrap.
+        {
+            let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
+            let globals = runtime.get();
+            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            unsafe { globals.set_location(log_ptr, log_len) };
+            // SAFETY: Single-threaded test.
+            unsafe { globals.init_heap_with_limit(15) };
+            let recovered = unwrap_some!(globals.recovered_log());
+            assert_true!(recovered == b"789\nTailkept!\n");
+        }
     }
 }
