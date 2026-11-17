@@ -70,4 +70,6 @@ After `zpo ui start` returns, its server keeps running in the background:
 - Run `zpo ui stop` when you are done.
 - A later `zpo ui start` finds the running server and, without a TTY, reuses it
   and prints its link instead of asking.
-- Pass `--yes`, or use `zpo ui restart`, to replace it.
+- Pass `--yes`, or use `zpo ui restart`, to replace it. The new server keeps the
+  old one's sessions dir, port, address and checkout unless you pass them again;
+  `zpo ui stop` then `zpo ui start` goes back to the defaults.

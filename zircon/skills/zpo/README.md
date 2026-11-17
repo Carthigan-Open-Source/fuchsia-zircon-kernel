@@ -84,7 +84,7 @@ there are no API keys, tokens or service accounts in the source.
 ```sh
 zpo ui start     # starts the server in the background and prints its link
 zpo ui stop      # stops it (so does the red X in the UI's top bar)
-zpo ui restart   # stops the running server, if any, and starts a new one
+zpo ui restart   # stops the running server, if any, and starts a new one like it
 ```
 
 `zpo ui start` starts the server in the background and returns. The server keeps
@@ -103,9 +103,14 @@ private; `zpo ui start --new-token` makes a new one and old links stop working. 
 `localhost` as the host also work.
 
 Running `zpo ui start` again while a server runs asks whether to replace it
-(`--yes` replaces it without asking; `zpo ui restart` never asks). Without a
-terminal it keeps the running server and prints its link. `--foreground` runs
-the server in the terminal instead. If the page loses the server, a banner says
+(`--yes` replaces it without asking; `zpo ui restart` never asks). Either way
+the new server keeps the old one's sessions dir, port, address and checkout,
+except those you pass again, and what you pass then is kept by later
+restarts too. To go back to the defaults, run `zpo ui stop` and then
+`zpo ui start`. If the kept checkout is no longer a Fuchsia checkout, the new
+server finds one as `zpo ui start` would and says so. Without a terminal
+`zpo ui start` keeps the running server and prints its link. `--foreground` runs the server in the
+terminal instead. If the page loses the server, a banner says
 so and the page reconnects on its own once the server is back; a reload while
 the server is down shows the page from the browser's copy, with the same banner.
 
@@ -309,7 +314,8 @@ zpo ui stop
 **For agents and scripts:** `zpo ui start` leaves a background server running
 after it returns; run `zpo ui stop` when you are done. A later `zpo ui start`
 finds the running server and, without a terminal, reuses it and prints its link
-instead of asking (`--yes` or `zpo ui restart` replaces it).
+instead of asking (`--yes` or `zpo ui restart` replaces it with the same
+settings).
 
 `--dump-job -1` prints the slowest job's segment-by-segment timeline, which is
 the fastest way to *see* the chain.

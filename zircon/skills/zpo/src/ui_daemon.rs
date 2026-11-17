@@ -158,6 +158,126 @@ pub struct ServerState {
     /// port is never taken for this server.
     #[serde(default)]
     pub instance: String,
+    /// The checkout it works against. None in a record from before this
+    /// was recorded.
+    #[serde(default)]
+    pub fuchsia_dir: Option<String>,
+}
+
+/// The address a server listens on unless told otherwise: every interface.
+pub const DEFAULT_BIND: &str = "0.0.0.0";
+/// The port a server listens on unless told otherwise.
+pub const DEFAULT_PORT: u16 = 8765;
+/// How a restarted server's UI says where its checkout came from when it kept
+/// the replaced server's.
+pub const KEPT_SOURCE: &str = "kept from the replaced zpo UI server";
+
+/// The settings `zpo ui start` and `restart` start a server with, each None
+/// when not given on the command line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServeFlags {
+    pub bind: Option<String>,
+    pub port: Option<u16>,
+    pub sessions: Option<PathBuf>,
+    pub fuchsia_dir: Option<PathBuf>,
+}
+
+/// Which of the replaced server's settings a new server keeps: those the
+/// command line leaves out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kept {
+    pub bind: Option<String>,
+    pub port: Option<u16>,
+    pub sessions: Option<PathBuf>,
+    pub fuchsia_dir: Option<PathBuf>,
+    /// The replaced server's checkout when it is no longer a checkout, so it
+    /// was not kept.
+    pub gone_checkout: Option<PathBuf>,
+}
+
+/// What a new server gets when neither the command line nor a replaced
+/// server sets it. The restart line leaves these values out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Defaults {
+    pub sessions: PathBuf,
+    /// The checkout this command found, as `zpo ui start` would.
+    pub checkout: PathBuf,
+}
+
+impl ServeFlags {
+    /// These flags, with what they leave out taken from the server `prev`
+    /// that was just stopped, so a restart keeps its settings; and what was
+    /// taken. A recorded checkout is taken only while `is_checkout` still
+    /// says it is one.
+    pub fn or_recorded(
+        &self,
+        prev: Option<&ServerState>,
+        is_checkout: &dyn Fn(&Path) -> bool,
+    ) -> (ServeFlags, Kept) {
+        let Some(p) = prev else { return (self.clone(), Kept::default()) };
+        let mut kept = Kept {
+            bind: self.bind.is_none().then(|| p.bind.clone()),
+            port: self.port.is_none().then_some(p.port),
+            sessions: (self.sessions.is_none() && !p.sessions.is_empty())
+                .then(|| PathBuf::from(&p.sessions)),
+            ..Kept::default()
+        };
+        if let (None, Some(d)) = (&self.fuchsia_dir, &p.fuchsia_dir) {
+            let d = PathBuf::from(d);
+            if is_checkout(&d) {
+                kept.fuchsia_dir = Some(d);
+            } else {
+                kept.gone_checkout = Some(d);
+            }
+        }
+        let flags = ServeFlags {
+            bind: self.bind.clone().or_else(|| kept.bind.clone()),
+            port: self.port.or(kept.port),
+            sessions: self.sessions.clone().or_else(|| kept.sessions.clone()),
+            fuchsia_dir: self.fuchsia_dir.clone().or_else(|| kept.fuchsia_dir.clone()),
+        };
+        (flags, kept)
+    }
+
+    pub fn bind(&self) -> &str {
+        self.bind.as_deref().unwrap_or(DEFAULT_BIND)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(DEFAULT_PORT)
+    }
+}
+
+/// What a restart says about the settings it kept: the ones that differ
+/// from `defaults`, and a replaced server's checkout that is gone. None when
+/// there is nothing to say.
+pub fn kept_message(kept: &Kept, defaults: &Defaults) -> Option<String> {
+    let mut same = Vec::new();
+    if let Some(s) = kept.sessions.as_ref().filter(|s| **s != defaults.sessions) {
+        same.push(format!("sessions: {}", s.display()));
+    }
+    if let Some(p) = kept.port.filter(|p| *p != DEFAULT_PORT) {
+        same.push(format!("port {p}"));
+    }
+    if let Some(b) = kept.bind.as_ref().filter(|b| *b != DEFAULT_BIND) {
+        same.push(format!("host {b}"));
+    }
+    if let Some(d) = kept.fuchsia_dir.as_ref().filter(|d| **d != defaults.checkout) {
+        same.push(format!("checkout: {}", d.display()));
+    }
+    let mut lines = Vec::new();
+    if !same.is_empty() {
+        lines.push(format!("Restarted with the same settings ({}).", same.join(", ")));
+    }
+    if let Some(d) = &kept.gone_checkout {
+        lines.push(format!(
+            "The replaced server's checkout {} is no longer a Fuchsia checkout; using {} \
+             instead.",
+            d.display(),
+            defaults.checkout.display()
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The response header that carries a server's [`ServerState::instance`].
@@ -302,6 +422,17 @@ pub enum Stopped {
     Killed(ServerState),
 }
 
+impl Stopped {
+    /// The server that was stopped, whose settings a restart reuses; None
+    /// when none was (no server, a stale record, or another build's).
+    pub fn server(&self) -> Option<&ServerState> {
+        match self {
+            Stopped::Terminated(s) | Stopped::Killed(s) => Some(s),
+            Stopped::NotRunning | Stopped::NotZpo(_) | Stopped::OtherBuild(..) => None,
+        }
+    }
+}
+
 /// Stops the server recorded in `dir`: SIGTERM, up to `wait` for it to exit,
 /// then SIGKILL. The record is removed, except for a server from a different
 /// zpo build, which is left alone.
@@ -365,9 +496,15 @@ fn other_build(s: &ServerState, file: &Path) -> String {
 }
 
 /// Starts `exe args` in its own session (`setsid`), detached from this
-/// terminal: no input, output appended to `log`. It keeps running after the
-/// caller exits and after the user logs out.
-pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> anyhow::Result<Child> {
+/// terminal, with `envs` added to its environment: no input, output appended
+/// to `log`. It keeps running after the caller exits and after the user logs
+/// out.
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[String],
+    envs: &[(&str, String)],
+    log: &Path,
+) -> anyhow::Result<Child> {
     if let Some(d) = log.parent() {
         private_dir(d)?;
     }
@@ -383,6 +520,7 @@ pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> anyhow::Result
     Command::new("setsid")
         .arg(exe)
         .args(args)
+        .envs(envs.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -520,6 +658,7 @@ mod tests {
             sessions: "/tmp/s".into(),
             started: "2026-11-06 23:00:00".into(),
             instance: "i1".into(),
+            fuchsia_dir: None,
         }
     }
 
@@ -549,6 +688,119 @@ mod tests {
             "A zpo UI server is already running on this machine (pid 7, port 8765, started \
              2026-11-06 23:00:00)."
         );
+    }
+
+    fn defaults() -> Defaults {
+        Defaults {
+            sessions: "/home/u/.local/share/zpo/sessions".into(),
+            checkout: "/src/here".into(),
+        }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_stopped_servers_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = record(d.path(), 7, 9000);
+        s.bind = "127.0.0.1".into();
+        s.sessions = "/tmp/zpo-ui-test".into();
+        s.fuchsia_dir = Some("/src/fuchsia".into());
+        s.write(d.path()).unwrap();
+        let stopped = stop_server(d.path(), &Fake::new(&[7], &[9000], "TERM"), Duration::ZERO);
+        let prev = stopped.server();
+        assert_eq!(prev, Some(&s));
+        let any = |_: &Path| true;
+        // Nothing given: everything recorded.
+        let (f, kept) = ServeFlags::default().or_recorded(prev, &any);
+        assert_eq!((f.bind(), f.port()), ("127.0.0.1", 9000));
+        assert_eq!(f.sessions, Some(PathBuf::from("/tmp/zpo-ui-test")));
+        assert_eq!(f.fuchsia_dir, Some(PathBuf::from("/src/fuchsia")));
+        assert_eq!(kept.fuchsia_dir, Some(PathBuf::from("/src/fuchsia")));
+        assert_eq!(
+            kept_message(&kept, &defaults()).unwrap(),
+            "Restarted with the same settings (sessions: /tmp/zpo-ui-test, port 9000, host \
+             127.0.0.1, checkout: /src/fuchsia)."
+        );
+        // Flags win, and the line names only what was kept.
+        let given = ServeFlags {
+            port: Some(8800),
+            sessions: Some("/tmp/other".into()),
+            fuchsia_dir: Some("/src/given".into()),
+            ..Default::default()
+        };
+        let (f, kept) = given.or_recorded(prev, &any);
+        assert_eq!((f.bind(), f.port()), ("127.0.0.1", 8800));
+        assert_eq!(f.sessions, Some(PathBuf::from("/tmp/other")));
+        assert_eq!(f.fuchsia_dir, Some(PathBuf::from("/src/given")));
+        assert_eq!((kept.port, &kept.sessions, &kept.fuchsia_dir), (None, &None, &None));
+        assert_eq!(
+            kept_message(&kept, &defaults()).unwrap(),
+            "Restarted with the same settings (host 127.0.0.1)."
+        );
+    }
+
+    #[test]
+    fn the_restart_line_leaves_out_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = record(d.path(), 7, DEFAULT_PORT);
+        s.sessions = "/home/u/.local/share/zpo/sessions".into();
+        s.fuchsia_dir = Some("/src/here".into());
+        s.write(d.path()).unwrap();
+        let stopped =
+            stop_server(d.path(), &Fake::new(&[7], &[DEFAULT_PORT], "TERM"), Duration::ZERO);
+        let (f, kept) = ServeFlags::default().or_recorded(stopped.server(), &|_| true);
+        // Everything is kept, but it is what a plain start would pick.
+        assert_eq!(f.fuchsia_dir, Some(PathBuf::from("/src/here")));
+        assert_eq!(kept_message(&kept, &defaults()), None);
+        // A kept checkout other than the one found here is named.
+        let elsewhere = Defaults { checkout: "/src/other".into(), ..defaults() };
+        assert_eq!(
+            kept_message(&kept, &elsewhere).unwrap(),
+            "Restarted with the same settings (checkout: /src/here)."
+        );
+    }
+
+    #[test]
+    fn a_checkout_that_is_gone_is_not_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = record(d.path(), 7, DEFAULT_PORT);
+        s.fuchsia_dir = Some("/src/removed".into());
+        s.write(d.path()).unwrap();
+        let stopped =
+            stop_server(d.path(), &Fake::new(&[7], &[DEFAULT_PORT], "TERM"), Duration::ZERO);
+        let (f, kept) = ServeFlags::default().or_recorded(stopped.server(), &|_| false);
+        assert_eq!((&f.fuchsia_dir, &kept.fuchsia_dir), (&None, &None));
+        assert_eq!(kept.gone_checkout, Some(PathBuf::from("/src/removed")));
+        assert_eq!(
+            kept_message(&kept, &defaults()).unwrap(),
+            "Restarted with the same settings (sessions: /tmp/s).\nThe replaced server's \
+             checkout /src/removed is no longer a Fuchsia checkout; using /src/here instead."
+        );
+    }
+
+    #[test]
+    fn a_restart_without_a_server_uses_the_flags_or_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let flags = ServeFlags { sessions: Some("/tmp/s2".into()), ..Default::default() };
+        let any = |_: &Path| true;
+        // No record.
+        let stopped = stop_server(d.path(), &Fake::new(&[], &[], "TERM"), Duration::ZERO);
+        assert_eq!(restart_preamble(&stopped), "No zpo UI server was running.");
+        assert_eq!(stopped.server(), None);
+        let (f, kept) = flags.or_recorded(stopped.server(), &any);
+        assert_eq!((f.bind(), f.port()), (DEFAULT_BIND, DEFAULT_PORT));
+        assert_eq!(f.sessions, Some(PathBuf::from("/tmp/s2")));
+        assert_eq!(kept, Kept::default());
+        assert_eq!(kept_message(&kept, &defaults()), None);
+        // A stale record (its pid is not a zpo now) is not reused either.
+        record(d.path(), 7, 9000);
+        let stopped = stop_server(d.path(), &Fake::new(&[7], &[], "TERM"), Duration::ZERO);
+        assert!(matches!(stopped, Stopped::NotZpo(_)));
+        assert_eq!(flags.or_recorded(stopped.server(), &any).0.port(), DEFAULT_PORT);
+        // A record from before `fuchsia_dir` was recorded still reads.
+        let old = r#"{"pid": 7, "port": 8765, "bind": "0.0.0.0", "host": "h", "sessions": "/s",
+                      "started": "t", "instance": "i1"}"#;
+        std::fs::write(d.path().join(STATE_FILE), old).unwrap();
+        assert_eq!(ServerState::read(d.path()).unwrap().fuchsia_dir, None);
     }
 
     #[test]
@@ -601,6 +853,7 @@ mod tests {
             sessions: "/tmp/s".into(),
             started: "2026-11-06T23:00:00".into(),
             instance: "i1".into(),
+            fuchsia_dir: None,
         };
         s.write(dir).unwrap();
         s
@@ -703,7 +956,7 @@ mod tests {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(&log, "old\n").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        spawn_detached(Path::new("/bin/true"), &[], &log).unwrap().wait().unwrap();
+        spawn_detached(Path::new("/bin/true"), &[], &[], &log).unwrap().wait().unwrap();
         assert_eq!((mode(log.parent().unwrap()), mode(&log)), (0o700, 0o600));
         let home = Some(d.path().as_os_str().to_owned());
         assert_eq!(xdg_dir(None, home, ".config").unwrap(), d.path().join(".config/zpo"));

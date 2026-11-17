@@ -268,7 +268,8 @@ enum UiAction {
     ///
     /// If one is already running, asks whether to replace it (`--yes`
     /// replaces it without asking); without a terminal it keeps the running
-    /// server and prints its link.
+    /// server and prints its link. A replacement keeps the old server's
+    /// settings, like `zpo ui restart`.
     Start {
         #[command(flatten)]
         serve: UiServeArgs,
@@ -287,6 +288,10 @@ enum UiAction {
     Stop,
     /// Stop the running UI server, if any, and start a new one, without
     /// asking.
+    ///
+    /// The new server keeps the stopped one's sessions dir, port, address
+    /// and checkout; flags given here override them. To go back to the
+    /// defaults, run `zpo ui stop` and then `zpo ui start`.
     Restart {
         #[command(flatten)]
         serve: UiServeArgs,
@@ -296,18 +301,32 @@ enum UiAction {
 /// How the UI server runs.
 #[derive(Args, Clone)]
 struct UiServeArgs {
-    /// Address to listen on (default: every interface).
-    #[arg(long, default_value = "0.0.0.0")]
-    host: String,
-    /// Port to listen on.
-    #[arg(long, default_value_t = 8765)]
-    port: u16,
-    /// Where sessions live.
+    /// Address to listen on [default: the replaced server's, else 0.0.0.0,
+    /// every interface].
+    #[arg(long)]
+    host: Option<String>,
+    /// Port to listen on [default: the replaced server's, else 8765].
+    #[arg(long)]
+    port: Option<u16>,
+    /// Where sessions live [default: the replaced server's, else
+    /// ~/.local/share/zpo/sessions].
     #[arg(long)]
     sessions: Option<PathBuf>,
     /// Make a new token; links with the old one stop working.
     #[arg(long)]
     new_token: bool,
+}
+
+impl UiServeArgs {
+    /// The settings given on the command line, with the checkout.
+    fn flags(&self, fuchsia_dir: Option<&Path>) -> ui_daemon::ServeFlags {
+        ui_daemon::ServeFlags {
+            bind: self.host.clone(),
+            port: self.port,
+            sessions: self.sessions.clone(),
+            fuchsia_dir: fuchsia_dir.map(Path::to_path_buf),
+        }
+    }
 }
 
 /// Stops the recorded server. 5 s after SIGTERM is long enough for it to
@@ -317,8 +336,13 @@ fn ui_stop() -> anyhow::Result<ui_daemon::Stopped> {
 }
 
 /// `zpo ui start`: starts the server in the background, or points at the
-/// running one.
-fn ui_start(serve: &UiServeArgs, yes: bool, fuchsia_dir: Option<&Path>) -> anyhow::Result<()> {
+/// running one. `fuchsia_dir` is `--fuchsia-dir`, already in `env`.
+fn ui_start(
+    serve: &UiServeArgs,
+    yes: bool,
+    env: &checkout::Env,
+    fuchsia_dir: Option<&Path>,
+) -> anyhow::Result<()> {
     let (cfg, state) = (ui_daemon::config_dir()?, ui_daemon::state_dir()?);
     if let Some(s) = ui_daemon::running_server(&state, &ui_daemon::SystemProbe) {
         let tty = std::io::stdin().is_terminal();
@@ -351,42 +375,73 @@ fn ui_start(serve: &UiServeArgs, yes: bool, fuchsia_dir: Option<&Path>) -> anyho
         if asked {
             println!();
         }
-        println!("{}\n", ui_daemon::stopped_message(&ui_stop()?));
+        let stopped = ui_stop()?;
+        println!("{}\n", ui_daemon::stopped_message(&stopped));
+        return ui_relaunch(serve, env, fuchsia_dir, &stopped);
     }
-    ui_launch(serve, fuchsia_dir)
+    let found = checkout::find(env);
+    ui_launch(&serve.flags(fuchsia_dir), found, serve.new_token, None)
 }
 
-/// Starts a new server in the background and prints its link. The server
-/// works against the same checkout (`--fuchsia-dir`, made absolute since it
-/// does not start in this directory).
-fn ui_launch(serve: &UiServeArgs, fuchsia_dir: Option<&Path>) -> anyhow::Result<()> {
+/// Starts a new server after `stopped`, keeping the stopped server's
+/// settings that the flags leave out (`zpo ui restart`, `start --yes`).
+fn ui_relaunch(
+    serve: &UiServeArgs,
+    env: &checkout::Env,
+    fuchsia_dir: Option<&Path>,
+    stopped: &ui_daemon::Stopped,
+) -> anyhow::Result<()> {
+    let found = checkout::find(env);
+    let (flags, kept) =
+        serve.flags(fuchsia_dir).or_recorded(stopped.server(), &checkout::is_checkout);
+    let defaults = ui_daemon::Defaults { sessions: sessions_default(), checkout: found.0.clone() };
+    let note = ui_daemon::kept_message(&kept, &defaults);
+    let checkout = match kept.fuchsia_dir {
+        Some(d) => (d, ui_daemon::KEPT_SOURCE.to_string()),
+        None => found,
+    };
+    ui_launch(&flags, checkout, serve.new_token, note)
+}
+
+/// Starts a new server in the background against `checkout` (its path and
+/// where it came from) and prints its link, after `note` when there is one.
+/// The server gets the checkout as an absolute `FUCHSIA_DIR`, with its source
+/// for the UI.
+fn ui_launch(
+    flags: &ui_daemon::ServeFlags,
+    checkout: (PathBuf, String),
+    new_token: bool,
+    note: Option<String>,
+) -> anyhow::Result<()> {
+    let (root, source) = checkout;
+    let root = std::path::absolute(checkout::require_at(root, &source)?)?;
     let (cfg, state) = (ui_daemon::config_dir()?, ui_daemon::state_dir()?);
-    let (bind, port) = (serve.host.as_str(), serve.port);
+    let (bind, port) = (flags.bind(), flags.port());
     if ui_daemon::port_in_use(bind, port) {
         bail!("{}", ui_daemon::port_taken_message(&state, bind, port, &ui_daemon::SystemProbe));
     }
     // The server reads the token when it starts, so rotate it first.
-    let token = ui_daemon::ui_token(&cfg, serve.new_token)?;
+    let token = ui_daemon::ui_token(&cfg, new_token)?;
     let exe = std::env::current_exe().context("could not find the zpo binary")?;
     let mut args: Vec<String> = Vec::new();
-    if let Some(d) = fuchsia_dir {
-        args.push("--fuchsia-dir".into());
-        args.push(std::path::absolute(d)?.display().to_string());
-    }
     for a in ["ui", "start", "--foreground", "--detached", "--host", bind, "--port"] {
         args.push(a.into());
     }
     args.push(port.to_string());
-    if let Some(s) = &serve.sessions {
+    if let Some(s) = &flags.sessions {
         args.push("--sessions".into());
         args.push(std::path::absolute(s)?.display().to_string());
     }
     ui_daemon::ServerState::remove(&state);
     let log = state.join(ui_daemon::LOG_FILE);
-    let mut child = ui_daemon::spawn_detached(&exe, &args, &log)?;
+    let envs = [("FUCHSIA_DIR", root.display().to_string()), (checkout::SOURCE_ENV, source)];
+    let mut child = ui_daemon::spawn_detached(&exe, &args, &envs, &log)?;
     // Starting reads the checkout and the agent backend: allow 30 s.
     let s = ui_daemon::wait_until_up(&state, &mut child, &ui_daemon::SystemProbe, UI_START_WAIT)
         .with_context(|| format!("see {}:\n{}", log.display(), ui_daemon::tail(&log, 10)))?;
+    if let Some(n) = note {
+        println!("{n}\n");
+    }
     println!("{}", ui_daemon::started_message(&s, &token, &log));
     Ok(())
 }
@@ -405,6 +460,27 @@ fn ui_without_checkout(cmd: &Cmd) -> Option<anyhow::Result<()>> {
         Cmd::Ui { action: Some(UiAction::Stop) } => {
             Some(ui_stop().map(|stopped| println!("{}", ui_daemon::stopped_message(&stopped))))
         }
+        _ => None,
+    }
+}
+
+/// `zpo ui start` (in the background) and `zpo ui restart`, which check the
+/// checkout themselves: a restart keeps the replaced server's, which this
+/// directory need not be in. None for every other command.
+fn ui_background(
+    cmd: &Cmd,
+    env: &checkout::Env,
+    fuchsia_dir: Option<&Path>,
+) -> Option<anyhow::Result<()>> {
+    match cmd {
+        Cmd::Ui { action: Some(UiAction::Start { serve, foreground: false, yes, .. }) } => {
+            Some(ui_start(serve, *yes, env, fuchsia_dir))
+        }
+        Cmd::Ui { action: Some(UiAction::Restart { serve }) } => Some((|| {
+            let stopped = ui_stop()?;
+            println!("{}\n", ui_daemon::restart_preamble(&stopped));
+            ui_relaunch(serve, env, fuchsia_dir, &stopped)
+        })()),
         _ => None,
     }
 }
@@ -669,9 +745,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let mut env = checkout::Env::current();
     if let Some(d) = &cli.fuchsia_dir {
         env.vars.insert("FUCHSIA_DIR".into(), d.display().to_string());
-        env.vars.insert(checkout::SOURCE_ENV.into(), "--fuchsia-dir".into());
+        env.vars.insert(checkout::SOURCE_ENV.into(), checkout::FLAG_SOURCE.into());
     }
     if let Some(r) = ui_without_checkout(&cli.cmd) {
+        return r;
+    }
+    if let Some(r) = ui_background(&cli.cmd, &env, cli.fuchsia_dir.as_deref()) {
         return r;
     }
     let root = match checkout::require(&env) {
@@ -902,7 +981,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Ui { action: None | Some(UiAction::Stop) } => {
+        Cmd::Ui {
+            action:
+                None
+                | Some(UiAction::Stop | UiAction::Restart { .. })
+                | Some(UiAction::Start { foreground: false, .. }),
+        } => {
             unreachable!("handled before the checkout")
         }
         Cmd::Ui { action: Some(UiAction::Start { serve, foreground: true, detached, .. }) } => {
@@ -912,21 +996,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 agent(&ctx),
             )?);
             let opts = zpo::server::ServeOptions {
-                bind: serve.host,
-                port: serve.port,
+                bind: serve.host.unwrap_or_else(|| ui_daemon::DEFAULT_BIND.into()),
+                port: serve.port.unwrap_or(ui_daemon::DEFAULT_PORT),
                 token: ui_daemon::ui_token(&ui_daemon::config_dir()?, serve.new_token)?,
                 host: ui_daemon::fqdn(),
                 state_dir: ui_daemon::state_dir()?,
                 print_link: !detached,
             };
             zpo::server::serve(opts, st)
-        }
-        Cmd::Ui { action: Some(UiAction::Start { serve, foreground: false, yes, .. }) } => {
-            ui_start(&serve, yes, cli.fuchsia_dir.as_deref())
-        }
-        Cmd::Ui { action: Some(UiAction::Restart { serve }) } => {
-            println!("{}\n", ui_daemon::restart_preamble(&ui_stop()?));
-            ui_launch(&serve, cli.fuchsia_dir.as_deref())
         }
         Cmd::Report { format, out, session, first, sessions } => {
             if format != "html" {

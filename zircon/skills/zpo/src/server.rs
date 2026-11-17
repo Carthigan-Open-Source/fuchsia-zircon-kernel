@@ -275,6 +275,8 @@ fn job_running() -> Response {
 
 impl State {
     pub fn new(sessions_dir: PathBuf, ctx: Ctx, agent: Option<Agent>) -> anyhow::Result<Self> {
+        // Absolute, since the server records it for a restart run elsewhere.
+        let sessions_dir = std::path::absolute(&sessions_dir)?;
         std::fs::create_dir_all(&sessions_dir)?;
         Ok(State {
             sessions_dir,
@@ -1666,6 +1668,8 @@ pub fn serve(opts: ServeOptions, st: Arc<State>) -> anyhow::Result<()> {
         sessions: st.sessions_dir.display().to_string(),
         started: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         instance: crate::ui_daemon::random_token()?,
+        // However it was found, so a restart keeps it like the other settings.
+        fuchsia_dir: Some(st.ctx.fuchsia_dir.display().to_string()),
     };
     let _ = st.instance.set(record.instance.clone());
     record.write(&opts.state_dir)?;

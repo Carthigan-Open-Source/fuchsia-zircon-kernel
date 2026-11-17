@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 /// Records where `FUCHSIA_DIR` came from when zpo set it.
 pub const SOURCE_ENV: &str = "ZPO_FUCHSIA_DIR_SOURCE";
+/// The source of a checkout given with `--fuchsia-dir`.
+pub const FLAG_SOURCE: &str = "--fuchsia-dir";
 /// The source shown for the fallback.
 pub const DEFAULT_SOURCE: &str = "default (~/fuchsia)";
 
@@ -138,6 +140,11 @@ pub fn find(env: &Env) -> (PathBuf, String) {
 /// The checkout, failing when the result is not a Fuchsia checkout.
 pub fn require(env: &Env) -> anyhow::Result<PathBuf> {
     let (root, source) = find(env);
+    require_at(root, &source)
+}
+
+/// `root`, found from `source`, failing when it is not a Fuchsia checkout.
+pub fn require_at(root: PathBuf, source: &str) -> anyhow::Result<PathBuf> {
     if !is_checkout(&root) {
         anyhow::bail!(
             "No Fuchsia checkout at {} (from {source}).\nPass --fuchsia-dir /path/to/fuchsia or set FUCHSIA_DIR.",
@@ -254,8 +261,8 @@ mod tests {
         let f = fixture();
         let e = f.elsewhere.display().to_string();
         assert_eq!(
-            find_with(&env(&f.root, &[("FUCHSIA_DIR", &e), (SOURCE_ENV, "--fuchsia-dir")]), &no_fx),
-            (f.elsewhere.clone(), "--fuchsia-dir".to_string())
+            find_with(&env(&f.root, &[("FUCHSIA_DIR", &e), (SOURCE_ENV, FLAG_SOURCE)]), &no_fx),
+            (f.elsewhere.clone(), FLAG_SOURCE.to_string())
         );
         assert_eq!(
             find_with(&env(&f.root, &[("FUCHSIA_DIR", &e)]), &no_fx),
