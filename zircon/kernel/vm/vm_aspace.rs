@@ -26,11 +26,12 @@ use crate::kconcurrent::clt_tag;
 use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::{ThreadLockGuard, ThreadPtr};
 use crate::kernel::types::{PAddr, VAddr};
-use crate::ksync_kernel::TrackedCriticalMutex;
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
 use crate::ktrace_rs::ArgValue;
 use crate::userabi::vdso::VDso;
 use crate::vm::pmm;
 use ::page as kernel_page;
+use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_void};
 use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
@@ -38,7 +39,10 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
 use debug::ltracef;
-use fbl::{Canary, HasRefCount, RefPtr};
+use fbl::{
+    Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
+    RefPtr,
+};
 use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
@@ -51,6 +55,12 @@ use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
 
+define_kcounter!(
+    VM_ASPACE_ACCESSED_HARVESTS_PERFORMED,
+    "vm.aspace.accessed_harvest.performed",
+    Sum
+);
+define_kcounter!(VM_ASPACE_ACCESSED_HARVESTS_SKIPPED, "vm.aspace.accessed_harvest.skipped", Sum);
 define_kcounter!(VM_ASPACE_HIGH_PRIORITY, "vm.aspace.high_priority", Sum);
 define_kcounter!(VM_ASPACE_LAST_FAULT_HIT, "vm.aspace.last_fault.hit", Sum);
 define_kcounter!(VM_ASPACE_LAST_FAULT_MISS, "vm.aspace.last_fault.miss", Sum);
@@ -138,14 +148,6 @@ impl LockClass for VmAspaceRegionLockClass {
     const FLAGS: ksync::LockFlags = TrackedCriticalMutex::LOCK_FLAGS;
 }
 
-#[derive(Debug, Copy, Clone)]
-struct AspaceListLockClass;
-
-impl LockClass for AspaceListLockClass {
-    const ID: *mut c_void = ptr::null_mut();
-    const FLAGS: ksync::LockFlags = ksync::LOCK_FLAGS_NONE;
-}
-
 pub type VmAspaceMutex = KMutex<VmAspaceLockClass, TrackedCriticalMutex>;
 
 pub type VmAspaceRegionMutex = KMutex<VmAspaceRegionLockClass, TrackedCriticalMutex>;
@@ -222,7 +224,7 @@ struct VmAspaceState {
     /// need to perform pt reclamation twice in a row (once to clear accessed bits, another time to
     /// reclaim page tables) before the aspace is at a fixed point and we can actually stop
     /// performing the harvests. Is only ever updated to a maximum value of 2.
-    pt_harvest_since_active: KCell<u8, AspaceListLockClass>,
+    pt_harvest_since_active: KCell<Cell<u8>, AspaceListLockClass>,
 
     aslr_config: bindings::VmAspace_AslrConfig,
 
@@ -242,6 +244,9 @@ struct VmAspaceState {
     /// `rust_vm_aspace_destruct`.
     #[guarded_by(lock)]
     root_vmar: ManuallyDrop<Option<RefPtr<VmAddressRegion>>>,
+
+    #[pin]
+    list_node: DoublyLinkedListNode<VmAspace>,
 
     /// Conceptually the `region_lock` represents the authority to manipulate the portions of the
     /// address space that are allocated. This is implemented by requiring both `lock` and
@@ -290,11 +295,6 @@ zr::static_assert!(
     offset_of!(VmAspaceState, vdso_code_mapping) == bindings::kVmAspaceStateRustTailOffset
 );
 
-zr::static_assert!(
-    size_of::<KCell<[u8; ZX_MAX_NAME_LEN], VmAspaceLockClass>>()
-        == size_of::<[u8; ZX_MAX_NAME_LEN]>()
-);
-
 zr::static_assert!(size_of::<Option<RefPtr<VmMapping>>>() == size_of::<*const VmMapping>());
 zr::static_assert!(align_of::<Option<RefPtr<VmMapping>>>() == align_of::<*const VmMapping>());
 
@@ -336,11 +336,12 @@ impl VmAspaceState {
                 buf
             },
             aspace_destroyed: KCell::new(false),
-            pt_harvest_since_active: KCell::new(0),
+            pt_harvest_since_active: KCell::new(Cell::new(0)),
             aslr_config,
             high_priority_count: AtomicI64::new(0),
             last_fault: KCell::new(None),
             root_vmar: KCell::new(ManuallyDrop::new(None)),
+            list_node: DoublyLinkedListNode::new(),
             vdso_code_mapping: KCell::new(ManuallyDrop::new(None)),
         })
     }
@@ -379,6 +380,60 @@ unsafe impl Send for VmAspace {}
 // SAFETY: Mutable state of `VmAspace` is only accessed with the aspace lock, the region lock or
 // the aspace list lock held, atomically, or through internally synchronized members.
 unsafe impl Sync for VmAspace {}
+
+/// Tag for the list of all aspaces.
+struct AspaceListTag;
+
+impl DoublyLinkedListContainable<VmAspace, AspaceListTag> for VmAspace {
+    #[inline]
+    fn get_node(&self) -> &DoublyLinkedListNode<VmAspace> {
+        &self.state().list_node
+    }
+}
+
+#[ksync::guarded]
+struct AspaceList {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+    /// # Safety
+    ///
+    /// Every element points to a pinned `VmAspace` with an initialized arch aspace, which is erased
+    /// from the list before its arch aspace is destroyed or it is freed.
+    #[pin]
+    #[guarded_by(lock)]
+    list: DoublyLinkedList<NonNull<VmAspace>, AspaceListTag>,
+}
+
+// SAFETY: The list holds raw pointers to aspaces, and every access to it is serialized by `lock`.
+unsafe impl Sync for AspaceList {}
+
+/// Singleton list of all aspaces in the system.
+///
+/// # Safety
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST`, before any aspace exists or the list is otherwise
+/// used.
+static ASPACES_LIST: LazyInit<AspaceList, NoCheck> = LazyInit::uninit();
+
+impl AspaceList {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `ASPACES_LIST` is initialized before the list is used.
+        unsafe { ASPACES_LIST.get_unchecked() }
+    }
+}
+
+fn initialize_aspaces_list(_level: init::LkInitLevel) {
+    let init = pin_init!(AspaceList {
+        lock <- KMutex::init(),
+        list <- KCell::pin_init(DoublyLinkedList::new()),
+    });
+    // SAFETY: Single-threaded initialization during early boot, before any aspace exists or the
+    // list is otherwise used.
+    let Ok(()) = unsafe { Pin::static_ref(&ASPACES_LIST).init_pin(init) };
+}
+
+init::lk_init_hook!(vm_aspace_list_init, initialize_aspaces_list, init::LK_INIT_LEVEL_EARLIEST);
 
 impl VmAspace {
     /// Creates an address space of the type specified in `type_` with name `name`.
@@ -752,8 +807,13 @@ impl VmAspace {
 
     /// Drops hardware page tables across all user address spaces.
     pub fn drop_all_user_page_tables() {
-        // SAFETY: Dropping all user page tables has no safety preconditions.
-        unsafe { bindings::cpp_vm_aspace_drop_all_user_page_tables() }
+        ksync::lock!(let guard = AspaceList::get().lock_lock());
+
+        for a in guard.list().forward_iter() {
+            // SAFETY: `a` is in the aspace list, so its arch aspace is initialized and not
+            // destroyed.
+            unsafe { a.drop_user_page_tables() };
+        }
     }
 
     /// Drops hardware page tables for this address space if it is a non-unified user address
@@ -761,19 +821,17 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// If this is a user aspace, its arch aspace is initialized, nothing accesses its range, or the
-    /// rest of any large page the range partly covers, in a way that relies on them staying
-    /// mapped, and no Rust reference into them is live.
-    pub unsafe fn drop_user_page_tables(&self) {
+    /// If this is a user aspace, its arch aspace is initialized and not destroyed.
+    unsafe fn drop_user_page_tables(&self) {
         // Unified aspaces have a size of 0 and manage no mappings themselves.
         if !self.is_user() || self.size() == 0 {
             return;
         }
         ksync::lock!(let _guard = self.lock().lock());
-        // SAFETY: The arch aspace is initialized, not unified (a unified aspace has a size of 0)
-        // and was created with this aspace's range, nothing accesses that range, or the rest of
-        // any large page the range partly covers, in a way that relies on them staying mapped, and
-        // no Rust reference into them is live.
+        // SAFETY: The arch aspace is initialized, not destroyed, not unified (a unified aspace has
+        // a size of 0) and was created with this aspace's range, so no large page extends past the
+        // range. The range holds only user mappings, which no Rust reference points into and which
+        // are faulted back in when accessed.
         let _ = unsafe {
             self.arch_aspace().unmap(
                 self.base(),
@@ -785,27 +843,134 @@ impl VmAspace {
 
     /// Dumps information about all address spaces in the system to the kernel console.
     pub fn dump_all_aspaces(verbose: bool) {
-        // SAFETY: Dumping all address spaces has no safety preconditions.
-        unsafe { bindings::cpp_vm_aspace_dump_all_aspaces(verbose) }
+        ksync::lock!(let guard = AspaceList::get().lock_lock());
+
+        for a in guard.list().forward_iter() {
+            a.dump(verbose);
+        }
     }
 
     /// Harvests all accessed information across all user mappings and updates any page age
     /// information for terminal mappings, and potentially harvests page tables depending on the
     /// passed in action.
     ///
-    /// This requires holding `aspaces_list_lock_` over the entire duration and
+    /// This requires holding the aspace list lock over the entire duration and
     /// whilst not a commonly used lock this function should still only be called infrequently to
     /// avoid monopolizing the lock.
     pub fn harvest_all_user_accessed_bits(
         non_terminal_action: NonTerminalAction,
         terminal_action: TerminalAction,
     ) {
-        // SAFETY: Harvesting user accessed bits has no safety preconditions.
-        unsafe {
-            bindings::cpp_vm_aspace_harvest_all_user_accessed_bits(
-                non_terminal_action as _,
-                terminal_action as _,
-            )
+        vm_ktrace_duration!(2, "VmAspace::HarvestAllUserAccessedBits");
+        ksync::lock!(let guard = AspaceList::get().lock_lock());
+        let token = guard.token();
+
+        for a in guard.list().forward_iter() {
+            if a.is_user() && a.size() > 0 {
+                // Forbid PT reclamation and accessed bit harvesting on high priority aspaces.
+                if a.is_high_memory_priority() {
+                    continue;
+                }
+                let count = a.pt_harvest_since_active(token);
+                // The arch_aspace is only destroyed in the VmAspace destructor *after* the aspace
+                // is removed from the aspaces list. As we hold the aspace list lock we know that
+                // this destructor has not completed, and so the arch_aspace has not been destroyed.
+                // Even if the actual VmAspace has been destroyed, it is still completely safe to
+                // walk to the hardware page tables, there just will not be anything there.
+                // First we always check `accessed_since_last_check` (even if we could separately
+                // infer that we have to do a harvest) in order to clear the state from it.
+                let mut harvest = true;
+                if a.arch_aspace().accessed_since_last_check(
+                    terminal_action == TerminalAction::UpdateAgeAndHarvest,
+                ) {
+                    // The aspace has been accessed since some kind of harvest last happened, so we
+                    // must do a new one. Reset our counter of how many pt reclamations we've done
+                    // based on what kind scan this is.
+                    if non_terminal_action == NonTerminalAction::FreeUnaccessed {
+                        // This is set to one since we haven't yet performed the harvest, and so if
+                        // next time the call to `accessed_since_last_check` returns false, then it
+                        // will be true that one harvest has been done since last active.
+                        // Alternatively, if next time `accessed_since_last_check` returns true,
+                        // then we'll just re-set this back to 1 again.
+                        count.set(1);
+                    } else {
+                        count.set(0);
+                    }
+                } else if non_terminal_action == NonTerminalAction::FreeUnaccessed
+                    && count.get() < 2
+                {
+                    // The aspace hasn't been active, but we haven't yet performed two successive
+                    // pt reclamations. Since the first pt reclamation only removes accessed
+                    // information, the second is needed to actually do the reclamation.
+                    count.set(count.get() + 1);
+                } else {
+                    // Either this is not a request to harvest pt information, or enough pt
+                    // harvesting has been done, and so we can skip as the aspace should now be at
+                    // a fixed point with no new information.
+                    harvest = false;
+                }
+                if harvest {
+                    // SAFETY: `a` is a user aspace with a nonzero size, so its arch aspace is
+                    // initialized, not unified and covers only user mappings of PMM pages, whose
+                    // unaccessed page tables may be freed. It is not destroyed while `a` is in the
+                    // aspace list.
+                    let result = unsafe {
+                        a.arch_aspace().harvest_accessed(
+                            a.base(),
+                            a.size() / kernel_page::SIZE,
+                            non_terminal_action,
+                            terminal_action,
+                        )
+                    };
+                    debug_assert!(result.is_ok());
+                    VM_ASPACE_ACCESSED_HARVESTS_PERFORMED.add(1);
+                } else {
+                    VM_ASPACE_ACCESSED_HARVESTS_SKIPPED.add(1);
+                }
+            }
+        }
+    }
+
+    fn pt_harvest_since_active<'a>(
+        &'a self,
+        token: &'a LockToken<'_, AspaceListLockClass>,
+    ) -> &'a Cell<u8> {
+        // SAFETY: `ASPACES_LIST` is the only `AspaceList`, so `token` is for its `lock`, the lock
+        // that guards the field. That lock is an exclusive mutex, so while `token` is borrowed
+        // only this thread holds it, and the returned `Cell`, which lives no longer than that
+        // borrow, is accessed by no other thread.
+        unsafe { self.state().pt_harvest_since_active.get(token) }
+    }
+
+    /// # Safety
+    ///
+    /// `self` is pinned, not in the aspace list and has an initialized arch aspace, and is erased
+    /// from the list before its arch aspace is destroyed or it is freed.
+    unsafe fn aspaces_list_push_back(&self) {
+        ksync::lock!(let mut guard = AspaceList::get().lock_lock());
+        // SAFETY: `self` is not in any list, as its node is only used for the aspace list. It is
+        // pinned, has an initialized arch aspace, and is erased from the list before its arch
+        // aspace is destroyed or it is freed.
+        unsafe { guard.as_mut().list_mut().push_back_raw(NonNull::from(self)) };
+    }
+
+    /// # Safety
+    ///
+    /// `self` is pinned, not in the aspace list and has an initialized arch aspace, and is erased
+    /// from the list before its arch aspace is destroyed or it is freed.
+    unsafe fn aspaces_list_push_front(&self) {
+        ksync::lock!(let mut guard = AspaceList::get().lock_lock());
+        // SAFETY: `self` is not in any list, as its node is only used for the aspace list. It is
+        // pinned, has an initialized arch aspace, and is erased from the list before its arch
+        // aspace is destroyed or it is freed.
+        unsafe { guard.as_mut().list_mut().push_front_raw(NonNull::from(self)) };
+    }
+
+    fn aspaces_list_erase(&self) {
+        ksync::lock!(let mut guard = AspaceList::get().lock_lock());
+        if self.get_node().in_container() {
+            // SAFETY: `self` is in the aspace list, the only list its node is used for.
+            unsafe { guard.as_mut().list_mut().erase(self) };
         }
     }
 
@@ -1582,16 +1747,6 @@ unsafe extern "C" fn rust_vm_aspace_state_vdso_code_mapping(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_base(this: &VmAspace) -> usize {
-    this.base()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_size(this: &VmAspace) -> usize {
-    this.size()
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_name(this: &VmAspace) -> *const c_char {
     this.name_raw()
 }
@@ -1609,24 +1764,6 @@ extern "C" fn rust_vm_aspace_root_vmar(this: &VmAspace) -> Option<RefPtr<VmAddre
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
     this.is_destroyed()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_dump(this: &VmAspace, verbose: bool) {
-    this.dump(verbose);
-}
-
-/// # Safety
-///
-/// If `this` is a user aspace, its arch aspace is initialized, nothing accesses its range, or the
-/// rest of any large page the range partly covers, in a way that relies on them staying mapped,
-/// and no Rust reference into them is live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_drop_user_page_tables(this: &VmAspace) {
-    // SAFETY: If `this` is a user aspace, its arch aspace is initialized, nothing accesses its
-    // range, or the rest of any large page the range partly covers, in a way that relies on them
-    // staying mapped, and no Rust reference into them is live.
-    unsafe { this.drop_user_page_tables() };
 }
 
 #[unsafe(no_mangle)]
@@ -1713,14 +1850,29 @@ unsafe extern "C" fn rust_vm_aspace_set_aspace_destroyed_locked(this: &VmAspace)
 
 /// # Safety
 ///
-/// `AspaceListLock` is held by the calling thread during the call and while the returned pointer
-/// is used.
+/// `this` is pinned, not in the aspace list and has an initialized arch aspace, and is erased from
+/// the list before its arch aspace is destroyed or it is freed.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_pt_harvest_since_active_locked(this: &VmAspace) -> *mut u8 {
-    // SAFETY: `AspaceListLock` is held by the calling thread.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `AspaceListLock` is held.
-    unsafe { this.state().pt_harvest_since_active.as_mut_ptr(&mut token) }
+unsafe extern "C" fn rust_vm_aspace_list_push_back(this: &VmAspace) {
+    // SAFETY: `this` is pinned, not in the aspace list and has an initialized arch aspace, and is
+    // erased from the list before its arch aspace is destroyed or it is freed.
+    unsafe { this.aspaces_list_push_back() };
+}
+
+/// # Safety
+///
+/// `this` is pinned, not in the aspace list and has an initialized arch aspace, and is erased from
+/// the list before its arch aspace is destroyed or it is freed.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_aspace_list_push_front(this: &VmAspace) {
+    // SAFETY: `this` is pinned, not in the aspace list and has an initialized arch aspace, and is
+    // erased from the list before its arch aspace is destroyed or it is freed.
+    unsafe { this.aspaces_list_push_front() };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_list_erase(this: &VmAspace) {
+    this.aspaces_list_erase();
 }
 
 #[unsafe(no_mangle)]

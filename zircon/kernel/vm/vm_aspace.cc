@@ -7,12 +7,9 @@
 
 #include <assert.h>
 #include <lib/boot-options/boot-options.h>
-#include <lib/counters.h>
 #include <lib/crypto/global_prng.h>
 #include <lib/crypto/prng.h>
-#include <lib/ktrace.h>
 #include <lib/lazy_init/lazy_init.h>
-#include <lib/page/size.h>
 #include <lib/zircon-internal/macros.h>
 #include <stdlib.h>
 #include <trace.h>
@@ -21,7 +18,6 @@
 
 #include <arch/kernel_aspace.h>
 #include <fbl/alloc_checker.h>
-#include <fbl/intrusive_double_list.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/algorithm.h>
@@ -45,13 +41,7 @@ static_assert(alignof(fbl::RefPtr<VmAddressRegion>) == alignof(VmAddressRegion*)
 // pointer to a singleton kernel address space
 VmAspace* VmAspace::kernel_aspace_ = nullptr;
 
-// singleton list of all aspaces in the system.
-fbl::DoublyLinkedList<VmAspace*> VmAspace::aspaces_list_ = {};
-
 namespace {
-
-KCOUNTER(vm_aspace_accessed_harvests_performed, "vm.aspace.accessed_harvest.performed")
-KCOUNTER(vm_aspace_accessed_harvests_skipped, "vm.aspace.accessed_harvest.skipped")
 
 // the singleton kernel address space
 lazy_init::LazyInit<VmAspace, lazy_init::CheckType::None, lazy_init::Destructor::Disabled>
@@ -97,10 +87,8 @@ arch_mmu_flags_t arch_aspace_flags_from_type(VmAspace::Type type) {
 
 }  // namespace
 
-// Called once at boot to initialize the singleton kernel address
-// space. Thread safety analysis is disabled since we don't need to
-// lock yet.
-void VmAspace::KernelAspaceInitPreHeap() TA_NO_THREAD_SAFETY_ANALYSIS {
+// Called once at boot to initialize the singleton kernel address space.
+void VmAspace::KernelAspaceInitPreHeap() {
   g_kernel_aspace.Initialize(KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, VmAspace::Type::Kernel,
                              CreateAslrConfig(VmAspace::Type::Kernel), "kernel");
 
@@ -114,7 +102,7 @@ void VmAspace::KernelAspaceInitPreHeap() TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // save a pointer to the singleton kernel address space
   VmAspace::kernel_aspace_ = &g_kernel_aspace.Get();
-  aspaces_list_.push_front(kernel_aspace_);
+  rust_vm_aspace_list_push_front(kernel_aspace_);
 }
 
 __NO_INLINE VmAspace::VmAspace(vaddr_t base, size_t size, Type type, const AslrConfig& aslr_config,
@@ -177,10 +165,7 @@ fbl::RefPtr<VmAspace> VmAspace::CreateUnified(VmAspace* shared, VmAspace* restri
   }
 
   // Add it to the global list.
-  {
-    Guard<Mutex> guard{AspaceListLock::Get()};
-    aspaces_list_.push_back(aspace.get());
-  }
+  rust_vm_aspace_list_push_back(aspace.get());
 
   return aspace;
 }
@@ -208,10 +193,7 @@ fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type, con
   }
 
   // add it to the global list
-  {
-    Guard<Mutex> guard{AspaceListLock::Get()};
-    aspaces_list_.push_back(aspace.get());
-  }
+  rust_vm_aspace_list_push_back(aspace.get());
 
   // return a ref pointer to the aspace
   return aspace;
@@ -249,12 +231,7 @@ VmAspace::~VmAspace() {
   LTRACEF("%p '%s'\n", this, name());
 
   // pop it out of the global aspace list
-  {
-    Guard<Mutex> guard{AspaceListLock::Get()};
-    if (this->InContainer()) {
-      aspaces_list_.erase(*this);
-    }
-  }
+  rust_vm_aspace_list_erase(this);
 
   // we have to have already been destroyed before freeing
   DEBUG_ASSERT(rust_vm_aspace_state_aspace_destroyed(&opaque_storage_));
@@ -326,16 +303,6 @@ fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
   return fbl::ImportFromRawPtr(rust_vm_aspace_find_region(this, va));
 }
 
-void VmAspace::Dump(bool verbose) const { rust_vm_aspace_dump(this, verbose); }
-
-void VmAspace::DumpAllAspaces(bool verbose) {
-  Guard<Mutex> guard{AspaceListLock::Get()};
-
-  for (const auto& a : aspaces_list_) {
-    a.Dump(verbose);
-  }
-}
-
 VmAspace::AslrConfig VmAspace::CreateAslrConfig(Type type) {
   // As documented in //docs/gen/boot-options.md.
   static constexpr uint8_t kMaxAslrEntropy = 36;
@@ -356,71 +323,4 @@ VmAspace::AslrConfig VmAspace::CreateAslrConfig(Type type) {
 void VmAspace::InitializeAslr() {
   static_assert(sizeof(AslrConfig::seed) == crypto::Prng::kMinEntropy);
   aslr_prng().AddEntropy(aslr_seed(), sizeof(AslrConfig::seed));
-}
-
-void VmAspace::DropAllUserPageTables() {
-  Guard<Mutex> guard{AspaceListLock::Get()};
-
-  for (auto& a : aspaces_list_) {
-    a.DropUserPageTables();
-  }
-}
-
-void VmAspace::DropUserPageTables() { rust_vm_aspace_drop_user_page_tables(this); }
-
-void VmAspace::HarvestAllUserAccessedBits(NonTerminalAction non_terminal_action,
-                                          TerminalAction terminal_action) {
-  VM_KTRACE_DURATION(2, "VmAspace::HarvestAllUserAccessedBits");
-  Guard<Mutex> guard{AspaceListLock::Get()};
-
-  for (auto& a : aspaces_list_) {
-    if (a.is_user() && a.size() > 0) {
-      // Forbid PT reclamation and accessed bit harvesting on high priority aspaces.
-      if (a.IsHighMemoryPriority()) {
-        continue;
-      }
-      // The arch_aspace is only destroyed in the VmAspace destructor *after* the aspace is removed
-      // from the aspaces list. As we presently hold the AspaceListLock::Get() we know that this
-      // destructor has not completed, and so the arch_aspace has not been destroyed. Even if the
-      // actual VmAspace has been destroyed, it is still completely safe to walk to the hardware
-      // page tables, there just will not be anything there.
-      // First we always check ActiveSinceLastCheck (even if we could separately infer that we have
-      // to do a harvest) in order to clear the state from it.
-      bool harvest = true;
-      if (a.arch_aspace().AccessedSinceLastCheck(
-              terminal_action == TerminalAction::UpdateAgeAndHarvest ? true : false)) {
-        // The aspace has been accessed since some kind of harvest last happened, so we must do a
-        // new one. Reset our counter of how many pt reclamations we've done based on what kind scan
-        // this is.
-        if (non_terminal_action == NonTerminalAction::FreeUnaccessed) {
-          // This is set to one since we haven't yet performed the harvest, and so if next time the
-          // call to ActiveSinceLastCheck() returns false, then it will be true that one harvest has
-          // been done since last active. Alternative if next time ActiveSinceLastCheck() returns
-          // true, then we'll just re-set this back to 1 again.
-          a.pt_harvest_since_active_locked() = 1;
-        } else {
-          a.pt_harvest_since_active_locked() = 0;
-        }
-      } else if (non_terminal_action == NonTerminalAction::FreeUnaccessed &&
-                 a.pt_harvest_since_active_locked() < 2) {
-        // The aspace hasn't been active, but we haven't yet performed two successive pt
-        // reclamations. Since the first pt reclamation only removes accessed information, the
-        // second is needed to actually do the reclamation.
-        a.pt_harvest_since_active_locked()++;
-      } else {
-        // Either this is not a request to harvest pt information, or enough pt harvesting has been
-        // done, and so we can skip as the aspace should now be at a fixed point with no new
-        // information.
-        harvest = false;
-      }
-      if (harvest) {
-        [[maybe_unused]] zx_status_t result = a.arch_aspace().HarvestAccessed(
-            a.base(), a.size() / kPageSize, non_terminal_action, terminal_action);
-        DEBUG_ASSERT(result == ZX_OK);
-        vm_aspace_accessed_harvests_performed.Add(1);
-      } else {
-        vm_aspace_accessed_harvests_skipped.Add(1);
-      }
-    }
-  }
 }

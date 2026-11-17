@@ -78,7 +78,7 @@ constexpr size_t kVmMappingStateAlign = 8;
 
 // Size of the Rust-defined fields of VmAspaceState between its two locks; see vm_aspace.h for the
 // full layout.
-constexpr size_t kVmAspaceStateRustHeadSize = 112;
+constexpr size_t kVmAspaceStateRustHeadSize = 128;
 
 // Size and alignment for the VmAspace canary, stored in C++ OpaqueStorage apart from the state so
 // that it fills the hole after the reference count.

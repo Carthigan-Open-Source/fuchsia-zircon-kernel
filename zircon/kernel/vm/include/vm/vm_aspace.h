@@ -12,8 +12,6 @@
 #include <zircon/types.h>
 
 #include <arch/aspace.h>
-#include <fbl/intrusive_double_list.h>
-#include <fbl/intrusive_wavl_tree.h>
 #include <fbl/macros.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
@@ -58,7 +56,7 @@ static_assert(kVmAspaceStateRegionLockOffset % kVmAspaceStateLockAlign == 0);
 static_assert(kVmAspaceStateArchAspaceOffset % alignof(ArchVmAspace) == 0);
 static_assert(kVmAspaceStateRustTailOffset % alignof(void*) == 0);
 
-class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCounted<VmAspace> {
+class VmAspace : public fbl::RefCounted<VmAspace> {
  public:
   enum class Type : uint8_t {
     User = 0,
@@ -120,8 +118,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   zx_status_t Destroy();
 
   // simple accessors
-  vaddr_t base() const;
-  size_t size() const;
   const char* name() const;
   ArchVmAspace& arch_aspace() {
     return *state_member<ArchVmAspace>(kVmAspaceStateArchAspaceOffset);
@@ -138,23 +134,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // accessor for singleton kernel address space
   static VmAspace* kernel_aspace() { return kernel_aspace_; }
 
-  void Dump(bool verbose) const;
-
-  static void DropAllUserPageTables();
-  void DropUserPageTables();
-
-  static void DumpAllAspaces(bool verbose);
-
-  // Harvests all accessed information across all user mappings and updates any page age
-  // information for terminal mappings, and potentially harvests page tables depending on the
-  // passed in action. This requires holding the aspaces_list_lock_ over the entire duration and
-  // whilst not a commonly used lock this function should still only be called infrequently to
-  // avoid monopolizing the lock.
-  using NonTerminalAction = ArchVmAspace::NonTerminalAction;
-  using TerminalAction = ArchVmAspace::TerminalAction;
-  static void HarvestAllUserAccessedBits(NonTerminalAction non_terminal_action,
-                                         TerminalAction terminal_action);
-
   // Convenience method for traversing the tree of VMARs to find the deepest
   // VMAR in the tree that includes *va*.
   // Returns nullptr if the aspace has been destroyed or is not yet initialized.
@@ -166,9 +145,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   // TODO(teisenbe): remove uses of these in favor of new VMAR interfaces
   zx_status_t AllocPhysical(const char* name, size_t size, void** ptr, uint8_t align_pow2,
                             paddr_t paddr, uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-
-  // Returns whether this aspace is currently set to be a high memory priority.
-  bool IsHighMemoryPriority() const;
 
  protected:
   // Share the aspace lock with VmAddressRegion/VmMapping so they can serialize
@@ -222,6 +198,9 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   fbl::RefPtr<VmAddressRegion>& root_vmar_locked() TA_REQ(lock());
   fbl::RefPtr<VmMapping>& vdso_code_mapping_locked() TA_REQ(lock());
 
+  // Returns whether this aspace is currently set to be a high memory priority.
+  bool IsHighMemoryPriority() const;
+
   // Rust canary, first so that it fills the hole after the reference count.
   OpaqueStorage<kVmAspaceCanarySize, kVmAspaceCanaryAlign> canary_storage_;
   OpaqueStorage<kVmAspaceStateSize, kVmAspaceStateAlign> opaque_storage_;
@@ -233,10 +212,6 @@ class VmAspace : public fbl::DoublyLinkedListable<VmAspace*>, public fbl::RefCou
   }
 
   crypto::Prng& aslr_prng() { return *state_member<crypto::Prng>(kVmAspaceStateAslrPrngOffset); }
-
-  DECLARE_SINGLETON_MUTEX(AspaceListLock);
-  static fbl::DoublyLinkedList<VmAspace*> aspaces_list_ TA_GUARDED(AspaceListLock::Get());
-  uint8_t& pt_harvest_since_active_locked() TA_REQ(AspaceListLock::Get());
 
   // initialization routines need to construct the singleton kernel address space
   // at a particular points in the bootup process
@@ -254,13 +229,13 @@ bool rust_vm_aspace_state_aspace_destroyed(void* storage);
 fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_state_root_vmar(void* storage);
 fbl::RefPtr<VmMapping>* rust_vm_aspace_state_vdso_code_mapping(void* storage);
 void rust_vm_aspace_assert_canary(const VmAspace* aspace);
-vaddr_t rust_vm_aspace_base(const VmAspace* aspace);
-size_t rust_vm_aspace_size(const VmAspace* aspace);
 const char* rust_vm_aspace_name(const VmAspace* aspace);
 bool rust_vm_aspace_is_user(const VmAspace* aspace);
 const uint8_t* rust_vm_aspace_aslr_seed(const VmAspace* aspace);
 void rust_vm_aspace_set_aspace_destroyed_locked(VmAspace* aspace);
-uint8_t* rust_vm_aspace_pt_harvest_since_active_locked(VmAspace* aspace);
+void rust_vm_aspace_list_push_back(VmAspace* aspace);
+void rust_vm_aspace_list_push_front(VmAspace* aspace);
+void rust_vm_aspace_list_erase(VmAspace* aspace);
 fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
 fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
 zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
@@ -268,14 +243,10 @@ zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, si
                                           uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
 bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
 VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
-void rust_vm_aspace_drop_user_page_tables(VmAspace* aspace);
-void rust_vm_aspace_dump(const VmAspace* aspace, bool verbose);
 bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
 VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
 }
 
-inline vaddr_t VmAspace::base() const { return rust_vm_aspace_base(this); }
-inline size_t VmAspace::size() const { return rust_vm_aspace_size(this); }
 inline const char* VmAspace::name() const { return rust_vm_aspace_name(this); }
 inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
 inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
@@ -284,9 +255,6 @@ inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
 inline void VmAspace::AssertCanary() const { rust_vm_aspace_assert_canary(this); }
 inline void VmAspace::set_aspace_destroyed_locked() {
   rust_vm_aspace_set_aspace_destroyed_locked(this);
-}
-inline uint8_t& VmAspace::pt_harvest_since_active_locked() {
-  return *rust_vm_aspace_pt_harvest_since_active_locked(this);
 }
 inline const uint8_t* VmAspace::aslr_seed() const { return rust_vm_aspace_aslr_seed(this); }
 inline fbl::RefPtr<VmAddressRegion>& VmAspace::root_vmar_locked() {

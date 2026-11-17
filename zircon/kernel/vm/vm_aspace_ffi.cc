@@ -44,19 +44,5 @@ FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace) { return aspace->Destroy(); }
 
-FFI_ALWAYS_INLINE void cpp_vm_aspace_drop_all_user_page_tables() {
-  VmAspace::DropAllUserPageTables();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_dump_all_aspaces(bool verbose) {
-  VmAspace::DumpAllAspaces(verbose);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_harvest_all_user_accessed_bits(
-    ArchVmAspaceInterface::NonTerminalAction non_terminal_action,
-    ArchVmAspaceInterface::TerminalAction terminal_action) {
-  VmAspace::HarvestAllUserAccessedBits(non_terminal_action, terminal_action);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_aspace_free(VmAspace* aspace) { delete aspace; }
 }
