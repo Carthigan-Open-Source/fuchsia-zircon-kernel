@@ -121,21 +121,9 @@ pub fn platform_halt_cpu() {
     HALTED_CPUS.fetch_or(cpu_num_to_mask(curr_cpu_num()), Ordering::SeqCst);
 }
 
-/// FFI trampoline for [`platform_halt_cpu`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_halt_cpu() {
-    platform_halt_cpu();
-}
-
 /// Returns true iff this platform supports [`platform_suspend_cpu`].
 pub fn platform_supports_suspend_cpu() -> bool {
     false
-}
-
-/// FFI trampoline for [`platform_supports_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
-    platform_supports_suspend_cpu()
 }
 
 /// Suspends the calling CPU.
@@ -143,32 +131,14 @@ pub fn platform_suspend_cpu(_allow_domain: bool) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
-/// FFI trampoline for [`platform_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
-    platform_suspend_cpu(allow_domain)
-}
-
 /// Returns true iff this platform supports [`platform_suspend_system`].
 pub fn platform_supports_suspend_system() -> bool {
     false
 }
 
-/// FFI trampoline for [`platform_supports_suspend_system`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
-    platform_supports_suspend_system()
-}
-
 /// Suspends the entire system from the boot CPU.
 pub fn platform_suspend_system() -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
-}
-
-/// FFI trampoline for [`platform_suspend_system`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_suspend_system() -> Result<(), Status> {
-    platform_suspend_system()
 }
 
 // TODO(https://fxbug.dev/42180675): Refactor platform_panic_start.
@@ -189,12 +159,6 @@ pub fn platform_panic_start(halt_others: bool) {
     if halt_others {
         halt_other_cpus();
     }
-}
-
-/// FFI trampoline for [`platform_panic_start`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_panic_start(halt_others: bool) {
-    platform_panic_start(halt_others);
 }
 
 /// Platform-specific actions to be taken in a halt situation.
@@ -265,14 +229,4 @@ pub fn platform_specific_halt(
     loop {
         x86_hlt();
     }
-}
-
-/// FFI trampoline for [`platform_specific_halt`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_specific_halt(
-    suggested_action: PlatformHaltAction,
-    reason: ZirconCrashReason,
-    halt_on_panic: bool,
-) -> ! {
-    platform_specific_halt(suggested_action, reason, halt_on_panic)
 }

@@ -68,7 +68,6 @@ enum UartDriverKind {
 #[derive(Clone, Copy, Debug, Default)]
 struct UartDriverInfo {
     kind: UartDriverKind,
-    has_irq: bool,
     irq: u32,
     has_simple_cfg: bool,
     cfg_flags: u32,
@@ -77,7 +76,7 @@ struct UartDriverInfo {
 }
 
 zr::static_assert_size_and_align!(UartDriverKind, 4, 4);
-zr::static_assert_size_and_align!(UartDriverInfo, 40, 8);
+zr::static_assert_size_and_align!(UartDriverInfo, 32, 8);
 
 unsafe extern "C" {
     fn cpp_uart_enabled() -> bool;
@@ -929,6 +928,18 @@ pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
 /// Post-VM handoff for the UART driver.
 pub fn uart_driver_handoff_post_vm(_serial: &uart_all_Driver) {}
 
+/// Returns the IRQ vector to register for `irq_num`, or `None` if no IRQ is wired to `irq_num`.
+fn platform_uart_get_irq_number(irq_num: u32) -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (irq_num != 0).then(|| crate::arch_rs::x86::ioapic::apic_io_isa_to_global(irq_num as u8))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Some(irq_num)
+    }
+}
+
 /// Late handoff for the UART driver (allocates RX buffer and configures interrupts or polling).
 ///
 /// # Safety
@@ -961,11 +972,11 @@ pub unsafe fn uart_driver_handoff_late(_serial: &uart_all_Driver) {
     let uart_irq = match info.kind {
         UartDriverKind::Mmio => {
             root_resource_filter_add_deny_region(info.io_base, info.io_size, ZX_RSRC_KIND_MMIO);
-            info.has_irq.then_some(info.irq)
+            platform_uart_get_irq_number(info.irq)
         }
         UartDriverKind::Pio => {
             root_resource_filter_add_deny_region(info.io_base, info.io_size, ZX_RSRC_KIND_IOPORT);
-            info.has_irq.then_some(info.irq)
+            platform_uart_get_irq_number(info.irq)
         }
         UartDriverKind::Null => {
             // No IRQ Handler for null driver.

@@ -124,8 +124,7 @@ fn halt_other_cpus() {
 /// Informs the system that a panic message is about to be printed and that
 /// `platform_halt` will be called shortly.  `halt_others` says whether the
 /// other CPUs are stopped first.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_panic_start(halt_others: bool) {
+pub fn platform_panic_start(halt_others: bool) {
     arch_disable_ints();
     debuglog::dlog_panic_start();
 
@@ -141,8 +140,7 @@ pub extern "C" fn rust_platform_panic_start(halt_others: bool) {
 }
 
 /// Stops the calling CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_halt_cpu() -> ! {
+pub fn platform_halt_cpu() -> ! {
     let status = power_cpu_off();
 
     // Should not have returned
@@ -150,38 +148,29 @@ pub extern "C" fn rust_platform_halt_cpu() -> ! {
 }
 
 /// Whether this platform supports `platform_suspend_cpu`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
+pub fn platform_supports_suspend_cpu() -> bool {
     false
 }
 
 /// Suspending a CPU is not supported on this platform.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_suspend_cpu(_allow_domain_power_down: bool) -> Result<(), Status> {
+pub fn platform_suspend_cpu(_allow_domain_power_down: bool) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
 /// Whether this platform supports `platform_suspend_system`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
+pub fn platform_supports_suspend_system() -> bool {
     false
 }
 
 /// Suspending the system is not supported on this platform.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_suspend_system() -> Result<(), Status> {
+pub fn platform_suspend_system() -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
-/// Queries the power state of `cpu_id` from the SEE, into `out_state`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_get_cpu_state(
-    cpu_id: cpu_num_t,
-    out_state: &mut PowerCpuState,
-) -> Result<(), Status> {
+/// Queries the power state of `cpu_id` from the SEE.
+pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     debug_assert!((cpu_id as usize) < SMP_MAX_CPUS);
-    *out_state = power_get_cpu_state(arch_cpu_num_to_hart_id(cpu_id) as u64)?;
-    Ok(())
+    power_get_cpu_state(arch_cpu_num_to_hart_id(cpu_id) as u64)
 }
 
 /// The processors of the system topology, each with its riscv64 information.
@@ -517,7 +506,7 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
         let (jtrace, _) = leftover.split_at_mut(jtrace_size);
         let jtrace_len = jtrace.len();
         // SAFETY: `allocate_persistent_ram` runs once during single-CPU early
-        // platform initialization (`rust_platform_early_init`), so
+        // platform initialization (`platform_early_init`), so
         // `jtrace_set_location` is never called concurrently with itself or
         // `jtrace_dump(TraceBufferType::Recovered)`. `jtrace` is the tail of
         // the initialized persistent RAM range, which stays mapped and valid
@@ -534,8 +523,12 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
 
 /// Early platform initialization: claims the persistent RAM and brings up the
 /// PMM from the handoff memory map.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_early_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU during single-threaded early boot while the physboot
+/// handoff remains valid.
+pub unsafe fn platform_early_init() {
     let mut nvram_size = 0usize;
     // SAFETY: `nvram_size` is a live local that the callee fills in.
     let nvram = unsafe { cpp_phys_handoff_nvram(&mut nvram_size) };
@@ -564,8 +557,7 @@ pub extern "C" fn rust_platform_early_init() {
 }
 
 /// Platform initialization before the VM is up.  Nothing to do here.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_prevm_init() {}
+pub fn platform_prevm_init() {}
 
 // Called after the heap is up but before the system is multithreaded.
 fn platform_init_pre_thread(_level: init::LkInitLevel) {}
@@ -573,8 +565,12 @@ fn platform_init_pre_thread(_level: init::LkInitLevel) {}
 init::lk_init_hook!(platform_init_pre_thread, platform_init_pre_thread, init::LK_INIT_LEVEL_VM);
 
 /// Platform initialization once threading is up: starts the secondary CPUs.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU after [`init_topology`] has run and before secondary CPUs
+/// start.
+pub unsafe fn platform_init() {
     topology_cpu_init();
 }
 
@@ -586,8 +582,7 @@ init::lk_init_hook!(platform_postvm, platform_init_postvm, init::LK_INIT_LEVEL_V
 /// Halts the system the platform's way: reboots or shuts down as
 /// `suggested_action` asks, drops into the panic shell after a panic when
 /// `halt_on_panic` is set, and otherwise spins forever.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_specific_halt(
+pub fn platform_specific_halt(
     suggested_action: PlatformHaltAction,
     reason: ZirconCrashReason,
     halt_on_panic: bool,

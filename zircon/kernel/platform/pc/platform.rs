@@ -88,7 +88,12 @@ fn platform_init_crashlog() {
 }
 
 /// Super early platform initialization, before almost everything.
-fn platform_early_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU during single-threaded early boot while the physboot
+/// handoff remains valid.
+pub unsafe fn platform_early_init() {
     /* extract bootloader data while still accessible */
     /* this includes debug uart config, etc. */
     platform_save_bootloader_data();
@@ -105,20 +110,8 @@ fn platform_early_init() {
     }
 }
 
-/// FFI entry point for [`platform_early_init`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_early_init() {
-    platform_early_init();
-}
-
 /// Perform any set up required before virtual memory is enabled, or the heap is set up.
-fn platform_prevm_init() {}
-
-/// FFI entry point for [`platform_prevm_init`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_prevm_init() {
-    platform_prevm_init();
-}
+pub fn platform_prevm_init() {}
 
 /// SMP topology discovery state populated during [`traverse_topology`] and consumed by
 /// [`platform_init_smp`] on the bootstrap processor.
@@ -463,14 +456,18 @@ fn update_smbios_system_info(
 }
 
 /// Later platform initialization, after the kernel heap is set up.
-fn platform_init() {
+///
+/// # Safety
+///
+/// Must be called once on the boot CPU before starting secondary CPUs and before `end_handoff`.
+pub unsafe fn platform_init() {
     platform_init_crashlog();
 
     // Initialize all PvEoi instances and SMBIOS information prior to starting secondary CPUs.
     PvEoi::init_all();
 
-    // SAFETY: `platform_init` runs once on the boot CPU before starting secondary CPUs and before
-    // `EndHandoff()`.
+    // SAFETY: Caller guarantees `platform_init` runs once on the boot CPU before starting
+    // secondary CPUs and before `end_handoff`.
     unsafe { super::smbios::pc_init_smbios() };
 
     let _ = super::smbios::walk_structs(|version, h, raw_bytes, st| {
@@ -486,25 +483,9 @@ fn platform_init() {
     platform_init_smp();
 }
 
-/// FFI entry point for [`platform_init`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_init() {
-    platform_init();
-}
-
 /// Queries the power state of `cpu_id`.
 pub fn platform_get_cpu_state(_cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     Err(Status::NOT_SUPPORTED)
-}
-
-/// FFI entry point for [`platform_get_cpu_state`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_get_cpu_state(
-    cpu_id: cpu_num_t,
-    out_state: &mut PowerCpuState,
-) -> Result<(), Status> {
-    *out_state = platform_get_cpu_state(cpu_id)?;
-    Ok(())
 }
 
 /// Unit tests for PC platform initialization helpers.

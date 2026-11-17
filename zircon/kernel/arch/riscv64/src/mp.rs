@@ -19,7 +19,6 @@ unsafe extern "C" {
     pub static mut riscv64_num_cpus: u32;
     fn cpp_interrupt_send_ipi(cpu_mask: cpu_mask_t, ipi: MpIpi) -> Result<(), Status>;
     fn cpp_interrupt_init_percpu();
-    fn cpp_platform_halt_cpu();
 }
 
 /// Per-CPU structure aligned on the architectural cache line boundary (64 bytes).
@@ -410,13 +409,11 @@ pub unsafe extern "C" fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEven
     crate::kernel::thread::preempt_disable();
     // SAFETY: The caller guarantees `flush_done` points at a live `MpUnplugEvent`, the current
     // `Thread` is initialized, and no spinlocks or active `ChainLockTransaction` are held;
-    // signalling it is the last thing this CPU does before halting, and `cpp_platform_halt_cpu`
-    // takes no arguments and does not return.
+    // signalling it is the last thing this CPU does before halting.
     unsafe {
         crate::kernel::mp::unplug_event_signal(flush_done);
-        cpp_platform_halt_cpu();
     }
-    panic!("control should never reach here");
+    crate::generic_riscv64::platform::platform_halt_cpu()
 }
 
 /// Prepare for CPU unplug.

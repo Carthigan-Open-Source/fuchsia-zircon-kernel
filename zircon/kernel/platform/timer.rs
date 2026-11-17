@@ -389,8 +389,6 @@ unsafe extern "C" {
         mono_ticks: InstantMonoTicks,
         out_raw_ticks: *mut i64,
     ) -> bool;
-    fn cpp_platform_set_oneshot_timer(deadline: i64) -> zx_types::zx_status_t;
-    fn cpp_platform_stop_timer();
     /// Pauses the monotonic clock during system suspend entry.
     fn cpp_timer_pause_monotonic();
     /// Resumes the monotonic clock during system suspend exit.
@@ -710,17 +708,35 @@ pub fn timer_convert_mono_to_raw_ticks(mono_ticks: InstantMonoTicks) -> Option<i
 /// when it fires, to the raw ticks value `deadline`.
 #[inline]
 pub fn platform_set_oneshot_timer(deadline: i64) -> Result<(), zx_status::Status> {
-    // SAFETY: Calling this FFI function has no memory-safety preconditions; it only programs the
-    // calling CPU's platform timer.
-    zx_status::Status::ok(unsafe { cpp_platform_set_oneshot_timer(deadline) })
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm_generic_timer::platform_set_oneshot_timer(deadline)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::timer::platform_set_oneshot_timer(deadline)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::timer::platform_set_oneshot_timer(deadline)
+    }
 }
 
 /// Clears the calling CPU's hardware oneshot timer.
 #[inline]
 pub fn platform_stop_timer() {
-    // SAFETY: Calling this FFI function has no memory-safety preconditions; it only stops the
-    // calling CPU's platform timer.
-    unsafe { cpp_platform_stop_timer() }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm_generic_timer::platform_stop_timer();
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::timer::platform_stop_timer();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::timer::platform_stop_timer();
+    }
 }
 
 /// Shuts down the calling CPU's platform timer.

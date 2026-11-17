@@ -123,14 +123,6 @@ pub enum PanicStartHaltOtherCpus {
     Yes,
 }
 
-unsafe extern "C" {
-    fn cpp_platform_specific_halt(
-        suggested_action: PlatformHaltAction,
-        reason: ZirconCrashReason,
-        halt_on_panic: bool,
-    ) -> !;
-}
-
 use super::debug::platform_serial_drain_tx;
 pub use super::debug::{platform_serial_is_suspended, platform_serial_suspended_at};
 
@@ -147,8 +139,14 @@ pub fn platform_supports_suspend_cpu() -> bool {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::rust_platform_supports_suspend_cpu()
+        crate::generic_riscv64::platform::platform_supports_suspend_cpu()
     }
+}
+
+/// FFI trampoline for [`platform_supports_suspend_cpu`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
+    platform_supports_suspend_cpu()
 }
 
 /// Suspends the calling CPU.
@@ -208,10 +206,23 @@ pub unsafe fn platform_suspend_cpu(
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::rust_platform_suspend_cpu(
+        crate::generic_riscv64::platform::platform_suspend_cpu(
             allow_domain == PlatformAllowDomainPowerDown::Yes,
         )
     }
+}
+
+/// FFI trampoline for [`platform_suspend_cpu`].
+///
+/// # Safety
+///
+/// As for [`platform_suspend_cpu`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_platform_suspend_cpu(
+    allow_domain: PlatformAllowDomainPowerDown,
+) -> Result<(), Status> {
+    // SAFETY: Caller upholds `platform_suspend_cpu`'s preconditions.
+    unsafe { platform_suspend_cpu(allow_domain) }
 }
 
 /// Returns `true` iff this platform supports [`platform_suspend_system`].
@@ -227,8 +238,14 @@ pub fn platform_supports_suspend_system() -> bool {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::rust_platform_supports_suspend_system()
+        crate::generic_riscv64::platform::platform_supports_suspend_system()
     }
+}
+
+/// FFI trampoline for [`platform_supports_suspend_system`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
+    platform_supports_suspend_system()
 }
 
 /// Suspends the entire system from the boot CPU after all secondary CPUs have been powered off.
@@ -263,8 +280,19 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::rust_platform_suspend_system()
+        crate::generic_riscv64::platform::platform_suspend_system()
     }
+}
+
+/// FFI trampoline for [`platform_suspend_system`].
+///
+/// # Safety
+///
+/// As for [`platform_suspend_system`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_platform_suspend_system() -> Result<(), Status> {
+    // SAFETY: Caller upholds `platform_suspend_system`'s preconditions.
+    unsafe { platform_suspend_system() }
 }
 
 /// Queries the current power state of `cpu_id` from the platform layer.
@@ -280,10 +308,18 @@ pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status
     }
     #[cfg(target_arch = "riscv64")]
     {
-        let mut state = PowerCpuState::Off;
-        crate::generic_riscv64::platform::rust_platform_get_cpu_state(cpu_id, &mut state)?;
-        Ok(state)
+        crate::generic_riscv64::platform::platform_get_cpu_state(cpu_id)
     }
+}
+
+/// FFI trampoline for [`platform_get_cpu_state`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_platform_get_cpu_state(
+    cpu_id: cpu_num_t,
+    out_state: &mut PowerCpuState,
+) -> Result<(), Status> {
+    *out_state = platform_get_cpu_state(cpu_id)?;
+    Ok(())
 }
 
 #[inline]
@@ -292,8 +328,22 @@ fn platform_specific_halt(
     reason: ZirconCrashReason,
     halt_on_panic: bool,
 ) -> ! {
-    // SAFETY: `cpp_platform_specific_halt` halts or reboots the system and never returns.
-    unsafe { cpp_platform_specific_halt(suggested_action, reason, halt_on_panic) }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::generic_arm::platform_specific_halt(suggested_action, reason, halt_on_panic)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::platform_pc::power::platform_specific_halt(suggested_action, reason, halt_on_panic)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::generic_riscv64::platform::platform_specific_halt(
+            suggested_action,
+            reason,
+            halt_on_panic,
+        )
+    }
 }
 
 /// Common platform halt path. This handles some tasks we always want to make
@@ -395,7 +445,7 @@ pub fn platform_panic_start_with_option(option: PanicStartHaltOtherCpus) {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::rust_platform_panic_start(halt_other_cpus);
+        crate::generic_riscv64::platform::platform_panic_start(halt_other_cpus);
     }
 }
 

@@ -197,12 +197,6 @@ pub fn platform_panic_start(halt_others: bool) {
     }
 }
 
-/// FFI entry point for [`platform_panic_start`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_panic_start(halt_others: bool) {
-    platform_panic_start(halt_others);
-}
-
 /// Stops the calling CPU.
 ///
 /// # Safety
@@ -219,37 +213,14 @@ pub unsafe fn platform_halt_cpu() -> ! {
     panic!("power_cpu_off returned {}", Status::result_into_raw(result) as u32);
 }
 
-/// FFI entry point for [`platform_halt_cpu`].
-///
-/// # Safety
-///
-/// As for [`platform_halt_cpu`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_halt_cpu() -> ! {
-    // SAFETY: The caller meets `platform_halt_cpu`'s requirements.
-    unsafe { platform_halt_cpu() }
-}
-
 /// Returns true iff this platform supports [`platform_suspend_cpu`].
 pub fn platform_supports_suspend_cpu() -> bool {
     CPU_SUSPEND_SUPPORTED.load()
 }
 
-/// FFI entry point for [`platform_supports_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
-    platform_supports_suspend_cpu()
-}
-
 /// Returns true iff this platform supports [`platform_suspend_system`].
 pub fn platform_supports_suspend_system() -> bool {
     SYSTEM_SUSPEND_SUPPORTED.load()
-}
-
-/// FFI entry point for [`platform_supports_suspend_system`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
-    platform_supports_suspend_system()
 }
 
 // TODO(https://fxbug.dev/417558115): Expand to include a deadline parameter
@@ -393,17 +364,6 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
     result.map(|_| ())
 }
 
-/// FFI entry point for [`platform_suspend_cpu`].
-///
-/// # Safety
-///
-/// As for [`platform_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
-    // SAFETY: The caller meets `platform_suspend_cpu`'s requirements.
-    unsafe { platform_suspend_cpu(allow_domain) }
-}
-
 /// Suspends the entire system from the boot CPU after all secondary CPUs have been powered off.
 ///
 /// # Safety
@@ -534,17 +494,6 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     suspend_status
 }
 
-/// FFI entry point for [`platform_suspend_system`].
-///
-/// # Safety
-///
-/// As for [`platform_suspend_system`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_suspend_system() -> Result<(), Status> {
-    // SAFETY: The caller meets `platform_suspend_system`'s requirements.
-    unsafe { platform_suspend_system() }
-}
-
 /// Start the given cpu, whose MPIDR is `mpid`, in a way the platform finds appropriate. `context`
 /// contains an opaque value passed through to the new cpu for the bootstrap code that the cpu
 /// starts on. Most likely the context is a pointer to a data structure or the stack for the cpu to
@@ -583,16 +532,6 @@ pub unsafe fn platform_start_cpu(cpu_id: cpu_num_t, mpid: u64, context: u64) -> 
 pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     debug_assert!((cpu_id as usize) < SMP_MAX_CPUS);
     power_get_cpu_state(cpu_num_to_mpidr(cpu_id))
-}
-
-/// FFI entry point for [`platform_get_cpu_state`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_get_cpu_state(
-    cpu_id: cpu_num_t,
-    out_state: &mut PowerCpuState,
-) -> Result<(), Status> {
-    *out_state = platform_get_cpu_state(cpu_id)?;
-    Ok(())
 }
 
 /// Registers every processor in the system topology and starts the secondary ones.
@@ -850,7 +789,7 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
 ///
 /// Must be called once, on the boot CPU during single-threaded early boot, after
 /// `arm64_feature_init` and before any CPU reaches the start, halt or suspend paths in this file.
-unsafe fn platform_early_init() {
+pub unsafe fn platform_early_init() {
     // SAFETY: The caller runs this once, on the boot CPU, before anything uses `CONTROL_REGION`.
     let Ok(()) = unsafe { Pin::static_ref(&CONTROL_REGION).init_pin(ControlRegion::init()) };
 
@@ -886,34 +825,17 @@ unsafe fn platform_early_init() {
     unsafe { arm64_mmu_early_init() };
 }
 
-/// FFI entry point for [`platform_early_init`].
-///
-/// # Safety
-///
-/// As for [`platform_early_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_early_init() {
-    // SAFETY: The caller meets `platform_early_init`'s requirements.
-    unsafe { platform_early_init() };
-}
-
 /// Performs any set up required before virtual memory is enabled, or the heap is set up.
-fn platform_prevm_init() {}
-
-/// FFI entry point for [`platform_prevm_init`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_prevm_init() {
-    platform_prevm_init();
-}
+pub fn platform_prevm_init() {}
 
 /// Later init, after the kernel has come up.
 ///
 /// # Safety
 ///
 /// Must be called once, on the boot CPU from a thread whose `Thread` is initialized (`bootstrap2`
-/// in `top/main.cc`), after [`platform_early_init`] and `init_topology` have run and before any
+/// in `top/main.rs`), after [`platform_early_init`] and `init_topology` have run and before any
 /// secondary CPU has started.
-unsafe fn platform_init() {
+pub unsafe fn platform_init() {
     if psci_is_cpu_suspend_supported() {
         // If this PSCI implementation supports OSI mode, use it.
         if psci_is_set_suspend_mode_supported() {
@@ -994,17 +916,6 @@ unsafe fn platform_init() {
     unsafe { topology_cpu_init() };
 }
 
-/// FFI entry point for [`platform_init`].
-///
-/// # Safety
-///
-/// As for [`platform_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_init() {
-    // SAFETY: The caller meets `platform_init`'s requirements.
-    unsafe { platform_init() };
-}
-
 /// Prepares for CPU unplug. The platform may want to shift around external interrupts at this
 /// time.
 #[unsafe(no_mangle)]
@@ -1021,7 +932,7 @@ pub extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status
 /// The platform specific actions to be taken in a halt situation: reboots or shuts down as
 /// `suggested_action` asks, drops into the panic shell after a panic unless it reboots, and
 /// otherwise spins forever.
-fn platform_specific_halt(
+pub fn platform_specific_halt(
     suggested_action: PlatformHaltAction,
     reason: ZirconCrashReason,
     halt_on_panic: bool,
@@ -1069,16 +980,6 @@ fn platform_specific_halt(
     loop {
         wfi();
     }
-}
-
-/// FFI entry point for [`platform_specific_halt`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_specific_halt(
-    suggested_action: PlatformHaltAction,
-    reason: ZirconCrashReason,
-    halt_on_panic: bool,
-) -> ! {
-    platform_specific_halt(suggested_action, reason, halt_on_panic)
 }
 
 /// Initialize Resource system after the heap is initialized.

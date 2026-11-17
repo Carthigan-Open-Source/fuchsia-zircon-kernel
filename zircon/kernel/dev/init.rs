@@ -6,7 +6,9 @@
 
 //! Kernel driver handoff initialization stages, mirroring `<dev/init.h>`.
 
-use handoff::{ArchPhysHandoff, PhysHandoff};
+#[cfg(not(target_arch = "x86_64"))]
+use handoff::ArchPhysHandoff;
+use handoff::PhysHandoff;
 
 use crate::platform_rs::debug::{
     uart_driver_handoff_early, uart_driver_handoff_late, uart_driver_handoff_post_vm,
@@ -29,6 +31,7 @@ pub unsafe extern "C" fn DriverHandoffEarly(handoff: &PhysHandoff) {
     // SAFETY: `handoff` is the valid physboot handoff structure for the early handoff stage.
     unsafe {
         uart_driver_handoff_early(&handoff.uart);
+        #[cfg(not(target_arch = "x86_64"))]
         PlatformDriverHandoffEarly(&handoff.arch_handoff);
     }
 }
@@ -43,6 +46,7 @@ pub unsafe extern "C" fn DriverHandoffEarly(handoff: &PhysHandoff) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DriverHandoffPostVm(handoff: &PhysHandoff) {
     uart_driver_handoff_post_vm(&handoff.uart);
+    #[cfg(not(target_arch = "x86_64"))]
     // SAFETY: `handoff` is the valid physboot handoff structure for the post-VM handoff stage.
     unsafe {
         PlatformDriverHandoffPostVm(&handoff.arch_handoff);
@@ -61,10 +65,12 @@ pub unsafe extern "C" fn DriverHandoffLate(handoff: &PhysHandoff) {
     // SAFETY: `handoff` is the valid physboot handoff structure for the late handoff stage.
     unsafe {
         uart_driver_handoff_late(&handoff.uart);
+        #[cfg(not(target_arch = "x86_64"))]
         PlatformDriverHandoffLate(&handoff.arch_handoff);
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 unsafe extern "C" {
     /// Early platform-specific driver initialization routine.
     fn PlatformDriverHandoffEarly(arch_handoff: &ArchPhysHandoff);

@@ -26,11 +26,7 @@ kernel_rust_mod("generic-arm-rs") {
 }
 
 source_set("generic-arm") {
-  sources = [
-    "dev-init.cc",
-    "platform.cc",
-    "uart.cc",
-  ]
+  sources = [ "dev-init.cc" ]
 
   deps = [
     ":generic-arm-rs",

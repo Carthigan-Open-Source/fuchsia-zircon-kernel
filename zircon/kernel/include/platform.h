@@ -35,15 +35,6 @@ struct PlatformCpuResumeState {
 #endif
 };
 
-/* super early platform initialization, before almost everything */
-extern "C" void platform_early_init();
-
-/* Perform any set up required before virtual memory is enabled, or the heap is set up. */
-extern "C" void platform_prevm_init();
-
-/* later init, after the kernel has come up */
-extern "C" void platform_init();
-
 /* platform_halt halts the system and performs the |suggested_action|.
  *
  * This function is used in both the graceful shutdown and panic paths so it
@@ -60,25 +51,9 @@ __NO_RETURN inline void platform_halt(platform_halt_action suggested_action,
   rust_platform_halt(suggested_action, reason);
 }
 
-/* The platform specific actions to be taken in a halt situation.  This is a
- * weak symbol meant to be overloaded by platform specific implementations and
- * called from the common |platform_halt| implementation.  Do not call this
- * function directly, call |platform_halt| instead.
- *
- * There is no returning from this function.
- */
-void platform_specific_halt(platform_halt_action suggested_action, zircon_crash_reason_t reason,
-                            bool halt_on_panic) __NO_RETURN;
-extern "C" void cpp_platform_specific_halt(platform_halt_action suggested_action,
-                                           zircon_crash_reason_t reason,
-                                           bool halt_on_panic) __NO_RETURN;
-
-/* optionally stop the current cpu in a way the platform finds appropriate */
-void platform_halt_cpu();
-extern "C" void cpp_platform_halt_cpu();
-
 // Returns true iff this platform supports |platform_suspend_cpu|.
-bool platform_supports_suspend_cpu();
+extern "C" bool rust_platform_supports_suspend_cpu();
+inline bool platform_supports_suspend_cpu() { return rust_platform_supports_suspend_cpu(); }
 
 // Specifies whether this suspend operation is limited to the calling CPU or may
 // power down the encapsulating power domain.
@@ -127,10 +102,14 @@ enum class PlatformAllowDomainPowerDown : bool { No, Yes };
 // live.  Right now, it's done in |IdlePowerThread::UpdateMonotonicClock|,
 // however, it might be better to move some of that logic down into the platform
 // layer (perhaps within |platform_suspend_cpu|).
-zx_status_t platform_suspend_cpu(PlatformAllowDomainPowerDown allow_domain);
+extern "C" zx_status_t rust_platform_suspend_cpu(PlatformAllowDomainPowerDown allow_domain);
+inline zx_status_t platform_suspend_cpu(PlatformAllowDomainPowerDown allow_domain) {
+  return rust_platform_suspend_cpu(allow_domain);
+}
 
 // Returns true iff this platform supports |platform_suspend_system|.
-bool platform_supports_suspend_system();
+extern "C" bool rust_platform_supports_suspend_system();
+inline bool platform_supports_suspend_system() { return rust_platform_supports_suspend_system(); }
 
 // Suspend the entire system from the boot CPU after all secondary CPUs have
 // been powered off.
@@ -156,7 +135,8 @@ bool platform_supports_suspend_system();
 // or the platform cannot confirm that every secondary CPU has powered off.
 //
 // May return other errors if the platform rejects the request.
-zx_status_t platform_suspend_system();
+extern "C" zx_status_t rust_platform_suspend_system();
+inline zx_status_t platform_suspend_system() { return rust_platform_suspend_system(); }
 
 // Returns true if this system has a debug serial port that is enabled
 extern "C" bool rust_platform_serial_enabled();
@@ -269,14 +249,14 @@ inline zx_instant_boot_t platform_serial_suspended_at() {
   return rust_platform_serial_suspended_at();
 }
 
-// platform_panic_start informs the system that a panic message is about
-// to be printed and that platform_halt will be called shortly.  The
-// platform should stop other CPUs if requested and do whatever is necessary
-// to safely ensure that the panic message will be visible to the user.
-enum class PanicStartHaltOtherCpus { No = 0, Yes };
-void platform_panic_start(PanicStartHaltOtherCpus option = PanicStartHaltOtherCpus::Yes);
-
 // Get the state of a CPU.
-zx::result<power_cpu_state> platform_get_cpu_state(cpu_num_t cpu_id);
+extern "C" zx_status_t rust_platform_get_cpu_state(cpu_num_t cpu_id, power_cpu_state* out_state);
+inline zx::result<power_cpu_state> platform_get_cpu_state(cpu_num_t cpu_id) {
+  power_cpu_state state{};
+  if (zx_status_t status = rust_platform_get_cpu_state(cpu_id, &state); status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(state);
+}
 
 #endif  // ZIRCON_KERNEL_INCLUDE_PLATFORM_H_

@@ -38,20 +38,6 @@ static_assert(static_cast<uint32_t>(ZirconCrashReason::UserspaceRootJobTerminati
 // Storage for the global halt token singleton
 HaltToken HaltToken::g_instance;
 
-extern "C" {
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_platform_specific_halt(platform_halt_action suggested_action,
-                                                  zircon_crash_reason_t reason,
-                                                  bool halt_on_panic) {
-  platform_specific_halt(suggested_action, reason, halt_on_panic);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_platform_halt_cpu() { platform_halt_cpu(); }
-
-#ifdef __aarch64__
-
 static_assert(sizeof(power_cpu_state) == sizeof(uint32_t));
 static_assert(static_cast<uint32_t>(power_cpu_state::ON) == 0);
 static_assert(static_cast<uint32_t>(power_cpu_state::OFF) == 1);
@@ -63,6 +49,3 @@ static_assert(static_cast<uint32_t>(power_cpu_state::STOP_PENDING) == 6);
 static_assert(static_cast<uint32_t>(power_cpu_state::SUSPENDED) == 7);
 static_assert(static_cast<uint32_t>(power_cpu_state::SUSPEND_PENDING) == 8);
 static_assert(static_cast<uint32_t>(power_cpu_state::RESUME_PENDING) == 9);
-
-#endif  // __aarch64__
-}  // extern "C"

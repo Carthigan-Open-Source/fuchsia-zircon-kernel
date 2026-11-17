@@ -30,6 +30,7 @@ use crate::kernel::thread::{self, DEFAULT_PRIORITY};
 use crate::kernel::types::{BOOT_CPU_ID, SMP_MAX_CPUS, cpu_num_to_mask};
 use crate::lockup_detector::{lockup_init, lockup_percpu_init};
 use crate::platform_rs::timer::{platform_convert_early_ticks, timer_current_mono_ticks};
+use crate::platform_rs::{platform_early_init, platform_init, platform_prevm_init};
 use crate::top::handoff::{BootGlobal, end_handoff, post_handoff_bootstrap};
 use crate::top::init::{lk_init_level, lk_primary_cpu_init_level};
 use crate::userabi::userboot_init;
@@ -69,9 +70,6 @@ define_kcounter!(TIMELINE_INIT, "boot.timeline.init", Sum);
 
 unsafe extern "C" {
     fn dlog_init_early();
-    fn platform_early_init();
-    fn platform_prevm_init();
-    fn platform_init();
     fn topology_init();
     fn kernel_init();
 }
