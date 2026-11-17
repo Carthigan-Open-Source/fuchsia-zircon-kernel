@@ -131,6 +131,7 @@ unsafe extern "C" {
     ) -> !;
 }
 
+use super::debug::platform_serial_drain_tx;
 pub use super::debug::{platform_serial_is_suspended, platform_serial_suspended_at};
 
 /// Returns `true` iff this platform supports [`platform_suspend_cpu`].
@@ -355,6 +356,10 @@ pub fn platform_halt(suggested_action: PlatformHaltAction, reason: ZirconCrashRe
         persistent_dlog_invalidate();
         jtrace_invalidate();
     }
+
+    // Flush any pending debug UART output before handing off to the platform
+    // halt/reboot/shutdown implementation.
+    platform_serial_drain_tx();
 
     // Finally, fall into the platform specific halt handler.
     platform_specific_halt(suggested_action, reason, halt_on_panic);

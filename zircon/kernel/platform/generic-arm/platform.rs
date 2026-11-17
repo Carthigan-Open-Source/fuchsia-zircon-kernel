@@ -46,6 +46,7 @@ use crate::persistent_debuglog_rs::{
     PERSISTENT_RAM_ALLOCATION_GRANULARITY, TARGET_PERSISTENT_DEBUGLOG_SIZE,
 };
 use crate::platform_rs::crashlog::PlatformCrashlog;
+use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
 use crate::platform_rs::timer::{
@@ -690,7 +691,7 @@ static FALLBACK_TOPOLOGY: zbi::TopologyNode = zbi::TopologyNode {
     parent_index: zbi::TOPOLOGY_NO_PARENT,
 };
 
-fn init_topology(_level: init::LkInitLevel) {
+fn init_topology() {
     let mut handoff_count = 0usize;
     // SAFETY: `handoff_count` is a live local that the callee fills in.
     let handoff = unsafe { cpp_phys_handoff_cpu_topology(&mut handoff_count) };
@@ -726,7 +727,7 @@ fn init_topology(_level: init::LkInitLevel) {
     }
 }
 
-init::lk_init_hook!(init_topology, init_topology, init::LK_INIT_LEVEL_VM);
+init::lk_init_hook!(init_topology, |_| init_topology(), init::LK_INIT_LEVEL_VM);
 
 /// Divides `range` up between the crashlog, persistent debug logging and persistent debug tracing.
 ///
@@ -1026,6 +1027,7 @@ fn platform_specific_halt(
     halt_on_panic: bool,
 ) -> ! {
     if suggested_action == PlatformHaltAction::Reboot {
+        platform_serial_drain_tx();
         power_reboot(if reason == ZirconCrashReason::NoCrash {
             PowerRebootFlags::Normal
         } else {
@@ -1033,12 +1035,15 @@ fn platform_specific_halt(
         });
         kprint!("reboot failed\n");
     } else if suggested_action == PlatformHaltAction::RebootBootloader {
+        platform_serial_drain_tx();
         power_reboot(PowerRebootFlags::Bootloader);
         kprint!("reboot-bootloader failed\n");
     } else if suggested_action == PlatformHaltAction::RebootRecovery {
+        platform_serial_drain_tx();
         power_reboot(PowerRebootFlags::Recovery);
         kprint!("reboot-recovery failed\n");
     } else if suggested_action == PlatformHaltAction::Shutdown {
+        platform_serial_drain_tx();
         power_shutdown();
     }
 
@@ -1047,6 +1052,7 @@ fn platform_specific_halt(
         thread::current_get_backtrace(&mut bt);
         bt.print();
         if !halt_on_panic {
+            platform_serial_drain_tx();
             power_reboot(PowerRebootFlags::Panic);
             kprint!("reboot failed\n");
         }

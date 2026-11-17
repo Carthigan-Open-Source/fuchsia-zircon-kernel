@@ -81,7 +81,7 @@ void cpp_uart_get_driver_info(struct UartDriverInfo* out);
 void cpp_uart_init_interrupt(uint32_t uart_irq);
 void cpp_uart_interrupt(void);
 void cpp_uart_enable_rx_interrupt(void);
-bool cpp_uart_tx_drained(void);
+bool cpp_uart_tx_drained(bool lockless);
 void cpp_uart_prepare_for_suspend(void);
 void cpp_uart_wakeup_from_suspend(void);
 bool cpp_uart_read(uint8_t* out_c);

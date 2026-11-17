@@ -32,6 +32,7 @@ use crate::pdev_power::{
     power_shutdown,
 };
 use crate::platform_rs::crashlog::PlatformCrashlog;
+use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
 use crate::top::main::lk_init_secondary_cpus;
@@ -599,6 +600,7 @@ pub extern "C" fn rust_platform_specific_halt(
     );
     match suggested_action {
         PlatformHaltAction::Reboot => {
+            platform_serial_drain_tx();
             power_reboot(if reason == ZirconCrashReason::NoCrash {
                 PowerRebootFlags::Normal
             } else {
@@ -607,14 +609,17 @@ pub extern "C" fn rust_platform_specific_halt(
             kprint!("reboot failed\n");
         }
         PlatformHaltAction::RebootBootloader => {
+            platform_serial_drain_tx();
             power_reboot(PowerRebootFlags::Bootloader);
             kprint!("reboot-bootloader failed\n");
         }
         PlatformHaltAction::RebootRecovery => {
+            platform_serial_drain_tx();
             power_reboot(PowerRebootFlags::Recovery);
             kprint!("reboot-recovery failed\n");
         }
         PlatformHaltAction::Shutdown => {
+            platform_serial_drain_tx();
             power_shutdown();
             kprint!("shutdown failed\n");
         }
@@ -626,6 +631,7 @@ pub extern "C" fn rust_platform_specific_halt(
         current_get_backtrace(&mut bt);
         bt.print();
         if !halt_on_panic {
+            platform_serial_drain_tx();
             power_reboot(PowerRebootFlags::Panic);
             kprint!("reboot failed\n");
         }

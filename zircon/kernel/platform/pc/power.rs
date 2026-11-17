@@ -16,6 +16,7 @@ use crate::jtrace::{TraceBufferType, jtrace_dump};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, cpu_mask_t, cpu_num_to_mask, get_online_mask};
 use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::types::AtomicCpuMask;
+use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::efi_bootbyte_set_reason;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +47,11 @@ static HALTED_CPUS: AtomicCpuMask = AtomicCpuMask::new(0);
 /// back to the generic reset mechanisms. The reason has already been recorded
 /// at that point, so the next boot still honors it.
 fn reboot_with_reason(reason: u64) {
+    // Drain any output printed before invoking UEFI runtime services, and drain
+    // again afterwards in case `efi_bootbyte_set_reason` logged an error.
+    platform_serial_drain_tx();
     efi_bootbyte_set_reason(reason);
+    platform_serial_drain_tx();
     if let Some(config) = x86_get_microarch_config() {
         if let Some(reboot_reason) = config.reboot_reason {
             // SAFETY: `reboot_reason` is a static microarch configuration callback.
@@ -209,6 +214,7 @@ pub fn platform_specific_halt(
     match suggested_action {
         PlatformHaltAction::Shutdown => {
             if c"QEMU" == manufacturer() {
+                platform_serial_drain_tx();
                 // SAFETY: Writing to the QEMU debug exit port on a QEMU virtual machine to power
                 // off the guest.
                 unsafe {

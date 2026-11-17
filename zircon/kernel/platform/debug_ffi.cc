@@ -246,9 +246,15 @@ void EnableUartRxInterrupt() {
   gUart.Visit([](auto& driver) { driver.template EnableRxInterrupt<IrqSave>(); });
 }
 
-bool IsUartTxDrained() {
+bool IsUartTxDrained(bool lockless) {
   bool drained = true;
-  gUart.Visit([&drained](auto& driver) { drained = driver.template TxDrained<IrqSave>(); });
+  gUart.Visit([&drained, lockless](auto& driver) {
+    // Once a panic has started, the panicking CPU or a halted secondary CPU may
+    // already hold `gUart`'s spinlock. Bypass it via `DefaultLockPolicy`
+    // (`NullLockPolicy`), matching `WriteUartPanicChar`, since `TxDrained` only
+    // performs a read-only status register read.
+    drained = lockless ? driver.TxDrained() : driver.template TxDrained<IrqSave>();
+  });
   return drained;
 }
 
@@ -301,7 +307,7 @@ FFI_ALWAYS_INLINE void cpp_uart_interrupt() { HandleUartInterrupt(); }
 
 FFI_ALWAYS_INLINE void cpp_uart_enable_rx_interrupt() { EnableUartRxInterrupt(); }
 
-FFI_ALWAYS_INLINE bool cpp_uart_tx_drained() { return IsUartTxDrained(); }
+FFI_ALWAYS_INLINE bool cpp_uart_tx_drained(bool lockless) { return IsUartTxDrained(lockless); }
 
 FFI_ALWAYS_INLINE void cpp_uart_prepare_for_suspend() { PrepareUartForSuspend(); }
 
