@@ -12,15 +12,35 @@ use crate::platform_rs::timer::DurationMono;
 use bitrs::layout;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
+use core::pin::Pin;
 use core::ptr::{self, NonNull, copy_nonoverlapping, with_exposed_provenance};
 use explicit_memory::{ZeroOnDrop, mandatory_memset};
 use kprint::kprint;
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use regio::{MmioBank, MmioPtr, Offset, Ro};
 use zbi::{DcfgQcomRng, QcomRngFlags};
 
 zr::static_assert_size_and_align!(DcfgQcomRng, 16, 8);
 
-crate::ksync_kernel::declare_singleton_mutex!(QcomRngLock);
+#[ksync::guarded]
+struct QcomRngLock {
+    #[mutex]
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+}
+
+static QCOM_RNG_LOCK: LazyInit<QcomRngLock, NoCheck> = LazyInit::uninit();
+
+fn qcom_rng_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `QCOM_RNG_LOCK` can
+    // be acquired by `hw_rng_get_entropy` or unit tests.
+    let Ok(()) = unsafe {
+        Pin::static_ref(&QCOM_RNG_LOCK).init_pin(pin_init!(QcomRngLock {
+            lock <- ksync::KMutex::init(),
+        }))
+    };
+}
+init::lk_init_hook!(qcom_rng_lock, qcom_rng_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
 layout!({
     struct StatusRegister(u32);
@@ -54,7 +74,9 @@ static mut MMIO_BASE: usize = 0;
 /// `mmio_base` must be a valid, 4-byte aligned virtual address of an `MMIO_BANK_SIZE`-byte
 /// register bank that remains mapped and readable without trapping for the duration of the call.
 unsafe fn get_entropy(mmio_base: usize, buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
-    ksync::lock!(let _guard = QcomRngLock::lock());
+    // SAFETY: `QCOM_RNG_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST`, before `get_entropy` can
+    // be called.
+    ksync::lock!(let _guard = unsafe { QCOM_RNG_LOCK.get_unchecked() }.lock_lock());
     let mut buffer = &mut *buf;
     let mmio = MmioBank::new(
         // SAFETY: The caller guarantees `mmio_base` is a valid, 4-byte aligned virtual address

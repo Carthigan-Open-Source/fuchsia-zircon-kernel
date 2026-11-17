@@ -13,7 +13,7 @@ use crate::kernel::event::Event;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::relaxed_atomic::RelaxedAtomicBool;
 use crate::kernel::thread::{self, Interruptible, LOW_PRIORITY, Thread};
-use crate::ksync_kernel::declare_singleton_mutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::ffi::{CStr, c_void};
 use core::pin::Pin;
@@ -22,9 +22,11 @@ use core::sync::atomic::Ordering;
 use debug::kernel_oops;
 use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitLevel};
 use kprint::{kprint, kprintln};
+use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
 use lock_dep_ffi::cpp_lockdep_thread_lock_state_init;
 use lockdep::{LOCK_FLAGS_IRQ_SAFE, LockFlags};
+use pin_init::pin_init;
 use zr::OpaqueFacade;
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
@@ -41,10 +43,14 @@ static LOOP_DETECTION_GRAPH_IS_DIRTY: RelaxedAtomicBool = RelaxedAtomicBool::new
 /// primarily to bound the async loop detection report when testing.
 static DETECTION_COMPLETE_EVENT: LazyInit<Event, NoCheck> = LazyInit::uninit();
 
-declare_singleton_mutex!(
-    /// Synchronizes the access to the loop detection completion event.
-    DetectionCompleteLock
-);
+/// Synchronizes the access to the loop detection completion event.
+#[ksync::guarded]
+struct DetectionCompleteLock {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+}
+
+static DETECTION_COMPLETE_LOCK: LazyInit<DetectionCompleteLock, NoCheck> = LazyInit::uninit();
 
 /// Opaque representation of C++ `lockdep::ValidatorLockClassState`.
 #[repr(C, align(8))]
@@ -199,8 +205,11 @@ extern "C" fn lock_dep_thread(_arg: *mut c_void) -> i32 {
 fn lock_dep_event_init(_level: LkInitLevel) {
     // SAFETY: `LK_INIT_LEVEL_EARLIEST` runs once on CPU 0 in `lk_main` with interrupts disabled
     // before `bootstrap2`, kernel threads, or secondary CPUs exist.
-    let Ok(()) =
-        unsafe { Pin::static_ref(&DETECTION_COMPLETE_EVENT).init_pin(Event::init_unsignaled()) };
+    unsafe {
+        let Ok(()) = Pin::static_ref(&DETECTION_COMPLETE_EVENT).init_pin(Event::init_unsignaled());
+        let Ok(()) = Pin::static_ref(&DETECTION_COMPLETE_LOCK)
+            .init_pin(pin_init!(DetectionCompleteLock { lock <- KMutex::init() }));
+    }
 }
 
 init::lk_init_hook!(lockdep_event, lock_dep_event_init, LK_INIT_LEVEL_EARLIEST);
@@ -230,8 +239,9 @@ init::lk_init_hook!(lockdep, lock_dep_init, LK_INIT_LEVEL_THREADING);
 /// Must only be called in blockable thread context after `LK_INIT_LEVEL_EARLIEST`
 /// (`lock_dep_event_init`) and threading initialization have completed.
 unsafe fn trigger_and_wait_for_loop_detection(deadline: InstantMono) -> Result<(), Status> {
-    ksync::lock!(let _guard = DetectionCompleteLock::lock());
     // SAFETY: Caller guarantees `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) has completed.
+    ksync::lock!(let _guard = unsafe { DETECTION_COMPLETE_LOCK.get_unchecked() }.lock_lock());
+    // SAFETY: As above.
     let _ = unsafe { DETECTION_COMPLETE_EVENT.get_unchecked() }.unsignal();
     system_trigger_loop_detection();
     // SAFETY: As above.

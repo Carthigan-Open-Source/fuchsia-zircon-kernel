@@ -15,7 +15,8 @@ use debug::dprintf::{INFO, dprintf_enabled};
 use handoff::uart_all_Driver;
 #[cfg(any(console_enabled, ktest))]
 use kprint::kprint;
-use lazy_init::LazyInit;
+use ksync::KMutex;
+use lazy_init::{LazyInit, NoCheck};
 use pin_init::{pin_data, pin_init};
 use zbi::KernelDriverIrqFlags;
 use zx_status::Status;
@@ -39,7 +40,7 @@ use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
 use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::kernel::thread::{self, Interruptible};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::ksync_kernel::declare_singleton_mutex;
+use crate::ksync_kernel::TrackedMutex;
 use crate::platform_rs::timer::{
     DurationBoot, DurationMono, DurationUnknown, InstantBoot, InstantUnknown, current_boot_time,
     current_mono_time, zx_msec, zx_usec,
@@ -358,7 +359,22 @@ impl KernelIrqProvider {
 // only ever held briefly: it is never held while waiting for in-flight
 // operations to drain, so that callers blocked acquiring it are never blocked
 // indefinitely (Mutex acquisition is not interruptible).
-declare_singleton_mutex!(UartSuspendResumeLock);
+#[ksync::guarded]
+struct UartSuspendResumeLock {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+}
+
+static UART_SUSPEND_RESUME_LOCK: LazyInit<UartSuspendResumeLock, NoCheck> = LazyInit::uninit();
+
+impl UartSuspendResumeLock {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `UART_SUSPEND_RESUME_LOCK` is initialized in `uart_driver_handoff_early` during
+        // single-threaded early boot before any suspend/resume or halt operations can run.
+        unsafe { UART_SUSPEND_RESUME_LOCK.get_unchecked() }
+    }
+}
 
 /// Signaled whenever the UART is not suspended (or when writes are being
 /// discarded, see below).  Threads performing blocking writes wait on this (see
@@ -688,7 +704,7 @@ pub fn platform_serial_suspend() -> Result<(), Status> {
     }
 
     {
-        ksync::lock!(let _guard = UartSuspendResumeLock::Get().lock());
+        ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
         if G_UART_GATE.phase() != UartGatePhase::Running {
             return Err(Status::BAD_STATE);
         }
@@ -738,7 +754,7 @@ pub fn platform_serial_suspend() -> Result<(), Status> {
         if let Err(err) = status {
             // We were killed or suspended.  Abandon the suspend operation and
             // release any writers which were refused entry while we were draining.
-            ksync::lock!(let _guard = UartSuspendResumeLock::Get().lock());
+            ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
             G_UART_GATE.cancel_drain();
             enable_rx_interrupt_if_pending_after_reopen();
             G_UART_RESUMED_EVENT.signal();
@@ -748,7 +764,7 @@ pub fn platform_serial_suspend() -> Result<(), Status> {
         // Hold the lock while finishing the drain and preparing the hardware so
         // that a concurrent resume (which requires the gate to be suspended) cannot
         // touch the hardware until we are done.
-        ksync::lock!(let _guard = UartSuspendResumeLock::Get().lock());
+        ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
         let finished = {
             // Mask the IRQ as soon as the gate is suspended.  Do this with interrupts
             // disabled on this CPU so that a pending level-triggered IRQ (which the
@@ -791,7 +807,7 @@ pub fn platform_serial_resume() -> Result<(), Status> {
         return Err(Status::NOT_SUPPORTED);
     }
 
-    ksync::lock!(let _guard = UartSuspendResumeLock::Get().lock());
+    ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
     if G_UART_GATE.phase() != UartGatePhase::Suspended {
         return Err(Status::BAD_STATE);
     }
@@ -838,7 +854,7 @@ pub fn platform_serial_discard_writes_while_suspended() {
     // UartSuspendResumeLock is only ever held briefly (never while waiting for a
     // suspend operation to drain), so acquiring it here cannot block the halt
     // path for long.
-    ksync::lock!(let _guard = UartSuspendResumeLock::Get().lock());
+    ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
     G_UART_DISCARD_WHILE_SUSPENDED.store(true, Ordering::Relaxed);
     // Wake any blocked writers so that they observe the flag.
     G_UART_RESUMED_EVENT.signal();
@@ -886,8 +902,10 @@ pub fn platform_serial_suspended_at() -> InstantBoot {
 /// Must be called once during single-threaded early boot.
 pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
     // SAFETY: Called once during single-threaded early boot before any UART operations wait on
-    // events or use the RX queue or poll timer.
+    // events, acquire `UartSuspendResumeLock`, or use the RX queue or poll timer.
     unsafe {
+        let _ = Pin::static_ref(&UART_SUSPEND_RESUME_LOCK)
+            .init_pin(pin_init!(UartSuspendResumeLock { lock <- KMutex::init() }));
         let _ =
             Pin::static_ref(&G_UART_GATE.drained).init_pin(AutounsignalEvent::init_unsignaled());
         let _ = Pin::static_ref(&G_UART_RESUMED_EVENT).init_pin(Event::init_signaled());

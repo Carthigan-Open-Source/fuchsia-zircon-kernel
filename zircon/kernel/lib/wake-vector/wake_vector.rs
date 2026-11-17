@@ -115,6 +115,17 @@ fn limit_size_t_u32(size: usize) -> u32 {
     u32::try_from(size).unwrap_or(u32::MAX)
 }
 
+/// Constructs the global wake event list lock (`GlobalListLock`).
+///
+/// # Safety
+///
+/// Must be called exactly once, during single-threaded early boot, before any [`WakeEvent`] is
+/// initialized.
+pub unsafe fn init_global_list_lock() {
+    // SAFETY: Forwarded from the caller.
+    unsafe { lists::GlobalListLock::init() };
+}
+
 /// Encapsulates the global and pending intrusive `WakeEvent` lists, their singleton locks, and
 /// `PendingCursor` so the rest of this module cannot violate list or lock invariants in safe Rust.
 ///
@@ -230,7 +241,43 @@ mod lists {
     // SAFETY: Access to `PendingListHolder` is serialized by `PendingListLock`.
     unsafe impl Send for PendingListHolder {}
 
-    crate::ksync_kernel::declare_singleton_mutex!(pub GlobalListLock);
+    // This lock is constructed by `init_global_list_lock`, called from the idle power thread's
+    // `LK_INIT_LEVEL_EARLIEST` init hook before it registers the resume timer wake event.
+    #[ksync::guarded]
+    pub struct GlobalListMutex {
+        #[mutex]
+        pub lock: ksync::KMutex<TrackedMutex>,
+    }
+
+    pub type GlobalListLock = GlobalListMutexLockClass;
+
+    static GLOBAL_LIST_LOCK: lazy_init::LazyInit<GlobalListMutex, lazy_init::NoCheck> =
+        lazy_init::LazyInit::uninit();
+
+    impl GlobalListLock {
+        /// Initializes the global wake-vector list lock.
+        ///
+        /// # Safety
+        ///
+        /// Must be called at most once during single-threaded early boot before [`Self::get`] is
+        /// called.
+        #[inline]
+        pub unsafe fn init() {
+            // SAFETY: Forwarded from the caller.
+            unsafe {
+                let Ok(()) = Pin::static_ref(&GLOBAL_LIST_LOCK)
+                    .init_pin(pin_init!(GlobalListMutex { lock <- ksync::KMutex::init() }));
+            }
+        }
+
+        #[inline]
+        pub fn get() -> &'static ksync::KMutex<Self, TrackedMutex> {
+            // SAFETY: `GLOBAL_LIST_LOCK` is initialized by `init_global_list_lock` during
+            // single-threaded early boot before any `WakeEvent` is initialized.
+            &unsafe { GLOBAL_LIST_LOCK.get_unchecked() }.lock
+        }
+    }
+
     crate::ksync_kernel::declare_singleton_spinlock!(pub PendingListLock);
 
     pub type GlobalGuard<'a> = Pin<&'a mut KMutexGuard<'static, GlobalListLock, TrackedMutex>>;

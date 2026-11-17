@@ -28,6 +28,7 @@ use crate::platform_rs::power::{
     platform_panic_start_with_option,
 };
 use crate::platform_rs::timer::{DurationMono, InstantMono};
+use core::convert::Infallible;
 use core::ffi::c_void;
 use core::fmt::Write as _;
 use core::mem::MaybeUninit;
@@ -36,8 +37,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use debug::ltracef;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, StringBuffer};
-use ksync::{KCell, LockToken};
-use lazy_init::LazyInit;
+use ksync::{KCell, KMutex, KMutexGuard, LockToken};
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::{PinInit, pin_init};
 
 pub use super::types::{cpu_mask_t, cpu_num_t};
 use zx_status::Status;
@@ -252,10 +254,32 @@ impl MpIpiTask {
 // `set_cpu_online` acquires this lock on secondary CPUs during bringup before per-CPU lockdep
 // state is initialized.
 ksync::declare_singleton_lock!(IpiTaskLock, crate::kernel::spinlock::SpinLock, cpu_align_exclusive,);
-crate::ksync_kernel::declare_singleton_mutex!(
-    /// Lock for serializing CPU hotplug, unplug, and system-suspend CPU offline/online operations.
-    pub HotplugLock
-);
+#[ksync::guarded]
+pub struct HotplugMutex {
+    #[mutex]
+    lock: KMutex<crate::ksync_kernel::TrackedMutex>,
+}
+
+/// Lock for serializing CPU hotplug, unplug, and system-suspend CPU offline/online operations.
+pub type HotplugLock = HotplugMutexLockClass;
+
+static HOTPLUG_LOCK: LazyInit<HotplugMutex, NoCheck> = LazyInit::uninit();
+
+impl HotplugLock {
+    #[inline]
+    pub fn get() -> &'static KMutex<Self, crate::ksync_kernel::TrackedMutex> {
+        // SAFETY: `HOTPLUG_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` in
+        // `initialize_mp_state` before any CPU hotplug, unplug, or system-suspend operation can
+        // run.
+        &unsafe { HOTPLUG_LOCK.get_unchecked() }.lock
+    }
+
+    #[inline]
+    pub fn lock()
+    -> impl PinInit<KMutexGuard<'static, Self, crate::ksync_kernel::TrackedMutex>, Infallible> {
+        Self::get().lock()
+    }
+}
 
 // Global mp state to track what the cpus are up to.
 #[repr(C)]
@@ -308,6 +332,8 @@ fn initialize_mp_state(_level: init::LkInitLevel) {
             pin_init::pin_init_array_from_fn(|_| DoublyLinkedList::new()),
         ));
         let _ = Pin::static_ref(&MP.ready_cpu_event).init_pin(Event::init_unsignaled());
+        let Ok(()) = Pin::static_ref(&HOTPLUG_LOCK)
+            .init_pin(pin_init!(HotplugMutex { lock <- KMutex::init() }));
     }
 }
 

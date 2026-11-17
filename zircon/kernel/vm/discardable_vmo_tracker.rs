@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::ksync_kernel::declare_singleton_critical_mutex;
+use crate::ksync_kernel::TrackedCriticalMutex;
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::marker::PhantomPinned;
@@ -12,7 +12,7 @@ use core::pin::{Pin, pin};
 use core::ptr;
 use fbl::{DoublyLinkedList, DoublyLinkedListNode, is_sentinel_ptr};
 use ksync::{KCell, LockToken};
-use lazy_init::LazyInit;
+use lazy_init::{LazyInit, NoCheck};
 use pin_init::{PinInit, pin_data, pin_init};
 use vm_cow_pages_bindings as bindings;
 
@@ -291,7 +291,30 @@ impl Drop for CursorGuard<'_> {
 // Lock that protects the global discardable lists.
 // This lock can be acquired with the vmo's lock held. To prevent deadlocks, if both locks are
 // required the order of locking should always be 1) vmo's lock, and then 2) DiscardableVmosLock.
-declare_singleton_critical_mutex!(DiscardableVmosLock);
+#[ksync::guarded]
+pub(super) struct DiscardableVmosMutex {
+    #[mutex]
+    lock: ksync::KMutex<TrackedCriticalMutex>,
+}
+
+pub(super) type DiscardableVmosLock = DiscardableVmosMutexLockClass;
+
+static DISCARDABLE_VMOS_LOCK: LazyInit<DiscardableVmosMutex, NoCheck> = LazyInit::uninit();
+
+impl DiscardableVmosLock {
+    #[inline]
+    pub(super) fn get() -> &'static ksync::KMutex<Self, TrackedCriticalMutex> {
+        // SAFETY: `DISCARDABLE_VMOS_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` in
+        // `initialize_discardable_lists`.
+        &unsafe { DISCARDABLE_VMOS_LOCK.get_unchecked() }.lock
+    }
+
+    #[inline]
+    pub(super) fn lock()
+    -> impl PinInit<ksync::KMutexGuard<'static, Self, TrackedCriticalMutex>, Infallible> {
+        Self::get().lock()
+    }
+}
 
 // Two global lists of discardable vmos:
 // - `reclaim_candidates` tracks discardable vmos that are eligible for reclamation
@@ -331,14 +354,17 @@ impl DiscardableVmoLists {
 // The lists cannot be a plain `static` because `DoublyLinkedList::new()` is a `PinInit` (the
 // list's sentinel encodes the address of the list itself), not a `const fn`. Instead, they are
 // initialized in place during early boot by `initialize_discardable_lists`.
-static LISTS: LazyInit<KCell<DiscardableVmoLists, DiscardableVmosLock>> = LazyInit::uninit();
+static LISTS: LazyInit<KCell<DiscardableVmoLists, DiscardableVmosLock>, NoCheck> =
+    LazyInit::uninit();
 
 fn initialize_discardable_lists(_level: init::LkInitLevel) {
     // SAFETY: Single-threaded initialization during early boot before concurrency. Discardable
     // VMOs can only be created by user mode, and the lists are otherwise only walked by the
     // scanner and memory stats, all of which happen well after this init level.
     unsafe {
-        let _ = Pin::static_ref(&LISTS).init_pin(KCell::pin_init(DiscardableVmoLists::init()));
+        let Ok(()) = Pin::static_ref(&DISCARDABLE_VMOS_LOCK)
+            .init_pin(pin_init!(DiscardableVmosMutex { lock <- ksync::KMutex::init() }));
+        let Ok(()) = Pin::static_ref(&LISTS).init_pin(KCell::pin_init(DiscardableVmoLists::init()));
     }
 }
 
@@ -359,9 +385,9 @@ fn get_lists<'a>(
     token: &'a mut LockToken<'_, DiscardableVmosLock>,
 ) -> Pin<&'a mut DiscardableVmoLists> {
     // SAFETY: `DiscardableVmosLock` is a singleton, so `token` is necessarily for the lock
-    // instance that guards `LISTS`. `LISTS` is a static initialized in place via `init_pin`, so
-    // the lists are never moved.
-    unsafe { LISTS.get().get_pinned_mut_locked(token) }
+    // instance that guards `LISTS`. `LISTS` is a static initialized in place via `init_pin` at
+    // `LK_INIT_LEVEL_EARLIEST`, so the lists are initialized and never moved.
+    unsafe { LISTS.get_unchecked().get_pinned_mut_locked(token) }
 }
 
 impl DiscardableVmoTracker {

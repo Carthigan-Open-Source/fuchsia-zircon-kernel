@@ -11,16 +11,19 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::fmt::{self, Write as _};
+use core::pin::Pin;
 use core::slice;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::ksync_kernel::declare_singleton_mutex;
+use crate::ksync_kernel::TrackedMutex;
 use affine::Round;
 use bitflags::bitflags;
 use boot_options::BootOptions;
 use fbl::RefPtr;
-use ksync::KCell;
+use ksync::{KCell, KMutex};
+use lazy_init::{LazyInit, NoCheck};
 use libc::stdio::{FILE, StringFile};
+use pin_init::pin_init;
 use zx_types::ZX_KOID_INVALID;
 
 use crate::arch_rs::crashlog::{CrashlogRegs, render_crashlog_registers};
@@ -215,8 +218,6 @@ pub(crate) static STDOUT_PANIC_BUFFER: StdoutPanicBuffer = StdoutPanicBuffer(Uns
     unsafe { FILE::new(Some(stdout_panic_buffer_callback), core::ptr::null_mut()) },
 ));
 
-declare_singleton_mutex!(RecoveredCrashlogLock);
-
 /// The stashed recovered crashlog.
 // TODO(https://fxbug.dev/565808307): Remove this wrapper once the Rust `VmObject` binding is
 // `Send + Sync`.
@@ -224,11 +225,44 @@ struct RecoveredCrashlog(Option<RefPtr<VmObject>>);
 
 // SAFETY: `VmObject` is an internally synchronized, reference-counted kernel object that C++
 // freely shares across threads; the Rust binding is just not marked `Send`/`Sync`. In addition,
-// every access to `RECOVERED_CRASHLOG` goes through `RecoveredCrashlogLock`.
+// every access to `RECOVERED_CRASHLOG` goes through `RecoveredCrashlogState::lock`.
 unsafe impl Send for RecoveredCrashlog {}
 
-static RECOVERED_CRASHLOG: KCell<RecoveredCrashlog, RecoveredCrashlogLock> =
-    KCell::new(RecoveredCrashlog(None));
+#[ksync::guarded]
+struct RecoveredCrashlogState {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+    #[guarded_by(lock)]
+    crashlog: RecoveredCrashlog,
+}
+
+static RECOVERED_CRASHLOG: LazyInit<RecoveredCrashlogState, NoCheck> = LazyInit::uninit();
+
+impl RecoveredCrashlogState {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `RECOVERED_CRASHLOG` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `crashlog_stash` or `crashlog_get_stashed` can be called.
+        unsafe { RECOVERED_CRASHLOG.get_unchecked() }
+    }
+}
+
+fn recovered_crashlog_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `crashlog_stash` or
+    // `crashlog_get_stashed` can be called.
+    unsafe {
+        let Ok(()) =
+            Pin::static_ref(&RECOVERED_CRASHLOG).init_pin(pin_init!(RecoveredCrashlogState {
+                lock <- KMutex::init(),
+                crashlog: KCell::new(RecoveredCrashlog(None)),
+            }));
+    }
+}
+init::lk_init_hook!(
+    recovered_crashlog_lock,
+    recovered_crashlog_lock_init,
+    init::LK_INIT_LEVEL_EARLIEST
+);
 
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,10 +493,8 @@ pub(crate) fn crashlog_to_string(target: &mut [u8], reason: u32) -> usize {
 
 /// Stash the recovered crashlog for later retrieval by the `k crashlog dump` command.
 pub(crate) fn crashlog_stash(crashlog: Option<RefPtr<VmObject>>) {
-    ksync::lock!(let mut guard = RecoveredCrashlogLock::lock());
-    let token = guard.as_mut().token_mut();
-    // SAFETY: `token` proves that the singleton lock guarding `RECOVERED_CRASHLOG` is held.
-    unsafe { RECOVERED_CRASHLOG.get_mut(token) }.0 = crashlog;
+    ksync::lock!(let mut guard = RecoveredCrashlogState::get().lock_lock());
+    guard.as_mut().crashlog_mut().0 = crashlog;
 }
 
 #[cfg(console_enabled)]
@@ -474,16 +506,14 @@ mod console {
     use kprint::{kprint, kprintln};
     use zx_status::Status;
 
-    use super::{RECOVERED_CRASHLOG, RecoveredCrashlogLock};
+    use super::RecoveredCrashlogState;
     use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
     use crate::vm::vm_object::VmObject;
 
     /// Returns the previously stashed recovered crashlog, or `None`.
     fn crashlog_get_stashed() -> Option<RefPtr<VmObject>> {
-        ksync::lock!(let guard = RecoveredCrashlogLock::lock());
-        // SAFETY: `guard.token()` proves that the singleton lock guarding `RECOVERED_CRASHLOG` is
-        // held.
-        unsafe { RECOVERED_CRASHLOG.get(guard.token()) }.0.clone()
+        ksync::lock!(let guard = RecoveredCrashlogState::get().lock_lock());
+        guard.crashlog().0.clone()
     }
 
     fn print_recovered_crashlog() {

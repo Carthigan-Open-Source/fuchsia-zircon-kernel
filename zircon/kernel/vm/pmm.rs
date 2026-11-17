@@ -471,30 +471,31 @@ mod console {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, Ordering};
     use kprint::kprintln;
-    use ksync::KOnceCell;
+    use lazy_init::{LazyInit, NoCheck};
     use zx_status::Status;
 
-    crate::ksync_kernel::declare_singleton_mutex!(DumpFreeMemLock);
-
     /// Repeating timer used by `k pmm free` to periodically dump the free memory count.
-    static DUMP_FREE_MEM_TIMER: KOnceCell<Timer, DumpFreeMemLock> = KOnceCell::new();
+    static DUMP_FREE_MEM_TIMER: LazyInit<Timer, NoCheck> = LazyInit::uninit();
 
-    /// Returns a pinned reference to the lazily-initialized `DUMP_FREE_MEM_TIMER`.
-    fn dump_free_mem_timer() -> Pin<&'static Timer> {
-        ksync::lock!(let mut guard = DumpFreeMemLock::get().lock());
-        // SAFETY: `guard.token()` / `guard.token_mut()` belongs to the `DumpFreeMemLock` singleton
-        // guarding `DUMP_FREE_MEM_TIMER`, which is pinned in static memory and never mutated or
-        // dropped after initialization. Checking `get` before `get_or_pin_init` ensures we never
-        // form `&mut Timer` once a shared `&'static Timer` reference has been handed out.
+    fn dump_free_mem_timer_init(_level: init::LkInitLevel) {
+        // SAFETY: lk init hooks run once during single-threaded early boot before any console
+        // command can access `DUMP_FREE_MEM_TIMER`.
         unsafe {
-            let timer: *const Timer = match DUMP_FREE_MEM_TIMER.get(guard.token()) {
-                Some(timer) => timer,
-                None => DUMP_FREE_MEM_TIMER
-                    .get_or_pin_init(Timer::init(ZX_CLOCK_MONOTONIC), guard.token_mut())
-                    .unwrap(),
-            };
-            Pin::new_unchecked(&*timer)
+            let Ok(()) =
+                Pin::static_ref(&DUMP_FREE_MEM_TIMER).init_pin(Timer::init(ZX_CLOCK_MONOTONIC));
         }
+    }
+    init::lk_init_hook!(
+        dump_free_mem_timer,
+        dump_free_mem_timer_init,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+
+    /// Returns a pinned reference to `DUMP_FREE_MEM_TIMER`.
+    fn dump_free_mem_timer() -> Pin<&'static Timer> {
+        // SAFETY: `DUMP_FREE_MEM_TIMER` is initialized at `LK_INIT_LEVEL_EARLIEST` in
+        // `dump_free_mem_timer_init` and is pinned in static memory.
+        unsafe { Pin::new_unchecked(DUMP_FREE_MEM_TIMER.get_unchecked()) }
     }
 
     /// Timer callback that dumps the PMM free count and rearms itself after 1 second.

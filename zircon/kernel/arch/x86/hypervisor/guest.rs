@@ -168,7 +168,9 @@ impl Guest {
         let eptp = ept_pointer_from_pml4(gpa.arch_aspace().arch_table_phys().0);
         broadcast_invept(eptp);
 
-        // SAFETY: CPU hotplug is not used while guests exist (see TODO on `alloc_vmx_state`).
+        // SAFETY: `Guest::create` is only invoked from userspace syscalls or kernel unit tests
+        // after `LK_INIT_LEVEL_KERNEL` initialization has completed, and CPU hotplug is not used
+        // while guests exist (see TODO on `alloc_vmx_state`).
         unsafe { alloc_vmx_state() }?;
 
         let guest = match kalloc::Box::try_pin_init(Self::init(gpa)) {

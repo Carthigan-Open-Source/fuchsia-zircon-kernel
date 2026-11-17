@@ -148,18 +148,47 @@ mod platform {
     }
     pub(crate) use ktrace_duration_end;
 
-    crate::ksync_kernel::declare_singleton_critical_mutex!(
-        /// This is a popular lock.  Critical sections protected by this lock are
-        /// *usually* short-lived, so we'd like to minimize lock thrash by disabling
-        /// preemption while holding the lock.  However, in degenerate cases (e.g. with
-        /// excessive PMM fragmentation), the lock can be held for long periods of time.
-        /// In those cases, we don't want to overly delay the scheduling of a higher
-        /// priority task.  To strike a balance between these competing concerns, we use
-        /// a critical mutex which employs "time-limited preemption deferral".
-        ///
-        /// For more information, see https://fxbug.dev/399694236.
-        pub(crate) TheHeapLock
-    );
+    #[ksync::guarded]
+    pub(crate) struct TheHeapMutex {
+        #[mutex]
+        pub(crate) lock: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
+    }
+
+    /// This is a popular lock.  Critical sections protected by this lock are
+    /// *usually* short-lived, so we'd like to minimize lock thrash by disabling
+    /// preemption while holding the lock.  However, in degenerate cases (e.g. with
+    /// excessive PMM fragmentation), the lock can be held for long periods of time.
+    /// In those cases, we don't want to overly delay the scheduling of a higher
+    /// priority task.  To strike a balance between these competing concerns, we use
+    /// a critical mutex which employs "time-limited preemption deferral".
+    ///
+    /// For more information, see https://fxbug.dev/399694236.
+    pub(crate) type TheHeapLock = TheHeapMutexLockClass;
+
+    static THE_HEAP_LOCK: lazy_init::LazyInit<TheHeapMutex, lazy_init::NoCheck> =
+        lazy_init::LazyInit::uninit();
+
+    impl TheHeapLock {
+        #[inline]
+        pub(crate) fn get()
+        -> &'static ksync::KMutex<Self, crate::ksync_kernel::TrackedCriticalMutex> {
+            // SAFETY: `THE_HEAP_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` by
+            // `the_heap_lock_init` before `cmpct_init` or any other caller can acquire
+            // `TheHeapLock`.
+            &unsafe { THE_HEAP_LOCK.get_unchecked() }.lock
+        }
+    }
+
+    fn the_heap_lock_init(_level: init::LkInitLevel) {
+        // SAFETY: lk init hooks run once during single-threaded early boot before
+        // `LK_INIT_LEVEL_HEAP` (`cmpct_init`) or any other caller can acquire `TheHeapLock`.
+        unsafe {
+            let Ok(()) = core::pin::Pin::static_ref(&THE_HEAP_LOCK).init_pin(pin_init::pin_init!(
+                TheHeapMutex { lock <- ksync::KMutex::init() }
+            ));
+        }
+    }
+    init::lk_init_hook!(the_heap_lock, the_heap_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
     crate::counters::define_kcounter!(MALLOC_SIZE_LE_64, "malloc.size_le_64", Sum);
     crate::counters::define_kcounter!(MALLOC_SIZE_LE_96, "malloc.size_le_96", Sum);

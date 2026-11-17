@@ -9,12 +9,16 @@
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::kernel::mutex::Mutex;
+use crate::ksync_kernel::TrackedMutex;
 use debug::{ltracef, tracef};
 use fbl::RefPtr;
-use ksync::LockPolicy;
+use ksync::{KMutex, LockPolicy};
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use zx_status::Status;
 
 use super::bootstrap16_ffi::{
@@ -124,7 +128,35 @@ zr::static_assert!(offset_of!(X86ApBootstrapData, per_cpu) == BCD_PER_CPU_BASE_O
 /// Initialized once during single-threaded early boot in [`x86_bootstrap16_init`] before secondary
 /// CPU bringup calls [`x86_bootstrap16_acquire`], so `Ordering::Relaxed` is sufficient.
 static BOOTSTRAP_PHYS_ADDR: AtomicUsize = AtomicUsize::new(usize::MAX);
-static BOOTSTRAP_LOCK: Mutex = Mutex::new();
+#[ksync::guarded]
+struct BootstrapLock {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+}
+
+/// Serializes use of the bootstrap region, from [`x86_bootstrap16_acquire`] to
+/// [`x86_bootstrap16_release`]. Constructed by the `x86_bootstrap16_lock` init hook.
+static BOOTSTRAP_LOCK: LazyInit<BootstrapLock, NoCheck> = LazyInit::uninit();
+
+impl BootstrapLock {
+    #[inline]
+    fn raw_mutex() -> &'static Mutex {
+        // SAFETY: `BOOTSTRAP_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` by
+        // `x86_bootstrap16_lock_init` before `x86_bootstrap16_init` runs or
+        // `x86_bootstrap16_acquire` can reach `BOOTSTRAP_LOCK`.
+        unsafe { BOOTSTRAP_LOCK.get_unchecked() }.lock.raw_mutex()
+    }
+}
+
+fn x86_bootstrap16_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before secondary CPUs are
+    // started, and so before any use of `BOOTSTRAP_LOCK` in `x86_bootstrap16_acquire`.
+    unsafe {
+        let Ok(()) = Pin::static_ref(&BOOTSTRAP_LOCK)
+            .init_pin(pin_init!(BootstrapLock { lock <- KMutex::init() }));
+    }
+}
+init::lk_init_hook!(x86_bootstrap16_lock, x86_bootstrap16_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
 struct BootstrapAspaceCell(UnsafeCell<Option<RefPtr<VmAspace>>>);
 
@@ -185,10 +217,10 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
     let bootstrap_virt_addr_cell = Cell::new(core::ptr::null_mut::<c_void>());
 
     // Ensure only one caller is using the bootstrap region.
-    // SAFETY: `BOOTSTRAP_LOCK` is a statically initialized `Mutex` whose
+    // SAFETY: `BootstrapLock::raw_mutex()` is an initialized `Mutex` with static storage whose
     // ownership spans from `x86_bootstrap16_acquire` to `x86_bootstrap16_release`.
     unsafe {
-        <Mutex as LockPolicy<Mutex>>::acquire(&BOOTSTRAP_LOCK, &mut (), ());
+        <Mutex as LockPolicy<Mutex>>::acquire(BootstrapLock::raw_mutex(), &mut (), ());
     }
 
     // Clean up the kernel address space on the way out. The bootstrap address space does not need
@@ -202,7 +234,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
         }
         // SAFETY: `BOOTSTRAP_LOCK` was acquired on the current thread above.
         unsafe {
-            <Mutex as LockPolicy<Mutex>>::release(&BOOTSTRAP_LOCK, &mut ());
+            <Mutex as LockPolicy<Mutex>>::release(BootstrapLock::raw_mutex(), &mut ());
         }
     });
 
@@ -402,7 +434,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
 /// released.
 pub(super) unsafe fn x86_bootstrap16_release(bootstrap_aperture: *mut c_void) {
     debug_assert!(!bootstrap_aperture.is_null());
-    debug_assert!(BOOTSTRAP_LOCK.is_held());
+    debug_assert!(BootstrapLock::raw_mutex().is_held());
     let kernel_aspace = VmAspace::kernel_aspace();
     let addr = bootstrap_aperture.addr() - page::SIZE;
     // SAFETY: `addr` is in a mapping of the root VMAR whose whole VMO range is pinned by a pin this
@@ -411,6 +443,6 @@ pub(super) unsafe fn x86_bootstrap16_release(bootstrap_aperture: *mut c_void) {
 
     // SAFETY: `BOOTSTRAP_LOCK` was acquired in `x86_bootstrap16_acquire` on the current thread.
     unsafe {
-        <Mutex as LockPolicy<Mutex>>::release(&BOOTSTRAP_LOCK, &mut ());
+        <Mutex as LockPolicy<Mutex>>::release(BootstrapLock::raw_mutex(), &mut ());
     }
 }

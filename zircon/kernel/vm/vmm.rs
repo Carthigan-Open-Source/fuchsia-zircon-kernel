@@ -32,43 +32,69 @@ mod console {
     };
     use crate::vm::vm_aspace::{Type, VmAspace};
     use core::ffi::{c_int, c_void};
+    use core::pin::Pin;
     use fbl::RefPtr;
     use kprint::kprintln;
-    use ksync::KCell;
+    use ksync::{KCell, KMutex};
+    use lazy_init::{LazyInit, NoCheck};
+    use pin_init::pin_init;
     use zx_status::Status;
 
-    crate::ksync_kernel::declare_singleton_mutex!(TestAspaceLock);
-
     /// Synchronized static storage for the `vmm` console command's active test address space.
-    struct TestAspaceStatic(KCell<Option<RefPtr<VmAspace>>, TestAspaceLock>);
+    #[ksync::guarded]
+    struct TestAspaceStatic {
+        #[mutex]
+        lock: KMutex<crate::ksync_kernel::TrackedMutex>,
+        #[guarded_by(lock)]
+        aspace: Option<RefPtr<VmAspace>>,
+    }
 
     /// Active test address space manipulated by `k vmm` subcommands.
-    static TEST_ASPACE: TestAspaceStatic = TestAspaceStatic(KCell::new(None));
+    static TEST_ASPACE: LazyInit<TestAspaceStatic, NoCheck> = LazyInit::uninit();
+
+    fn test_aspace_lock_init(_level: init::LkInitLevel) {
+        // SAFETY: lk init hooks run once during single-threaded early boot before any console
+        // command can access `TEST_ASPACE`.
+        unsafe {
+            let _ = Pin::static_ref(&TEST_ASPACE).init_pin(pin_init!(TestAspaceStatic {
+                lock <- KMutex::init(),
+                aspace: KCell::new(None),
+            }));
+        }
+    }
+    init::lk_init_hook!(test_aspace_lock, test_aspace_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
     impl TestAspaceStatic {
+        #[inline]
+        fn get() -> &'static Self {
+            // SAFETY: `TEST_ASPACE` is initialized at `LK_INIT_LEVEL_EARLIEST` before any console
+            // command can access it.
+            unsafe { TEST_ASPACE.get_unchecked() }
+        }
+
         /// Returns a cloned reference to the current test address space, initializing it to the
         /// kernel address space if not yet set.
         fn get_or_init(&self) -> RefPtr<VmAspace> {
-            ksync::lock!(let mut guard = TestAspaceLock::get().lock());
-            // SAFETY: `guard.token_mut()` belongs to `TestAspaceLock`.
-            let slot = unsafe { self.0.get_mut(guard.token_mut()) };
-            slot.get_or_insert_with(|| RefPtr::from_ref(VmAspace::kernel_aspace())).clone()
+            ksync::lock!(let mut guard = self.lock_lock());
+            guard
+                .as_mut()
+                .aspace_mut()
+                .get_or_insert_with(|| RefPtr::from_ref(VmAspace::kernel_aspace()))
+                .clone()
         }
 
         /// Replaces the stored test address space with `val` and returns the previous value so it
-        /// can be dropped outside `TestAspaceLock`.
+        /// can be dropped outside `TestAspaceStatic::lock`.
         fn replace(&self, val: Option<RefPtr<VmAspace>>) -> Option<RefPtr<VmAspace>> {
-            ksync::lock!(let mut guard = TestAspaceLock::get().lock());
-            // SAFETY: `guard.token_mut()` belongs to `TestAspaceLock`.
-            core::mem::replace(unsafe { self.0.get_mut(guard.token_mut()) }, val)
+            ksync::lock!(let mut guard = self.lock_lock());
+            core::mem::replace(guard.as_mut().aspace_mut(), val)
         }
 
         /// Clears and returns the stored test address space if it points to the same `VmAspace` as
         /// `target`.
         fn clear_if_eq(&self, target: &RefPtr<VmAspace>) -> Option<RefPtr<VmAspace>> {
-            ksync::lock!(let mut guard = TestAspaceLock::get().lock());
-            // SAFETY: `guard.token_mut()` belongs to `TestAspaceLock`.
-            let slot = unsafe { self.0.get_mut(guard.token_mut()) };
+            ksync::lock!(let mut guard = self.lock_lock());
+            let slot = guard.as_mut().aspace_mut();
             if slot
                 .as_ref()
                 .is_some_and(|t| core::ptr::eq(RefPtr::as_ptr(t), RefPtr::as_ptr(target)))
@@ -142,7 +168,7 @@ mod console {
             return not_enough_args();
         }
 
-        let test_aspace = TEST_ASPACE.get_or_init();
+        let test_aspace = TestAspaceStatic::get().get_or_init();
         let subcmd = args[1].as_str();
 
         if subcmd == "aspaces" {
@@ -230,7 +256,7 @@ mod console {
                 return Status::NO_MEMORY.into_raw();
             };
 
-            let old_aspace = TEST_ASPACE.replace(Some(aspace.clone()));
+            let old_aspace = TestAspaceStatic::get().replace(Some(aspace.clone()));
             // SAFETY: `aspace` is kept alive in `TEST_ASPACE` (and the local `aspace` binding)
             // while attached to the current thread, and `old_aspace` is kept alive until after the
             // address space switch and reschedule sleep complete.
@@ -248,7 +274,7 @@ mod console {
                 kprintln!("invalid address");
                 return usage();
             };
-            let old_test_aspace = TEST_ASPACE.clear_if_eq(&aspace);
+            let old_test_aspace = TestAspaceStatic::get().clear_if_eq(&aspace);
             drop(old_test_aspace);
 
             // SAFETY: The current thread's active aspace remains valid while attached to the
@@ -269,7 +295,7 @@ mod console {
             }
 
             if args[2].arg_uint == 0 {
-                let old_aspace = TEST_ASPACE.replace(None);
+                let old_aspace = TestAspaceStatic::get().replace(None);
                 // SAFETY: Detaching the test user address space from this console kernel thread;
                 // `old_aspace` is kept alive until after the reschedule sleep completes.
                 unsafe { thread::current_clear_aspace() };
@@ -283,7 +309,7 @@ mod console {
                     kprintln!("invalid address");
                     return usage();
                 };
-                let old_aspace = TEST_ASPACE.replace(Some(aspace.clone()));
+                let old_aspace = TestAspaceStatic::get().replace(Some(aspace.clone()));
                 // SAFETY: `aspace` is kept alive in `TEST_ASPACE` (and the local `aspace` binding)
                 // while attached to the current thread, and `old_aspace` is kept alive until after
                 // the address space switch and reschedule sleep complete.

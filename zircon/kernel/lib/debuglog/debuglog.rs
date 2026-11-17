@@ -31,9 +31,7 @@ use crate::kernel::thread::{
     HIGH_PRIORITY, Interruptible, Thread, ThreadPtr, create_with_priority, current_get,
 };
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::ksync_kernel::{
-    NoIrqSavePolicy, TrackedMonitoredSpinlock, TrackedMutex, declare_singleton_mutex,
-};
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedMonitoredSpinlock, TrackedMutex};
 use crate::persistent_debuglog_rs::persistent_dlog_init_early;
 use crate::platform_rs::debug::{
     platform_dputs_thread, platform_serial_discard_writes_while_suspended, platform_serial_enabled,
@@ -1385,7 +1383,30 @@ pub fn dlog_write(severity: u32, flags: u32, bytes: &[u8]) -> Result<(), Status>
 // Common bottleneck between `sys_debug_write()` and `DLog::dumper_thread`
 // to reduce interleaved messages between the serial console and the
 // debuglog drainer.
-declare_singleton_mutex!(DlogSerialWriteLock);
+#[guarded]
+struct DlogSerialWriteLock {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+}
+
+static DLOG_SERIAL_WRITE_LOCK: LazyInit<DlogSerialWriteLock, NoCheck> = LazyInit::uninit();
+
+fn dlog_serial_write_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot after global constructors
+    // (`RustLockClassRegistrar`) and before any `dlog_serial_write*` caller runs (`dumper_thread`
+    // starts at `LK_INIT_LEVEL_PLATFORM`, the kernel console at `LK_INIT_LEVEL_HEAP`, and
+    // `sys_debug_write` from userspace).
+    unsafe {
+        let Ok(()) = Pin::static_ref(&DLOG_SERIAL_WRITE_LOCK)
+            .init_pin(pin_init!(DlogSerialWriteLock { lock <- KMutex::init() }));
+    }
+}
+
+init::lk_init_hook!(
+    dlog_serial_write_lock,
+    dlog_serial_write_lock_init,
+    init::LK_INIT_LEVEL_EARLIEST
+);
 
 fn dlog_serial_write_internal(bytes: &[u8], interruptible: Interruptible) -> Result<(), Status> {
     if dlog_bypass() {
@@ -1404,7 +1425,10 @@ fn dlog_serial_write_internal(bytes: &[u8], interruptible: Interruptible) -> Res
         }
 
         {
-            ksync::lock!(let _guard = DlogSerialWriteLock::get().lock());
+            // SAFETY: `DLOG_SERIAL_WRITE_LOCK` is initialized in `dlog_serial_write_lock_init` at
+            // `LK_INIT_LEVEL_EARLIEST` before any `dlog_serial_write*` caller runs.
+            let serial_lock = unsafe { DLOG_SERIAL_WRITE_LOCK.get_unchecked() };
+            ksync::lock!(let _guard = serial_lock.lock_lock());
             if Status::ok(platform_dputs_thread(bytes)) != Err(Status::SHOULD_WAIT) {
                 return Ok(());
             }

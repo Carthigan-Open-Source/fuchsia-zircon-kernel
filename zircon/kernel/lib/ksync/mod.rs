@@ -40,48 +40,6 @@ pub type KSpinlock<Class> = ksync::KMutex<Class, TrackedSpinlock>;
 /// A kernel monitored spinlock (`KMutex` over a [`TrackedMonitoredSpinlock`]).
 pub type KMonitoredSpinlock<Class> = ksync::KMutex<Class, TrackedMonitoredSpinlock>;
 
-/// Declares a singleton kernel mutex.
-///
-/// This macro defines a struct with the given name and visibility, registers it as a singleton
-/// lock with lockdep under the `rust_lock_classes` linker section, and provides accessors
-/// (`Get()`, `get()`, `lock()`, and `lock_policy()`) to a statically initialized
-/// `KMutex<_, TrackedMutex>`.
-///
-/// # Examples
-///
-/// ```ignore
-/// crate::ksync_kernel::declare_singleton_mutex!(MyGlobalLock);
-///
-/// // Usage:
-/// ksync::lock!(MyGlobalLock::get().lock());
-/// // or
-/// ksync::lock!(MyGlobalLock::lock());
-/// ```
-// Not every kernel configuration uses every singleton macro.
-#[allow(unused_macros)]
-macro_rules! declare_singleton_mutex {
-    ($(#[$meta:meta])* $vis:vis $name:ident $(, $($opts:tt)*)?) => {
-        ::ksync::declare_singleton_lock!(
-            $(#[$meta])* $vis $name, $crate::ksync_kernel::TrackedMutex $(, $($opts)*)?
-        );
-    };
-}
-#[allow(unused_imports)]
-pub(crate) use declare_singleton_mutex;
-
-/// Declares a singleton critical mutex (disables interrupts/preemption while held).
-// Not every kernel configuration uses every singleton macro.
-#[allow(unused_macros)]
-macro_rules! declare_singleton_critical_mutex {
-    ($(#[$meta:meta])* $vis:vis $name:ident $(, $($opts:tt)*)?) => {
-        ::ksync::declare_singleton_lock!(
-            $(#[$meta])* $vis $name, $crate::ksync_kernel::TrackedCriticalMutex $(, $($opts)*)?
-        );
-    };
-}
-#[allow(unused_imports)]
-pub(crate) use declare_singleton_critical_mutex;
-
 /// Declares a singleton spinlock.
 // Not every kernel configuration uses every singleton macro.
 #[allow(unused_macros)]

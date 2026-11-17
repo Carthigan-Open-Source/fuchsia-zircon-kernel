@@ -5,12 +5,16 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
-use crate::ksync_kernel::declare_singleton_mutex;
+use crate::ksync_kernel::TrackedMutex;
 use core::ffi::CStr;
+use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use fbl::RefPtr;
 use kalloc::Box;
+use ksync::{KCell, KMutex};
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use zx_status::Status;
 use zx_types::{ZX_KOID_INVALID, ZX_MAX_NAME_LEN, zx_koid_t, zx_signals_t};
 
@@ -22,12 +26,43 @@ use crate::platform_rs::halt_token::HaltToken;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason, platform_halt};
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
 
-declare_singleton_mutex!(CriticalProcessNameLock);
+#[ksync::guarded]
+struct CriticalProcessInfo {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+    #[guarded_by(lock)]
+    name: [u8; ZX_MAX_NAME_LEN],
+    #[guarded_by(lock)]
+    koid: zx_koid_t,
+}
 
-static CRITICAL_PROCESS_NAME: ksync::KCell<[u8; ZX_MAX_NAME_LEN], CriticalProcessNameLock> =
-    ksync::KCell::new([0; ZX_MAX_NAME_LEN]);
-static CRITICAL_PROCESS_KOID: ksync::KCell<zx_koid_t, CriticalProcessNameLock> =
-    ksync::KCell::new(ZX_KOID_INVALID);
+static CRITICAL_PROCESS_INFO: LazyInit<CriticalProcessInfo, NoCheck> = LazyInit::uninit();
+
+impl CriticalProcessInfo {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `CRITICAL_PROCESS_INFO` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `RootJobObserver` can be created or queried.
+        unsafe { CRITICAL_PROCESS_INFO.get_unchecked() }
+    }
+}
+
+fn critical_process_name_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `RootJobObserver` can
+    // be created or queried.
+    unsafe {
+        let _ = Pin::static_ref(&CRITICAL_PROCESS_INFO).init_pin(pin_init!(CriticalProcessInfo {
+            lock <- KMutex::init(),
+            name: KCell::new([0; ZX_MAX_NAME_LEN]),
+            koid: KCell::new(ZX_KOID_INVALID),
+        }));
+    }
+}
+init::lk_init_hook!(
+    critical_process_name_lock,
+    critical_process_name_lock_init,
+    init::LK_INIT_LEVEL_EARLIEST
+);
 /// Latched to `true` (with `Release`/`Acquire` ordering) when a process critical to the root job
 /// begins exiting or being killed so concurrent teardown paths (such as `BusTransactionInitiator`
 /// leaked-page checks) observe that system-wide critical-process teardown has started.
@@ -212,50 +247,33 @@ impl RootJobObserver {
 
     /// Record the dead process responsible for getting the root job killed.
     pub fn critical_process_kill(dead_process: &ProcessDispatcher) {
-        ksync::lock!(let mut guard = CriticalProcessNameLock::lock());
-        let token = guard.as_mut().token_mut();
-        // SAFETY: `token` proves the lock is held.
-        let current_koid = unsafe { *CRITICAL_PROCESS_KOID.get(token) };
-        if current_koid == ZX_KOID_INVALID {
+        ksync::lock!(let mut guard = CriticalProcessInfo::get().lock_lock());
+        if *guard.koid() == ZX_KOID_INVALID {
             let mut name = [0u8; ZX_MAX_NAME_LEN];
             let status = dead_process.get_name(&mut name);
             debug_assert!(status.is_ok());
-            // SAFETY: `token` proves exclusive access to the cell.
-            unsafe {
-                *CRITICAL_PROCESS_NAME.get_mut(token) = name;
-                *CRITICAL_PROCESS_KOID.get_mut(token) = dead_process.get_koid();
-            }
+            *guard.as_mut().name_mut() = name;
+            *guard.as_mut().koid_mut() = dead_process.get_koid();
         }
     }
 
     /// Returns the name of the critical process that caused root job termination.
     pub fn get_critical_process_name() -> [u8; ZX_MAX_NAME_LEN] {
-        ksync::lock!(let guard = CriticalProcessNameLock::lock());
-        let token = guard.token();
-        // SAFETY: `token` proves the lock is held.
-        unsafe { *CRITICAL_PROCESS_NAME.get(token) }
+        ksync::lock!(let guard = CriticalProcessInfo::get().lock_lock());
+        *guard.name()
     }
 
     /// Returns the KOID of the critical process that caused root job termination.
     pub fn get_critical_process_koid() -> zx_koid_t {
-        ksync::lock!(let guard = CriticalProcessNameLock::lock());
-        let token = guard.token();
-        // SAFETY: `token` proves the lock is held.
-        unsafe { *CRITICAL_PROCESS_KOID.get(token) }
+        ksync::lock!(let guard = CriticalProcessInfo::get().lock_lock());
+        *guard.koid()
     }
 
     #[cfg(ktest)]
     fn reset_critical_process_state_for_test() -> SavedCriticalProcessState {
-        ksync::lock!(let mut guard = CriticalProcessNameLock::lock());
-        let token = guard.as_mut().token_mut();
-        // SAFETY: `token` proves exclusive access to the cells.
-        let (name, koid) = unsafe {
-            let old_name = *CRITICAL_PROCESS_NAME.get(token);
-            let old_koid = *CRITICAL_PROCESS_KOID.get(token);
-            *CRITICAL_PROCESS_NAME.get_mut(token) = [0u8; ZX_MAX_NAME_LEN];
-            *CRITICAL_PROCESS_KOID.get_mut(token) = ZX_KOID_INVALID;
-            (old_name, old_koid)
-        };
+        ksync::lock!(let mut guard = CriticalProcessInfo::get().lock_lock());
+        let name = core::mem::replace(guard.as_mut().name_mut(), [0u8; ZX_MAX_NAME_LEN]);
+        let koid = core::mem::replace(guard.as_mut().koid_mut(), ZX_KOID_INVALID);
         let dying = CRITICAL_PROCESS_DYING.swap(false, Ordering::AcqRel);
         SavedCriticalProcessState { name, koid, dying }
     }
@@ -272,13 +290,9 @@ struct SavedCriticalProcessState {
 #[cfg(ktest)]
 impl SavedCriticalProcessState {
     fn restore(self) {
-        ksync::lock!(let mut guard = CriticalProcessNameLock::lock());
-        let token = guard.as_mut().token_mut();
-        // SAFETY: `token` proves exclusive access to the cells.
-        unsafe {
-            *CRITICAL_PROCESS_NAME.get_mut(token) = self.name;
-            *CRITICAL_PROCESS_KOID.get_mut(token) = self.koid;
-        }
+        ksync::lock!(let mut guard = CriticalProcessInfo::get().lock_lock());
+        *guard.as_mut().name_mut() = self.name;
+        *guard.as_mut().koid_mut() = self.koid;
         CRITICAL_PROCESS_DYING.store(self.dying, Ordering::Release);
     }
 }

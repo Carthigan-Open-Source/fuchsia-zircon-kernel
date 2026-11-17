@@ -5,11 +5,15 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::{c_int, c_void};
+use core::pin::Pin;
 use core::slice;
 
 use debug::kernel_oops;
 use kalloc::Box;
 use kprint::{kprint, kprintln};
+use ksync::KMutex;
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use unittest::{TestCaseRegistration, TestSuiteRegistration};
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
@@ -19,7 +23,23 @@ use crate::kernel::thread;
 use crate::platform_rs::timer::{InstantMono, current_mono_time};
 use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
 
-crate::ksync_kernel::declare_singleton_mutex!(UnittestLock);
+#[ksync::guarded]
+struct UnittestLock {
+    #[mutex]
+    lock: KMutex<crate::ksync_kernel::TrackedMutex>,
+}
+
+static UNITTEST_LOCK: LazyInit<UnittestLock, NoCheck> = LazyInit::uninit();
+
+fn unittest_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `run_unittests` can
+    // be invoked.
+    unsafe {
+        let _ = Pin::static_ref(&UNITTEST_LOCK)
+            .init_pin(pin_init!(UnittestLock { lock <- KMutex::init() }));
+    }
+}
+init::lk_init_hook!(unittest_lock, unittest_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
 unsafe extern "C" {
     static __start_unittest_testcases: TestSuiteRegistration;
@@ -209,7 +229,9 @@ fn run_testcase_in_thread(testcase: &'static TestSuiteRegistration, repeat: usiz
 
 unsafe extern "C" fn run_unittests(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
     // Ensures unittests are not run concurrently.
-    ksync::lock!(let _guard = UnittestLock::Get().lock());
+    // SAFETY: `UNITTEST_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before `run_unittests`
+    // can be invoked.
+    ksync::lock!(let _guard = unsafe { UNITTEST_LOCK.get_unchecked() }.lock_lock());
 
     // SAFETY: the console passes `argc` arguments.
     let args = unsafe { slice::from_raw_parts(argv, argc as usize) };

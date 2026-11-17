@@ -18,8 +18,8 @@ use debug::{dprintf, kernel_oops};
 use idle_power_thread_bindings as bindings;
 use kprint::kprintln;
 use ksync::LockToken;
-use lazy_init::{AtomicCheck, LazyInit};
-use pin_init::PinInit;
+use lazy_init::{AtomicCheck, LazyInit, NoCheck};
+use pin_init::{PinInit, pin_init};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
@@ -300,30 +300,43 @@ impl StateMachineAtomic {
     }
 }
 
-crate::ksync_kernel::declare_singleton_mutex!(
-    /// Guards the `state` of the subset of secondary (non-boot) CPUs that are actively
-    /// transitioning in and out of suspension. Modifications to this participating secondary set
-    /// must be performed under this global lock.
-    ///
-    /// `transition_all_active_to_suspend` and `suspend_system` obtain the global lock when they
-    /// obtain the participating secondary set and hold it for the remainder of the method to
-    /// prevent CPUs unexpectedly going offline.
-    ///
-    /// For example, unplugging a CPU by transitioning it from active to offline must be done under
-    /// this lock, as otherwise it could modify the participating secondary set. On the other hand,
-    /// transitioning a secondary CPU from offline to active need not be done under this lock, as
-    /// `transition_all_active_to_suspend` itself ignores additional active CPUs after its
-    /// participating set is acquired.
-    ///
-    /// Note: `suspend_system` also acquires [`mp::HotplugLock`] (before `TransitionLock`) to
-    /// serialize secondary CPU offline and [`platform_mp_cpu_hotplug`] resume transitions with
-    /// [`mp::hotplug_cpu_mask`] and [`mp::unplug_cpu_mask`]. Because `platform_suspend_system`
-    /// requires that all secondary CPUs be powered off, if a secondary CPU started before
-    /// `HotplugLock` was acquired finishes coming online concurrently with `suspend_system`,
-    /// `platform_suspend_system` will fail with `Status::BAD_STATE` and the boot CPU will fall
-    /// back to `platform_suspend_cpu`.
-    TransitionLock
-);
+/// Guards the `state` of the subset of secondary (non-boot) CPUs that are actively
+/// transitioning in and out of suspension. Modifications to this participating secondary set
+/// must be performed under this global lock.
+///
+/// `transition_all_active_to_suspend` and `suspend_system` obtain the global lock when they
+/// obtain the participating secondary set and hold it for the remainder of the method to
+/// prevent CPUs unexpectedly going offline.
+///
+/// For example, unplugging a CPU by transitioning it from active to offline must be done under
+/// this lock, as otherwise it could modify the participating secondary set. On the other hand,
+/// transitioning a secondary CPU from offline to active need not be done under this lock, as
+/// `transition_all_active_to_suspend` itself ignores additional active CPUs after its
+/// participating set is acquired.
+///
+/// Note: `suspend_system` also acquires [`mp::HotplugLock`] (before `TransitionLock`) to
+/// serialize secondary CPU offline and [`platform_mp_cpu_hotplug`] resume transitions with
+/// [`mp::hotplug_cpu_mask`] and [`mp::unplug_cpu_mask`]. Because `platform_suspend_system`
+/// requires that all secondary CPUs be powered off, if a secondary CPU started before
+/// `HotplugLock` was acquired finishes coming online concurrently with `suspend_system`,
+/// `platform_suspend_system` will fail with `Status::BAD_STATE` and the boot CPU will fall
+/// back to `platform_suspend_cpu`.
+#[ksync::guarded]
+struct TransitionLock {
+    #[mutex]
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+}
+
+static TRANSITION_LOCK: LazyInit<TransitionLock, NoCheck> = LazyInit::uninit();
+
+impl TransitionLock {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `TRANSITION_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` in `init_hook`
+        // before any caller can access it.
+        unsafe { TRANSITION_LOCK.get_unchecked() }
+    }
+}
 
 /// Provides an interlock between pending wake events and system suspend, preventing suspend entry
 /// until there are no pending wake events.
@@ -882,7 +895,7 @@ impl IdlePowerThread {
         &self,
         timeout_at: zx_instant_mono_t,
     ) -> TransitionResult {
-        ksync::lock!(let guard = TransitionLock::get().lock());
+        ksync::lock!(let guard = TransitionLock::get().lock_lock());
         // SAFETY: Caller guarantees `self` is an initialized per-CPU `IdlePowerThread` for a
         // non-boot CPU and the calling thread is initialized with blocking permitted and no
         // spinlocks or active `ChainLockTransaction` held.
@@ -932,7 +945,7 @@ impl IdlePowerThread {
         &self,
         timeout_at: zx_instant_mono_t,
         confirmation: PowerOffConfirmation,
-        _token: &LockToken<'_, TransitionLock>,
+        _token: &LockToken<'_, TransitionLockLockClass>,
     ) -> TransitionResult {
         debug_assert_ne!(self.cpu_num(), BOOT_CPU_ID);
         // SAFETY: Forwarded from caller.
@@ -1145,7 +1158,7 @@ impl IdlePowerThread {
     ) -> zx_instant_boot_t {
         // Ensure CPUs in `cpus_active_before_suspend` are not modified during the execution of
         // `suspend_all_active`.
-        ksync::lock!(let guard = TransitionLock::get().lock());
+        ksync::lock!(let guard = TransitionLock::get().lock_lock());
 
         // Ensure that the monotonic clock is running and is returned to the running state no
         // matter how we leave this function. This is a CYA check to ensure we don't inadvertently
@@ -1685,6 +1698,21 @@ fn resume_timer_wake_vector_get_diagnostics(diagnostics_out: &mut Diagnostics) {
 /// `SuspendWakeupTimer` instance at `LK_INIT_LEVEL_PLATFORM`.
 fn init_hook(level: init::LkInitLevel) {
     if level == init::LK_INIT_LEVEL_EARLIEST {
+        // Construct the global wake event list lock, which registering the resume timer wake event
+        // acquires. It is constructed here, rather than by its own init hook, as hooks at the same
+        // level run in an unspecified order.
+        // SAFETY: Called once during single-threaded boot at `LK_INIT_LEVEL_EARLIEST`, before any
+        // `WakeEvent` is initialized.
+        unsafe { crate::wake_vector::init_global_list_lock() };
+
+        // SAFETY: Called once during single-threaded boot at `LK_INIT_LEVEL_EARLIEST`, before
+        // `TRANSITION_LOCK` is first acquired at `LK_INIT_LEVEL_PLATFORM`.
+        let Ok(()) = unsafe {
+            Pin::static_ref(&TRANSITION_LOCK).init_pin(pin_init!(TransitionLock {
+                lock <- ksync::KMutex::init(),
+            }))
+        };
+
         // Register the resume timer wake event after global ctors have initialized the global
         // list.
         // SAFETY: Called once during single-threaded boot at `LK_INIT_LEVEL_EARLIEST`.
@@ -1693,7 +1721,7 @@ fn init_hook(level: init::LkInitLevel) {
         // Create the `SuspendWakeupTimer` after platform drivers have been initialized. This gives
         // systems which use special timer HW to exit suspend a chance to detect and initialize
         // their hardware before we start to use it.
-        ksync::lock!(let _guard = TransitionLock::get().lock());
+        ksync::lock!(let _guard = TransitionLock::get().lock_lock());
         // SAFETY: Called once at `LK_INIT_LEVEL_PLATFORM` while holding `TransitionLock` before
         // any suspend operation can start; `suspend_all_active` subsequently transitions the boot
         // CPU's `IdlePowerThread::state` with `AcqRel` before the boot CPU's

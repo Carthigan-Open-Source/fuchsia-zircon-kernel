@@ -211,11 +211,16 @@ mod mmu_tests {
         }
     }
 
-    crate::ksync_kernel::declare_singleton_mutex!(
-        /// Since `toggle_page_alloc_fn` needs global state to operate, define a lock to ensure we
-        /// are only running a single instance of these tests at a time.
-        TogglePageAllocLock
-    );
+    /// Since `toggle_page_alloc_fn` needs global state to operate, define a lock to ensure we
+    /// are only running a single instance of these tests at a time.
+    #[ksync::guarded]
+    struct TogglePageAllocLock {
+        #[mutex]
+        lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+    }
+
+    static TOGGLE_PAGE_ALLOC_LOCK: LazyInit<TogglePageAllocLock, NoCheck> = LazyInit::uninit();
+
     // `AtomicBool` provides `Sync` interior mutability across the stateless `PageAllocFn` C
     // callback while test runs are serialized by `TogglePageAllocLock`.
     static FAIL_PAGE_ALLOCS: AtomicBool = AtomicBool::new(false);
@@ -245,7 +250,9 @@ mod mmu_tests {
     /// create large vm region and unmap single pages
     #[test]
     fn test_large_region_unmap() {
-        ksync::lock!(let _guard = TogglePageAllocLock::lock());
+        // SAFETY: `TOGGLE_PAGE_ALLOC_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before any
+        // test runs.
+        ksync::lock!(let _guard = unsafe { TOGGLE_PAGE_ALLOC_LOCK.get_unchecked() }.lock_lock());
 
         const VA: usize = 1usize << PGTABLE_L1_SHIFT;
         // Force a large page.
@@ -362,10 +369,15 @@ mod mmu_tests {
         }
     }
 
-    crate::ksync_kernel::declare_singleton_mutex!(
-        /// Serializes `test_mapping_oom` runs that share the global `NODE` page list.
-        TestMappingOomLock
-    );
+    /// Serializes `test_mapping_oom` runs that share the global `NODE` page list.
+    #[ksync::guarded]
+    struct TestMappingOomLock {
+        #[mutex]
+        lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+    }
+
+    static TEST_MAPPING_OOM_LOCK: LazyInit<TestMappingOomLock, NoCheck> = LazyInit::uninit();
+
     crate::ksync_kernel::declare_singleton_spinlock!(
         /// Spinlock protecting `NODE` (may be acquired while `ArchVmAspace` holds its mutex).
         TestPageAllocNodeLock
@@ -394,6 +406,10 @@ mod mmu_tests {
     fn mmu_tests_node_init(_level: init::LkInitLevel) {
         // SAFETY: Single-threaded initialization during early boot before any test runs.
         unsafe {
+            let _ = Pin::static_ref(&TOGGLE_PAGE_ALLOC_LOCK)
+                .init_pin(pin_init!(TogglePageAllocLock { lock <- ksync::KMutex::init() }));
+            let _ = Pin::static_ref(&TEST_MAPPING_OOM_LOCK)
+                .init_pin(pin_init!(TestMappingOomLock { lock <- ksync::KMutex::init() }));
             Pin::static_ref(&NODE)
                 .init_pin(ksync::KCell::pin_init(TestPageAllocNode::init()))
                 .unwrap();
@@ -441,7 +457,9 @@ mod mmu_tests {
     /// trigger oom failures when creating a mapping
     #[test]
     fn test_mapping_oom() {
-        ksync::lock!(let _guard = TestMappingOomLock::lock());
+        // SAFETY: `TEST_MAPPING_OOM_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before any
+        // test runs.
+        ksync::lock!(let _guard = unsafe { TEST_MAPPING_OOM_LOCK.get_unchecked() }.lock_lock());
 
         const MAPPING_PAGE_COUNT: usize = 8;
         const MAPPING_SIZE: usize = MAPPING_PAGE_COUNT * PAGE_SIZE;

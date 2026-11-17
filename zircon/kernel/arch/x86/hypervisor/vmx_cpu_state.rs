@@ -16,7 +16,9 @@ use debug::dprintf;
 use guest_bindings as bindings;
 // The CR4 fixed MSRs are shared with C++ (vcpu.cc), so they come from `vmx_cpu_state_priv.h`.
 use guest_bindings::{X86_MSR_IA32_VMX_CR4_FIXED0, X86_MSR_IA32_VMX_CR4_FIXED1};
-use lazy_init::LazyInit;
+use ksync::{KCell, KMutex};
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_paddr_t;
@@ -32,7 +34,7 @@ use crate::hypervisor::page::Page;
 use crate::kernel::bits::{bit_shift, bits, bits_shift};
 use crate::kernel::event::AutounsignalEvent;
 use crate::kernel::mp::{self, MpIpiTarget, cpu_num_t, sync_exec};
-use crate::ksync_kernel::declare_singleton_mutex;
+use crate::ksync_kernel::TrackedMutex;
 
 /// Feature control.
 const X86_MSR_IA32_FEATURE_CONTROL: u32 = 0x003a;
@@ -255,11 +257,26 @@ impl DerefMut for VmxonPages {
     }
 }
 
-declare_singleton_mutex!(GuestMutex);
+#[ksync::guarded]
+struct GuestState {
+    #[mutex]
+    lock: KMutex<TrackedMutex>,
+    #[guarded_by(lock)]
+    vmxon_pages: VmxonPages,
+}
 
-static VMXON_PAGES: ksync::KCell<VmxonPages, GuestMutex> =
-    ksync::KCell::new(VmxonPages(fbl::Array::new()));
-/// Atomic only for reads, writes still acquire the GuestMutex.
+static GUEST_STATE: LazyInit<GuestState, NoCheck> = LazyInit::uninit();
+
+impl GuestState {
+    #[inline]
+    fn get() -> &'static Self {
+        // SAFETY: `GUEST_STATE` is initialized by `init_vmx_cpu_state` at `LK_INIT_LEVEL_KERNEL`,
+        // which callers of `alloc_vmx_state` and `free_vmx_state` guarantee has completed.
+        unsafe { GUEST_STATE.get_unchecked() }
+    }
+}
+
+/// Atomic only for reads, writes still acquire the `GuestState` mutex.
 static NUM_GUESTS: AtomicUsize = AtomicUsize::new(0);
 /// This starts at an assumption of false and is only made true if every CPU supports ept large
 /// pages.
@@ -267,20 +284,24 @@ static EPT_SUPPORTS_LARGE_PAGES: AtomicBool = AtomicBool::new(false);
 /// Event to prevent vmxoff from racing with an ongoing invept.
 static NO_ONGOING_INVEPT_OR_VMXOFF: LazyInit<AutounsignalEvent> = LazyInit::uninit();
 
-fn init_no_ongoing_invept_or_vmxoff(_level: init::LkInitLevel) {
+fn init_vmx_cpu_state(_level: init::LkInitLevel) {
     // SAFETY: Init hooks run once, on the primary CPU, before any guest can be created and so
     // before any other access to the event. LK_INIT_LEVEL_KERNEL hooks run from `lk_main` before
     // the secondary CPUs are started, which orders this initialization before any access from them.
     let Ok(()) = unsafe {
         Pin::static_ref(&NO_ONGOING_INVEPT_OR_VMXOFF).init_pin(AutounsignalEvent::init(true))
     };
+    // SAFETY: As above, this runs once, before any guest can be created and so before any use of
+    // `GUEST_STATE`.
+    unsafe {
+        let Ok(()) = Pin::static_ref(&GUEST_STATE).init_pin(pin_init!(GuestState {
+            lock <- KMutex::init(),
+            vmxon_pages: KCell::new(VmxonPages(fbl::Array::new())),
+        }));
+    }
 }
 
-init::lk_init_hook!(
-    x86_vmx_cpu_state,
-    init_no_ongoing_invept_or_vmxoff,
-    init::LK_INIT_LEVEL_KERNEL
-);
+init::lk_init_hook!(x86_vmx_cpu_state, init_vmx_cpu_state, init::LK_INIT_LEVEL_KERNEL);
 
 /// Executes VMXON with the VMXON region at `pa`.
 ///
@@ -515,12 +536,13 @@ pub fn broadcast_invept(eptp: u64) {
 ///
 /// # Safety
 ///
-/// No CPU may be unplugged while `alloc_vmx_state` runs or, if it returns `Ok(())`, until the
-/// matching call to `free_vmx_state` completes.
+/// `LK_INIT_LEVEL_KERNEL` initialization must have completed (`init_vmx_cpu_state`), and no CPU
+/// may be unplugged while `alloc_vmx_state` runs or, if it returns `Ok(())`, until the matching
+/// call to `free_vmx_state` completes.
 // TODO(https://fxbug.dev/576430432): Coordinate VMX operation with `HotplugLock` / CPU unplug so
 // this can be safe once guest lifetime is managed in Rust.
 pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
-    ksync::lock!(let mut guard = GuestMutex::lock());
+    ksync::lock!(let mut guard = GuestState::get().lock_lock());
     if NUM_GUESTS.load(Ordering::SeqCst) == 0 {
         // Callers check this before creating a guest, but it is required for the MSR reads below.
         if !x86_feature_test(X86_FEATURE_VMX) {
@@ -546,7 +568,7 @@ pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
         // otherwise accessed. As the caller guarantees that no CPU is unplugged while
         // `alloc_vmx_state` runs or while guests exist, VMXOFF is executed on every CPU in
         // `cpu_mask` before `pages` is dropped on failure, and `free_vmx_state` executes VMXOFF on
-        // all CPUs before `VMXON_PAGES` is freed on success.
+        // all CPUs before `vmxon_pages` is freed on success.
         let cpu_mask = percpu_exec(|cpu_num| unsafe { vmxon_task(&state, cpu_num) });
         if cpu_mask != mp::get_online_mask() {
             // SAFETY: No guest or VMCS exists yet (`NUM_GUESTS == 0`).
@@ -557,8 +579,7 @@ pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
         }
         EPT_SUPPORTS_LARGE_PAGES.store(large_page_support.load(Ordering::SeqCst), Ordering::SeqCst);
 
-        // SAFETY: `guard` holds `GuestMutex`, which guards `VMXON_PAGES`.
-        *unsafe { VMXON_PAGES.get_mut(guard.as_mut().token_mut()) } = pages;
+        *guard.as_mut().vmxon_pages_mut() = pages;
     }
     // Soundness requires preventing `NUM_GUESTS` from wrapping back to 0 if callers leak guests.
     let prev_guests = NUM_GUESTS.fetch_add(1, Ordering::SeqCst);
@@ -570,12 +591,12 @@ pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// Must be called at most once for each prior successful call to `alloc_vmx_state`, only after any
-/// VMCSs used under that guest have been `VMCLEAR`ed and will not be used again without
-/// re-initializing, and while no CPUs have been unplugged since VMX was enabled or are being
-/// unplugged concurrently.
+/// Must be called after `LK_INIT_LEVEL_KERNEL` initialization has completed, at most once for each
+/// prior successful call to `alloc_vmx_state`, only after any VMCSs used under that guest have been
+/// `VMCLEAR`ed and will not be used again without re-initializing, and while no CPUs have been
+/// unplugged since VMX was enabled or are being unplugged concurrently.
 pub unsafe fn free_vmx_state() {
-    ksync::lock!(let mut guard = GuestMutex::lock());
+    ksync::lock!(let mut guard = GuestState::get().lock_lock());
     let prev_guests = NUM_GUESTS.fetch_sub(1, Ordering::SeqCst);
     debug_assert!(prev_guests != 0);
     if prev_guests == 1 {
@@ -588,8 +609,7 @@ pub unsafe fn free_vmx_state() {
         // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled.
         unsafe { sync_exec(MpIpiTarget::All, 0, task) };
         NO_ONGOING_INVEPT_OR_VMXOFF.signal();
-        // SAFETY: `guard` holds `GuestMutex`, which guards `VMXON_PAGES`.
-        *unsafe { VMXON_PAGES.get_mut(guard.as_mut().token_mut()) } = VmxonPages(fbl::Array::new());
+        *guard.as_mut().vmxon_pages_mut() = VmxonPages(fbl::Array::new());
     }
 }
 

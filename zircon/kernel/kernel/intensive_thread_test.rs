@@ -155,7 +155,7 @@ mod intensive_thread_tests {
             }
             stack_pin_init!(let args = pin_init!(Args {
                 test_blocker <- Event::init_unsignaled(),
-                test_mutex: [const { Mutex::new() }; INHERIT_TEST_MUTEX_COUNT],
+                test_mutex: core::array::from_fn(|_| Mutex::new()),
             }));
 
             // worker thread to stress the priority inheritance mechanism

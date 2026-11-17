@@ -23,9 +23,8 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use ksync::{
-    AdoptableLockPolicy, ConstRawLock, ExclusiveLockPolicy, LockPolicy, LockdepTracked,
-    RawAssertHeldLock, RawLock, RawUntrackedLock, RawUntrackedStatefulLock,
-    impl_lockdep_tracked_lock_policy,
+    AdoptableLockPolicy, ExclusiveLockPolicy, LockPolicy, LockdepTracked, RawAssertHeldLock,
+    RawLock, RawUntrackedLock, RawUntrackedStatefulLock, impl_lockdep_tracked_lock_policy,
 };
 use mutex_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
@@ -322,16 +321,15 @@ impl Mutex {
     /// timeslice extension.
     pub const DEFAULT_TIMESLICE_EXTENSION: DurationMono = Self::SPIN_MAX_DURATION;
 
-    /// Creates an unlocked `Mutex`, matching a constant-initialized C++ `Mutex`.
+    /// Creates an unlocked `Mutex`, matching the C++ `Mutex` default constructor.
     ///
-    /// When mutex name tracing is enabled, the lock ID is left as a placeholder (see
-    /// `MutexNameStorage::const_init`) rather than being assigned a unique ID as by the C++
-    /// default constructor.
-    pub const fn new() -> Self {
+    /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID, as the C++
+    /// default constructor does. This is why `Mutex` cannot be constructed in a `const` context:
+    /// statically allocated mutexes must instead be initialized at runtime (for example, in a
+    /// `LazyInit`).
+    pub fn new() -> Self {
         Self {
-            name_storage: UnsafeCell::new(
-                MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::const_init(IdStringRef::INVALID_ID),
-            ),
+            name_storage: UnsafeCell::new(MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::new()),
             magic: UnsafeCell::new(fbl::Canary::new()),
             maybe_acquired_on_cpu: AtomicU32::new(INVALID_CPU),
             val: AtomicPtr::new(ptr::null_mut()),
@@ -480,13 +478,13 @@ impl Mutex {
 
     /// Returns the encoded lock ID used by lock spin tracing.
     #[inline(always)]
-    fn encoded_lock_id(&self) -> EncodedLockId {
+    pub(crate) fn encoded_lock_id(&self) -> EncodedLockId {
         self.name_storage().encoded_lock_id()
     }
 
     /// Returns the string reference for this lock's class name.
     #[inline(always)]
-    fn class_name_ref(&self) -> IdStringRef {
+    pub(crate) fn class_name_ref(&self) -> IdStringRef {
         self.name_storage().class_name_ref()
     }
 
@@ -1591,8 +1589,8 @@ static_assert!(align_of::<CriticalMutex>() == align_of::<bindings::CriticalMutex
 static_assert!(offset_of!(CriticalMutex, mutex) == 0);
 
 impl CriticalMutex {
-    /// Creates an unlocked `CriticalMutex`, matching a constant-initialized C++ `CriticalMutex`.
-    pub const fn new() -> Self {
+    /// Creates an unlocked `CriticalMutex`, matching the C++ `CriticalMutex` default constructor.
+    pub fn new() -> Self {
         Self { mutex: Mutex::new() }
     }
 
@@ -1822,16 +1820,28 @@ impl_lockdep_tracked_lock_policy!(MutexSpinMaxDurationPolicy, Mutex, Mutex);
 unsafe impl RawLock for Mutex {
     type DefaultPolicy = Self;
 
+    /// Initializes the mutex in place, assigning it a unique lock ID and the lock class name of
+    /// `class_id` for lock name tracing (when enabled), as the C++ `Mutex` constructor and
+    /// `SetLockClassId` do.
+    ///
     /// # Safety
     ///
-    /// `_class_id` must be a valid lockdep lock class identifier or null; the returned `PinInit`
-    /// must be used to initialize pinned storage before the mutex is acquired.
+    /// `class_id` must be null or a valid static `LockClassId` that outlives the initialized
+    /// mutex; the returned `PinInit` must be used to initialize pinned storage before the mutex is
+    /// acquired.
     #[inline]
-    unsafe fn init(_class_id: *const c_void) -> impl PinInit<Self, core::convert::Infallible> {
-        // SAFETY: The closure initializes the provided slot in place before returning Ok(()).
+    unsafe fn init(class_id: *const c_void) -> impl PinInit<Self, core::convert::Infallible> {
+        // SAFETY:
+        // - `pin_init_from_closure` guarantees that `slot` is valid for writes and properly
+        //   aligned for `Self`, so `slot.write(mutex)` is valid and initializes `slot` before the
+        //   closure returns `Ok(())`.
+        // - The caller guarantees that `class_id` is null or a valid static `LockClassId`, as
+        //   `set_lock_class_id` requires.
         unsafe {
             pin_init_from_closure(move |slot: *mut Self| {
-                slot.write(Self::new());
+                let mut mutex = Self::new();
+                mutex.name_storage.get_mut().set_lock_class_id(class_id);
+                slot.write(mutex);
                 Ok(())
             })
         }
@@ -1841,10 +1851,6 @@ unsafe impl RawLock for Mutex {
     fn as_mut_ptr(&self) -> *mut c_void {
         core::ptr::from_ref(self).cast_mut().cast::<c_void>()
     }
-}
-
-impl ConstRawLock for Mutex {
-    const INIT: Self = Self::new();
 }
 
 impl RawAssertHeldLock for Mutex {
@@ -2008,8 +2014,9 @@ unsafe impl RawLock for CriticalMutex {
 
     /// # Safety
     ///
-    /// `class_id` must be a valid lockdep lock class identifier or null; the returned `PinInit`
-    /// must be used to initialize pinned storage before the mutex is acquired.
+    /// `class_id` must be null or a valid static `LockClassId` that outlives the initialized
+    /// mutex; the returned `PinInit` must be used to initialize pinned storage before the mutex is
+    /// acquired.
     #[inline]
     unsafe fn init(class_id: *const c_void) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
@@ -2022,10 +2029,6 @@ unsafe impl RawLock for CriticalMutex {
     fn as_mut_ptr(&self) -> *mut c_void {
         <Mutex as RawLock>::as_mut_ptr(&self.mutex)
     }
-}
-
-impl ConstRawLock for CriticalMutex {
-    const INIT: Self = Self::new();
 }
 
 impl RawAssertHeldLock for CriticalMutex {
@@ -2482,7 +2485,27 @@ mod tests {
         }
     }
 
-    crate::ksync_kernel::declare_singleton_mutex!(TestSingletonMutex);
+    #[ksync::guarded]
+    struct TestSingletonMutex {
+        #[mutex]
+        lock: KMutex<TrackedMutex>,
+    }
+
+    static TEST_SINGLETON_MUTEX: lazy_init::LazyInit<TestSingletonMutex, lazy_init::NoCheck> =
+        lazy_init::LazyInit::uninit();
+
+    fn test_singleton_mutex_init(_level: init::LkInitLevel) {
+        // SAFETY: lk init hooks run once during single-threaded early boot before any test runs.
+        unsafe {
+            let Ok(()) = Pin::static_ref(&TEST_SINGLETON_MUTEX)
+                .init_pin(pin_init!(TestSingletonMutex { lock <- KMutex::init() }));
+        }
+    }
+    init::lk_init_hook!(
+        test_singleton_mutex,
+        test_singleton_mutex_init,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
 
     /// Ensure that acquiring a singleton mutex is thread-safe the first time it is acquired.
     #[test]
@@ -2534,7 +2557,11 @@ mod tests {
 
             {
                 // Acquire the mutex.
-                ksync::lock!(let _guard = TestSingletonMutex::get().lock());
+                // SAFETY: `TEST_SINGLETON_MUTEX` is initialized at `LK_INIT_LEVEL_EARLIEST`
+                // before any test runs.
+                ksync::lock!(
+                    let _guard = unsafe { TEST_SINGLETON_MUTEX.get_unchecked() }.lock_lock()
+                );
 
                 // Ensure no other thread already has the mutex.
                 let other_thread_in_critical_section =

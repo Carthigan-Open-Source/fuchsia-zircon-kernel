@@ -6,6 +6,8 @@
 
 //! ARM SMMUv2 controller implementation.
 
+#[cfg(is_kernel)]
+use core::convert::Infallible;
 use core::ffi::c_void;
 use core::fmt::Write as _;
 use core::pin::Pin;
@@ -15,7 +17,11 @@ use fbl::{
     Array, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
+#[cfg(is_kernel)]
+use ksync::KMutexGuard;
 use ksync::{KCell, KMutex, LockToken};
+#[cfg(is_kernel)]
+use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
@@ -130,7 +136,51 @@ pub struct ZxIommuDescArmSmmu {
 zr::static_assert!(core::mem::size_of::<ZxIommuDescArmSmmu>() == 8);
 zr::static_assert!(core::mem::align_of::<ZxIommuDescArmSmmu>() == 8);
 
+// Kernel mutexes cannot be constructed in a `const` context, so in the kernel the singleton's
+// mutex is constructed by an lk init hook.
+#[cfg(is_kernel)]
+#[ksync::guarded]
+pub(crate) struct SmmuInstanceMutex {
+    #[mutex]
+    pub(crate) lock: ksync::KMutex<SmmuRawMutex>,
+}
+
+#[cfg(is_kernel)]
+pub(crate) type SmmuInstanceLock = SmmuInstanceMutexLockClass;
+
+#[cfg(is_kernel)]
+static SMMU_INSTANCE_LOCK: lazy_init::LazyInit<SmmuInstanceMutex, lazy_init::NoCheck> =
+    lazy_init::LazyInit::uninit();
+
+#[cfg(is_kernel)]
+impl SmmuInstanceLock {
+    #[inline]
+    pub(crate) fn get() -> &'static ksync::KMutex<Self, SmmuRawMutex> {
+        // SAFETY: `SMMU_INSTANCE_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `SmmuInstanceLock` can be accessed.
+        &unsafe { SMMU_INSTANCE_LOCK.get_unchecked() }.lock
+    }
+
+    #[inline]
+    pub(crate) fn lock() -> impl PinInit<KMutexGuard<'static, Self, SmmuRawMutex>, Infallible> {
+        Self::get().lock()
+    }
+}
+
+#[cfg(not(is_kernel))]
 ksync::declare_singleton_lock!(pub(crate) SmmuInstanceLock, SmmuRawMutex);
+
+#[cfg(is_kernel)]
+fn smmu_instance_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `SmmuInstanceLock`
+    // can be accessed.
+    unsafe {
+        let Ok(()) = Pin::static_ref(&SMMU_INSTANCE_LOCK)
+            .init_pin(pin_init::pin_init!(SmmuInstanceMutex { lock <- ksync::KMutex::init() }));
+    }
+}
+#[cfg(is_kernel)]
+init::lk_init_hook!(smmu_instance_lock, smmu_instance_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
 pub(crate) struct GlobalInstanceList {
     initialized: core::cell::UnsafeCell<bool>,

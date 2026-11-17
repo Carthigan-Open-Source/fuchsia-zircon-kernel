@@ -17,6 +17,7 @@ use fbl::{Array, Vector};
 use fxt_layout::ProfilerRecordType;
 use kprint::kprint;
 use ksync::LockToken;
+use lazy_init::{LazyInit, NoCheck};
 use zerocopy::IntoBytes;
 use zx_status::Status;
 use zx_types::{zx_koid_t, zx_sampler_config_t};
@@ -34,7 +35,42 @@ use crate::platform_rs::timer::{
 };
 use crate::user_copy::{UserInPtr, UserOutPtr};
 
-crate::ksync_kernel::declare_singleton_mutex!(ThreadSamplerLock);
+#[ksync::guarded]
+pub(crate) struct ThreadSamplerMutex {
+    #[mutex]
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+}
+
+pub(crate) type ThreadSamplerLock = ThreadSamplerMutexLockClass;
+
+static THREAD_SAMPLER_LOCK: LazyInit<ThreadSamplerMutex, NoCheck> = LazyInit::uninit();
+
+impl ThreadSamplerLock {
+    #[inline]
+    pub(crate) fn get() -> &'static ksync::KMutex<Self, crate::ksync_kernel::TrackedMutex> {
+        // SAFETY: `THREAD_SAMPLER_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `ThreadSamplerLock` can be acquired.
+        &unsafe { THREAD_SAMPLER_LOCK.get_unchecked() }.lock
+    }
+
+    #[inline]
+    pub(crate) fn lock() -> impl pin_init::PinInit<
+        ksync::KMutexGuard<'static, Self, crate::ksync_kernel::TrackedMutex>,
+        core::convert::Infallible,
+    > {
+        Self::get().lock()
+    }
+}
+
+fn thread_sampler_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `ThreadSamplerLock`
+    // can be acquired.
+    unsafe {
+        let Ok(()) = Pin::static_ref(&THREAD_SAMPLER_LOCK)
+            .init_pin(pin_init::pin_init!(ThreadSamplerMutex { lock <- ksync::KMutex::init() }));
+    }
+}
+init::lk_init_hook!(thread_sampler_lock, thread_sampler_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
 /// The current state of the thread sampler.
 ///

@@ -41,8 +41,9 @@ extern "C" fn rust_vmx_page_alloc(
 ///
 /// # Safety
 ///
-/// No CPU may be unplugged while `rust_alloc_vmx_state` runs or, if it returns `Ok(())`, until the
-/// matching call to `rust_free_vmx_state` completes.
+/// `LK_INIT_LEVEL_KERNEL` initialization must have completed, and no CPU may be unplugged while
+/// `rust_alloc_vmx_state` runs or, if it returns `Ok(())`, until the matching call to
+/// `rust_free_vmx_state` completes.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_alloc_vmx_state() -> Result<(), Status> {
     // SAFETY: The caller guarantees the preconditions of `alloc_vmx_state`.
@@ -53,10 +54,10 @@ unsafe extern "C" fn rust_alloc_vmx_state() -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// Must be called at most once for each prior successful call to `alloc_vmx_state`, only after any
-/// VMCSs used under that guest have been `VMCLEAR`ed and will not be used again without
-/// re-initializing, and while no CPUs have been unplugged since VMX was enabled or are being
-/// unplugged concurrently.
+/// Must be called after `LK_INIT_LEVEL_KERNEL` initialization has completed, at most once for each
+/// prior successful call to `alloc_vmx_state`, only after any VMCSs used under that guest have been
+/// `VMCLEAR`ed and will not be used again without re-initializing, and while no CPUs have been
+/// unplugged since VMX was enabled or are being unplugged concurrently.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_free_vmx_state() {
     // SAFETY: The caller guarantees the preconditions of `free_vmx_state`.
