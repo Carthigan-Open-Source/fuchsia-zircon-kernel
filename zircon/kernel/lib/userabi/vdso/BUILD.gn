@@ -32,15 +32,7 @@ config("max-page-size.defines") {
 user_basic_redirect("vdso") {
   select = true
 
-  public_deps = [
-    ":libzircon",
-
-    # This is just an independent testing step that doesn't produce any
-    # output. But making it a dependency here ensures that a kernel can't be
-    # built with a vDSO that doesn't have a verified ABI.
-    ":verify-abi",
-    ":verify-segments",
-  ]
+  public_deps = [ ":libzircon" ]
 }
 
 if (toolchain_environment == "user.basic") {
@@ -58,10 +50,15 @@ if (toolchain_environment == "user.basic") {
       "-Wl,-z,stack-size=$vdso_max_stack_usage",
     ]
 
-    # Check every entry point against the contract whenever the vDSO is
-    # linked. A violation fails the build, but as a validation this holds
-    # up nothing that depends on the vDSO.
-    validations = [ ":verify-stack-sizes" ]
+    # Check the ABI, the segments, and the stack usage of every entry point
+    # against the contract whenever the vDSO is linked. A violation fails
+    # the build, but as validations these hold up nothing that depends on
+    # the vDSO, such as the kernel that embeds it.
+    validations = [
+      ":verify-abi",
+      ":verify-segments",
+      ":verify-stack-sizes",
+    ]
 
     configs += [ "//build/config/zircon:rodso" ]
 
@@ -193,10 +190,6 @@ if (toolchain_environment == "user.basic") {
 
     script = "verify-abi.sh"
     args = rebase_path(sources + outputs, root_build_dir)
-
-    metadata = {
-      link_output_barrier = []
-    }
   }
 
   link_output_rspfile("libzircon.rsp") {
