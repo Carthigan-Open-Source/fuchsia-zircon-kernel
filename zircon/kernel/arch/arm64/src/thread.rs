@@ -97,8 +97,8 @@ pub(super) unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThre
 /// `arch_thread` only under its lock, except for the thread's own lock-free writes on user mode
 /// entry and return, in user copies, and to its EL0 thread pointers, which it makes only while it
 /// runs user code or is about to.
-pub(super) fn locked_thread_arch(guard: &ThreadLockGuard) -> *mut ArchThread {
-    // SAFETY: `ThreadLockGuard::lock`'s contract keeps the thread live while `guard` lives, and
+pub(super) fn locked_thread_arch(guard: &ThreadLockGuard<'_>) -> *mut ArchThread {
+    // SAFETY: `ThreadLockGuard::target`'s contract keeps the thread live while `guard` lives, and
     // `thread_arch` only offsets the pointer.
     unsafe { thread_arch(guard.thread()) }
 }

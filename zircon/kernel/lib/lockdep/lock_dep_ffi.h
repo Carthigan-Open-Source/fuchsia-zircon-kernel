@@ -29,6 +29,7 @@ const lockdep::LockDependencySet* cpp_lockdep_state_dependency_set(
 lockdep::ValidatorLockClassState* cpp_lockdep_state_connected_set(
     lockdep::ValidatorLockClassState* state);
 void cpp_lockdep_thread_lock_state_init(ffi::Uninitialized<lockdep::ThreadLockState>* out);
+void cpp_lockdep_thread_lock_state_destroy(lockdep::ThreadLockState* state);
 const lockdep::LockClassState* cpp_lockdep_entry_id(const lockdep::AcquiredLockEntry* entry);
 uintptr_t cpp_lockdep_entry_order(const lockdep::AcquiredLockEntry* entry);
 const char* cpp_lockdep_result_to_string(lockdep::LockResult result);

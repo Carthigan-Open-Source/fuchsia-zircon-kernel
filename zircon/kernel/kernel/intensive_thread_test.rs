@@ -6,7 +6,7 @@
 // https://opensource.org/licenses/MIT
 
 // These tests take much longer than, and are more intensive on the scheduler than,
-// the //zircon/kernel/kernel/thread.cc tests.
+// the //zircon/kernel/kernel/thread.rs tests.
 
 /// intensive thread tests
 #[unittest::suite(name = "intensive_thread")]

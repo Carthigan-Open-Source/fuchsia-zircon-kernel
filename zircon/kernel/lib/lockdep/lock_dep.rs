@@ -171,6 +171,8 @@ impl ThreadLockState {
     /// Constructs a default `ThreadLockState` in place.
     #[inline]
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        // SAFETY: `cpp_lockdep_thread_lock_state_init` placement-constructs a valid
+        // `lockdep::ThreadLockState` in place in the provided uninitialized slot.
         zr::pin_init_ffi!(cpp_lockdep_thread_lock_state_init)
     }
 
@@ -178,6 +180,15 @@ impl ThreadLockState {
     #[inline]
     const fn as_mut_ptr(&self) -> *mut Self {
         self.0.get().cast()
+    }
+}
+
+impl Drop for ThreadLockState {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self` holds an initialized C++ `lockdep::ThreadLockState` being destroyed
+        // exactly once with exclusive access.
+        unsafe { lock_dep_ffi::cpp_lockdep_thread_lock_state_destroy(self.as_mut_ptr()) };
     }
 }
 

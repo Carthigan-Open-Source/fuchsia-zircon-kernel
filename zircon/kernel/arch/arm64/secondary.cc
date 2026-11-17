@@ -17,6 +17,7 @@
 #include <arch/mp.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
+#include <kernel/ffi.h>
 #include <kernel/thread.h>
 #include <lk/init.h>
 #include <lk/main.h>
@@ -27,7 +28,10 @@
 namespace {
 
 // one for each secondary CPU, indexed by (cpu_num - 1).
-Thread _init_thread[SMP_MAX_CPUS - 1];
+// Zero-initialized BSS storage; each slot's `KernelStack` starts in its default empty state
+// (`None` = null pointers) and the full `Thread` is constructed in place by
+// `SecondaryCpuInitEarly()`.
+ffi::Uninitialized<Thread> _init_thread[SMP_MAX_CPUS - 1];
 
 }  // anonymous namespace
 
@@ -58,7 +62,7 @@ static_assert(TP_OFFSET(unsafe_sp) == ZX_TLS_UNSAFE_SP_OFFSET);
 zx_status_t arm64_create_secondary_stack(cpu_num_t cpu_num, uintptr_t* out) {
   // Allocate a stack for the init thread of this particular secondary cpu.
   DEBUG_ASSERT_MSG(cpu_num > 0 && cpu_num < SMP_MAX_CPUS, "cpu_num: %u", cpu_num);
-  KernelStack* stack = &_init_thread[cpu_num - 1].stack();
+  KernelStack* stack = &_init_thread[cpu_num - 1].Get().stack();
   DEBUG_ASSERT(stack->base() == 0);
   zx_status_t status = stack->Init();
   if (status != ZX_OK) {
@@ -86,7 +90,7 @@ zx_status_t arm64_create_secondary_stack(cpu_num_t cpu_num, uintptr_t* out) {
 
 zx_status_t arm64_free_secondary_stack(cpu_num_t cpu_num) {
   DEBUG_ASSERT(cpu_num > 0 && cpu_num < SMP_MAX_CPUS);
-  return _init_thread[cpu_num - 1].stack().Teardown();
+  return _init_thread[cpu_num - 1].Get().stack().Teardown();
 }
 
 // called from assembly.
@@ -96,7 +100,7 @@ extern "C" void arm64_secondary_entry() {
   arm64_cpu_early_init();
 
   cpu_num_t cpu = arch_curr_cpu_num();
-  _init_thread[cpu - 1].SecondaryCpuInitEarly();
+  _init_thread[cpu - 1].Get().SecondaryCpuInitEarly();
   // Run early secondary cpu init routines up to the threading level.
   lk_init_level(LK_INIT_FLAG_SECONDARY_CPUS, LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING - 1);
 

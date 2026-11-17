@@ -26,7 +26,7 @@ use super::registers::{
 use super::thread::thread_arch;
 use super::{GeneralRegsSource, Iframe, SyscallRegs, vm};
 use crate::clt_tag;
-use crate::kernel::thread::{Thread, ThreadLockGuard};
+use crate::kernel::thread::{Thread, ThreadLockGuard, thread_lock_guard};
 
 pub use x86_registers_bindings::{
     zx_thread_state_debug_regs_t, zx_thread_state_fp_regs_t, zx_thread_state_vector_regs_t,
@@ -207,10 +207,11 @@ unsafe fn get_set_vector_regs(
     // Whether to force the components to be marked present in the xsave area.
     let mark_present = matches!(access, RegAccess::Set(_));
 
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("x86_get_set_vector_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("x86_get_set_vector_regs")) }
     );
     debug_assert!(guard.is_user_state_saved_locked());
 
@@ -329,10 +330,11 @@ pub unsafe fn get_general_regs(
     thread: *mut Thread,
     out: &mut MaybeUninit<zx_thread_state_general_regs_t>,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_get_general_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_get_general_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -392,10 +394,11 @@ pub unsafe fn set_general_regs(
     thread: *mut Thread,
     in_: &zx_thread_state_general_regs_t,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_set_general_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_set_general_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -477,10 +480,11 @@ pub unsafe fn get_single_step(
     thread: *mut Thread,
     out: &mut MaybeUninit<zx_thread_state_single_step_t>,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_get_single_step")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_get_single_step")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -533,10 +537,11 @@ pub unsafe fn set_single_step(
         return Err(Status::INVALID_ARGS);
     }
 
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_set_single_step")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_set_single_step")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -598,10 +603,11 @@ pub unsafe fn get_fp_regs(
         out.assume_init_mut()
     };
 
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_get_fp_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_get_fp_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -646,10 +652,11 @@ pub unsafe fn set_fp_regs(
     thread: *mut Thread,
     in_: &zx_thread_state_fp_regs_t,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_set_fp_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_set_fp_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -732,10 +739,11 @@ pub unsafe fn get_debug_regs(
     thread: *mut Thread,
     out: &mut MaybeUninit<zx_thread_state_debug_regs_t>,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_get_debug_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_get_debug_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());
@@ -768,10 +776,11 @@ pub unsafe fn set_debug_regs(
     thread: *mut Thread,
     in_: &zx_thread_state_debug_regs_t,
 ) -> Result<(), Status> {
-    ksync::lock!(
-        // SAFETY: Caller guarantees `thread` is a live `Thread`, no chain lock transaction is
-        // active, and `guard` is a stack-pinned local dropped before returning without blocking.
-        let guard = unsafe { ThreadLockGuard::lock(thread, clt_tag!("arch_set_debug_regs")) }
+    thread_lock_guard!(
+        guard,
+        // SAFETY: Caller guarantees `thread` is a live `Thread` past this scope, no chain lock
+        // transaction is active, and we do not block.
+        unsafe { ThreadLockGuard::target(thread, clt_tag!("arch_set_debug_regs")) }
     );
 
     debug_assert!(guard.is_user_state_saved_locked());

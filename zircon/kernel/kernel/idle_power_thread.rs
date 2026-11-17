@@ -10,7 +10,7 @@ use core::cell::UnsafeCell;
 #[cfg(console_enabled)]
 use core::ffi::c_int;
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -19,7 +19,7 @@ use idle_power_thread_bindings as bindings;
 use kprint::kprintln;
 use ksync::LockToken;
 use lazy_init::{AtomicCheck, LazyInit, NoCheck};
-use pin_init::{PinInit, pin_init};
+use pin_init::{PinInit, pin_data, pin_init};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
@@ -40,7 +40,9 @@ use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
     reschedule, sleep,
 };
-use crate::kernel::types::{BOOT_CPU_ID, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set};
+use crate::kernel::types::{
+    BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
+};
 use crate::kernel::wait_queue::Interruptible;
 use crate::pdev_power::PowerCpuState;
 use crate::platform_rs::power::{
@@ -58,10 +60,7 @@ use crate::suspend_wakeup_timer::{Callback as SuspendWakeupTimerCallback, Suspen
 use crate::userabi::vdso::VDso;
 use crate::wake_vector::{Diagnostics, WakeEvent, WakeResult};
 
-#[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// Placement-constructs an `IdlePowerThread` in uninitialized storage.
-    fn cpp_idle_power_thread_init(out: *mut MaybeUninit<IdlePowerThread>);
     /// Initializes the global `IdlePowerThread::resume_timer_wake_vector_` singleton.
     fn cpp_resume_timer_wake_vector_init();
     /// Returns a pointer to the `WakeEvent` embedded in `resume_timer_wake_vector_`.
@@ -269,6 +268,12 @@ static_assert!(offset_of!(StateMachine, target) == 1);
 struct StateMachineAtomic(AtomicU16);
 
 impl StateMachineAtomic {
+    /// Creates a new `StateMachineAtomic` initialized to `val`.
+    #[inline]
+    const fn new(val: StateMachine) -> Self {
+        Self(AtomicU16::new(val.to_u16()))
+    }
+
     /// Atomically loads the current [`StateMachine`] with memory ordering `order`.
     #[inline]
     fn load(&self, order: Ordering) -> StateMachine {
@@ -419,16 +424,19 @@ fn wait_for_cpu_power_off(cpu: cpu_num_t, timeout_at: zx_instant_mono_t) -> Resu
 /// requested for the CPU. The idle/power thread provides the platform-independent run loop for
 /// handling these functions and delegates to the platform-specific subsystems for the relevant
 /// operations.
+#[pin_data]
 #[repr(C)]
 pub struct IdlePowerThread {
     /// Current and target power state of this CPU (see `TransitionLock`).
     state: StateMachineAtomic,
     /// Completion event signaled when requested transitions finish.
+    #[pin]
     complete: AutounsignalMpUnplugEvent,
     /// Underlying kernel [`Thread`] executing [`IdlePowerThread::run`], wrapped in [`zr::Opaque`]
     /// because `construct_first_thread` / `create_idle_thread` constructs it in-place once during
     /// boot before the CPU can ever be observed active, and `revive_idle_power_thread` during CPU
     /// hotplug mutates its interior state in-place under its thread lock.
+    #[pin]
     thread: zr::Opaque<Thread>,
     /// CPU ID owning this `IdlePowerThread`, initialized once in `percpu` setup.
     this_cpu: UnsafeCell<cpu_num_t>,
@@ -463,9 +471,18 @@ static_assert!(
 
 impl IdlePowerThread {
     /// Constructs a default `IdlePowerThread` in place.
+    ///
+    /// Leaves `thread` uninitialized; `construct_first_thread` (boot CPU) and
+    /// `create_idle_thread` (secondary CPUs) initialize it in place before the CPU can be observed
+    /// active.
     #[inline]
     pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
-        zr::pin_init_ffi!(cpp_idle_power_thread_init)
+        pin_init::pin_init!(Self {
+            state: StateMachineAtomic::new(StateMachine::ACTIVE),
+            complete <- AutounsignalMpUnplugEvent::init(),
+            thread: zr::Opaque::uninit(),
+            this_cpu: UnsafeCell::new(INVALID_CPU),
+        })
     }
 
     /// Initializes `this_cpu` for this [`IdlePowerThread`] instance during per-CPU construction.

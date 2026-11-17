@@ -10,12 +10,6 @@
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_idle_power_thread_init(ffi::Uninitialized<IdlePowerThread>* out) {
-  DEBUG_ASSERT(out != nullptr);
-  out->Initialize();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_resume_timer_wake_vector_init() {
   IdlePowerThread::resume_timer_wake_vector_.Initialize();
 }

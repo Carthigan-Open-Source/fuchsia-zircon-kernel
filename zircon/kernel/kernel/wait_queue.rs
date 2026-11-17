@@ -252,6 +252,7 @@ pub(crate) type BlockedThreadTree = fbl::WavlTree<
 
 /// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure,
 /// matching C++ `WaitQueueCollection::ThreadState`.
+#[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct ThreadState {
     /// If blocked, a pointer to the `WaitQueueBase` the `Thread` is on.
@@ -262,6 +263,7 @@ pub struct ThreadState {
     // `unsafe` `set_blocking_wait_queue`.
     blocking_wait_queue: KCell<Option<NonNull<WaitQueueBase>>, ThreadLockClass>,
     /// Node state for existing in `WaitQueueCollection::threads`.
+    #[pin]
     blocked_threads_tree_node: fbl::WavlTreeNode<Thread>,
     /// Primary key used for determining our position in the collection of blocked threads.
     /// Pre-computed during insert in order to save time during insert, rebalance, and search
@@ -289,6 +291,9 @@ pub struct ThreadState {
     // queue's lock (whether or not the queue currently uses it as its storage); otherwise it is
     // accessed only while holding the enclosing `Thread`'s lock.
     inherited_scheduler_state_storage: UnsafeCell<WaitQueueInheritedSchedulerState>,
+    /// Preserves `!Unpin` because `blocked_threads_tree_node` holds intrusive links to `self`.
+    #[pin]
+    _pin: PhantomData<PhantomPinned>,
 }
 
 /// Alias for [`ThreadState`].
@@ -333,6 +338,24 @@ static_assert!(
 );
 
 impl ThreadState {
+    /// Returns an in-place initializer for a default [`ThreadState`], matching C++
+    /// `WaitQueueCollection::ThreadState::ThreadState()`'s member initializers.
+    #[inline]
+    pub fn init() -> impl PinInit<Self, Infallible> {
+        pin_init::pin_init!(Self {
+            blocking_wait_queue: KCell::new(None),
+            blocked_threads_tree_node: fbl::WavlTreeNode::new(),
+            blocked_threads_tree_sort_key: UnsafeCell::new(PRIMARY_KEY_ZERO),
+            subtree_min_deadline: UnsafeCell::new(DurationMono::INFINITE),
+            blocked_status: KCell::new(zx_types::ZX_OK),
+            interruptible: KCell::new(Interruptible::No),
+            inherited_scheduler_state_storage: UnsafeCell::new(
+                WaitQueueInheritedSchedulerState::default(),
+            ),
+            _pin: PhantomData,
+        })
+    }
+
     /// Returns `true` if the thread is currently in a wait queue's tree.
     ///
     /// Deliberately deviates from C++ `InWaitQueue()`, which reads
@@ -539,9 +562,12 @@ impl ThreadState {
     }
 }
 
-impl Drop for ThreadState {
-    fn drop(&mut self) {
-        debug_assert!(self.blocking_wait_queue.get_inner_mut().is_none());
+#[pinned_drop]
+impl PinnedDrop for ThreadState {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        debug_assert!(this.blocking_wait_queue.get_inner_mut().is_none());
+        this.inherited_scheduler_state_storage.get_mut().assert_is_reset();
     }
 }
 
@@ -1165,13 +1191,12 @@ impl WaitQueueBase {
         // SAFETY: The caller guarantees exclusive teardown access to `collection`.
         let proof = unsafe { ChainLockProof::assume_held_unchecked(self) };
         let count = proof.count();
-        if count != 0 {
-            panic!(
-                "~WaitQueue() called on non-empty WaitQueue, count={}, magic={:#010x}",
-                count,
-                self.magic()
-            );
-        }
+        assert!(
+            count == 0,
+            "~WaitQueue() called on non-empty WaitQueue, count={}, magic={:#010x}",
+            count,
+            self.magic(),
+        );
 
         // SAFETY: The caller guarantees exclusive teardown access to `magic`.
         unsafe {

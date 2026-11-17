@@ -125,6 +125,14 @@ pub struct AutounsignalMpUnplugEvent(
 unsafe impl Sync for AutounsignalMpUnplugEvent {}
 
 impl AutounsignalMpUnplugEvent {
+    /// Constructs a default `AutounsignalMpUnplugEvent` in place.
+    #[inline]
+    pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        // SAFETY: `cpp_autounsignal_mp_unplug_event_init` placement-constructs a valid
+        // `AutounsignalMpUnplugEvent` in place in the provided uninitialized slot.
+        zr::pin_init_ffi!(cpp_autounsignal_mp_unplug_event_init)
+    }
+
     /// Returns a mutable raw pointer to the underlying C++ `MpUnplugEvent` base subobject.
     #[inline]
     pub fn as_raw_mut(&self) -> *mut MpUnplugEvent {
@@ -179,7 +187,20 @@ impl AutounsignalMpUnplugEvent {
     }
 }
 
+impl Drop for AutounsignalMpUnplugEvent {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self` holds an initialized C++ `AutounsignalMpUnplugEvent` being destroyed
+        // exactly once with exclusive access.
+        unsafe { cpp_autounsignal_mp_unplug_event_destroy(self.0.get().cast()) };
+    }
+}
+
 unsafe extern "C" {
+    /// Placement-constructs an `AutounsignalMpUnplugEvent` in uninitialized storage.
+    fn cpp_autounsignal_mp_unplug_event_init(out: *mut MaybeUninit<AutounsignalMpUnplugEvent>);
+    /// Runs the C++ destructor for an initialized `AutounsignalMpUnplugEvent`.
+    fn cpp_autounsignal_mp_unplug_event_destroy(event: *mut AutounsignalMpUnplugEvent);
     fn cpp_mp_unplug_event_signal(event: *mut MpUnplugEvent);
     /// Clears any pending signal on `event`.
     fn cpp_mp_unplug_event_unsignal(event: *mut MpUnplugEvent) -> zx_status_t;

@@ -14,7 +14,7 @@ use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler_state::SchedulerStateBaseProfile;
 use crate::kernel::thread::{
     AutoPreemptDisabler, DEFAULT_PRIORITY, HIGH_PRIORITY, ThreadLockGuard, ThreadPtr,
-    create_with_priority,
+    create_with_priority, thread_lock_guard,
 };
 use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
@@ -393,15 +393,17 @@ impl DpcRunner {
     pub fn init_for_current_cpu(&'static self) {
         if cfg!(debug_assertions) {
             let current_thread = crate::kernel::thread::current_get();
-            // SAFETY: `current_thread` is a valid, non-null pointer to the running `Thread`,
-            // no chain lock transaction is active on this CPU, and the guard is stack-pinned
-            // and dropped immediately.
-            ksync::lock!(let guard = unsafe {
-                ThreadLockGuard::lock(
-                    current_thread,
-                    crate::clt_tag!("DpcRunner::InitForCurrentCpu"),
-                )
-            });
+            thread_lock_guard!(
+                guard,
+                // SAFETY: `current_thread` is the live running `Thread` (stays live past this
+                // scope), no chain lock transaction is active on this CPU, and we do not block.
+                unsafe {
+                    ThreadLockGuard::target(
+                        current_thread,
+                        crate::clt_tag!("DpcRunner::InitForCurrentCpu"),
+                    )
+                }
+            );
             let mask = guard.scheduler_state().hard_affinity();
             debug_assert!(mask.count_ones() == 1, "mask {mask:#x}");
         }

@@ -618,8 +618,8 @@ void rust_thread_dump(const Thread* thread, bool full);
 void rust_thread_dump_during_panic(const Thread* thread, bool full);
 void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
-void rust_thread_callbacks_init(void* migrate_fn_storage, void* context_switch_fn_storage);
-void rust_thread_callbacks_drop(void* migrate_fn_storage, void* context_switch_fn_storage);
+Thread* rust_thread_create_empty_named(const char* name, size_t name_len);
+void rust_thread_delete(Thread* thread);
 void rust_thread_set_migrate_fn(Thread* thread,
                                 void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage),
                                 void* ctx);
@@ -632,17 +632,9 @@ void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void*
 }  // extern "C"
 
 struct Thread : public ChainLockable {
-  // TODO(kulakowski) Are these needed?
-  // Default constructor/destructor declared to be not-inline in order to
-  // avoid circular include dependencies involving Thread, WaitQueue, and
-  // OwnedWaitQueue.
-  Thread();
-  ~Thread();
-
-  // The default constructor leaves the object in a state equivalent to before
-  // construction, and is only used for special cases that get re-constructed
-  // via placement new using this signature.
-  explicit Thread(ktl::string_view name);
+  // `Thread` is constructed and destroyed exclusively in Rust (`Thread::init` / `PinnedDrop`).
+  Thread() = delete;
+  ~Thread() = delete;
 
   // Creates a thread with |name| that will execute |entry| at |priority|. |arg|
   // will be passed to |entry| when executed, the return value of |entry| will be
@@ -1221,13 +1213,11 @@ struct Thread : public ChainLockable {
   bool migrate_pending_ TA_GUARDED(get_lock()){};
 
   // Provides a way to execute custom logic when a thread must be migrated between CPUs.
-  // Rust-owned `Option<MigrateFn>` (`zr::SendInlineFnMut`), initialized and dropped via
-  // `rust_thread_callbacks_init` / `rust_thread_callbacks_drop`.
+  // Rust-owned `Option<MigrateFn>` (`zr::SendInlineFnMut`), initialized and dropped in Rust.
   OpaqueStorage<kCallbackSize, kCallbackAlign> migrate_fn_ TA_GUARDED(get_lock());
 
   // Provides a way to execute custom logic when a thread is context switched to or away from.
-  // Rust-owned `Option<ContextSwitchFn>` (`zr::SendInlineFnMut`), initialized and dropped via
-  // `rust_thread_callbacks_init` / `rust_thread_callbacks_drop`.
+  // Rust-owned `Option<ContextSwitchFn>` (`zr::SendInlineFnMut`), initialized and dropped in Rust.
   OpaqueStorage<kCallbackSize, kCallbackAlign> context_switch_fn_ TA_GUARDED(get_lock());
 
   // An Accessor for the thread's restartable sequence structure, if any.

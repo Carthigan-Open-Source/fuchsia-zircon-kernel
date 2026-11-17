@@ -8,6 +8,7 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_WAIT_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_WAIT_H_
 
+#include <assert.h>
 #include <lib/kconcurrent/chainlock.h>
 
 #include <fbl/intrusive_wavl_tree.h>
@@ -88,7 +89,7 @@ class WaitQueueCollection {
    public:
     ThreadState() = default;
 
-    ~ThreadState();
+    ~ThreadState() { DEBUG_ASSERT(blocking_wait_queue_ == nullptr); }
 
     // Disallow copying.
     ThreadState(const ThreadState&) = delete;

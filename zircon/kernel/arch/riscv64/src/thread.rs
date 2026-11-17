@@ -15,7 +15,6 @@ use super::arch::{
 };
 use super::vm::is_user_accessible;
 use crate::kernel::thread::{Thread, ThreadLockGuard};
-use core::pin::Pin;
 use debug::{dprintf, ltracef};
 use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET, zx_restricted_state_t};
 
@@ -141,7 +140,7 @@ unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
 /// The thread must not run while the reference lives: it is suspended or stopped in an exception,
 /// as the debugger register accessors require of their callers. Its lock keeps out other code
 /// that takes it.
-pub unsafe fn locked_thread_arch(guard: &ThreadLockGuard) -> &ArchThread {
+pub unsafe fn locked_thread_arch<'a>(guard: &'a ThreadLockGuard<'_>) -> &'a ArchThread {
     // SAFETY: the lock and the caller's guarantee leave no writer while the borrow lives.
     unsafe { &*thread_arch(guard.thread().cast()) }
 }
@@ -150,7 +149,7 @@ pub unsafe fn locked_thread_arch(guard: &ThreadLockGuard) -> &ArchThread {
 ///
 /// # Safety
 /// As for [`locked_thread_arch`].
-pub unsafe fn locked_thread_arch_mut(guard: Pin<&mut ThreadLockGuard>) -> &mut ArchThread {
+pub unsafe fn locked_thread_arch_mut<'a>(guard: &'a mut ThreadLockGuard<'_>) -> &'a mut ArchThread {
     // SAFETY: as for `locked_thread_arch`; borrowing the guard uniquely makes this the only
     // reference handed out.
     unsafe { &mut *thread_arch(guard.thread().cast()) }

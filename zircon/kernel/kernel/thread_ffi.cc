@@ -4,24 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <assert.h>
-#include <lib/fxt/interned_string.h>
 #include <lib/kconcurrent/chainlock.h>
-#include <lib/kconcurrent/chainlock_transaction.h>
 #include <lib/object-constants.h>
 #include <lib/stall.h>
 #include <zircon/types.h>
 
-#include <arch/ops.h>
-#include <fbl/alloc_checker.h>
 #include <kernel/ffi.h>
-#include <kernel/mp.h>
 #include <kernel/scheduler.h>
 #include <kernel/thread.h>
-#include <kernel/thread_ffi.h>
-#include <ktl/memory.h>
-#include <ktl/string_view.h>
-#include <ktl/type_traits.h>
 
 extern "C" {
 
@@ -98,51 +88,8 @@ static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_sl
 
 Thread* cpp_thread_current_get();
 
-static_assert(sizeof(ffi::Uninitialized<Thread>) == sizeof(Thread));
-static_assert(alignof(ffi::Uninitialized<Thread>) == alignof(Thread));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_new(const char* name, size_t name_len) {
-  fbl::AllocChecker ac;
-  Thread* t = new (&ac) Thread(ktl::string_view{name, name_len});
-  return ac.check() ? t : nullptr;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_construct(ffi::Uninitialized<Thread>* storage, const char* name,
-                                            size_t name_len) {
-  storage->Initialize(ktl::string_view{name, name_len});
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_destroy(Thread* thread) { ktl::destroy_at(thread); }
-
-static_assert(sizeof(ffi::Uninitialized<ThreadLockGuard>) == sizeof(ThreadLockGuard));
-static_assert(alignof(ffi::Uninitialized<ThreadLockGuard>) == alignof(ThreadLockGuard));
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_lock_guard_init(ffi::Uninitialized<ThreadLockGuard>* guard,
-                                                  Thread* thread, const fxt::InternedString* label,
-                                                  uint32_t line) {
-  DEBUG_ASSERT(guard != nullptr);
-  DEBUG_ASSERT(thread != nullptr);
-  guard->Initialize(thread,
-                    ChainLockTransaction::CallsiteInfo{.label = label, .line_number = line});
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_lock_guard_destroy(ThreadLockGuard* guard) {
-  DEBUG_ASSERT(guard != nullptr);
-  ktl::destroy_at(guard);
-}
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE Thread* cpp_thread_current_get() { return Thread::Current::Get(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE VmAspace* cpp_thread_current_switch_aspace(VmAspace* aspace) {
-  return Thread::Current::switch_aspace(aspace);
-}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_thread_set_ready(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -190,25 +137,5 @@ FFI_ALWAYS_INLINE void cpp_stall_accumulator_apply_context_switch(
 
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_delete(Thread* thread) { delete thread; }
-
-#ifdef UNITTESTS_ENABLED
-// TODO: Remove these test-only shims once `Thread` construction and destruction are ported to Rust.
-Thread* cpp_thread_create_for_test();
-void cpp_thread_destroy_for_test(Thread* t);
-
-Thread* cpp_thread_create_for_test() {
-  fbl::AllocChecker ac;
-  Thread* t = new (&ac) Thread{};
-  if (!ac.check()) {
-    return nullptr;
-  }
-  return t;
-}
-
-void cpp_thread_destroy_for_test(Thread* t) { delete t; }
-#endif
 
 }  // extern "C"

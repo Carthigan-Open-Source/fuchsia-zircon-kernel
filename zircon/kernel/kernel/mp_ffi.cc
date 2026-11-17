@@ -13,6 +13,9 @@
 #include <kernel/deadline.h>
 #include <kernel/ffi.h>
 #include <kernel/mp.h>
+#include <ktl/memory.h>
+
+#include <ktl/enforce.h>
 
 static_assert(sizeof(mp_ipi_target) == 1, "mp_ipi_target size mismatch");
 static_assert(sizeof(mp_ipi) == 1, "mp_ipi size mismatch");
@@ -26,6 +29,8 @@ static_assert(static_cast<uint8_t>(mp_ipi::HALT) == 3);
 
 extern "C" {
 
+void cpp_autounsignal_mp_unplug_event_init(ffi::Uninitialized<AutounsignalMpUnplugEvent>* out);
+void cpp_autounsignal_mp_unplug_event_destroy(AutounsignalMpUnplugEvent* event);
 void cpp_mp_unplug_event_signal(MpUnplugEvent* event);
 zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event);
 zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event, zx_instant_mono_t deadline,
@@ -39,6 +44,19 @@ zx_status_t rust_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline)
 void rust_mp_set_cpu_online(cpu_num_t cpu, bool online);
 cpu_mask_t rust_mp_get_online_mask();
 bool rust_mp_is_cpu_online(cpu_num_t cpu);
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_autounsignal_mp_unplug_event_init(
+    ffi::Uninitialized<AutounsignalMpUnplugEvent>* out) {
+  DEBUG_ASSERT(out != nullptr);
+  out->Initialize();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_autounsignal_mp_unplug_event_destroy(AutounsignalMpUnplugEvent* event) {
+  DEBUG_ASSERT(event != nullptr);
+  ktl::destroy_at(event);
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_mp_unplug_event_signal(MpUnplugEvent* event) {

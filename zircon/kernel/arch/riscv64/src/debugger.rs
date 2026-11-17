@@ -13,7 +13,7 @@ use super::thread::{GeneralRegsSource, locked_thread_arch, locked_thread_arch_mu
 use super::vector::riscv64_vlmax;
 use super::vm::is_valid_user_pc;
 use crate::clt_tag;
-use crate::kernel::thread::ThreadLockGuard;
+use crate::kernel::thread::{ThreadLockGuard, thread_lock_guard};
 use core::ffi::c_void;
 use debug::ltracef;
 use libarch::riscv64::VectorType;
@@ -151,16 +151,17 @@ pub unsafe extern "C" fn arch_get_general_regs(
 ) -> Result<(), Status> {
     ltracef!("thread {:p} out {:p}\n", thread, out);
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_get_general_regs")) };
-    ksync::lock!(let thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_get_general_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
 
     // SAFETY: this function's caller keeps the thread suspended or in an exception.
-    let arch = unsafe { locked_thread_arch(&thread_guard) };
+    let arch = unsafe { locked_thread_arch(thread_guard) };
 
     // Punt if registers aren't available. E.g.,
     // TODO(https://fxbug.dev/42105394): Registers aren't available in synthetic exceptions.
@@ -196,16 +197,17 @@ pub unsafe extern "C" fn arch_set_general_regs(
 ) -> Result<(), Status> {
     ltracef!("thread {:p} in {:p}\n", thread, in_);
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_set_general_regs")) };
-    ksync::lock!(let thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_set_general_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
 
     // SAFETY: this function's caller keeps the thread suspended or in an exception.
-    let arch = unsafe { locked_thread_arch(&thread_guard) };
+    let arch = unsafe { locked_thread_arch(thread_guard) };
 
     // Punt if registers aren't available. E.g.,
     // TODO(https://fxbug.dev/42105394): Registers aren't available in synthetic exceptions.
@@ -242,11 +244,12 @@ pub unsafe extern "C" fn arch_get_fp_regs(
 ) -> Result<(), Status> {
     ltracef!("thread {:p} out {:p}\n", thread, out);
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_get_fp_regs")) };
-    ksync::lock!(let thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_get_fp_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
 
@@ -255,7 +258,7 @@ pub unsafe extern "C" fn arch_get_fp_regs(
     *out = Default::default();
 
     // SAFETY: this function's caller keeps the thread suspended or in an exception.
-    let in_ = unsafe { &locked_thread_arch(&thread_guard).fpu_state };
+    let in_ = unsafe { &locked_thread_arch(thread_guard).fpu_state };
     for (q, f) in out.q.iter_mut().zip(in_.f.iter()) {
         q.low = *f;
         q.high = u64::MAX;
@@ -284,16 +287,17 @@ pub unsafe extern "C" fn arch_set_fp_regs(
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_set_fp_regs")) };
-    ksync::lock!(let mut thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_set_fp_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
 
     // SAFETY: this function's caller keeps the thread suspended or in an exception.
-    let arch = unsafe { locked_thread_arch_mut(thread_guard.as_mut()) };
+    let arch = unsafe { locked_thread_arch_mut(thread_guard) };
     let out = &mut arch.fpu_state;
     for (f, q) in out.f.iter_mut().zip(in_.q.iter()) {
         *f = q.low;
@@ -323,16 +327,17 @@ pub unsafe extern "C" fn arch_get_vector_regs(
         return Err(Status::NOT_SUPPORTED);
     }
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_get_vector_regs")) };
-    ksync::lock!(let thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_get_vector_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
     // SAFETY: this function's caller keeps the thread suspended or in an exception, and
     // guarantees `out`.
-    unsafe { *out = locked_thread_arch(&thread_guard).vector_state };
+    unsafe { *out = locked_thread_arch(thread_guard).vector_state };
     Ok(())
 }
 
@@ -391,16 +396,17 @@ pub unsafe extern "C" fn arch_set_vector_regs(
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: the caller guarantees `thread` is a live `Thread`. This CPU is in no chain lock
-    // transaction, and the guard is a pinned local dropped before this function returns, with
-    // nothing in between that blocks.
-    let lock = unsafe { ThreadLockGuard::lock(thread.cast(), clt_tag!("arch_set_vector_regs")) };
-    ksync::lock!(let mut thread_guard = lock);
+    thread_lock_guard!(
+        thread_guard,
+        // SAFETY: the caller guarantees `thread` is a live `Thread` past this scope, this CPU is in
+        // no chain lock transaction, and we do not block.
+        unsafe { ThreadLockGuard::target(thread.cast(), clt_tag!("arch_set_vector_regs")) }
+    );
 
     debug_assert!(thread_guard.is_user_state_saved_locked());
 
     // SAFETY: this function's caller keeps the thread suspended or in an exception.
-    let arch = unsafe { locked_thread_arch_mut(thread_guard.as_mut()) };
+    let arch = unsafe { locked_thread_arch_mut(thread_guard) };
     arch.vector_state = *in_;
 
     // Mark the state as dirty in case it hadn't already been touched. This will

@@ -1561,6 +1561,7 @@ pub struct SubtreeInvariants {
 /// thread-locked fields of the same object. This is the Rust counterpart of
 /// the C++ `MarkHasOwnedThreadAccess` idiom, with the reference restriction
 /// that Rust's aliasing rules additionally require.
+#[pin_init::pin_data]
 #[repr(C)]
 pub struct SchedulerState {
     /// The start time of the thread's current bandwidth request. This is the
@@ -1690,11 +1691,57 @@ pub struct SchedulerState {
     /// out of the last CPU's competing load. Meaningful only when `deadline_reservation_cpu !=
     /// NO_RESERVATION_CPU`. Guarded like `deadline_reservation_cpu`.
     pub deadline_reservation_utilization: SchedUtilization,
+
+    /// Preserves `!Unpin` to match C++ deleted copy/move constructors on `SchedulerState`.
+    #[pin]
+    _pin: core::marker::PhantomData<core::marker::PhantomPinned>,
 }
 
 /// Marker for `SchedulerState::variable_reservation_cpu` and
 /// `SchedulerState::deadline_reservation_cpu` when no reservation is recorded.
 pub const NO_RESERVATION_CPU: u8 = u8::MAX;
+
+impl SchedulerState {
+    /// Returns an in-place initializer for a default `SchedulerState`, matching C++
+    /// `SchedulerState::SchedulerState()`'s member initializers.
+    #[inline]
+    pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(Self {
+            start_time: SchedTime::from_raw(0),
+            finish_time: SchedTime::from_raw(0),
+            activation_count: 0,
+            subtree_invariants: SubtreeInvariants {
+                min_finish_time: SchedTime::from_raw(0),
+                min_weight: SchedWeight::from_raw(0),
+            },
+            state: ThreadState::Initial,
+            demand_migration_pending: false,
+            demand_migration_target: 0,
+            variable_reservation_cpu: NO_RESERVATION_CPU,
+            deadline_reservation_cpu: NO_RESERVATION_CPU,
+            deadline_reservation_slot: 0,
+            base_profile: BaseProfile::new_fair_with_weight(SchedWeight::from_raw(0), true),
+            inherited_profile_values: InheritedProfileValues::default(),
+            effective_profile: EffectiveProfile::default(),
+            time_slice_ns: SchedDuration::from_raw(0),
+            time_slice_used_ns: SchedDuration::from_raw(0),
+            runtime_ns: SchedDuration::from_raw(0),
+            expected_runtime_ns: SchedDuration::from_raw(0),
+            banked_runtime_ns: SchedDuration::from_raw(0),
+            estimated_energy_consumption_nj: 0,
+            last_started_running: SchedTime::from_raw(0),
+            flow_id: 0,
+            curr_cpu: INVALID_CPU,
+            last_cpu: INVALID_CPU,
+            hard_affinity: CPU_MASK_ALL,
+            soft_affinity: CPU_MASK_ALL,
+            demand_migration_next_eval_time: SchedTime::from_raw(0),
+            variable_reservation_until: SchedTime::from_raw(0),
+            deadline_reservation_utilization: SchedUtilization::from_raw(0),
+            _pin: core::marker::PhantomData,
+        })
+    }
+}
 
 /// Internal weight values greater than or equal to zero indicate a fair
 /// profile. The internal values of the deadline parameters are invalid and may
@@ -1902,6 +1949,7 @@ impl SchedulerState {
             deadline_reservation_cpu: NO_RESERVATION_CPU,
             deadline_reservation_slot: 0,
             deadline_reservation_utilization: SchedUtilization::from_raw(0),
+            _pin: core::marker::PhantomData,
         }
     }
 
@@ -2198,9 +2246,11 @@ pub enum AffinityType {
 ///    transitioning to a non-runnable state clears the current CPU for the
 ///    thread, no other CPU can observe this state while holding the thread's
 ///    lock and a queue lock.
+#[pin_init::pin_data]
 #[repr(C)]
 pub struct SchedulerQueueState {
     /// The WAVLTree node for enqueuing the thread in a run queue.
+    #[pin]
     pub run_queue_node: WavlTreeNode<Thread>,
 
     /// The id of the CPU currently in the process of stealing the thread, or
@@ -2210,9 +2260,25 @@ pub struct SchedulerQueueState {
     /// Flag indicating whether this thread is associated with a specific CPU's
     /// scheduler and bookkeeping.
     pub active: bool,
+
+    /// Preserves `!Unpin` because `run_queue_node` holds intrusive links to the owning `Thread`.
+    #[pin]
+    _pin: core::marker::PhantomData<core::marker::PhantomPinned>,
 }
 
 impl SchedulerQueueState {
+    /// Returns an in-place initializer for a default `SchedulerQueueState`, matching C++
+    /// `SchedulerQueueState`'s member initializers.
+    #[inline]
+    pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(Self {
+            run_queue_node: WavlTreeNode::new(),
+            stolen_by: INVALID_CPU,
+            active: false,
+            _pin: core::marker::PhantomData,
+        })
+    }
+
     /// Sets the thread state to active (i.e. associated with a specific CPU's
     /// scheduler and bookkeeping).
     ///
@@ -2267,6 +2333,19 @@ pub struct WaitQueueInheritedSchedulerState {
     pub finish_time: SchedTime,
     pub time_slice_ns: SchedDuration,
     pub time_slice_used_ns: SchedDuration,
+}
+
+impl Default for WaitQueueInheritedSchedulerState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            ipvs: InheritedProfileValues::default(),
+            start_time: SchedTime::from_raw(0),
+            finish_time: SchedTime::from_raw(0),
+            time_slice_ns: SchedDuration::from_raw(0),
+            time_slice_used_ns: SchedDuration::from_raw(0),
+        }
+    }
 }
 
 impl WaitQueueInheritedSchedulerState {

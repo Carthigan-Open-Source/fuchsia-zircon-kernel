@@ -24,7 +24,7 @@ use crate::counters::define_kcounter;
 use crate::crypto::Prng;
 use crate::kconcurrent::clt_tag;
 use crate::kernel::scheduler_state::ThreadStateKind;
-use crate::kernel::thread::{ThreadLockGuard, ThreadPtr};
+use crate::kernel::thread::{ThreadLockGuard, ThreadPtr, thread_lock_guard};
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
 use crate::ktrace_rs::ArgValue;
@@ -752,14 +752,14 @@ impl VmAspace {
         // set a thread's address space.  This is only permitted because the thread
         // cannot be running yet.  Once the thread starts, only it will be allowed to
         // change its address space.
-        // SAFETY: `t` is non-null and points to a valid `Thread` for as long as the guard lives,
-        // this CPU is not in a chain lock transaction and none starts while the guard lives, and
-        // the guard is a `ksync::lock!` local dropped on this CPU at the end of this function, with
-        // nothing in between that can block.
-        ksync::lock!(let mut guard = unsafe {
-            ThreadLockGuard::lock(t, clt_tag!("VmAspace::AttachToThread"))
-        });
-        let mut proof = guard.as_mut().proof();
+        thread_lock_guard!(
+            guard,
+            // SAFETY: `t` is non-null and points to a valid `Thread` that stays live past this
+            // scope, this CPU is not in a chain lock transaction and none starts while the guard
+            // lives, and we do not block.
+            unsafe { ThreadLockGuard::target(t, clt_tag!("VmAspace::AttachToThread")) }
+        );
+        let mut proof = guard.proof();
 
         // not prepared to handle setting a new address space or one on a running thread
         debug_assert!(proof.get_aspace_ref_locked().is_none());

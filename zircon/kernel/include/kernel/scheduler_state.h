@@ -1077,4 +1077,11 @@ inline void SchedulerState::EffectiveProfile::MarkInheritedProfileChanged() {
   dirty_tracker_.MarkInheritedProfileChanged();
 }
 
+extern "C" {
+cpu_num_t cpp_scheduler_state_curr_cpu(const SchedulerState* state);
+cpu_num_t cpp_scheduler_state_last_cpu(const SchedulerState* state);
+cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
+zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
+}  // extern "C"
+
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_

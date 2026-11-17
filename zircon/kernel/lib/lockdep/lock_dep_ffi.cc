@@ -113,6 +113,12 @@ FFI_ALWAYS_INLINE void cpp_lockdep_thread_lock_state_init(
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_lockdep_thread_lock_state_destroy(lockdep::ThreadLockState* state) {
+  DEBUG_ASSERT(state != nullptr);
+  state->~ThreadLockState();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const lockdep::LockClassState* cpp_lockdep_entry_id(
     const lockdep::AcquiredLockEntry* entry) {
   DEBUG_ASSERT(entry != nullptr);

@@ -33,7 +33,6 @@ source_set("kernel") {
     "scheduler_state.cc",
     "scheduler_state_ffi.cc",
     "stats_ffi.cc",
-    "thread.cc",
     "thread_ffi.cc",
     "timer.cc",
     "timer_ffi.cc",
@@ -191,22 +190,6 @@ kernel_bindgen_crate("percpu-bindings") {
     "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t};",
     "pub type ulong = ::core::ffi::c_ulong;",
   ]
-}
-
-kernel_bindgen_crate("thread-lock-guard-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/thread_ffi.h" ]
-  non_rust_deps = [ ":kernel" ]
-  output_name = "thread_lock_guard_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-  type_allowlist = [ "ThreadLockGuard" ]
-  opaque_types = [ "ThreadLockGuard" ]
-  function_blocklist = [ "ThreadLockGuard_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("thread-layout-bindings") {
@@ -537,7 +520,6 @@ kernel_rust_mod("kernel-rs") {
     ":percpu-bindings",
     ":semaphore-bindings",
     ":thread-layout-bindings",
-    ":thread-lock-guard-bindings",
     ":wait-queue-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",

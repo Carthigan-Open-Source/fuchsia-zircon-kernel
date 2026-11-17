@@ -67,6 +67,14 @@ unsafe extern "C" {
     /// `out` must be a non-null, aligned pointer to writable storage for `ThreadLockState`.
     pub(super) fn cpp_lockdep_thread_lock_state_init(out: *mut MaybeUninit<ThreadLockState>);
 
+    /// Destroys an initialized `ThreadLockState` in place (`~ThreadLockState()`).
+    ///
+    /// # Safety
+    ///
+    /// `state` must be a non-null, aligned pointer to an initialized `ThreadLockState` that is not
+    /// used afterwards and has no concurrent readers or writers.
+    pub(super) fn cpp_lockdep_thread_lock_state_destroy(state: *mut ThreadLockState);
+
     /// Returns the lock class ID stored in `entry`.
     ///
     /// # Safety
