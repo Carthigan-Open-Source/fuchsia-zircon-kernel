@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::arch_rs::max_num_cpus;
 use crate::kernel::mp::is_cpu_online;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler::get_projected_cpu_stats;
@@ -536,7 +535,7 @@ pub fn sys_object_get_info(
         ZX_INFO_CPU_STATS => {
             validate_ranged_resource(handle, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_INFO_BASE, 1)?;
 
-            let num_cpus = max_num_cpus() as usize;
+            let num_cpus = PerCpu::processor_count();
             let num_space_for = buffer_size / core::mem::size_of::<zx_info_cpu_stats_t>();
             let num_to_copy = num_cpus.min(num_space_for);
             // build an alias to the output buffer that is in units of the cpu stat structure
@@ -587,7 +586,7 @@ pub fn sys_object_get_info(
 
             if buffer.is_null() && avail.is_null() && !actual.is_null() {
                 // Optimization for callers which call twice, the first time just to know the size.
-                return actual.write(up.handle_table().handle_count() as usize);
+                return actual.write(process.handle_table().handle_count() as usize);
             }
             let handle_info = process.handle_table().get_handle_info()?;
 
