@@ -72,6 +72,17 @@ _ZXTEST_DEPS = [
     "//conditions:default": [],
 })
 
+# Dependency for "production" callers who use zxtest_prod header, (see that file
+# for more).
+fx_cc_library(
+    name = "prod",
+    hdrs = ["include/zxtest/cpp/zxtest_prod.h"],
+    includes = ["include"],
+    public_configs = [":prod_config"],
+    visibility = [":__subpackages__"],
+    alwayslink = True,
+)
+
 fx_cc_library(
     name = "zxtest",
     srcs = _ZXTEST_SRCS,

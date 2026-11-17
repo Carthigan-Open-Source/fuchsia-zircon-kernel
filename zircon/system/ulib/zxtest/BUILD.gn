@@ -2,21 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/tools/bazel2gn/bazel_migration.gni")
-
 config("zxtest_enable_streamable_assertions") {
   defines = [ "ZXTEST_USE_STREAMABLE_MACROS" ]
 }
 
 config("prod_config") {
   include_dirs = [ "include" ]
-}
-
-# Dependency for "production" callers who use zxtest_prod header, (see that file
-# for more).
-source_set("prod") {
-  public = [ "include/zxtest/cpp/zxtest_prod.h" ]
-  public_configs = [ ":prod_config" ]
 }
 
 group("tests") {
@@ -123,6 +114,12 @@ if (is_fuchsia) {
 # To avoid "Assignment had no effect" from GN.
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_ZXTEST_DEPS" ])
+
+source_set("prod") {
+  public = [ "include/zxtest/cpp/zxtest_prod.h" ]
+  public_configs = [ ":prod_config" ]
+  visibility = [ "./*" ]
+}
 
 static_library("zxtest") {
   sources = _ZXTEST_SRCS
