@@ -344,6 +344,63 @@ turducken_zbi_test("zbi-chain-load-core-tests") {
   timeout = false
 }
 
+zbi_executable("debugdata-boot-shim-test") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [ "debugdata-boot-shim-test.cc" ]
+  deps = [
+    ":turducken",
+    "../elf",
+    "../lib/boot-shim",
+    "//zircon/kernel/lib/arch",
+  ]
+}
+
+# This brings the test program and the command-line to tell it to be the turkey
+# that publishes data for the duck to see.
+kernel_cmdline("debugdata-boot-shim-test.publish") {
+  visibility = [ ":*" ]
+  testonly = true
+  args = [ "debugdata.publish" ]
+  deps = [ ":debugdata-boot-shim-test" ]
+}
+
+# This just packs the same test as the turkey and the duck, the second instance
+# won't get the "publish" command line so it will check instead.
+turducken_zbi_test("zbi-debugdata-boot-shim-test") {
+  kernel = ":debugdata-boot-shim-test.publish"
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":debugdata-boot-shim-test")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":debugdata-boot-shim-test" ]
+  }
+}
+
+# This is the duck inside the turkey below.  It checks for the debugdata item
+# and then hands off to its chicken: the hello-world test.
+turducken_zbi_test("debugdata-boot-shim-test.hello-world-test") {
+  visibility = [ ":*" ]
+  kernel = ":debugdata-boot-shim-test"
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":zbi-hello-world-test.executable")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":zbi-hello-world-test.executable" ]
+  }
+}
+
+# This will add the debugdata, hand off the the duck above that checks it
+# and then hands off to hello-world-test.
+turducken_zbi_test("zbi-debugdata-boot-shim-hello-world-test") {
+  kernel = ":debugdata-boot-shim-test.publish"
+  data_deps = [ ":debugdata-boot-shim-test.hello-world-test.zbi" ]
+  zbi_files = get_target_outputs(data_deps[0])
+  sources = [ zbi_files[0] ]
+}
+
 zbi_executable("turducken-test") {
   visibility = [ ":*" ]
   testonly = true
@@ -436,6 +493,8 @@ group("phys-test") {
     ":zbi-boot-zbi-load-test",
     ":zbi-chain-load-core-tests",
     ":zbi-chain-load-hello-world-test",
+    ":zbi-debugdata-boot-shim-hello-world-test",
+    ":zbi-debugdata-boot-shim-test",
     ":zbi-decompress-test",
     ":zbi-memory-test",
     ":zbi-phys-exception-test",

@@ -7,14 +7,10 @@
 import("//build/testing/boot_tests/kernel_zbi_test.gni")
 import("//build/testing/boot_tests/zbi_test.gni")
 import("//build/testing/environments.gni")
-import("//build/zbi/kernel_cmdline.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/phys/boot-shim/devicetree.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
 import("//zircon/kernel/phys/qemu.gni")
-import("//zircon/kernel/phys/shim_executable.gni")
-import("//zircon/kernel/phys/test/turducken_zbi_test.gni")
-import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 group("boot-shim") {
   deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim" ]
@@ -128,11 +124,7 @@ group("tests") {
 
 group("boot_tests") {
   testonly = true
-  deps = [
-    ":zbi-debugdata-boot-shim-hello-world-test",
-    ":zbi-debugdata-boot-shim-test",
-    "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:boot_tests",
-  ]
+  deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:boot_tests" ]
 
   if (have_devicetree) {
     deps += [
@@ -141,77 +133,4 @@ group("boot_tests") {
       ":devicetree-shim-phys-unittests",
     ]
   }
-}
-
-zbi_executable("debugdata-boot-shim-test") {
-  testonly = true
-
-  sources = [ "debugdata-boot-shim-test.cc" ]
-  deps = [
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/phys/elf",
-    "//zircon/kernel/phys/lib/boot-shim",
-    "//zircon/kernel/phys/runtime",
-    "//zircon/kernel/phys/test:turducken",
-  ]
-}
-
-# This brings the test program and the command-line to tell it to be the turkey
-# that publishes data for the duck to see.
-kernel_cmdline("debugdata-boot-shim-test.publish") {
-  visibility = [ ":*" ]
-  testonly = true
-  args = [ "debugdata.publish" ]
-  deps = [ ":debugdata-boot-shim-test" ]
-}
-
-# This just repacks the ZBI executable as a ZBI again, which doesn't change its
-# contents.  But it gets the file into a place where get_target_outputs() can
-# find it without being in the right phys toolchain.
-zbi("debugdata-boot-shim-test.zbi") {
-  visibility = [ ":*" ]
-  testonly = true
-  deps = [ ":debugdata-boot-shim-test" ]
-}
-
-# This just packs the same test as the turkey and the duck, the second instance
-# won't get the "publish" command line so it will check instead.
-turducken_zbi_test("zbi-debugdata-boot-shim-test") {
-  kernel = ":debugdata-boot-shim-test.publish"
-
-  # This needs a dependency on the zbi() target so it can use its output as an
-  # input.  data_deps vs deps keeps it from being folded as a zbi_input() into
-  # the outer ZBI being created.  The second output from the zbi() target is
-  # the JSON file; we only want the ZBI file, which is the first output.
-  data_deps = [ ":debugdata-boot-shim-test.zbi" ]
-  zbi_files = get_target_outputs(data_deps[0])
-  sources = [ zbi_files[0] ]
-}
-
-# This just repacks the hello-world-test ZBI executable as a ZBI again, which
-# doesn't change its contents.  But it gets the file into a place where
-# get_target_outputs() in this BUILD.gn file can find it.
-zbi("zbi-hello-world-test") {
-  visibility = [ ":*" ]
-  testonly = true
-  deps = [ "//zircon/kernel/phys/test:zbi-hello-world-test.executable($phys_toolchain)" ]
-}
-
-# This is the duck inside the turkey below.  It checks for the debugdata item
-# and then hands off to its chicken: the hello-world test.
-turducken_zbi_test("debugdata-boot-shim-test.hello-world-test") {
-  visibility = [ ":*" ]
-  kernel = ":debugdata-boot-shim-test"
-  data_deps = [ ":zbi-hello-world-test" ]
-  zbi_files = get_target_outputs(data_deps[0])
-  sources = [ zbi_files[0] ]
-}
-
-# This will add the debugdata, hand off the the duck above that checks it
-# and then hands off to hello-world-test.
-turducken_zbi_test("zbi-debugdata-boot-shim-hello-world-test") {
-  kernel = ":debugdata-boot-shim-test.publish"
-  data_deps = [ ":debugdata-boot-shim-test.hello-world-test.zbi" ]
-  zbi_files = get_target_outputs(data_deps[0])
-  sources = [ zbi_files[0] ]
 }
