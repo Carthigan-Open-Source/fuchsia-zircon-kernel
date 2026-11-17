@@ -98,6 +98,18 @@ uint32_t ImageFormatCodedHeightMinDivisor(const fuchsia_sysmem::wire::PixelForma
 uint32_t ImageFormatSampleAlignment(const PixelFormatAndModifier& pixel_format);
 uint32_t ImageFormatSampleAlignment(const fuchsia_sysmem::wire::PixelFormat& pixel_format);
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+// Gets the minimum divisor that ImageFormat.bytes_per_row must be a multiple of
+// for a supported pixel_format and modifier (for example, the tile or block
+// width in bytes for tiled formats, or 1 for linear formats).
+//
+// Note that sysmem also requires bytes_per_row to be a multiple of
+// ImageFormatSampleAlignment(pixel_format) (and ImageFormatStrideBytesPerWidthPixel
+// when require_bytes_per_row_at_pixel_boundary is true).
+uint32_t ImageFormatRowBytesMinDivisor(const PixelFormatAndModifier& pixel_format);
+uint32_t ImageFormatRowBytesMinDivisor(const fuchsia_sysmem::wire::PixelFormat& pixel_format);
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
 // Gets the minimum number of bytes per row possible for an image with a
 // specific width and specific constraints. Returns false if the width would not
 // be valid.

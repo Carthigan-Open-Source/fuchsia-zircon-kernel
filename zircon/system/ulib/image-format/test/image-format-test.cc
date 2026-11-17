@@ -2225,6 +2225,17 @@ TEST(ImageFormat, UnsupportedPixelFormatPropertiesCrash) {
   ASSERT_DEATH([&] { ImageFormatSurfaceWidthMinDivisor(unsupported); });
   ASSERT_DEATH([&] { ImageFormatSurfaceHeightMinDivisor(unsupported); });
   ASSERT_DEATH([&] { ImageFormatSampleAlignment(unsupported); });
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  ASSERT_DEATH([&] { ImageFormatRowBytesMinDivisor(unsupported); });
+
+  sysmem_v1::wire::PixelFormat unsupported_v1 = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = true,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierInvalid},
+  };
+  ASSERT_FALSE(ImageFormatIsSupported(unsupported_v1));
+  ASSERT_DEATH([&] { ImageFormatRowBytesMinDivisor(unsupported_v1); });
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 }
 
 TEST(ImageFormat, LinearImageSizeWithoutBytesPerRowCrashes) {
@@ -2810,3 +2821,78 @@ TEST(ImageFormat, PlaneLayoutRequiresSizeWhenUsed) {
   uint64_t offset;
   ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(intel_no_size, 3, &offset); });
 }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+TEST(ImageFormat, RowBytesMinDivisor) {
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(
+                    PixelFormatAndModifier(fuchsia_images2::PixelFormat::kB8G8R8A8,
+                                           fuchsia_images2::PixelFormatModifier::kLinear)));
+  EXPECT_EQ(
+      1u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+              fuchsia_images2::PixelFormat::kNv12, fuchsia_images2::PixelFormatModifier::kLinear)));
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(
+                    PixelFormatAndModifier(fuchsia_images2::PixelFormat::kB8G8R8,
+                                           fuchsia_images2::PixelFormatModifier::kLinear)));
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                    fuchsia_images2::PixelFormat::kB8G8R8A8,
+                    fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal)));
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(
+                    PixelFormatAndModifier(fuchsia_images2::PixelFormat::kB8G8R8A8,
+                                           fuchsia_images2::PixelFormatModifier::kArmLinearTe)));
+  EXPECT_EQ(512u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915XTiled)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915YTiled)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915YTiledCcs)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915YfTiled)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915YfTiledCcs)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kNv12,
+                      fuchsia_images2::PixelFormatModifier::kIntelI915YTiled)));
+  EXPECT_EQ(64u, ImageFormatRowBytesMinDivisor(
+                     PixelFormatAndModifier(fuchsia_images2::PixelFormat::kB8G8R8A8,
+                                            fuchsia_images2::PixelFormatModifier::kArmAfbc16X16)));
+  EXPECT_EQ(128u, ImageFormatRowBytesMinDivisor(
+                      PixelFormatAndModifier(fuchsia_images2::PixelFormat::kB8G8R8A8,
+                                             fuchsia_images2::PixelFormatModifier::kArmAfbc32X8)));
+  EXPECT_EQ(512u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                      fuchsia_images2::PixelFormat::kB8G8R8A8,
+                      fuchsia_images2::PixelFormatModifier::kArmAfbc16X16YuvTiledHeader)));
+  EXPECT_EQ(1024u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                       fuchsia_images2::PixelFormat::kB8G8R8A8,
+                       static_cast<fuchsia_images2::PixelFormatModifier>(
+                           fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kArmAfbc32X8) |
+                           fuchsia_images2::kFormatModifierArmTiledHeaderBit))));
+  EXPECT_EQ(32u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                     fuchsia_images2::PixelFormat::kB8G8R8A8,
+                     fuchsia_images2::PixelFormatModifier::kPvrFbcdc8X8V14)));
+  EXPECT_EQ(32u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                     fuchsia_images2::PixelFormat::kR5G6B5,
+                     fuchsia_images2::PixelFormatModifier::kPvrFbcdc8X8V14)));
+  EXPECT_EQ(64u, ImageFormatRowBytesMinDivisor(PixelFormatAndModifier(
+                     fuchsia_images2::PixelFormat::kB8G8R8A8,
+                     fuchsia_images2::PixelFormatModifier::kPvrFbcdc16X4V14)));
+
+  sysmem_v1::wire::PixelFormat v1_x_tiled = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = true,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierIntelI915XTiled},
+  };
+  EXPECT_EQ(512u, ImageFormatRowBytesMinDivisor(v1_x_tiled));
+
+  sysmem_v1::wire::PixelFormat v1_goldfish = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = true,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
+  };
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(v1_goldfish));
+}
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)

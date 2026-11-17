@@ -168,6 +168,8 @@ class ImageFormatSet {
                                                             uint32_t plane) const = 0;
   virtual bool ImageFormatIsNonTiledSinglePlane(
       const PixelFormatAndModifier& pixel_format_and_modifier) const = 0;
+  virtual uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const = 0;
   virtual CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const = 0;
@@ -282,6 +284,13 @@ class IntelTiledFormats : public ImageFormatSet {
     return false;
   }
 
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return GetTilingData(GetTilingTypeForPixelFormat(pixel_format_and_modifier))
+        .bytes_per_row_per_tile.ValueOrDie();
+  }
+
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const override {
@@ -314,11 +323,10 @@ class IntelTiledFormats : public ImageFormatSet {
       return kInvalidCheckedNumeric32;
     }
 
-    const auto& tiling_data = GetTilingData(GetTilingTypeForPixelFormat(pixel_format_and_modifier));
-
     // The row bytes must be a multiple of both the constraints' divisor and the tile width in
     // bytes, so use their least common multiple.
-    const uint32_t bytes_per_row_per_tile = tiling_data.bytes_per_row_per_tile.ValueOrDie();
+    const uint32_t bytes_per_row_per_tile =
+        ImageFormatRowBytesMinDivisor(pixel_format_and_modifier);
     CheckedNumeric<uint32_t> constraints_bytes_per_row_divisor =
         CheckMul(bytes_per_row_divisor / std::gcd(bytes_per_row_divisor, bytes_per_row_per_tile),
                  bytes_per_row_per_tile);
@@ -528,6 +536,7 @@ class AfbcFormats : public ImageFormatSet {
       fuchsia_images2::kFormatModifierArmTeBit | fuchsia_images2::kFormatModifierArmSplitBlockBit |
       fuchsia_images2::kFormatModifierArmSparseBit | fuchsia_images2::kFormatModifierArmYuvBit |
       fuchsia_images2::kFormatModifierArmBchBit | fuchsia_images2::kFormatModifierArmTiledHeaderBit;
+  static constexpr uint32_t kBytesPerPixel = 4;
   bool IsSupported(const PixelFormatAndModifier& pixel_format) const override {
     if (pixel_format.pixel_format != PixelFormatWire::kR8G8B8A8 &&
         pixel_format.pixel_format != PixelFormatWire::kR8G8B8X8 &&
@@ -543,6 +552,48 @@ class AfbcFormats : public ImageFormatSet {
         return true;
       default:
         return false;
+    }
+  }
+
+  struct BlockLayout {
+    uint32_t block_width;
+    uint32_t block_height;
+    uint32_t width_alignment;
+    uint32_t height_alignment;
+    bool tiled_header;
+  };
+
+  static BlockLayout GetBlockLayout(const PixelFormatAndModifier& pixel_format) {
+    // For <=32-bpp formats (all formats supported by `AfbcFormats`),
+    // `kFormatModifierArmTiledHeaderBit` groups 8x8 blocks into each header tile.
+    constexpr uint32_t kTiledHeaderWidthInBlocks = 8;
+    constexpr uint32_t kTiledHeaderHeightInBlocks = 8;
+    bool tiled_header = fidl::ToUnderlying(pixel_format.pixel_format_modifier) &
+                        fuchsia_images2::kFormatModifierArmTiledHeaderBit;
+    uint32_t width_blocks = tiled_header ? kTiledHeaderWidthInBlocks : 1u;
+    uint32_t height_blocks = tiled_header ? kTiledHeaderHeightInBlocks : 1u;
+    auto modifier_without_afbc = static_cast<fuchsia_images2::PixelFormatModifier>(
+        fidl::ToUnderlying(pixel_format.pixel_format_modifier) & ~kAfbcModifierMask);
+    switch (modifier_without_afbc) {
+      case fuchsia_images2::PixelFormatModifier::kArmAfbc16X16:
+        return BlockLayout{
+            .block_width = 16,
+            .block_height = 16,
+            .width_alignment = 16u * width_blocks,
+            .height_alignment = 16u * height_blocks,
+            .tiled_header = tiled_header,
+        };
+      case fuchsia_images2::PixelFormatModifier::kArmAfbc32X8:
+        return BlockLayout{
+            .block_width = 32,
+            .block_height = 8,
+            .width_alignment = 32u * width_blocks,
+            .height_alignment = 8u * height_blocks,
+            .tiled_header = tiled_header,
+        };
+      default:
+        ZX_PANIC("Unsupported AFBC modifier: 0x%" PRIx64,
+                 fidl::ToUnderlying(pixel_format.pixel_format_modifier));
     }
   }
 
@@ -608,7 +659,6 @@ class AfbcFormats : public ImageFormatSet {
               image_format.pixel_format().value() == PixelFormatWire::kR8G8B8X8 ||
               image_format.pixel_format().value() == PixelFormatWire::kB8G8R8A8 ||
               image_format.pixel_format().value() == PixelFormatWire::kB8G8R8X8);
-    constexpr CheckedNumeric<uint32_t> kBytesPerPixel = 4;
     constexpr CheckedNumeric<uint32_t> kBytesPerBlockHeader = 16;
 
     ZX_ASSERT(image_format.size().has_value());
@@ -662,11 +712,16 @@ class AfbcFormats : public ImageFormatSet {
     // only tiled formats are supported by this class
     return false;
   }
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return GetBlockLayout(pixel_format_and_modifier).width_alignment * kBytesPerPixel;
+  }
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const override {
-    ZX_ASSERT(IsSupported(PixelFormatAndModifier(constraints.pixel_format().value(),
-                                                 constraints.pixel_format_modifier().value())));
+    auto pixel_format_and_modifier = PixelFormatAndModifierFromConstraints(constraints);
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
     if (constraints.size_alignment().has_value()) {
       width = CheckRoundUp(width, CheckedNumeric(constraints.size_alignment()->width()));
     }
@@ -683,33 +738,13 @@ class AfbcFormats : public ImageFormatSet {
       return kInvalidCheckedNumeric32;
     }
 
-    // The image is laid out in whole blocks, and with a tiled header each header tile spans 8x8
-    // blocks, aligning the width further to a whole number of header tiles. These match
-    // NonTESize().
-    constexpr uint32_t kTiledHeaderWidthInBlocks = 8;
-    CheckedNumeric<uint32_t> width_alignment;
-    bool tiled_header = fidl::ToUnderlying(constraints.pixel_format_modifier().value()) &
-                        fuchsia_images2::kFormatModifierArmTiledHeaderBit;
-    uint32_t header_tile_blocks = tiled_header ? kTiledHeaderWidthInBlocks : 1u;
-
-    auto modifier_without_afbc = static_cast<fuchsia_images2::PixelFormatModifier>(
-        fidl::ToUnderlying(constraints.pixel_format_modifier().value()) & ~kAfbcModifierMask);
-    switch (modifier_without_afbc) {
-      case fuchsia_images2::PixelFormatModifier::kArmAfbc16X16:
-        width_alignment = 16u * header_tile_blocks;
-        break;
-
-      case fuchsia_images2::PixelFormatModifier::kArmAfbc32X8:
-        width_alignment = 32u * header_tile_blocks;
-        break;
-      default:
-        return kInvalidCheckedNumeric32;
-    }
-
-    constexpr CheckedNumeric<uint32_t> kBytesPerPixel = 4;
+    // The image is laid out in whole blocks, and with a tiled header the width is aligned further
+    // to a whole number of header tiles.
+    BlockLayout layout = GetBlockLayout(pixel_format_and_modifier);
     const uint32_t block_row_bytes_divisor =
-        CheckMul(width_alignment, kBytesPerPixel).ValueOrDie<uint32_t>();
-    CheckedNumeric<uint32_t> width_in_pixels = CheckRoundUp(width, width_alignment);
+        ImageFormatRowBytesMinDivisor(pixel_format_and_modifier);
+    CheckedNumeric<uint32_t> width_in_pixels =
+        CheckRoundUp(width, CheckedNumeric<uint32_t>(layout.width_alignment));
     CheckedNumeric<uint32_t> width_in_bytes = CheckMul(width_in_pixels, kBytesPerPixel);
 
     // Apply the row constraints, as for other tiled formats: the row bytes must be a multiple of
@@ -994,6 +1029,12 @@ class LinearFormats : public ImageFormatSet {
     return linear_is_single_plane(pixel_format_and_modifier.pixel_format);
   }
 
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return 1u;
+  }
+
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const override {
@@ -1046,6 +1087,11 @@ class GoldfishFormats : public ImageFormatSet {
   bool ImageFormatIsNonTiledSinglePlane(
       const PixelFormatAndModifier& pixel_format_and_modifier) const override {
     return false;
+  }
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return 1u;
   }
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
@@ -1112,6 +1158,12 @@ class ArmTELinearFormats : public ImageFormatSet {
       const PixelFormatAndModifier& pixel_format_and_modifier) const override {
     // The TE plane is a plane other than plane 0, so plane count is always at least 2.
     return false;
+  }
+
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return 1u;
   }
 
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
@@ -1198,6 +1250,13 @@ class PvricFormats : public ImageFormatSet {
     return false;
   }
 
+  uint32_t ImageFormatRowBytesMinDivisor(
+      const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    ZX_ASSERT(IsSupported(pixel_format_and_modifier));
+    return GetTilingData(GetTilingTypeForPixelFormat(pixel_format_and_modifier))
+        .bytes_per_row_per_tile.ValueOrDie();
+  }
+
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const override {
@@ -1228,11 +1287,10 @@ class PvricFormats : public ImageFormatSet {
       return kInvalidCheckedNumeric32;
     }
 
-    const auto& tiling_data = GetTilingData(GetTilingTypeForPixelFormat(pixel_format_and_modifier));
-
     // The row bytes must be a multiple of both the constraints' divisor and the tile width in
     // bytes, so use their least common multiple.
-    const uint32_t bytes_per_row_per_tile = tiling_data.bytes_per_row_per_tile.ValueOrDie();
+    const uint32_t bytes_per_row_per_tile =
+        ImageFormatRowBytesMinDivisor(pixel_format_and_modifier);
     CheckedNumeric<uint32_t> constraints_bytes_per_row_divisor =
         CheckMul(bytes_per_row_divisor / std::gcd(bytes_per_row_divisor, bytes_per_row_per_tile),
                  bytes_per_row_per_tile);
@@ -1793,6 +1851,27 @@ uint32_t ImageFormatSampleAlignment(const fuchsia_sysmem::wire::PixelFormat& wir
   auto pixel_format_v2 = sysmem::V2CopyFromV1PixelFormat(pixel_format_v1);
   return ImageFormatSampleAlignment(pixel_format_v2);
 }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+uint32_t ImageFormatRowBytesMinDivisor(const PixelFormatAndModifier& pixel_format) {
+  for (auto* format_set : kImageFormats) {
+    if (format_set->IsSupported(pixel_format)) {
+      return format_set->ImageFormatRowBytesMinDivisor(pixel_format);
+    }
+  }
+  ZX_PANIC("Unsupported Pixel Format/Modifier: %u / 0x%" PRIx64,
+           sysmem::fidl_underlying_cast(pixel_format.pixel_format),
+           fidl::ToUnderlying(pixel_format.pixel_format_modifier));
+}
+
+uint32_t ImageFormatRowBytesMinDivisor(const fuchsia_sysmem::wire::PixelFormat& pixel_format) {
+  auto pixel_format_v1 = fidl::ToNatural(pixel_format);
+  auto pixel_format_v2 = sysmem::V2CopyFromV1PixelFormat(pixel_format_v1);
+  return ImageFormatRowBytesMinDivisor(pixel_format_v2);
+}
+
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 
 // This is not under FUCHSIA_API_LEVEL_AT_LEAST(32) due to being used by ImageConstraintsToFormat
 // which is available in prior API levels.
