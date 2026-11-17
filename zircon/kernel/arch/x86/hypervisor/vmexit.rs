@@ -1406,50 +1406,56 @@ fn lvt_deadline(local_apic_state: &LocalApicState, lvt_timer: u32) -> InstantMon
 ///
 /// # Safety
 ///
-/// - `arg` must point to an initialized, pinned [`LocalApicState`] whose `timer` is the one
-///   firing, and which outlives the callback (`timer.cancel()` must be called before
-///   `LocalApicState` is dropped).
-/// - That `LocalApicState` must never be accessed via `&mut` or non-atomic writes while the timer
-///   is armed or firing, and `set_oneshot` must not be called concurrently with this callback
-///   (`cancel` may run concurrently; `update_timer` calls `cancel` first, which waits for any
-///   running callback to finish before calling `set_oneshot`).
+/// - `arg` must be non-null, properly aligned, and point to an initialized [`LocalApicState`] that
+///   remains pinned in memory until it is dropped, with its `timer` canceled before drop and
+///   currently firing on the calling CPU (not queued in a timer list or executing on another CPU).
+/// - That `LocalApicState` must never be accessed via `&mut` or non-atomic writes while its
+///   `timer` is armed or firing, and nothing outside `deadline_callback` may call `set_oneshot` or
+///   `set_deadline` on `timer` while it is armed or firing without first calling `cancel()`
+///   (`cancel()` may run concurrently with `deadline_callback`).
 unsafe extern "C" fn deadline_callback(_timer: *mut Timer, _now: i64, arg: *mut c_void) {
-    // SAFETY: `update_timer` arms `LocalApicState::timer` with `arg` pointing to that initialized,
-    // pinned `LocalApicState`, which outlives the timer and is never mutably aliased or modified
-    // via non-atomic writes while the timer is armed or firing.
+    // SAFETY: By `# Safety`, `arg` is non-null, aligned, and points to an initialized
+    // `LocalApicState` that outlives this callback and is never mutably aliased or modified via
+    // non-atomic writes while the timer is armed or firing.
     let local_apic_state = unsafe { &*arg.cast::<LocalApicState>() };
     let lvt_timer = local_apic_state.lvt_timer.load(Ordering::Relaxed);
     if lvt_timer & LVT_MASKED != 0 {
         return;
     }
     if (lvt_timer & LVT_TIMER_MODE_MASK) == LVT_TIMER_MODE_PERIODIC {
-        // SAFETY: `local_apic_state` is initialized, pinned, canceled before drop, and only
-        // accessed through shared references and atomics; `update_timer` on the VCPU thread calls
-        // `timer.cancel()` (which blocks until this callback completes) before `set_oneshot`.
-        unsafe { update_timer(local_apic_state, lvt_deadline(local_apic_state, lvt_timer)) };
+        // SAFETY: Discharged by `# Safety`: `local_apic_state` is initialized, remains pinned
+        // until dropped after `timer.cancel()`, is never accessed via `&mut` or non-atomic writes
+        // while armed or firing, its `timer` is currently firing on this CPU (not queued or firing
+        // elsewhere), and nothing outside `deadline_callback` calls `set_oneshot` or `set_deadline`
+        // while armed or firing without first calling `cancel()`.
+        unsafe { set_timer(local_apic_state, lvt_deadline(local_apic_state, lvt_timer)) };
     }
     let vector = (lvt_timer & LVT_TIMER_VECTOR_MASK) as u8;
     let result = local_apic_state.interrupt_tracker.interrupt(u32::from(vector));
     assert!(result.is_ok());
 }
 
-/// Cancels `local_apic_state.timer` and, if `deadline.0 > 0`, arms it to fire
-/// [`deadline_callback`] at `deadline`.
+/// If `deadline.0 > 0`, arms an unqueued `local_apic_state.timer` to fire [`deadline_callback`] at
+/// `deadline`.
 ///
 /// # Safety
 ///
-/// - `local_apic_state` must be initialized and remain pinned in memory until its `timer` is
-///   canceled before `local_apic_state` is dropped.
-/// - `local_apic_state` must never be accessed via `&mut` or non-atomic writes while the timer is
-///   armed or firing.
-/// - No other thread outside [`deadline_callback`] may call `update_timer` or `set_oneshot` on
-///   `local_apic_state.timer` concurrently (`cancel` below waits for any running
-///   `deadline_callback` to complete before `set_oneshot` re-arms the timer).
-unsafe fn update_timer(local_apic_state: &LocalApicState, deadline: InstantMono) {
-    local_apic_state.timer.cancel();
+/// - `local_apic_state` must be initialized and remain pinned in memory until it is dropped, and
+///   `local_apic_state.timer.cancel()` must be called before `local_apic_state` is dropped.
+/// - `local_apic_state` must never be accessed via `&mut` or non-atomic writes while its `timer`
+///   is armed or firing.
+/// - `local_apic_state.timer` must not currently be queued in a timer list or executing its
+///   callback on another CPU; nothing outside [`deadline_callback`] may call `set_oneshot` or
+///   `set_deadline` on it concurrently or while it remains armed or firing without first calling
+///   `cancel()`; and unless `set_timer` is called from `deadline_callback` itself, no other thread
+///   may call `cancel()` on it concurrently.
+unsafe fn set_timer(local_apic_state: &LocalApicState, deadline: InstantMono) {
     if deadline.0 > 0 {
-        // SAFETY: Discharged by `# Safety`; `cancel()` above has waited for any concurrently
-        // running `deadline_callback` to finish, so no concurrent `set_oneshot` can race here.
+        // SAFETY: By `# Safety`, `local_apic_state` (and structurally `#[pin] timer`) remains
+        // pinned until dropped and `timer` is canceled before drop, satisfying `Pin::new_unchecked`
+        // and `Timer::set_oneshot`. `arg` derives from `local_apic_state` and `# Safety` upholds
+        // `deadline_callback`'s preconditions while armed or firing as well as `set_oneshot`'s
+        // concurrency requirements.
         unsafe {
             Pin::new_unchecked(&local_apic_state.timer).set_oneshot(
                 deadline.0,
@@ -1458,6 +1464,27 @@ unsafe fn update_timer(local_apic_state: &LocalApicState, deadline: InstantMono)
             );
         }
     }
+}
+
+/// Cancels `local_apic_state.timer` and, if `deadline.0 > 0`, arms it to fire
+/// [`deadline_callback`] at `deadline`.
+///
+/// # Safety
+///
+/// - `local_apic_state` must be initialized and remain pinned in memory until it is dropped, and
+///   `local_apic_state.timer.cancel()` must be called before `local_apic_state` is dropped.
+/// - `local_apic_state` must never be accessed via `&mut` or non-atomic writes while its `timer`
+///   is armed or firing.
+/// - Must not be called from [`deadline_callback`], and nothing outside `deadline_callback` may
+///   call `update_timer`, `set_oneshot`, `set_deadline`, or `cancel` on `local_apic_state.timer`
+///   concurrently, nor call `set_oneshot` or `set_deadline` while it remains armed or firing
+///   without first calling `cancel()` (`cancel()` below waits for any running `deadline_callback`
+///   to complete before `set_timer` re-arms the timer).
+unsafe fn update_timer(local_apic_state: &LocalApicState, deadline: InstantMono) {
+    local_apic_state.timer.cancel();
+    // SAFETY: Discharged by `# Safety`; `cancel()` above removed the timer from any list and
+    // waited for any concurrently running `deadline_callback` to finish.
+    unsafe { set_timer(local_apic_state, deadline) };
 }
 
 fn ipi_target_mask(icr: &InterruptCommandRegister, self_: u16) -> u64 {
@@ -2009,10 +2036,12 @@ fn handle_vmcall(
 /// - `TimerLock`, `IpiTaskLock`, and `INTERRUPT_MANAGER`'s spinlock must not be held (and no
 ///   spinlocks, thread lock, dispatcher locks, lockdep-tracked locks, or active
 ///   `ChainLockTransaction` may be held across rescheduling).
-/// - `local_apic_state` must be initialized, remain pinned in memory until its `timer` is canceled
-///   before `local_apic_state` is dropped, never be accessed via `&mut` or non-atomic writes while
-///   the timer is armed or firing, and not have `set_oneshot` called concurrently outside
-///   [`deadline_callback`].
+/// - Must not be called from [`deadline_callback`]. `local_apic_state` must be initialized, remain
+///   pinned in memory until it is dropped (with `local_apic_state.timer.cancel()` called before
+///   drop), never be accessed via `&mut` or non-atomic writes while its `timer` is armed or
+///   firing, and not have `update_timer`, `set_oneshot`, `set_deadline`, or `cancel` called on
+///   `local_apic_state.timer` concurrently outside `deadline_callback` (nor `set_oneshot` or
+///   `set_deadline` while armed or firing without first calling `cancel()`).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn vmexit_handler(
     vmcs: &mut AutoVmcs,
@@ -2137,15 +2166,23 @@ mod tests {
         CrAccessInfo, CrAccessType, EptViolationInfo, ExitReason, HYP_VENDOR_ID_REGS,
         IPI_BROADCAST_DESTINATION, InterruptCommandRegister, InterruptDeliveryMode,
         InterruptDestinationMode, InterruptDestinationShorthand, IoInfo, VmCallInfo, VmCallType,
-        default_operand_size, exit_reason_name, ipi_target_mask, set_packet,
+        default_operand_size, exit_reason_name, ipi_target_mask, lvt_deadline, set_packet,
+        update_timer,
     };
     use crate::arch_rs::x86::hypervisor::guest::MAX_GUEST_VCPUS;
+    use crate::arch_rs::x86::hypervisor::vcpu::LocalApicState;
     use crate::arch_rs::x86::hypervisor::vmcs::{
         GUEST_XX_ACCESS_RIGHTS_D, GUEST_XX_ACCESS_RIGHTS_L,
     };
     use crate::arch_rs::x86::hypervisor::vmx_state::GuestState;
+    use crate::arch_rs::x86::interrupts::X86_INT_PLATFORM_BASE;
+    use crate::arch_rs::x86::lapic::LVT_TIMER_MODE_PERIODIC;
     use crate::arch_rs::x86::registers::X86_EFER_LMA;
-    use unittest::{expect_eq, expect_false, expect_true};
+    use crate::platform_rs::timer::{DurationMono, current_mono_time};
+    use core::sync::atomic::Ordering;
+    use pin_init::stack_pin_init;
+    use unittest::{expect_eq, expect_false, expect_ok, expect_true};
+    use zr::defer;
     use zx_types::{
         zx_packet_guest_bell_t, zx_packet_guest_io_t, zx_packet_guest_mem_t,
         zx_packet_guest_vcpu_interrupt_t, zx_packet_guest_vcpu_t, zx_packet_guest_vcpu_type_t,
@@ -2329,5 +2366,36 @@ mod tests {
         expect_true!(packet.union[8..16] == 0x55_u64.to_ne_bytes());
         expect_eq!(0x20, packet.union[16]);
         expect_true!(packet.union[17..32] == [0; 15]);
+    }
+
+    /// Verifies that a periodic local APIC timer re-arms itself across ticks.
+    #[test]
+    fn periodic_apic_timer() {
+        // At divide-by-2 (`lvt_divide_config = 0`), 500,000 initial counts is 1,000,000 TSC ticks
+        // (~0.2-1 ms on 1-5 GHz CPUs), fast enough for a unit test without starving the CPU in
+        // back-to-back timer interrupts before `_cancel` runs.
+        const INITIAL_COUNT: u32 = 500_000;
+        const WAIT_TIMEOUT: DurationMono = DurationMono::from_seconds(10);
+
+        stack_pin_init!(let local_apic_state = LocalApicState::init());
+        let vector = u32::from(X86_INT_PLATFORM_BASE.0);
+        let lvt_timer = LVT_TIMER_MODE_PERIODIC | vector;
+        local_apic_state.lvt_timer.store(lvt_timer, Ordering::Relaxed);
+        local_apic_state.lvt_initial_count.store(INITIAL_COUNT, Ordering::Relaxed);
+        let _cancel = defer(|| {
+            local_apic_state.timer.cancel();
+        });
+
+        // SAFETY: Not called from `deadline_callback`, `local_apic_state` is initialized and
+        // remains stack-pinned until dropped after `_cancel` cancels its timer, it is only
+        // accessed via shared references while armed, and nothing outside `deadline_callback` arms
+        // or cancels its timer until `_cancel` drops.
+        unsafe { update_timer(&local_apic_state, lvt_deadline(&local_apic_state, lvt_timer)) };
+        for _ in 0..2 {
+            expect_ok!(
+                local_apic_state.interrupt_tracker.wait(current_mono_time() + WAIT_TIMEOUT, None)
+            );
+            expect_true!(local_apic_state.interrupt_tracker.pop() == Some(vector));
+        }
     }
 }

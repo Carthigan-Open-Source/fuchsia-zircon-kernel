@@ -13,9 +13,15 @@ use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::AtomicU32;
 use guest_bindings as bindings;
 use pin_init::pin_data;
+#[cfg(ktest)]
+use pin_init::{PinInit, pin_init};
 use zr::static_assert;
+#[cfg(ktest)]
+use zx_types::ZX_CLOCK_MONOTONIC;
 
 use crate::arch_rs::x86::interrupts::X86InterruptVector;
+#[cfg(ktest)]
+use crate::arch_rs::x86::lapic::LVT_MASKED;
 use crate::hypervisor::interrupt_tracker::InterruptTracker;
 use crate::kernel::timer::Timer;
 
@@ -47,6 +53,20 @@ pub struct LocalApicState {
     pub lvt_initial_count: AtomicU32,
     /// LVT timer divide configuration.
     pub lvt_divide_config: AtomicU32,
+}
+
+#[cfg(ktest)]
+impl LocalApicState {
+    /// Creates an in-place initializer for a `LocalApicState`.
+    pub fn init() -> impl PinInit<Self> {
+        pin_init!(Self {
+            timer <- Timer::init(ZX_CLOCK_MONOTONIC),
+            interrupt_tracker <- VcpuInterruptTracker::init(),
+            lvt_timer: AtomicU32::new(LVT_MASKED),
+            lvt_initial_count: AtomicU32::new(0),
+            lvt_divide_config: AtomicU32::new(0),
+        })
+    }
 }
 
 static_assert!(size_of::<LocalApicState>() == size_of::<bindings::LocalApicState>());
