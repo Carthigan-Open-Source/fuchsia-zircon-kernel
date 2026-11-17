@@ -321,15 +321,36 @@ impl Mutex {
     /// timeslice extension.
     pub const DEFAULT_TIMESLICE_EXTENSION: DurationMono = Self::SPIN_MAX_DURATION;
 
-    /// Creates an unlocked `Mutex`, matching the C++ `Mutex` default constructor.
+    /// Creates an unlocked `Mutex` with no lock class name, as the C++ `Mutex()` default
+    /// constructor does.
     ///
     /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID, as the C++
     /// default constructor does. This is why `Mutex` cannot be constructed in a `const` context:
     /// statically allocated mutexes must instead be initialized at runtime (for example, in a
     /// `LazyInit`).
+    #[inline]
     pub fn new() -> Self {
+        Self::with_name_storage(MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::new())
+    }
+
+    /// Creates an unlocked `Mutex` with the lock class name `name`, as the C++
+    /// `Mutex(const fxt::InternedString&)` constructor does.
+    ///
+    /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID and records
+    /// `name` as its lock class name; otherwise `name` is ignored.
+    #[inline]
+    pub fn new_with_name(name: &'static InternedString) -> Self {
+        Self::with_name_storage(MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::with_class_name(
+            name,
+        ))
+    }
+
+    /// Creates an unlocked `Mutex` with the given lock name storage, initializing the remaining
+    /// fields as the C++ `Mutex` member initializers do.
+    #[inline]
+    fn with_name_storage(name_storage: MutexNameStorage) -> Self {
         Self {
-            name_storage: UnsafeCell::new(MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::new()),
+            name_storage: UnsafeCell::new(name_storage),
             magic: UnsafeCell::new(fbl::Canary::new()),
             maybe_acquired_on_cpu: AtomicU32::new(INVALID_CPU),
             val: AtomicPtr::new(ptr::null_mut()),
@@ -1521,6 +1542,7 @@ static_assert!(
 );
 
 impl Default for Mutex {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -1589,9 +1611,18 @@ static_assert!(align_of::<CriticalMutex>() == align_of::<bindings::CriticalMutex
 static_assert!(offset_of!(CriticalMutex, mutex) == 0);
 
 impl CriticalMutex {
-    /// Creates an unlocked `CriticalMutex`, matching the C++ `CriticalMutex` default constructor.
+    /// Creates an unlocked `CriticalMutex` with no lock class name, as the C++
+    /// `CriticalMutex()` default constructor does. See [`Mutex::new`].
+    #[inline]
     pub fn new() -> Self {
         Self { mutex: Mutex::new() }
+    }
+
+    /// Creates an unlocked `CriticalMutex` with the lock class name `name`, as the C++
+    /// `CriticalMutex(const fxt::InternedString&)` constructor does. See [`Mutex::new_with_name`].
+    #[inline]
+    pub fn new_with_name(name: &'static InternedString) -> Self {
+        Self { mutex: Mutex::new_with_name(name) }
     }
 
     /// Views `mutex` as a `CriticalMutex`.
@@ -1664,6 +1695,7 @@ impl CriticalMutex {
 }
 
 impl Default for CriticalMutex {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -2227,6 +2259,7 @@ pub extern "C" fn rust_critical_mutex_is_contested(mutex: &CriticalMutex) -> boo
 #[cfg(ktest)]
 #[unittest::suite(name = "mutex")]
 mod tests {
+    use crate::kernel::spin_tracing::LockType;
     use crate::kernel::thread::DEFAULT_PRIORITY;
     use crate::platform_rs::timer::InstantMono;
     use core::cell::Cell;
@@ -2234,7 +2267,7 @@ mod tests {
     use debug::dprintf;
     use ksync::KMutex;
     use pin_init::stack_pin_init;
-    use unittest::{expect_false, expect_true, unwrap_ok};
+    use unittest::{expect_eq, expect_false, expect_ne, expect_true, unwrap_ok};
 
     /// Verifies acquiring and releasing a `Mutex`.
     #[test]
@@ -2261,6 +2294,42 @@ mod tests {
         // `ChainLockTransaction` active, and stays live until `release` returns.
         unsafe {
             Mutex::release(NonNull::from(&mutex));
+        }
+    }
+
+    /// Verifies the lock name storage set up by `Mutex` and `CriticalMutex` constructors.
+    #[test]
+    fn mutex_new_with_name() {
+        let name = resolve_string!("mutex_new_with_name_test");
+        let unnamed = Mutex::new();
+        let named = Mutex::new_with_name(name);
+        let unnamed_critical = CriticalMutex::new();
+        let named_critical = CriticalMutex::new_with_name(name);
+        let all = [&unnamed, &named, &unnamed_critical.mutex, &named_critical.mutex];
+
+        if MUTEX_NAME_TRACING_ENABLED {
+            // Each mutex is assigned a unique non-zero lock ID with `LockType::Mutex`, and only
+            // the named mutexes have a lock class name.
+            for (i, m) in all.iter().enumerate() {
+                expect_ne!(m.encoded_lock_id().id(), 0);
+                expect_eq!(m.encoded_lock_id().lock_type(), LockType::Mutex);
+                for other in &all[i + 1..] {
+                    expect_ne!(m.encoded_lock_id().id(), other.encoded_lock_id().id());
+                }
+            }
+            for m in [&unnamed, &unnamed_critical.mutex] {
+                expect_eq!(m.encoded_lock_id().class_name(), IdStringRef::INVALID_ID);
+                expect_eq!(m.class_name_ref().id(), IdStringRef::invalid().id());
+            }
+            for m in [&named, &named_critical.mutex] {
+                expect_eq!(m.encoded_lock_id().class_name(), name.id());
+                expect_eq!(m.class_name_ref().id(), name.id());
+            }
+        } else {
+            for m in all {
+                expect_eq!(m.encoded_lock_id().value(), EncodedLockId::INVALID.value());
+                expect_eq!(m.class_name_ref().id(), IdStringRef::disabled().id());
+            }
         }
     }
 
