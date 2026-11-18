@@ -47,6 +47,7 @@ test_suite(
         "//zircon/system/ulib/concurrent/tests:host_tests",
         "//zircon/system/ulib/fbl/test:host_tests",
         "//zircon/system/ulib/perftest/test:host_tests",
+        "//zircon/system/ulib/zxtest/test:host_tests",
         "//zircon/system/ulib/zxtest/test/integration:host_tests",
     ],
 )
