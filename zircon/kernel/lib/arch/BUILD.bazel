@@ -47,7 +47,7 @@ fx_cc_library(
         "//sdk/lib/ld:__subpackages__",
         "//src/bringup:__subpackages__",
         "//src/firmware/paver/test:__pkg__",
-        "//src/performance/memory/stacktrack/instrumentation:__pkg__",
+        "//src/memory/stacktrack/instrumentation:__pkg__",
         "//src/virtualization/tests/hypervisor:__pkg__",
         "//src/zircon:__subpackages__",
         "//zircon/kernel:__subpackages__",
