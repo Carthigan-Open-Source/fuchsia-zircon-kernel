@@ -346,9 +346,6 @@ zr::static_assert!(align_of::<TimerQueue>() == align_of::<bindings::TimerQueue>(
 zr::static_assert!(size_of::<Timer>() == size_of::<bindings::Timer>());
 zr::static_assert!(align_of::<Timer>() == align_of::<bindings::Timer>());
 
-zr::static_assert!(size_of::<CpuSearchSet>() == size_of::<bindings::CpuSearchSet>());
-zr::static_assert!(align_of::<CpuSearchSet>() == align_of::<bindings::CpuSearchSet>());
-
 zr::static_assert!(size_of::<Scheduler>() == size_of::<bindings::Scheduler>());
 zr::static_assert!(align_of::<Scheduler>() == align_of::<bindings::Scheduler>());
 
@@ -516,8 +513,9 @@ impl PerCpu {
     ///
     /// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
     /// (`lk_main` before `thread::current_become_idle()`) after `PerCpu::initialize_boot`, kernel
-    /// heap initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any
-    /// secondary processors are started.
+    /// heap initialization, and `CpuDistanceMap::Initialize` (plus any
+    /// `CpuDistanceMap::set_distance_threshold` calls) have succeeded with no concurrent mutation
+    /// of the global distance map, and before any secondary processors are started.
     pub unsafe fn initialize_secondaries_begin() {
         // SAFETY: Caller guarantees `CpuDistanceMap::Initialize` has succeeded.
         let processor_count = unsafe { CpuDistanceMap::get() }.cpu_count();
@@ -589,8 +587,10 @@ impl PerCpu {
                         i32::from(performance_class[i as usize]) + 1,
                         i32::from(max_performance_class) + 1,
                     ));
-                    // SAFETY: `i < processor_count` indexes an initialized `PerCpu` in `index_ptr`
-                    // during single-threaded boot on CPU 0 before schedulers become active.
+                    // SAFETY: `i < processor_count` indexes an initialized `PerCpu` in `index_ptr`.
+                    // Runs single-threaded on CPU 0 with interrupts disabled before secondary CPUs
+                    // start, before schedulers become active, and before `CpuSearchSet::initialize`
+                    // reads `PERF_SCALES`.
                     unsafe {
                         (&**index_ptr.add(i as usize))
                             .scheduler
@@ -608,8 +608,10 @@ impl PerCpu {
         }
 
         // Determine the clusters before initializing the CPU search sets.
-        // SAFETY: Called once on CPU 0 after `CpuDistanceMap::Initialize` and before secondary CPUs
-        // start.
+        // SAFETY: `initialize_secondaries_begin` runs at most once on CPU 0 with interrupts
+        // disabled after `CpuDistanceMap::Initialize` and any `set_distance_threshold` calls have
+        // succeeded with no concurrent map mutation, and before any calls to
+        // `CpuSearchSet::initialize`, `cluster`, or `dump_clusters`.
         unsafe {
             CpuSearchSet::auto_cluster(processor_count);
         }
@@ -618,15 +620,22 @@ impl PerCpu {
         // Initialize the search set for each CPU.
         dprintf!(INFO, "CPU search order:\n");
         for i in 0..(processor_count as cpu_num_t) {
-            // SAFETY: `i < processor_count` indexes an initialized `PerCpu` in `index_ptr`; called
-            // on CPU 0 after `auto_cluster` and before secondary CPUs start, mutating via interior
-            // mutability through `&Self` without forming `&mut Self`.
+            // SAFETY: `i < processor_count` indexes an initialized `PerCpu` in `index_ptr`.
+            let cpu = unsafe { &**index_ptr.add(i as usize) };
+            // SAFETY: Called on CPU 0 with interrupts disabled after `CpuDistanceMap`
+            // initialization (and `set_distance_threshold`), `set_perf_scale`, and `auto_cluster`
+            // have completed with no concurrent mutations. Secondary CPUs have not started,
+            // interrupts are disabled (preventing re-entrant IRQ access), and no `const_iterator`
+            // slice is live on `cpu.search_set`.
             unsafe {
-                let cpu = &**index_ptr.add(i as usize);
                 cpu.search_set.initialize(i, processor_count);
-                cpu.search_set.dump();
+            }
+            cpu.search_set.dump();
 
-                let cluster = cpu.search_set.cluster();
+            let cluster = cpu.search_set.cluster();
+            // SAFETY: Called during single-threaded early boot on CPU 0 before secondary CPUs
+            // start or concurrent access to `cpu.scheduler` is possible.
+            unsafe {
                 cpu.scheduler.set_cluster(cluster);
             }
         }

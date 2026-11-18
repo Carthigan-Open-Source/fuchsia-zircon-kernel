@@ -2541,13 +2541,6 @@ pub struct SchedMonoTimeAndBootTicks {
     pub boot_ticks: zx_types::zx_instant_boot_ticks_t,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct CpuSearchSetEntry {
-    pub cpu: CpuNum,
-    pub cluster: usize,
-}
-
 /// Consistent snapshot of a [`Scheduler`]'s power domain and power level state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SchedulerPowerStateSnapshot {
@@ -2650,8 +2643,6 @@ unsafe extern "C" {
     fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
 
-    fn cpp_get_cpu_search_set_entries(cpu: CpuNum) -> *const CpuSearchSetEntry;
-    fn cpp_get_cpu_search_set_count(cpu: CpuNum) -> usize;
     fn cpp_scheduler_get_power_domain_set_count(sched: *const Scheduler) -> usize;
     fn cpp_scheduler_lookup_power_cost(
         sched: *const Scheduler,
@@ -12617,22 +12608,10 @@ impl Scheduler {
         // SAFETY: `scheduler` is valid and `guard` holds its `queue_lock_`.
         let power_level_control_enabled = unsafe { (*scheduler).power_level_control_is_enabled() };
 
-        // SAFETY: `starting_cpu` is a valid CPU number, and the CPU search set is
-        // initialized during boot topology setup.
-        let (count, entries_ptr) = unsafe {
-            (
-                cpp_get_cpu_search_set_count(starting_cpu),
-                cpp_get_cpu_search_set_entries(starting_cpu),
-            )
-        };
-        let entries = if count == 0 || entries_ptr.is_null() {
-            &[][..]
-        } else {
-            // SAFETY: `entries_ptr` points to `count` valid `CpuSearchSetEntry` elements.
-            unsafe { core::slice::from_raw_parts(entries_ptr, count) }
-        };
+        // SAFETY: `starting_cpu` is a valid CPU number (`< PerCpu::processor_count()`).
+        let search_set = &unsafe { PerCpu::get(starting_cpu) }.search_set;
 
-        for entry in entries {
+        for entry in search_set.const_iterator() {
             let candidate_cpu = entry.cpu;
             let candidate_available = (available_mask & cpu_num_to_mask(candidate_cpu)) != 0;
 
@@ -12715,20 +12694,11 @@ impl Scheduler {
             )
         };
 
-        // SAFETY: `current_cpu` is valid and the CPU search set is initialized during boot.
-        let (count, entries_ptr) = unsafe {
-            (cpp_get_cpu_search_set_count(current_cpu), cpp_get_cpu_search_set_entries(current_cpu))
-        };
-        let entries = if count == 0 || entries_ptr.is_null() {
-            &[][..]
-        } else {
-            // SAFETY: `entries_ptr` points to `count` valid `CpuSearchSetEntry` elements.
-            unsafe { core::slice::from_raw_parts(entries_ptr, count) }
-        };
+        let search_set = &PerCpu::get_current().search_set;
 
         let queue_time_policy =
             fair_placement_affinity() == boot_options::FairPlacementAffinity::QueueTime;
-        for entry in entries {
+        for entry in search_set.const_iterator() {
             if entry.cpu != current_cpu && (active_cpu_mask & cpu_num_to_mask(entry.cpu)) != 0 {
                 // SAFETY: `entry.cpu` is a valid CPU number.
                 let scheduler = unsafe { cpp_scheduler_get(entry.cpu) };

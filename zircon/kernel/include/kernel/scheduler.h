@@ -28,7 +28,6 @@
 #include <fbl/intrusive_wavl_tree.h>
 #include <fbl/wavl_tree_augmented_invariant_observer.h>
 #include <ffl/fixed.h>
-#include <kernel/cpu_search_set.h>
 #include <kernel/dpc.h>
 #include <kernel/ffi.h>
 #include <kernel/mp.h>
@@ -131,8 +130,6 @@ SchedUtilization cpp_scheduler_power_level_control_update_normalized_utilization
 uint32_t cpp_scheduler_power_level_control_domain_id(const Scheduler* sched);
 SchedUtilization cpp_scheduler_power_level_control_total_normalized_utilization(
     const Scheduler* sched);
-const CpuSearchSet::Entry* cpp_get_cpu_search_set_entries(cpu_num_t cpu);
-size_t cpp_get_cpu_search_set_count(cpu_num_t cpu);
 size_t cpp_scheduler_get_power_domain_set_count(const Scheduler* sched);
 uint64_t cpp_scheduler_lookup_power_cost(const Scheduler* sched, cpu_num_t cpu,
                                          SchedProcessingRate rate);
