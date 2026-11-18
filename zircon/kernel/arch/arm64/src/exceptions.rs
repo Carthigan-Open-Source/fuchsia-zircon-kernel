@@ -36,6 +36,7 @@ use zx_types::{
 };
 
 use super::mp::read_percpu_field;
+use super::registers::print_frame;
 use super::thread::{
     TPIDR_EL0, TPIDRRO_EL0, arch_reset_suspended_general_regs, arch_set_suspended_general_regs,
     thread_arch,
@@ -67,10 +68,6 @@ const DFSC_ALIGNMENT_FAULT: u32 = 0b100001;
 
 const FAR_EL1: SysReg<spec::FAR_EL1, u64> = SysReg::new();
 const TPIDR_EL1: SysReg<spec::TPIDR_EL1, u64> = SysReg::new();
-
-unsafe extern "C" {
-    fn cpp_arm64_print_frame(frame: *const Iframe);
-}
 
 /// Dispatches a user exception with `context` through the generic exception code.
 ///
@@ -111,7 +108,7 @@ pub fn alt_hex_prefix(value: impl Into<u64>) -> &'static CStr {
 }
 
 /// [`alt_hex_prefix`] for C's `%#<WIDTH>x`: the spaces that right-align the field come first.
-fn alt_hex_lead<const WIDTH: usize>(value: u64) -> &'static CStr {
+pub(super) fn alt_hex_lead<const WIDTH: usize>(value: u64) -> &'static CStr {
     const {
         assert!(WIDTH <= ALT_HEX_SPACES.to_bytes().len() + 1);
         assert!(WIDTH <= ALT_HEX_LEAD.to_bytes().len() + 1);
@@ -390,8 +387,9 @@ unsafe fn exception_die_halt(iframe: *mut Iframe, esr: u32, far: u64) -> ! {
         iss
     );
     kprint!("FAR {:cs}{:x}\n", alt_hex_prefix(far), far);
-    // SAFETY: The caller guarantees `iframe`, which the callee only reads.
-    unsafe { cpp_arm64_print_frame(iframe) };
+    // SAFETY: The caller guarantees that `iframe` is the exception frame on the current stack. It
+    // stays live, and nothing writes it, while this thread runs here.
+    print_frame(unsafe { &*iframe });
     // SAFETY: The caller guarantees `iframe` is null or points to a valid `Iframe` on the current
     // stack, which stays live and unmutated because this function does not return.
     unsafe {
@@ -1023,8 +1021,9 @@ pub unsafe extern "C" fn arm64_invalid_exception(iframe: *mut Iframe, which: u32
     platform_panic_start();
 
     kprint!("invalid exception, which {:cs}{:x}\n", alt_hex_prefix(which), which);
-    // SAFETY: The caller guarantees `iframe`, which the callee only reads.
-    unsafe { cpp_arm64_print_frame(iframe) };
+    // SAFETY: The caller guarantees that `iframe` is the exception frame on the current stack. It
+    // stays live, and nothing writes it, while this thread runs here.
+    print_frame(unsafe { &*iframe });
 
     platform_halt(PlatformHaltAction::Halt, ZirconCrashReason::Panic);
 }
@@ -1052,8 +1051,9 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
         alt_hex_prefix(which),
         which
     );
-    // SAFETY: The caller guarantees `iframe`, which the callee only reads.
-    unsafe { cpp_arm64_print_frame(iframe) };
+    // SAFETY: The caller guarantees that `iframe` is the exception frame on the current stack. It
+    // stays live, and nothing writes it, while this thread runs here.
+    print_frame(unsafe { &*iframe });
 
     platform_halt(PlatformHaltAction::Halt, ZirconCrashReason::Panic);
 }
@@ -1147,8 +1147,7 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
         _ => {}
     }
 
-    // SAFETY: `frame` is live, as above, and the callee only reads it.
-    unsafe { cpp_arm64_print_frame(frame) };
+    print_frame(frame);
     let tpidr_el0 = TPIDR_EL0.read();
     let tpidrro_el0 = TPIDRRO_EL0.read();
     kprint!(

@@ -8,7 +8,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_ARCH_H_
 #define ZIRCON_KERNEL_INCLUDE_ARCH_H_
 
-#include <stdio.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
 
@@ -24,10 +23,6 @@ struct UserEntryState {
   uint64_t tp = 0;
   uint64_t abi_reg = 0;
 };
-
-#ifdef __aarch64__
-void PrintFrame(const iframe_t&, FILE* = stdout);
-#endif
 
 extern "C" {
 // Fill in *|out| with the iframe_t that should be passed to arch_enter_uspace()

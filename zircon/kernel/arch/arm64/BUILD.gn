@@ -113,7 +113,6 @@ if (toolchain_environment == "kernel.phys" ||
       "dap.cc",
       "exceptions.S",
       "fpu_asm.S",
-      "registers.cc",
       "secondary.S",
       "secondary.cc",
       "smccc.S",

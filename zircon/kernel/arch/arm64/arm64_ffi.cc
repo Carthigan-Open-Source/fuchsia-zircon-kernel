@@ -4,14 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <arch.h>
-#include <lib/arch/intrin.h>
-
 #include <arch/arm64/arm64_ffi.h>
 #include <arch/arm64/dap.h>
 #include <arch/ops.h>
 #include <kernel/ffi.h>
-#include <kernel/thread.h>
 
 // dap.rs defines the Rust `Arm64DapProcessorState` with this layout.
 static_assert(sizeof(arm64_dap_processor_state) == 328);
@@ -29,35 +25,6 @@ static_assert(offsetof(arm64_dap_processor_state, far_el2) == 312);
 static_assert(offsetof(arm64_dap_processor_state, elr_el2) == 320);
 
 extern "C" {
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arm64_get_tpidr_regs(uint64_t* tpidr_el0, uint64_t* tpidrro_el0) {
-  *tpidr_el0 = __arm_rsr64("tpidr_el0");
-  *tpidrro_el0 = __arm_rsr64("tpidrro_el0");
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arm64_set_tpidr_regs(uint64_t tpidr_el0, uint64_t tpidrro_el0) {
-  __arm_wsr64("tpidr_el0", tpidr_el0);
-  __arm_wsr64("tpidrro_el0", tpidrro_el0);
-  Thread* thread = Thread::Current::Get();
-  thread->arch().tpidr_el0 = tpidr_el0;
-  thread->arch().tpidrro_el0 = tpidrro_el0;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arm64_enter_restricted_tpidr(uint64_t tpidr_el0, bool is_arm32) {
-  __arm_wsr64("tpidr_el0", tpidr_el0);
-  if (is_arm32) {
-    __arm_wsr64("tpidrro_el0", tpidr_el0);
-  }
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint64_t cpp_arm64_get_tpidr_el0() { return __arm_rsr64("tpidr_el0"); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arm64_print_frame(const iframe_t* frame) { PrintFrame(*frame); }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE bool cpp_arm64_dap_is_enabled() { return arm64_dap_is_enabled(); }
