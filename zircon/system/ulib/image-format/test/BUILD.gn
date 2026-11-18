@@ -34,6 +34,12 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 cc_test_executable("image-format-test") {
   sources = [
+    "image-format-coverage-golden-color-spaces.inc",
+    "image-format-coverage-golden-constraints.inc",
+    "image-format-coverage-golden-image-layout.inc",
+    "image-format-coverage-golden-pixel-format-properties.inc",
+    "image-format-coverage-golden-zbi.inc",
+    "image-format-coverage-test.cc",
     "image-format-test.cc",
     "intel-image-formats.cc",
   ]
@@ -50,8 +56,18 @@ cc_test_executable("image-format-test") {
   emit_tool_path = false
 }
 
-fuchsia_unittest_package("image-format-test-package") {
-  package_name = "image-format-test-gn"
+fuchsia_component_manifest("image-format-test-manifest") {
+  testonly = true
   component_name = "image-format-test"
+  manifest = "meta/image-format-test.cml"
+}
+
+fuchsia_test_component("image-format-test-component") {
+  cm_label = ":image-format-test-manifest"
   deps = [ ":image-format-test" ]
+}
+
+fuchsia_test_package("image-format-test-package") {
+  package_name = "image-format-test-gn"
+  test_components = [ ":image-format-test-component" ]
 }
