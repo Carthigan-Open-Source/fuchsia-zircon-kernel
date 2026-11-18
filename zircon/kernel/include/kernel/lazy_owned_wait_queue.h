@@ -105,7 +105,7 @@ class LazyOwnedWaitQueueImpl : private PoolAccess {
 
  public:
   // An all-zero |storage_| is the empty state of the Rust LazyOwnedWaitQueue, so that a
-  // LazyOwnedWaitQueue (and so a Mutex) can be constant-initialized.
+  // LazyOwnedWaitQueue can be constant-initialized.
   constexpr LazyOwnedWaitQueueImpl()
     requires kIsGlobal
   = default;

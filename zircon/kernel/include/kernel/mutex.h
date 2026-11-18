@@ -9,23 +9,22 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 
-#include <assert.h>
-#include <debug.h>
 #include <lib/fxt/interned_string.h>
+#include <lib/kconcurrent/chainlock.h>
 #include <lib/zircon-internal/thread_annotations.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <zircon/compiler.h>
 #include <zircon/time.h>
 
-#include <fbl/canary.h>
 #include <fbl/macros.h>
-#include <kernel/lazy_owned_wait_queue.h>
+#include <kernel/ffi.h>
+#include <kernel/lock_trace_config.h>
 #include <kernel/lock_validation_guard.h>
 #include <kernel/lockdep.h>
 #include <kernel/owned_wait_queue.h>
-#include <kernel/spin_tracing_storage.h>
+#include <kernel/spin_tracing_config.h>
 #include <kernel/thread.h>
-#include <ktl/atomic.h>
 
 class CriticalMutex;
 class Mutex;
@@ -34,6 +33,9 @@ class Mutex;
 // The methods below forward to these. Only Mutex and CriticalMutex methods may call them; see the
 // `# Safety` sections in mutex.rs for their preconditions.
 extern "C" {
+void rust_mutex_init(Mutex* mutex);
+void rust_mutex_init_with_name(Mutex* mutex, const fxt::InternedString* name);
+void rust_mutex_set_lock_class_id(Mutex* mutex, lockdep::LockClassId lcid);
 void rust_mutex_destroy(Mutex* mutex);
 void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration)
     TA_EXCL(chainlock_transaction_token);
@@ -42,6 +44,10 @@ bool rust_mutex_is_held(const Mutex* mutex);
 void rust_mutex_assert_held(const Mutex* mutex);
 bool rust_mutex_is_contested(const Mutex* mutex);
 
+void rust_critical_mutex_init(CriticalMutex* mutex);
+void rust_critical_mutex_init_with_name(CriticalMutex* mutex, const fxt::InternedString* name);
+void rust_critical_mutex_set_lock_class_id(CriticalMutex* mutex, lockdep::LockClassId lcid);
+void rust_critical_mutex_destroy(CriticalMutex* mutex);
 [[nodiscard]] bool rust_critical_mutex_acquire(CriticalMutex* mutex,
                                                zx_duration_t spin_max_duration)
     TA_EXCL(chainlock_transaction_token);
@@ -54,14 +60,15 @@ bool rust_critical_mutex_is_contested(const CriticalMutex* mutex);
 
 // Kernel mutex support.
 //
-class TA_CAP("mutex") Mutex
-    : public spin_tracing::LockNameStorage<spin_tracing::LockType::kMutex,
-                                           kSchedulerLockSpinTracingEnabled |
-                                               kLockNameTracingEnabled> {
+// This is a facade over the Rust `Mutex` in //zircon/kernel/kernel/mutex.rs, which is stored in
+// place in `storage_`. All methods, including the constructors and destructor, forward to Rust.
+class TA_CAP("mutex") Mutex {
  public:
-  constexpr Mutex() = default;
-  explicit Mutex(const fxt::InternedString& name_stringref)
-      : LockNameStorage(name_stringref.id()) {}
+  Mutex() { rust_mutex_init(this); }
+  // |name_stringref| must be a static "..."_intern instance in __fxt_interned_string_table.
+  explicit Mutex(const fxt::InternedString& name_stringref) {
+    rust_mutex_init_with_name(this, &name_stringref);
+  }
 
   ~Mutex() { rust_mutex_destroy(this); }
 
@@ -102,24 +109,26 @@ class TA_CAP("mutex") Mutex
   // Mutex and have yet to enter a blocking phase.
   bool IsContested() const { return rust_mutex_is_contested(this); }
 
+  // Records the lock class name of |lcid| for mutex name tracing. Called by lockdep::Lock<Mutex>
+  // when it is constructed, before the mutex is shared.
+  void SetLockClassId(lockdep::LockClassId lcid) {
+    if constexpr (kNameTracingEnabled) {
+      rust_mutex_set_lock_class_id(this, lcid);
+    }
+  }
+
  private:
-  friend struct MutexLayout;
+  friend class CriticalMutex;
 
-  static constexpr uint32_t MAGIC = 0x6D757478;  // 'mutx'
-  static constexpr uintptr_t STATE_FREE = 0u;
-  static constexpr uintptr_t STATE_FLAG_CONTESTED = 1u;
+  // Whether the Rust `Mutex` has lock name storage (see `MUTEX_NAME_TRACING_ENABLED`).
+  static constexpr bool kNameTracingEnabled =
+      kSchedulerLockSpinTracingEnabled || kLockNameTracingEnabled;
 
-  fbl::Canary<MAGIC> magic_;
+  // The size and alignment of the Rust `Mutex`, which asserts them against mutex_bindings.
+  static constexpr size_t kStorageSize = kNameTracingEnabled ? 32 : 24;
+  static constexpr size_t kStorageAlign = 8;
 
-  // See the comment near the start of Mutex::acquire_contended_mutex in
-  // //zircon/kernel/kernel/mutex.rs for details about this variable, and how it
-  // affects the spin phase behavior of Mutex::acquire_contended_mutex
-  ktl::atomic<cpu_num_t> maybe_acquired_on_cpu_{INVALID_CPU};
-  // Holds the owning Thread* bitwise-ORed with STATE_FLAG_CONTESTED, or STATE_FREE. C++ only
-  // initializes this to STATE_FREE; all accesses are performed by Rust, which types this word as
-  // AtomicPtr<Thread> and dereferences the holders it loads.
-  ktl::atomic<uintptr_t> val_{STATE_FREE};
-  LazyOwnedWaitQueue wait_;
+  [[maybe_unused]] OpaqueStorage<kStorageSize, kStorageAlign> storage_;
 };
 
 // CriticalMutex is a mutex variant that uses a thread timeslice extension to
@@ -148,16 +157,19 @@ class TA_CAP("mutex") Mutex
 // * Interrupts may remain enabled while holding a CriticalMutex, avoiding
 //   undesirable IRQ latency.
 //
-class TA_CAP("mutex") CriticalMutex : private Mutex {
+// Like Mutex, this is a facade over the Rust `CriticalMutex` in //zircon/kernel/kernel/mutex.rs,
+// which is stored in place in `storage_`.
+class TA_CAP("mutex") CriticalMutex {
  public:
-  CriticalMutex() = default;
-  ~CriticalMutex() = default;
-  explicit CriticalMutex(const fxt::InternedString& name_stringref) : Mutex(name_stringref) {}
+  CriticalMutex() { rust_critical_mutex_init(this); }
+  // See |Mutex::Mutex(const fxt::InternedString&)|.
+  explicit CriticalMutex(const fxt::InternedString& name_stringref) {
+    rust_critical_mutex_init_with_name(this, &name_stringref);
+  }
+  ~CriticalMutex() { rust_critical_mutex_destroy(this); }
 
-  CriticalMutex(const CriticalMutex&) = delete;
-  CriticalMutex& operator=(const CriticalMutex&) = delete;
-  CriticalMutex(CriticalMutex&&) = delete;
-  CriticalMutex& operator=(CriticalMutex&&) = delete;
+  // No moving or copying allowed.
+  DISALLOW_COPY_ASSIGN_AND_MOVE(CriticalMutex);
 
   // Acquire the mutex. Returns whether or not a time slice extension was set, and must be
   // subsequently cleared on Release. More simply, the return value must be passed into the Release
@@ -183,13 +195,16 @@ class TA_CAP("mutex") CriticalMutex : private Mutex {
   // See |Mutex::IsContested|.
   bool IsContested() const { return rust_critical_mutex_is_contested(this); }
 
-  // We inherited privately from Mutex, which hides the SetLockClassId method
-  // from lockdep.  Explicitly pass the call it makes to SetLockClassId to the
-  // underlying implementation so we get named locked when we are collecting
-  // lock contention trace data.
-  void SetLockClassId(lockdep::LockClassId lcid) { Mutex::SetLockClassId(lcid); }
+  // See |Mutex::SetLockClassId|.
+  void SetLockClassId(lockdep::LockClassId lcid) {
+    if constexpr (Mutex::kNameTracingEnabled) {
+      rust_critical_mutex_set_lock_class_id(this, lcid);
+    }
+  }
 
  private:
+  // The Rust `CriticalMutex` is a transparent wrapper around a Rust `Mutex`.
+  [[maybe_unused]] OpaqueStorage<Mutex::kStorageSize, Mutex::kStorageAlign> storage_;
 };
 
 // Lock policy for kernel mutexes

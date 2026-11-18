@@ -422,24 +422,20 @@ kernel_bindgen_crate("semaphore-bindings") {
 
 kernel_bindgen_crate("mutex-bindings") {
   visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/mutex_layout.h" ]
+  headers = [ "//zircon/kernel/include/kernel/mutex.h" ]
   non_rust_deps = [ ":kernel" ]
   cpp = true
 
   notice_year = 2026
 
-  # Layout contract only: the opaque `Mutex`/`CriticalMutex` types (for FFI
-  # pointer signatures) and the `MutexLayout` constants the Rust `Mutex` and
-  # `CriticalMutex` assert their layout and constants against.
-  #
-  # The C++ types are opaque because bindgen does not apply the empty base
-  # optimization to the `spin_tracing::LockNameStorage` base of `Mutex` (a class
-  # template specialized on a non-type `bool` parameter): when both scheduler
-  # lock spin tracing and lock name tracing are disabled, it emits the empty
-  # base as a 1-byte `_base` field, shifting every field offset and producing an
-  # underflowed trailing padding array.
+  # Layout contract only: the Rust `Mutex` and `CriticalMutex` assert their
+  # size, alignment, and constants against the C++ `Mutex` and `CriticalMutex`
+  # facades.
   function_blocklist = [ ".*" ]
-  var_allowlist = [ "MutexLayout_k.*" ]
+  var_allowlist = [
+    "Mutex_SPIN_MAX_DURATION",
+    "Mutex_DEFAULT_TIMESLICE_EXTENSION",
+  ]
   type_allowlist = [
     "Mutex",
     "CriticalMutex",

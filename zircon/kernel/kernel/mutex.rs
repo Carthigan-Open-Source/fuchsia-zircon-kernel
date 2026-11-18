@@ -11,14 +11,14 @@
 //! [`TrackedCriticalMutex`]) and their lock policies, which are re-exported from
 //! `crate::ksync_kernel`.
 //!
-//! The C++ `Mutex` and `CriticalMutex` methods forward to the `rust_*mutex_*` functions at the
-//! bottom of this file.
+//! The C++ `Mutex` and `CriticalMutex` are facades over opaque storage holding the Rust `Mutex`
+//! and `CriticalMutex` in place. All of their methods, including their constructors and
+//! destructors, forward to the `rust_*mutex_*` functions at the bottom of this file.
 
 use affine::Round;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::marker::{PhantomData, PhantomPinned};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -67,10 +67,6 @@ const MAGIC: u32 = fbl::magic(b"mutx");
 const STATE_FREE: usize = 0;
 /// Flag bit in `val` indicating that at least one thread is blocked waiting on the [`Mutex`].
 const STATE_FLAG_CONTESTED: usize = 1;
-
-static_assert!(MAGIC == bindings::MutexLayout_kMagic);
-static_assert!(STATE_FREE == bindings::MutexLayout_kStateFree);
-static_assert!(STATE_FLAG_CONTESTED == bindings::MutexLayout_kStateFlagContested);
 
 /// Whether `LK_DEBUGLEVEL > 0`.
 const LK_DEBUGLEVEL_GT_0: bool = !cfg!(lk_debuglevel = "0");
@@ -248,9 +244,8 @@ impl TimesliceExtension for WithTimesliceExtension {
 
 /// Kernel mutex support.
 ///
-/// Layout-compatible with the C++ `Mutex` class, including its
-/// `spin_tracing::LockNameStorage` base, which is empty unless scheduler lock spin tracing or
-/// lock name tracing is enabled.
+/// The C++ `Mutex` is a facade over opaque storage holding a Rust `Mutex` in place, whose size
+/// and alignment are asserted against `mutex_bindings`.
 ///
 /// Every byte of a `Mutex` is interior-mutable (atomics or `UnsafeCell`, with no padding) so
 /// `&Mutex` carries no `Freeze` bytes. Once a releasing thread clears `val` (or detaches and
@@ -267,10 +262,9 @@ impl TimesliceExtension for WithTimesliceExtension {
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct Mutex {
-    /// Storage for the lock name and encoded lock ID used by lock tracing. Corresponds to the
-    /// C++ `spin_tracing::LockNameStorage` base class, and is zero-sized when
-    /// `MUTEX_NAME_TRACING_ENABLED` is false. Wrapped in `UnsafeCell` so `Mutex` has no `Freeze`
-    /// bytes.
+    /// Storage for the lock name and encoded lock ID used by lock tracing, which is zero-sized
+    /// when `MUTEX_NAME_TRACING_ENABLED` is false. Wrapped in `UnsafeCell` so `Mutex` has no
+    /// `Freeze` bytes.
     name_storage: UnsafeCell<MutexNameStorage>,
 
     /// Structure guard (`'mutx'` while live, zeroed on drop). Wrapped in `UnsafeCell` so
@@ -291,15 +285,10 @@ pub struct Mutex {
     val: AtomicPtr<Thread>,
     #[pin]
     wait: LazyOwnedWaitQueue,
-
-    /// No moving or copying allowed; wrapped in `PhantomData` so `Mutex` and types embedding it
-    /// stay FFI-safe (`improper_ctypes` rejects a bare `PhantomPinned`).
-    #[pin]
-    _pin: PhantomData<PhantomPinned>,
 }
 
-// SAFETY: `Mutex` has no thread-local ownership invariants and is `!Unpin`, so ownership of a
-// pinned `Mutex` can be transferred across threads.
+// SAFETY: `Mutex` has no thread-local ownership invariants and is `!Unpin` (`wait` is), so
+// ownership of a pinned `Mutex` can be transferred across threads.
 unsafe impl Send for Mutex {}
 // SAFETY: Shared accesses through `&Mutex` operate on the `maybe_acquired_on_cpu`, `val`, and
 // `wait` atomics, or perform volatile reads of `magic` while the mutex is live. `name_storage` is
@@ -321,20 +310,17 @@ impl Mutex {
     /// timeslice extension.
     pub const DEFAULT_TIMESLICE_EXTENSION: DurationMono = Self::SPIN_MAX_DURATION;
 
-    /// Creates an unlocked `Mutex` with no lock class name, as the C++ `Mutex()` default
-    /// constructor does.
+    /// Creates an unlocked `Mutex` with no lock class name.
     ///
-    /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID, as the C++
-    /// default constructor does. This is why `Mutex` cannot be constructed in a `const` context:
-    /// statically allocated mutexes must instead be initialized at runtime (for example, in a
-    /// `LazyInit`).
+    /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID. This is why
+    /// `Mutex` cannot be constructed in a `const` context: statically allocated mutexes must
+    /// instead be initialized at runtime (for example, in a `LazyInit`).
     #[inline]
     pub fn new() -> Self {
         Self::with_name_storage(MutexNameStorage::<MUTEX_NAME_TRACING_ENABLED>::new())
     }
 
-    /// Creates an unlocked `Mutex` with the lock class name `name`, as the C++
-    /// `Mutex(const fxt::InternedString&)` constructor does.
+    /// Creates an unlocked `Mutex` with the lock class name `name`.
     ///
     /// When mutex name tracing is enabled, this assigns the mutex a unique lock ID and records
     /// `name` as its lock class name; otherwise `name` is ignored.
@@ -345,8 +331,7 @@ impl Mutex {
         ))
     }
 
-    /// Creates an unlocked `Mutex` with the given lock name storage, initializing the remaining
-    /// fields as the C++ `Mutex` member initializers do.
+    /// Creates an unlocked `Mutex` with the given lock name storage.
     #[inline]
     fn with_name_storage(name_storage: MutexNameStorage) -> Self {
         Self {
@@ -355,8 +340,25 @@ impl Mutex {
             maybe_acquired_on_cpu: AtomicU32::new(INVALID_CPU),
             val: AtomicPtr::new(ptr::null_mut()),
             wait: LazyOwnedWaitQueue::new(),
-            _pin: PhantomData,
         }
+    }
+
+    /// Records the lock class name of `lcid` for mutex name tracing (when enabled).
+    ///
+    /// # Safety
+    ///
+    /// - For the duration of this call, the caller must ensure no other reference or concurrent
+    ///   access to this mutex's `name_storage` exists (for example, during single-threaded lock
+    ///   initialization before the mutex is shared).
+    /// - `lcid` must satisfy all preconditions of [`MutexNameStorage::set_lock_class_id`].
+    #[inline]
+    pub unsafe fn set_lock_class_id(&self, lcid: *const c_void) {
+        // SAFETY:
+        // - `self.name_storage.get()` is non-null, properly aligned, and points to an initialized
+        //   `MutexNameStorage`, and the caller guarantees exclusive access to `name_storage` for
+        //   the duration of this call, so forming `&mut *self.name_storage.get()` is valid.
+        // - The caller guarantees `lcid` satisfies `MutexNameStorage::set_lock_class_id`.
+        unsafe { (&mut *self.name_storage.get()).set_lock_class_id(lcid) };
     }
 
     /// Acquire the mutex, spinning for at most `spin_max_duration` before blocking.
@@ -552,8 +554,8 @@ impl Mutex {
         thread.addr()
     }
 
-    /// The `Mutex`-specific body of `~Mutex`; the members are destroyed separately by whichever
-    /// language owns the instance.
+    /// The `Mutex`-specific part of dropping a `Mutex`, run by its `PinnedDrop` before its
+    /// members are dropped.
     ///
     /// # Safety
     ///
@@ -573,9 +575,9 @@ impl Mutex {
         // release_contended_mutex, so observing no queue happens-after the releasing thread's
         // last access to this mutex.
         while let Some(queue) = self.wait.peek() {
+            core::hint::cold_path();
             // SAFETY: Queues borrowed from the `OwnedWaitQueuePool` are never freed.
             if unsafe { queue.as_ref() }.lock().is_unlocked() {
-                core::hint::cold_path();
                 // `is_unlocked` is a `Relaxed` load. Pair it with the releasing thread's `Release`
                 // unlock of the queue (which follows its detach) so that, as above, destruction
                 // happens-after that thread's last access to this mutex.
@@ -875,6 +877,7 @@ impl Mutex {
                     if (current_thread.preemption_state().preempts_pending() & current_cpu_mask)
                         != 0
                     {
+                        core::hint::cold_path();
                         // Reenable preemption to trigger a local reschedule and then disable it
                         // again.
                         preempt_disabler.enable();
@@ -1501,35 +1504,22 @@ impl Mutex {
     }
 }
 
-static_assert!(Mutex::SPIN_MAX_DURATION.into_nanos() == bindings::MutexLayout_kSpinMaxDuration);
+static_assert!(Mutex::SPIN_MAX_DURATION.into_nanos() == bindings::Mutex_SPIN_MAX_DURATION);
 static_assert!(
-    Mutex::DEFAULT_TIMESLICE_EXTENSION.into_nanos()
-        == bindings::MutexLayout_kDefaultTimesliceExtension
+    Mutex::DEFAULT_TIMESLICE_EXTENSION.into_nanos() == bindings::Mutex_DEFAULT_TIMESLICE_EXTENSION
 );
 
 // The low bit of `val` holds `STATE_FLAG_CONTESTED`, so it must always be clear in a `Thread`
 // pointer.
 static_assert!(align_of::<Thread>() > STATE_FLAG_CONTESTED);
 
-// `maybe_acquired_on_cpu` is a C++ `ktl::atomic<cpu_num_t>`.
+// `maybe_acquired_on_cpu` holds a `cpu_num_t`.
 static_assert!(size_of::<AtomicU32>() == size_of::<cpu_num_t>());
-static_assert!(align_of::<AtomicU32>() == align_of::<cpu_num_t>());
 
-// Compile-time layout assertions against the `MutexLayout` constants and opaque `Mutex` type
-// generated by bindgen of `<kernel/mutex_layout.h>`. The C++ `spin_tracing::LockNameStorage` base
-// class is always at offset zero.
-static_assert!(size_of::<Mutex>() == bindings::MutexLayout_kSize);
-static_assert!(align_of::<Mutex>() == bindings::MutexLayout_kAlign);
+// Compile-time layout assertions against the opaque `Mutex` facade type generated by bindgen of
+// `<kernel/mutex.h>`, as the C++ `Mutex` stores a Rust `Mutex` in place.
 static_assert!(size_of::<Mutex>() == size_of::<bindings::Mutex>());
 static_assert!(align_of::<Mutex>() == align_of::<bindings::Mutex>());
-static_assert!(offset_of!(Mutex, name_storage) == 0);
-static_assert!(size_of::<UnsafeCell<MutexNameStorage>>() == bindings::MutexLayout_kNameStorageSize);
-static_assert!(offset_of!(Mutex, magic) == bindings::MutexLayout_kMagicOffset);
-static_assert!(
-    offset_of!(Mutex, maybe_acquired_on_cpu) == bindings::MutexLayout_kMaybeAcquiredOnCpuOffset
-);
-static_assert!(offset_of!(Mutex, val) == bindings::MutexLayout_kValOffset);
-static_assert!(offset_of!(Mutex, wait) == bindings::MutexLayout_kWaitOffset);
 // `Mutex` has no padding bytes, so all of its bytes are initialized (see
 // `Mutex::raw_storage_slice`).
 static_assert!(
@@ -1551,16 +1541,15 @@ impl Default for Mutex {
 #[pinned_drop]
 impl PinnedDrop for Mutex {
     fn drop(self: Pin<&mut Self>) {
-        // SAFETY: Rust is destroying this `Mutex`, which it owns. Every thread that holds, is
-        // blocked on, or is attempting to acquire the mutex does so through a borrow of it, or
-        // through a raw pointer under a contract that keeps the mutex alive while it is held
-        // (`KMutexGuard::from_raw`), so none may remain once it is being dropped. Another thread
-        // may only still be finishing a release of it through a raw pointer, which `destroy`
-        // waits for; as `Mutex` is `!Unpin`, `Pin<&mut Self>` makes no uniqueness assertion that
-        // conflicts with that thread's accesses. As for the C++ `~Mutex`, a `Mutex` must be
-        // destroyed in thread context, which `destroy` debug-asserts, and `destroy` panics (when
-        // `LK_DEBUGLEVEL > 0`) if the mutex is still locked. The members are dropped after this
-        // returns.
+        // SAFETY: Whether dropped via Rust ownership or `rust_*mutex_destroy`, every thread that
+        // holds, is blocked on, or is attempting to acquire the mutex does so through a borrow or
+        // under a contract keeping the mutex alive (`KMutexGuard::from_raw` or C++ `Mutex`
+        // lifetime rules), so none remain once it is being dropped, and drops run in thread context
+        // (debug-asserted by `destroy`, which also panics when `LK_DEBUGLEVEL > 0` if still
+        // locked). Another thread may only still be finishing `release_contended_mutex` via raw
+        // pointers, which `destroy` waits for with `Acquire` synchronization before `Unpin` field
+        // drop glue (`Canary::drop`) runs; because `Mutex` is `!Unpin`, `Pin<&mut Self>` asserts no
+        // uniqueness that conflicts with that thread's accesses.
         unsafe { self.destroy() };
     }
 }
@@ -1591,35 +1580,42 @@ impl PinnedDrop for Mutex {
 /// * Interrupts may remain enabled while holding a `CriticalMutex`, avoiding
 ///   undesirable IRQ latency.
 ///
-/// Layout-compatible with the C++ `CriticalMutex` class, which privately inherits from `Mutex`
-/// and adds no fields of its own.
+/// Like the C++ `Mutex`, the C++ `CriticalMutex` is a facade over opaque storage holding a Rust
+/// `CriticalMutex` in place.
 #[pin_data]
 #[repr(transparent)]
 pub struct CriticalMutex {
-    /// The underlying [`Mutex`]. Corresponds to the C++ private `Mutex` base class.
+    /// The underlying [`Mutex`].
     #[pin]
     mutex: Mutex,
 }
 
-// Compile-time layout assertions against the `MutexLayout` constants and opaque `CriticalMutex`
-// type generated by bindgen of `<kernel/mutex_layout.h>`.
-static_assert!(size_of::<CriticalMutex>() == bindings::MutexLayout_kCriticalMutexSize);
-static_assert!(align_of::<CriticalMutex>() == bindings::MutexLayout_kCriticalMutexAlign);
+// Compile-time layout assertions against the opaque `CriticalMutex` facade type generated by
+// bindgen of `<kernel/mutex.h>`.
 static_assert!(size_of::<CriticalMutex>() == size_of::<bindings::CriticalMutex>());
 static_assert!(align_of::<CriticalMutex>() == align_of::<bindings::CriticalMutex>());
-// The C++ private `Mutex` base class is CriticalMutex's only base and is at offset zero.
-static_assert!(offset_of!(CriticalMutex, mutex) == 0);
+
+// `PinnedDrop` and `rust_*mutex_destroy` rely on `Mutex` and `CriticalMutex` being `!Unpin` (via
+// `#[pin] wait: LazyOwnedWaitQueue`).
+const _: () = {
+    trait AmbiguousIfUnpin<A> {
+        const VALID: () = ();
+    }
+    impl<T: ?Sized> AmbiguousIfUnpin<()> for T {}
+    impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
+    let () = <Mutex as AmbiguousIfUnpin<_>>::VALID;
+    let () = <CriticalMutex as AmbiguousIfUnpin<_>>::VALID;
+};
 
 impl CriticalMutex {
-    /// Creates an unlocked `CriticalMutex` with no lock class name, as the C++
-    /// `CriticalMutex()` default constructor does. See [`Mutex::new`].
+    /// Creates an unlocked `CriticalMutex` with no lock class name. See [`Mutex::new`].
     #[inline]
     pub fn new() -> Self {
         Self { mutex: Mutex::new() }
     }
 
-    /// Creates an unlocked `CriticalMutex` with the lock class name `name`, as the C++
-    /// `CriticalMutex(const fxt::InternedString&)` constructor does. See [`Mutex::new_with_name`].
+    /// Creates an unlocked `CriticalMutex` with the lock class name `name`. See
+    /// [`Mutex::new_with_name`].
     #[inline]
     pub fn new_with_name(name: &'static InternedString) -> Self {
         Self { mutex: Mutex::new_with_name(name) }
@@ -1853,8 +1849,7 @@ unsafe impl RawLock for Mutex {
     type DefaultPolicy = Self;
 
     /// Initializes the mutex in place, assigning it a unique lock ID and the lock class name of
-    /// `class_id` for lock name tracing (when enabled), as the C++ `Mutex` constructor and
-    /// `SetLockClassId` do.
+    /// `class_id` for mutex name tracing (when enabled).
     ///
     /// # Safety
     ///
@@ -2124,20 +2119,69 @@ const _: () = {
 /// order `0` in the class's ordering.
 pub type CriticalMutexOrderedPolicy = ksync::OrderedLockPolicy<CriticalMutexPolicy>;
 
-/// C++ FFI entry point for the body of `Mutex::~Mutex()`; C++ destroys the members itself.
-///
-/// # Safety
-///
-/// `mutex` must point to a live `Mutex` that C++ is destroying on the current thread, in thread
-/// context. It must be unlocked, with no threads blocked on or attempting to acquire it, and must
-/// not be used after this returns (beyond C++ destroying its members). Other threads may only
-/// still be finishing a release of it (see [`Mutex::release_contended_mutex`]).
+/// C++ FFI entry point for `Mutex::Mutex()`.
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_destroy(mutex: &Mutex) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { mutex.destroy() };
+extern "C" fn rust_mutex_init(mutex: &mut MaybeUninit<Mutex>) {
+    mutex.write(Mutex::new());
+}
+
+/// C++ FFI entry point for `Mutex::Mutex(const fxt::InternedString&)`.
+///
+/// C++ callers must pass a static `"..."_intern` instance residing in
+/// `__fxt_interned_string_table` (never a stack-allocated or copied `fxt::InternedString`).
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_mutex_init_with_name(
+    mutex: &mut MaybeUninit<Mutex>,
+    name: &'static InternedString,
+) {
+    mutex.write(Mutex::new_with_name(name));
+}
+
+/// C++ FFI entry point for `Mutex::SetLockClassId()`.
+///
+/// # Safety
+///
+/// The caller must uphold all preconditions of [`Mutex::set_lock_class_id`] on `mutex` and `lcid`.
+/// C++ calls this from the `lockdep::Lock<Mutex>` constructor, before the mutex is shared.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_mutex_set_lock_class_id(mutex: &Mutex, lcid: *const c_void) {
+    // SAFETY: The caller upholds the exclusivity and `lcid` preconditions of
+    // `Mutex::set_lock_class_id`.
+    unsafe { mutex.set_lock_class_id(lcid) };
+}
+
+/// C++ FFI entry point for `Mutex::~Mutex()`, which drops the Rust `Mutex` in place.
+///
+/// Takes a `NonNull` rather than a reference because other threads may still be finishing a
+/// release of the mutex (see [`Mutex::release_contended_mutex`]), which the drop waits for.
+///
+/// # Safety
+///
+/// - The caller must be in thread context.
+/// - `mutex` must be properly aligned for `Mutex`, valid for reads and writes of
+///   `size_of::<Mutex>()` bytes, and point to an initialized, pinned `Mutex`.
+/// - `*mutex` must be unlocked, with no threads blocked on or attempting to acquire it. No live
+///   references or concurrent accesses to `*mutex` may exist during this call, except for other
+///   threads finishing [`Mutex::release_contended_mutex`] through raw pointers.
+/// - `*mutex` is logically uninitialized once this call begins and must not be accessed or dropped
+///   again.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_mutex_destroy(mutex: NonNull<Mutex>) {
+    // SAFETY: `mutex` is non-null (`NonNull`), and the caller guarantees proper alignment,
+    // read/write validity, an initialized pinned `Mutex` in thread context, and no subsequent use.
+    // Because `Mutex` is `!Unpin`, `<Mutex as Drop>::drop(&mut self)` asserts no uniqueness over
+    // any thread finishing `release_contended_mutex` via raw pointers, and `PinnedDrop::drop`
+    // synchronizes (`Acquire`) with any such thread before `Unpin` field drop glue
+    // (`Canary::drop`) runs, leaving `*mutex` logically uninitialized.
+    unsafe { ptr::drop_in_place(mutex.as_ptr()) };
 }
 
 /// C++ FFI entry point for `Mutex::Acquire()`.
@@ -2150,7 +2194,7 @@ pub unsafe extern "C" fn rust_mutex_destroy(mutex: &Mutex) {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_acquire(mutex: &Mutex, spin_max_duration: DurationMono) {
+unsafe extern "C" fn rust_mutex_acquire(mutex: &Mutex, spin_max_duration: DurationMono) {
     // SAFETY: Forwarded from the caller.
     unsafe { mutex.acquire(spin_max_duration) };
 }
@@ -2170,7 +2214,7 @@ pub unsafe extern "C" fn rust_mutex_acquire(mutex: &Mutex, spin_max_duration: Du
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mutex_release(mutex: NonNull<Mutex>) {
+unsafe extern "C" fn rust_mutex_release(mutex: NonNull<Mutex>) {
     // SAFETY: Forwarded from the caller.
     unsafe { Mutex::release(mutex) }
 }
@@ -2179,7 +2223,7 @@ pub unsafe extern "C" fn rust_mutex_release(mutex: NonNull<Mutex>) {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mutex_is_held(mutex: &Mutex) -> bool {
+extern "C" fn rust_mutex_is_held(mutex: &Mutex) -> bool {
     mutex.is_held()
 }
 
@@ -2187,7 +2231,7 @@ pub extern "C" fn rust_mutex_is_held(mutex: &Mutex) -> bool {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mutex_assert_held(mutex: &Mutex) {
+extern "C" fn rust_mutex_assert_held(mutex: &Mutex) {
     mutex.assert_held();
 }
 
@@ -2195,8 +2239,72 @@ pub extern "C" fn rust_mutex_assert_held(mutex: &Mutex) {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mutex_is_contested(mutex: &Mutex) -> bool {
+extern "C" fn rust_mutex_is_contested(mutex: &Mutex) -> bool {
     mutex.is_contested()
+}
+
+/// C++ FFI entry point for `CriticalMutex::CriticalMutex()`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_critical_mutex_init(mutex: &mut MaybeUninit<CriticalMutex>) {
+    mutex.write(CriticalMutex::new());
+}
+
+/// C++ FFI entry point for `CriticalMutex::CriticalMutex(const fxt::InternedString&)`.
+///
+/// See [`rust_mutex_init_with_name`] for C++ caller requirements on `name`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_critical_mutex_init_with_name(
+    mutex: &mut MaybeUninit<CriticalMutex>,
+    name: &'static InternedString,
+) {
+    mutex.write(CriticalMutex::new_with_name(name));
+}
+
+/// C++ FFI entry point for `CriticalMutex::SetLockClassId()`.
+///
+/// # Safety
+///
+/// The caller must uphold all preconditions of [`Mutex::set_lock_class_id`] on `mutex`'s inner
+/// `Mutex` and `lcid`.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_critical_mutex_set_lock_class_id(
+    mutex: &CriticalMutex,
+    lcid: *const c_void,
+) {
+    // SAFETY: `&mutex.mutex` projects the inner `Mutex` of the valid `CriticalMutex` reference,
+    // and the caller upholds the exclusivity and `lcid` preconditions of `set_lock_class_id`.
+    unsafe { mutex.mutex.set_lock_class_id(lcid) };
+}
+
+/// C++ FFI entry point for `CriticalMutex::~CriticalMutex()`, which drops the Rust
+/// `CriticalMutex` in place.
+///
+/// # Safety
+///
+/// - The caller must be in thread context.
+/// - `mutex` must be properly aligned for `CriticalMutex`, valid for reads and writes of
+///   `size_of::<CriticalMutex>()` bytes, and point to an initialized, pinned `CriticalMutex`.
+/// - `*mutex` must be unlocked, with no threads blocked on or attempting to acquire it. No live
+///   references or concurrent accesses to `*mutex` may exist during this call, except for other
+///   threads finishing [`Mutex::release_contended_mutex`] through raw pointers.
+/// - `*mutex` is logically uninitialized once this call begins and must not be accessed or dropped
+///   again.
+// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
+// `zircon/kernel/include/kernel/mutex.h`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_critical_mutex_destroy(mutex: NonNull<CriticalMutex>) {
+    // SAFETY: `mutex` is non-null (`NonNull`), and the caller guarantees proper alignment,
+    // read/write validity, an initialized pinned `CriticalMutex` in thread context, and no
+    // subsequent use. `CriticalMutex` is `#[repr(transparent)]` over `Mutex` and `!Unpin`, so
+    // dropping it in place delegates to `Mutex`'s `PinnedDrop` without asserting uniqueness over
+    // any racing `release_contended_mutex` raw-pointer accesses, leaving `*mutex` uninitialized.
+    unsafe { ptr::drop_in_place(mutex.as_ptr()) };
 }
 
 /// C++ FFI entry point for `CriticalMutex::Acquire()`.
@@ -2207,7 +2315,7 @@ pub extern "C" fn rust_mutex_is_contested(mutex: &Mutex) -> bool {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_critical_mutex_acquire(
+unsafe extern "C" fn rust_critical_mutex_acquire(
     mutex: &CriticalMutex,
     spin_max_duration: DurationMono,
 ) -> bool {
@@ -2223,7 +2331,7 @@ pub unsafe extern "C" fn rust_critical_mutex_acquire(
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_critical_mutex_release(
+unsafe extern "C" fn rust_critical_mutex_release(
     mutex: NonNull<CriticalMutex>,
     should_clear: bool,
 ) {
@@ -2235,7 +2343,7 @@ pub unsafe extern "C" fn rust_critical_mutex_release(
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_critical_mutex_is_held(mutex: &CriticalMutex) -> bool {
+extern "C" fn rust_critical_mutex_is_held(mutex: &CriticalMutex) -> bool {
     mutex.is_held()
 }
 
@@ -2243,7 +2351,7 @@ pub extern "C" fn rust_critical_mutex_is_held(mutex: &CriticalMutex) -> bool {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_critical_mutex_assert_held(mutex: &CriticalMutex) {
+extern "C" fn rust_critical_mutex_assert_held(mutex: &CriticalMutex) {
     mutex.assert_held();
 }
 
@@ -2251,7 +2359,7 @@ pub extern "C" fn rust_critical_mutex_assert_held(mutex: &CriticalMutex) {
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/kernel/mutex.h`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_critical_mutex_is_contested(mutex: &CriticalMutex) -> bool {
+extern "C" fn rust_critical_mutex_is_contested(mutex: &CriticalMutex) -> bool {
     mutex.is_contested()
 }
 
@@ -2330,6 +2438,138 @@ mod tests {
                 expect_eq!(m.encoded_lock_id().value(), EncodedLockId::INVALID.value());
                 expect_eq!(m.class_name_ref().id(), IdStringRef::disabled().id());
             }
+        }
+    }
+
+    /// Verifies `set_lock_class_id` and the `rust_*mutex_*` FFI lifecycle entry points.
+    #[test]
+    fn mutex_ffi_lifecycle_and_set_lock_class_id() {
+        let init_name = resolve_string!("mutex_ffi_init_name");
+        let class_name = resolve_string!("mutex_ffi_class_name");
+        let metadata_slot: *const InternedString = ptr::from_ref(class_name);
+        let null_metadata_slot: *const InternedString = ptr::null();
+
+        let mut unnamed_slot = MaybeUninit::<Mutex>::uninit();
+        let mut named_slot = MaybeUninit::<Mutex>::uninit();
+        let mut unnamed_crit_slot = MaybeUninit::<CriticalMutex>::uninit();
+        let mut named_crit_slot = MaybeUninit::<CriticalMutex>::uninit();
+
+        rust_mutex_init(&mut unnamed_slot);
+        rust_mutex_init_with_name(&mut named_slot, init_name);
+        rust_critical_mutex_init(&mut unnamed_crit_slot);
+        rust_critical_mutex_init_with_name(&mut named_crit_slot, init_name);
+
+        // SAFETY: All four slots were just initialized by `rust_*mutex_init*` above and remain
+        // pinned on the stack until `rust_*mutex_destroy` drops them in place below.
+        let (unnamed, named, unnamed_crit, named_crit) = unsafe {
+            (
+                unnamed_slot.assume_init_ref(),
+                named_slot.assume_init_ref(),
+                unnamed_crit_slot.assume_init_ref(),
+                named_crit_slot.assume_init_ref(),
+            )
+        };
+
+        // Null `lcid` and a metadata slot holding a null `InternedString` pointer are no-ops.
+        // SAFETY: Each mutex is uniquely owned on this thread with no concurrent accesses to its
+        // `name_storage`; `null_metadata_slot` is an aligned, initialized local `*const` pointer.
+        unsafe {
+            rust_mutex_set_lock_class_id(unnamed, ptr::null());
+            rust_mutex_set_lock_class_id(unnamed, ptr::from_ref(&null_metadata_slot).cast());
+            rust_critical_mutex_set_lock_class_id(unnamed_crit, ptr::null());
+            rust_critical_mutex_set_lock_class_id(
+                unnamed_crit,
+                ptr::from_ref(&null_metadata_slot).cast(),
+            );
+        }
+        if MUTEX_NAME_TRACING_ENABLED {
+            expect_eq!(unnamed.encoded_lock_id().class_name(), IdStringRef::INVALID_ID);
+            expect_eq!(unnamed_crit.mutex.encoded_lock_id().class_name(), IdStringRef::INVALID_ID);
+        }
+
+        // Valid `lcid` populates unnamed mutexes, while preserving explicit constructor names.
+        // SAFETY: Each mutex is uniquely owned on this thread with no concurrent accesses to its
+        // `name_storage`, and `metadata_slot` is an aligned, initialized local pointing to
+        // `class_name` in `__fxt_interned_string_table`.
+        unsafe {
+            rust_mutex_set_lock_class_id(unnamed, ptr::from_ref(&metadata_slot).cast());
+            rust_mutex_set_lock_class_id(named, ptr::from_ref(&metadata_slot).cast());
+            rust_critical_mutex_set_lock_class_id(
+                unnamed_crit,
+                ptr::from_ref(&metadata_slot).cast(),
+            );
+            rust_critical_mutex_set_lock_class_id(named_crit, ptr::from_ref(&metadata_slot).cast());
+        }
+
+        if MUTEX_NAME_TRACING_ENABLED {
+            for m in [unnamed, &unnamed_crit.mutex] {
+                expect_eq!(m.encoded_lock_id().class_name(), class_name.id());
+                expect_eq!(m.class_name_ref().id(), class_name.id());
+            }
+            for m in [named, &named_crit.mutex] {
+                expect_eq!(m.encoded_lock_id().class_name(), init_name.id());
+                expect_eq!(m.class_name_ref().id(), init_name.id());
+            }
+        } else {
+            for m in [unnamed, named, &unnamed_crit.mutex, &named_crit.mutex] {
+                expect_eq!(m.encoded_lock_id().value(), EncodedLockId::INVALID.value());
+                expect_eq!(m.class_name_ref().id(), IdStringRef::disabled().id());
+            }
+        }
+
+        // Exercise acquire, queries, and release through the FFI shims before in-place destroy.
+        expect_false!(rust_mutex_is_held(unnamed));
+        expect_false!(rust_mutex_is_contested(unnamed));
+        // SAFETY: Blockable thread context, no spinlocks or `ChainLockTransaction` active.
+        unsafe { rust_mutex_acquire(unnamed, Mutex::SPIN_MAX_DURATION) };
+        expect_true!(rust_mutex_is_held(unnamed));
+        rust_mutex_assert_held(unnamed);
+        // SAFETY: Held by current thread in blockable thread context; stays live across release.
+        unsafe { rust_mutex_release(NonNull::from(unnamed)) };
+        expect_false!(rust_mutex_is_held(unnamed));
+
+        expect_false!(rust_critical_mutex_is_held(unnamed_crit));
+        expect_false!(rust_critical_mutex_is_contested(unnamed_crit));
+        // SAFETY: Blockable thread context, no spinlocks or `ChainLockTransaction` active.
+        let should_clear =
+            unsafe { rust_critical_mutex_acquire(unnamed_crit, Mutex::SPIN_MAX_DURATION) };
+        expect_true!(rust_critical_mutex_is_held(unnamed_crit));
+        rust_critical_mutex_assert_held(unnamed_crit);
+        // SAFETY: Held by current thread with `should_clear` from `acquire`; stays live.
+        unsafe { rust_critical_mutex_release(NonNull::from(unnamed_crit), should_clear) };
+        expect_false!(rust_critical_mutex_is_held(unnamed_crit));
+
+        let unnamed_ptr = NonNull::from(&mut unnamed_slot).cast::<Mutex>();
+        let named_ptr = NonNull::from(&mut named_slot).cast::<Mutex>();
+        let unnamed_crit_ptr = NonNull::from(&mut unnamed_crit_slot).cast::<CriticalMutex>();
+        let named_crit_ptr = NonNull::from(&mut named_crit_slot).cast::<CriticalMutex>();
+
+        // SAFETY: Each `MaybeUninit` slot holds an initialized, pinned, unlocked mutex in thread
+        // context with no live references, waiters, or subsequent accesses as a `Mutex`.
+        unsafe {
+            rust_mutex_destroy(unnamed_ptr);
+            rust_mutex_destroy(named_ptr);
+            rust_critical_mutex_destroy(unnamed_crit_ptr);
+            rust_critical_mutex_destroy(named_crit_ptr);
+        }
+
+        // Verify that full in-place drop glue (`Canary::drop`) ran and zeroed `magic`, rather than
+        // only `Mutex::destroy` (which leaves `magic` intact).
+        for slot in [
+            unnamed_ptr,
+            named_ptr,
+            unnamed_crit_ptr.cast::<Mutex>(),
+            named_crit_ptr.cast::<Mutex>(),
+        ] {
+            let ptr = slot.as_ptr();
+            // SAFETY: `ptr` points to a live, aligned stack `MaybeUninit` slot (`CriticalMutex` is
+            // `#[repr(transparent)]` over `Mutex`), so `&raw const (*ptr).magic` stays in bounds
+            // without forming a reference. `UnsafeCell<fbl::Canary<MAGIC>>` has the layout of
+            // `u32` (`UnsafeCell` is `#[repr(transparent)]` and `Canary` is `#[repr(C)]` wrapping
+            // a single `u32` initialized to `MAGIC` by `rust_*mutex_init*` and overwritten with
+            // `0` by `Canary::drop`).
+            let magic = unsafe { (&raw const (*ptr).magic).cast::<u32>().read_volatile() };
+            expect_eq!(magic, 0);
         }
     }
 
