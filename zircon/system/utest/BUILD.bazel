@@ -24,5 +24,6 @@ test_suite(
         "//zircon/system/utest/qsort:qsort-test",
         "//zircon/system/utest/stdio:tests",
         "//zircon/system/utest/sysconf:tests",
+        "//zircon/system/utest/trace:tests",
     ],
 )
