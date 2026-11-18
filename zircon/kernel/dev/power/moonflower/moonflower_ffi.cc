@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/ddk/platform-defs.h>
-#include <lib/power-management/energy-model.h>
 #include <lib/power-management/pdev-power-level-controller.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>

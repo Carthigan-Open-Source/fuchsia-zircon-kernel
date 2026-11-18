@@ -190,16 +190,16 @@ FFI_ALWAYS_INLINE bool cpp_scheduler_power_state_has_preceding_target_power_leve
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const power_management::PowerLevel*
-cpp_scheduler_power_state_find_active_power_level_for_rate(
-    const Scheduler* sched, SchedProcessingRate rate) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return sched->power_state_.domain()->model().FindActivePowerLevelForRate(rate);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint8_t
-cpp_power_level_get_level(const power_management::PowerLevel* power_level) {
-  return power_level->level();
+FFI_ALWAYS_INLINE bool cpp_scheduler_power_state_find_active_power_level_for_rate(
+    const Scheduler* sched, SchedProcessingRate rate,
+    uint8_t* out_level) TA_NO_THREAD_SAFETY_ANALYSIS {
+  const ktl::optional<uint8_t> level =
+      sched->power_state_.domain()->model().FindActivePowerLevelForRate(rate);
+  if (level.has_value()) {
+    *out_level = *level;
+    return true;
+  }
+  return false;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

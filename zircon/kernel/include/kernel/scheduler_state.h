@@ -8,7 +8,7 @@
 
 #include <inttypes.h>
 #include <lib/fxt/argument.h>
-#include <lib/power-management/energy-model.h>
+#include <lib/power-management/types.h>
 #include <lib/sched/time.h>
 #include <lib/zircon-internal/macros.h>
 #include <stddef.h>

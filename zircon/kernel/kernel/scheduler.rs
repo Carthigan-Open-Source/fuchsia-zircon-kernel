@@ -2542,9 +2542,6 @@ pub struct CpuSearchSetEntry {
 }
 
 #[repr(C, align(8))]
-pub struct PowerLevel(zr::Opaque<[u8; 0]>);
-
-#[repr(C, align(8))]
 pub struct SaveStateList(zr::Opaque<[*mut Thread; 1]>);
 
 #[repr(C, align(8))]
@@ -2615,8 +2612,8 @@ unsafe extern "C" {
     fn cpp_scheduler_power_state_find_active_power_level_for_rate(
         sched: *const Scheduler,
         processing_rate: SchedProcessingRate,
-    ) -> *const PowerLevel;
-    fn cpp_power_level_get_level(power_level: *const PowerLevel) -> u8;
+        out_level: *mut u8,
+    ) -> bool;
     fn cpp_scheduler_power_state_request_transition(
         sched: *mut Scheduler,
         cpu: CpuNum,
@@ -5227,14 +5224,16 @@ impl Scheduler {
     ) -> bool {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
-            // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-            let power_level = unsafe {
-                cpp_scheduler_power_state_find_active_power_level_for_rate(self, processing_rate)
-            };
-            if !power_level.is_null() {
-                // SAFETY: `power_level` is non-null and points to a valid `PowerLevel`
-                // in the domain's model while `queue_lock_` is held.
-                let level = unsafe { cpp_power_level_get_level(power_level) };
+            let mut level = 0u8;
+            // SAFETY: `self` is valid, `level` is a valid stack slot, and `queue_lock_` is held
+            // by the caller.
+            if unsafe {
+                cpp_scheduler_power_state_find_active_power_level_for_rate(
+                    self,
+                    processing_rate,
+                    &mut level,
+                )
+            } {
                 // SAFETY: `queue_lock_` is held by the caller.
                 return unsafe { self.pend_power_level_request(level) };
             }

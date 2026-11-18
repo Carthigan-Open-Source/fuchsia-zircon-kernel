@@ -119,9 +119,9 @@ SchedProcessingRate cpp_scheduler_power_state_target_processing_rate(const Sched
 SchedProcessingRate cpp_scheduler_power_state_preceding_target_processing_rate(
     const Scheduler* sched);
 bool cpp_scheduler_power_state_has_preceding_target_power_level(const Scheduler* sched);
-const power_management::PowerLevel* cpp_scheduler_power_state_find_active_power_level_for_rate(
-    const Scheduler* sched, SchedProcessingRate rate);
-uint8_t cpp_power_level_get_level(const power_management::PowerLevel* power_level);
+bool cpp_scheduler_power_state_find_active_power_level_for_rate(const Scheduler* sched,
+                                                                SchedProcessingRate rate,
+                                                                uint8_t* out_level);
 bool cpp_scheduler_power_state_request_transition(
     Scheduler* sched, cpu_num_t cpu, uint8_t power_level,
     power_management::PowerLevelUpdateRequest* out_req);
@@ -652,9 +652,9 @@ class Scheduler {
   friend SchedProcessingRate cpp_scheduler_power_state_preceding_target_processing_rate(
       const Scheduler* sched);
   friend bool cpp_scheduler_power_state_has_preceding_target_power_level(const Scheduler* sched);
-  friend const power_management::PowerLevel*
-  cpp_scheduler_power_state_find_active_power_level_for_rate(const Scheduler* sched,
-                                                             SchedProcessingRate rate);
+  friend bool cpp_scheduler_power_state_find_active_power_level_for_rate(const Scheduler* sched,
+                                                                         SchedProcessingRate rate,
+                                                                         uint8_t* out_level);
   friend bool cpp_scheduler_power_state_request_transition(
       Scheduler* sched, cpu_num_t cpu, uint8_t power_level,
       power_management::PowerLevelUpdateRequest* out_req);

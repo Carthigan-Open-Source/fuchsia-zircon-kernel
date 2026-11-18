@@ -8,10 +8,6 @@
 #include "lib/power-management/power-state.h"
 
 #include <lib/power-management/energy-model.h>
-// TODO(https://fxbug.dev/415033686): Stop using `syscalls-next.h` on host.
-#define FUCHSIA_UNSUPPORTED_ALLOW_SYSCALLS_NEXT_ON_HOST
-#include <zircon/syscalls-next.h>
-#undef FUCHSIA_UNSUPPORTED_ALLOW_SYSCALLS_NEXT_ON_HOST
 
 #include <cstdint>
 
@@ -22,10 +18,7 @@
 namespace {
 
 using power_management::ControlInterface;
-using power_management::PowerDomain;
-
 using power_management::PowerDomainSet;
-using power_management::PowerLevelUpdateRequest;
 using power_management::PowerState;
 using power_management::Utilization;
 
@@ -253,6 +246,20 @@ TEST(PowerStateTest, SchedulerControlEnabled) {
 
   domain->SetSchedulerControlEnabled(false);
   EXPECT_FALSE(state.scheduler_control_enabled());
+}
+
+TEST(EnergyModelWrapperTest, FindPowerLevelAndDomainLookups) {
+  auto model = power_management::EnergyModel::CreateForTest(/*idle_levels=*/2, /*active_levels=*/3);
+  EXPECT_EQ(model.FindActivePowerLevelForRate(power_management::ProcessingRate{0}), 2u);
+  EXPECT_EQ(model.FindPowerLevel(ControlInterface::kCpuDriver, 4), 4u);
+  EXPECT_FALSE(model.FindPowerLevel(ControlInterface::kCpuDriver, 99));
+  EXPECT_FALSE(model.FindPowerLevel(static_cast<ControlInterface>(495), 0));
+
+  auto domain = MakePowerDomainHelper(kModelId, 0, 1);
+  auto domain_set = PowerDomainSet::CreateForTest(domain);
+  EXPECT_EQ(domain_set.count(), 1u);
+  EXPECT_EQ(domain_set.FindByDomainId(kModelId), domain.get());
+  EXPECT_EQ(domain_set.FindByDomainId(kModelId + 1), nullptr);
 }
 
 }  // namespace

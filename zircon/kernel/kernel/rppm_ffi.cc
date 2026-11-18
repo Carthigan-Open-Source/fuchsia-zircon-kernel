@@ -27,15 +27,7 @@ extern "C" {
 void cpp_rppm_dump() {
   const power_management::PowerDomainSet power_domain_set =
       percpu::Get(BOOT_CPU_ID).scheduler.GetPowerDomainSetForTesting();
-  power_domain_set.Visit([](const fbl::RefPtr<power_management::PowerDomain>& domain) {
-    printf("Power domain %u:\n", domain->id());
-    for (size_t index = 0; const auto& power_level : domain->model().levels()) {
-      printf("  %3zu. rate=%-8s power=%10" PRIu64 " nw cost=%10" PRIu64 " nw/rate control=%s\n",
-             index++, Format(power_level.processing_rate(), ffl::String::Dec, 6).c_str(),
-             power_level.power_coefficient_nw(), power_level.power_cost_nw_per_rate(),
-             ToString(power_level.control()));
-    }
-  });
+  power_domain_set.Dump();
 
   printf("\n");
 
