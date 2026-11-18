@@ -79,7 +79,7 @@ _boards = [
     "aemu_x64",
     {
       dimensions = {
-        device_type = "AEMU"
+        device_type = device_types.aemu
         cpu = "x64"
       }
     },
@@ -92,7 +92,7 @@ _boards = [
     "gce_arm64",
     {
       dimensions = {
-        device_type = "GCE"
+        device_type = device_types.gce
         cpu = "arm64"
       }
     },
@@ -109,7 +109,7 @@ _boards = [
     "qemu_arm64",
     {
       dimensions = {
-        device_type = "QEMU"
+        device_type = device_types.qemu
         cpu = "arm64"
         host_device_type = host_device_types.gcp_c4a_highmem_96_bm
       }
@@ -119,7 +119,7 @@ _boards = [
     "qemu_riscv64",
     {
       dimensions = {
-        device_type = "QEMU"
+        device_type = device_types.qemu
         cpu = "riscv64"
       }
     },
@@ -128,7 +128,7 @@ _boards = [
     "qemu_x64",
     {
       dimensions = {
-        device_type = "QEMU"
+        device_type = device_types.qemu
         cpu = "x64"
       }
     },
