@@ -10,14 +10,11 @@
 namespace {
 
 enum NucType {
-  NUC7i5DNB,
   NUC11TNBv5,
 };
 
 std::string NucTypeToString(NucType nuc_type) {
-  if (nuc_type == NucType::NUC7i5DNB) {
-    return "NUC7i5DNB";
-  } else if (nuc_type == NucType::NUC11TNBv5) {
+  if (nuc_type == NucType::NUC11TNBv5) {
     return "NUC11TNBv5";
   }
 
@@ -35,9 +32,7 @@ std::variant<NucType, std::string> GetNucType() {
   EXPECT_EQ(ZX_OK, response.status, "GetBoardName failed.");
 
   const std::string_view board_name = response.name.get();
-  if (board_name == "NUC7i5DNB") {
-    return NucType::NUC7i5DNB;
-  } else if (board_name == "NUC11TNBv5") {
+  if (board_name == "NUC11TNBv5") {
     return NucType::NUC11TNBv5;
   }
 
