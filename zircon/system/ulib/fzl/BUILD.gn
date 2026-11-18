@@ -7,6 +7,13 @@ import("//build/zircon/zx_library.gni")
 # LINT.IfChange
 zx_library("fzl") {
   sdk = "source"
+
+  # fzl is in the IDK only so in-tree targets built with the Bazel SDK rules
+  # (e.g. drivers) can use it at HEAD.
+  # TODO(https://fxbug.dev/444521390): Stabilize or remove from the IDK.
+  sdk_publishable = "partner"
+  sdk_area = "Driver SDK"
+  stable = false
   sdk_headers = [
     "lib/fzl/fifo.h",
     "lib/fzl/memory-probe.h",
