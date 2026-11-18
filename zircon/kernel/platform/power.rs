@@ -370,13 +370,9 @@ pub fn platform_halt(suggested_action: PlatformHaltAction, reason: ZirconCrashRe
     }
 
     if halt_on_panic {
-        // SAFETY: Safe to call after early boot; dispatches to the registered static watchdog
-        // driver or the no-op default driver.
-        let _ = unsafe { hw_watchdog_set_enabled(false) };
+        let _ = hw_watchdog_set_enabled(false);
     } else {
-        // SAFETY: Safe to call after early boot; dispatches to the registered static watchdog
-        // driver or the no-op default driver.
-        unsafe { hw_watchdog_pet() };
+        hw_watchdog_pet();
     }
 
     // Render and stash our crashlog.  crashlog_to_string will decide what should

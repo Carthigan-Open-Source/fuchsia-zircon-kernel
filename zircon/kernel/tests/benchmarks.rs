@@ -872,21 +872,13 @@ pub(super) unsafe extern "C" fn benchmarks(
     // Disable the hardware watchdog (if present and enabled) because some of these benchmarks will
     // disable interrupts for extended periods of time.
     let mut need_to_reenable = false;
-    // SAFETY: `benchmarks` runs after single-threaded early boot, so `pdev_watchdog`'s
-    // `ACTIVE_DRIVER` slot is no longer mutated and `get_driver()` returns a valid `'static`
-    // `WatchdogOps` reference.
-    unsafe {
-        if hw_watchdog_present() && hw_watchdog_is_enabled() {
-            let _ = hw_watchdog_set_enabled(false);
-            need_to_reenable = true;
-        }
+    if hw_watchdog_present() && hw_watchdog_is_enabled() {
+        let _ = hw_watchdog_set_enabled(false);
+        need_to_reenable = true;
     }
     let _reenable_hw_watchdog = zr::defer(move || {
         if need_to_reenable {
-            // SAFETY: `pdev_watchdog`'s `ACTIVE_DRIVER` slot is written only during single-threaded
-            // early boot and holds a `'static` `WatchdogOps` reference, so it remains immutable and
-            // valid when this deferred guard drops at the end of `benchmarks`.
-            let _ = unsafe { hw_watchdog_set_enabled(true) };
+            let _ = hw_watchdog_set_enabled(true);
         }
     });
 

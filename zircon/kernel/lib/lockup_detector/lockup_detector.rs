@@ -122,13 +122,8 @@ impl FatalConditionReporterRole {
         // Attempt to pet the watchdog one last time, then suppress all future pets.
         // If anything goes wrong from here on out which prevents us from reporting
         // the fatal condition, we want the HW WDT (if present) to reboot us.
-        // SAFETY: The watchdog driver, if any, is registered once during single-threaded early
-        // boot, before the timer callbacks that perform checks can run, so the registered driver
-        // is valid.
-        unsafe {
-            hw_watchdog_pet();
-            hw_watchdog_suppress_petting(true);
-        }
+        hw_watchdog_pet();
+        hw_watchdog_suppress_petting(true);
 
         // Now that the WDT is armed, attempt to assume the role of the fatal
         // condition reporter.  If we fail, then someone else is already in the
@@ -603,9 +598,7 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
     // configured. We don't want the heartbeat checkers to be petting the dog if
     // they don't plan to reboot the system if things start to get really bad.
     if HeartbeatLockupChecker::fatal_threshold() > 0 {
-        // SAFETY: The watchdog driver, if any, is registered once during single-threaded early
-        // boot, before this timer callback can run, so the registered driver is valid.
-        unsafe { hw_watchdog_pet() };
+        hw_watchdog_pet();
     }
 
     // Now, check each of the lockup conditions for each of our peers.
