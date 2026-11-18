@@ -71,9 +71,14 @@ uint32_t ImageFormatBitsPerPixel(const fuchsia_sysmem::wire::PixelFormat& pixel_
 
 // This is the number of stride bytes per pixel of width (RGB pixel width or Y
 // pixel width) of plane 0.  For formats such as NV12 that separate Y and UV
-// data, this is the number of stride bytes of the Y plane (plane 0).  NV12 has
-// the same stride for the UV data.  This function doesn't return stride
-// information for planes beyond plane 0.
+// data, this is the number of stride bytes per pixel of width of the Y plane
+// (plane 0).  NV12 has the same stride for the UV data.  For tiled or
+// block-compressed formats, this is the number of bytes per pixel of width in a
+// linearized plane 0 row (for example, 4 for R8G8B8A8 or 1 for NV12), not the
+// whole row's byte stride (see ImageFormatMinimumRowBytes and
+// ImageFormatRowBytesMinDivisor for whole-row byte stride and tile/block
+// alignment).  This function doesn't return stride information for planes
+// beyond plane 0.
 uint32_t ImageFormatStrideBytesPerWidthPixel(const PixelFormatAndModifier& pixel_format);
 uint32_t ImageFormatStrideBytesPerWidthPixel(const fuchsia_sysmem::wire::PixelFormat& pixel_format);
 
@@ -198,6 +203,16 @@ bool ImageFormatPlaneByteOffset(const fuchsia_sysmem::wire::ImageFormat2& image_
 
 // Gets the byte stride of a single row in `plane`, or invalid / false if the
 // format/modifier is not supported or `plane` is not present.
+//
+// For color planes (plane 0, and YUV planes 1..2), this returns the row byte
+// stride (for tiled or block-compressed formats, the tile/block-aligned
+// linearized row byte width).
+//
+// For auxiliary or header plane 3, this returns the byte stride of one
+// horizontal memory row of the auxiliary plane's own structure (Intel CCS: one
+// internal row of the Y-tiled CCS surface; PVRIC header: one row of 1-byte
+// tile headers; ARM transaction elimination: one 64-byte-aligned row of 8-byte
+// CRC blocks).
 //
 // Requires `image_format.pixel_format` to be set (an unset
 // `pixel_format_modifier` defaults to LINEAR), and `row_bytes_out != nullptr`
