@@ -292,10 +292,3 @@ pub extern "C" fn rust_power_domain_set_lookup_total_normalized_utilization(
 pub extern "C" fn rust_power_domain_set_count(set: &PowerDomainSet) -> usize {
     set.count()
 }
-
-/// FFI entry point for [`PowerDomainSet::dump`].
-#[cfg(not(feature = "userspace"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_power_domain_set_dump(set: &PowerDomainSet) {
-    set.dump();
-}

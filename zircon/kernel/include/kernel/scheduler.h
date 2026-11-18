@@ -22,7 +22,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/syscalls/scheduler.h>
-#include <zircon/syscalls/system.h>
 #include <zircon/types.h>
 
 #include <fbl/intrusive_pointer_traits.h>
@@ -42,7 +41,6 @@
 #include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/optional.h>
-#include <ktl/span.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 
@@ -162,7 +160,6 @@ void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessin
                                                 SchedProcessingRate max_rate, bool has_domain);
 zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
 bool rust_scheduler_request_power_level_for_testing(Scheduler* sched, uint8_t power_level);
-void rust_scheduler_update_processing_limits(const zx_cpu_perf_limit_t* limits, size_t count);
 
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
@@ -198,6 +195,7 @@ bool cpp_scheduler_take_save_state_list(Scheduler* sched,
                                         ffi::Uninitialized<Thread::SaveStateList>* holder);
 Thread* cpp_save_state_list_pop(Thread::SaveStateList* holder);
 void cpp_save_state_list_destroy(Thread::SaveStateList* holder);
+const power_management::PowerState* cpp_scheduler_get_power_state(const Scheduler* scheduler);
 }
 // Implements fair and deadline scheduling algorithms and manages the associated
 // per-CPU state.
@@ -417,13 +415,6 @@ class Scheduler {
       TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(upstream),
              ChainLockable::GetLock(target), preempt_disabled_token);
 
-  // Updates the performance limits of the requested CPUs.
-  //
-  // Requires limits.size() <= num CPUs.
-  static void UpdateProcessingLimits(ktl::span<zx_cpu_perf_limit_t> limits) TA_EXCL(queue_lock_) {
-    rust_scheduler_update_processing_limits(limits.data(), limits.size());
-  }
-
   // Peek at the current active mask for all schedulers.
   //
   // Note that this is just a lockless atomic load.  Baring special
@@ -484,28 +475,10 @@ class Scheduler {
     return rust_scheduler_request_power_level_for_testing(this, power_level);
   }
 
-  // Returns the current power domain set for this scheduler instance.
-  PowerDomainSet GetPowerDomainSetForTesting() TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return power_state_.power_domain_set();
-  }
-
   // Returns the current power domain for this scheduler instance.
   fbl::RefPtr<PowerDomain> GetPowerDomainForTesting() TA_EXCL(queue_lock_) {
     Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
     return power_state_.domain();
-  }
-
-  // Returns the current active power coefficient.
-  ktl::optional<uint64_t> GetActivePowerCoefficientNwForTesting() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_state_.power_level_control.active_power_coefficient_nw;
-  }
-
-  // Returns the max idle power coefficient.
-  ktl::optional<uint64_t> GetMaxIdlePowerCoefficientNwForTesting() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return power_state_.max_idle_power_coefficient_nw();
   }
 
   // Const accessor for static analysis.
@@ -673,6 +646,8 @@ class Scheduler {
   friend bool cpp_scheduler_save_state_list_is_empty(Scheduler* sched);
   friend bool cpp_scheduler_take_save_state_list(Scheduler* sched,
                                                  ffi::Uninitialized<Thread::SaveStateList>* holder);
+  friend const power_management::PowerState* cpp_scheduler_get_power_state(
+      const Scheduler* scheduler);
 
   // Traits type to adapt the WAVLTree to Thread with node state in the
   // scheduler_state member.

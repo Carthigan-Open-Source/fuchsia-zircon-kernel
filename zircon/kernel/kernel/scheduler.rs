@@ -26,7 +26,7 @@ use crate::kconcurrent::{
 };
 use crate::ktrace_rs;
 use crate::platform_rs::timer::InstantMono;
-use crate::power_management::ControlInterface;
+use crate::power_management::{ControlInterface, PowerDomainSet, PowerState};
 use crate::vm::vm_aspace::VmAspace;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
@@ -593,6 +593,13 @@ unsafe extern "C" {
     fn cpp_scheduler_get_queue_lock(
         scheduler: *const Scheduler,
     ) -> *const crate::ksync_kernel::KMonitoredSpinlock<SchedulerQueueLockClass>;
+    /// Returns a valid, aligned pointer to `scheduler`'s initialized `power_state_` member.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `scheduler` is a valid, aligned, non-null pointer to an initialized
+    /// [`Scheduler`] for the duration of the call.
+    fn cpp_scheduler_get_power_state(scheduler: *const Scheduler) -> *const PowerState;
 }
 
 /// Peek at the current active mask state for a given CPU's scheduler.
@@ -2539,6 +2546,19 @@ pub struct SchedMonoTimeAndBootTicks {
 pub struct CpuSearchSetEntry {
     pub cpu: CpuNum,
     pub cluster: usize,
+}
+
+/// Consistent snapshot of a [`Scheduler`]'s power domain and power level state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerPowerStateSnapshot {
+    /// ID of the associated power domain, if any.
+    pub domain_id: Option<u32>,
+    /// Currently active power level index, if any.
+    pub active_power_level: Option<u8>,
+    /// Active power consumption coefficient in nanowatts.
+    pub active_power_coefficient_nw: u64,
+    /// Maximum idle power consumption coefficient in nanowatts.
+    pub max_idle_power_coefficient_nw: u64,
 }
 
 #[repr(C, align(8))]
@@ -5659,6 +5679,56 @@ impl Scheduler {
             unsafe { Self::reschedule_mask(cpu_num_to_mask(self.this_cpu())) };
         }
         need_reschedule
+    }
+
+    /// Returns a shared reference to `self`'s [`PowerState`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `_token` was obtained from locking `self.queue_lock()`, and that no
+    /// mutable access to `self`'s `power_state_` (e.g., via C++ FFI) occurs for the lifetime `'a`.
+    #[inline]
+    unsafe fn power_state<'a>(
+        &'a self,
+        _token: &'a ksync::LockToken<'_, SchedulerQueueLockClass>,
+    ) -> &'a PowerState {
+        // SAFETY: `self` is a valid, aligned `Scheduler`, `cpp_scheduler_get_power_state` returns
+        // a valid, aligned pointer to its initialized `power_state_` member, and the caller
+        // guarantees `_token` comes from `self.queue_lock()` with no mutable access during `'a`.
+        unsafe { &*cpp_scheduler_get_power_state(self) }
+    }
+
+    /// Returns the current active power level, if any.
+    pub fn get_active_power_level(&self) -> Option<u8> {
+        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
+        // `power_state_` occurs while the shared reference is live.
+        unsafe { self.power_state(guard.token()) }.active_power_level()
+    }
+
+    /// Returns the current power domain set for this scheduler instance.
+    pub fn get_power_domain_set_for_testing(&self) -> PowerDomainSet {
+        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
+        // `power_state_` occurs while the shared reference is live.
+        unsafe { self.power_state(guard.token()) }.power_domain_set().clone()
+    }
+
+    /// Returns a consistent snapshot of this scheduler's power domain and power level state.
+    pub fn power_state_snapshot(&self) -> SchedulerPowerStateSnapshot {
+        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
+        // `power_state_` occurs while `power_state` is live.
+        let power_state = unsafe { self.power_state(guard.token()) };
+        // SAFETY: `guard` holds `self.queue_lock_`, which protects `self.state`.
+        let active_power_coefficient_nw =
+            unsafe { (*self.state.get()).power_level_control.active_power_coefficient_nw };
+        SchedulerPowerStateSnapshot {
+            domain_id: power_state.domain().as_ref().map(|d| d.id()),
+            active_power_level: power_state.active_power_level(),
+            active_power_coefficient_nw,
+            max_idle_power_coefficient_nw: power_state.max_idle_power_coefficient_nw(),
+        }
     }
 
     /// Updates the performance scales of the requested CPUs and returns the
@@ -14890,20 +14960,6 @@ pub unsafe extern "C" fn rust_scheduler_request_power_level_for_testing(
 ) -> bool {
     // SAFETY: Forwarded from the caller.
     unsafe { (*sched).request_power_level_for_testing(power_level) }
-}
-
-/// # Safety
-/// `limits` must point to `count` valid `zx_cpu_perf_limit_t` elements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_update_processing_limits(
-    limits: *const zx_types::zx_cpu_perf_limit_t,
-    count: usize,
-) {
-    // SAFETY: When `count > 0`, the caller guarantees `limits` points to `count` valid elements.
-    let slice =
-        if count == 0 { &[] } else { unsafe { core::slice::from_raw_parts(limits, count) } };
-    // SAFETY: Per-CPU schedulers are initialized and `queue_lock_` is not held by the caller.
-    unsafe { Scheduler::update_processing_limits(slice) };
 }
 
 /// Blocks `current_thread` in the scheduler.

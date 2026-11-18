@@ -85,7 +85,6 @@ const std::atomic<int64_t>* cpp_power_domain_total_normalized_utilization_ptr(
     const power_management::PowerDomain* domain);
 
 #ifdef _KERNEL
-void rust_power_domain_set_dump(const power_management::PowerDomainSet* set);
 power_management::PowerDomain* cpp_power_domain_create(
     uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model,
     power_management::PowerLevelController* controller);
@@ -296,10 +295,6 @@ class PowerDomainSet {
   Utilization LookupTotalNormalizedUtilization(uint32_t cpu_num) const {
     return rust_power_domain_set_lookup_total_normalized_utilization(this, cpu_num);
   }
-
-#ifdef _KERNEL
-  void Dump() const { rust_power_domain_set_dump(this); }
-#endif
 
   // Returns the count of non-empty array elements.
   size_t count() const { return rust_power_domain_set_count(this); }
