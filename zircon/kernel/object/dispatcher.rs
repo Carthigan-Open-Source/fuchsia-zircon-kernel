@@ -230,13 +230,14 @@ macro_rules! impl_dispatcher_facade_with_state {
             ///
             /// # Safety
             ///
-            /// The caller must ensure `state` is a valid reference to an initialized `$state`, and
-            /// must not use the state (or the enclosing dispatcher) after this function returns.
+            /// `state` must be a valid, aligned, non-null pointer with exclusive access to an
+            /// initialized and pinned `$state`. Neither `state` nor the enclosing dispatcher's
+            /// Rust state may be accessed again after this call.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<rust_ $type:snake _state_destroy>](
-                state: &mut $state,
+                state: *mut $state,
             ) {
-                // SAFETY: The caller is destroying the dispatcher and will not use it again.
+                // SAFETY: Guaranteed by the caller; drops the pinned `$state` in place.
                 unsafe {
                     core::ptr::drop_in_place(state);
                 }

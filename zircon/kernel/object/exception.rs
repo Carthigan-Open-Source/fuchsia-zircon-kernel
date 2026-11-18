@@ -176,7 +176,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     };
                     (*result, sent) =
                         self.thread.handle_exception(job.exceptionate(), &self.exception);
-                    self.next_job = job.parent();
+                    self.next_job = job.parent().cloned();
                 }
             }
 

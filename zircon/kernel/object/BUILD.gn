@@ -184,7 +184,6 @@ kernel_rust_mod("object-rs") {
     "resource_dispatcher.rs",
     "resource_dispatcher_ffi.rs",
     "root_job_observer.rs",
-    "root_job_observer_ffi.rs",
     "sampler_dispatcher.rs",
     "sampler_dispatcher_ffi.rs",
     "signal_observer.rs",

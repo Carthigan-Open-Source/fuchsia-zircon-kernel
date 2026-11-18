@@ -93,7 +93,6 @@ mod resource;
 mod resource_dispatcher;
 mod resource_dispatcher_ffi;
 mod root_job_observer;
-mod root_job_observer_ffi;
 mod sampler_dispatcher;
 #[allow(improper_ctypes)]
 mod sampler_dispatcher_ffi;
@@ -160,7 +159,7 @@ pub use interrupt_event_dispatcher::InterruptEventDispatcher;
 pub use io_buffer_dispatcher::IoBufferDispatcher;
 pub use io_buffer_shared_region_dispatcher::IoBufferSharedRegionDispatcher;
 pub use iommu_dispatcher::IommuDispatcher;
-pub use job_dispatcher::*;
+pub use job_dispatcher::{JobDispatcher, JobEnumerator, ZX_JOB_NO_CHILDREN};
 pub use job_policy::{JobPolicy, JobPolicyCollection, Policy};
 pub use log_dispatcher::LogDispatcher;
 pub use memory_watchdog::*;
@@ -173,7 +172,7 @@ pub use pinned_memory_token_dispatcher::{
     PinnedMemoryTokenDispatcher, QueryAddressResult, dev_vaddr_t,
 };
 pub use port_dispatcher::{PortAllocator, PortDispatcher, PortPacket, RawPortPacket};
-pub use process_dispatcher::{CurrentProcessDispatcher, ProcessDispatcher};
+pub use process_dispatcher::{CurrentProcessDispatcher, ProcessDispatcher, ProcessState};
 pub use profile_dispatcher::ProfileDispatcher;
 pub use resource::{
     validate_ranged_resource, validate_ranged_resource_dispatcher, validate_resource_ioport,

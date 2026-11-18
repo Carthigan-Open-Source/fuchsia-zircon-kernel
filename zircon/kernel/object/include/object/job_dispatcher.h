@@ -7,15 +7,21 @@
 #ifndef ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_JOB_DISPATCHER_H_
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_JOB_DISPATCHER_H_
 
+#include <lib/fit/function.h>
+#include <lib/object-constants.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <zircon/assert.h>
+#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <fbl/array.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/name.h>
 #include <fbl/ref_counted.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
-#include <kernel/lockdep.h>
+#include <kernel/mutex.h>
 #include <ktl/array.h>
 #include <object/dispatcher.h>
 #include <object/exceptionate.h>
@@ -48,67 +54,92 @@ class JobEnumerator {
   virtual ~JobEnumerator() = default;
 };
 
-namespace internal {
-struct JobDispatcherRawListTag {};  // Tag for a JobDispatcher's parent's raw job list.
-struct JobDispatcherListTag {};     // Tag for a JobDispatcher's parent's job list.
-}  // namespace internal
+// These are declared ahead of the class because JobDispatcher befriends cpp_job_dispatcher_alloc
+// and the transitional field shims, and a friend declaration requires the declaration it names to
+// already be visible.
+extern "C" {
+// Allocates and constructs a JobDispatcher, returning it with an acquired reference (or null on
+// allocation failure). The Rust JobDispatcher::create() and JobDispatcher::create_root_job() call
+// this and then register the job with its parent. |parent| carries an acquired reference (or is
+// null for the root job) and |policy| is copied.
+JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent, const JobPolicy* policy);
+void cpp_job_dispatcher_shutdown_exceptionates_locked(JobDispatcher* job);
+void cpp_job_dispatcher_accumulate_exited_process_stats_locked(JobDispatcher* job,
+                                                               const TaskRuntimeStats* stats);
 
-// This class implements the Job object kernel interface. Each Job has a parent
-// Job and zero or more child Jobs and zero or more Child processes. This
-// creates a DAG (tree) that connects every living task in the system.
-// This is critically important because of the bottoms up refcount nature of
-// the system in which the scheduler keeps alive the thread and the thread keeps
-// alive the process, so without the Job it would not be possible to enumerate
-// or control the tasks in the system for which there are no outstanding handles.
-//
-// The second important job of the Job is to apply policies that cannot otherwise
-// be easily enforced by capabilities, for example kernel object creation.
-//
-// The third one is to support exception propagation from the leaf tasks to
-// the root tasks.
-//
-// Obviously there is a special case for the 'root' Job which its parent is null
-// and in the current implementation will call platform_halt() when its process
-// and job count reaches zero. The root job is not exposed to user mode, instead
-// the single child Job of the root job is given to the userboot process.
-class JobDispatcher final
-    : public SoloDispatcher<JobDispatcher, ZX_DEFAULT_JOB_RIGHTS, 0u, lockdep::LockFlagsNestable>,
-      public fbl::ContainableBaseClasses<
-          fbl::TaggedDoublyLinkedListable<JobDispatcher*, internal::JobDispatcherRawListTag>,
-          fbl::TaggedSinglyLinkedListable<fbl::RefPtr<JobDispatcher>,
-                                          internal::JobDispatcherListTag>> {
+// TODO(adanis): Remove once remaining C++ callers of GetRootJobDispatcher() are ported to Rust.
+JobDispatcher* rust_get_root_job_dispatcher();
+
+// Rust FFI prototypes:
+void rust_job_dispatcher_state_init(void* state, JobDispatcher* parent);
+void rust_job_dispatcher_state_destroy(void* state);
+Lock<CriticalMutex>* rust_job_dispatcher_state_get_lock(const void* state);
+void rust_job_dispatcher_leave_job_tree(JobDispatcher* job);
+zx_koid_t rust_job_dispatcher_get_related_koid(const JobDispatcher* job);
+JobDispatcher* rust_job_dispatcher_parent(const JobDispatcher* job);
+void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatcher* process);
+bool rust_job_dispatcher_kill(JobDispatcher* job, int64_t return_code);
+
+// TODO(https://fxbug.dev/542282806): Remove these transitional prototypes once remaining C++
+// methods move to Rust.
+void rust_job_dispatcher_assert_canary(const JobDispatcher* job);
+uint32_t rust_job_dispatcher_max_height(const JobDispatcher* job);
+uint32_t rust_job_dispatcher_lock_order(const JobDispatcher* job);
+bool rust_job_dispatcher_can_set_policy_locked(const JobDispatcher* job);
+int64_t rust_job_dispatcher_return_code_locked(const JobDispatcher* job);
+bool rust_job_dispatcher_is_exited_locked(const JobDispatcher* job);
+size_t rust_job_dispatcher_job_count_locked(const JobDispatcher* job);
+size_t rust_job_dispatcher_process_count_locked(const JobDispatcher* job);
+zx_status_t rust_job_dispatcher_take_each_child_job_locked(
+    JobDispatcher* job, void* ctx, zx_status_t (*func)(void* ctx, JobDispatcher* child));
+zx_status_t rust_job_dispatcher_take_each_child_process_locked(
+    JobDispatcher* job, void* ctx, zx_status_t (*func)(void* ctx, ProcessDispatcher* child));
+void rust_job_dispatcher_for_each_raw_job_locked(JobDispatcher* job, void* ctx,
+                                                 void (*func)(void* ctx, JobDispatcher* child));
+void rust_job_dispatcher_for_each_raw_process_locked(const JobDispatcher* job, void* ctx,
+                                                     void (*func)(void* ctx,
+                                                                  const ProcessDispatcher* child));
+}  // extern "C"
+
+// C++ shell of the job dispatcher. Lifecycle state and operations live in the Rust JobDispatcher
+// (object/job_dispatcher.rs); the remaining fields below migrate into it as their methods move to
+// Rust.
+class JobDispatcher final : public Dispatcher {
  public:
-  using RawListTag = internal::JobDispatcherRawListTag;
-  using ListTag = internal::JobDispatcherListTag;
-
-  static fbl::RefPtr<JobDispatcher> CreateRootJob();
-  static zx_status_t Create(uint32_t flags, const fbl::RefPtr<JobDispatcher>& parent,
-                            KernelHandle<JobDispatcher>* handle, zx_rights_t* rights);
-
   ~JobDispatcher() final;
 
   // Dispatcher implementation.
   zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_JOB; }
-  zx_koid_t get_related_koid() const final;
-  fbl::RefPtr<JobDispatcher> parent() const { return fbl::RefPtr<JobDispatcher>(parent_); }
+  zx_koid_t get_related_koid() const final { return rust_job_dispatcher_get_related_koid(this); }
+  fbl::RefPtr<JobDispatcher> parent() const;
+
+  bool is_waitable() const final {
+    return (ZX_DEFAULT_JOB_RIGHTS & ZX_RIGHT_WAIT) != 0;  // NOLINT(bugprone-signed-bitwise)
+  }
+
+  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
+    return UserSignalSelfSolo(this, clear_mask, set_mask, 0);
+  }
+
+  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
 
   // Job methods.
   [[nodiscard]] zx_status_t get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const final;
   [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final;
-  uint32_t max_height() const { return max_height_; }
+  uint32_t max_height() const { return rust_job_dispatcher_max_height(this); }
 
-  bool AddChildProcess(const fbl::RefPtr<ProcessDispatcher>& process);
-  void RemoveChildProcess(ProcessDispatcher* process);
+  void RemoveChildProcess(ProcessDispatcher* process) {
+    DEBUG_ASSERT(process);
+    rust_job_dispatcher_remove_child_process(this, process);
+  }
 
   // Terminate the child processes and jobs. Returns |false| if the job is already
   // in the process of killing, or the children are already terminated. Regardless
   // of return value, the Job now will not accept new children and eventually
   // transitions to |DEAD|.  |return_code| can be obtained via ZX_INFO_JOB.
-  bool Kill(int64_t return_code);
-
-  // Called instead of Kill(ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL)
-  // for the case of critical-to-job process death.
-  void CriticalProcessKill(fbl::RefPtr<ProcessDispatcher> dead_process);
+  bool Kill(int64_t return_code) { return rust_job_dispatcher_kill(this, return_code); }
 
   // Set basic policy. |mode| is is either ZX_JOB_POL_RELATIVE or ZX_JOB_POL_ABSOLUTE and
   // in_policy is an array of |count| elements.
@@ -159,7 +190,7 @@ class JobDispatcher final
   // It's safe to return a raw pointer because the exceptionate is only used by the threads under
   // the current job.
   Exceptionate* exceptionate() {
-    canary_.Assert();
+    AssertCanary();
     return &exceptionate_;
   }
 
@@ -184,7 +215,12 @@ class JobDispatcher final
   TaskRuntimeStats GetTaskRuntimeStats() const;
   zx_info_task_runtime_t GetRuntimeStats() const { return GetTaskRuntimeStats(); }
 
-  uint32_t LockOrder() const;
+  uint32_t LockOrder() const { return rust_job_dispatcher_lock_order(this); }
+
+ protected:
+  // Exposes the job dispatcher lock, which is supplied by the Rust JobDispatcherState's KMutex, to
+  // the generic Dispatcher machinery.
+  Lock<CriticalMutex>* get_lock() const final;
 
  private:
   // JobDispatcher::DebugExceptionate is a specialization for Exceptionate because we allow
@@ -197,61 +233,64 @@ class JobDispatcher final
     using Exceptionate::Exceptionate;
   };
 
-  enum class State { READY, KILLING, DEAD };
-
   template <typename T>
   using LiveRefsArray = fbl::Array<fbl::RefPtr<T>>;
 
-  JobDispatcher(uint32_t flags, fbl::RefPtr<JobDispatcher> parent, JobPolicy policy);
+  // The constructor and transitional field helpers stay private. They are only reachable through
+  // these shims, and friendship does not follow the caller across the FFI boundary, so the shims
+  // themselves are the friends rather than the Rust code that calls them.
+  friend JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent, const JobPolicy* policy);
+  friend void cpp_job_dispatcher_shutdown_exceptionates_locked(JobDispatcher* job);
+  friend void cpp_job_dispatcher_accumulate_exited_process_stats_locked(
+      JobDispatcher* job, const TaskRuntimeStats* stats);
 
-  bool AddChildJob(const fbl::RefPtr<JobDispatcher>& job);
+  // Redeclared in class scope so TA_REQ can name the protected get_lock() method.
+  friend bool rust_job_dispatcher_can_set_policy_locked(const JobDispatcher* job)
+      TA_REQ(job->get_lock());
+  friend int64_t rust_job_dispatcher_return_code_locked(const JobDispatcher* job)
+      TA_REQ(job->get_lock());
+  friend bool rust_job_dispatcher_is_exited_locked(const JobDispatcher* job)
+      TA_REQ(job->get_lock());
+  friend size_t rust_job_dispatcher_job_count_locked(const JobDispatcher* job)
+      TA_REQ(job->get_lock());
+  friend size_t rust_job_dispatcher_process_count_locked(const JobDispatcher* job)
+      TA_REQ(job->get_lock());
+  friend zx_status_t rust_job_dispatcher_take_each_child_job_locked(
+      JobDispatcher* job, void* ctx, zx_status_t (*func)(void* ctx, JobDispatcher* child))
+      TA_REQ(job->get_lock());
+  friend zx_status_t rust_job_dispatcher_take_each_child_process_locked(
+      JobDispatcher* job, void* ctx, zx_status_t (*func)(void* ctx, ProcessDispatcher* child))
+      TA_REQ(job->get_lock());
+  friend void rust_job_dispatcher_for_each_raw_job_locked(JobDispatcher* job, void* ctx,
+                                                          void (*func)(void* ctx,
+                                                                       JobDispatcher* child))
+      TA_REQ(job->get_lock());
+  friend void rust_job_dispatcher_for_each_raw_process_locked(
+      const JobDispatcher* job, void* ctx, void (*func)(void* ctx, const ProcessDispatcher* child))
+      TA_REQ(job->get_lock());
 
-  // Removes the given child job from |this|. Returns |IsReadyForDeadTransitionLocked| and the
-  // caller is responsible for calling |FinishDeadTransitionUnlocked| if true.
-  __attribute__((warn_unused_result)) bool RemoveChildJob(JobDispatcher* job);
+  JobDispatcher(fbl::RefPtr<JobDispatcher> parent, const JobPolicy& policy);
 
-  State GetState() const;
+  JobDispatcher(const JobDispatcher&) = delete;
+  JobDispatcher& operator=(const JobDispatcher&) = delete;
 
-  // Remove this job from its parent's job list and the global job tree,
-  // either when the job was killed or its last reference was dropped.
-  // It's safe to call this multiple times.
-  //
-  // Returns true if we both had parent, and our removal caused that parent to return true for
-  // |IsReadyForDeadTransitionLocked|, at which point the caller is responsible for calling
-  // |FinishDeadTransitionUnlocked| on |parent_|. Returns false otherwise.
-  //
-  // We cannot be holding our lock when we call this because it requires
-  // locking our parent, and we only nest locks down the tree.
-  __attribute__((warn_unused_result)) bool RemoveFromJobTreesUnlocked() TA_EXCL(get_lock());
+  void AssertCanary() const { rust_job_dispatcher_assert_canary(this); }
 
-  // Helpers to transition into the DEAD state.
-  //
-  // The check for whether we should transition needs to be done under the
-  // lock, but actually moving into the dead state has to be done after
-  // releasing the lock.
-  //
-  // FinishDeadTransitionUnlocked() is thread-safe and idempotent so it's OK
-  // if multiple concurrent threads end up calling it.
-  bool IsReadyForDeadTransitionLocked() TA_REQ(get_lock());
-  void FinishDeadTransitionUnlocked() TA_EXCL(get_lock());
+  void ShutdownExceptionatesLocked() TA_REQ(get_lock());
+  void AccumulateExitedProcessStatsLocked(const TaskRuntimeStats& stats) TA_REQ(get_lock());
 
-  // Set or clear the JobDispatcher's signals to reflect its current state.
-  void UpdateSignalsLocked() TA_REQ(get_lock());
-
-  // L is the type of the child list, and T is the type of the dispatcher object in the list.
-  template <typename T, typename L, typename Fn>
-  __attribute__((warn_unused_result)) LiveRefsArray<T> ForEachChildInLocked(L& children,
-                                                                            zx_status_t* status,
+  template <typename T, typename Fn>
+  __attribute__((warn_unused_result)) LiveRefsArray<T> ForEachChildInLocked(zx_status_t* result,
                                                                             Fn func)
       TA_REQ(get_lock());
 
   template <typename T, typename Fn>
-  zx_status_t TakeEachChildLocked(T& children, Fn func) TA_REQ(get_lock());
+  zx_status_t TakeEachChildLocked(Fn func) TA_REQ(get_lock());
 
   template <typename T>
   uint64_t ChildCountLocked() const TA_REQ(get_lock());
 
-  bool CanSetPolicy() TA_REQ(get_lock());
+  bool CanSetPolicy() const TA_REQ(get_lock());
 
   using OOMBitJobArray = ktl::array<fbl::RefPtr<JobDispatcher>, 8>;
 
@@ -262,37 +301,18 @@ class JobDispatcher final
   // return. |count| will not exceed the fixed capacity of OOMBitJobArray.
   void CollectJobsWithOOMBit(OOMBitJobArray* into, int* count);
 
-  const fbl::RefPtr<JobDispatcher> parent_;
-  const uint32_t max_height_;
+  // Placed first after Dispatcher so kJobDispatcherStateOffset is invariant to lockdep. Currently
+  // holds the canary, parent reference, max height, lifecycle state, return code, child job and
+  // process lists, intrusive list nodes, and dispatcher lock.
+  OpaqueStorage<kJobDispatcherStateSize, kJobDispatcherStateAlign> opaque_storage_;
 
   // The user-friendly job name. For debug purposes only. That
   // is, there is no mechanism to mint a handle to a job via this name.
   fbl::Name<ZX_MAX_NAME_LEN> name_;
 
   // The common |get_lock()| protects all members below.
-  State state_ TA_GUARDED(get_lock());
-  int64_t return_code_ TA_GUARDED(get_lock());
   // TODO(cpu): The OOM kill system is incomplete, see https://fxbug.dev/42107677 for details.
   bool kill_on_oom_ TA_GUARDED(get_lock());
-
-  template <typename Ptr, typename Tag>
-  using SizedDoublyLinkedList = fbl::DoublyLinkedList<Ptr, Tag, fbl::SizeOrder::Constant,
-                                                      fbl::DefaultDoublyLinkedListTraits<Ptr, Tag>>;
-
-  using RawJobList = SizedDoublyLinkedList<JobDispatcher*, RawListTag>;
-  using JobList = fbl::TaggedSinglyLinkedList<fbl::RefPtr<JobDispatcher>, ListTag>;
-
-  using RawProcessList =
-      SizedDoublyLinkedList<ProcessDispatcher*, ProcessDispatcher::RawJobListTag>;
-  using ProcessList =
-      fbl::TaggedSinglyLinkedList<fbl::RefPtr<ProcessDispatcher>, ProcessDispatcher::JobListTag>;
-
-  // Access to the pointers in these lists, especially any promotions to
-  // RefPtr, must be handled very carefully, because the children can die
-  // even when |lock_| is held. See ForEachChildInLocked() for more details
-  // and for a safe way to enumerate them.
-  RawJobList jobs_ TA_GUARDED(get_lock());
-  RawProcessList procs_ TA_GUARDED(get_lock());
 
   JobPolicy policy_ TA_GUARDED(get_lock());
 
@@ -304,12 +324,6 @@ class JobDispatcher final
 };
 
 extern "C" {
-// TODO(adanis): Remove once remaining C++ callers of GetRootJobDispatcher() are ported to Rust.
-JobDispatcher* rust_get_root_job_dispatcher();
-
-zx_status_t cpp_job_dispatcher_create(uint32_t flags, JobDispatcher* parent,
-                                      ffi::Uninitialized<KernelHandle<JobDispatcher>>* handle,
-                                      ffi::Uninitialized<zx_rights_t>* rights);
 zx_status_t cpp_job_dispatcher_set_basic_policy_v1(JobDispatcher* job, uint32_t mode,
                                                    const zx_policy_basic_v1_t* policy,
                                                    size_t count);
@@ -318,8 +332,6 @@ zx_status_t cpp_job_dispatcher_set_basic_policy_v2(JobDispatcher* job, uint32_t 
                                                    size_t count);
 zx_status_t cpp_job_dispatcher_set_timer_slack_policy(JobDispatcher* job,
                                                       const zx_policy_timer_slack_t* policy);
-JobDispatcher* cpp_job_dispatcher_create_root_job();
-bool cpp_job_dispatcher_kill(JobDispatcher* job, int64_t return_code);
 void cpp_job_dispatcher_set_kill_on_oom(JobDispatcher* job, bool value);
 bool cpp_job_dispatcher_kill_job_with_kill_on_oom(JobDispatcher* job);
 void cpp_job_dispatcher_get_info(const JobDispatcher* job, zx_info_job_t* info_out);
@@ -334,7 +346,6 @@ zx_status_t cpp_job_dispatcher_create_debug_exceptionate(JobDispatcher* job,
                                                          zx_rights_t process_rights);
 JobDispatcher* cpp_job_dispatcher_lookup_job_by_id(JobDispatcher* job, zx_koid_t koid);
 ProcessDispatcher* cpp_job_dispatcher_lookup_process_by_id(JobDispatcher* job, zx_koid_t koid);
-JobDispatcher* cpp_job_dispatcher_parent(const JobDispatcher* job);
 void cpp_job_dispatcher_get_policy(const JobDispatcher* job,
                                    ffi::Uninitialized<JobPolicy>* out_policy);
 
@@ -346,9 +357,6 @@ bool cpp_job_dispatcher_enumerate_children_recursive(JobDispatcher* job, void* c
 bool cpp_job_dispatcher_enumerate_direct_children(JobDispatcher* job, void* ctx,
                                                   cpp_job_enumerator_on_job_fn on_job,
                                                   cpp_job_enumerator_on_process_fn on_process);
-bool cpp_job_dispatcher_add_child_process(JobDispatcher* job, ProcessDispatcher* process);
-void cpp_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatcher* process);
-void cpp_job_dispatcher_critical_process_kill(JobDispatcher* job, ProcessDispatcher* dead_process);
 }
 
 // Returns the job that is the ancestor of all other tasks.

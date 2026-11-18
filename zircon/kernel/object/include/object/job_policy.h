@@ -22,7 +22,6 @@ struct JobPolicyCollection {
 
 class JobPolicy;
 extern "C" {
-void rust_job_policy_create_root_policy(JobPolicy* out);
 zx_status_t rust_job_policy_add_basic_policy(JobPolicy* policy, uint32_t mode,
                                              const zx_policy_basic_v2_t* policy_input,
                                              size_t policy_count);
@@ -52,11 +51,6 @@ class JobPolicy {
   JobPolicy() = delete;
   JobPolicy(const JobPolicy& parent) = default;
   JobPolicy& operator=(const JobPolicy& other) = default;
-  static JobPolicy CreateRootPolicy() {
-    JobPolicy policy((UninitializedTag()));
-    rust_job_policy_create_root_policy(&policy);
-    return policy;
-  }
 
   // Merge array |policy| of length |count| into this object.
   //
@@ -102,9 +96,6 @@ class JobPolicy {
   }
 
  private:
-  struct UninitializedTag {};
-  explicit JobPolicy(UninitializedTag) : slack_(TimerSlack::none()) {}
-
   // Remember, JobPolicy is a value type so think carefully before increasing its size.
   //
   // Const instances of JobPolicy must be immutable to ensure thread-safety.

@@ -10,17 +10,6 @@ use zx_types::{ZX_OK, zx_policy_basic_v2_t, zx_status_t};
 
 /// # Safety
 ///
-/// `out` must point to valid storage for a [`JobPolicy`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_job_policy_create_root_policy(out: *mut JobPolicy) {
-    // SAFETY: The caller guarantees `out` points to valid storage for `JobPolicy`.
-    unsafe {
-        core::ptr::write(out, JobPolicy::create_root_policy());
-    }
-}
-
-/// # Safety
-///
 /// If `policy_count > 0`, `policy_input` must point to an array of `policy_count` initialized
 /// `zx_policy_basic_v2_t` elements.
 #[unsafe(no_mangle)]

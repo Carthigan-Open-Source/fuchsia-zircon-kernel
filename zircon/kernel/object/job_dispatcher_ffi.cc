@@ -4,26 +4,47 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
+#include <ktl/utility.h>
 #include <object/handle.h>
 #include <object/job_dispatcher.h>
+#include <object/job_policy.h>
 #include <object/process_dispatcher.h>
 
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_job_dispatcher_create(
-    uint32_t flags, JobDispatcher* parent, ffi::Uninitialized<KernelHandle<JobDispatcher>>* handle,
-    ffi::Uninitialized<zx_rights_t>* rights) {
-  KernelHandle<JobDispatcher> new_handle;
-  zx_rights_t new_rights;
-  zx_status_t status =
-      JobDispatcher::Create(flags, fbl::ImportFromRawPtr(parent), &new_handle, &new_rights);
-  if (status == ZX_OK) {
-    handle->Initialize(ktl::move(new_handle));
-    rights->Initialize(new_rights);
+FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent,
+                                                          const JobPolicy* policy) {
+  fbl::RefPtr<JobDispatcher> parent_ref = fbl::ImportFromRawPtr(parent);
+  fbl::AllocChecker ac;
+  auto job = fbl::AdoptRef(new (&ac) JobDispatcher(ktl::move(parent_ref), *policy));
+  if (!ac.check()) {
+    return nullptr;
   }
-  return status;
+  return fbl::ExportToRawPtr(&job);
+}
+
+// TODO(https://fxbug.dev/542282806): Remove once `exceptionate_` and `debug_exceptionates_`
+// move to Rust.
+// TA_NO_THREAD_SAFETY_ANALYSIS: `ShutdownExceptionatesLocked()` requires `get_lock()`, which is
+// the Rust-side `JobDispatcherState::lock` held by
+// `JobDispatcher::finish_dead_transition_unlocked`.
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_job_dispatcher_shutdown_exceptionates_locked(JobDispatcher* job)
+    TA_NO_THREAD_SAFETY_ANALYSIS {
+  job->ShutdownExceptionatesLocked();
+}
+
+// TODO(https://fxbug.dev/542282806): Remove once `exited_process_runtime_stats_` moves to Rust.
+// TA_NO_THREAD_SAFETY_ANALYSIS: `AccumulateExitedProcessStatsLocked()` requires `get_lock()`,
+// which is the Rust-side `JobDispatcherState::lock` held by `JobDispatcher::remove_child_process`.
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_job_dispatcher_accumulate_exited_process_stats_locked(
+    JobDispatcher* job, const TaskRuntimeStats* stats) TA_NO_THREAD_SAFETY_ANALYSIS {
+  job->AccumulateExitedProcessStatsLocked(*stats);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -42,17 +63,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_job_dispatcher_set_basic_policy_v2(
 FFI_ALWAYS_INLINE zx_status_t cpp_job_dispatcher_set_timer_slack_policy(
     JobDispatcher* job, const zx_policy_timer_slack_t* policy) {
   return job->SetTimerSlackPolicy(*policy);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_create_root_job() {
-  auto root = JobDispatcher::CreateRootJob();
-  return fbl::ExportToRawPtr(&root);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_job_dispatcher_kill(JobDispatcher* job, int64_t return_code) {
-  return job->Kill(return_code);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -177,33 +187,9 @@ FFI_ALWAYS_INLINE ProcessDispatcher* cpp_job_dispatcher_lookup_process_by_id(Job
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_parent(const JobDispatcher* job) {
-  fbl::RefPtr<JobDispatcher> parent = job->parent();
-  return fbl::ExportToRawPtr(&parent);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_job_dispatcher_get_policy(const JobDispatcher* job,
                                                      ffi::Uninitialized<JobPolicy>* out_policy) {
   out_policy->Initialize(job->GetPolicy());
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_job_dispatcher_add_child_process(JobDispatcher* job,
-                                                            ProcessDispatcher* process) {
-  return job->AddChildProcess(fbl::RefPtr<ProcessDispatcher>(process));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_job_dispatcher_remove_child_process(JobDispatcher* job,
-                                                               ProcessDispatcher* process) {
-  job->RemoveChildProcess(process);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_job_dispatcher_critical_process_kill(JobDispatcher* job,
-                                                                ProcessDispatcher* dead_process) {
-  job->CriticalProcessKill(fbl::ImportFromRawPtr(dead_process));
 }
 
 namespace {

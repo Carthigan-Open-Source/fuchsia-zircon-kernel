@@ -11,8 +11,6 @@
 #include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
-#include <fbl/intrusive_double_list.h>
-#include <fbl/intrusive_single_list.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
@@ -69,27 +67,11 @@ ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDisp
 ProcessDispatcher* rust_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
 }  // extern "C"
 
-namespace internal {
-// Tag for a ProcessDispatcher's parent JobDispatcher's raw job list.
-struct ProcessDispatcherRawJobListTag {};
-// Tag for a ProcessDispatcher's parent JobDispatcher's job list.
-struct ProcessDispatcherJobListTag {};
-}  // namespace internal
-
 // C++ shell of the process dispatcher. The process state and the methods operating on it live in
 // the Rust ProcessDispatcher (object/process_dispatcher.rs); the methods below forward to it for
 // the C++ callers that remain.
-class ProcessDispatcher final
-    : public Dispatcher,
-      public fbl::ContainableBaseClasses<
-          fbl::TaggedDoublyLinkedListable<ProcessDispatcher*,
-                                          internal::ProcessDispatcherRawJobListTag>,
-          fbl::TaggedSinglyLinkedListable<fbl::RefPtr<ProcessDispatcher>,
-                                          internal::ProcessDispatcherJobListTag>> {
+class ProcessDispatcher final : public Dispatcher {
  public:
-  using RawJobListTag = internal::ProcessDispatcherRawJobListTag;
-  using JobListTag = internal::ProcessDispatcherJobListTag;
-
   static zx_status_t Create(fbl::RefPtr<JobDispatcher> job, ktl::string_view name, uint32_t flags,
                             KernelHandle<ProcessDispatcher>* handle, zx_rights_t* rights,
                             KernelHandle<VmAddressRegionDispatcher>* root_vmar_handle,
@@ -120,8 +102,8 @@ class ProcessDispatcher final
 
   ~ProcessDispatcher() final;
 
-  // state of the process
   // LINT.IfChange(ProcessState)
+  // State of the process (exposed in Rust as object::ProcessState).
   enum class State : uint32_t {  // NOLINT(performance-enum-size)
     INITIAL = 0,                 // initial state, no thread present in process
     RUNNING = 1,                 // first thread has started and is running
@@ -200,8 +182,8 @@ class ProcessDispatcher final
 
   // Stores the Rust ProcessDispatcherState instance, which holds every process field: the
   // shareable state and job references, policy, thread list, address spaces, state machine,
-  // vDSO code address cache, exceptionates, debug properties, runtime stats, name, and the
-  // dispatcher lock.
+  // vDSO code address cache, exceptionates, debug properties, runtime stats, name, intrusive
+  // job-list nodes, and the dispatcher lock.
   OpaqueStorage<kProcessDispatcherStateSize, kProcessDispatcherStateAlign> opaque_storage_;
 };
 

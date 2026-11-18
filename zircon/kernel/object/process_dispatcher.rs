@@ -44,7 +44,10 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltrace_entry_obj, ltracef, ltracef_level};
-use fbl::{Array, Canary, DoublyLinkedList, RefPtr};
+use fbl::{
+    Array, Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, RefPtr,
+    SinglyLinkedListNode,
+};
 use ksync::{KMutex, KOnceCell, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -102,11 +105,15 @@ const POLICY_ID_TO_POLICY_EXCEPTION: [u32; ZX_POL_MAX as usize] = [
 define_kcounter!(DISPATCHER_PROCESS_CREATE_COUNT, "dispatcher.process.create", Sum);
 define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy", Sum);
 
+// `ProcessDispatcher` reference counts live in the C++ `Dispatcher` base, which derives from
+// `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
+impl HasRefCountUpgradeable for ProcessDispatcher {}
+
 // LINT.IfChange(ProcessState)
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProcessState {
+pub enum ProcessState {
     /// Initial state, no thread present in process.
     Initial = 0,
     /// First thread has started and is running.
@@ -407,6 +414,19 @@ pub struct ProcessDispatcherState {
     #[pin]
     name: Name<{ ZX_MAX_NAME_LEN }>,
 
+    /// Node through which the parent job links this process into its raw `procs` list; exclusively
+    /// accessed under the parent job's `lock`.
+    // Safety invariant: Link pointers are only read or written under `job.state().lock` (plus Drop
+    // after unlinking).
+    #[pin]
+    raw_job_list_node: DoublyLinkedListNode<ProcessDispatcher>,
+    /// Node through which [`JobDispatcher::kill`] links this process into its transient
+    /// `ProcessList`; exclusively accessed by the single `kill` call that transitions the parent
+    /// job out of `State::Ready` under the parent job's `lock`.
+    // Safety invariant: Link pointer is only read or written by the unique `JobDispatcher::kill`
+    // caller that transitions `job` out of `State::Ready` (plus Drop when unlinked).
+    job_list_node: SinglyLinkedListNode<ProcessDispatcher>,
+
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
 }
@@ -452,6 +472,8 @@ impl ProcessDispatcherState {
             start_time: 0.into(),
             accumulated_stats: TaskRuntimeStats::default().into(),
             name <- Name::init(),
+            raw_job_list_node: DoublyLinkedListNode::new(),
+            job_list_node: SinglyLinkedListNode::new(),
             lock <- KMutex::init(),
             _: {
                 Name::set(&name, proc_name);
@@ -562,7 +584,9 @@ impl ProcessDispatcher {
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
-        if !job.add_child_process(new_handle.dispatcher()) {
+        // SAFETY: `new_handle` was just allocated with `job.clone()` as its parent job and has
+        // never been linked into any `procs` list.
+        if !unsafe { job.add_child_process(new_handle.dispatcher()) } {
             return Err(Status::BAD_STATE);
         }
 
@@ -630,7 +654,9 @@ impl ProcessDispatcher {
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
-        if !shared_proc.job().add_child_process(new_process.dispatcher()) {
+        // SAFETY: `new_process` was just allocated with `shared_proc.job().clone()` as its parent
+        // job and has never been linked into any `procs` list.
+        if !unsafe { shared_proc.job().add_child_process(new_process.dispatcher()) } {
             return Err(Status::BAD_STATE);
         }
 
@@ -759,6 +785,24 @@ impl ProcessDispatcher {
         );
         self.state().name.set(name);
         Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// Any reads or writes through the returned node (including `in_container`) must be
+    /// synchronized by holding `self.job().state().lock`.
+    #[inline]
+    pub(super) unsafe fn raw_job_list_node(&self) -> &DoublyLinkedListNode<ProcessDispatcher> {
+        &self.state().raw_job_list_node
+    }
+
+    /// # Safety
+    ///
+    /// Any reads or writes through the returned node must be performed exclusively by the single
+    /// `JobDispatcher::kill` call that transitions `self.job()` out of `State::Ready`.
+    #[inline]
+    pub(super) unsafe fn job_list_node(&self) -> &SinglyLinkedListNode<ProcessDispatcher> {
+        &self.state().job_list_node
     }
 
     /// Performs initialization on a newly constructed `ProcessDispatcher`.
@@ -968,7 +1012,7 @@ impl ProcessDispatcher {
     }
 
     /// Returns the current [`ProcessState`] of this process.
-    pub(super) fn process_state(&self) -> ProcessState {
+    pub fn process_state(&self) -> ProcessState {
         ksync::lock!(let guard = self.state().lock_lock());
         *guard.state()
     }
@@ -1353,7 +1397,8 @@ impl ProcessDispatcher {
         // consistent, and JobDispatcher::EnumerateChildren's order makes
         // sense. We don't need `lock` when calling remove_child_process
         // here. https://fxbug.dev/42105735
-        self.state().job.remove_child_process(self);
+        // SAFETY: `self.state().job` is `self`'s parent job.
+        unsafe { self.state().job.remove_child_process(self) };
 
         // If we are critical to a job, we need to take action. Similar to the above
         // comment, we avoid performing the actual call into the job whilst still
@@ -1369,7 +1414,7 @@ impl ProcessDispatcher {
             }
         }
         if let Some(kill_job) = kill_job {
-            kill_job.critical_process_kill(RefPtr::from_ref(self));
+            kill_job.critical_process_kill(self);
         }
     }
 
@@ -1537,9 +1582,9 @@ impl ProcessDispatcher {
             return Err(Status::ALREADY_BOUND);
         }
 
-        let mut job = Some(self.state().job.clone());
+        let mut job = Some(&self.state().job);
         while let Some(j) = job {
-            if RefPtr::ptr_eq(&j, &critical_to_job) {
+            if RefPtr::ptr_eq(j, &critical_to_job) {
                 *guard.as_mut().critical_to_job_mut() = Some(critical_to_job);
                 break;
             }
