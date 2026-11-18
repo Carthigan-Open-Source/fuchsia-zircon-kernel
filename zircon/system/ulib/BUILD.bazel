@@ -37,6 +37,7 @@ test_suite(
         "//zircon/system/ulib/trace-test-utils:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",
         "//zircon/system/ulib/zx/test:tests",
+        "//zircon/third_party/ulib/safemath/test:tests",
     ],
 )
 
