@@ -72,6 +72,11 @@ uint32_t ImageFormatStrideBytesPerWidthPixel(const fuchsia_sysmem::wire::PixelFo
 
 // This would be height * stride, if it weren't for formats like NV12, where it
 // isn't.  The return value is in bytes.
+//
+// Requires `image_format.size` and `image_format.bytes_per_row` to be set (for
+// all supported formats, including AFBC and ARM linear TE).  Fails if
+// `bytes_per_row` is smaller than the format's minimum row bytes for
+// `size.width`.
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 safemath::CheckedNumeric<uint64_t> ImageFormatImageSizeChecked(
     const fuchsia_images2::ImageFormat& image_format);
@@ -145,6 +150,13 @@ fpromise::result<fuchsia_sysmem::wire::ImageFormat2> ImageConstraintsToFormat(
     const fuchsia_sysmem::wire::ImageFormatConstraints& constraints, uint32_t width,
     uint32_t height);
 
+// Gets the byte offset of `plane` within the image buffer.
+//
+// Planes whose offset depends on prior plane sizes (such as YUV planes 1..2,
+// PVRIC plane 0, and plane 3 for Intel CCS, AFBC TE, and ARM linear TE) require
+// `image_format.size` and `image_format.bytes_per_row` to be set, and fail if
+// `bytes_per_row` is smaller than the format's minimum row bytes for
+// `size.width`.
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 safemath::CheckedNumeric<uint64_t> ImageFormatPlaneByteOffsetChecked(
     const fuchsia_images2::ImageFormat& image_format, uint32_t plane);
@@ -160,6 +172,12 @@ bool ImageFormatPlaneByteOffset(const fuchsia_images2::wire::ImageFormat& image_
 bool ImageFormatPlaneByteOffset(const fuchsia_sysmem::wire::ImageFormat2& image_format,
                                 uint32_t plane, uint64_t* offset_out);
 
+// Gets the byte stride of a single row in `plane`.
+//
+// Valid planes require `image_format.size` and `image_format.bytes_per_row` to
+// be set (including AFBC planes 0 and 3 and ARM linear TE plane 3), and fail if
+// `bytes_per_row` is smaller than the format's minimum row bytes for
+// `size.width`.
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 safemath::CheckedNumeric<uint32_t> ImageFormatPlaneRowBytesChecked(
     const fuchsia_images2::ImageFormat& image_format, uint32_t plane);

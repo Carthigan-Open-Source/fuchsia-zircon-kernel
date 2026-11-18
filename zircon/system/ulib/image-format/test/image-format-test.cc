@@ -2486,21 +2486,21 @@ TEST(ImageFormat, ImageConstraintsToFormatZeroSizeAlignmentFails) {
 }
 
 TEST(ImageFormat, AfbcTePlaneOnlyWithTeModifier) {
-  fuchsia_images2::ImageFormat image_format;
-  image_format.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  image_format.size() = {1920u, 1080u};
-  image_format.bytes_per_row() = 1920u * 4;
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
 
   uint64_t offset;
   uint32_t row_bytes;
-  image_format.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
-  EXPECT_FALSE(ImageFormatPlaneByteOffset(image_format, 3, &offset));
-  EXPECT_FALSE(ImageFormatPlaneRowBytes(image_format, 3, &row_bytes));
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
+  auto non_te = ImageConstraintsToFormat(constraints, 1920u, 1080u).take_value();
+  EXPECT_FALSE(ImageFormatPlaneByteOffset(non_te, 3, &offset));
+  EXPECT_FALSE(ImageFormatPlaneRowBytes(non_te, 3, &row_bytes));
 
-  image_format.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
-  ASSERT_TRUE(ImageFormatPlaneByteOffset(image_format, 3, &offset));
-  EXPECT_LT(offset, ImageFormatImageSize(image_format));
-  EXPECT_TRUE(ImageFormatPlaneRowBytes(image_format, 3, &row_bytes));
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
+  auto with_te = ImageConstraintsToFormat(constraints, 1920u, 1080u).take_value();
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(with_te, 3, &offset));
+  EXPECT_LT(offset, ImageFormatImageSize(with_te));
+  EXPECT_TRUE(ImageFormatPlaneRowBytes(with_te, 3, &row_bytes));
 }
 
 TEST(ImageFormat, GoldfishOptimalSupportsOnlyLinearPixelFormats) {
@@ -2806,19 +2806,338 @@ TEST(ImageFormat, AfbcMinimumRowBytesAppliesRowConstraints) {
   EXPECT_FALSE(ImageFormatMinimumRowBytes(constraints, 17u, &row_bytes));
 }
 
-TEST(ImageFormat, PlaneLayoutRequiresSizeWhenUsed) {
+TEST(ImageFormat, Afbc32X8ImageSize) {
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc32X8;
+
+  // 17x9 rounds up to 32x16 (1x2 = 2 32x8 blocks): 2 * 1024B body + RoundUp(2 * 16B, 1024B) = 3072.
+  auto non_tiled = ImageConstraintsToFormat(constraints, 17u, 9u).take_value();
+  EXPECT_EQ(128u, non_tiled.bytes_per_row());
+  EXPECT_EQ(3072u, ImageFormatImageSize(non_tiled));
+
+  // With TILED_HEADER, 17x9 rounds up to 256x64 (8x8 = 64 32x8 blocks):
+  // 64 * 1024B body + RoundUp(64 * 16B, 4096B) = 65536 + 4096 = 69632.
+  constraints.pixel_format_modifier() = static_cast<fuchsia_images2::PixelFormatModifier>(
+      fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kArmAfbc32X8) |
+      fuchsia_images2::kFormatModifierArmTiledHeaderBit);
+  auto tiled_header = ImageConstraintsToFormat(constraints, 17u, 9u).take_value();
+  EXPECT_EQ(1024u, tiled_header.bytes_per_row());
+  EXPECT_EQ(69632u, ImageFormatImageSize(tiled_header));
+}
+
+TEST(ImageFormat, AfbcPlane0RowBytesAndStrideScaling) {
+  sysmem_v2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
+
+  // 17x16 -> 32x16 (2x1 = 2 blocks): NonTESize = 2 * 1024 + 1024 = 3072.
+  // TE uses logical size 17x16 -> 1 TE chunk -> 64B TE row; TE buffer = 64 + 4 * 64 = 320;
+  // total = 3392.
+  auto base_format = ImageConstraintsToFormat(constraints, 17u, 16u).take_value();
+  EXPECT_EQ(128u, base_format.bytes_per_row());
+  uint64_t offset;
+  uint32_t row_bytes;
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(base_format, 0, &offset));
+  EXPECT_EQ(0u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(base_format, 0, &row_bytes));
+  EXPECT_EQ(128u, row_bytes);
+  EXPECT_EQ(3392u, ImageFormatImageSize(base_format));
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(base_format, 3, &offset));
+  EXPECT_EQ(3072u, offset);
+  uint32_t base_te_row = 0;
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(base_format, 3, &base_te_row));
+  EXPECT_EQ(64u, base_te_row);
+
+  // 512B / 4 = 128 px (8x1 = 8 blocks): NonTESize = 8 * 1024 + 1024 = 9216.
+  // TE uses logical size 17x16 -> 64B TE row; TE buffer = 64 + 4 * 64 = 320; total = 9536.
+  constraints.min_bytes_per_row() = 512u;
+  auto padded_format = ImageConstraintsToFormat(constraints, 17u, 16u).take_value();
+  EXPECT_EQ(512u, padded_format.bytes_per_row());
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(padded_format, 0, &row_bytes));
+  EXPECT_EQ(512u, row_bytes);
+  EXPECT_EQ(9536u, ImageFormatImageSize(padded_format));
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(padded_format, 3, &offset));
+  EXPECT_EQ(9216u, offset);
+  uint32_t padded_te_row = 0;
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(padded_format, 3, &padded_te_row));
+  EXPECT_EQ(64u, padded_te_row);
+
+  // 1024B / 4 = 256 px (16x1 = 16 blocks): NonTESize = 16 * 1024 + 1024 = 17408.
+  // Plane 3's byte offset advances with bytes_per_row to 17408, while TE row bytes and TE buffer
+  // size follow logical size 17x16 (64B TE row, 320B TE buffer; total = 17408 + 320 = 17728).
+  constraints.min_bytes_per_row() = 1024u;
+  auto wide_format = ImageConstraintsToFormat(constraints, 17u, 16u).take_value();
+  EXPECT_EQ(1024u, wide_format.bytes_per_row());
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(wide_format, 0, &row_bytes));
+  EXPECT_EQ(1024u, row_bytes);
+  EXPECT_EQ(17728u, ImageFormatImageSize(wide_format));
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(wide_format, 3, &offset));
+  EXPECT_EQ(17408u, offset);
+  uint32_t wide_te_row = 0;
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(wide_format, 3, &wide_te_row));
+  EXPECT_EQ(64u, wide_te_row);
+
+  // Increasing logical width to 129 px (same 1024B bytes_per_row and 17408B NonTESize) widens TE
+  // from 128 px (64B TE row) to 3 64x64 chunks (128B TE row, 576B TE buffer; total = 17984).
+  auto wide_logical_format = ImageConstraintsToFormat(constraints, 129u, 16u).take_value();
+  EXPECT_EQ(1024u, wide_logical_format.bytes_per_row());
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(wide_logical_format, 3, &offset));
+  EXPECT_EQ(17408u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(wide_logical_format, 3, &row_bytes));
+  EXPECT_EQ(128u, row_bytes);
+  EXPECT_EQ(17984u, ImageFormatImageSize(wide_logical_format));
+
+  // 32x8 + TILED_HEADER + TE at 17x9 aligns plane 0 width to 256 px (NonTESize = 69632), while TE
+  // uses logical 17x9 (64B TE row, 320B TE buffer; total = 69952).
+  sysmem_v2::ImageFormatConstraints tiled_te_constraints;
+  tiled_te_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  tiled_te_constraints.pixel_format_modifier() = static_cast<fuchsia_images2::PixelFormatModifier>(
+      fidl::ToUnderlying(fuchsia_images2::PixelFormatModifier::kArmAfbc32X8) |
+      fuchsia_images2::kFormatModifierArmTiledHeaderBit | fuchsia_images2::kFormatModifierArmTeBit);
+  auto tiled_te_format = ImageConstraintsToFormat(tiled_te_constraints, 17u, 9u).take_value();
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(tiled_te_format, 3, &offset));
+  EXPECT_EQ(69632u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(tiled_te_format, 3, &row_bytes));
+  EXPECT_EQ(64u, row_bytes);
+  EXPECT_EQ(69952u, ImageFormatImageSize(tiled_te_format));
+
+  // Hand-built unaligned bytes_per_row (200 >= 128 minimum) rounds up to 256 (4 blocks).
+  fuchsia_images2::ImageFormat unaligned_format;
+  unaligned_format.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  unaligned_format.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
+  unaligned_format.size() = {17u, 16u};
+  unaligned_format.bytes_per_row() = 200u;
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(unaligned_format, 0, &row_bytes));
+  EXPECT_EQ(256u, row_bytes);
+
+  sysmem_v2::ImageFormatConstraints aligned_256_constraints;
+  aligned_256_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  aligned_256_constraints.pixel_format_modifier() =
+      fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
+  aligned_256_constraints.min_bytes_per_row() = 256u;
+  auto aligned_256_format =
+      ImageConstraintsToFormat(aligned_256_constraints, 17u, 16u).take_value();
+  EXPECT_EQ(ImageFormatImageSize(aligned_256_format), ImageFormatImageSize(unaligned_format));
+}
+
+TEST(ImageFormat, ArmLinearTeRowBytesScaling) {
+  sysmem_v2::ImageFormatConstraints bgra_constraints;
+  bgra_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  bgra_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmLinearTe;
+  bgra_constraints.min_bytes_per_row() = 1024u;
+
+  // Plane 0 linear size = 10 * 1024 = 10240 (plane 3 byte offset = 10240), while TE uses logical
+  // size 10x10 -> 1 TE chunk -> 64B TE row; TE buffer = 64 + 4 * 64 = 320; total = 10560.
+  auto bgra_padded = ImageConstraintsToFormat(bgra_constraints, 10u, 10u).take_value();
+  uint64_t offset = 0;
+  uint32_t row_bytes = 0;
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(bgra_padded, 3, &offset));
+  EXPECT_EQ(10240u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(bgra_padded, 3, &row_bytes));
+  EXPECT_EQ(64u, row_bytes);
+  EXPECT_EQ(10560u, ImageFormatImageSize(bgra_padded));
+
+  // Logical width 129 px with the same 1024B bytes_per_row keeps plane 3 at offset 10240 while
+  // widening TE to 128B per row (TE buffer = 64 + 4 * 128 = 576; total = 10816).
+  auto bgra_wide_logical = ImageConstraintsToFormat(bgra_constraints, 129u, 10u).take_value();
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(bgra_wide_logical, 3, &offset));
+  EXPECT_EQ(10240u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(bgra_wide_logical, 3, &row_bytes));
+  EXPECT_EQ(128u, row_bytes);
+  EXPECT_EQ(10816u, ImageFormatImageSize(bgra_wide_logical));
+
+  // 3-byte format (kR8G8B8): unaligned bytes_per_row (385B -> 3850B plane 0) rounds plane 3's byte
+  // offset up to 64B (3904B) while TE row bytes stays 64B for logical width 10 (total = 4224B).
+  sysmem_v2::ImageFormatConstraints rgb_constraints;
+  rgb_constraints.pixel_format() = fuchsia_images2::PixelFormat::kR8G8B8;
+  rgb_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmLinearTe;
+  rgb_constraints.min_bytes_per_row() = 384u;
+  auto rgb_384 = ImageConstraintsToFormat(rgb_constraints, 10u, 10u).take_value();
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(rgb_384, 3, &offset));
+  EXPECT_EQ(3840u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(rgb_384, 3, &row_bytes));
+  EXPECT_EQ(64u, row_bytes);
+  EXPECT_EQ(4160u, ImageFormatImageSize(rgb_384));
+
+  rgb_constraints.min_bytes_per_row() = 385u;
+  auto rgb_385 = ImageConstraintsToFormat(rgb_constraints, 10u, 10u).take_value();
+  ASSERT_TRUE(ImageFormatPlaneByteOffset(rgb_385, 3, &offset));
+  EXPECT_EQ(3904u, offset);
+  ASSERT_TRUE(ImageFormatPlaneRowBytes(rgb_385, 3, &row_bytes));
+  EXPECT_EQ(64u, row_bytes);
+  EXPECT_EQ(4224u, ImageFormatImageSize(rgb_385));
+}
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(32)
+TEST(ImageFormat, UndersizedBytesPerRowIsInvalid) {
+  // AFBC 16x16 at 1920x1080 requires at least RoundUp(1920, 16) * 4 = 7680 bytes_per_row.
+  fuchsia_images2::ImageFormat afbc;
+  afbc.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  afbc.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16;
+  afbc.size() = {1920u, 1080u};
+  for (uint32_t bad_bpr : {0u, 1000u, 7679u}) {
+    afbc.bytes_per_row() = bad_bpr;
+    EXPECT_FALSE(ImageFormatImageSizeChecked(afbc).IsValid());
+    EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(afbc, 0).IsValid());
+    EXPECT_EQ(0u, ImageFormatPlaneByteOffsetChecked(afbc, 0).ValueOrDie());
+  }
+  afbc.bytes_per_row() = 7680u;
+  EXPECT_TRUE(ImageFormatImageSizeChecked(afbc).IsValid());
+
+  // AFBC 16x16 at 17x16 requires at least RoundUp(17, 16) * 4 = 128 bytes_per_row.
+  afbc.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
+  afbc.size() = {17u, 16u};
+  afbc.bytes_per_row() = 68u;
+  EXPECT_FALSE(ImageFormatImageSizeChecked(afbc).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(afbc, 0).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneByteOffsetChecked(afbc, 3).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(afbc, 3).IsValid());
+  afbc.bytes_per_row() = 128u;
+  EXPECT_TRUE(ImageFormatImageSizeChecked(afbc).IsValid());
+
+  // V1 ImageFormat2: both 0 and non-zero undersized bytes_per_row return invalid/false on fallible
+  // overloads (while non-Checked ImageFormatImageSize still panics).
+  sysmem_v1::wire::ImageFormat2 v1_afbc = {
+      .pixel_format =
+          {
+              .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+              .has_format_modifier = true,
+              .format_modifier = {.value = sysmem_v1::wire::kFormatModifierArmAfbc16X16},
+          },
+      .coded_width = 1920u,
+      .coded_height = 1080u,
+      .bytes_per_row = 0u,
+  };
+  for (uint32_t bad_bpr : {0u, 1000u}) {
+    v1_afbc.bytes_per_row = bad_bpr;
+    EXPECT_FALSE(ImageFormatImageSizeChecked(v1_afbc).IsValid());
+    EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(v1_afbc, 0).IsValid());
+    uint32_t v1_row_bytes = 0;
+    EXPECT_FALSE(ImageFormatPlaneRowBytes(v1_afbc, 0, &v1_row_bytes));
+    uint64_t v1_offset = 1;
+    EXPECT_TRUE(ImageFormatPlaneByteOffset(v1_afbc, 0, &v1_offset));
+    EXPECT_EQ(0u, v1_offset);
+  }
+  v1_afbc.bytes_per_row = 0u;
+  ASSERT_DEATH([&] { (void)ImageFormatImageSize(v1_afbc); });
+
+  // Intel X-tiled RGBA at 1921x1080 requires RoundUp(1921 * 4, 512) = 8192 bytes_per_row.
+  fuchsia_images2::ImageFormat intel;
+  intel.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  intel.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kIntelI915XTiled;
+  intel.size() = {1921u, 1080u};
+  for (uint32_t bad_bpr : {0u, 7684u, 8191u}) {
+    intel.bytes_per_row() = bad_bpr;
+    EXPECT_FALSE(ImageFormatImageSizeChecked(intel).IsValid());
+    EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(intel, 0).IsValid());
+    EXPECT_EQ(0u, ImageFormatPlaneByteOffsetChecked(intel, 0).ValueOrDie());
+  }
+  intel.bytes_per_row() = 8192u;
+  EXPECT_TRUE(ImageFormatImageSizeChecked(intel).IsValid());
+
+  // Intel Y-tiled NV12 at 1920x1080 requires RoundUp(1920, 128) = 1920 bytes_per_row.
+  intel.pixel_format() = fuchsia_images2::PixelFormat::kNv12;
+  intel.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kIntelI915YTiled;
+  intel.size() = {1920u, 1080u};
+  intel.bytes_per_row() = 1919u;
+  EXPECT_FALSE(ImageFormatPlaneByteOffsetChecked(intel, 1).IsValid());
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(33)
+  // PVRIC 8x8 at 17x16 requires RoundUp(17 * 4, 32) = 96 bytes_per_row.
+  fuchsia_images2::ImageFormat pvric;
+  pvric.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  pvric.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kPvrFbcdc8X8V14;
+  pvric.size() = {17u, 16u};
+  pvric.bytes_per_row() = 68u;
+  EXPECT_FALSE(ImageFormatImageSizeChecked(pvric).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneByteOffsetChecked(pvric, 0).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(pvric, 0).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(pvric, 3).IsValid());
+  EXPECT_EQ(0u, ImageFormatPlaneByteOffsetChecked(pvric, 3).ValueOrDie());
+  pvric.bytes_per_row() = 96u;
+  EXPECT_TRUE(ImageFormatImageSizeChecked(pvric).IsValid());
+#endif
+
+  // Linear, Goldfish, and ARM linear TE at 1920x1080 BGRA require at least 1920 * 4 = 7680.
+  for (auto modifier : {fuchsia_images2::PixelFormatModifier::kLinear,
+                        fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+                        fuchsia_images2::PixelFormatModifier::kArmLinearTe}) {
+    fuchsia_images2::ImageFormat fmt;
+    fmt.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+    fmt.pixel_format_modifier() = modifier;
+    fmt.size() = {1920u, 1080u};
+    for (uint32_t bad_bpr : {0u, 7679u}) {
+      fmt.bytes_per_row() = bad_bpr;
+      EXPECT_FALSE(ImageFormatImageSizeChecked(fmt).IsValid());
+      EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(fmt, 0).IsValid());
+      if (modifier == fuchsia_images2::PixelFormatModifier::kArmLinearTe) {
+        EXPECT_FALSE(ImageFormatPlaneByteOffsetChecked(fmt, 3).IsValid());
+        EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(fmt, 3).IsValid());
+      }
+    }
+    fmt.bytes_per_row() = 7680u;
+    EXPECT_TRUE(ImageFormatImageSizeChecked(fmt).IsValid());
+  }
+
+  // Multi-plane linear NV12 at 1920x1080 requires at least 1920 bytes_per_row.
+  fuchsia_images2::ImageFormat nv12;
+  nv12.pixel_format() = fuchsia_images2::PixelFormat::kNv12;
+  nv12.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  nv12.size() = {1920u, 1080u};
+  nv12.bytes_per_row() = 1919u;
+  EXPECT_FALSE(ImageFormatImageSizeChecked(nv12).IsValid());
+  EXPECT_EQ(0u, ImageFormatPlaneByteOffsetChecked(nv12, 0).ValueOrDie());
+  EXPECT_FALSE(ImageFormatPlaneByteOffsetChecked(nv12, 1).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(nv12, 0).IsValid());
+  EXPECT_FALSE(ImageFormatPlaneRowBytesChecked(nv12, 1).IsValid());
+}
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(32)
+
+TEST(ImageFormat, PlaneLayoutRequiresSizeAndBytesPerRowWhenUsed) {
+  fuchsia_images2::ImageFormat linear_no_size;
+  linear_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  linear_no_size.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  linear_no_size.bytes_per_row() = 40u;
+  uint32_t row_bytes;
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(linear_no_size, 0, &row_bytes); });
+
   fuchsia_images2::ImageFormat te_no_size;
   te_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
   te_no_size.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmLinearTe;
-  uint32_t row_bytes;
+  te_no_size.bytes_per_row() = 40u;
+  uint64_t offset;
+  ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(te_no_size, 3, &offset); });
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(te_no_size, 0, &row_bytes); });
   ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(te_no_size, 3, &row_bytes); });
+
+  fuchsia_images2::ImageFormat te_no_bpr;
+  te_no_bpr.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  te_no_bpr.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmLinearTe;
+  te_no_bpr.size() = {10u, 10u};
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(te_no_bpr, 3, &row_bytes); });
+
+  fuchsia_images2::ImageFormat afbc_no_size;
+  afbc_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  afbc_no_size.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
+  afbc_no_size.bytes_per_row() = 128u;
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(afbc_no_size, 0, &row_bytes); });
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(afbc_no_size, 3, &row_bytes); });
+
+  fuchsia_images2::ImageFormat afbc_no_bpr;
+  afbc_no_bpr.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  afbc_no_bpr.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kArmAfbc16X16Te;
+  afbc_no_bpr.size() = {16u, 16u};
+  ASSERT_DEATH([&] { ImageFormatImageSize(afbc_no_bpr); });
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(afbc_no_bpr, 0, &row_bytes); });
+  ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(afbc_no_bpr, 3, &offset); });
+  ASSERT_DEATH([&] { ImageFormatPlaneRowBytes(afbc_no_bpr, 3, &row_bytes); });
 
   fuchsia_images2::ImageFormat intel_no_size;
   intel_no_size.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
   intel_no_size.pixel_format_modifier() =
       fuchsia_images2::PixelFormatModifier::kIntelI915YfTiledCcs;
   intel_no_size.bytes_per_row() = 256u;
-  uint64_t offset;
   ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(intel_no_size, 3, &offset); });
 }
 

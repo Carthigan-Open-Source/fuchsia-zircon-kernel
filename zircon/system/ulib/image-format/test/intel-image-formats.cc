@@ -297,10 +297,8 @@ TEST(ImageFormat, IntelBytesPerRowDivisorIsLeastCommonMultiple) {
 }
 
 TEST(ImageFormat, IntelCcsPlaneOnlyWithCcsModifier) {
-  fuchsia_images2::ImageFormat image_format;
-  image_format.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  image_format.size() = {1920u, 1080u};
-  image_format.bytes_per_row() = 1920u * 4;
+  fuchsia_sysmem2::ImageFormatConstraints constraints;
+  constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
 
   constexpr uint32_t kCcsPlane = 3;
   uint64_t offset;
@@ -308,13 +306,15 @@ TEST(ImageFormat, IntelCcsPlaneOnlyWithCcsModifier) {
   for (const auto modifier : {fuchsia_images2::PixelFormatModifier::kIntelI915XTiled,
                               fuchsia_images2::PixelFormatModifier::kIntelI915YTiled,
                               fuchsia_images2::PixelFormatModifier::kIntelI915YfTiled}) {
-    image_format.pixel_format_modifier() = modifier;
+    constraints.pixel_format_modifier() = modifier;
+    auto image_format = ImageConstraintsToFormat(constraints, 1920u, 1080u).take_value();
     EXPECT_FALSE(ImageFormatPlaneByteOffset(image_format, kCcsPlane, &offset));
     EXPECT_FALSE(ImageFormatPlaneRowBytes(image_format, kCcsPlane, &row_bytes));
   }
   for (const auto modifier : {fuchsia_images2::PixelFormatModifier::kIntelI915YTiledCcs,
                               fuchsia_images2::PixelFormatModifier::kIntelI915YfTiledCcs}) {
-    image_format.pixel_format_modifier() = modifier;
+    constraints.pixel_format_modifier() = modifier;
+    auto image_format = ImageConstraintsToFormat(constraints, 1920u, 1080u).take_value();
     EXPECT_TRUE(ImageFormatPlaneByteOffset(image_format, kCcsPlane, &offset));
     EXPECT_TRUE(ImageFormatPlaneRowBytes(image_format, kCcsPlane, &row_bytes));
   }
