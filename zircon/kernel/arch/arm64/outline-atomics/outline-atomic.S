@@ -30,9 +30,13 @@
 //
 // OUTLINE_ATOMIC is defined as `family,size,order` to select the one function
 // this file defines.  When compiled with FEAT_LSE enabled, it uses a single
-// FEAT_LSE instruction.  Otherwise, it uses a load-exclusive / store-exclusive
-// (LL/SC) loop, which works on every ARMv8.0+ CPU.  Both versions are built
-// as code-patching alternatives, and physboot patches in one of them.
+// FEAT_LSE instruction; if OUTLINE_ATOMIC_LSE_A55 is also non-zero, it precedes
+// the FEAT_LSE instruction with `prfm pstl1keep` on the target pointer (per the
+// Arm Cortex-A55 Software Optimization Guide, section 5.6) to force a near
+// atomic in L1 instead of a far atomic in L3 on an L1 miss or shared line.
+// Otherwise, it uses a load-exclusive / store-exclusive (LL/SC) loop, which
+// works on every ARMv8.0+ CPU.  All three versions are built as code-patching
+// alternatives, and physboot patches in one of them.
 //
 // The LL/SC loops here never make another memory access between the
 // load-exclusive and the store-exclusive, as the Arm ARM requires for the loop
@@ -87,6 +91,12 @@
   speculation_postfence
 .endm
 
+.macro outline_atomic.prefetch reg
+#if OUTLINE_ATOMIC_LSE_A55
+  prfm pstl1keep, [\reg]
+#endif
+.endm
+
 // The rest of these macros define the function \name using \r registers (w
 // or x), \uxt to zero-extend, \sfx for the b or h mnemonic suffix, and the
 // \acq and \rel infixes: `a` for acquire and `l` for release semantics.
@@ -95,6 +105,7 @@
 .macro outline_atomic.cas name, r, uxt, acq=, rel=, sfx=
   .function \name, global
 #if __ARM_FEATURE_ATOMICS
+    outline_atomic.prefetch x2
     cas\acq\rel\sfx \r\()0, \r\()1, [x2]
 #else
     // The high bits of expected may be garbage.
@@ -117,6 +128,7 @@
 .macro outline_atomic.casp name, r, uxt, acq=, rel=, sfx=
   .function \name, global
 #if __ARM_FEATURE_ATOMICS
+    outline_atomic.prefetch x4
     casp\acq\rel x0, x1, x2, x3, [x4]
 #else
     mov x16, x0
@@ -145,6 +157,7 @@
 .macro outline_atomic.swp name, r, uxt, acq=, rel=, sfx=
   .function \name, global
 #if __ARM_FEATURE_ATOMICS
+    outline_atomic.prefetch x1
     swp\acq\rel\sfx \r\()0, \r\()0, [x1]
 #else
     mov \r\()16, \r\()0
@@ -161,6 +174,7 @@
 .macro outline_atomic.ldop lse_op, alu_op, name, r, uxt, acq=, rel=, sfx=
   .function \name, global
 #if __ARM_FEATURE_ATOMICS
+    outline_atomic.prefetch x1
     \lse_op\acq\rel\sfx \r\()0, \r\()0, [x1]
 #else
     mov \r\()16, \r\()0

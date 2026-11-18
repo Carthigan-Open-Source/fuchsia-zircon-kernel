@@ -38,8 +38,8 @@ static_assert(sizeof(ArchTempThreadAbi) + ZX_TLS_UNSAFE_SP_OFFSET ==
 struct ArchPatchInfo {
   Arm64AlternateVbar alternate_vbar = Arm64AlternateVbar::kNone;
 
-  // This selects the "lse/..." rather than the "llsc/..." alternative for each
-  // of the -moutline-atomics functions.
+  // This selects the "lse/...", "lse-a55/...", or "llsc/..." alternative for
+  // each of the -moutline-atomics functions (never kAuto).
   Arm64Atomics atomics = Arm64Atomics::kLlsc;
 };
 

@@ -153,7 +153,8 @@ inline constexpr auto Enum<Arm64Atomics> = [](auto&& Switch) {
   return Switch  //
       .Case(Arm64AtomicsName(Arm64Atomics::kAuto), Arm64Atomics::kAuto)
       .Case(Arm64AtomicsName(Arm64Atomics::kLlsc), Arm64Atomics::kLlsc)
-      .Case(Arm64AtomicsName(Arm64Atomics::kLse), Arm64Atomics::kLse);
+      .Case(Arm64AtomicsName(Arm64Atomics::kLse), Arm64Atomics::kLse)
+      .Case(Arm64AtomicsName(Arm64Atomics::kLseA55), Arm64Atomics::kLseA55);
 };
 
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)

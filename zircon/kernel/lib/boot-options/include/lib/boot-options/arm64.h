@@ -9,6 +9,8 @@
 
 #include <stdint.h>
 
+#include <string_view>
+
 // This file provides declarations for special types used by arm64.inc options.
 // See kernel/lib/boot-options/README.md for full details and constraints.
 // It should avoid other kernel header dependencies.
@@ -34,6 +36,7 @@ enum class Arm64Atomics : uint8_t {
   kAuto,
   kLlsc,
   kLse,
+  kLseA55,
 };
 
 constexpr std::string_view Arm64AtomicsName(Arm64Atomics value) {
@@ -44,6 +47,8 @@ constexpr std::string_view Arm64AtomicsName(Arm64Atomics value) {
       return "llsc";
     case Arm64Atomics::kLse:
       return "lse";
+    case Arm64Atomics::kLseA55:
+      return "lse-a55";
   }
   return "unknown";
 }

@@ -48,7 +48,7 @@ constexpr ktl::array<ktl::string_view, 6> OutlineAtomicNamePieces(CodePatchId ca
 
 consteval size_t MaxOutlineAtomicAlternativeSize() {
   size_t max_size = 0;
-  for (Arm64Atomics atomics : {Arm64Atomics::kLlsc, Arm64Atomics::kLse}) {
+  for (Arm64Atomics atomics : {Arm64Atomics::kLlsc, Arm64Atomics::kLse, Arm64Atomics::kLseA55}) {
     for (uint32_t i = 0; i < kArm64OutlineAtomicCount; ++i) {
       const auto id =
           static_cast<CodePatchId>(static_cast<uint32_t>(CodePatchId::kOutlineAtomicsFirst) + i);
@@ -68,6 +68,7 @@ ktl::string_view OutlineAtomicAlternative(CodePatchId case_id, Arm64Atomics atom
                                           OutlineAtomicNameBuffer& buffer) {
   auto out = buffer.begin();
   for (ktl::string_view piece : OutlineAtomicNamePieces(case_id, atomics)) {
+    ZX_DEBUG_ASSERT(piece.size() <= static_cast<size_t>(buffer.end() - out));
     out = ktl::copy(piece.begin(), piece.end(), out);
   }
   return {buffer.data(), static_cast<size_t>(out - buffer.begin())};

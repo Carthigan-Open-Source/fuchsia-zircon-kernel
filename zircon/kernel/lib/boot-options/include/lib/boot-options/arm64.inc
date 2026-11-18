@@ -104,8 +104,10 @@ This selects whether the helper functions that the kernel's compiled code calls
 for atomic operations use FEAT_LSE instructions or load-exclusive /
 store-exclusive loops.  Values can be:
  * `auto` (default) - Use FEAT_LSE instructions if the boot CPU supports them,
-   except on Cortex-A55.
+   using `lse-a55` on Cortex-A55.
  * `lse` - Use FEAT_LSE instructions.  Panic if the boot CPU doesn't support them.
+ * `lse-a55` - Use FEAT_LSE instructions preceded by `prfm pstl1keep` (for
+   Cortex-A55).  Panic if the boot CPU doesn't support FEAT_LSE.
  * `llsc` - Use load-exclusive / store-exclusive loops.
 )""")
 DEFINE_OPTION("kernel.arm64.force-pct", bool, arm64_force_pct, {false}, R"""(

@@ -19,6 +19,8 @@ cfg_select! {
         use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
     }
 }
+use boot_options::Arm64Atomics;
+
 use crate::vm::physmap::paddr_to_physmap_ptr;
 use crate::vm::vm_aspace::VmAspace;
 
@@ -102,12 +104,14 @@ fn read_kernel_insn(vaddr: usize) -> Option<u32> {
     Some(unsafe { paddr_to_physmap_ptr::<u32>(paddr).read() })
 }
 
-/// Inspects one outline-atomic function's patched instructions and returns `Ok(true)` for its
-/// `lse/...` alternative or `Ok(false)` for its `llsc/...` alternative.
-fn fn_is_patched_lse(fn_addr: usize) -> Result<bool, &'static str> {
+/// Inspects one outline-atomic function's patched instructions and returns which alternative
+/// (`llsc/...`, `lse/...`, or `lse-a55/...`) it was patched with.
+fn fn_patched_atomics(fn_addr: usize) -> Result<Arm64Atomics, &'static str> {
     const BTI_MASK: u32 = 0xffff_ff3f;
     const BTI_OPCODE: u32 = 0xd503_241f;
     const BRK_1: u32 = 0xd420_0020;
+    const PRFM_MASK: u32 = 0xffff_fc1f;
+    const PRFM_PSTL1KEEP: u32 = 0xf980_0010;
     const RET: u32 = 0xd65f_03c0;
 
     let mut addr = fn_addr;
@@ -121,21 +125,34 @@ fn fn_is_patched_lse(fn_addr: usize) -> Result<bool, &'static str> {
     }
     let insn1 =
         read_kernel_insn(addr + size_of::<u32>()).ok_or("failed to query kernel text address")?;
-    // Every LSE alternative in outline-atomic.S is a single atomic instruction followed
-    // immediately by `ret`, whereas every LL/SC alternative has a multi-instruction loop.
-    Ok(insn1 == RET)
+    // Every `lse/...` alternative in outline-atomic.S is a single atomic instruction followed
+    // immediately by `ret`. Every `lse-a55/...` alternative precedes that atomic instruction with
+    // `prfm pstl1keep, [xN]`, so `ret` is one instruction later. Every `llsc/...` alternative has
+    // a multi-instruction loop.
+    if insn1 == RET {
+        return Ok(Arm64Atomics::Lse);
+    }
+    if (insn0 & PRFM_MASK) == PRFM_PSTL1KEEP {
+        let insn2 = read_kernel_insn(addr + 2 * size_of::<u32>())
+            .ok_or("failed to query kernel text address")?;
+        if insn2 == RET {
+            return Ok(Arm64Atomics::LseA55);
+        }
+        return Err("unexpected instructions after prfm pstl1keep");
+    }
+    Ok(Arm64Atomics::Llsc)
 }
 
 /// Checks that all 100 `__aarch64_*` functions were patched with the same alternative and returns
-/// `Ok(true)` for LSE or `Ok(false)` for LL/SC.
-fn all_patched_lse() -> Result<bool, (&'static str, &'static str)> {
-    let mut expected: Option<bool> = None;
+/// which alternative was used.
+fn all_patched_atomics() -> Result<Arm64Atomics, (&'static str, &'static str)> {
+    let mut expected: Option<Arm64Atomics> = None;
     let mut count = 0usize;
     let mut check = |name: &'static str, addr: usize| -> Result<(), (&'static str, &'static str)> {
-        let is_lse = fn_is_patched_lse(addr).map_err(|err| (name, err))?;
+        let atomics = fn_patched_atomics(addr).map_err(|err| (name, err))?;
         match expected {
-            None => expected = Some(is_lse),
-            Some(first) if first != is_lse => {
+            None => expected = Some(atomics),
+            Some(first) if first != atomics => {
                 return Err((name, "patched with different alternative than earlier functions"));
             }
             Some(_) => {}
@@ -173,29 +190,40 @@ unsafe extern "C" fn cmd_outline_atomics(argc: c_int, argv: *const CmdArgs, _fla
     // SAFETY: The caller guarantees that `argv` points to `argc` initialized `CmdArgs`.
     let args = unsafe { slice::from_raw_parts(argv, argc as usize) };
     let usage = || -> c_int {
-        kprintln!("Usage: {:s} <lse | llsc>", args[0].as_str());
+        kprintln!("Usage: {:s} <lse | lse-a55 | llsc>", args[0].as_str());
         Status::INVALID_ARGS.into_raw()
+    };
+    let atomics_name = |atomics: Arm64Atomics| -> &'static str {
+        match atomics {
+            Arm64Atomics::Auto => "auto",
+            Arm64Atomics::Llsc => "llsc",
+            Arm64Atomics::Lse => "lse",
+            Arm64Atomics::LseA55 => "lse-a55",
+        }
     };
 
     if argc != 2 {
         return usage();
     }
 
-    let expected_lse = match args[1].as_str() {
-        "lse" => true,
-        "llsc" => false,
+    let expected = match args[1].as_str() {
+        "lse" => Arm64Atomics::Lse,
+        "lse-a55" => Arm64Atomics::LseA55,
+        "llsc" => Arm64Atomics::Llsc,
         _ => return usage(),
     };
 
-    match all_patched_lse() {
-        Ok(actual_lse) => {
-            let actual = if actual_lse { "lse" } else { "llsc" };
-            let expected = if expected_lse { "lse" } else { "llsc" };
-            if actual_lse != expected_lse {
-                kprintln!("outline_atomics: expected {:s}, found {:s}", expected, actual);
+    match all_patched_atomics() {
+        Ok(actual) => {
+            if actual != expected {
+                kprintln!(
+                    "outline_atomics: expected {:s}, found {:s}",
+                    atomics_name(expected),
+                    atomics_name(actual)
+                );
                 return Status::BAD_STATE.into_raw();
             }
-            kprintln!("outline_atomics: verified {:s}", actual);
+            kprintln!("outline_atomics: verified {:s}", atomics_name(actual));
             ZX_OK
         }
         Err((name, reason)) => {
@@ -209,7 +237,7 @@ unsafe extern "C" fn cmd_outline_atomics(argc: c_int, argv: *const CmdArgs, _fla
 static_command!(
     CMD_OUTLINE_ATOMICS,
     c"outline_atomics".as_ptr(),
-    c"verify patched arm64 outline atomics implementation (lse | llsc)".as_ptr(),
+    c"verify patched arm64 outline atomics implementation (lse | lse-a55 | llsc)".as_ptr(),
     cmd_outline_atomics,
     CMD_AVAIL_NORMAL
 );
@@ -223,7 +251,7 @@ mod tests {
     use kprint::kprintln;
     use unittest::{assert_eq, assert_true, expect_eq, subtest};
 
-    use super::{OutlineAtomicFn, RmwFn, all_patched_lse};
+    use super::{OutlineAtomicFn, RmwFn, all_patched_atomics};
     use crate::kernel::mp::{MpIpiTarget, get_online_mask, sync_exec};
 
     /// The bytes around the value being tested, which should not be touched.
@@ -278,7 +306,7 @@ mod tests {
     /// Tests that all 100 functions were patched consistently.
     #[test]
     fn patched() {
-        let res = all_patched_lse();
+        let res = all_patched_atomics();
         if let Err((name, reason)) = res {
             kprintln!("{:s}: {:s}", name, reason);
         }

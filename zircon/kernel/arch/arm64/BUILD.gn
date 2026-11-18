@@ -443,9 +443,9 @@ if (toolchain_environment == "kernel.phys" ||
     vim3_env,
   ]
 
-  # Known arm64 hardware with FEAT_LSE where auto chooses LL/SC instead
-  # (Cortex-A55).
-  unwanted_lse_envs = [ nelson_env ]
+  # Known arm64 hardware with FEAT_LSE where auto chooses the Cortex-A55
+  # prefetch workaround (`lse-a55`).
+  lse_a55_envs = [ nelson_env ]
 
   # Known arm64 hardware with FEAT_LSE that auto should use.  Under KVM, QEMU
   # and crosvm pass `-cpu host` (while TCG uses `-cpu max`), so generic
@@ -468,12 +468,19 @@ if (toolchain_environment == "kernel.phys" ||
   }
 
   outline_atomics_boot_tests = [
-    # Default `kernel.arm64.atomics=auto` picks LL/SC both on hardware with
-    # no FEAT_LSE and on hardware with FEAT_LSE we avoid using.
+    # Default `kernel.arm64.atomics=auto` picks LL/SC on hardware with no
+    # FEAT_LSE.
     {
       name = "auto-llsc"
       expected = "llsc"
-      environments = no_lse_envs + unwanted_lse_envs
+      environments = no_lse_envs
+    },
+
+    # Default `kernel.arm64.atomics=auto` picks `lse-a55` on Cortex-A55.
+    {
+      name = "auto-lse-a55"
+      expected = "lse-a55"
+      environments = lse_a55_envs
     },
 
     # Default `kernel.arm64.atomics=auto` picks LSE on hardware with
@@ -492,13 +499,21 @@ if (toolchain_environment == "kernel.phys" ||
       environments = all_envs
     },
 
-    # Forced `lse` works on all known hardware with FEAT_LSE, including hardware
-    # where `auto` chooses LL/SC.
+    # Forced `lse` works on all known hardware with FEAT_LSE, including
+    # Cortex-A55.
     {
       name = "lse"
       args = [ "kernel.arm64.atomics=lse" ]
       expected = "lse"
-      environments = wanted_lse_envs + unwanted_lse_envs
+      environments = wanted_lse_envs + lse_a55_envs
+    },
+
+    # Forced `lse-a55` works on all known hardware with FEAT_LSE.
+    {
+      name = "lse-a55"
+      args = [ "kernel.arm64.atomics=lse-a55" ]
+      expected = "lse-a55"
+      environments = wanted_lse_envs + lse_a55_envs
     },
   ]
 

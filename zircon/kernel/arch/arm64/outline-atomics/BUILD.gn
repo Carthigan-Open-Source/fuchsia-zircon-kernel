@@ -19,6 +19,15 @@ compiler_config("lse") {
   rust_target_features = [ "+lse" ]
 }
 
+# This enables FEAT_LSE instructions with the Cortex-A55 workaround of
+# preceding each with `prfm pstl1keep` to force a near atomic in L1.
+compiler_config("lse-a55") {
+  visibility = [ ":*" ]
+
+  compiler_configs = [ ":lse" ]
+  defines = [ "OUTLINE_ATOMIC_LSE_A55=1" ]
+}
+
 sizes = [
   1,
   2,
@@ -68,6 +77,10 @@ foreach(size, sizes) {
               subdir = "lse"
               add_configs = [ ":lse" ]
             },
+            {
+              subdir = "lse-a55"
+              add_configs = [ ":lse-a55" ]
+            },
           ]
         }
       }
@@ -77,7 +90,7 @@ foreach(size, sizes) {
 
 # This provides all the functions that the compiler calls for
 # -moutline-atomics.  Each is a code-patching stub that physboot patches
-# with either its "lse/..." or its "llsc/..." alternative.  See
+# with its "lse/...", "lse-a55/...", or "llsc/..." alternative.  See
 # outline-atomic.S for details.
 group("outline-atomics") {
   deps = outline_atomics

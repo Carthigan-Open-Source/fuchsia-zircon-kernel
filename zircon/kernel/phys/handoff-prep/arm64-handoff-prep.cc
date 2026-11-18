@@ -16,6 +16,7 @@
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
+#include <ktl/string_view.h>
 #include <ktl/variant.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
@@ -130,19 +131,28 @@ bool HasLseAtomics() {
   return arch::ArmIdAa64IsaR0El1::Read().atomic() != arch::ArmIdAa64IsaR0El1::Atomic::kNone;
 }
 
-bool AutoLseAtomics() {
-  // Cortex-A55 executes FEAT_LSE atomic instructions more slowly than the
-  // equivalent load-exclusive / store-exclusive loops in the uncontended case.
-  return HasLseAtomics() && !arch::ArmMidrEl1::Read().IsCortexA55();
+Arm64Atomics AutoAtomics() {
+  if (!HasLseAtomics()) {
+    return Arm64Atomics::kLlsc;
+  }
+  // Cortex-A55 executes FEAT_LSE atomic instructions as far atomics in L3
+  // unless the cache line is already in L1 in Unique state; `lse-a55` precedes
+  // each with `prfm pstl1keep` to allocate into L1 for a near atomic.
+  return arch::ArmMidrEl1::Read().IsCortexA55() ? Arm64Atomics::kLseA55 : Arm64Atomics::kLse;
 }
 
 Arm64Atomics UseAtomics() {
-  switch (BootOptions::Get()->arm64_atomics) {
+  Arm64Atomics choice = BootOptions::Get()->arm64_atomics;
+  switch (choice) {
     case Arm64Atomics::kAuto:
-      return AutoLseAtomics() ? Arm64Atomics::kLse : Arm64Atomics::kLlsc;
+      return AutoAtomics();
     case Arm64Atomics::kLse:
-      ZX_ASSERT_MSG(HasLseAtomics(), "kernel.arm64.atomics=lse but CPU does not support FEAT_LSE");
-      return Arm64Atomics::kLse;
+    case Arm64Atomics::kLseA55: {
+      ktl::string_view name = Arm64AtomicsName(choice);
+      ZX_ASSERT_MSG(HasLseAtomics(), "kernel.arm64.atomics=%.*s but CPU does not support FEAT_LSE",
+                    static_cast<int>(name.size()), name.data());
+      return choice;
+    }
     case Arm64Atomics::kLlsc:
       return Arm64Atomics::kLlsc;
   }

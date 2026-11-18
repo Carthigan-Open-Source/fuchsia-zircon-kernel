@@ -156,7 +156,7 @@ enum class CodePatchId : uint32_t {
   kSmcccWorkaroundFunction,
 
   // Each __aarch64_* function for -moutline-atomics is a stub patched with
-  // either its "lse/..." or its "llsc/..." alternative.  See above.
+  // its "lse/...", "lse-a55/...", or "llsc/..." alternative.  See above.
   kOutlineAtomicsFirst,
   kOutlineAtomicsLast = kOutlineAtomicsFirst + kArm64OutlineAtomicCount - 1,
 };
