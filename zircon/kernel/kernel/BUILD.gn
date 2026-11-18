@@ -392,32 +392,6 @@ kernel_bindgen_crate("idle-power-thread-bindings") {
   raw_lines = [ "#![no_std]" ]
 }
 
-kernel_bindgen_crate("semaphore-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/semaphore.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  # Layout contract only: the Rust `Semaphore` asserts its size, alignment and
-  # field offsets against the C++ `Semaphore`.
-  type_allowlist = [
-    "Semaphore",
-    "WaitQueue",
-    "std::atomic",
-  ]
-  opaque_types = [
-    "WaitQueue",
-    "std::atomic",
-  ]
-  function_blocklist = [ ".*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [ "non_camel_case_types" ]
-  raw_lines = [ "#![no_std]" ]
-}
-
 kernel_bindgen_crate("mutex-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/mutex.h" ]
@@ -512,7 +486,6 @@ kernel_rust_mod("kernel-rs") {
     ":owned-wait-queue-bindings",
     ":owned-wait-queue-pool-bindings",
     ":percpu-bindings",
-    ":semaphore-bindings",
     ":thread-layout-bindings",
     ":wait-queue-bindings",
     "//sdk/rust/zx-status",
