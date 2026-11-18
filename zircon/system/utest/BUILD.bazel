@@ -12,6 +12,7 @@ test_suite(
         "//zircon/system/utest/compiler:compiler-test",
         "//zircon/system/utest/cprng:cprng-test",
         "//zircon/system/utest/ctor:tests",
+        "//zircon/system/utest/debugger:tests",
         "//zircon/system/utest/dlopen-indirect-deps:tests",
         "//zircon/system/utest/errno:errno-test",
         "//zircon/system/utest/exit:exit-test",
