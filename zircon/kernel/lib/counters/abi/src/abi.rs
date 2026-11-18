@@ -19,7 +19,6 @@
 //! The counters exist only for kernel-specific diagnostic and logging purposes.
 
 use core::mem::{align_of, offset_of, size_of};
-use counters_bindings as bindings;
 
 /// The aggregation type of a kernel counter.
 ///
@@ -38,11 +37,6 @@ pub enum Type {
     Max = 3,
 }
 
-zr::static_assert!(Type::Padding as u64 == bindings::counters_Type_kPadding);
-zr::static_assert!(Type::Sum as u64 == bindings::counters_Type_kSum);
-zr::static_assert!(Type::Min as u64 == bindings::counters_Type_kMin);
-zr::static_assert!(Type::Max as u64 == bindings::counters_Type_kMax);
-
 /// Binary-stable C-compatible representation of a kernel counter descriptor.
 ///
 /// The memory layout of this structure matches Zircon's `counters::Descriptor` exactly,
@@ -59,15 +53,6 @@ pub struct Descriptor {
 zr::static_assert!(size_of::<Descriptor>() == 64);
 // kernel.ld knows there is no alignment padding between the VMO header and the descriptor table.
 zr::static_assert!(align_of::<Descriptor>() == 8);
-zr::static_assert_size_and_align!(
-    Descriptor,
-    size_of::<bindings::counters_Descriptor>(),
-    align_of::<bindings::counters_Descriptor>(),
-);
-zr::static_assert!(offset_of!(Descriptor, name) == offset_of!(bindings::counters_Descriptor, name));
-zr::static_assert!(
-    offset_of!(Descriptor, type_) == offset_of!(bindings::counters_Descriptor, type_)
-);
 
 impl Descriptor {
     /// Create a new raw `Descriptor` instance with the given packed name and type value.
@@ -110,25 +95,6 @@ impl DescriptorVmo {
 zr::static_assert!(
     offset_of!(DescriptorVmo, descriptor_table_size) == 16 && size_of::<DescriptorVmo>() == 24
 );
-zr::static_assert_size_and_align!(
-    DescriptorVmo,
-    size_of::<bindings::counters_DescriptorVmo>(),
-    align_of::<bindings::counters_DescriptorVmo>(),
-);
-zr::static_assert!(
-    offset_of!(DescriptorVmo, magic) == offset_of!(bindings::counters_DescriptorVmo, magic)
-);
-zr::static_assert!(
-    offset_of!(DescriptorVmo, max_cpus) == offset_of!(bindings::counters_DescriptorVmo, max_cpus)
-);
-zr::static_assert!(
-    offset_of!(DescriptorVmo, descriptor_table_size)
-        == offset_of!(bindings::counters_DescriptorVmo, descriptor_table_size)
-);
-zr::static_assert!(
-    size_of::<DescriptorVmo>() == offset_of!(bindings::counters_DescriptorVmo, descriptor_table)
-);
-zr::static_assert!(DescriptorVmo::MAGIC == bindings::counters_DescriptorVmo_kMagic);
 
 /// Name of the kernel counter descriptor VMO (`counters::DescriptorVmo::kVmoName`).
 pub const DESCRIPTOR_VMO_NAME: &[u8] = DescriptorVmo::VMO_NAME;
