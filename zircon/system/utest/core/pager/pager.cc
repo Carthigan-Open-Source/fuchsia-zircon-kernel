@@ -3741,10 +3741,10 @@ void WaitForData(const void* expected, const volatile void* data, size_t size) {
   // observe enough of the system to notice that we are actually performing undefined behavior.
   //
   // If we really wanted to insert this ASSERT here we could treat the kernel like a device and act
-  // like we are a driver and perform a read memory barrier (hw_rmb() in our ddk). This adds a
-  // dependency on the ddk and is, arguably, making things more confusing when we can simply leave
-  // it to the calling code to synchronize further with the kernel and perform a memcmp on a non
-  // volatile, but synchronized, reference to the data.
+  // like we are a driver and perform a read memory barrier (ReadDataMemoryBarrier() in
+  // //sdk/lib/memory_barriers). This adds a dependency on it and is, arguably, making things more
+  // confusing when we can simply leave it to the calling code to synchronize further with the
+  // kernel and perform a memcmp on a non volatile, but synchronized, reference to the data.
 }
 
 TEST(Pager, EarlyWakeOnSupply) {
