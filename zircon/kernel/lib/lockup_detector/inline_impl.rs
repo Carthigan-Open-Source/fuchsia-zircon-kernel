@@ -106,29 +106,14 @@ pub(super) fn call_if_outer_and_leave<F: FnOnce(&LockupDetectorState)>(
 ///   disabled must balance its own `begin`/`end` calls before returning.
 #[inline]
 pub unsafe fn lockup_begin(name: &'static CStr) {
-    // SAFETY: `name` is a NUL-terminated C string with static lifetime, and the caller upholds
-    // the rest of `lockup_begin_raw`'s contract.
-    unsafe { lockup_begin_raw(NonNull::from(name).cast()) };
+    // SAFETY: `curr_cpu_num()` is the calling CPU's valid index below `SMP_MAX_CPUS`, `name` is a
+    // NUL-terminated C string with static lifetime, and the caller upholds the remaining
+    // preconditions.
+    unsafe { lockup_begin_raw_on_cpu(curr_cpu_num(), NonNull::from(name).cast()) };
 }
 
-/// [`lockup_begin`] for callers, such as C++ `LOCKUP_BEGIN` or `MonitoredSpinLock` trampolines,
-/// that only have a thin pointer to `name` and must not pay to measure its length.
-///
-/// # Safety
-///
-/// - `name` must point to a NUL-terminated C string with static lifetime.
-/// - Preemption or interrupts must be disabled on the calling CPU and remain disabled until the
-///   matching [`lockup_end`] call on the same CPU.
-/// - Any interrupt handler on the same CPU that enters a critical section while preemption is
-///   disabled must balance its own `begin`/`end` calls before returning.
-#[inline]
-pub unsafe fn lockup_begin_raw(name: NonNull<c_char>) {
-    // SAFETY: `curr_cpu_num()` is the calling CPU's valid index below `SMP_MAX_CPUS`, and the
-    // caller upholds the remaining preconditions.
-    unsafe { lockup_begin_raw_on_cpu(curr_cpu_num(), name) };
-}
-
-/// [`lockup_begin_raw`] when the caller has already loaded `curr_cpu_num()` into `cpu`.
+/// [`lockup_begin`] when the caller has already loaded `curr_cpu_num()` into `cpu` and only has a
+/// thin pointer to `name`.
 ///
 /// # Safety
 ///
@@ -176,26 +161,4 @@ pub unsafe fn lockup_end() {
         // See comment in `lockup_begin_raw_on_cpu` at the point where `name` is stored.
         cs_state.name.store(ptr::null_mut(), Ordering::Relaxed);
     });
-}
-
-/// C++ FFI entry point for [`lockup_begin_raw`] (`LOCKUP_BEGIN` in `<lib/lockup_detector.h>`).
-///
-/// # Safety
-///
-/// As for [`lockup_begin_raw`].
-#[unsafe(export_name = "lockup_begin")]
-pub unsafe extern "C" fn rust_lockup_detector_begin(name: NonNull<c_char>) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { lockup_begin_raw(name) };
-}
-
-/// C++ FFI entry point for [`lockup_end`] (`LOCKUP_END` in `<lib/lockup_detector.h>`).
-///
-/// # Safety
-///
-/// As for [`lockup_end`].
-#[unsafe(export_name = "lockup_end")]
-pub unsafe extern "C" fn rust_lockup_detector_end() {
-    // SAFETY: Forwarded from the caller.
-    unsafe { lockup_end() };
 }

@@ -20,7 +20,7 @@ mod state;
 mod tests;
 
 pub use diagnostics::{can_dump_registers_and_backtrace, dump_registers_and_backtrace};
-pub use inline_impl::{lockup_begin, lockup_begin_raw, lockup_begin_raw_on_cpu, lockup_end};
+pub use inline_impl::{lockup_begin, lockup_begin_raw_on_cpu, lockup_end};
 
 #[cfg(any(ktest, console_enabled))]
 use core::ffi::CStr;
@@ -70,7 +70,7 @@ unsafe extern "C" {
     fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
 }
 
-/// Whether critical section instrumentation is compiled in (`LOCKUP_CRITICAL_SECTION_ENALBED`).
+/// Whether critical section instrumentation is compiled in.
 pub(super) const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
 
 // Counter for the number of lockups detected.
