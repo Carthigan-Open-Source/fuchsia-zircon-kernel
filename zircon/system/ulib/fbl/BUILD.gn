@@ -8,7 +8,15 @@ import("//build/zircon/zx_library.gni")
 # LINT.IfChange
 zx_library("fbl") {
   sdk = "source"
-  sdk_publishable = "internal"
+
+  # fbl is in the IDK only so in-tree targets built with the Bazel SDK rules
+  # (e.g. drivers) can use it at HEAD. It must never be stabilized or used
+  # outside the Fuchsia tree, hence the name.
+  # TODO(https://fxbug.dev/444521390): Remove fbl from the IDK.
+  sdk_publishable = "partner"
+  sdk_name = "fbl_deprecated"
+  sdk_area = "Kernel"
+  stable = false
   sdk_headers = [
     "fbl/algorithm.h",
     "fbl/alloc_checker.h",
