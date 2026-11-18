@@ -25,6 +25,7 @@ use libarch::EarlyTicks;
 
 use crate::arch_rs::{arch_early_init, arch_init, arch_late_init_percpu, arch_prevm_init};
 use crate::counters::define_kcounter;
+use crate::kernel::init::kernel_init;
 use crate::kernel::scheduler::{Scheduler, enable_new_wakeup_accounting};
 use crate::kernel::thread::{self, DEFAULT_PRIORITY};
 use crate::kernel::types::{BOOT_CPU_ID, SMP_MAX_CPUS, cpu_num_to_mask};
@@ -71,7 +72,6 @@ define_kcounter!(TIMELINE_INIT, "boot.timeline.init", Sum);
 unsafe extern "C" {
     fn dlog_init_early();
     fn topology_init();
-    fn kernel_init();
 }
 
 /// Called from arch code.

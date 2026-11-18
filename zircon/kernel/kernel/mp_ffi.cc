@@ -36,7 +36,6 @@ zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event);
 zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event, zx_instant_mono_t deadline,
                                               Interruptible interruptible);
 
-void rust_mp_init();
 void rust_mp_interrupt(uint8_t target, cpu_mask_t mask);
 void rust_mp_sync_exec(uint8_t target, cpu_mask_t mask, mp_sync_task_t task, void* context);
 zx_status_t rust_mp_hotplug_cpu_mask(cpu_mask_t mask);
@@ -79,8 +78,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* e
 }
 
 }  // extern "C"
-
-void mp_init() { rust_mp_init(); }
 
 void mp_interrupt(mp_ipi_target target, cpu_mask_t mask) {
   rust_mp_interrupt(static_cast<uint8_t>(target), mask);

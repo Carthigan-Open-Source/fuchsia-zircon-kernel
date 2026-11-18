@@ -518,7 +518,7 @@ impl PerCpu {
     /// (`lk_main` before `thread::current_become_idle()`) after `PerCpu::initialize_boot`, kernel
     /// heap initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any
     /// secondary processors are started.
-    unsafe fn initialize_secondaries_begin() {
+    pub unsafe fn initialize_secondaries_begin() {
         // SAFETY: Caller guarantees `CpuDistanceMap::Initialize` has succeeded.
         let processor_count = unsafe { CpuDistanceMap::get() }.cpu_count();
         assert!(processor_count > 0 && processor_count <= SMP_MAX_CPUS);
@@ -711,21 +711,4 @@ impl PerCpu {
     pub fn for_each<F: FnMut(cpu_num_t, &Self)>(mut func: F) {
         Self::iter().for_each(|(cpu_num, percpu)| func(cpu_num, percpu));
     }
-}
-
-/// FFI entry point for `percpu::InitializeSecondariesBegin()`.
-///
-/// # Safety
-///
-/// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
-/// (`lk_main` before `current_become_idle()`) after `PerCpu::initialize_boot()`, kernel heap
-/// initialization, and `CpuDistanceMap::Initialize` have succeeded, and before any secondary
-/// processors are started.
-// TODO(https://fxbug.dev/575987745): Remove once C++ `kernel_init()` is migrated to Rust.
-// SAFETY: Exported symbol matches `extern "C" void rust_percpu_initialize_secondaries_begin()` in
-// `<kernel/percpu.h>` and has no other definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_percpu_initialize_secondaries_begin() {
-    // SAFETY: Caller upholds `PerCpu::initialize_secondaries_begin` invariants.
-    unsafe { PerCpu::initialize_secondaries_begin() };
 }

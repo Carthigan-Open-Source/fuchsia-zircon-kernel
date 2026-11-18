@@ -17,6 +17,7 @@ pub mod dpc;
 pub mod event;
 pub mod event_limiter;
 pub mod idle_power_thread;
+pub mod init;
 #[cfg(ktest)]
 mod intensive_thread_test;
 pub mod interrupt;

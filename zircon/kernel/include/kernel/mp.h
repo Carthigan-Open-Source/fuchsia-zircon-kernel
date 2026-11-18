@@ -30,8 +30,6 @@ enum class mp_ipi : uint8_t { GENERIC, RESCHEDULE, INTERRUPT, HALT };
 // serve as shortcuts and potentially optimizations in the lower layers.
 enum class mp_ipi_target : uint8_t { MASK, ALL, ALL_BUT_LOCAL };
 
-void mp_init();
-
 // Trigger an interrupt on another cpu without a corresponding reschedule.
 // Used by the hypervisor to trigger a vmexit.
 void mp_interrupt(mp_ipi_target, cpu_mask_t mask);

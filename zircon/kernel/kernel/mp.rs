@@ -1190,11 +1190,6 @@ init::lk_init_hook!(
 // FFI exports for C++ callers in `mp_ffi.cc`.
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_init() {
-    init();
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_interrupt(target: u8, mask: cpu_mask_t) {
     interrupt(MpIpiTarget::from_raw(target), mask);
 }
