@@ -23,7 +23,6 @@ kernel_rust_mod("amlogic_s912-rs") {
 }
 
 source_set("amlogic_s912") {
-  sources = [ "hdcp_ffi.cc" ]
   public_deps = [ ":headers" ]
   deps = [ ":amlogic_s912-rs" ]
 }

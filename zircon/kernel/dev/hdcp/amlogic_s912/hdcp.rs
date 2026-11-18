@@ -12,10 +12,8 @@ use core::ptr::with_exposed_provenance_mut;
 use regio::{Mmio, MmioBank, MmioPtr, Offset, RwSafe};
 use zbi::DcfgAmlogicHdcpDriver;
 
-// Mirrors the size/align `static_assert`s in `hdcp_ffi.cc` and the field offsets checked in
-// `abi_type_validator.cc`.
-zr::static_assert!(core::mem::size_of::<DcfgAmlogicHdcpDriver>() == 24);
-zr::static_assert!(core::mem::align_of::<DcfgAmlogicHdcpDriver>() == 8);
+// Layout assertions matching `zbi_dcfg_amlogic_hdcp_driver_t` in `abi_type_validator.cc`.
+zr::static_assert_size_and_align!(DcfgAmlogicHdcpDriver, 24, 8);
 zr::static_assert!(core::mem::offset_of!(DcfgAmlogicHdcpDriver, preset_phys) == 0);
 zr::static_assert!(core::mem::offset_of!(DcfgAmlogicHdcpDriver, hiu_phys) == 8);
 zr::static_assert!(core::mem::offset_of!(DcfgAmlogicHdcpDriver, hdmitx_phys) == 16);
@@ -84,7 +82,7 @@ fn hdmitx_writereg(top: [Reg32; 2], dwc: [Reg32; 2], addr: u32, data: u32) {
 /// Must only be called during platform device initialization. The physical addresses in
 /// `config` must be the Amlogic S912 PRESET, HIU and HDMITX register blocks (each 4-byte
 /// aligned), covered by the peripheral memory map.
-pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
+unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     assert!(config.preset_phys != 0);
     assert!(config.hiu_phys != 0);
     assert!(config.hdmitx_phys != 0);
@@ -184,13 +182,13 @@ pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     let _ = arm_smccc_smc(0x82000012, 0, 0, 0, 0, 0, 0, 0);
 }
 
-/// Initializes the driver from `AmlogicS912HdcpInit` in `hdcp_ffi.cc`.
+/// C-ABI entry point invoked during platform driver handoff.
 ///
 /// # Safety
 ///
 /// Same as [`amlogic_s912_hdcp_init`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
+pub unsafe extern "C" fn AmlogicS912HdcpInit(config: &DcfgAmlogicHdcpDriver) {
     // SAFETY: The caller upholds the requirements of `amlogic_s912_hdcp_init`.
     unsafe { amlogic_s912_hdcp_init(config) };
 }
