@@ -6210,7 +6210,7 @@ impl Scheduler {
             // and the thread is in a run queue protected by the same lock.
             let is_critical = self.is_critical_deadline_thread(eligible_thread);
             let queue = if is_critical { critical_queue } else { deadline_queue };
-            (*queue).erase_raw(eligible_thread);
+            pin_run_queue(queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
                 ktrace_rs::resolve_string!("tqe_deque_deadline"),
                 eligible_thread,
@@ -6294,7 +6294,7 @@ impl Scheduler {
 
             // Same argument as before for `MarkHasOwnedThreadAccess(*eligible_thread)`:
             // we are holding `queue_lock_`, and we just found this thread in the scheduler.
-            (*fair_queue).erase_raw(eligible_thread);
+            pin_run_queue(fair_queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
                 ktrace_rs::resolve_string!("tqe_deque_fair"),
                 eligible_thread,
@@ -6387,7 +6387,7 @@ impl Scheduler {
                 // `eligible_thread`'s scheduler variables may be accessed here: `queue_lock_` is held
                 // and the thread is in a run queue protected by the same lock.
                 let fair_queue = self.fair_run_queue_mut();
-                (*fair_queue).erase_raw(eligible_thread);
+                pin_run_queue(fair_queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
                     ktrace_rs::resolve_string!("tqe_deque_earlier_fair"),
                     eligible_thread,
@@ -6440,7 +6440,7 @@ impl Scheduler {
                 } else {
                     self.deadline_queue_mut()
                 };
-                (*queue).erase_raw(eligible_thread);
+                pin_run_queue(queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
                     ktrace_rs::resolve_string!("tqe_deque_earlier_deadline"),
                     eligible_thread,
@@ -6527,14 +6527,14 @@ impl Scheduler {
                 self.monotonic_to_variable_in_place(&mut (*state_ptr).finish_time);
 
                 let fair_queue = self.fair_run_queue_mut();
-                (*fair_queue).insert_raw(thread);
+                pin_run_queue(fair_queue).insert_raw(thread);
             } else {
                 let queue = if is_critical {
                     self.critical_deadline_queue_mut()
                 } else {
                     self.deadline_queue_mut()
                 };
-                (*queue).insert_raw(thread);
+                pin_run_queue(queue).insert_raw(thread);
             }
 
             if !matches!(placement, Placement::Adjustment) {
@@ -6573,7 +6573,7 @@ impl Scheduler {
                 self.deadline_queue_mut()
             };
 
-            (*queue).erase_raw(thread);
+            pin_run_queue(queue).erase_raw(thread);
 
             if is_fair {
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
@@ -8063,6 +8063,30 @@ pub type RunQueueObserver =
 pub type RunQueue =
     WavlTree<(SchedTime, usize), *mut Thread, DefaultObjectTag, TrackingSize, RunQueueObserver>;
 
+/// Returns a pinned mutable reference to the run queue at `rq`, for mutating it.
+///
+/// Every `RunQueue` is the opaque storage of a C++ `Scheduler::RunQueue`, which is neither
+/// copyable nor movable. It is initialized in place by `rust_kernel_run_queue_init` and stays at
+/// that address until `rust_kernel_run_queue_destroy` drops it in place. Usually it is embedded in
+/// the `RustSchedulerState` of a per-CPU `Scheduler`, but tests may also construct a standalone
+/// `Scheduler::RunQueue` (e.g. on the stack).
+///
+/// # Safety
+///
+/// - `rq` must point to a valid `RunQueue` initialized by `rust_kernel_run_queue_init`, and `*rq`
+///   must remain pinned at `rq` (neither moved nor overwritten) until it is dropped in place by
+///   `rust_kernel_run_queue_destroy`.
+/// - The caller must have exclusive access to `*rq`: no other reference to it may be live for
+///   `'a`. For a run queue owned by a `Scheduler`, this means holding that scheduler's
+///   `queue_lock_`.
+#[inline]
+unsafe fn pin_run_queue<'a>(rq: *mut RunQueue) -> Pin<&'a mut RunQueue> {
+    // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` to which it has exclusive
+    // access for `'a`, and that `*rq` stays pinned at `rq` until `rust_kernel_run_queue_destroy`
+    // drops it in place.
+    unsafe { Pin::new_unchecked(&mut *rq) }
+}
+
 #[inline]
 fn accept_all(_: *mut Thread) -> bool {
     true
@@ -8220,29 +8244,36 @@ pub unsafe fn find_earliest_eligible_thread(
 /// Inserts a thread into the run queue.
 ///
 /// # Safety
-/// The caller must ensure that `rq` points to a valid, pinned `RunQueue` and
-/// `thread` points to a valid `Thread` that is not currently in any container.
-/// The caller must hold the appropriate queue locks.
+/// - `rq` must satisfy the requirements of `pin_run_queue`: it points to a valid `RunQueue` that
+///   stays pinned until `rust_kernel_run_queue_destroy`, and the caller has exclusive access to it
+///   for the duration of the call (e.g. holds the owning `Scheduler`'s `queue_lock_`).
+/// - `thread` must point to a valid `Thread` that is not currently in any container, and must
+///   remain valid and at the same address while it is linked into `rq`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_kernel_run_queue_insert(rq: *mut RunQueue, thread: *mut Thread) {
-    // SAFETY: The caller guarantees `rq` is valid and holds the scheduler's `queue_lock_`.
-    let rq = unsafe { &mut *rq };
-    // SAFETY: The caller guarantees `thread` is valid and not currently in any container.
+    // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` that stays pinned until
+    // `rust_kernel_run_queue_destroy`, and that it has exclusive access to it for this call.
+    let rq = unsafe { pin_run_queue(rq) };
+    // SAFETY: The caller guarantees `thread` is valid, not currently in any container, and stays
+    // valid and in place while linked into `rq`.
     unsafe { rq.insert_raw(thread) };
 }
 
 /// Erases a thread from the run queue.
 ///
 /// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue` and `thread`
-/// points to a valid `Thread`. The caller must hold the appropriate queue locks.
+/// - `rq` must satisfy the requirements of `pin_run_queue`: it points to a valid `RunQueue` that
+///   stays pinned until `rust_kernel_run_queue_destroy`, and the caller has exclusive access to it
+///   for the duration of the call (e.g. holds the owning `Scheduler`'s `queue_lock_`).
+/// - `thread` must point to a valid `Thread` that is currently in `rq`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_kernel_run_queue_erase(
     rq: *mut RunQueue,
     thread: *mut Thread,
 ) -> *mut Thread {
-    // SAFETY: The caller guarantees `rq` is valid and holds the scheduler's `queue_lock_`.
-    let rq = unsafe { &mut *rq };
+    // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` that stays pinned until
+    // `rust_kernel_run_queue_destroy`, and that it has exclusive access to it for this call.
+    let rq = unsafe { pin_run_queue(rq) };
     // SAFETY: The caller guarantees `thread` is valid and currently in `rq`.
     unsafe { rq.erase_raw(thread) }.unwrap_or(core::ptr::null_mut())
 }
@@ -12738,7 +12769,7 @@ impl Scheduler {
                             (*cpp_thread_get_queue_state(thread)).disposition(),
                             QueueDisposition::Enqueued
                         );
-                        (*run_queue).erase_raw(thread);
+                        pin_run_queue(run_queue).erase_raw(thread);
                         (*scheduler).remove(now, thread, current_cpu);
                         debug_assert_eq!(
                             (*cpp_thread_get_queue_state(thread)).disposition(),
@@ -13357,7 +13388,7 @@ impl Scheduler {
                         (*cpp_thread_get_queue_state(found)).disposition(),
                         QueueDisposition::Enqueued
                     );
-                    (*run_queue).erase_raw(found);
+                    pin_run_queue(run_queue).erase_raw(found);
                     (*this).remove(dequeue_now, found, current_cpu);
                     debug_assert_eq!(
                         (*cpp_thread_get_queue_state(found)).disposition(),

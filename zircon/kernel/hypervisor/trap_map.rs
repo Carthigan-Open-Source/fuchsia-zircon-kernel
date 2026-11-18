@@ -159,6 +159,7 @@ impl BlockingPortAllocator {
 #[derive(WavlTreeContainable)]
 #[pin_data]
 pub struct Trap {
+    #[pin]
     #[wavl_node]
     wavl_node: WavlTreeNode<Trap>,
     // Safety invariant: Holds the non-null root `SharedReadWrite` allocation pointer of this
@@ -392,8 +393,10 @@ impl TrapMap {
 
         ksync::lock!(let mut guard = self.lock.lock());
         // SAFETY: `guard` holds `self.lock`, which guards `traps`, and we hold exclusive mutable
-        // access to its lock token.
-        let traps = unsafe { traps.get_mut(guard.as_mut().token_mut()) };
+        // access to its lock token. `traps` is a `#[pin]` field of `TrapMap`, which is only ever
+        // constructed in place via `TrapMap::new()` (`rust_trap_map_new`) and never moved, so the
+        // tree stays pinned.
+        let mut traps = unsafe { traps.get_pinned_mut_locked(guard.as_mut().token_mut()) };
         let mut iter = traps.upper_bound(&addr);
         // If `upper_bound()` does not return `end()`, check if the range intersects.
         if let Some(trap) = iter.get()
@@ -408,7 +411,7 @@ impl TrapMap {
         {
             return Err(Status::ALREADY_EXISTS);
         }
-        traps.insert(range);
+        traps.as_mut().insert(range);
         Ok(())
     }
 
@@ -420,10 +423,9 @@ impl TrapMap {
         };
 
         let found_ptr = {
-            ksync::lock!(let mut guard = self.lock.lock());
-            // SAFETY: `guard` holds `self.lock`, which guards `traps` (`WavlTree::upper_bound`
-            // takes `&mut self`).
-            let traps = unsafe { traps.get_mut(guard.token_mut()) };
+            ksync::lock!(let guard = self.lock.lock());
+            // SAFETY: `guard` holds `self.lock`, which guards `traps`.
+            let traps = unsafe { traps.get(guard.token()) };
             let mut iter = traps.upper_bound(&addr);
             iter.move_prev();
             let Some(trap) = iter.get() else {
@@ -433,8 +435,8 @@ impl TrapMap {
             trap.self_ptr
         };
         // SAFETY: By `Trap::self_ptr`'s safety invariant, `found_ptr` is the pinned root heap
-        // allocation pointer created in `Trap::new` (not derived from the lock-guarded `&mut
-        // TrapTree` reference, which has already been dropped). Traps are never removed from
+        // allocation pointer created in `Trap::new` (not derived from the lock-guarded `&TrapTree`
+        // reference, which has already been dropped). Traps are never removed from
         // `TrapMap` until `TrapMap` itself is dropped, and `WavlTree` only mutates the intrusive
         // `wavl_node` (which has interior mutability via `UnsafeCell`), so forming `&Trap` with
         // the lifetime of `&self` is sound.

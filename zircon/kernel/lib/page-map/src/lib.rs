@@ -65,8 +65,6 @@ pub struct PageMap {
     lock: KMutex<TrackedCriticalMutex>,
 
     #[pin]
-    // TODO(https://fxbug.dev/536051491): Remove this once WavlTree is pin-aware.
-    #[ksync(unpinned)]
     #[guarded_by(lock)]
     map: WavlTree<Key, UniquePtr<Entry>>,
 

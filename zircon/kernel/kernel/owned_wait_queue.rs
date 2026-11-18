@@ -999,11 +999,13 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     /// before this queue's lock is released, after the transient states which that invariant
     /// permits).
     #[inline(always)]
-    pub(crate) unsafe fn collection_mut(&mut self) -> &mut WaitQueueCollection {
+    pub(crate) unsafe fn collection_mut(&mut self) -> Pin<&mut WaitQueueCollection> {
         let (queue, token) = self.split_mut();
         // SAFETY: As in `collection`; the unique borrow of `self` ensures no other reference to
-        // `base.collection` is live.
-        unsafe { queue.base.collection.get_mut(token) }
+        // `base.collection` is live. `base.collection` is a `#[pin]` field of the `!Unpin`
+        // `WaitQueueBase`, which is only ever constructed in place (`init_with_magic`) and never
+        // moved, so the collection stays pinned.
+        unsafe { queue.base.collection.get_pinned_mut_locked(token) }
     }
 
     /// Returns the current owner of this queue, if any.

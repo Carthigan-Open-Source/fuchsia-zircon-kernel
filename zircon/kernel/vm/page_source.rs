@@ -1015,19 +1015,43 @@ impl PageSource {
         Ok(src)
     }
 
-    /// Returns the trees of outstanding requests.
+    /// Returns the tree of outstanding requests of type `ty`.
+    ///
+    /// # Safety
+    ///
+    /// No mutable reference to the trees (see `outstanding_requests_mut`) may be live for the
+    /// lifetime of the returned reference.
+    unsafe fn outstanding_requests<'a>(
+        &'a self,
+        token: &'a LockToken<'_, PageSourceMtxClass>,
+        ty: PageRequestType,
+    ) -> &'a RequestTree {
+        // SAFETY: `token` proves `page_source_mtx` is held, and the caller guarantees there are no
+        // live mutable references to the trees.
+        unsafe { &self.outstanding_request_trees.get_unchecked(token)[ty as usize] }
+    }
+
+    /// Returns the tree of outstanding requests of type `ty`, for mutating it.
     ///
     /// # Safety
     ///
     /// No other reference to the trees may be live for the lifetime of the returned reference.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn outstanding_requests<'a>(
+    unsafe fn outstanding_requests_mut<'a>(
         &'a self,
         token: &'a LockToken<'_, PageSourceMtxClass>,
-    ) -> &'a mut [RequestTree; PageRequestType::COUNT] {
+        ty: PageRequestType,
+    ) -> Pin<&'a mut RequestTree> {
         // SAFETY: `token` proves `page_source_mtx` is held, and the caller guarantees there are no
-        // other live references to the trees.
-        unsafe { self.outstanding_request_trees.get_mut_unchecked(token) }
+        // other live references to the trees. `outstanding_request_trees` is a `#[pin]` field of
+        // `PageSource`, which is only constructed in place (by `pin_make_ref_counted!` in
+        // `PageSource::create`) and never moved, and elements of a pinned array are never moved
+        // either, so the tree stays pinned for as long as it is alive.
+        unsafe {
+            Pin::new_unchecked(
+                &mut self.outstanding_request_trees.get_mut_unchecked(token)[ty as usize],
+            )
+        }
     }
 
     /// Returns the list of requests overlapping `request`.
@@ -1262,10 +1286,9 @@ impl PageSource {
                 continue;
             }
             // SAFETY: No other reference to the trees is live.
-            while !unsafe { self.outstanding_requests(token) }[ty as usize].is_empty() {
+            while !unsafe { self.outstanding_requests(token, ty) }.is_empty() {
                 // SAFETY: No other reference to the trees is live.
-                let req =
-                    unsafe { self.outstanding_requests(token) }[ty as usize].pop_front().unwrap();
+                let req = unsafe { self.outstanding_requests_mut(token, ty) }.pop_front().unwrap();
                 {
                     // SAFETY: Requests in the tree are live, as their owners must take this lock
                     // to cancel them before they are destroyed.
@@ -1286,8 +1309,7 @@ impl PageSource {
         // No writebacks supported yet.
         // SAFETY: No other reference to the trees is live.
         debug_assert!(
-            unsafe { self.outstanding_requests(token) }[PageRequestType::Writeback as usize]
-                .is_empty()
+            unsafe { self.outstanding_requests(token, PageRequestType::Writeback) }.is_empty()
         );
 
         // SAFETY: `detached` transitioned from false to true under `page_source_mtx`, so
@@ -1476,8 +1498,8 @@ impl PageSource {
         // target request's start offset is less than the end.
         // SAFETY: No other reference to the trees is live while the cursor exists; the helpers
         // called below only access request fields and overlap lists.
-        let tree = &mut unsafe { self.outstanding_requests(token) }[ty as usize];
-        let mut start = tree.upper_bound(&offset);
+        let tree = unsafe { self.outstanding_requests_mut(token, ty) };
+        let mut start = tree.upper_bound_mut(&offset);
         while let Some(cur) = start.get().map(NonNull::from) {
             // SAFETY: Requests in the tree are live, as their owners must take this lock to cancel
             // them before they are destroyed.
@@ -1699,9 +1721,8 @@ impl PageSource {
         request.init(token, RefPtr::from_ref(self), offset, ty, vmo_debug_info);
         let request = request.get_ref();
 
-        let ty_index = ty as usize;
-        // SAFETY: No other reference to the trees is live.
-        let node = unsafe { self.outstanding_requests(token) }[ty_index]
+        // SAFETY: No mutable reference to the trees is live.
+        let node = unsafe { self.outstanding_requests(token, ty) }
             .upper_bound(&offset)
             .get()
             .map(NonNull::from);
@@ -1740,14 +1761,12 @@ impl PageSource {
         len: u64,
     ) {
         debug::ltracef_level!(2, "{:p} {:p}\n", self, request);
-        let ty_index = ty as usize;
-        debug_assert!(ty_index < PageRequestType::COUNT);
         debug_assert!(request.is_initialized());
         debug_assert!(self.supports_page_request_type(ty));
         // Find the node with the smallest endpoint greater than offset and then
         // check to see if offset falls within that node.
-        // SAFETY: No other reference to the trees is live.
-        let overlap = unsafe { self.outstanding_requests(token) }[ty_index]
+        // SAFETY: No mutable reference to the trees is live.
+        let overlap = unsafe { self.outstanding_requests(token, ty) }
             .upper_bound(&offset)
             .get()
             .map(NonNull::from);
@@ -1779,7 +1798,7 @@ impl PageSource {
                 // and it remains live until it is removed from the tree (under this lock).
                 assert!(
                     unsafe {
-                        self.outstanding_requests(token)[ty_index]
+                        self.outstanding_requests_mut(token, ty)
                             .insert_or_find_raw(NonNull::from(request))
                     }
                     .is_ok()
@@ -1909,9 +1928,8 @@ impl PageSource {
         if !request.is_initialized() {
             return;
         }
-        let ty_index = request.cur_type() as usize;
-        debug_assert!(ty_index < PageRequestType::COUNT);
-        debug_assert!(self.supports_page_request_type(request.cur_type()));
+        let ty = request.cur_type();
+        debug_assert!(self.supports_page_request_type(ty));
 
         // SAFETY: `request` is associated with this source and no other reference to its overlap
         // list is live.
@@ -1919,8 +1937,8 @@ impl PageSource {
         if request.in_overlap_list(token) {
             debug::ltracef!("Overlap node\n");
             // This node is overlapping some other node, so just remove the request
-            // SAFETY: No other reference to the trees is live.
-            let main_node = unsafe { self.outstanding_requests(token) }[ty_index]
+            // SAFETY: No mutable reference to the trees is live.
+            let main_node = unsafe { self.outstanding_requests(token, ty) }
                 .upper_bound(&request.cur_offset())
                 .get()
                 .map(NonNull::from);
@@ -1954,8 +1972,8 @@ impl PageSource {
             // SAFETY: No other reference to the trees is live, `request` is in this tree, and
             // `new_node` is not in any tree and remains live until it is removed (under this lock).
             unsafe {
-                let tree = &mut self.outstanding_requests(token)[ty_index];
-                let _ = tree.erase_raw(request as *const PageRequest as *mut PageRequest);
+                let mut tree = self.outstanding_requests_mut(token, ty);
+                let _ = tree.as_mut().erase_raw(request as *const PageRequest as *mut PageRequest);
                 assert!(tree.insert_or_find_raw(NonNull::from(new_node)).is_ok());
             }
 
@@ -1970,7 +1988,7 @@ impl PageSource {
             // This node is an outstanding request with no overlap
             // SAFETY: No other reference to the trees is live and `request` is in this tree.
             let _ = unsafe {
-                self.outstanding_requests(token)[ty_index]
+                self.outstanding_requests_mut(token, ty)
                     .erase_raw(request as *const PageRequest as *mut PageRequest)
             };
             // SAFETY: `self` is not closed and `request` is currently owned by

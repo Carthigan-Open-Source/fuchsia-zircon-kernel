@@ -588,7 +588,7 @@ fn wq_trace_depth(collection: *const WaitQueueCollection, depth: u32) {
 
 /// The collection of threads currently blocked in a wait queue.
 // Safety invariant: Every `Thread` in `threads` remains valid and alive for the duration of
-// its membership in `threads`, and any `&WaitQueueCollection` or `&mut WaitQueueCollection`
+// its membership in `threads`, and any `&WaitQueueCollection` or `Pin<&mut WaitQueueCollection>`
 // reference only exists while the containing `WaitQueueBase`'s `ChainLock`
 // (`WaitQueueLockClass`) is held (or under exclusive access in unit tests).
 #[pin_data(PinnedDrop)]
@@ -694,11 +694,11 @@ impl WaitQueueCollection {
     ///   equal to `DurationMono::INFINITE` when `debug_assertions` are enabled), and remains valid
     ///   and alive until it is removed from this collection.
     #[inline]
-    pub(crate) unsafe fn insert(&mut self, thread: &mut ChainLockProof<'_, Thread>) {
-        wq_trace_depth(self, self.count() + 1);
+    pub(crate) unsafe fn insert(self: Pin<&mut Self>, thread: &mut ChainLockProof<'_, Thread>) {
+        wq_trace_depth(&*self, self.count() + 1);
 
         let wq_state = &thread.owner().wait_queue_state;
-        // SAFETY: The thread's lock is held via `thread` and the queue lock via `&mut self`; the
+        // SAFETY: The thread's lock is held via `thread` and the queue lock via `self`; the
         // thread is not yet in the tree, so nothing else touches its sort key or subtree
         // deadline.
         unsafe {
@@ -710,7 +710,8 @@ impl WaitQueueCollection {
         // SAFETY: The thread is not in any wait queue, and remains valid and alive (caller's
         // contract).
         let inserted =
-            unsafe { self.threads.insert_or_find_raw(NonNull::from(thread.owner())) }.is_ok();
+            unsafe { self.project().threads.insert_or_find_raw(NonNull::from(thread.owner())) }
+                .is_ok();
         debug_assert!(inserted);
     }
 
@@ -725,12 +726,13 @@ impl WaitQueueCollection {
     /// - Every node currently in `self` points to a valid, live [`Thread`].
     /// - `thread.owner()` is currently a member of `self`.
     #[inline]
-    pub(crate) unsafe fn remove(&mut self, thread: &mut ChainLockProof<'_, Thread>) {
-        wq_trace_depth(self, self.count() - 1);
+    pub(crate) unsafe fn remove(self: Pin<&mut Self>, thread: &mut ChainLockProof<'_, Thread>) {
+        wq_trace_depth(&*self, self.count() - 1);
 
         // SAFETY: The caller guarantees `thread.owner()` is a member of this collection.
-        let erased =
-            unsafe { self.threads.erase_raw(core::ptr::from_ref(thread.owner()).cast_mut()) };
+        let erased = unsafe {
+            self.project().threads.erase_raw(core::ptr::from_ref(thread.owner()).cast_mut())
+        };
         debug_assert!(erased.is_some());
 
         // In a debug build, zero out the sort key now that we have left the
@@ -738,7 +740,7 @@ impl WaitQueueCollection {
         // value is zero during insertion, however it is not strictly needed in a
         // production build and can be skipped.
         if cfg!(debug_assertions) {
-            // SAFETY: The thread's lock is held via `thread` and the queue lock via `&mut self`;
+            // SAFETY: The thread's lock is held via `thread` and the queue lock via `self`;
             // the thread is no longer in the tree, so nothing else touches its sort key.
             unsafe {
                 *thread.owner().wait_queue_state.blocked_threads_tree_sort_key.get() =
@@ -900,11 +902,13 @@ impl ChainLockProof<'_, WaitQueueBase> {
     /// [`OwnedWaitQueue`](crate::kernel::owned_wait_queue::OwnedWaitQueue)
     /// (`self.owner().magic() == OWNED_MAGIC`), the caller must maintain the `OwnedWaitQueue`
     /// safety invariants between `collection` and `inherited_scheduler_state_storage`.
-    pub(crate) unsafe fn collection_mut(&mut self) -> &mut WaitQueueCollection {
+    pub(crate) unsafe fn collection_mut(&mut self) -> Pin<&mut WaitQueueCollection> {
         let (owner, token) = self.split_mut();
         // SAFETY: As in `collection`; the unique borrow of `self` ensures no other reference to
-        // `collection` is live.
-        unsafe { owner.collection.get_mut(token) }
+        // `collection` is live. `collection` is a `#[pin]` field of the `!Unpin`
+        // `WaitQueueBase`, which is only ever constructed in place (`init_with_magic`) and never
+        // moved, so the collection stays pinned.
+        unsafe { owner.collection.get_pinned_mut_locked(token) }
     }
 
     /// Returns `true` if no threads are currently blocked in this wait queue.
@@ -1622,11 +1626,13 @@ impl ChainLockProof<'_, WaitQueue> {
     }
 
     /// Returns the collection of blocked threads mutably.
-    pub(crate) fn collection_mut(&mut self) -> &mut WaitQueueCollection {
+    pub(crate) fn collection_mut(&mut self) -> Pin<&mut WaitQueueCollection> {
         let (queue, token) = self.split_mut();
         // SAFETY: As in `collection`; the unique borrow of `self` ensures no other reference to
-        // `base.collection` is live.
-        unsafe { queue.base.collection.get_mut(token) }
+        // `base.collection` is live. `base.collection` is a `#[pin]` field of the `!Unpin`
+        // `WaitQueueBase`, which is only ever constructed in place (`init_with_magic`) and never
+        // moved, so the collection stays pinned.
+        unsafe { queue.base.collection.get_pinned_mut_locked(token) }
     }
 
     /// Returns `true` if no threads are currently blocked in this wait queue.
@@ -3546,20 +3552,16 @@ mod tests {
             ///
             /// Same preconditions as [`WaitQueueCollection::insert`].
             unsafe fn insert(&mut self, thread: &mut ChainLockProof<'_, Thread>) {
-                // SAFETY: `self.wqc` is never moved through this mutable reference (`insert` only
-                // mutates the pinned WAVL tree in place), and the caller upholds `insert`'s
-                // preconditions.
-                unsafe { self.wqc.as_mut().get_unchecked_mut().insert(thread) };
+                // SAFETY: The caller upholds `insert`'s preconditions.
+                unsafe { self.wqc.as_mut().insert(thread) };
             }
 
             /// # Safety
             ///
             /// Same preconditions as [`WaitQueueCollection::remove`].
             unsafe fn remove(&mut self, thread: &mut ChainLockProof<'_, Thread>) {
-                // SAFETY: `self.wqc` is never moved through this mutable reference (`remove` only
-                // mutates the pinned WAVL tree in place), and the caller upholds `remove`'s
-                // preconditions.
-                unsafe { self.wqc.as_mut().get_unchecked_mut().remove(thread) };
+                // SAFETY: The caller upholds `remove`'s preconditions.
+                unsafe { self.wqc.as_mut().remove(thread) };
             }
         }
 
@@ -3714,14 +3716,14 @@ mod tests {
             |token| {
                 let mut wq_guard = OwnerGuard::new(&*wq, token);
                 let mut wq_proof = wq_guard.proof();
-                let wqc = wq_proof.collection_mut();
+                let mut wqc = wq_proof.collection_mut();
 
                 let t0 = threads.get(0);
                 let mut t0_guard = OwnerGuard::acquire_or_backoff(t0, token).expect("uncontended");
 
                 // SAFETY: `t0` is a live test thread whose lock `t0_guard` holds, and it is not
                 // in any queue.
-                unsafe { wqc.insert(&mut t0_guard.proof()) };
+                unsafe { wqc.as_mut().insert(&mut t0_guard.proof()) };
                 let finish_time = t0_guard.proof().scheduler_state().finish_time();
                 // SAFETY: `t0`'s lock is held by `t0_guard` and the queue lock by `wq_guard`,
                 // which are the only locks the sort key is written under.
@@ -3735,7 +3737,7 @@ mod tests {
                 );
 
                 // SAFETY: `t0` is a member of `wqc` and its lock is held by `t0_guard`.
-                unsafe { wqc.remove(&mut t0_guard.proof()) };
+                unsafe { wqc.as_mut().remove(&mut t0_guard.proof()) };
                 // SAFETY: As above; `t0` is no longer in the tree, so `subtree_min_deadline` is
                 // not written by anyone either.
                 let (sort_key, subtree_best) = unsafe {
@@ -3803,7 +3805,7 @@ mod tests {
         ChainLockTransaction::until_done(IRQ_SAVE_OPTION, clt_tag!("test_min_deadline"), |token| {
             let mut wq_guard = OwnerGuard::new(&*wq, token);
             let mut wq_proof = wq_guard.proof();
-            let wqc = wq_proof.collection_mut();
+            let mut wqc = wq_proof.collection_mut();
 
             let (t0, t1, t2) = (threads.get(0), threads.get(1), threads.get(2));
             let mut t0_guard = OwnerGuard::acquire_or_backoff(t0, token).expect("uncontended");
@@ -3816,22 +3818,22 @@ mod tests {
             // and is inserted only while not in any queue and removed only while a member of
             // `wqc`.
             unsafe {
-                wqc.insert(&mut t0_guard.proof());
+                wqc.as_mut().insert(&mut t0_guard.proof());
                 mins[1] = wqc.min_inheritable_relative_deadline();
 
-                wqc.insert(&mut t1_guard.proof());
+                wqc.as_mut().insert(&mut t1_guard.proof());
                 mins[2] = wqc.min_inheritable_relative_deadline();
 
-                wqc.insert(&mut t2_guard.proof());
+                wqc.as_mut().insert(&mut t2_guard.proof());
                 mins[3] = wqc.min_inheritable_relative_deadline();
 
-                wqc.remove(&mut t2_guard.proof());
+                wqc.as_mut().remove(&mut t2_guard.proof());
                 mins[4] = wqc.min_inheritable_relative_deadline();
 
-                wqc.remove(&mut t1_guard.proof());
+                wqc.as_mut().remove(&mut t1_guard.proof());
                 mins[5] = wqc.min_inheritable_relative_deadline();
 
-                wqc.remove(&mut t0_guard.proof());
+                wqc.as_mut().remove(&mut t0_guard.proof());
                 mins[6] = wqc.min_inheritable_relative_deadline();
             }
 
@@ -3877,7 +3879,7 @@ mod tests {
             |token| {
                 let mut wq_guard = OwnerGuard::new(&*wq, token);
                 let mut wq_proof = wq_guard.proof();
-                let wqc = wq_proof.collection_mut();
+                let mut wqc = wq_proof.collection_mut();
 
                 let (t0, t1) = (threads.get(0), threads.get(1));
                 let mut t0_guard = OwnerGuard::acquire_or_backoff(t0, token).expect("uncontended");
@@ -3889,17 +3891,17 @@ mod tests {
                 // `OwnerGuard`, and is inserted only while not in any queue and removed only
                 // while a member of `wqc`.
                 unsafe {
-                    wqc.insert(&mut t1_guard.proof());
+                    wqc.as_mut().insert(&mut t1_guard.proof());
                     storages[1] = wqc.find_inherited_scheduler_state_storage();
 
-                    wqc.insert(&mut t0_guard.proof());
+                    wqc.as_mut().insert(&mut t0_guard.proof());
                     front_after_both = wqc.peek_front();
                     storages[2] = wqc.find_inherited_scheduler_state_storage();
 
-                    wqc.remove(&mut t1_guard.proof());
+                    wqc.as_mut().remove(&mut t1_guard.proof());
                     storages[3] = wqc.find_inherited_scheduler_state_storage();
 
-                    wqc.remove(&mut t0_guard.proof());
+                    wqc.as_mut().remove(&mut t0_guard.proof());
                 }
 
                 t0_guard.release();
@@ -3929,12 +3931,12 @@ mod tests {
         ChainLockTransaction::until_done(IRQ_SAVE_OPTION, tag, |token| {
             let mut wq_guard = OwnerGuard::new(wq, token);
             let mut wq_proof = wq_guard.proof();
-            let wqc = wq_proof.collection_mut();
+            let mut wqc = wq_proof.collection_mut();
             for i in 0..3 {
                 let mut guard = OwnerGuard::acquire_or_backoff(threads.get(i), token).unwrap();
                 // SAFETY: The thread is a live test thread whose lock `guard` holds, and is not
                 // in any queue.
-                unsafe { wqc.insert(&mut guard.proof()) };
+                unsafe { wqc.as_mut().insert(&mut guard.proof()) };
                 guard.release();
             }
             wq_guard.release();
@@ -3948,11 +3950,11 @@ mod tests {
         ChainLockTransaction::until_done(IRQ_SAVE_OPTION, tag, |token| {
             let mut wq_guard = OwnerGuard::new(wq, token);
             let mut wq_proof = wq_guard.proof();
-            let wqc = wq_proof.collection_mut();
+            let mut wqc = wq_proof.collection_mut();
             for i in 0..3 {
                 let mut guard = OwnerGuard::acquire_or_backoff(threads.get(i), token).unwrap();
                 // SAFETY: The thread is a member of `wqc` and its lock is held by `guard`.
-                unsafe { wqc.remove(&mut guard.proof()) };
+                unsafe { wqc.as_mut().remove(&mut guard.proof()) };
                 guard.release();
             }
             wq_guard.release();
@@ -4087,7 +4089,7 @@ mod tests {
             |token| {
                 let mut wq_guard = OwnerGuard::new(&*wq, token);
                 let mut wq_proof = wq_guard.proof();
-                let wqc = wq_proof.collection_mut();
+                let mut wqc = wq_proof.collection_mut();
                 let mut t0_guard = OwnerGuard::acquire_or_backoff(t0, token).expect("uncontended");
                 let mut t1_guard = OwnerGuard::acquire_or_backoff(t1, token).expect("uncontended");
                 let mut t2_guard = OwnerGuard::acquire_or_backoff(t2, token).expect("uncontended");
@@ -4105,9 +4107,9 @@ mod tests {
                 // SAFETY: Each thread is a live test thread whose lock its `OwnerGuard` holds,
                 // and is not in any queue.
                 unsafe {
-                    wqc.insert(&mut t0_guard.proof());
-                    wqc.insert(&mut t1_guard.proof());
-                    wqc.insert(&mut t2_guard.proof());
+                    wqc.as_mut().insert(&mut t0_guard.proof());
+                    wqc.as_mut().insert(&mut t1_guard.proof());
+                    wqc.as_mut().insert(&mut t2_guard.proof());
                 }
 
                 // Re-derive the shared pointer after `insert` mutates `wqc` so the C++ reads use
@@ -4135,9 +4137,9 @@ mod tests {
                 // SAFETY: Each thread is a member of `wqc` and its lock is held by its
                 // `OwnerGuard`.
                 unsafe {
-                    wqc.remove(&mut t0_guard.proof());
-                    wqc.remove(&mut t1_guard.proof());
-                    wqc.remove(&mut t2_guard.proof());
+                    wqc.as_mut().remove(&mut t0_guard.proof());
+                    wqc.as_mut().remove(&mut t1_guard.proof());
+                    wqc.as_mut().remove(&mut t2_guard.proof());
                 }
 
                 t0_guard.release();
