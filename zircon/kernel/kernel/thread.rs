@@ -5110,8 +5110,7 @@ impl ThreadPtr {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `ptr` is either null (in which case `None` is returned) or a
-    /// properly aligned pointer to an initialized, live [`Thread`].
+    /// The caller must ensure that `ptr` is a valid pointer to a live kernel thread.
     pub const unsafe fn from_raw(ptr: *mut Thread) -> Option<Self> {
         match NonNull::new(ptr) {
             Some(nn) => Some(Self(nn)),
