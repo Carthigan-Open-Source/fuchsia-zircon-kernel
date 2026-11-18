@@ -3141,6 +3141,57 @@ TEST(ImageFormat, PlaneLayoutRequiresSizeAndBytesPerRowWhenUsed) {
   ASSERT_DEATH([&] { ImageFormatPlaneByteOffset(intel_no_size, 3, &offset); });
 }
 
+TEST(ImageFormat, V1PixelFormatEquality) {
+  sysmem_v1::wire::PixelFormat bgra_linear = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = true,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+  };
+  EXPECT_TRUE(ImageFormatIsPixelFormatEqual(bgra_linear, bgra_linear));
+
+  sysmem_v1::wire::PixelFormat other = bgra_linear;
+  other.type = sysmem_v1::wire::PixelFormatType::kR8G8B8A8;
+  EXPECT_FALSE(ImageFormatIsPixelFormatEqual(bgra_linear, other));
+  EXPECT_FALSE(ImageFormatIsPixelFormatEqual(other, bgra_linear));
+
+  other = bgra_linear;
+  other.format_modifier.value = sysmem_v1::wire::kFormatModifierIntelI915XTiled;
+  EXPECT_FALSE(ImageFormatIsPixelFormatEqual(bgra_linear, other));
+  EXPECT_FALSE(ImageFormatIsPixelFormatEqual(other, bgra_linear));
+}
+
+TEST(ImageFormat, V1PixelFormatWithoutModifierIsLinear) {
+  // Without has_format_modifier, format_modifier is ignored and the modifier is LINEAR.
+  sysmem_v1::wire::PixelFormat no_modifier = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = false,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierIntelI915XTiled},
+  };
+  sysmem_v1::wire::PixelFormat linear = {
+      .type = sysmem_v1::wire::PixelFormatType::kBgra32,
+      .has_format_modifier = true,
+      .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
+  };
+  EXPECT_TRUE(ImageFormatIsPixelFormatEqual(no_modifier, linear));
+  EXPECT_TRUE(ImageFormatIsSupported(no_modifier));
+  EXPECT_TRUE(ImageFormatIsNonTiledSinglePlane(sysmem::V2CopyFromV1PixelFormat(no_modifier)));
+  EXPECT_TRUE(ImageFormatCompatibleWithProtectedMemory(no_modifier));
+  EXPECT_EQ(32u, ImageFormatBitsPerPixel(no_modifier));
+  EXPECT_EQ(4u, ImageFormatStrideBytesPerWidthPixel(no_modifier));
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(no_modifier));
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+  sysmem_v1::wire::ImageFormatConstraints constraints = {.pixel_format = no_modifier};
+  uint32_t row_bytes;
+  ASSERT_TRUE(ImageFormatMinimumRowBytes(constraints, 10u, &row_bytes));
+  EXPECT_EQ(40u, row_bytes);
+  auto image_format = ImageConstraintsToFormat(constraints, 10u, 10u);
+  ASSERT_TRUE(image_format.is_ok());
+  EXPECT_EQ(40u, image_format.value().bytes_per_row);
+  EXPECT_EQ(400u, ImageFormatImageSize(image_format.value()));
+}
+
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 TEST(ImageFormat, RowBytesMinDivisor) {
   EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(
