@@ -286,8 +286,7 @@ fn arm64_get_boot_el() -> u64 {
 /// nothing uses per-CPU state through x20 before the CPU's first `arm64_init_percpu_early`
 /// returns: on the boot CPU, `post_handoff_bootstrap` made that call. The boot CPU calls this
 /// before any other CPU starts.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arm64_cpu_early_init() {
+pub(super) unsafe fn arm64_cpu_early_init() {
     // Make sure the per cpu pointer is set up.
     // SAFETY: The caller guarantees that this CPU's mpid is registered and that nothing uses
     // per-CPU state through x20 before its first call returns. A later call, as on the boot CPU,

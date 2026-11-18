@@ -80,7 +80,7 @@ static_assert(offsetof(struct arm64_percpu, in_restricted_mode) == PERCPU_IN_RES
 // The cold start-up routine for secondary CPUs when starting from an OFF state.
 //
 // |stack| is the pointer to the stack that should be put in SP with a bootstrap
-// payload placed at the top (see arm64_sp_info in secondary.cc).
+// payload placed at the top (see Arm64SpInfo in src/secondary.rs).
 extern "C" void arm64_secondary_start(void* stack);
 
 // The start-up routine for secondary CPUs when resuming primary or secondary

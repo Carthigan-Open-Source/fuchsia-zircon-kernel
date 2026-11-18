@@ -9,6 +9,7 @@
 //! through the fixed x20 register).
 
 use super::feature::{MPIDR_EL1_RAW, midr_to_microarch};
+use super::secondary::{arm64_create_secondary_stack, arm64_free_secondary_stack};
 use crate::generic_arm::platform_start_cpu;
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_t, mask_all_but_one};
@@ -22,31 +23,6 @@ use libarch::arm64::MIDR_EL1;
 use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
-
-unsafe extern "C" {
-    /// Allocates a stack for the secondary cpu with bootstrap data placed on it.
-    /// Ready to be passed to the cpu when starting it for the first time.
-    /// On success, `*out` is a virtual address near the top of the stack just below
-    /// the bootstrap payload.
-    ///
-    /// # Safety
-    ///
-    /// `cpu_num` must be in `1..SMP_MAX_CPUS`, since this indexes the per-CPU init threads with
-    /// `cpu_num - 1`. CPU `cpu_num` must not be running, and must not have a stack from an earlier
-    /// call that has not been freed. The caller must serialize this with every other create and
-    /// free for `cpu_num`. `out` must be valid to write, and the calling thread's `Thread` must be
-    /// initialized.
-    pub fn arm64_create_secondary_stack(cpu_num: cpu_num_t, out: *mut usize) -> Result<(), Status>;
-
-    /// Frees a stack created by [`arm64_create_secondary_stack`].
-    ///
-    /// # Safety
-    ///
-    /// `cpu_num` must be in `1..SMP_MAX_CPUS`, and CPU `cpu_num` must not be running on the stack
-    /// or start on it later. The caller must serialize this with every other create and free for
-    /// `cpu_num`.
-    pub fn arm64_free_secondary_stack(cpu_num: cpu_num_t) -> Result<(), Status>;
-}
 
 /// Per cpu structure, pointed to by a fixed register while in kernel mode.
 /// Aligned on the maximum architectural cache line to avoid cache
@@ -543,12 +519,11 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), St
     }
 
     // Create a stack for the thread running on the CPU.
-    let mut stack: usize = 0;
-    // SAFETY: The check above puts `cpu_id` in `1..SMP_MAX_CPUS`, the caller guarantees that it is
-    // fully stopped, serializes this with its other hotplugs and unplugs, and runs on a thread
-    // whose `Thread` is initialized, and `stack` is a valid place for the stack pointer to be
-    // written to.
-    unsafe { arm64_create_secondary_stack(cpu_id, &raw mut stack) }?;
+    // SAFETY: The check above puts `cpu_id` in `1..SMP_MAX_CPUS`, and the caller guarantees that it
+    // is fully stopped, serializes this with its other hotplugs and unplugs, and runs on a thread
+    // whose `Thread` is initialized. Its init thread's `KernelStack` is empty: any earlier stack
+    // was freed after a failed start or reset by a successful one.
+    let stack = unsafe { arm64_create_secondary_stack(cpu_id) }?;
 
     // Start the CPU.
     let mpid = ARM64_CPU_LIST[cpu_id as usize].load(Ordering::Relaxed);

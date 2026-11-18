@@ -512,8 +512,7 @@ fn arm64_sve_feature_test(feature: u32) -> bool {
 }
 
 /// Returns true if the current CPU is the first member of a cluster according to MPIDR.
-#[unsafe(no_mangle)]
-pub extern "C" fn arm64_feature_current_is_first_in_cluster() -> bool {
+pub(super) fn arm64_feature_current_is_first_in_cluster() -> bool {
     let mpidr = MPIDR_EL1_RAW.read();
 
     // Note: this test is not strictly correct, since the affinity fields really do not encode the
@@ -901,8 +900,7 @@ fn print_isa_features() {
 /// # Safety
 ///
 /// The calling CPU has finished `arm64_feature_init`, and the call stays on that CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arm64_feature_debug(full: bool) {
+pub(super) unsafe fn arm64_feature_debug(full: bool) {
     print_cpu_info();
 
     if full {

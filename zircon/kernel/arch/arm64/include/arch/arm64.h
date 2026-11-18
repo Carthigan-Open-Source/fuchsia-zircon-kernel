@@ -16,8 +16,6 @@
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
-#include <kernel/cpu.h>
-
 struct iframe_t;
 
 struct arch_exception_context {
@@ -40,18 +38,6 @@ struct arch_exception_context {
 };
 
 inline uint64_t arm64_get_boot_el() { return __arm_rsr64("CurrentEL") >> 2; }
-
-// Puts the calling cpu in a working state and reads its feature flags.
-extern "C" void arm64_cpu_early_init();
-
-// Allocates a stack for the secondary cpu with bootstrap data placed on it.
-// Ready to be passed to the cpu when starting it for the first time.
-// On success, |*out| is a virtual address near the top of the stack just below
-// the bootstrap payload.
-extern "C" zx_status_t arm64_create_secondary_stack(cpu_num_t cpu_num, uintptr_t* out);
-
-// Frees a stack created by |arm64_create_secondary_stack|.
-extern "C" zx_status_t arm64_free_secondary_stack(cpu_num_t cpu_num);
 
 #endif  // __ASSEMBLER__
 

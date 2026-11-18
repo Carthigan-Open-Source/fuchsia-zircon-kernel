@@ -116,11 +116,4 @@ struct arm64_mmu_features {
 // the global feature structure for mmu features
 extern arm64_mmu_features arm64_mmu_features;
 
-// dump the feature set
-extern "C" void arm64_feature_debug(bool full);
-
-// Returns true if the current CPU is the first member of a cluster according to
-// MPIDR.
-extern "C" bool arm64_feature_current_is_first_in_cluster();
-
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_FEATURE_H_

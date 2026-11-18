@@ -143,9 +143,9 @@ resume_context          .req x24
   cbnz resume_context,.Lresume
 
   // We're booting up rather than resuming from suspend.
-  // x0 points to the arm64_sp_info struct for this CPU, passed through PSCI_CPU_ON.
-  ldr shadow_call_sp, [x0] // arm64_sp_info.shadow_call_sp
-  add x1, x0, #32 // compute the top of the structure for TPIDR (see secondary.cc)
+  // x0 points to the Arm64SpInfo struct for this CPU, passed through PSCI_CPU_ON.
+  ldr shadow_call_sp, [x0] // Arm64SpInfo.shadow_call_sp
+  add x1, x0, #32 // compute the top of the structure for TPIDR (see src/secondary.rs)
   msr tpidr_el1, x1
 
   // SP will start at the bottom of this structure growing down.

@@ -114,7 +114,6 @@ if (toolchain_environment == "kernel.phys" ||
       "exceptions.S",
       "fpu_asm.S",
       "secondary.S",
-      "secondary.cc",
       "smccc.S",
       "uspace_entry.S",
     ]
@@ -381,6 +380,7 @@ if (toolchain_environment == "kernel.phys" ||
       "src/periphmap.rs",
       "src/registers.rs",
       "src/restricted.rs",
+      "src/secondary.rs",
       "src/smccc.rs",
       "src/spinlock.rs",
       "src/sysreg.rs",

@@ -2990,6 +2990,22 @@ impl Thread {
         unsafe { &*stack.cast::<KernelStack>() }
     }
 
+    /// Raw place of the [`KernelStack`] in `this`'s `stack` member, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to storage for a [`Thread`]; the result is only an offset of `this`.
+    #[inline(always)]
+    pub unsafe fn stack_ptr(this: *mut Self) -> *mut KernelStack {
+        // SAFETY: `this` points to storage for a `Thread` per the caller, and `&raw mut` projects
+        // the `stack` field place without forming a reference to the whole `Thread`.
+        let stack = unsafe { &raw mut (*this).stack };
+        // SAFETY: `stack` points at an `Opaque`, which any bytes are valid for, so the shared
+        // reference `get` takes is valid. The `KernelStack` there has the size and alignment
+        // asserted after the struct definition.
+        unsafe { (*stack).get().cast::<KernelStack>() }
+    }
+
     /// Allocates a default-constructed, unscheduled test-only [`Thread`] on the heap, returning
     /// null on allocation failure.
     #[cfg(ktest)]

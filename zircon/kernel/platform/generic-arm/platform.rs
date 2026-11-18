@@ -584,13 +584,11 @@ unsafe fn topology_cpu_init() {
                 continue;
             }
 
-            let mut stack: usize = 0;
             // SAFETY: The asserts and the check above put `logical_id` in `1..SMP_MAX_CPUS` and
             // make this its first appearance, so it has not started and has no stack yet. Only
-            // this CPU creates stacks here, the caller's `Thread` is initialized, and `stack` is a
-            // live local for the callee to write the stack pointer to.
-            let status = unsafe { arm64_create_secondary_stack(logical_id, &raw mut stack) };
-            assert!(status.is_ok());
+            // this CPU creates stacks here, and the caller's `Thread` is initialized.
+            let stack = unsafe { arm64_create_secondary_stack(logical_id) }
+                .expect("arm64_create_secondary_stack failed");
 
             // start the cpu
             // SAFETY: The caller guarantees that `platform_early_init` has run. `mpid` is the MPIDR
