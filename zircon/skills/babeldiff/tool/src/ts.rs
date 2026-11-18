@@ -1,3 +1,7 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
 //! Thin helpers over tree-sitter shared by the C++ and Rust extractors.
 
 use crate::model::{Features, Lang, Ret, Unit, UnitKind};
