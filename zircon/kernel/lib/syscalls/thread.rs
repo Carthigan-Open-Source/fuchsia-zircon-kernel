@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::task::copy_user_name;
 use crate::arch_rs::UserEntryState;
 #[cfg(target_arch = "x86_64")]
 use crate::arch_rs::x86::vm::is_vaddr_canonical;
@@ -41,13 +42,9 @@ pub fn sys_thread_create(
         return Err(Status::INVALID_ARGS);
     }
 
-    if name_ptr.is_null() {
-        return Err(Status::INVALID_ARGS);
-    }
-
     // copy out the name
     let mut name_buf = [MaybeUninit::<u8>::uninit(); ZX_MAX_NAME_LEN];
-    let slice = name_ptr.copy_user_string(name_len, &mut name_buf)?;
+    let slice = copy_user_name(name_ptr, name_len, &mut name_buf)?;
 
     ltracef!("name {}\n", core::str::from_utf8(slice).unwrap_or("<non-utf8>"));
 
