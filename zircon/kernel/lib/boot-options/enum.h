@@ -174,19 +174,19 @@ inline constexpr auto Enum<IntelHwpPolicy> = [](auto&& Switch) {
 
 // Helpers for enum overrides.
 
-template <typename F, typename T>
+template <typename F>
 class EnumEnumerator {
  public:
-  EnumEnumerator(F call, T value) : call_(std::move(call)), value_(std::move(value)) {}
+  explicit EnumEnumerator(F call) : call_(std::move(call)) {}
 
-  constexpr EnumEnumerator& Case(std::string_view name, T value) {
+  template <typename T>
+  constexpr EnumEnumerator& Case(std::string_view name, T /*value*/) {
     call_(name);
     return *this;
   }
 
  private:
   F call_;
-  T value_;
 };
 
 template <typename T>
@@ -212,9 +212,8 @@ class EnumParser {
              static_cast<int>(name_.size()), name_.data(), this);
       printf("WARN: Valid choices are:");
       Enum<T>(EnumEnumerator{[](std::string_view name) {
-                               printf(" %.*s", static_cast<int>(name.size()), name.data());
-                             },
-                             *actual});
+        printf(" %.*s", static_cast<int>(name.size()), name.data());
+      }});
       printf("\n");
     }
     return actual == nullptr;
@@ -259,8 +258,8 @@ class EnumPrinter {
 
 // Deduction guides.
 
-template <typename F, typename T>
-EnumEnumerator(F, T) -> EnumEnumerator<F, T>;
+template <typename F>
+EnumEnumerator(F) -> EnumEnumerator<F>;
 
 template <typename T>
 EnumParser(std::string_view, T*) -> EnumParser<T>;
