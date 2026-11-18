@@ -41,6 +41,7 @@ cc_library(
         "include/fbl/mutex.h",
         "include/fbl/no_destructor.h",
         "include/fbl/null_lock.h",
+        "include/fbl/packed_pointer.h",
         "include/fbl/recycler.h",
         "include/fbl/ref_counted.h",
         "include/fbl/ref_counted_internal.h",
@@ -58,6 +59,7 @@ cc_library(
         "include/fbl/unaligned.h",
         "include/fbl/unique_fd.h",
         "include/fbl/vector.h",
+        "include/fbl/wavl_tree_augmented_invariant_observer.h",
         "include/fbl/wavl_tree_best_node_observer.h",
     ],
     includes = [

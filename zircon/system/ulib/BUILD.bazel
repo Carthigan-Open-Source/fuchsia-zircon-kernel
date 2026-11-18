@@ -17,6 +17,7 @@ test_suite(
         "//zircon/system/ulib/bitmap/test:tests",
         "//zircon/system/ulib/concurrent/tests",
         "//zircon/system/ulib/debugdata/test:tests",
+        "//zircon/system/ulib/fbl/test:tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/fzl/tests",
         "//zircon/system/ulib/id_allocator/test:tests",
@@ -43,6 +44,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//zircon/system/ulib/concurrent/tests:host_tests",
+        "//zircon/system/ulib/fbl/test:host_tests",
         "//zircon/system/ulib/perftest/test:host_tests",
         "//zircon/system/ulib/zxtest/test/integration:host_tests",
     ],

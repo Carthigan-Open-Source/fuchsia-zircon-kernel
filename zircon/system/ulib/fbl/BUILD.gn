@@ -42,6 +42,7 @@ zx_library("fbl") {
     "fbl/mutex.h",
     "fbl/no_destructor.h",
     "fbl/null_lock.h",
+    "fbl/packed_pointer.h",
     "fbl/recycler.h",
     "fbl/ref_counted.h",
     "fbl/ref_counted_internal.h",
@@ -58,6 +59,7 @@ zx_library("fbl") {
     "fbl/unaligned.h",
     "fbl/unique_fd.h",
     "fbl/vector.h",
+    "fbl/wavl_tree_augmented_invariant_observer.h",
     "fbl/wavl_tree_best_node_observer.h",
   ]
 
