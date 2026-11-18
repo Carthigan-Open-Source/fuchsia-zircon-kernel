@@ -355,9 +355,6 @@ typedef struct {
 
 typedef uint64_t fidl_union_tag_t;
 
-// Temporary alias for backwards compatibility while callers migrate.
-typedef fidl_union_tag_t fidl_xunion_tag_t;
-
 enum {
   kFidlUnionEmptyTag = 0,                    // The tag representing an empty union.
   kFidlXUnionEmptyTag = kFidlUnionEmptyTag,  // Backwards-compatibility alias.
