@@ -28,7 +28,7 @@ use zx_status::Status;
 // Re-exported for architecture-specific platform power drivers (e.g., arm64 iris and moonflower).
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))]
 pub use crate::power_management::{
-    ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomainConfig, PowerLevelConfig,
+    ActivePowerLevelConfig, ControlInterface, IdlePowerStateConfig, PowerDomainConfig,
 };
 
 /// Flags passed to `power_reboot` specifying the reason/target for reboot.

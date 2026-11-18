@@ -4,8 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! CPU energy model, power levels, transition costs, and power domains.
+//! CPU energy model, active power levels, idle power states, transition costs, and power domains.
 
+use bitflags::bitflags;
 use core::mem::{align_of, offset_of, size_of};
 use core::ops;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -46,8 +47,8 @@ use {
     zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t},
 };
 
-/// Power level option bit indicating that a power level may be transitioned on a per-CPU basis
-/// without affecting other CPUs in the same power domain.
+/// Power level option bit indicating that an active power level may be transitioned on a per-CPU
+/// basis without affecting other CPUs in the same power domain.
 pub const POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT: u64 =
     ZX_PROCESSOR_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT;
 
@@ -70,34 +71,106 @@ impl TryFrom<u64> for ControlInterface {
     }
 }
 
-/// Input descriptor for constructing a [`PowerLevelTransition`].
+/// Copies up to `ZX_MAX_NAME_LEN - 1` bytes up to the first NUL byte from `src`.
+fn copy_str_name(src: &str) -> ([u8; ZX_MAX_NAME_LEN], usize) {
+    let bytes = src.as_bytes();
+    let max_len = bytes.len().min(ZX_MAX_NAME_LEN - 1);
+    let name_len = bytes[..max_len].iter().position(|&b| b == 0).unwrap_or(max_len);
+    let mut name = [0u8; ZX_MAX_NAME_LEN];
+    name[..name_len].copy_from_slice(&bytes[..name_len]);
+    (name, name_len)
+}
+
+/// Steady-state power model for a processor idle state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IdlePowerModel {
+    /// Core clock is gated while the domain rail stays at the current active OPP.
+    ClockGated,
+    /// Core or cluster power switch opens; steady-state power is independent of active OPP.
+    PowerGated {
+        /// Steady-state residual power in nanowatts consumed while power-gated (`0` when fully
+        /// gated or uncharacterized).
+        residual_power_nw: u64,
+    },
+}
+
+bitflags! {
+    /// Flags describing architectural properties of an [`IdlePowerState`].
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct IdleStateFlags: u32 {
+        /// The per-CPU architectural timer stops while the core is in this idle state.
+        const LOCAL_TIMER_STOPS = 1 << 0;
+    }
+}
+
+/// Input descriptor for constructing an active-to-active [`PowerLevelTransition`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessorPowerLevelTransition {
     /// Time required for the transition to take effect.
     pub latency: zx_duration_mono_t,
     /// Energy consumed in nanojoules to perform the transition.
     pub energy_nj: u64,
-    /// Source power level index.
+    /// Source active power level index.
     pub from: u8,
-    /// Target power level index.
+    /// Target active power level index.
     pub to: u8,
 }
 
-/// Configuration descriptor for a processor power level when registering a [`PowerDomain`].
+/// Configuration descriptor for an active processor OPP when registering a [`PowerDomain`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PowerLevelConfig<'a> {
+pub struct ActivePowerLevelConfig<'a> {
     /// Power level options (e.g. [`POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`]).
     pub options: u64,
-    /// Processing rate associated with this power level.
+    /// Non-zero processing rate associated with this active OPP.
     pub processing_rate: u64,
-    /// Power consumption coefficient in nanowatts.
-    pub power_coefficient_nw: u64,
-    /// Control interface handling transitions to this power level.
+    /// Active power consumption in nanowatts while executing at this OPP.
+    pub active_power_nw: u64,
+    /// Steady-state static leakage power in nanowatts while clock-gated at this OPP's rail voltage.
+    pub static_power_nw: u64,
+    /// Control interface handling transitions to this active OPP.
     pub control_interface: ControlInterface,
     /// Control argument passed to the control interface.
     pub control_argument: u64,
     /// Diagnostic name string for debugging/inspect (truncated to `ZX_MAX_NAME_LEN - 1` bytes).
     pub diagnostic_name: &'a str,
+}
+
+/// Configuration descriptor for a processor idle state when registering a [`PowerDomain`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IdlePowerStateConfig<'a> {
+    /// Steady-state idle power model (`ClockGated` vs. `PowerGated`).
+    pub power_model: IdlePowerModel,
+    /// Worst-case latency in nanoseconds to enter the idle state.
+    pub entry_latency_ns: zx_duration_mono_t,
+    /// Worst-case latency in nanoseconds to exit the idle state back to execution.
+    pub exit_latency_ns: zx_duration_mono_t,
+    /// Minimum idle duration in nanoseconds required to break even on entry and exit energy.
+    pub min_residency_ns: zx_duration_mono_t,
+    /// Bitmask of CPUs coordinated by this idle state (`0` when scoped solely to the calling CPU).
+    pub scope_cpu_mask: u64,
+    /// Architectural flags for this idle state.
+    pub flags: IdleStateFlags,
+    /// Control interface handling entry into this idle state.
+    pub control_interface: ControlInterface,
+    /// Control argument passed to the control interface.
+    pub control_argument: u64,
+    /// Diagnostic name string for debugging/inspect (truncated to `ZX_MAX_NAME_LEN - 1` bytes).
+    pub diagnostic_name: &'a str,
+}
+
+impl IdlePowerStateConfig<'static> {
+    /// Standard clock-gated ARM WFI idle state descriptor.
+    pub const ARM_WFI: Self = Self {
+        power_model: IdlePowerModel::ClockGated,
+        entry_latency_ns: 0,
+        exit_latency_ns: 0,
+        min_residency_ns: 0,
+        scope_cpu_mask: 0,
+        flags: IdleStateFlags::empty(),
+        control_interface: ControlInterface::ArmWfi,
+        control_argument: 0,
+        diagnostic_name: "WFI",
+    };
 }
 
 /// Configuration descriptor for registering a processor [`PowerDomain`].
@@ -107,49 +180,42 @@ pub struct PowerDomainConfig<'a> {
     pub domain_id: u32,
     /// Bitmask of CPU core IDs belonging to this power domain.
     pub cpu_mask: u64,
-    /// Supported power levels for this domain.
-    pub levels: &'a [PowerLevelConfig<'a>],
-    /// Power level transitions for this domain, indexed by positions in `levels`. When empty, all
-    /// transitions default to zero cost. When non-empty, any `(from, to)` pair not listed is
-    /// treated as an invalid transition.
-    pub transitions: &'a [ProcessorPowerLevelTransition],
+    /// Supported active OPPs for this domain (must be non-empty).
+    pub active_levels: &'a [ActivePowerLevelConfig<'a>],
+    /// Supported idle states for this domain (may be empty).
+    pub idle_states: &'a [IdlePowerStateConfig<'a>],
+    /// Active-to-active power level transitions for this domain, indexed by positions in
+    /// `active_levels`. When empty, all active transitions default to zero cost. When non-empty,
+    /// any `(from, to)` pair not listed is treated as an invalid transition.
+    pub active_transitions: &'a [ProcessorPowerLevelTransition],
 }
 
-/// Power level classification.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PowerLevelType {
-    /// Entity is not eligible for active work.
-    Idle = 0,
-    /// Entity is eligible for work, but the rate at which work is completed is determined by the
-    /// active power level.
-    Active = 1,
-}
-
-/// Kernel representation of `zx_processor_power_level_t` with useful accessors and option support.
+/// Kernel representation of an active processor Operating Performance Point (OPP).
 #[derive(Copy, Clone, Debug)]
-pub struct PowerLevel {
-    /// Options.
+pub struct ActivePowerLevel {
+    /// Options (e.g. [`POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`]).
     options: u64,
-    /// Control interface used to transition to this level.
+    /// Control interface used to transition to this active level.
     control: ControlInterface,
     /// Argument to be provided to the control interface.
     control_argument: u64,
-    /// Processing rate.
+    /// Normalized processing rate when operating at this active level.
     processing_rate: ProcessingRate,
-    /// Power coefficient in nanowatts.
-    power_coefficient_nw: u64,
-    /// Power cost. Memoized value of `power_coefficient_nw / processing_rate`.
+    /// Active power consumption in nanowatts while executing at this OPP.
+    active_power_nw: u64,
+    /// Steady-state static leakage power in nanowatts while clock-gated at this OPP's rail voltage.
+    static_power_nw: u64,
+    /// Memoized energy efficiency cost `active_power_nw / processing_rate`.
     power_cost_nw_per_rate: u64,
     /// Diagnostic name.
     name: [u8; ZX_MAX_NAME_LEN],
     /// Length of the diagnostic name.
     name_len: usize,
-    /// Level as described in the model shared with user.
+    /// Sorted 0-based index of this level in its owning [`EnergyModel::active_levels`] slice.
     level: u8,
 }
 
-impl PowerLevel {
+impl ActivePowerLevel {
     /// Scale for processing rates communicated to/from the userspace limits interface.
     pub const USER_PROCESSING_RATE_SCALE: u64 = 1000;
 
@@ -177,28 +243,33 @@ impl PowerLevel {
         .raw_value()
     }
 
-    /// Constructs a `PowerLevel` from a [`PowerLevelConfig`] descriptor.
-    pub fn new(level_index: u8, level: &PowerLevelConfig<'_>, max_processing_rate: u64) -> Self {
+    /// Constructs an `ActivePowerLevel` from an [`ActivePowerLevelConfig`] descriptor.
+    pub fn new(
+        level_index: u8,
+        config: &ActivePowerLevelConfig<'_>,
+        max_processing_rate: u64,
+    ) -> Self {
         let rate_scale =
-            if max_processing_rate > 0 { max_processing_rate } else { level.processing_rate };
-        let processing_rate = Self::to_processing_rate(level.processing_rate, rate_scale);
-        #[expect(clippy::manual_checked_ops)]
-        let power_cost_nw_per_rate = if level.processing_rate > 0 {
-            (level.power_coefficient_nw * rate_scale) / level.processing_rate
+            if max_processing_rate > 0 { max_processing_rate } else { config.processing_rate };
+        let processing_rate = if config.processing_rate > 0 {
+            Self::to_processing_rate(config.processing_rate, rate_scale)
+                .max(ProcessingRate::from_raw(1))
         } else {
-            0
+            ProcessingRate::from_raw(0)
         };
-        let bytes = level.diagnostic_name.as_bytes();
-        let max_len = bytes.len().min(ZX_MAX_NAME_LEN - 1);
-        let name_len = bytes[..max_len].iter().position(|&b| b == 0).unwrap_or(max_len);
-        let mut name = [0u8; ZX_MAX_NAME_LEN];
-        name[..name_len].copy_from_slice(&bytes[..name_len]);
+        let power_cost_nw_per_rate = config
+            .active_power_nw
+            .saturating_mul(rate_scale)
+            .checked_div(config.processing_rate)
+            .unwrap_or(0);
+        let (name, name_len) = copy_str_name(config.diagnostic_name);
         Self {
-            options: level.options,
-            control: level.control_interface,
-            control_argument: level.control_argument,
+            options: config.options,
+            control: config.control_interface,
+            control_argument: config.control_argument,
             processing_rate,
-            power_coefficient_nw: level.power_coefficient_nw,
+            active_power_nw: config.active_power_nw,
+            static_power_nw: config.static_power_nw,
             power_cost_nw_per_rate,
             name,
             name_len,
@@ -206,91 +277,71 @@ impl PowerLevel {
         }
     }
 
-    /// Power level type. Idle and Active power levels are orthogonal, that is, an entity may be
-    /// idle while keeping its active power level unchanged. This means that the actual power level
-    /// of an entity should be determined by the tuple `<Idle Power Level*, Active Power Level>`,
-    /// where if `Idle Power Level` is absent then that means that the entity is active and the
-    /// active power level should be used.
-    ///
-    /// This situation happens for example, when a CPU transitions from an active power level A
-    /// (which may be interpreted as a known OPP or P-State) into an idle state, such as suspension,
-    /// idle thread or even powering it off.
-    #[inline]
-    pub const fn r#type(&self) -> PowerLevelType {
-        if self.processing_rate.raw_value() == 0 {
-            PowerLevelType::Idle
-        } else {
-            PowerLevelType::Active
-        }
-    }
-
-    /// Processing rate when this power level is active. This is key to determining the available
-    /// bandwidth of the entity.
+    /// Processing rate when this active power level is selected.
     #[inline]
     pub const fn processing_rate(&self) -> ProcessingRate {
         self.processing_rate
     }
 
-    /// Relative to the system power consumption, determines how much power is being consumed at
-    /// this level. This allows determining if this power level should be a candidate when
-    /// operating under a given energy budget.
+    /// Active power consumption in nanowatts while executing at this level.
     #[inline]
-    pub const fn power_coefficient_nw(&self) -> u64 {
-        self.power_coefficient_nw
+    pub const fn active_power_nw(&self) -> u64 {
+        self.active_power_nw
     }
 
-    /// Power cost of this power level, normalized by the rate of this power level.
+    /// Steady-state static leakage power in nanowatts while clock-gated at this level's rail
+    /// voltage.
+    #[inline]
+    pub const fn static_power_nw(&self) -> u64 {
+        self.static_power_nw
+    }
+
+    /// Active power cost of this level, normalized by its processing rate.
     #[inline]
     pub const fn power_cost_nw_per_rate(&self) -> u64 {
         self.power_cost_nw_per_rate
     }
 
-    /// ID of the interface handling transitions TO this power level.
+    /// ID of the interface handling transitions to this active level.
     #[inline]
     pub const fn control(&self) -> ControlInterface {
         self.control
     }
 
-    /// Argument to be interpreted by the control interface in order to transition to this level.
-    ///
-    /// The control interface is only aware of this argument, and power levels are identified by
-    /// this argument.
+    /// Argument interpreted by the control interface to transition to this active level.
     #[inline]
     pub const fn control_argument(&self) -> u64 {
         self.control_argument
     }
 
-    /// This level may be transitioned on a per-CPU basis, without affecting other entities in the
-    /// same power domain.
+    /// Returns true if this level may be transitioned on a per-CPU basis without affecting other
+    /// CPUs in the same power domain.
     #[inline]
     pub const fn targets_cpus(&self) -> bool {
         (self.options & POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT) != 0
     }
 
-    /// This level may be transitioned on a per-power-domain basis, that is, all other entities in
-    /// the power domain will be transitioned together.
-    ///
-    /// This means that underlying hardware elements are shared and it is not possible to
-    /// transition a single member of the power domain.
+    /// Returns true if transitioning to this level transitions all CPUs in the power domain
+    /// together.
     #[inline]
     pub const fn targets_power_domain(&self) -> bool {
         (self.options & POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT) == 0
     }
 
-    /// Name used to identify this power level, for diagnostic purposes.
+    /// Diagnostic name identifying this active power level.
     #[inline]
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len]
     }
 
-    /// Power level index as understood from the original model perspective.
+    /// Sorted 0-based index of this level in [`EnergyModel::active_levels`].
     #[inline]
     pub const fn level(&self) -> u8 {
         self.level
     }
 }
 
-impl Default for PowerLevel {
+impl Default for ActivePowerLevel {
     #[inline]
     fn default() -> Self {
         Self {
@@ -298,7 +349,8 @@ impl Default for PowerLevel {
             control: ControlInterface::CpuDriver,
             control_argument: 0,
             processing_rate: ProcessingRate::from_raw(0),
-            power_coefficient_nw: 0,
+            active_power_nw: 0,
+            static_power_nw: 0,
             power_cost_nw_per_rate: 0,
             name: [0; ZX_MAX_NAME_LEN],
             name_len: 0,
@@ -307,9 +359,142 @@ impl Default for PowerLevel {
     }
 }
 
-/// Represents an entry in a transition matrix, where the position in the matrix denotes
-/// the source and target power level. This construct just denotes the properties of that
-/// cell.
+/// Kernel representation of a processor idle state (`WFI`, core retention/power-down, cluster
+/// retention/power-down, or system idle).
+#[derive(Copy, Clone, Debug)]
+pub struct IdlePowerState {
+    /// Steady-state idle power model (`ClockGated` vs. `PowerGated`).
+    power_model: IdlePowerModel,
+    /// Control interface used to enter this idle state.
+    control: ControlInterface,
+    /// Argument provided to the control interface (e.g. PSCI `power_state` parameter).
+    control_argument: u64,
+    /// Worst-case latency in nanoseconds to enter this idle state.
+    entry_latency_ns: zx_duration_mono_t,
+    /// Worst-case latency in nanoseconds to exit this idle state back to execution.
+    exit_latency_ns: zx_duration_mono_t,
+    /// Minimum idle duration in nanoseconds required to break even on entry and exit energy.
+    min_residency_ns: zx_duration_mono_t,
+    /// Bitmask of CPUs coordinated by this idle state (`0` when scoped solely to the calling CPU).
+    scope_cpu_mask: u64,
+    /// Diagnostic name.
+    name: [u8; ZX_MAX_NAME_LEN],
+    /// Length of the diagnostic name.
+    name_len: usize,
+    /// Architectural flags for this idle state.
+    flags: IdleStateFlags,
+    /// Sorted 0-based index of this state in [`EnergyModel::idle_states`].
+    state_index: u8,
+}
+
+impl IdlePowerState {
+    /// Constructs an `IdlePowerState` from an [`IdlePowerStateConfig`] descriptor.
+    pub fn new(state_index: u8, config: &IdlePowerStateConfig<'_>) -> Self {
+        let (name, name_len) = copy_str_name(config.diagnostic_name);
+        Self {
+            power_model: config.power_model,
+            control: config.control_interface,
+            control_argument: config.control_argument,
+            entry_latency_ns: config.entry_latency_ns,
+            exit_latency_ns: config.exit_latency_ns,
+            min_residency_ns: config.min_residency_ns,
+            scope_cpu_mask: config.scope_cpu_mask,
+            name,
+            name_len,
+            flags: config.flags,
+            state_index,
+        }
+    }
+
+    /// Steady-state idle power model of this idle state.
+    #[inline]
+    pub const fn power_model(&self) -> IdlePowerModel {
+        self.power_model
+    }
+
+    /// Worst-case latency in nanoseconds to enter this idle state.
+    #[inline]
+    pub const fn entry_latency_ns(&self) -> zx_duration_mono_t {
+        self.entry_latency_ns
+    }
+
+    /// Worst-case latency in nanoseconds to exit this idle state back to execution.
+    #[inline]
+    pub const fn exit_latency_ns(&self) -> zx_duration_mono_t {
+        self.exit_latency_ns
+    }
+
+    /// Minimum idle duration in nanoseconds required to break even on entry and exit energy.
+    #[inline]
+    pub const fn min_residency_ns(&self) -> zx_duration_mono_t {
+        self.min_residency_ns
+    }
+
+    /// Bitmask of CPUs coordinated by this idle state (`0` when scoped solely to the calling CPU).
+    #[inline]
+    pub const fn scope_cpu_mask(&self) -> u64 {
+        self.scope_cpu_mask
+    }
+
+    /// Architectural flags for this idle state.
+    #[cfg(test)]
+    #[inline]
+    const fn flags(&self) -> IdleStateFlags {
+        self.flags
+    }
+
+    /// Returns true if the per-CPU architectural timer stops while in this idle state.
+    #[inline]
+    pub const fn local_timer_stops(&self) -> bool {
+        self.flags.contains(IdleStateFlags::LOCAL_TIMER_STOPS)
+    }
+
+    /// ID of the interface handling entry into this idle state.
+    #[inline]
+    pub const fn control(&self) -> ControlInterface {
+        self.control
+    }
+
+    /// Argument interpreted by the control interface to enter this idle state.
+    #[inline]
+    pub const fn control_argument(&self) -> u64 {
+        self.control_argument
+    }
+
+    /// Diagnostic name identifying this idle state.
+    #[inline]
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    /// Sorted 0-based index of this state in [`EnergyModel::idle_states`].
+    #[inline]
+    pub const fn state_index(&self) -> u8 {
+        self.state_index
+    }
+}
+
+impl Default for IdlePowerState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            power_model: IdlePowerModel::ClockGated,
+            control: ControlInterface::ArmWfi,
+            control_argument: 0,
+            entry_latency_ns: 0,
+            exit_latency_ns: 0,
+            min_residency_ns: 0,
+            scope_cpu_mask: 0,
+            name: [0; ZX_MAX_NAME_LEN],
+            name_len: 0,
+            flags: IdleStateFlags::empty(),
+            state_index: 0,
+        }
+    }
+}
+
+/// Represents an entry in an active-to-active transition matrix, where the position in the matrix
+/// denotes the source and target [`ActivePowerLevel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PowerLevelTransition {
     /// Time required for the transition to take effect. In some cases it may mean for the actual
@@ -338,13 +523,13 @@ impl PowerLevelTransition {
         Self { latency: transition.latency, energy_cost_nj: transition.energy_nj }
     }
 
-    /// Latency for transitioning from a given level to another.
+    /// Latency for transitioning from a given active level to another.
     #[inline]
     pub const fn latency(&self) -> zx_duration_mono_t {
         self.latency
     }
 
-    /// Energy cost in nanojoules (nj) for transitioning from a given level to another.
+    /// Energy cost in nanojoules (nJ) for transitioning from a given active level to another.
     #[inline]
     pub const fn energy_cost_nj(&self) -> u64 {
         self.energy_cost_nj
@@ -365,42 +550,41 @@ impl Default for PowerLevelTransition {
     }
 }
 
-/// Represents a view of the `zx_processor_power_level_transition_t` array as a square matrix.
-/// As per a view's concept, this view is only valid so long as the original object remains valid
-/// and is tied to its lifecycle.
-///
-/// Additionally transition matrices are required to be square matrices, since they describe
-/// transitions from every existing level to every other level.
+/// Square matrix view over an [`EnergyModel`]'s active-to-active [`PowerLevelTransition`] table.
 #[derive(Copy, Clone, Debug)]
 pub struct TransitionMatrix<'a> {
-    /// Slice of transitions flattened in row-major order.
+    /// Slice of active transitions flattened in row-major order.
     transitions: &'a [PowerLevelTransition],
     /// Number of rows (and columns) in the square matrix.
     num_rows: usize,
 }
 
 impl<'a> TransitionMatrix<'a> {
-    /// Creates a `TransitionMatrix` over `entries` with the given `row_len`
-    /// (`num_rows == row_len`).
+    /// Creates a `TransitionMatrix` over `transitions` with `num_rows` active levels.
     #[inline]
     fn new(transitions: &'a [PowerLevelTransition], num_rows: usize) -> Self {
-        debug_assert!(!transitions.is_empty());
-        debug_assert!(num_rows != 0);
-        debug_assert!(transitions.len().is_multiple_of(num_rows));
-        debug_assert!(transitions.len() / num_rows == num_rows);
+        debug_assert!(transitions.len() == num_rows * num_rows);
         Self { transitions, num_rows }
+    }
+
+    /// Returns the number of rows (and columns) in the matrix.
+    #[cfg(test)]
+    #[inline]
+    const fn num_rows(&self) -> usize {
+        self.num_rows
     }
 
     /// Returns row `index` without an `Option` wrapper (`index < self.num_rows`).
     #[inline]
     const fn row(&self, index: usize) -> &'a [PowerLevelTransition] {
+        assert!(index < self.num_rows);
         let start = index * self.num_rows;
         let (_, rest) = self.transitions.split_at(start);
         let (row, _) = rest.split_at(self.num_rows);
         row
     }
 
-    /// Returns the transition row for level `index`, or `None` if `index >= self.num_rows`.
+    /// Returns the transition row for active level `index`, or `None` if `index >= self.num_rows`.
     #[inline]
     pub const fn get(&self, index: usize) -> Option<&'a [PowerLevelTransition]> {
         if index < self.num_rows { Some(self.row(index)) } else { None }
@@ -463,31 +647,28 @@ impl CppPowerLevelController {
     }
 }
 
-/// `EnergyModel` describes the power consumption rates of the available active and
-/// idle states a processor may enter, which interfaces to use to effect state
-/// transitions, and properties of the state transitions, such as energy cost and
-/// latency. This information is used to make efficient scheduling and load
-/// balancing decisions that meet the power vs. performance tradeoffs specified
-/// by a product.
+/// `EnergyModel` describes the orthogonal active OPPs (`ActivePowerLevel`) and idle states
+/// (`IdlePowerState`) a processor power domain may enter, along with active-to-active transition
+/// costs.
 ///
-/// An energy model is constant once initialized. Updating the active energy
-/// model requires replacing it with a new instance and incrementing a generation
-/// count to detect stale values derived from the previous energy model.
+/// An energy model is immutable once initialized. Updating the active energy model requires
+/// replacing it with a new instance on a newly registered [`PowerDomain`].
 #[repr(C)]
 pub struct EnergyModel {
-    /// Sorted power levels in the model.
-    power_levels: Vector<PowerLevel>,
-    /// Flattened square matrix of transition costs between power levels.
-    transitions: Vector<PowerLevelTransition>,
-    /// Lookup indices sorted by `(control, control_argument)`.
-    control_lookup: Vector<usize>,
-    /// Count of idle power levels at the front of `power_levels`.
-    idle_power_levels: usize,
+    /// Active OPPs sorted by ascending `(processing_rate, active_power_nw)`.
+    active_levels: Vector<ActivePowerLevel>,
+    /// Idle states sorted shallowest to deepest (`ClockGated` before `PowerGated`, then ascending
+    /// `(min_residency_ns, exit_latency_ns, entry_latency_ns, control, control_argument)`).
+    idle_states: Vector<IdlePowerState>,
+    /// Flattened `active_levels.len()^2` matrix of active-to-active transition costs.
+    active_transitions: Vector<PowerLevelTransition>,
+    /// Active level indices sorted by `(control, control_argument)`.
+    active_control_lookup: Vector<usize>,
     /// Scale used to normalize raw integer processing rates.
     max_processing_rate_scale: u64,
 }
 
-zr::static_assert!(size_of::<EnergyModel>() == 88);
+zr::static_assert!(size_of::<EnergyModel>() == 104);
 zr::static_assert!(align_of::<EnergyModel>() == 8);
 
 impl EnergyModel {
@@ -495,173 +676,225 @@ impl EnergyModel {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            power_levels: Vector::new(),
-            transitions: Vector::new(),
-            control_lookup: Vector::new(),
-            idle_power_levels: 0,
+            active_levels: Vector::new(),
+            idle_states: Vector::new(),
+            active_transitions: Vector::new(),
+            active_control_lookup: Vector::new(),
             max_processing_rate_scale: 1,
         }
     }
 
-    /// Creates an [`EnergyModel`] from the levels and transitions in a [`PowerDomainConfig`].
+    /// Creates an [`EnergyModel`] from the active levels, idle states, and active transitions in a
+    /// [`PowerDomainConfig`].
     pub fn create_from_config(
         config: &PowerDomainConfig<'_>,
         mut max_processing_rate: u64,
     ) -> Result<Self, Status> {
-        let levels = config.levels;
-        let transitions = config.transitions;
+        let active_descs = config.active_levels;
+        let idle_descs = config.idle_states;
+        let transitions = config.active_transitions;
 
-        // Allocations below would be UB.
-        if levels.is_empty() {
+        if active_descs.is_empty()
+            || active_descs.len() > (u8::MAX as usize) + 1
+            || idle_descs.len() > (u8::MAX as usize) + 1
+        {
             return Err(Status::INVALID_ARGS);
         }
 
-        // PowerLevel stores its original index as a uint8_t.
-        if levels.len() > (u8::MAX as usize) + 1 {
+        let mut local_max_rate = 0u64;
+        for level in active_descs {
+            if level.processing_rate == 0 {
+                return Err(Status::INVALID_ARGS);
+            }
+            local_max_rate = local_max_rate.max(level.processing_rate);
+        }
+
+        if transitions.len() > active_descs.len() * active_descs.len() {
             return Err(Status::INVALID_ARGS);
         }
 
-        if transitions.len() > levels.len() * levels.len() {
-            return Err(Status::INVALID_ARGS);
-        }
-
-        // Validate that transitions are to and from valid levels.
         for transition in transitions {
-            if (transition.from as usize) >= levels.len()
-                || (transition.to as usize) >= levels.len()
+            if (transition.from as usize) >= active_descs.len()
+                || (transition.to as usize) >= active_descs.len()
             {
                 return Err(Status::INVALID_ARGS);
             }
         }
 
-        if max_processing_rate == 0 {
-            for level in levels {
-                max_processing_rate = max_processing_rate.max(level.processing_rate);
+        let mut idle_states = Vector::new();
+        if !idle_descs.is_empty() {
+            idle_states.reserve(idle_descs.len()).map_err(|_| Status::NO_MEMORY)?;
+            for (i, state_desc) in idle_descs.iter().enumerate() {
+                if state_desc.entry_latency_ns < 0
+                    || state_desc.exit_latency_ns < 0
+                    || state_desc.min_residency_ns < 0
+                    || IdleStateFlags::from_bits(state_desc.flags.bits()).is_none()
+                {
+                    return Err(Status::INVALID_ARGS);
+                }
+                let res = idle_states.push_back(IdlePowerState::new(i as u8, state_desc));
+                assert!(res.is_ok());
             }
-            if max_processing_rate == 0 {
-                max_processing_rate = 1;
+
+            // Order idle states from shallowest (`ClockGated` WFI) to deepest (`PowerGated`
+            // states with ascending residency and wake/entry latencies), breaking ties by
+            // `(control, control_argument)` so `state_index` ordering is deterministic.
+            idle_states.sort_unstable_by(|a, b| {
+                let key = |s: &IdlePowerState| {
+                    (
+                        matches!(s.power_model(), IdlePowerModel::PowerGated { .. }),
+                        s.min_residency_ns(),
+                        s.exit_latency_ns(),
+                        s.entry_latency_ns(),
+                        s.control() as u64,
+                        s.control_argument(),
+                        s.state_index(),
+                    )
+                };
+                key(a).cmp(&key(b))
+            });
+
+            for (sorted_idx, idle_state) in idle_states.iter_mut().enumerate() {
+                idle_state.state_index = sorted_idx as u8;
             }
         }
 
-        let mut power_levels = Vector::new();
-        power_levels.reserve(levels.len()).map_err(|_| Status::NO_MEMORY)?;
+        if max_processing_rate == 0 {
+            max_processing_rate = local_max_rate;
+        }
 
-        let mut power_levels_lookup = Vector::new();
-        power_levels_lookup.reserve(levels.len()).map_err(|_| Status::NO_MEMORY)?;
+        let mut active_levels = Vector::new();
+        active_levels.reserve(active_descs.len()).map_err(|_| Status::NO_MEMORY)?;
 
-        // If we assume symmetry in the matrix, we could reduce the amount of space required to
-        // support transitions by more than half, since any element below the main diagonal would
-        // be equivalent to its mirror, and the diagonal itself would be 0.
-        let mut power_level_transitions = Vector::new();
-        let default_value = if transitions.is_empty() {
+        let mut active_control_lookup = Vector::new();
+        active_control_lookup.reserve(active_descs.len()).map_err(|_| Status::NO_MEMORY)?;
+
+        let mut active_transitions = Vector::new();
+        let default_transition = if transitions.is_empty() {
             PowerLevelTransition::zero()
         } else {
             PowerLevelTransition::invalid()
         };
-
-        power_level_transitions
-            .resize(levels.len() * levels.len(), default_value)
+        active_transitions
+            .resize(active_descs.len() * active_descs.len(), default_transition)
             .map_err(|_| Status::NO_MEMORY)?;
 
-        let mut idle_levels = 0usize;
-        // We assert below, because all the space required for these operations has been
-        // preallocated.
-        for (i, level_desc) in levels.iter().enumerate() {
-            let res =
-                power_levels.push_back(PowerLevel::new(i as u8, level_desc, max_processing_rate));
+        for (i, level_desc) in active_descs.iter().enumerate() {
+            let res = active_levels.push_back(ActivePowerLevel::new(
+                i as u8,
+                level_desc,
+                max_processing_rate,
+            ));
             assert!(res.is_ok());
-            let res = power_levels_lookup.push_back(i);
+            let res = active_control_lookup.push_back(i);
             assert!(res.is_ok());
-            if power_levels[i].r#type() == PowerLevelType::Idle {
-                idle_levels += 1;
-            }
         }
 
-        // This will naturally partition idle and active states, having all idle states at the
-        // beginning.
-        power_levels.sort_unstable_by(|a, b| {
-            if a.processing_rate() == b.processing_rate() {
-                a.power_coefficient_nw().cmp(&b.power_coefficient_nw())
-            } else {
-                a.processing_rate().cmp(&b.processing_rate())
-            }
+        // Sort active OPPs by `(processing_rate, active_power_nw, input_index)` without requiring
+        // `static_power_nw` itself to be monotonic across adjacent low-voltage OPPs.
+        active_levels.sort_unstable_by(|a, b| {
+            (a.processing_rate(), a.active_power_nw(), a.level()).cmp(&(
+                b.processing_rate(),
+                b.active_power_nw(),
+                b.level(),
+            ))
         });
 
-        // Map each original level index to its index in the sorted array. Each PowerLevel retains
-        // its original index in level(), so this holds for any sort permutation, including ties.
-        for i in 0..power_levels.len() {
-            power_levels_lookup[power_levels[i].level() as usize] = i;
+        // Map each original active index (temporarily held in `level`) to its sorted index, remap
+        // the active transition matrix, and then update `level` to hold the sorted 0-based index.
+        for sorted_idx in 0..active_levels.len() {
+            active_control_lookup[active_levels[sorted_idx].level() as usize] = sorted_idx;
         }
 
-        // Fill up the square matrix from level i to level j, where i and j are indexes into the
-        // power_levels array.
         for transition in transitions {
-            let i = power_levels_lookup[transition.from as usize];
-            let j = power_levels_lookup[transition.to as usize];
-
-            // Double check that translation is correct.
-            assert!(power_levels[i].level() == transition.from);
-            assert!(power_levels[j].level() == transition.to);
-
-            let transition_offset = (i * power_levels.len()) + j;
-            power_level_transitions[transition_offset] = PowerLevelTransition::new(transition);
+            let i = active_control_lookup[transition.from as usize];
+            let j = active_control_lookup[transition.to as usize];
+            assert!(active_levels[i].level() == transition.from);
+            assert!(active_levels[j].level() == transition.to);
+            let offset = (i * active_levels.len()) + j;
+            active_transitions[offset] = PowerLevelTransition::new(transition);
         }
 
-        // Reset the power level lookup, and turn it into a lookup by control interface, such that
-        // the set path doesn't have to traverse every level.
-        for (i, slot) in power_levels_lookup.iter_mut().enumerate() {
+        for (sorted_idx, active_level) in active_levels.iter_mut().enumerate() {
+            active_level.level = sorted_idx as u8;
+        }
+
+        for (i, slot) in active_control_lookup.iter_mut().enumerate() {
             *slot = i;
         }
-
-        // Generate lookup table based on control interface and control argument tuple.
-        power_levels_lookup.sort_unstable_by(|&a, &b| {
-            if (power_levels[a].control() as u64) == (power_levels[b].control() as u64) {
-                power_levels[a].control_argument().cmp(&power_levels[b].control_argument())
-            } else {
-                (power_levels[a].control() as u64).cmp(&(power_levels[b].control() as u64))
-            }
+        active_control_lookup.sort_unstable_by(|&a, &b| {
+            (active_levels[a].control() as u64, active_levels[a].control_argument())
+                .cmp(&(active_levels[b].control() as u64, active_levels[b].control_argument()))
         });
 
         Ok(Self {
-            power_levels,
-            transitions: power_level_transitions,
-            control_lookup: power_levels_lookup,
-            idle_power_levels: idle_levels,
+            active_levels,
+            idle_states,
+            active_transitions,
+            active_control_lookup,
             max_processing_rate_scale: max_processing_rate,
         })
     }
 
-    /// Creates a synthetic `EnergyModel` with `idle_levels` domain-independent idle levels
-    /// followed by `active_levels` `CpuDriver` operating points (`control_argument == index`).
+    /// Creates a synthetic `EnergyModel` with `idle_states` idle states (shallowest `ClockGated`
+    /// WFI followed by `PowerGated` PSCI states) and `active_levels` `CpuDriver` operating points
+    /// (`control_argument == index`, `active_power_nw == (index + 1) * 100`,
+    /// `static_power_nw == (index + 1) * 10`).
     #[cfg(any(test, ktest, feature = "userspace"))]
-    pub fn create_for_test(idle_levels: usize, active_levels: usize) -> Self {
-        let total_levels = idle_levels + active_levels;
-        assert!(total_levels > 0 && total_levels <= (u8::MAX as usize) + 1);
-        let mut configs = Vector::new();
-        configs.reserve(total_levels).expect("failed to reserve test level configs");
-        for i in 0..total_levels {
-            let is_idle = i < idle_levels;
-            let control_interface = if is_idle {
-                if i + 1 < idle_levels {
-                    ControlInterface::ArmPsci
-                } else {
-                    ControlInterface::ArmWfi
-                }
-            } else {
-                ControlInterface::CpuDriver
-            };
-            let res = configs.push_back(PowerLevelConfig {
-                options: if is_idle { POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT } else { 0 },
-                processing_rate: if is_idle { 0 } else { ((i as u64) + 1) * 10 },
-                power_coefficient_nw: (i as u64) + 1,
-                control_interface,
+    pub fn create_for_test(idle_states: usize, active_levels: usize) -> Self {
+        assert!(active_levels > 0 && active_levels <= (u8::MAX as usize) + 1);
+        assert!(idle_states <= (u8::MAX as usize) + 1);
+
+        let mut active_configs = Vector::new();
+        active_configs.reserve(active_levels).expect("failed to reserve test active level configs");
+        for i in 0..active_levels {
+            let step = (i + 1) as u64;
+            let res = active_configs.push_back(ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: step * 10,
+                active_power_nw: step * 100,
+                static_power_nw: step * 10,
+                control_interface: ControlInterface::CpuDriver,
                 control_argument: i as u64,
-                diagnostic_name: "fake",
+                diagnostic_name: "opp",
             });
             assert!(res.is_ok());
         }
-        let domain_config =
-            PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &configs, transitions: &[] };
+
+        let mut idle_configs = Vector::new();
+        if idle_states > 0 {
+            idle_configs.reserve(idle_states).expect("failed to reserve test idle state configs");
+            for i in 0..idle_states {
+                let cfg = if i == 0 {
+                    IdlePowerStateConfig {
+                        diagnostic_name: "idle",
+                        ..IdlePowerStateConfig::ARM_WFI
+                    }
+                } else {
+                    IdlePowerStateConfig {
+                        power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                        entry_latency_ns: (i as i64) * 1_000,
+                        exit_latency_ns: (i as i64) * 2_000,
+                        min_residency_ns: (i as i64) * 10_000,
+                        scope_cpu_mask: 0,
+                        flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                        control_interface: ControlInterface::ArmPsci,
+                        control_argument: i as u64,
+                        diagnostic_name: "idle",
+                    }
+                };
+                let res = idle_configs.push_back(cfg);
+                assert!(res.is_ok());
+            }
+        }
+
+        let domain_config = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &active_configs,
+            idle_states: &idle_configs,
+            active_transitions: &[],
+        };
         Self::create_from_config(&domain_config, 0).expect("failed to create test EnergyModel")
     }
 
@@ -674,109 +907,54 @@ impl EnergyModel {
     /// Normalizes `processing_rate` using `max_processing_rate_scale`.
     #[inline]
     pub fn to_processing_rate(&self, processing_rate: u64) -> ProcessingRate {
-        PowerLevel::to_processing_rate(processing_rate, self.max_processing_rate_scale)
+        ActivePowerLevel::to_processing_rate(processing_rate, self.max_processing_rate_scale)
     }
 
     /// Converts `processing_rate` back to a raw integer rate using `max_processing_rate_scale`.
     #[inline]
     pub fn from_processing_rate(&self, processing_rate: ProcessingRate) -> u64 {
-        PowerLevel::from_processing_rate(processing_rate, self.max_processing_rate_scale)
+        ActivePowerLevel::from_processing_rate(processing_rate, self.max_processing_rate_scale)
     }
 
-    /// Returns the total number of power levels in the model.
+    /// Active OPPs sorted by ascending `(processing_rate, active_power_nw)`.
     #[inline]
-    pub fn levels_len(&self) -> usize {
-        self.power_levels.len()
+    pub fn active_levels(&self) -> &[ActivePowerLevel] {
+        &self.active_levels
     }
 
-    /// Returns the number of idle power levels in the model.
+    /// Idle states sorted shallowest to deepest (`ClockGated` before `PowerGated`, then ascending
+    /// `(min_residency_ns, exit_latency_ns, entry_latency_ns, control, control_argument)`).
     #[inline]
-    pub const fn idle_levels_len(&self) -> usize {
-        self.idle_power_levels
+    pub fn idle_states(&self) -> &[IdlePowerState] {
+        &self.idle_states
     }
 
-    /// All power levels described in the model, sorted by processing power and energy consumption.
-    ///
-    /// (1) The processing rate of power level `i` is less than or equal to the processing rate of
-    /// power level `j`, where `i <= j`.
-    ///
-    /// (2) The processing rate of power level `i` is equal to the processing rate of power level
-    /// `j` and the energy cost of power level `i` is less than or equal to the energy cost of
-    /// power level `j`, where `i <= j`.
-    #[inline]
-    pub fn levels(&self) -> &[PowerLevel] {
-        &self.power_levels
-    }
-
-    /// Following the same rules as [`Self::levels`] but returns only the set of power levels whose
-    /// type is [`PowerLevelType::Idle`]. This set may be empty.
-    #[inline]
-    pub fn idle_levels(&self) -> &[PowerLevel] {
-        &self.power_levels[..self.idle_power_levels]
-    }
-
-    /// Returns the idle power level with the maximum power consumption.
-    #[inline]
-    pub const fn max_idle_power_level(&self) -> Option<u8> {
-        if self.idle_power_levels > 0 { Some((self.idle_power_levels - 1) as u8) } else { None }
-    }
-
-    /// Returns the power coefficient of the idle power level with the maximum power consumption.
-    /// This idle power level typically corresponds to clock gating, such that the power
-    /// consumption is almost entirely leakage power loss.
-    #[inline]
-    pub fn max_idle_power_coefficient_nw(&self) -> Option<u64> {
-        if self.idle_power_levels > 0 {
-            Some(self.power_levels[self.idle_power_levels - 1].power_coefficient_nw())
-        } else {
-            None
-        }
-    }
-
-    /// Returns the control interface of the idle power level with the maximum power consumption.
-    #[inline]
-    pub fn max_idle_power_level_interface(&self) -> Option<ControlInterface> {
-        if self.idle_power_levels > 0 {
-            Some(self.power_levels[self.idle_power_levels - 1].control())
-        } else {
-            None
-        }
-    }
-
-    /// Returns the processing rate of the fastest power level.
+    /// Returns the processing rate of the fastest active power level.
     #[inline]
     pub fn max_processing_rate(&self) -> ProcessingRate {
-        self.levels().last().map_or(ProcessingRate::from_raw(0), PowerLevel::processing_rate)
+        self.active_levels
+            .last()
+            .map_or(ProcessingRate::from_raw(0), ActivePowerLevel::processing_rate)
     }
 
-    /// Following the same rules as [`Self::levels`] but returns only the set of power levels whose
-    /// type is [`PowerLevelType::Active`]. This set may be empty.
-    #[inline]
-    pub fn active_levels(&self) -> &[PowerLevel] {
-        &self.power_levels[self.idle_power_levels..]
-    }
-
-    /// Returns a transition matrix, where the entry `<i, j>` represents the transition costs for
-    /// transitioning from `i` to `j`.
+    /// Returns the `active_levels.len() x active_levels.len()` transition matrix.
     #[inline]
     pub fn transitions(&self) -> TransitionMatrix<'_> {
-        TransitionMatrix::new(&self.transitions, self.power_levels.len())
+        TransitionMatrix::new(&self.active_transitions, self.active_levels.len())
     }
 
-    /// Looks up the power level index matching `(interface_id, control_argument)`.
-    pub fn find_power_level(
+    /// Looks up the 0-based active power level index matching `(interface_id, control_argument)`.
+    pub fn find_active_power_level(
         &self,
         interface_id: ControlInterface,
         control_argument: u64,
     ) -> Option<u8> {
-        let idx = self.control_lookup.partition_point(|&i| {
-            let a = &self.power_levels[i];
-            let a_ctrl = a.control() as u64;
-            let b_ctrl = interface_id as u64;
-            a_ctrl < b_ctrl || (a_ctrl == b_ctrl && a.control_argument() < control_argument)
+        let idx = self.active_control_lookup.partition_point(|&i| {
+            let a = &self.active_levels[i];
+            (a.control() as u64, a.control_argument()) < (interface_id as u64, control_argument)
         });
-        if let Some(&level_idx) = self.control_lookup.get(idx) {
-            let level = &self.power_levels[level_idx];
+        if let Some(&level_idx) = self.active_control_lookup.get(idx) {
+            let level = &self.active_levels[level_idx];
             if level.control() == interface_id && level.control_argument() == control_argument {
                 return Some(level_idx as u8);
             }
@@ -784,22 +962,38 @@ impl EnergyModel {
         None
     }
 
-    /// Returns the lowest active power level that is compatible with (i.e. has a
-    /// processing rate greater or equal to) the given processing rate. However, to
-    /// simplify power calculations, the maximum active power level is returned if
-    /// the given rate exceeds the maximum processing rate for the power domain.
+    /// Returns the lowest active power level whose processing rate is greater than or equal to
+    /// `processing_rate`, clamping rates above [`Self::max_processing_rate`] to the fastest active
+    /// level.
     pub fn find_active_power_level_for_rate(
         &self,
         mut processing_rate: ProcessingRate,
-    ) -> Option<&PowerLevel> {
-        // Return the maximum power level if the processing rate exceeds the maximum
-        // rate.
+    ) -> Option<&ActivePowerLevel> {
         processing_rate = processing_rate.min(self.max_processing_rate());
-
         let levels = self.active_levels();
         let idx =
             levels.partition_point(|power_level| power_level.processing_rate() < processing_rate);
-        if idx != levels.len() { Some(&levels[idx]) } else { None }
+        levels.get(idx)
+    }
+
+    /// Returns the steady-state power consumption in nanowatts while residing in
+    /// `idle_states[idle_state_index]` with the domain rail at `active_level_index`.
+    ///
+    /// - For [`IdlePowerModel::ClockGated`], returns `active_levels[active_idx].static_power_nw()`
+    ///   (or `0` if `active_level_index` is `None` or out of bounds).
+    /// - For [`IdlePowerModel::PowerGated`], returns `residual_power_nw` independent of
+    ///   `active_level_index`.
+    #[inline]
+    pub fn idle_power_nw(&self, idle_state_index: usize, active_level_index: Option<usize>) -> u64 {
+        let Some(idle_state) = self.idle_states.get(idle_state_index) else {
+            return 0;
+        };
+        match idle_state.power_model() {
+            IdlePowerModel::ClockGated => active_level_index
+                .and_then(|idx| self.active_levels.get(idx))
+                .map_or(0, ActivePowerLevel::static_power_nw),
+            IdlePowerModel::PowerGated { residual_power_nw } => residual_power_nw,
+        }
     }
 }
 
@@ -1017,13 +1211,10 @@ impl PowerDomainSet {
                 if config.cpu_mask == 0 {
                     return Err(Status::INVALID_ARGS);
                 }
-                for level in config.levels {
+                for level in config.active_levels {
                     max_system_processing_rate =
                         max_system_processing_rate.max(level.processing_rate);
                 }
-            }
-            if max_system_processing_rate == 0 {
-                max_system_processing_rate = 1;
             }
 
             let mut domain_array: ArrayType = [const { None }; MAX_POWER_DOMAINS];
@@ -1169,20 +1360,57 @@ impl PowerDomainSet {
         }
     }
 
-    /// Dumps all power domains and their energy models to the kernel console.
+    /// Dumps all power domains, active OPPs, and idle states to the kernel console.
     #[cfg(not(feature = "userspace"))]
     pub fn dump(&self) {
         self.visit(|domain| {
-            kprintln!("Power domain {:u}:", domain.id());
-            for (index, power_level) in domain.model().levels().iter().enumerate() {
-                let rate = ffl::String::new(power_level.processing_rate(), ffl::Mode::Dec, Some(6));
+            kprintln!("Power domain {:u} (cpus={:#x}):", domain.id(), domain.cpus());
+            kprintln!("  Active levels:");
+            for (index, active_level) in domain.model().active_levels().iter().enumerate() {
+                let rate =
+                    ffl::String::new(active_level.processing_rate(), ffl::Mode::Dec, Some(6));
+                let name = core::str::from_utf8(active_level.name()).unwrap_or("<invalid>");
                 kprintln!(
-                    "  {:3u}. rate={:<8s} power={:10u} nw cost={:10u} nw/rate control={:s}",
+                    concat!(
+                        "    {:3u}. rate={:<8s} active={:10u} nw static={:10u} nw",
+                        " cost={:10u} nw/rate control={:s}({:#x}) name={:s}",
+                    ),
                     index,
                     rate.as_str(),
-                    power_level.power_coefficient_nw(),
-                    power_level.power_cost_nw_per_rate(),
-                    control_interface_to_string(power_level.control()),
+                    active_level.active_power_nw(),
+                    active_level.static_power_nw(),
+                    active_level.power_cost_nw_per_rate(),
+                    control_interface_to_string(active_level.control()),
+                    active_level.control_argument(),
+                    name,
+                );
+            }
+            kprintln!("  Idle states:");
+            for (index, idle_state) in domain.model().idle_states().iter().enumerate() {
+                let (model_str, residual_nw) = match idle_state.power_model() {
+                    IdlePowerModel::ClockGated => ("ClockGated", 0),
+                    IdlePowerModel::PowerGated { residual_power_nw } => {
+                        ("PowerGated", residual_power_nw)
+                    }
+                };
+                let name = core::str::from_utf8(idle_state.name()).unwrap_or("<invalid>");
+                kprintln!(
+                    concat!(
+                        "    {:3u}. model={:<10s} residual={:10u} nw min_res={:d} ns",
+                        " entry_lat={:d} ns exit_lat={:d} ns scope={:#x}",
+                        " local_timer_stops={:u} control={:s}({:#x}) name={:s}",
+                    ),
+                    index,
+                    model_str,
+                    residual_nw,
+                    idle_state.min_residency_ns(),
+                    idle_state.entry_latency_ns(),
+                    idle_state.exit_latency_ns(),
+                    idle_state.scope_cpu_mask(),
+                    u8::from(idle_state.local_timer_stops()),
+                    control_interface_to_string(idle_state.control()),
+                    idle_state.control_argument(),
+                    name,
                 );
             }
         });
@@ -1302,14 +1530,16 @@ pub fn boot_boost_enabled() -> bool {
 mod tests {
     use fbl::{RefPtr, Vector};
 
-    use super::super::energy_model_ffi::rust_energy_model_find_power_level;
+    use super::super::energy_model_ffi::rust_energy_model_find_active_power_level;
     use super::{
-        ControlInterface, EnergyModel, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain,
-        PowerDomainConfig, PowerDomainSet, PowerLevel, PowerLevelConfig, PowerLevelTransition,
-        PowerLevelType, ProcessingRate, ProcessorPowerLevelTransition, Status, ZX_MAX_NAME_LEN,
+        ActivePowerLevel, ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+        IdlePowerState, IdlePowerStateConfig, IdleStateFlags,
+        POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainConfig, PowerDomainSet,
+        PowerLevelTransition, ProcessingRate, ProcessorPowerLevelTransition, Status,
+        ZX_MAX_NAME_LEN,
     };
 
-    /// Creates a test `PowerDomain` with a default 10-level energy model and the given CPU mask.
+    /// Creates a test `PowerDomain` with 3 idle states, 7 active OPPs, and the given CPU mask.
     fn make_domain(id: u32, cpus: &[u32]) -> RefPtr<PowerDomain> {
         let mut model = EnergyModel::create_for_test(3, 7);
         let mut mask = 0u64;
@@ -1319,26 +1549,7 @@ mod tests {
         PowerDomain::create_for_test(id, mask, &mut model).expect("Failed to create PowerDomain")
     }
 
-    macro_rules! check_level {
-        ($actual:expr, $expected:expr) => {{
-            let actual: &PowerLevel = $actual;
-            let expected: &PowerLevel = $expected;
-            assert_eq!(actual.level(), expected.level());
-            assert_eq!(actual.control(), expected.control());
-            assert_eq!(actual.control_argument(), expected.control_argument());
-            assert!(actual.name() == expected.name());
-            assert_eq!(actual.power_coefficient_nw(), expected.power_coefficient_nw());
-            assert_eq!(
-                actual.processing_rate().raw_value(),
-                expected.processing_rate().raw_value()
-            );
-            assert_eq!(actual.r#type(), expected.r#type());
-            assert_eq!(actual.targets_cpus(), expected.targets_cpus());
-            assert_eq!(actual.targets_power_domain(), expected.targets_power_domain());
-        }};
-    }
-
-    /// Verifies `PowerLevel::to_processing_rate` and `PowerLevel::from_processing_rate`.
+    /// Verifies `ActivePowerLevel::to_processing_rate` and `from_processing_rate`.
     #[test]
     fn to_from_rate() {
         let min_rate = ProcessingRate::from_raw(0);
@@ -1348,90 +1559,128 @@ mod tests {
 
         assert_eq!(
             min_rate.raw_value(),
-            PowerLevel::to_processing_rate(min_raw_rate, max_raw_rate).raw_value()
+            ActivePowerLevel::to_processing_rate(min_raw_rate, max_raw_rate).raw_value()
         );
         assert_eq!(
             max_rate.raw_value(),
-            PowerLevel::to_processing_rate(max_raw_rate, max_raw_rate).raw_value()
+            ActivePowerLevel::to_processing_rate(max_raw_rate, max_raw_rate).raw_value()
         );
-        assert_eq!(min_raw_rate, PowerLevel::from_processing_rate(min_rate, max_raw_rate));
-        assert_eq!(max_raw_rate, PowerLevel::from_processing_rate(max_rate, max_raw_rate));
+        assert_eq!(min_raw_rate, ActivePowerLevel::from_processing_rate(min_rate, max_raw_rate));
+        assert_eq!(max_raw_rate, ActivePowerLevel::from_processing_rate(max_rate, max_raw_rate));
+        assert_eq!(ActivePowerLevel::to_processing_rate(100, 0).raw_value(), 0);
     }
 
-    /// Verifies `PowerLevel::new` with domain-dependent options.
+    /// Verifies `ActivePowerLevel::new` and `Default` with domain-wide and per-CPU options.
     #[test]
-    fn power_level_ctor() {
-        let default_level = PowerLevel::default();
+    fn active_power_level_ctor() {
+        let default_level = ActivePowerLevel::default();
         assert_eq!(default_level.level(), 0);
         assert_eq!(default_level.processing_rate().raw_value(), 0);
-        assert_eq!(default_level.power_coefficient_nw(), 0);
+        assert_eq!(default_level.active_power_nw(), 0);
+        assert_eq!(default_level.static_power_nw(), 0);
         assert_eq!(default_level.power_cost_nw_per_rate(), 0);
         assert_eq!(default_level.control(), ControlInterface::CpuDriver);
         assert_eq!(default_level.control_argument(), 0);
-        assert_eq!(default_level.r#type(), PowerLevelType::Idle);
         assert!(default_level.name().is_empty());
         assert!(default_level.targets_power_domain());
         assert!(!default_level.targets_cpus());
 
-        let desc = PowerLevelConfig {
+        let desc = ActivePowerLevelConfig {
             options: 0,
             processing_rate: 456,
-            power_coefficient_nw: 789,
-            control_interface: ControlInterface::ArmPsci,
+            active_power_nw: 789_000,
+            static_power_nw: 12_300,
+            control_interface: ControlInterface::CpuDriver,
             control_argument: 12345,
             diagnostic_name: "foobar one two three",
         };
 
-        let level = PowerLevel::new(0, &desc, PowerLevel::USER_PROCESSING_RATE_SCALE);
+        let level = ActivePowerLevel::new(0, &desc, ActivePowerLevel::USER_PROCESSING_RATE_SCALE);
 
         assert_eq!(level.level(), 0);
         assert_eq!(
             level.processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(
+            ActivePowerLevel::to_processing_rate(
                 desc.processing_rate,
-                PowerLevel::USER_PROCESSING_RATE_SCALE
+                ActivePowerLevel::USER_PROCESSING_RATE_SCALE
             )
             .raw_value()
         );
-        assert_eq!(level.power_coefficient_nw(), desc.power_coefficient_nw);
+        assert_eq!(level.active_power_nw(), desc.active_power_nw);
+        assert_eq!(level.static_power_nw(), desc.static_power_nw);
+        assert_eq!(level.power_cost_nw_per_rate(), 1_730_263);
         assert_eq!(level.control(), desc.control_interface);
         assert_eq!(level.control_argument(), desc.control_argument);
-        assert_eq!(level.r#type(), PowerLevelType::Active);
         assert!(level.name() == b"foobar one two three");
         assert!(level.targets_power_domain());
         assert!(!level.targets_cpus());
+
+        let self_scaled = ActivePowerLevel::new(0, &desc, 0);
+        assert_eq!(self_scaled.processing_rate().raw_value(), 1 << 31);
+        assert_eq!(self_scaled.power_cost_nw_per_rate(), desc.active_power_nw);
+
+        let tiny_rate = ActivePowerLevel::new(
+            0,
+            &ActivePowerLevelConfig { processing_rate: 1, ..desc },
+            3_000_000_000,
+        );
+        assert_eq!(tiny_rate.processing_rate().raw_value(), 1);
+
+        let zero_rate = ActivePowerLevel::new(
+            0,
+            &ActivePowerLevelConfig { processing_rate: 0, ..desc },
+            ActivePowerLevel::USER_PROCESSING_RATE_SCALE,
+        );
+        assert_eq!(zero_rate.processing_rate().raw_value(), 0);
+        assert_eq!(zero_rate.power_cost_nw_per_rate(), 0);
+
+        let per_cpu_desc =
+            ActivePowerLevelConfig { options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, ..desc };
+        let per_cpu =
+            ActivePowerLevel::new(7, &per_cpu_desc, ActivePowerLevel::USER_PROCESSING_RATE_SCALE);
+        assert_eq!(per_cpu.level(), 7);
+        assert!(!per_cpu.targets_power_domain());
+        assert!(per_cpu.targets_cpus());
     }
 
-    /// Verifies `PowerLevel::new` with `POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT`.
+    /// Verifies `IdlePowerState::new` and `Default` for `ClockGated` and `PowerGated` states.
     #[test]
-    fn power_level_ctor2() {
-        let desc = PowerLevelConfig {
-            options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-            processing_rate: 123,
-            power_coefficient_nw: 789,
+    fn idle_power_state_ctor() {
+        let default_state = IdlePowerState::default();
+        assert_eq!(default_state.state_index(), 0);
+        assert!(default_state.power_model() == IdlePowerModel::ClockGated);
+        assert_eq!(default_state.entry_latency_ns(), 0);
+        assert_eq!(default_state.exit_latency_ns(), 0);
+        assert_eq!(default_state.min_residency_ns(), 0);
+        assert_eq!(default_state.scope_cpu_mask(), 0);
+        assert_eq!(default_state.control(), ControlInterface::ArmWfi);
+        assert_eq!(default_state.control_argument(), 0);
+        assert!(!default_state.local_timer_stops());
+        assert!(default_state.name().is_empty());
+
+        let psci_desc = IdlePowerStateConfig {
+            power_model: IdlePowerModel::PowerGated { residual_power_nw: 25_000 },
+            entry_latency_ns: 110_000,
+            exit_latency_ns: 450_000,
+            min_residency_ns: 1_900_000,
+            scope_cpu_mask: 0xe0,
+            flags: IdleStateFlags::LOCAL_TIMER_STOPS,
             control_interface: ControlInterface::ArmPsci,
-            control_argument: 12345,
-            diagnostic_name: "foobar one two three",
+            control_argument: 0x4100_0043,
+            diagnostic_name: "PSCI_DOMAIN",
         };
-
-        let level = PowerLevel::new(123, &desc, PowerLevel::USER_PROCESSING_RATE_SCALE);
-
-        assert_eq!(level.level(), 123);
-        assert_eq!(
-            level.processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(
-                desc.processing_rate,
-                PowerLevel::USER_PROCESSING_RATE_SCALE
-            )
-            .raw_value()
-        );
-        assert_eq!(level.power_coefficient_nw(), desc.power_coefficient_nw);
-        assert_eq!(level.control(), desc.control_interface);
-        assert_eq!(level.control_argument(), desc.control_argument);
-        assert_eq!(level.r#type(), PowerLevelType::Active);
-        assert!(level.name() == b"foobar one two three");
-        assert!(!level.targets_power_domain());
-        assert!(level.targets_cpus());
+        let psci = IdlePowerState::new(2, &psci_desc);
+        assert_eq!(psci.state_index(), 2);
+        assert!(psci.power_model() == IdlePowerModel::PowerGated { residual_power_nw: 25_000 });
+        assert_eq!(psci.entry_latency_ns(), 110_000);
+        assert_eq!(psci.exit_latency_ns(), 450_000);
+        assert_eq!(psci.min_residency_ns(), 1_900_000);
+        assert_eq!(psci.scope_cpu_mask(), 0xe0);
+        assert_eq!(psci.flags().bits(), IdleStateFlags::LOCAL_TIMER_STOPS.bits());
+        assert!(psci.local_timer_stops());
+        assert_eq!(psci.control(), ControlInterface::ArmPsci);
+        assert_eq!(psci.control_argument(), 0x4100_0043);
+        assert!(psci.name() == b"PSCI_DOMAIN");
     }
 
     /// Verifies `PowerLevelTransition::new` and `PowerLevelTransition::default`.
@@ -1456,316 +1705,448 @@ mod tests {
         assert!(transition.is_valid());
     }
 
-    /// Verifies `EnergyModel::create_from_config` with levels and transitions.
+    /// Verifies `EnergyModel::create_from_config` sorting, transition remapping, and
+    /// `idle_power_nw`.
     #[test]
     fn energy_model_create() {
         let empty_model = EnergyModel::default();
-        assert_eq!(empty_model.levels_len(), 0);
-        assert_eq!(empty_model.idle_levels_len(), 0);
-        assert!(empty_model.levels().is_empty());
-        assert!(empty_model.idle_levels().is_empty());
         assert!(empty_model.active_levels().is_empty());
-        assert!(empty_model.max_idle_power_level().is_none());
-        assert!(empty_model.max_idle_power_coefficient_nw().is_none());
-        assert!(empty_model.max_idle_power_level_interface().is_none());
+        assert!(empty_model.idle_states().is_empty());
+        assert_eq!(empty_model.transitions().num_rows(), 0);
+        assert!(empty_model.transitions().get(0).is_none());
         assert_eq!(empty_model.max_processing_rate().raw_value(), 0);
+        assert_eq!(empty_model.idle_power_nw(0, Some(0)), 0);
         assert!(
             empty_model.find_active_power_level_for_rate(ProcessingRate::from_raw(0)).is_none()
         );
 
-        let power_levels = [
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 1,
-                control_interface: ControlInterface::ArmPsci,
-                control_argument: 1,
-                diagnostic_name: "0",
-            },
-            PowerLevelConfig {
+        // Unsorted active OPPs with non-monotonic `static_power_nw` (1_800_000 nW at rate 2 vs.
+        // 1_500_000 nW at rate 4, matching real low-voltage silicon leakage curves).
+        let active_levels = [
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
-                power_coefficient_nw: 8,
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 3,
-                diagnostic_name: "1",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 2,
-                control_interface: ControlInterface::ArmWfi,
-                control_argument: 0,
-                diagnostic_name: "2",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 4,
-                power_coefficient_nw: 10,
+                active_power_nw: 100,
+                static_power_nw: 3_000_000,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 1,
-                diagnostic_name: "3",
+                diagnostic_name: "opp_high_power",
             },
-        ];
-
-        let transitions_desc = [
-            ProcessorPowerLevelTransition { latency: 1, energy_nj: 2, from: 1, to: 0 },
-            ProcessorPowerLevelTransition { latency: 2, energy_nj: 3, from: 2, to: 0 },
-            ProcessorPowerLevelTransition { latency: 3, energy_nj: 4, from: 3, to: 0 },
-            ProcessorPowerLevelTransition { latency: 1, energy_nj: 2, from: 0, to: 1 },
-            ProcessorPowerLevelTransition { latency: 3, energy_nj: 4, from: 2, to: 1 },
-            ProcessorPowerLevelTransition { latency: 4, energy_nj: 5, from: 3, to: 1 },
-            ProcessorPowerLevelTransition { latency: 2, energy_nj: 3, from: 0, to: 2 },
-            ProcessorPowerLevelTransition { latency: 3, energy_nj: 4, from: 1, to: 2 },
-            ProcessorPowerLevelTransition { latency: 5, energy_nj: 6, from: 3, to: 2 },
-            ProcessorPowerLevelTransition { latency: 3, energy_nj: 4, from: 0, to: 3 },
-            ProcessorPowerLevelTransition { latency: 4, energy_nj: 5, from: 1, to: 3 },
-            ProcessorPowerLevelTransition { latency: 5, energy_nj: 6, from: 2, to: 3 },
-        ];
-
-        let config = PowerDomainConfig {
-            domain_id: 0,
-            cpu_mask: 1,
-            levels: &power_levels,
-            transitions: &transitions_desc,
-        };
-        let energy_model = EnergyModel::create_from_config(&config, 0);
-        assert!(energy_model.is_ok());
-        let energy_model = energy_model.unwrap();
-
-        // Proper transformation of the model and the transition table.
-        assert_eq!(energy_model.levels().len(), 4);
-        assert_eq!(energy_model.levels_len(), 4);
-        assert_eq!(energy_model.idle_levels_len(), 2);
-        let levels = energy_model.levels();
-        for i in 0..levels.len() - 1 {
-            let j = i + 1;
-            assert!(
-                levels[i].processing_rate().raw_value() <= levels[j].processing_rate().raw_value()
-            );
-            if levels[i].processing_rate() == levels[j].processing_rate() {
-                assert!(levels[i].power_coefficient_nw() <= levels[j].power_coefficient_nw());
-            }
-            let lvl_i = levels[i].level();
-            let lvl_j = levels[j].level();
-            let expected_i = PowerLevel::new(lvl_i, &power_levels[lvl_i as usize], 4);
-            let expected_j = PowerLevel::new(lvl_j, &power_levels[lvl_j as usize], 4);
-            check_level!(&levels[i], &expected_i);
-            check_level!(&levels[j], &expected_j);
-        }
-
-        let transitions = energy_model.transitions();
-        assert!(transitions.get(levels.len()).is_none());
-        for i in 0..levels.len() {
-            let row = transitions.get(i);
-            assert!(row.is_some());
-            for j in 0..levels.len() {
-                let transition = transitions[i][j];
-                assert!(transition == row.unwrap()[j]);
-                let og_i = levels[i].level();
-                let og_j = levels[j].level();
-                let og_transition = transitions_desc
-                    .iter()
-                    .find(|t| t.from == og_i && t.to == og_j)
-                    .map_or_else(PowerLevelTransition::invalid, PowerLevelTransition::new);
-                assert_eq!(transition.latency(), og_transition.latency());
-                assert_eq!(transition.energy_cost_nj(), og_transition.energy_cost_nj());
-                assert_eq!(transition.is_valid(), i != j);
-            }
-        }
-
-        // Properly partitioned.
-        assert_eq!(energy_model.idle_levels().len(), 2);
-        assert_eq!(energy_model.idle_levels()[0].level(), 0);
-        assert_eq!(energy_model.idle_levels()[1].level(), 2);
-        assert!(energy_model.max_idle_power_level() == Some(1));
-        assert!(energy_model.max_idle_power_coefficient_nw() == Some(2));
-        assert!(energy_model.max_idle_power_level_interface() == Some(ControlInterface::ArmWfi));
-
-        assert_eq!(energy_model.active_levels().len(), 2);
-        assert_eq!(energy_model.active_levels()[0].level(), 1);
-        assert_eq!(energy_model.active_levels()[1].level(), 3);
-        assert_eq!(
-            energy_model.max_processing_rate().raw_value(),
-            energy_model.to_processing_rate(4).raw_value()
-        );
-
-        let active_for_zero =
-            energy_model.find_active_power_level_for_rate(ProcessingRate::from_raw(0));
-        assert!(active_for_zero.is_some());
-        assert_eq!(active_for_zero.unwrap().level(), 1);
-
-        let active_for_max =
-            energy_model.find_active_power_level_for_rate(energy_model.to_processing_rate(4));
-        assert!(active_for_max.is_some());
-        assert_eq!(active_for_max.unwrap().level(), 1);
-
-        // Sorted by tuple <Control Interface, Control Argument>
-        for (i, level) in levels.iter().enumerate() {
-            assert!(
-                energy_model.find_power_level(level.control(), level.control_argument())
-                    == Some(i as u8)
-            );
-        }
-        assert!(energy_model.find_power_level(ControlInterface::ArmPsci, 495).is_none());
-        let mut out_level = 0u8;
-        assert!(!rust_energy_model_find_power_level(&energy_model, 495, 0, &mut out_level));
-    }
-
-    /// Verifies `EnergyModel::create_from_config` remaps transitions for any sort order.
-    #[test]
-    fn power_model_create_remaps_transitions_for_any_sort_order() {
-        // Sorting reorders these levels as WFI (originally 1), tied idle states C2a/C2b (3 and 4),
-        // low (2), high (0). The original-to-sorted index mapping contains a cycle longer than 2,
-        // which is not its own inverse, as well as two levels with identical (processing_rate,
-        // power) keys.
-        let power_levels = [
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
-                power_coefficient_nw: 20,
+                active_power_nw: 50,
+                static_power_nw: 1_800_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 2,
+                diagnostic_name: "opp_low",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 4,
+                active_power_nw: 80,
+                static_power_nw: 1_500_000,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 0,
-                diagnostic_name: "high",
+                diagnostic_name: "opp_mid",
             },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 1,
+        ];
+
+        // Unsorted idle states: C3 (deepest), WFI (ClockGated), C2 (shallow PowerGated).
+        let idle_states = [
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                entry_latency_ns: 200_000,
+                exit_latency_ns: 500_000,
+                min_residency_ns: 2_000_000,
+                scope_cpu_mask: 0x1c,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x4100_0033,
+                diagnostic_name: "c3",
+            },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 0,
+                exit_latency_ns: 0,
+                min_residency_ns: 0,
+                scope_cpu_mask: 0,
+                flags: IdleStateFlags::empty(),
                 control_interface: ControlInterface::ArmWfi,
                 control_argument: 0,
                 diagnostic_name: "wfi",
             },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 1,
-                power_coefficient_nw: 10,
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 1,
-                diagnostic_name: "low",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 5,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 50_000 },
+                entry_latency_ns: 40_000,
+                exit_latency_ns: 90_000,
+                min_residency_ns: 400_000,
+                scope_cpu_mask: 0,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
                 control_interface: ControlInterface::ArmPsci,
-                control_argument: 10,
-                diagnostic_name: "c2a",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 5,
-                control_interface: ControlInterface::ArmPsci,
-                control_argument: 20,
-                diagnostic_name: "c2b",
+                control_argument: 0x4000_0002,
+                diagnostic_name: "c2",
             },
         ];
 
-        let transitions = [
-            ProcessorPowerLevelTransition { latency: 10, energy_nj: 1, from: 1, to: 2 },
-            ProcessorPowerLevelTransition { latency: 20, energy_nj: 2, from: 1, to: 0 },
-            ProcessorPowerLevelTransition { latency: 30, energy_nj: 3, from: 2, to: 0 },
-            ProcessorPowerLevelTransition { latency: 40, energy_nj: 4, from: 3, to: 0 },
-            ProcessorPowerLevelTransition { latency: 50, energy_nj: 5, from: 4, to: 0 },
+        // Active transitions indexed by original `active_levels` positions:
+        // - orig 1 (`opp_low`, sorted 0) -> orig 2 (`opp_mid`, sorted 1): latency 11, energy 22
+        // - orig 2 (`opp_mid`, sorted 1) -> orig 0 (`opp_high_power`, sorted 2): latency 33,
+        //   energy 44
+        let transitions_desc = [
+            ProcessorPowerLevelTransition { latency: 11, energy_nj: 22, from: 1, to: 2 },
+            ProcessorPowerLevelTransition { latency: 33, energy_nj: 44, from: 2, to: 0 },
         ];
 
         let config = PowerDomainConfig {
             domain_id: 0,
             cpu_mask: 1,
-            levels: &power_levels,
-            transitions: &transitions,
+            active_levels: &active_levels,
+            idle_states: &idle_states,
+            active_transitions: &transitions_desc,
         };
-        let model_result = EnergyModel::create_from_config(&config, 0);
-        assert!(model_result.is_ok());
-        let model = model_result.unwrap();
+        let model = EnergyModel::create_from_config(&config, 0)
+            .expect("EnergyModel::create_from_config should succeed");
 
-        assert_eq!(model.levels().len(), 5);
-        assert!(model.levels()[0].name() == b"wfi");
-        assert!(model.levels()[3].name() == b"low");
-        assert!(model.levels()[4].name() == b"high");
+        // Sorted active levels: 0 = opp_low, 1 = opp_mid, 2 = opp_high_power.
+        let sorted_active = model.active_levels();
+        assert_eq!(sorted_active.len(), 3);
+        assert!(sorted_active[0].name() == b"opp_low");
+        assert!(sorted_active[1].name() == b"opp_mid");
+        assert!(sorted_active[2].name() == b"opp_high_power");
+        for (i, lvl) in sorted_active.iter().enumerate() {
+            assert_eq!(lvl.level(), i as u8);
+            assert!(
+                model.find_active_power_level(lvl.control(), lvl.control_argument())
+                    == Some(i as u8)
+            );
+            let mut out_idx = u8::MAX;
+            assert!(rust_energy_model_find_active_power_level(
+                &model,
+                lvl.control() as u64,
+                lvl.control_argument(),
+                &mut out_idx,
+            ));
+            assert_eq!(out_idx, i as u8);
+        }
+        assert!(
+            sorted_active[0].processing_rate().raw_value()
+                <= sorted_active[1].processing_rate().raw_value()
+        );
+        assert!(sorted_active[1].active_power_nw() <= sorted_active[2].active_power_nw());
+        // Non-monotonic static power preserved without affecting sort order.
+        assert_eq!(sorted_active[0].static_power_nw(), 1_800_000);
+        assert_eq!(sorted_active[1].static_power_nw(), 1_500_000);
+        assert_eq!(sorted_active[2].static_power_nw(), 3_000_000);
 
-        let low = model.find_active_power_level_for_rate(model.to_processing_rate(1));
-        assert!(low.is_some());
-        assert!(low.unwrap().name() == b"low");
+        let active_for_zero = model.find_active_power_level_for_rate(ProcessingRate::from_raw(0));
+        assert!(active_for_zero.is_some());
+        assert_eq!(active_for_zero.unwrap().level(), 0);
 
-        let high = model.find_active_power_level_for_rate(model.to_processing_rate(2));
-        assert!(high.is_some());
-        assert!(high.unwrap().name() == b"high");
+        // Rate 4 matches both sorted_active[1] (power 80) and sorted_active[2] (power 100);
+        // `find_active_power_level_for_rate` picks the lower-power level 1.
+        let active_for_max = model.find_active_power_level_for_rate(model.to_processing_rate(4));
+        assert!(active_for_max.is_some());
+        assert_eq!(active_for_max.unwrap().level(), 1);
+
+        // Sorted idle states: 0 = wfi, 1 = c2, 2 = c3.
+        let sorted_idle = model.idle_states();
+        assert_eq!(sorted_idle.len(), 3);
+        assert!(sorted_idle[0].name() == b"wfi");
+        assert!(sorted_idle[1].name() == b"c2");
+        assert!(sorted_idle[2].name() == b"c3");
+        for (i, state) in sorted_idle.iter().enumerate() {
+            assert_eq!(state.state_index(), i as u8);
+        }
+
+        // TransitionMatrix is N_active x N_active (3 x 3).
+        let transitions = model.transitions();
+        assert_eq!(transitions.num_rows(), 3);
+        assert!(transitions.get(3).is_none());
+        assert_eq!(transitions[0][1].latency(), 11);
+        assert_eq!(transitions[0][1].energy_cost_nj(), 22);
+        assert_eq!(transitions[1][2].latency(), 33);
+        assert_eq!(transitions[1][2].energy_cost_nj(), 44);
+        assert!(!transitions[0][2].is_valid());
+
+        // `idle_power_nw` tracks per-OPP static leakage for `ClockGated` WFI and fixed residual
+        // power for `PowerGated` states.
+        assert_eq!(model.idle_power_nw(0, None), 0);
+        assert_eq!(model.idle_power_nw(0, Some(0)), 1_800_000);
+        assert_eq!(model.idle_power_nw(0, Some(1)), 1_500_000);
+        assert_eq!(model.idle_power_nw(0, Some(2)), 3_000_000);
+        assert_eq!(model.idle_power_nw(0, Some(3)), 0);
+        assert_eq!(model.idle_power_nw(1, None), 50_000);
+        assert_eq!(model.idle_power_nw(1, Some(0)), 50_000);
+        assert_eq!(model.idle_power_nw(1, Some(2)), 50_000);
+        assert_eq!(model.idle_power_nw(2, Some(2)), 0);
+        assert_eq!(model.idle_power_nw(99, Some(0)), 0);
+
+        assert!(model.find_active_power_level(ControlInterface::CpuDriver, 495).is_none());
+        let mut out_idx = 0u8;
+        assert!(!rust_energy_model_find_active_power_level(&model, 495, 0, &mut out_idx));
+    }
+
+    /// Verifies active transition remapping across arbitrary sort permutations and ties.
+    #[test]
+    fn power_model_create_remaps_transitions_for_any_sort_order() {
+        let active_levels = [
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 3,
+                active_power_nw: 30,
+                static_power_nw: 3,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "high",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 1,
+                active_power_nw: 10,
+                static_power_nw: 1,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "low",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 2,
+                active_power_nw: 20,
+                static_power_nw: 2,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 2,
+                diagnostic_name: "mid_a",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 2,
+                active_power_nw: 20,
+                static_power_nw: 2,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 3,
+                diagnostic_name: "mid_b",
+            },
+        ];
+
+        let transitions = [
+            ProcessorPowerLevelTransition { latency: 10, energy_nj: 1, from: 1, to: 0 },
+            ProcessorPowerLevelTransition { latency: 20, energy_nj: 2, from: 2, to: 0 },
+            ProcessorPowerLevelTransition { latency: 30, energy_nj: 3, from: 3, to: 0 },
+        ];
+
+        let config = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &active_levels,
+            idle_states: &[],
+            active_transitions: &transitions,
+        };
+        let model = EnergyModel::create_from_config(&config, 0)
+            .expect("EnergyModel::create_from_config should succeed");
+
+        assert_eq!(model.active_levels().len(), 4);
+        assert!(model.active_levels()[0].name() == b"low");
+        assert_eq!(model.active_levels()[0].level(), 0);
+        assert!(model.active_levels()[3].name() == b"high");
+        assert_eq!(model.active_levels()[3].level(), 3);
 
         let clamped_high = model.find_active_power_level_for_rate(ProcessingRate::from(
             ffl::Fixed::<i64, 31>::from_integer(2),
         ));
         assert!(clamped_high.is_some());
-        assert!(clamped_high.unwrap().name() == b"high");
+        assert_eq!(clamped_high.unwrap().level(), 3);
 
-        let c2a_idx = model.find_power_level(ControlInterface::ArmPsci, 10);
-        let c2b_idx = model.find_power_level(ControlInterface::ArmPsci, 20);
-        assert!(c2a_idx.is_some());
-        assert!(c2b_idx.is_some());
-
-        // Sorted indices: wfi = 0, {c2a, c2b} = {1, 2}, low = 3, high = 4.
+        let mid_a = model.find_active_power_level(ControlInterface::CpuDriver, 2).unwrap();
+        let mid_b = model.find_active_power_level(ControlInterface::CpuDriver, 3).unwrap();
         assert_eq!(model.transitions()[0][3].latency(), 10);
-        assert_eq!(model.transitions()[0][4].latency(), 20);
-        assert_eq!(model.transitions()[3][4].latency(), 30);
-        assert_eq!(model.transitions()[c2a_idx.unwrap() as usize][4].latency(), 40);
-        assert_eq!(model.transitions()[c2b_idx.unwrap() as usize][4].latency(), 50);
-        assert!(!model.transitions()[4][0].is_valid());
+        assert_eq!(model.transitions()[mid_a as usize][3].latency(), 20);
+        assert_eq!(model.transitions()[mid_b as usize][3].latency(), 30);
+        assert!(!model.transitions()[3][0].is_valid());
+    }
+
+    /// Verifies `EnergyModel` orders `ClockGated` before `PowerGated` and breaks timing ties
+    /// deterministically.
+    #[test]
+    fn idle_state_sort_keys_and_tie_breakers() {
+        let active = [ActivePowerLevelConfig {
+            options: 0,
+            processing_rate: 100,
+            active_power_nw: 1_000,
+            static_power_nw: 100,
+            control_interface: ControlInterface::CpuDriver,
+            control_argument: 0,
+            diagnostic_name: "opp",
+        }];
+        let base_pg = IdlePowerStateConfig {
+            power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+            entry_latency_ns: 20,
+            exit_latency_ns: 50,
+            min_residency_ns: 100,
+            scope_cpu_mask: 0,
+            flags: IdleStateFlags::empty(),
+            control_interface: ControlInterface::ArmPsci,
+            control_argument: 0,
+            diagnostic_name: "",
+        };
+        let idle = [
+            // Tied timing with `tie_arg_1`, larger `control_interface` (`RiscvSbi > ArmPsci`) ->
+            // last.
+            IdlePowerStateConfig {
+                control_interface: ControlInterface::RiscvSbi,
+                control_argument: 1,
+                diagnostic_name: "tie_ctrl_sbi",
+                ..base_pg
+            },
+            // Tied timing + control with `tie_arg_1`, larger `control_argument` -> earlier than
+            // `RiscvSbi`.
+            IdlePowerStateConfig { control_argument: 2, diagnostic_name: "tie_arg_2", ..base_pg },
+            // Tied residency + exit_latency with `tie_arg_1`, smaller `entry_latency_ns` ->
+            // earlier.
+            IdlePowerStateConfig {
+                entry_latency_ns: 10,
+                control_argument: 9,
+                diagnostic_name: "smaller_entry",
+                ..base_pg
+            },
+            // Tied timing + control with `tie_arg_2`, smaller `control_argument` -> earlier.
+            IdlePowerStateConfig { control_argument: 1, diagnostic_name: "tie_arg_1", ..base_pg },
+            // Tied residency with `smaller_entry`, smaller `exit_latency_ns` -> earlier.
+            IdlePowerStateConfig {
+                entry_latency_ns: 99,
+                exit_latency_ns: 30,
+                control_argument: 8,
+                diagnostic_name: "smaller_exit",
+                ..base_pg
+            },
+            // `PowerGated` with zero residency/latencies still sorts after `ClockGated`.
+            IdlePowerStateConfig {
+                entry_latency_ns: 0,
+                exit_latency_ns: 0,
+                min_residency_ns: 0,
+                control_argument: 7,
+                diagnostic_name: "pg_zero",
+                ..base_pg
+            },
+            // `ClockGated` with non-zero residency/latencies still sorts to index 0.
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 500,
+                exit_latency_ns: 500,
+                min_residency_ns: 500,
+                control_interface: ControlInterface::ArmWfi,
+                control_argument: 0,
+                diagnostic_name: "cg_nonzero",
+                ..base_pg
+            },
+        ];
+
+        let config = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &active,
+            idle_states: &idle,
+            active_transitions: &[],
+        };
+        let model = EnergyModel::create_from_config(&config, 0)
+            .expect("EnergyModel::create_from_config should succeed");
+        let states = model.idle_states();
+        assert_eq!(states.len(), 7);
+        assert!(states[0].name() == b"cg_nonzero");
+        assert!(states[1].name() == b"pg_zero");
+        assert!(states[2].name() == b"smaller_exit");
+        assert!(states[3].name() == b"smaller_entry");
+        assert!(states[4].name() == b"tie_arg_1");
+        assert!(states[5].name() == b"tie_arg_2");
+        assert!(states[6].name() == b"tie_ctrl_sbi");
+        for (idx, state) in states.iter().enumerate() {
+            assert_eq!(state.state_index(), idx as u8);
+        }
+    }
+
+    /// Verifies `EnergyModel::create_from_config` with empty transitions and empty idle states.
+    #[test]
+    fn energy_model_create_with_empty_transitions_and_empty_idle_states() {
+        let active_levels = [
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 4,
+                active_power_nw: 8,
+                static_power_nw: 1,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "0",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 8,
+                active_power_nw: 16,
+                static_power_nw: 2,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "1",
+            },
+        ];
+        let config = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &active_levels,
+            idle_states: &[],
+            active_transitions: &[],
+        };
+
+        let model = EnergyModel::create_from_config(&config, 0)
+            .expect("EnergyModel::create_from_config should succeed");
+
+        assert!(model.idle_states().is_empty());
+        assert_eq!(model.idle_power_nw(0, Some(0)), 0);
+        for row in 0..model.active_levels().len() {
+            for col in 0..model.active_levels().len() {
+                let transition = model.transitions()[row][col];
+                assert!(transition == PowerLevelTransition::zero());
+            }
+        }
     }
 
     /// Verifies heterogeneous multi-domain scaling across little and big domains.
     #[test]
     fn heterogeneous_multi_domain_scaling() {
-        // Domain 0: Little cores, max raw processing rate = 150.
+        let wfi = [IdlePowerStateConfig::ARM_WFI];
         let little_levels = [
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 10,
-                control_interface: ControlInterface::ArmWfi,
-                control_argument: 0,
-                diagnostic_name: "wfi",
-            },
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 50,
-                power_coefficient_nw: 100,
+                active_power_nw: 100,
+                static_power_nw: 10,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 0,
                 diagnostic_name: "opp0",
             },
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 150,
-                power_coefficient_nw: 300,
+                active_power_nw: 300,
+                static_power_nw: 20,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 1,
                 diagnostic_name: "opp1",
             },
         ];
-
-        // Domain 1: Big cores, max raw processing rate = 1000.
         let big_levels = [
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 50,
-                control_interface: ControlInterface::ArmWfi,
-                control_argument: 0,
-                diagnostic_name: "wfi",
-            },
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
-                power_coefficient_nw: 1000,
+                active_power_nw: 1000,
+                static_power_nw: 50,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 0,
                 diagnostic_name: "opp0",
             },
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1000,
-                power_coefficient_nw: 2500,
+                active_power_nw: 2500,
+                static_power_nw: 90,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 1,
                 diagnostic_name: "opp1",
@@ -1774,69 +2155,47 @@ mod tests {
 
         const SYSTEM_MAX_PROCESSING_RATE: u64 = 1000;
 
-        // Create Domain 0 EnergyModel normalized to system peak rate (1000).
         let little_config = PowerDomainConfig {
             domain_id: 0,
-            cpu_mask: 0xf,
-            levels: &little_levels,
-            transitions: &[],
+            cpu_mask: 0x03,
+            active_levels: &little_levels,
+            idle_states: &wfi,
+            active_transitions: &[],
         };
         let little_model =
-            EnergyModel::create_from_config(&little_config, SYSTEM_MAX_PROCESSING_RATE);
-        assert!(little_model.is_ok());
-        let little_model = little_model.unwrap();
+            EnergyModel::create_from_config(&little_config, SYSTEM_MAX_PROCESSING_RATE)
+                .expect("little model should succeed");
         assert_eq!(little_model.max_processing_rate_scale(), SYSTEM_MAX_PROCESSING_RATE);
-
-        // Domain 0 levels should be normalized against 1000 rather than local max (150).
-        let levels = little_model.levels();
-        assert_eq!(levels.len(), 3);
-        assert_eq!(levels[0].processing_rate().raw_value(), 0);
+        let levels = little_model.active_levels();
+        assert_eq!(levels.len(), 2);
+        assert_eq!(
+            levels[0].processing_rate().raw_value(),
+            ActivePowerLevel::to_processing_rate(50, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+        );
         assert_eq!(
             levels[1].processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(50, SYSTEM_MAX_PROCESSING_RATE).raw_value()
+            ActivePowerLevel::to_processing_rate(150, SYSTEM_MAX_PROCESSING_RATE).raw_value()
         );
-        assert_eq!(
-            levels[2].processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(150, SYSTEM_MAX_PROCESSING_RATE).raw_value()
-        );
+        assert_eq!(little_model.from_processing_rate(levels[1].processing_rate()), 150);
 
-        // to_processing_rate / from_processing_rate on little model must use denominator 1000.
-        assert_eq!(
-            little_model.to_processing_rate(150).raw_value(),
-            PowerLevel::to_processing_rate(150, SYSTEM_MAX_PROCESSING_RATE).raw_value()
-        );
-        assert_eq!(little_model.from_processing_rate(levels[2].processing_rate()), 150);
-
-        // Create Domain 1 EnergyModel normalized to system peak rate (1000).
         let big_config = PowerDomainConfig {
             domain_id: 1,
-            cpu_mask: 0xf0,
-            levels: &big_levels,
-            transitions: &[],
+            cpu_mask: 0x0c,
+            active_levels: &big_levels,
+            idle_states: &wfi,
+            active_transitions: &[],
         };
-        let big_model = EnergyModel::create_from_config(&big_config, SYSTEM_MAX_PROCESSING_RATE);
-        assert!(big_model.is_ok());
-        let big_model = big_model.unwrap();
-        assert_eq!(big_model.max_processing_rate_scale(), SYSTEM_MAX_PROCESSING_RATE);
-
-        let big_model_levels = big_model.levels();
-        assert_eq!(big_model_levels.len(), 3);
-        assert_eq!(big_model_levels[0].processing_rate().raw_value(), 0);
+        let big_model = EnergyModel::create_from_config(&big_config, SYSTEM_MAX_PROCESSING_RATE)
+            .expect("big model should succeed");
+        let big_model_levels = big_model.active_levels();
+        assert_eq!(big_model_levels.len(), 2);
         assert_eq!(
             big_model_levels[1].processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(500, SYSTEM_MAX_PROCESSING_RATE).raw_value()
-        );
-        assert_eq!(
-            big_model_levels[2].processing_rate().raw_value(),
-            PowerLevel::to_processing_rate(1000, SYSTEM_MAX_PROCESSING_RATE).raw_value()
-        );
-        assert_eq!(
-            big_model_levels[2].processing_rate().raw_value(),
             ProcessingRate::from(ffl::Fixed::<i64, 31>::from_integer(1)).raw_value()
         );
     }
 
-    /// Verifies `PowerDomainSet::find_by_domain_id`.
+    /// Verifies `PowerDomainSet::find_by_domain_id` and `PowerDomainSet` lookup helpers.
     #[test]
     fn find_domain() {
         let domain_0 = make_domain(0, &[1, 2, 3]);
@@ -1848,15 +2207,26 @@ mod tests {
             Some(RefPtr::clone(&domain_1)),
             Some(RefPtr::clone(&domain_2)),
         ];
-        let domain_set_result = PowerDomainSet::create(&domains);
-        assert!(domain_set_result.is_ok());
-        let domain_set = domain_set_result.unwrap();
+        let domain_set = PowerDomainSet::create(&domains).expect("PowerDomainSet::create");
 
         for domain in [&domain_0, &domain_1, &domain_2] {
             let found_domain = domain_set.find_by_domain_id(domain.id());
             assert!(found_domain.is_some_and(|found_domain| RefPtr::ptr_eq(found_domain, domain)));
         }
         assert!(domain_set.find_by_domain_id(112345567).is_none());
+
+        assert!(domain_set.find_by_cpu_num(5).is_some_and(|d| RefPtr::ptr_eq(d, &domain_1)));
+        assert!(domain_set.find_by_cpu_num(0).is_none());
+        assert_eq!(domain_set.lookup_power_cost(0, ProcessingRate::from_raw(0)), 0);
+
+        let min_cost = domain_0.model().active_levels()[0].power_cost_nw_per_rate();
+        assert_eq!(domain_set.lookup_power_cost(1, ProcessingRate::from_raw(0)), min_cost);
+        let top_level = domain_0.model().active_levels().last().expect("non-empty active levels");
+        let max_rate_above = ProcessingRate::from(ffl::Fixed::<i64, 31>::from_integer(2));
+        assert_eq!(
+            domain_set.lookup_power_cost(2, max_rate_above),
+            top_level.power_cost_nw_per_rate()
+        );
     }
 
     /// Verifies `PowerDomainSet::create` validation rules.
@@ -1871,9 +2241,7 @@ mod tests {
             Some(RefPtr::clone(&domain_1)),
             Some(RefPtr::clone(&domain_2)),
         ];
-        let domain_set_result = PowerDomainSet::create(&valid_domains);
-        assert!(domain_set_result.is_ok());
-        let domain_set = domain_set_result.unwrap();
+        let domain_set = PowerDomainSet::create(&valid_domains).expect("PowerDomainSet::create");
         assert_eq!(domain_set.count(), 3);
 
         let mut visited = 0usize;
@@ -1895,6 +2263,10 @@ mod tests {
         let overlapping_domains = [Some(make_domain(0, &[0, 1])), Some(make_domain(1, &[1, 2]))];
         assert_eq!(PowerDomainSet::create(&overlapping_domains).err(), Some(Status::INVALID_ARGS));
 
+        // Empty CPU mask.
+        let zero_cpu_domain = [Some(make_domain(0, &[]))];
+        assert_eq!(PowerDomainSet::create(&zero_cpu_domain).err(), Some(Status::INVALID_ARGS));
+
         // Null domain reference.
         let null_domains: [Option<RefPtr<PowerDomain>>; 1] = [None];
         assert_eq!(PowerDomainSet::create(&null_domains).err(), Some(Status::INVALID_ARGS));
@@ -1910,194 +2282,219 @@ mod tests {
         assert_eq!(PowerDomainSet::create(&too_many_domains).err(), Some(Status::OUT_OF_RANGE));
     }
 
-    /// Verifies `EnergyModel::create_from_config` builds levels, transitions, names, and rate scaling.
+    /// Verifies `EnergyModel::create_from_config` name truncation and scaled cost calculation.
     #[test]
     fn create_from_config() {
         const LONG_NAME: &str = "0123456789abcdef0123456789abcdef_overflow";
-        let levels = [
-            PowerLevelConfig {
-                options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-                processing_rate: 0,
-                power_coefficient_nw: 20,
-                control_interface: ControlInterface::ArmWfi,
-                control_argument: 0,
-                diagnostic_name: "",
-            },
-            PowerLevelConfig {
+        let active_levels = [
+            ActivePowerLevelConfig {
                 options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 10,
-                control_interface: ControlInterface::ArmPsci,
-                control_argument: 0x4001_0033,
-                diagnostic_name: "C3\0ignored",
+                processing_rate: 200,
+                active_power_nw: 2_500_000,
+                static_power_nw: 300_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "OPP_FAST",
             },
-            PowerLevelConfig {
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
-                power_coefficient_nw: 1000,
+                active_power_nw: 1_000_000,
+                static_power_nw: 400_000,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 7,
                 diagnostic_name: LONG_NAME,
             },
         ];
-        let transitions =
-            [ProcessorPowerLevelTransition { from: 1, to: 2, latency: 553_000, energy_nj: 42 }];
-        let config = PowerDomainConfig {
-            domain_id: 1,
-            cpu_mask: 0x3,
-            levels: &levels,
-            transitions: &transitions,
-        };
-
-        let model_result = EnergyModel::create_from_config(&config, 0);
-        assert!(model_result.is_ok());
-        let model = model_result.unwrap();
-        assert_eq!(model.levels().len(), 3);
-        assert_eq!(model.idle_levels().len(), 2);
-
-        let c3 = &model.levels()[0];
-        assert_eq!(c3.control(), ControlInterface::ArmPsci);
-        assert_eq!(c3.control_argument(), 0x4001_0033);
-        assert!(c3.targets_power_domain());
-        assert!(c3.name() == b"C3");
-
-        let wfi = &model.levels()[1];
-        assert_eq!(wfi.control(), ControlInterface::ArmWfi);
-        assert!(wfi.targets_cpus());
-        assert!(wfi.name().is_empty());
-
-        let opp = &model.levels()[2];
-        assert_eq!(opp.control(), ControlInterface::CpuDriver);
-        assert!(opp.name() == &LONG_NAME.as_bytes()[..ZX_MAX_NAME_LEN - 1]);
-
-        let transition = model.transitions()[0][2];
-        assert!(transition.is_valid());
-        assert_eq!(transition.latency(), 553_000);
-        assert_eq!(transition.energy_cost_nj(), 42);
-        // Unspecified transitions are invalid when a transition table is provided.
-        assert!(!model.transitions()[1][2].is_valid());
-
-        const SYSTEM_MAX_RATE: u64 = 200;
-        let scaled = EnergyModel::create_from_config(&config, SYSTEM_MAX_RATE);
-        assert!(scaled.is_ok());
-        let scaled = scaled.unwrap();
-        assert_eq!(scaled.max_processing_rate_scale(), SYSTEM_MAX_RATE);
-        assert_eq!(scaled.levels()[2].processing_rate().raw_value(), 1i64 << 30);
-        assert_eq!(scaled.levels()[2].power_cost_nw_per_rate(), 2000);
-    }
-
-    /// Verifies `EnergyModel::create_from_config` defaults empty transitions to zero cost.
-    #[test]
-    fn create_from_config_without_transitions_is_zero_cost() {
-        let levels = [
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 1,
+        let idle_states = [
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                entry_latency_ns: 110_000,
+                exit_latency_ns: 450_000,
+                min_residency_ns: 1_900_000,
+                scope_cpu_mask: 0xe0,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
                 control_interface: ControlInterface::ArmPsci,
-                control_argument: 1,
-                diagnostic_name: "0",
+                control_argument: 0x4100_0043,
+                diagnostic_name: "C3\0ignored",
             },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 4,
-                power_coefficient_nw: 8,
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 3,
-                diagnostic_name: "1",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 0,
-                power_coefficient_nw: 2,
-                control_interface: ControlInterface::ArmWfi,
-                control_argument: 0,
-                diagnostic_name: "2",
-            },
-            PowerLevelConfig {
-                options: 0,
-                processing_rate: 4,
-                power_coefficient_nw: 10,
-                control_interface: ControlInterface::CpuDriver,
-                control_argument: 1,
-                diagnostic_name: "3",
-            },
-        ];
-        let config =
-            PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &levels, transitions: &[] };
-        let energy_model = EnergyModel::create_from_config(&config, 0);
-        assert!(energy_model.is_ok());
-        let energy_model = energy_model.unwrap();
-
-        assert_eq!(energy_model.levels().len(), 4);
-        for row in 0..energy_model.levels().len() {
-            for col in 0..energy_model.levels().len() {
-                let transition = energy_model.transitions()[row][col];
-                assert_eq!(
-                    transition.energy_cost_nj(),
-                    PowerLevelTransition::zero().energy_cost_nj()
-                );
-                assert_eq!(transition.latency(), PowerLevelTransition::zero().latency());
-            }
-        }
-    }
-
-    /// Verifies `EnergyModel::create_from_config` accepts and applies a full `N^2` transition table.
-    #[test]
-    fn create_from_config_accepts_full_transition_table() {
-        let levels = [
-            PowerLevelConfig {
-                options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-                processing_rate: 0,
-                power_coefficient_nw: 20,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 0,
+                exit_latency_ns: 0,
+                min_residency_ns: 0,
+                scope_cpu_mask: 0,
+                flags: IdleStateFlags::empty(),
                 control_interface: ControlInterface::ArmWfi,
                 control_argument: 0,
                 diagnostic_name: "",
             },
-            PowerLevelConfig {
+        ];
+        // Original index 1 (rate 100, sorted 0) -> original index 0 (rate 200, sorted 1).
+        let active_transitions =
+            [ProcessorPowerLevelTransition { from: 1, to: 0, latency: 50_000, energy_nj: 42 }];
+        let config = PowerDomainConfig {
+            domain_id: 2,
+            cpu_mask: 0x60,
+            active_levels: &active_levels,
+            idle_states: &idle_states,
+            active_transitions: &active_transitions,
+        };
+
+        let model = EnergyModel::create_from_config(&config, 0).expect("create_from_config");
+        assert_eq!(model.active_levels().len(), 2);
+        assert_eq!(model.idle_states().len(), 2);
+
+        let wfi = &model.idle_states()[0];
+        assert_eq!(wfi.state_index(), 0);
+        assert!(wfi.power_model() == IdlePowerModel::ClockGated);
+        assert_eq!(wfi.control(), ControlInterface::ArmWfi);
+        assert!(!wfi.local_timer_stops());
+        assert!(wfi.name().is_empty());
+
+        let c3 = &model.idle_states()[1];
+        assert_eq!(c3.state_index(), 1);
+        assert!(c3.power_model() == IdlePowerModel::PowerGated { residual_power_nw: 0 });
+        assert_eq!(c3.scope_cpu_mask(), 0xe0);
+        assert!(c3.local_timer_stops());
+        assert!(c3.name() == b"C3");
+
+        let slow_opp = &model.active_levels()[0];
+        assert_eq!(slow_opp.level(), 0);
+        assert!(slow_opp.name() == &LONG_NAME.as_bytes()[..ZX_MAX_NAME_LEN - 1]);
+
+        let transition = model.transitions()[0][1];
+        assert!(transition.is_valid());
+        assert_eq!(transition.latency(), 50_000);
+        assert_eq!(transition.energy_cost_nj(), 42);
+        assert!(!model.transitions()[1][0].is_valid());
+
+        assert_eq!(model.idle_power_nw(0, Some(0)), 400_000);
+        assert_eq!(model.idle_power_nw(0, Some(1)), 300_000);
+        assert_eq!(model.idle_power_nw(1, Some(0)), 0);
+
+        const SYSTEM_MAX_RATE: u64 = 400;
+        let scaled =
+            EnergyModel::create_from_config(&config, SYSTEM_MAX_RATE).expect("scaled model");
+        assert_eq!(scaled.max_processing_rate_scale(), SYSTEM_MAX_RATE);
+        assert_eq!(scaled.active_levels()[1].processing_rate().raw_value(), 1i64 << 30);
+        assert_eq!(scaled.active_levels()[0].power_cost_nw_per_rate(), 4_000_000);
+    }
+
+    /// Verifies `EnergyModel::create_from_config` accepts and applies a full `N^2` transition
+    /// table.
+    #[test]
+    fn create_from_config_accepts_full_transition_table() {
+        let active_levels = [
+            ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
-                power_coefficient_nw: 1000,
+                active_power_nw: 1000,
+                static_power_nw: 50,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "OPP0",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 200,
+                active_power_nw: 2000,
+                static_power_nw: 80,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: 0,
-                diagnostic_name: "OPP",
+                diagnostic_name: "OPP1",
             },
         ];
         let full_transitions = [
             ProcessorPowerLevelTransition { from: 0, to: 0, latency: 0, energy_nj: 0 },
             ProcessorPowerLevelTransition { from: 0, to: 1, latency: 10, energy_nj: 20 },
-            ProcessorPowerLevelTransition { from: 1, to: 0, latency: 0, energy_nj: 0 },
+            ProcessorPowerLevelTransition { from: 1, to: 0, latency: 15, energy_nj: 25 },
             ProcessorPowerLevelTransition { from: 1, to: 1, latency: 0, energy_nj: 0 },
         ];
         let config = PowerDomainConfig {
             domain_id: 0,
             cpu_mask: 1,
-            levels: &levels,
-            transitions: &full_transitions,
+            active_levels: &active_levels,
+            idle_states: &[],
+            active_transitions: &full_transitions,
         };
-        let model = EnergyModel::create_from_config(&config, 0);
-        assert!(model.is_ok());
-        let model = model.unwrap();
+        let model = EnergyModel::create_from_config(&config, 0).expect("create_from_config");
         assert_eq!(model.transitions()[0][1].latency(), 10);
         assert_eq!(model.transitions()[0][1].energy_cost_nj(), 20);
+        assert_eq!(model.transitions()[1][0].latency(), 15);
+        assert_eq!(model.transitions()[1][0].energy_cost_nj(), 25);
     }
 
-    /// Verifies `EnergyModel::create_from_config` rejects invalid level counts and transition indices.
+    /// Verifies `EnergyModel::create_from_config` bounds and rejects invalid active, idle, and
+    /// transition inputs.
     #[test]
     fn create_from_config_errors() {
-        let valid_level = [PowerLevelConfig {
+        let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
-            power_coefficient_nw: 1000,
+            active_power_nw: 1000,
+            static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 0,
             diagnostic_name: "OPP",
         }];
+        let zero_rate_level = [ActivePowerLevelConfig { processing_rate: 0, ..valid_level[0] }];
+        let valid_idle = IdlePowerStateConfig::ARM_WFI;
+        let neg_entry_idle = [IdlePowerStateConfig { entry_latency_ns: -1, ..valid_idle }];
+        let neg_exit_idle = [IdlePowerStateConfig { exit_latency_ns: -1, ..valid_idle }];
+        let neg_residency_idle = [IdlePowerStateConfig { min_residency_ns: -1, ..valid_idle }];
+        let bad_flags_idle = [IdlePowerStateConfig {
+            flags: IdleStateFlags::from_bits_retain(1 << 30),
+            ..valid_idle
+        }];
+
+        // Exactly 256 active levels succeeds (`level` fits in `u8`); 257 is rejected.
         let mut too_many_levels = Vector::new();
         assert!(too_many_levels.reserve(257).is_ok());
-        for _ in 0..257usize {
-            assert!(too_many_levels.push_back(valid_level[0]).is_ok());
+        for i in 0..257usize {
+            assert!(
+                too_many_levels
+                    .push_back(ActivePowerLevelConfig {
+                        processing_rate: (i + 1) as u64,
+                        control_argument: i as u64,
+                        ..valid_level[0]
+                    })
+                    .is_ok()
+            );
         }
+        let max_active_cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &too_many_levels[..256],
+            idle_states: &[],
+            active_transitions: &[],
+        };
+        let max_active_model =
+            EnergyModel::create_from_config(&max_active_cfg, 0).expect("256 active levels");
+        assert_eq!(max_active_model.active_levels().len(), 256);
+        assert_eq!(max_active_model.active_levels()[255].level(), 255);
+
+        // Exactly 256 idle states succeeds (`state_index` fits in `u8`); 257 is rejected.
+        let mut too_many_idle = Vector::new();
+        assert!(too_many_idle.reserve(257).is_ok());
+        for i in 0..257usize {
+            assert!(
+                too_many_idle
+                    .push_back(IdlePowerStateConfig { control_argument: i as u64, ..valid_idle })
+                    .is_ok()
+            );
+        }
+        let max_idle_cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &valid_level,
+            idle_states: &too_many_idle[..256],
+            active_transitions: &[],
+        };
+        let max_idle_model =
+            EnergyModel::create_from_config(&max_idle_cfg, 0).expect("256 idle states");
+        assert_eq!(max_idle_model.idle_states().len(), 256);
+        assert_eq!(max_idle_model.idle_states()[255].state_index(), 255);
 
         let too_many_transitions = [
             ProcessorPowerLevelTransition { from: 0, to: 0, latency: 1, energy_nj: 1 },
@@ -2110,16 +2507,83 @@ mod tests {
 
         let cases = [
             (
-                "empty levels",
-                PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &[], transitions: &[] },
-            ),
-            (
-                "257 levels",
+                "empty active levels",
                 PowerDomainConfig {
                     domain_id: 0,
                     cpu_mask: 1,
-                    levels: &too_many_levels,
-                    transitions: &[],
+                    active_levels: &[],
+                    idle_states: &[],
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "zero processing rate",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &zero_rate_level,
+                    idle_states: &[],
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "257 active levels",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &too_many_levels,
+                    idle_states: &[],
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "257 idle states",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &too_many_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "negative entry latency",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &neg_entry_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "negative exit latency",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &neg_exit_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "negative min residency",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &neg_residency_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "unknown idle state flags",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &bad_flags_idle,
+                    active_transitions: &[],
                 },
             ),
             (
@@ -2127,8 +2591,9 @@ mod tests {
                 PowerDomainConfig {
                     domain_id: 0,
                     cpu_mask: 1,
-                    levels: &valid_level,
-                    transitions: &too_many_transitions,
+                    active_levels: &valid_level,
+                    idle_states: &[],
+                    active_transitions: &too_many_transitions,
                 },
             ),
             (
@@ -2136,8 +2601,9 @@ mod tests {
                 PowerDomainConfig {
                     domain_id: 0,
                     cpu_mask: 1,
-                    levels: &valid_level,
-                    transitions: &from_out_of_range,
+                    active_levels: &valid_level,
+                    idle_states: &[],
+                    active_transitions: &from_out_of_range,
                 },
             ),
             (
@@ -2145,8 +2611,9 @@ mod tests {
                 PowerDomainConfig {
                     domain_id: 0,
                     cpu_mask: 1,
-                    levels: &valid_level,
-                    transitions: &to_out_of_range,
+                    active_levels: &valid_level,
+                    idle_states: &[],
+                    active_transitions: &to_out_of_range,
                 },
             ),
         ];
@@ -2169,7 +2636,7 @@ mod kernel_tests {
     use unittest::{assert_true, expect_err, expect_true};
 
     use super::{
-        ControlInterface, PerCpu, PowerDomainConfig, PowerDomainSet, PowerLevelConfig,
+        ActivePowerLevelConfig, ControlInterface, PerCpu, PowerDomainConfig, PowerDomainSet,
         SMP_MAX_CPUS, Status, set_rate_limits,
     };
 
@@ -2190,10 +2657,11 @@ mod kernel_tests {
         assert_true!(empty.is_ok());
         expect_true!(empty.unwrap().is_empty());
 
-        let valid_level = [PowerLevelConfig {
+        let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
-            power_coefficient_nw: 1000,
+            active_power_nw: 1000,
+            static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 0,
             diagnostic_name: "OPP",
@@ -2201,13 +2669,19 @@ mod kernel_tests {
         let zero_mask = [PowerDomainConfig {
             domain_id: 0,
             cpu_mask: 0,
-            levels: &valid_level,
-            transitions: &[],
+            active_levels: &valid_level,
+            idle_states: &[],
+            active_transitions: &[],
         }];
         expect_err!(PowerDomainSet::create_from_configs(&zero_mask), Status::INVALID_ARGS);
 
-        let empty_levels =
-            [PowerDomainConfig { domain_id: 0, cpu_mask: 1, levels: &[], transitions: &[] }];
+        let empty_levels = [PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1,
+            active_levels: &[],
+            idle_states: &[],
+            active_transitions: &[],
+        }];
         expect_err!(PowerDomainSet::create_from_configs(&empty_levels), Status::INVALID_ARGS);
 
         let too_many = [empty_levels[0]; PowerDomainSet::MAX_POWER_DOMAINS + 1];

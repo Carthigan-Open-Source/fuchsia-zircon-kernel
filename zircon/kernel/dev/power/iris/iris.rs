@@ -13,10 +13,10 @@
 
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
-    ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState,
-    PowerDomainConfig, PowerLevelConfig, PowerRebootFlags, pdev_register_power,
-    power_management_boot_boost_enabled, power_management_register_domains,
-    power_management_rppm_enabled, power_management_set_rate_limits,
+    ActivePowerLevelConfig, ControlInterface, IdlePowerStateConfig, PdevPowerOps, PowerCpuState,
+    PowerDomainConfig, PowerRebootFlags, pdev_register_power, power_management_boot_boost_enabled,
+    power_management_register_domains, power_management_rppm_enabled,
+    power_management_set_rate_limits,
 };
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use debug::dprintf;
@@ -342,66 +342,65 @@ pub extern "C" fn iris_power_init_early() {
     pdev_register_power(&IRIS_POWER_OPS);
 }
 
+fn zbi_domains_complete(domains: &[zbi::CpuEnergyModelDomain]) -> bool {
+    domains.len() >= POWER_DOMAIN_COUNT
+        && domains[..POWER_DOMAIN_COUNT].iter().all(|d| d.opp_count > 0)
+}
+
 fn allocate_and_populate_from_domain_opps(
     domain_index: usize,
     domain: &zbi::CpuEnergyModelDomain,
-) -> Option<Box<[PowerLevelConfig<'static>]>> {
+) -> Option<Box<[ActivePowerLevelConfig<'static>]>> {
     let floor_opp = DOMAIN_INFOS.get(domain_index).map(|info| info.floor_opp).unwrap_or(u64::MAX);
 
     let num_opps = (domain.opp_count as usize)
         .min(domain.opps.len())
         .min(zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize);
 
-    let mut sorted_opps = [zbi::CpuEnergyModelOpp {
-        frequency_khz: 0,
-        capacity: 0,
-        power_uw: 0,
-        voltage_mv: 0,
-        static_power_uw: 0,
-    }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize];
-    let sorted_opps_slice = if num_opps > 0 {
-        // Sort OPPs in ascending order of frequency (or capacity if frequencies are equal)
-        // so that power levels are strictly increasing in processing rate, regardless of
-        // whether the ZBI payload provided OPPs in ascending, descending, or unsorted order.
-        sorted_opps[..num_opps].copy_from_slice(&domain.opps[..num_opps]);
-        sorted_opps[..num_opps].sort_unstable_by_key(|opp| (opp.frequency_khz, opp.capacity));
-        &sorted_opps[..num_opps]
-    } else {
-        &[]
-    };
+    // Sort a 32-byte index array in ascending order of `(frequency_khz, capacity)` via insertion
+    // sort so power levels are non-decreasing in processing rate regardless of ZBI input order,
+    // without allocating a 640-byte `[CpuEnergyModelOpp; 32]` copy or `quicksort` scratch frame on
+    // the kernel stack.
+    let mut sorted_indices = [0u8; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize];
+    for i in 0..num_opps {
+        let mut j = i;
+        let key = {
+            let opp = &domain.opps[i];
+            (opp.frequency_khz, opp.capacity)
+        };
+        while j > 0 {
+            let prev_opp = &domain.opps[sorted_indices[j - 1] as usize];
+            if (prev_opp.frequency_khz, prev_opp.capacity) <= key {
+                break;
+            }
+            sorted_indices[j] = sorted_indices[j - 1];
+            j -= 1;
+        }
+        sorted_indices[j] = i as u8;
+    }
+    let sorted_indices_slice = &sorted_indices[..num_opps];
 
     // First pass: count how many active OPP levels satisfy the floor OPP threshold.
     // Iris hardware OPP index 0 corresponds to the fastest OPP, and index num_opps - 1
-    // corresponds to the slowest OPP. Since sorted_opps is ascending (idx 0 = slowest),
+    // corresponds to the slowest OPP. Since sorted_indices_slice is ascending (idx 0 = slowest),
     // the hardware control argument is mapped as (num_opps - 1 - idx).
     let mut valid_opp_count = 0usize;
-    for idx in 0..sorted_opps_slice.len() {
+    for idx in 0..sorted_indices_slice.len() {
         let control_arg = (num_opps - 1 - idx) as u64;
         if control_arg <= floor_opp {
             valid_opp_count += 1;
         }
     }
 
-    // Power levels consist of 1 WFI idle level + filtered active OPP levels.
-    // Allocate directly on the kernel heap rather than maintaining a transient stack array.
-    let total_level_count = 1 + valid_opp_count;
+    // Allocate filtered active OPP levels directly on the kernel heap rather than maintaining a
+    // transient stack array.
     let mut uninit =
-        Box::<[PowerLevelConfig<'static>]>::try_new_uninit_slice(total_level_count).ok()?;
+        Box::<[ActivePowerLevelConfig<'static>]>::try_new_uninit_slice(valid_opp_count).ok()?;
 
-    // Populate WFI idle level at index 0.
-    uninit[0].write(PowerLevelConfig {
-        options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-        processing_rate: 0,
-        power_coefficient_nw: 100_000,
-        control_interface: ControlInterface::ArmWfi,
-        control_argument: 0,
-        diagnostic_name: "WFI",
-    });
-
-    if !sorted_opps_slice.is_empty() {
-        let max_freq = sorted_opps_slice.last().map(|opp| opp.frequency_khz as u64).unwrap_or(0);
-        let mut write_idx = 1usize;
-        for (idx, opp) in sorted_opps_slice.iter().enumerate() {
+    if let Some(&last_opp_idx) = sorted_indices_slice.last() {
+        let max_freq = u64::from(domain.opps[last_opp_idx as usize].frequency_khz);
+        let mut write_idx = 0usize;
+        for (idx, &opp_idx) in sorted_indices_slice.iter().enumerate() {
             let control_arg = (num_opps - 1 - idx) as u64;
 
             // Filter out power levels below the hardware floor OPP (i.e. control_arg > floor_opp).
@@ -410,33 +409,40 @@ fn allocate_and_populate_from_domain_opps(
                 continue;
             }
 
+            let opp = &domain.opps[opp_idx as usize];
             let rate = if opp.capacity > 0 {
                 opp.capacity as u64
             } else if max_freq > 0 {
-                (opp.frequency_khz as u64 * domain.max_rate).div_ceil(max_freq)
+                u64::from(opp.frequency_khz)
+                    .saturating_mul(domain.max_rate)
+                    .div_ceil(max_freq)
+                    .max(1)
             } else {
                 1
             };
             let power_nw = if opp.power_uw > 0 {
-                opp.power_uw as u64 * 1_000
+                u64::from(opp.power_uw) * 1_000
             } else {
-                (rate * 200_000) + 10_000_000
+                rate.saturating_mul(200_000).saturating_add(10_000_000)
             };
+            let static_power_nw = u64::from(opp.static_power_uw) * 1_000;
 
-            uninit[write_idx].write(PowerLevelConfig {
+            uninit[write_idx].write(ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: rate,
-                power_coefficient_nw: power_nw,
+                active_power_nw: power_nw,
+                static_power_nw,
                 control_interface: ControlInterface::CpuDriver,
                 control_argument: control_arg,
                 diagnostic_name: "OPP",
             });
             write_idx += 1;
         }
-        debug_assert_eq!(write_idx, total_level_count);
+        debug_assert_eq!(write_idx, valid_opp_count);
     }
 
-    // SAFETY: All elements from 0 to total_level_count-1 in `uninit` were explicitly initialized above.
+    // SAFETY: All elements from 0 to valid_opp_count-1 in `uninit` were explicitly initialized
+    // above.
     Some(unsafe { uninit.assume_init() })
 }
 
@@ -466,7 +472,9 @@ pub unsafe extern "C" fn iris_power_init(
 
     // SAFETY: Pointer and count are guaranteed valid by caller if non-null and non-zero.
     let domain_slice = unsafe { core::slice::from_raw_parts(domains, domain_count) };
-    if domain_count < 4 || domain_slice[0].opp_count == 0 {
+    // EnergyModel rejects domains without active levels, and one invalid domain fails
+    // registration for every domain, so validate all of them up front.
+    if !zbi_domains_complete(domain_slice) {
         dprintf!(
             INFO,
             "POWER: Iris energy model in ZBI is empty or incomplete, skipping registration\n"
@@ -496,15 +504,40 @@ pub unsafe extern "C" fn iris_power_init(
         return;
     };
 
+    let idle_states = [IdlePowerStateConfig::ARM_WFI];
     let domain_configs = [
         // Domain 0: Little (CPUs 0-1)
-        PowerDomainConfig { domain_id: 0, cpu_mask: 0x03, levels: &levels_d0, transitions: &[] },
+        PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 0x03,
+            active_levels: &levels_d0,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
         // Domain 1: Medium 1 (CPUs 2-4)
-        PowerDomainConfig { domain_id: 1, cpu_mask: 0x1c, levels: &levels_d1, transitions: &[] },
+        PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: 0x1c,
+            active_levels: &levels_d1,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
         // Domain 2: Medium 2 (CPUs 5-6)
-        PowerDomainConfig { domain_id: 2, cpu_mask: 0x60, levels: &levels_d2, transitions: &[] },
+        PowerDomainConfig {
+            domain_id: 2,
+            cpu_mask: 0x60,
+            active_levels: &levels_d2,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
         // Domain 3: Big (CPU 7)
-        PowerDomainConfig { domain_id: 3, cpu_mask: 0x80, levels: &levels_d3, transitions: &[] },
+        PowerDomainConfig {
+            domain_id: 3,
+            cpu_mask: 0x80,
+            active_levels: &levels_d3,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
     ];
 
     if let Err(status) = power_management_register_domains(&domain_configs) {
@@ -560,8 +593,8 @@ pub unsafe extern "C" fn iris_power_init(
 #[cfg(ktest)]
 #[unittest::suite(name = "iris_power")]
 mod tests {
-    use super::{OPP_REG_BASE, Ordering};
-    use unittest::{assert_eq, assert_err, assert_ok};
+    use super::{Box, OPP_REG_BASE, Ordering};
+    use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true};
     use zx_status::Status;
 
     /// Tests that passing a null output pointer to get_cpu_state returns INVALID_ARGS.
@@ -680,38 +713,101 @@ mod tests {
         super::reset_requested_opps_for_test();
     }
 
-    /// Tests that passing a null or empty config to iris_power_init returns gracefully without panicking.
+    const EMPTY_DOMAINS: [zbi::CpuEnergyModelDomain; 4] = [zbi::CpuEnergyModelDomain {
+        cpu_mask: 0,
+        max_rate: 0,
+        domain_id: 0,
+        opp_count: 0,
+        opps: [zbi::CpuEnergyModelOpp {
+            frequency_khz: 0,
+            capacity: 0,
+            power_uw: 0,
+            voltage_mv: 0,
+            static_power_uw: 0,
+        }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+    }; 4];
+
+    /// Tests that passing a null or empty config to `iris_power_init` returns gracefully.
     #[test]
     fn test_iris_power_init_null_or_empty_config() {
         // SAFETY: Testing null pointer handling.
         unsafe {
             super::iris_power_init(core::ptr::null(), 0);
         }
-
-        const EMPTY_DOMAINS: [zbi::CpuEnergyModelDomain; 4] = [zbi::CpuEnergyModelDomain {
-            cpu_mask: 0,
-            max_rate: 0,
-            domain_id: 0,
-            opp_count: 0,
-            opps: [zbi::CpuEnergyModelOpp {
-                frequency_khz: 0,
-                capacity: 0,
-                power_uw: 0,
-                voltage_mv: 0,
-                static_power_uw: 0,
-            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
-        }; 4];
         // SAFETY: Pointer and length are valid for call duration.
         unsafe {
             super::iris_power_init(EMPTY_DOMAINS.as_ptr(), EMPTY_DOMAINS.len());
         }
     }
 
-    /// Tests that allocate_and_populate_from_domain_opps sorts OPPs ascending.
+    /// Tests `zbi_domains_complete` across domain counts and per-domain `opp_count` values.
+    #[test]
+    fn test_zbi_domains_complete() {
+        assert_false!(super::zbi_domains_complete(&EMPTY_DOMAINS[..3]));
+        assert_false!(super::zbi_domains_complete(&EMPTY_DOMAINS));
+
+        // Allocate the 2,656-byte 4-domain fixture on the kernel heap to keep it off the 8 KB
+        // kernel thread stack.
+        let mut uninit =
+            Box::<[zbi::CpuEnergyModelDomain]>::try_new_uninit_slice(EMPTY_DOMAINS.len()).unwrap();
+        for slot in uninit.iter_mut() {
+            slot.write(EMPTY_DOMAINS[0]);
+        }
+        // SAFETY: Every element in `uninit` was initialized above.
+        let mut domains = unsafe { uninit.assume_init() };
+        domains[0].opp_count = 1;
+        domains[1].opp_count = 1;
+        domains[2].opp_count = 1;
+        assert_false!(super::zbi_domains_complete(&domains));
+
+        domains[3].opp_count = 1;
+        assert_true!(super::zbi_domains_complete(&domains));
+    }
+
+    /// Tests that zero-capacity OPPs clamp frequency-derived processing rates to at least 1.
+    #[test]
+    fn test_allocate_and_populate_zero_capacity_clamps_rate() {
+        let mut domain = zbi::CpuEnergyModelDomain {
+            cpu_mask: 0x03,
+            max_rate: 0,
+            domain_id: 0,
+            opp_count: 2,
+            opps: [zbi::CpuEnergyModelOpp {
+                frequency_khz: 0,
+                capacity: 0,
+                power_uw: 0,
+                voltage_mv: 0,
+                static_power_uw: 0,
+            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+        };
+        domain.opps[0].frequency_khz = 500_000;
+        domain.opps[1].frequency_khz = 1_000_000;
+
+        let levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].processing_rate, 1);
+        assert_eq!(levels[1].processing_rate, 1);
+
+        // With a non-zero `max_rate`, zero-capacity OPPs scale proportionally by frequency via
+        // `div_ceil`, while `frequency_khz == 0` still clamps to 1.
+        domain.max_rate = 100;
+        domain.opp_count = 3;
+        domain.opps[0].frequency_khz = 0;
+        domain.opps[1].frequency_khz = 500_000;
+        domain.opps[2].frequency_khz = 1_000_000;
+        let scaled = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+        assert_eq!(scaled.len(), 3);
+        assert_eq!(scaled[0].processing_rate, 1);
+        assert_eq!(scaled[1].processing_rate, 50);
+        assert_eq!(scaled[2].processing_rate, 100);
+    }
+
+    /// Tests OPP sorting and `static_power_uw` conversion when populating active levels.
     #[test]
     fn test_allocate_and_populate_opp_sorting() {
-        // Ascending OPPs (500MHz, 1000MHz, 2000MHz).
-        let mut asc_domain = zbi::CpuEnergyModelDomain {
+        // Ascending OPPs (500MHz, 1000MHz, 2000MHz) with non-monotonic static leakage (1800 uW ->
+        // 1500 uW -> 3200 uW).
+        let mut domain = zbi::CpuEnergyModelDomain {
             cpu_mask: 0x03,
             max_rate: 150,
             domain_id: 0,
@@ -724,91 +820,65 @@ mod tests {
                 static_power_uw: 0,
             }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
         };
-        asc_domain.opps[0] = zbi::CpuEnergyModelOpp {
+        domain.opps[0] = zbi::CpuEnergyModelOpp {
             frequency_khz: 500_000,
             capacity: 50,
             power_uw: 100,
             voltage_mv: 700,
-            static_power_uw: 0,
+            static_power_uw: 1_800,
         };
-        asc_domain.opps[1] = zbi::CpuEnergyModelOpp {
+        domain.opps[1] = zbi::CpuEnergyModelOpp {
             frequency_khz: 1_000_000,
             capacity: 100,
             power_uw: 200,
             voltage_mv: 800,
-            static_power_uw: 0,
+            static_power_uw: 1_500,
         };
-        asc_domain.opps[2] = zbi::CpuEnergyModelOpp {
+        domain.opps[2] = zbi::CpuEnergyModelOpp {
             frequency_khz: 2_000_000,
             capacity: 150,
             power_uw: 300,
             voltage_mv: 900,
-            static_power_uw: 0,
+            static_power_uw: 3_200,
         };
 
-        // Descending OPPs (2000MHz, 1000MHz, 500MHz).
-        let mut desc_domain = zbi::CpuEnergyModelDomain {
-            cpu_mask: 0x03,
-            max_rate: 150,
-            domain_id: 0,
-            opp_count: 3,
-            opps: [zbi::CpuEnergyModelOpp {
-                frequency_khz: 0,
-                capacity: 0,
-                power_uw: 0,
-                voltage_mv: 0,
-                static_power_uw: 0,
-            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
-        };
-        desc_domain.opps[0] = zbi::CpuEnergyModelOpp {
-            frequency_khz: 2_000_000,
-            capacity: 150,
-            power_uw: 300,
-            voltage_mv: 900,
-            static_power_uw: 0,
-        };
-        desc_domain.opps[1] = zbi::CpuEnergyModelOpp {
-            frequency_khz: 1_000_000,
-            capacity: 100,
-            power_uw: 200,
-            voltage_mv: 800,
-            static_power_uw: 0,
-        };
-        desc_domain.opps[2] = zbi::CpuEnergyModelOpp {
-            frequency_khz: 500_000,
-            capacity: 50,
-            power_uw: 100,
-            voltage_mv: 700,
-            static_power_uw: 0,
-        };
+        let asc_levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
 
-        let asc_levels = super::allocate_and_populate_from_domain_opps(0, &asc_domain).unwrap();
-        let desc_levels = super::allocate_and_populate_from_domain_opps(0, &desc_domain).unwrap();
+        // Reverse in place to test descending OPPs (2000MHz, 1000MHz, 500MHz) without allocating a
+        // second 664-byte `CpuEnergyModelDomain` on the kernel stack.
+        domain.opps[..3].reverse();
+        let desc_levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
 
-        assert_eq!(asc_levels.len(), 4);
-        assert_eq!(desc_levels.len(), 4);
-
-        // Levels should be identical regardless of input order.
-        for i in 0..4 {
-            assert_eq!(asc_levels[i].processing_rate, desc_levels[i].processing_rate);
-            assert_eq!(asc_levels[i].power_coefficient_nw, desc_levels[i].power_coefficient_nw);
-            assert_eq!(asc_levels[i].control_interface, desc_levels[i].control_interface);
-            assert_eq!(asc_levels[i].control_argument, desc_levels[i].control_argument);
+        assert_eq!(asc_levels.len(), 3);
+        assert_eq!(desc_levels.len(), 3);
+        for (asc, desc) in asc_levels.iter().zip(desc_levels.iter()) {
+            assert_eq!(asc.options, desc.options);
+            assert_eq!(asc.processing_rate, desc.processing_rate);
+            assert_eq!(asc.active_power_nw, desc.active_power_nw);
+            assert_eq!(asc.static_power_nw, desc.static_power_nw);
+            assert_eq!(asc.control_interface, desc.control_interface);
+            assert_eq!(asc.control_argument, desc.control_argument);
+            assert_true!(asc.diagnostic_name == desc.diagnostic_name);
         }
+        assert_true!(*asc_levels == *desc_levels);
 
-        // Verify ordering: Level 0 = WFI (rate 0), Level 1 = 50 (ctrl arg 2), Level 2 = 100 (ctrl
-        // arg 1), Level 3 = 150 (ctrl arg 0).
-        assert_eq!(asc_levels[0].processing_rate, 0);
-        assert_eq!(asc_levels[0].control_interface, ControlInterface::ArmWfi);
+        // Verify 0-based active level ordering: Level 0 = 50 (ctrl arg 2), Level 1 = 100 (ctrl arg
+        // 1), Level 2 = 150 (ctrl arg 0).
+        assert_eq!(asc_levels[0].processing_rate, 50);
+        assert_eq!(asc_levels[0].active_power_nw, 100_000);
+        assert_eq!(asc_levels[0].static_power_nw, 1_800_000);
+        assert_eq!(asc_levels[0].control_interface, super::ControlInterface::CpuDriver);
+        assert_eq!(asc_levels[0].control_argument, 2);
 
-        assert_eq!(asc_levels[1].processing_rate, 50);
-        assert_eq!(asc_levels[1].control_argument, 2);
+        assert_eq!(asc_levels[1].processing_rate, 100);
+        assert_eq!(asc_levels[1].active_power_nw, 200_000);
+        assert_eq!(asc_levels[1].static_power_nw, 1_500_000);
+        assert_eq!(asc_levels[1].control_argument, 1);
 
-        assert_eq!(asc_levels[2].processing_rate, 100);
-        assert_eq!(asc_levels[2].control_argument, 1);
-
-        assert_eq!(asc_levels[3].processing_rate, 150);
-        assert_eq!(asc_levels[3].control_argument, 0);
+        assert_eq!(asc_levels[2].processing_rate, 150);
+        assert_eq!(asc_levels[2].active_power_nw, 300_000);
+        assert_eq!(asc_levels[2].static_power_nw, 3_200_000);
+        assert_eq!(asc_levels[2].control_argument, 0);
     }
 
     /// Tests that allocate_and_populate_from_domain_opps filters out power levels below floor_opp.
@@ -834,24 +904,24 @@ mod tests {
                 capacity: ((i + 1) * 100) as u32,
                 power_uw: ((i + 1) * 50) as u32,
                 voltage_mv: 800,
-                static_power_uw: 0,
+                static_power_uw: ((i + 1) * 10) as u32,
             };
         }
 
         // Domain 2 has floor_opp = 20. Control args > 20 (i.e. 21..23) must be filtered out.
         let levels = super::allocate_and_populate_from_domain_opps(2, &domain).unwrap();
 
-        // 1 WFI level + 21 OPP levels (ctrl args 0..20) = 22 total levels.
-        assert_eq!(levels.len(), 22);
-        assert_eq!(levels[0].processing_rate, 0);
-        assert_eq!(levels[0].control_interface, ControlInterface::ArmWfi);
+        // 21 active OPP levels (ctrl args 0..20).
+        assert_eq!(levels.len(), 21);
 
-        // Slowest active level (Level 1) should correspond to floor_opp (ctrl arg 20).
-        assert_eq!(levels[1].control_argument, 20);
-        assert_eq!(levels[1].processing_rate, 400);
+        // Slowest active level (index 0) should correspond to floor_opp (ctrl arg 20).
+        assert_eq!(levels[0].control_argument, 20);
+        assert_eq!(levels[0].processing_rate, 400);
+        assert_eq!(levels[0].static_power_nw, 40_000);
 
-        // Fastest level (Level 21) should correspond to max OPP (ctrl arg 0).
-        assert_eq!(levels[21].control_argument, 0);
-        assert_eq!(levels[21].processing_rate, 2400);
+        // Fastest active level (index 20) should correspond to max OPP (ctrl arg 0).
+        assert_eq!(levels[20].control_argument, 0);
+        assert_eq!(levels[20].processing_rate, 2400);
+        assert_eq!(levels[20].static_power_nw, 240_000);
     }
 }

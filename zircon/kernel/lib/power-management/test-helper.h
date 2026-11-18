@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_LIB_POWER_MANAGEMENT_TEST_HELPER_H_
 
 #include <lib/power-management/energy-model.h>
-#include <zircon/assert.h>
 #include <zircon/types.h>
 
 #include <cstddef>
@@ -19,16 +18,17 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 
-constexpr uint8_t kDefaultMaxPowerLevels = 10;
-constexpr uint8_t kMaxIdlePowerLevel = 2;
-constexpr uint8_t kMinActivePowerLevel = kMaxIdlePowerLevel + 1;
+constexpr uint8_t kDefaultActivePowerLevels = 7;
+constexpr uint8_t kDefaultIdleStates = 3;
 
-// Makes a synthetic energy model with `kMinActivePowerLevel` idle levels followed by
-// `power_levels - kMinActivePowerLevel` active operating points.
-inline power_management::EnergyModel MakeFakeEnergyModel(size_t power_levels) {
-  ZX_ASSERT(power_levels >= kMinActivePowerLevel);
-  return power_management::EnergyModel::CreateForTest(kMinActivePowerLevel,
-                                                      power_levels - kMinActivePowerLevel);
+constexpr uint64_t ActivePowerNwForLevel(size_t i) { return (i + 1) * 100; }
+constexpr uint64_t StaticPowerNwForLevel(size_t i) { return (i + 1) * 10; }
+
+// Makes a synthetic energy model with `active_levels` active OPPs and `idle_states` idle states
+// (`0` = clock-gated WFI, `1..idle_states` = power-gated PSCI states).
+inline power_management::EnergyModel MakeFakeEnergyModel(size_t active_levels,
+                                                         size_t idle_states = kDefaultIdleStates) {
+  return power_management::EnergyModel::CreateForTest(idle_states, active_levels);
 }
 
 template <typename... Cpus>
@@ -50,7 +50,7 @@ struct FakePowerLevelController : public power_management::PowerLevelController 
     return zx::ok(0);
   }
 
-  zx::result<uint64_t> GetCurrentPowerLevel(uint32_t domain_id) const {
+  zx::result<uint64_t> GetCurrentPowerLevel(uint32_t domain_id) const final {
     if (current_power_level.has_value()) {
       return zx::ok(current_power_level.value());
     }
@@ -70,7 +70,7 @@ inline fbl::RefPtr<power_management::PowerDomain> MakePowerDomain(
 
 template <typename... Cpus>
 inline auto MakePowerDomainHelper(uint32_t id, Cpus... cpus) {
-  auto model = MakeFakeEnergyModel(kDefaultMaxPowerLevels);
+  auto model = MakeFakeEnergyModel(kDefaultActivePowerLevels);
   return MakePowerDomain(id, model, MakeCpuMask(cpus...));
 }
 

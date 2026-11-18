@@ -70,6 +70,7 @@ if (is_kernel) {
       "//src/lib/kprint",
       "//src/lib/ksync",
       "//src/lib/zr",
+      "//third_party/rust_crates:bitflags",
       "//zircon/kernel/lib/boot-options:boot-options-rs",
       "//zircon/kernel/lib/debug",
       "//zircon/system/ulib/fbl/rust:fbl",
@@ -104,6 +105,7 @@ if (is_kernel) {
       "//sdk/rust/zx-types",
       "//src/lib/ffl",
       "//src/lib/zr",
+      "//third_party/rust_crates:bitflags",
       "//zircon/system/ulib/fbl/rust:fbl",
     ]
     test_deps = [ ":energy-model-ffi-cpp" ]

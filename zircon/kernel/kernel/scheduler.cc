@@ -73,7 +73,7 @@ zx::result<cpu_mask_t> Scheduler::UpdatePowerLevel(uint32_t domain_id, uint64_t 
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
-  ktl::optional<uint8_t> power_level = domain->model().FindPowerLevel(interface, arg);
+  ktl::optional<uint8_t> power_level = domain->model().FindActivePowerLevel(interface, arg);
   if (!power_level.has_value()) {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
@@ -97,18 +97,6 @@ FFI_ALWAYS_INLINE Scheduler* cpp_scheduler_get(cpu_num_t cpu) { return Scheduler
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE cpu_stats* cpp_get_cpu_stats(cpu_num_t cpu_num) TA_NO_THREAD_SAFETY_ANALYSIS {
   return &percpu::Get(cpu_num).stats;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint64_t cpp_scheduler_power_state_active_power_coefficient_nw(
-    const Scheduler* sched) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return sched->power_state_.active_power_coefficient_nw();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint64_t cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(
-    const Scheduler* sched) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return sched->power_state_.max_idle_power_coefficient_nw();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

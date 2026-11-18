@@ -49,9 +49,16 @@ unsafe fn rppm_dump() {
 
         kprintln!("CPU {:u}:", cpu);
         kprintln!("  Power domain {}:", snapshot.domain_id.map_or(-1, i64::from));
-        kprintln!("  Current power level {}.", snapshot.active_power_level.map_or(-1, i32::from));
+        kprintln!(
+            "  Current active power level {}.",
+            snapshot.active_power_level.map_or(-1, i32::from),
+        );
+        kprintln!(
+            "  Current idle state index {}.",
+            snapshot.idle_state_index.map_or(-1, i32::from),
+        );
         kprintln!("  Active power coefficient {:u} nw", snapshot.active_power_coefficient_nw);
-        kprintln!("  Max idle power coefficient {:u} nw", snapshot.max_idle_power_coefficient_nw);
+        kprintln!("  Idle power {:u} nw", snapshot.idle_power_nw);
     });
 }
 
@@ -161,8 +168,8 @@ unsafe fn arg_cstr(arg: &CmdArgs) -> Option<&CStr> {
 
 fn rppm_usage(cmd_name: &str) -> c_int {
     dprintf!(ALWAYS, "{cmd_name} dump\n");
-    dprintf!(ALWAYS, "{cmd_name} set-level <cpu id> <power level>\n");
-    dprintf!(ALWAYS, "{cmd_name} req-level <cpu id> <power level>\n");
+    dprintf!(ALWAYS, "{cmd_name} set-level <cpu id> <0-based active level index>\n");
+    dprintf!(ALWAYS, "{cmd_name} req-level <cpu id> <0-based active level index>\n");
     dprintf!(ALWAYS, "{cmd_name} get-level <cpu id>\n");
     dprintf!(ALWAYS, "{cmd_name} set-limit <cpu mask> <min rate> <max rate>\n");
     -1

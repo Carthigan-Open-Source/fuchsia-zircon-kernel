@@ -53,9 +53,9 @@ void rust_energy_model_move_assign(power_management::EnergyModel* dst,
 void rust_energy_model_destroy(power_management::EnergyModel* model);
 power_management::ProcessingRate rust_energy_model_max_processing_rate(
     const power_management::EnergyModel* model);
-bool rust_energy_model_find_power_level(const power_management::EnergyModel* model,
-                                        uint64_t interface_id, uint64_t control_argument,
-                                        uint8_t* out_level);
+bool rust_energy_model_find_active_power_level(const power_management::EnergyModel* model,
+                                               uint64_t interface_id, uint64_t control_argument,
+                                               uint8_t* out_level);
 bool rust_energy_model_find_active_power_level_for_rate(
     const power_management::EnergyModel* model, power_management::ProcessingRate processing_rate,
     uint8_t* out_level);
@@ -92,7 +92,7 @@ void cpp_power_management_set_power_domain_set(power_management::PowerDomainSet*
 #endif
 
 #if !defined(_KERNEL) || defined(UNITTESTS_ENABLED)
-void rust_energy_model_create_for_test(size_t idle_levels, size_t active_levels,
+void rust_energy_model_create_for_test(size_t idle_states, size_t active_levels,
                                        power_management::EnergyModel* out_model);
 #endif
 
@@ -113,26 +113,22 @@ power_management::PowerDomain* cpp_power_domain_create_for_test(
 
 namespace power_management {
 
-// EnergyModel describes the power consumption rates of the available active and
-// idle states a processor may enter, which interfaces to use to effect state
-// transitions, and properties of the state transitions, such as energy cost and
-// latency. This information is used to make efficient scheduling and load
-// balancing decisions that meet the power vs. performance tradeoffs specified
-// by a product.
+// EnergyModel describes the orthogonal active OPPs and idle states a processor
+// power domain may enter, along with active-to-active transition costs.
 //
-// An energy model is constant once initialized. Updating the active energy
-// model requires replacing it with a new instance and incrementing a generation
-// count to detect stale values derived from the previous energy model.
+// An energy model is immutable once initialized. Updating the active energy
+// model requires replacing it with a new instance on a newly registered
+// PowerDomain.
 class EnergyModel {
  public:
-  static constexpr size_t kStorageSize = 88;
+  static constexpr size_t kStorageSize = 104;
 
 #if !defined(_KERNEL) || defined(UNITTESTS_ENABLED)
-  // Creates a synthetic energy model with `idle_levels` idle states followed by `active_levels`
-  // active operating points (`control_argument == level_index`) for C++ tests.
-  static EnergyModel CreateForTest(size_t idle_levels, size_t active_levels) {
+  // Creates a synthetic energy model with `idle_states` idle states and `active_levels` active
+  // operating points (`control_argument == level_index`) for C++ tests.
+  static EnergyModel CreateForTest(size_t idle_states, size_t active_levels) {
     EnergyModel model;
-    rust_energy_model_create_for_test(idle_levels, active_levels, &model);
+    rust_energy_model_create_for_test(idle_states, active_levels, &model);
     return model;
   }
 #endif
@@ -149,22 +145,22 @@ class EnergyModel {
   }
   ~EnergyModel() { rust_energy_model_destroy(this); }
 
-  // Returns the processing rate of the fastest power level.
+  // Returns the processing rate of the fastest active power level.
   ProcessingRate max_processing_rate() const { return rust_energy_model_max_processing_rate(this); }
 
-  std::optional<uint8_t> FindPowerLevel(ControlInterface interface_id,
-                                        uint64_t control_argument) const {
+  std::optional<uint8_t> FindActivePowerLevel(ControlInterface interface_id,
+                                              uint64_t control_argument) const {
     uint8_t level = 0;
-    if (rust_energy_model_find_power_level(this, static_cast<uint64_t>(interface_id),
-                                           control_argument, &level)) {
+    if (rust_energy_model_find_active_power_level(this, static_cast<uint64_t>(interface_id),
+                                                  control_argument, &level)) {
       return level;
     }
     return std::nullopt;
   }
 
-  // Returns the index of the lowest active power level that is compatible with (i.e. has a
-  // processing rate greater or equal to) the given processing rate, clamping rates above the
-  // domain maximum to the fastest active power level.
+  // Returns the 0-based index of the lowest active power level whose processing rate is greater
+  // than or equal to `processing_rate`, clamping rates above the domain maximum to the fastest
+  // active power level.
   std::optional<uint8_t> FindActivePowerLevelForRate(ProcessingRate processing_rate) const {
     uint8_t level = 0;
     if (rust_energy_model_find_active_power_level_for_rate(this, processing_rate, &level)) {
@@ -181,7 +177,7 @@ class EnergyModel {
 #endif
 
   static void CheckLayout() {
-    static_assert(sizeof(EnergyModel) == 88);
+    static_assert(sizeof(EnergyModel) == 104);
     static_assert(alignof(EnergyModel) == 8);
   }
 };

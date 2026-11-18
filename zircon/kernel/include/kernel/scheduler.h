@@ -96,8 +96,6 @@ Scheduler* cpp_scheduler_get(cpu_num_t cpu);
 void cpp_scheduler_save_state_list_push_front(Scheduler* sched, Thread* thread);
 
 cpu_stats* cpp_get_cpu_stats(cpu_num_t cpu_num);
-uint64_t cpp_scheduler_power_state_active_power_coefficient_nw(const Scheduler* sched);
-uint64_t cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(const Scheduler* sched);
 
 void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
@@ -481,6 +479,13 @@ class Scheduler {
     return power_state_.domain();
   }
 
+  // Returns the steady-state idle power in nanowatts latched by the last reschedule on this CPU.
+  // Updates from UpdateActivePowerLevel() are reflected after the next reschedule.
+  uint64_t GetIdlePowerNwForTesting() const TA_EXCL(queue_lock_) {
+    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
+    return rust_state_.power_level_control.idle_power_nw;
+  }
+
   // Const accessor for static analysis.
   const auto& queue_lock_cap() const TA_RET_CAP(queue_lock_) { return queue_lock_; }
 
@@ -514,7 +519,7 @@ class Scheduler {
     // rely on queue_lock_ being the first field after rust_state_.
     static_assert(offsetof(Scheduler, queue_lock_) == sizeof(RustSchedulerState));
 #pragma clang diagnostic pop
-    static_assert(sizeof(PowerLevelControlState) == 104);
+    static_assert(sizeof(PowerLevelControlState) == 112);
     static_assert(alignof(PowerLevelControlState) == 8);
     static_assert(offsetof(PowerLevelControlState, processing_rate) == 0);
     static_assert(offsetof(PowerLevelControlState, processing_rate_reciprocal) == 8);
@@ -524,13 +529,15 @@ class Scheduler {
     static_assert(offsetof(PowerLevelControlState, processing_rate_limit_min) == 40);
     static_assert(offsetof(PowerLevelControlState, processing_rate_limit_max) == 48);
     static_assert(offsetof(PowerLevelControlState, active_power_coefficient_nw) == 56);
-    static_assert(offsetof(PowerLevelControlState, pending_update_request) == 64);
-    static_assert(offsetof(PowerLevelControlState, has_pending_update_request) == 96);
+    static_assert(offsetof(PowerLevelControlState, idle_power_nw) == 64);
+    static_assert(offsetof(PowerLevelControlState, pending_update_request) == 72);
+    static_assert(offsetof(PowerLevelControlState, has_pending_update_request) == 104);
+    static_assert(offsetof(PowerLevelControlState, has_pending_power_coefficient_update) == 105);
 
     // The overall size of Scheduler depends on build configuration (e.g. lockdep
     // changes sizeof(MonitoredSpinLock)); the Rust side derives it from the
     // bindgen-generated percpu bindings instead of a fixed constant.
-    static_assert(sizeof(RustSchedulerState) == 792);
+    static_assert(sizeof(RustSchedulerState) == 800);
     static_assert(alignof(RustSchedulerState) == 8);
     static_assert(offsetof(RustSchedulerState, fair_run_queue) == 0);
     static_assert(offsetof(RustSchedulerState, deadline_run_queue) == 32);
@@ -563,8 +570,8 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerState, processor_idle_time_ns) == 312);
     static_assert(offsetof(RustSchedulerState, bandwidth_reservation_cache) == 320);
     static_assert(offsetof(RustSchedulerState, power_level_control) == 520);
-    static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 624);
-    static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 728);
+    static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 632);
+    static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 736);
   }
 
  public:
@@ -601,9 +608,6 @@ class Scheduler {
 
  private:
   friend Scheduler* cpp_scheduler_get(cpu_num_t cpu);
-  friend uint64_t cpp_scheduler_power_state_active_power_coefficient_nw(const Scheduler* sched);
-  friend uint64_t cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(
-      const Scheduler* sched);
 
   friend void cpp_scheduler_lock_queue(Scheduler* sched);
   friend void cpp_scheduler_unlock_queue(Scheduler* sched);
@@ -682,8 +686,10 @@ class Scheduler {
     SchedProcessingRate processing_rate_limit_min{0};
     SchedProcessingRate processing_rate_limit_max{1};
     uint64_t active_power_coefficient_nw{0};
+    uint64_t idle_power_nw{0};
     power_management::PowerLevelUpdateRequest pending_update_request{};
     bool has_pending_update_request{false};
+    bool has_pending_power_coefficient_update{false};
   };
 
   struct RustSchedulerState {

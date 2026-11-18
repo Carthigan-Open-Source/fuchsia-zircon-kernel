@@ -201,11 +201,11 @@ pub unsafe extern "C" fn rust_energy_model_destroy(model: *mut EnergyModel) {
 #[cfg(any(ktest, feature = "userspace"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_energy_model_create_for_test(
-    idle_levels: usize,
+    idle_states: usize,
     active_levels: usize,
     out_model: &mut EnergyModel,
 ) {
-    *out_model = EnergyModel::create_for_test(idle_levels, active_levels);
+    *out_model = EnergyModel::create_for_test(idle_states, active_levels);
 }
 
 /// FFI entry point for [`EnergyModel::max_processing_rate`].
@@ -214,9 +214,9 @@ pub extern "C" fn rust_energy_model_max_processing_rate(model: &EnergyModel) -> 
     model.max_processing_rate()
 }
 
-/// FFI entry point for [`EnergyModel::find_power_level`].
+/// FFI entry point for [`EnergyModel::find_active_power_level`].
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_energy_model_find_power_level(
+pub extern "C" fn rust_energy_model_find_active_power_level(
     model: &EnergyModel,
     interface_id: u64,
     control_argument: u64,
@@ -225,7 +225,7 @@ pub extern "C" fn rust_energy_model_find_power_level(
     let Ok(iface) = ControlInterface::try_from(interface_id) else {
         return false;
     };
-    match model.find_power_level(iface, control_argument) {
+    match model.find_active_power_level(iface, control_argument) {
         Some(level) => {
             *out_level = level;
             true

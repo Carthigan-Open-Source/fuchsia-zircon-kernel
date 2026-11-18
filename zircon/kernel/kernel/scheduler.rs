@@ -2555,10 +2555,12 @@ pub struct SchedulerPowerStateSnapshot {
     pub domain_id: Option<u32>,
     /// Currently active power level index, if any.
     pub active_power_level: Option<u8>,
+    /// Current 0-based idle state index, if any.
+    pub idle_state_index: Option<u8>,
     /// Active power consumption coefficient in nanowatts.
     pub active_power_coefficient_nw: u64,
-    /// Maximum idle power consumption coefficient in nanowatts.
-    pub max_idle_power_coefficient_nw: u64,
+    /// Steady-state idle power consumption in nanowatts.
+    pub idle_power_nw: u64,
 }
 
 #[repr(C, align(8))]
@@ -2597,10 +2599,6 @@ unsafe extern "C" {
     fn cpp_scheduler_get(cpu: CpuNum) -> *mut Scheduler;
 
     fn cpp_get_cpu_stats(cpu_num: CpuNum) -> *mut CpuStats;
-    fn cpp_scheduler_power_state_active_power_coefficient_nw(sched: *const Scheduler) -> u64;
-    fn cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(
-        sched: *const Scheduler,
-    ) -> u64;
 
     fn cpp_scheduler_lock_queue(sched: *mut Scheduler);
     fn cpp_scheduler_unlock_queue(sched: *mut Scheduler);
@@ -2783,9 +2781,16 @@ pub struct PowerLevelControlState {
     pub processing_rate_limit_max: SchedProcessingRate,
     /// The power coefficient for the current active power level.
     pub active_power_coefficient_nw: u64,
+    /// The steady-state idle power consumption in nanowatts for the current idle state and active
+    /// OPP.
+    pub idle_power_nw: u64,
     pub pending_update_request: PowerLevelUpdateRequest,
     /// True if there is a pending request to change the active power level.
     pub has_pending_update_request: bool,
+    /// True if an active power level update succeeded and `active_power_coefficient_nw` and
+    /// `idle_power_nw` must be re-latched on the next `update_processing_rate` even if
+    /// `updated_processing_rate == processing_rate`.
+    pub has_pending_power_coefficient_update: bool,
 }
 
 impl PowerLevelControlState {
@@ -2808,12 +2813,13 @@ impl PowerLevelControlState {
         core::cmp::min(self.max_processing_rate, self.processing_rate_limit_max)
     }
 
-    /// Returns true if there is a pending update to the processing rate that has not yet been
-    /// processed by the scheduler. Checked by `reschedule_common` after accounting has been updated
-    /// for the runtime segment covering the previous processing rate.
+    /// Returns true if there is a pending update to the processing rate or power coefficients that
+    /// has not yet been processed by the scheduler. Checked by `reschedule_common` after
+    /// accounting has been updated for the runtime segment covering the previous OPP.
     #[inline]
     pub fn is_processing_rate_update_pending(&self) -> bool {
         self.processing_rate != self.updated_processing_rate
+            || self.has_pending_power_coefficient_update
     }
 }
 
@@ -3380,7 +3386,7 @@ zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, control_argume
 zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, options) == 24);
 
 // PowerLevelControlState layout assertions
-zr::static_assert!(core::mem::size_of::<PowerLevelControlState>() == 104);
+zr::static_assert!(core::mem::size_of::<PowerLevelControlState>() == 112);
 zr::static_assert!(core::mem::align_of::<PowerLevelControlState>() == 8);
 zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate) == 0);
 zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate_reciprocal) == 8);
@@ -3392,8 +3398,14 @@ zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, processing_rate
 zr::static_assert!(
     core::mem::offset_of!(PowerLevelControlState, active_power_coefficient_nw) == 56
 );
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, pending_update_request) == 64);
-zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, has_pending_update_request) == 96);
+zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, idle_power_nw) == 64);
+zr::static_assert!(core::mem::offset_of!(PowerLevelControlState, pending_update_request) == 72);
+zr::static_assert!(
+    core::mem::offset_of!(PowerLevelControlState, has_pending_update_request) == 104
+);
+zr::static_assert!(
+    core::mem::offset_of!(PowerLevelControlState, has_pending_power_coefficient_update) == 105
+);
 
 // BandwidthReservationCache layout assertions
 zr::static_assert!(core::mem::size_of::<BandwidthReservationEntry>() == 24);
@@ -3406,7 +3418,7 @@ zr::static_assert!(
 );
 
 // RustSchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 792);
+zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 800);
 zr::static_assert!(core::mem::align_of::<RustSchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_run_queue) == 0);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, deadline_run_queue) == 32);
@@ -3447,8 +3459,8 @@ zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_affine_transfo
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time_ns) == 312);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 320);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 520);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 624);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 728);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 632);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 736);
 
 zr::static_assert!(core::mem::offset_of!(Scheduler, state) == 0);
 zr::static_assert!(
@@ -4229,17 +4241,17 @@ impl Scheduler {
                 }
             }
 
-            // TODO(https://fxbug.dev/377583571): Select the correct power coefficient
-            // when deeper idle states are implemented. For now the max idle power
-            // coefficient corresponds to the most general arch idle state (e.g. WFI,
-            // halt).
+            // Charge steady-state idle power for the CPU's current idle state and active OPP
+            // (per-OPP static leakage for clock-gated WFI, or residual power for power-gated
+            // idle states).
             if idle_processor_time_ns > SchedDuration::from_raw(0) {
                 let idle_interval_s: FractionalSeconds =
                     FastFixed::from(idle_processor_time_ns / sched_s(1));
-                // SAFETY: `self` is valid and `queue_lock_` is held.
-                let idle_power_nw = unsafe {
-                    cpp_scheduler_power_level_control_max_idle_power_coefficient_nw(self)
-                };
+                // SAFETY: `queue_lock_` is held. Latched alongside `active_power_coefficient_nw`
+                // in `update_processing_rate()` so the interval is charged at the OPP it elapsed
+                // at.
+                let idle_power_nw =
+                    unsafe { (*self.state.get()).power_level_control.idle_power_nw };
 
                 let idle_energy_consumption_nj: Energy =
                     Fixed::<u64, 0>::from_raw(idle_power_nw).mul_to(idle_interval_s.into_fixed());
@@ -5443,21 +5455,26 @@ impl Scheduler {
         domain_max_rate: SchedProcessingRate,
         has_domain: bool,
     ) {
-        // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        let active_power_coefficient_nw =
-            unsafe { cpp_scheduler_power_state_active_power_coefficient_nw(self) };
+        // SAFETY: `self` is valid, `queue_lock_` is held by the caller, and no mutable access to
+        // `power_state_` occurs while `power_state` is live.
+        let (active_power_coefficient_nw, idle_power_nw) = unsafe {
+            let power_state = &*cpp_scheduler_get_power_state(self);
+            (power_state.active_power_coefficient_nw(), power_state.idle_power_nw())
+        };
         // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
         // to `power_level_control` and `exported_max_processing_rate`.
         unsafe {
             let state = self.state.get();
             let plc = &mut (*state).power_level_control;
-            // Set the active power coefficient from the power state config.
+            // Set the active and idle power coefficients from the power state config.
             plc.active_power_coefficient_nw = active_power_coefficient_nw;
+            plc.idle_power_nw = idle_power_nw;
             // Clear the request to ensure that a DPC racing with a domain change cannot latch a
             // pending request intended for the previous domain and the new domain ref pointer
             // together.
             plc.pending_update_request = PowerLevelUpdateRequest::default();
             plc.has_pending_update_request = false;
+            plc.has_pending_power_coefficient_update = false;
             // Reset the processing rate using either the current rate for the domain or the
             // default.
             if active_rate > SchedProcessingRate::from_raw(0) {
@@ -5512,6 +5529,7 @@ impl Scheduler {
             let state = self.state.get();
             if status == zx_types::ZX_OK {
                 (*state).power_level_control.updated_processing_rate = active_rate;
+                (*state).power_level_control.has_pending_power_coefficient_update = true;
             }
             (
                 Self::round_1000((*state).power_level_control.processing_rate) as u32,
@@ -5721,13 +5739,16 @@ impl Scheduler {
         // `power_state_` occurs while `power_state` is live.
         let power_state = unsafe { self.power_state(guard.token()) };
         // SAFETY: `guard` holds `self.queue_lock_`, which protects `self.state`.
-        let active_power_coefficient_nw =
-            unsafe { (*self.state.get()).power_level_control.active_power_coefficient_nw };
+        let (active_power_coefficient_nw, idle_power_nw) = unsafe {
+            let control = &(*self.state.get()).power_level_control;
+            (control.active_power_coefficient_nw, control.idle_power_nw)
+        };
         SchedulerPowerStateSnapshot {
             domain_id: power_state.domain().as_ref().map(|d| d.id()),
             active_power_level: power_state.active_power_level(),
+            idle_state_index: power_state.domain().as_ref().map(|_| power_state.idle_state_index()),
             active_power_coefficient_nw,
-            max_idle_power_coefficient_nw: power_state.max_idle_power_coefficient_nw(),
+            idle_power_nw,
         }
     }
 
@@ -5956,10 +5977,10 @@ impl Scheduler {
         }
     }
 
-    /// Updates the current processing rate, reciprocal, and active power coefficient to the
-    /// updated values if a rate update is pending, and exports the atomic shadow variable for
-    /// cross-CPU readers. Called by `reschedule_common` after accounting is performed for the
-    /// time spent at the previous rate.
+    /// Re-latches the active and idle power coefficients if a rate or coefficient update is
+    /// pending and, if the processing rate changed, updates the rate, reciprocal, and exported
+    /// atomic shadow variables. Called by `reschedule_common` after accounting is performed for
+    /// the time spent at the previous OPP. Returns `true` only if the processing rate changed.
     ///
     /// # Safety
     ///
@@ -5970,24 +5991,32 @@ impl Scheduler {
         // SAFETY: The caller holds `queue_lock_`, synchronizing access to `power_level_control`
         // and exported processing rate state.
         unsafe {
+            let rate_changed = (*state).power_level_control.processing_rate
+                != (*state).power_level_control.updated_processing_rate;
             if (*state).power_level_control.is_processing_rate_update_pending() {
-                let rate = (*state).power_level_control.updated_processing_rate;
-                (*state).power_level_control.processing_rate = rate;
-                (*state).power_level_control.processing_rate_reciprocal =
-                    SchedProcessingRate::from(SchedDuration::from_raw(1) / rate);
-                let coeff = cpp_scheduler_power_state_active_power_coefficient_nw(self);
-                (*state).power_level_control.active_power_coefficient_nw = coeff;
-                if !self.power_level_control_is_enabled() {
-                    (*state).power_level_control.max_processing_rate = rate;
-                    let clamped_max = (*state).power_level_control.clamped_max_processing_rate();
-                    (*state).exported_max_processing_rate.store(clamped_max.raw_value());
+                core::hint::cold_path();
+                (*state).power_level_control.has_pending_power_coefficient_update = false;
+                let power_state = &*cpp_scheduler_get_power_state(self);
+                (*state).power_level_control.active_power_coefficient_nw =
+                    power_state.active_power_coefficient_nw();
+                (*state).power_level_control.idle_power_nw = power_state.idle_power_nw();
+                if rate_changed {
+                    let rate = (*state).power_level_control.updated_processing_rate;
+                    (*state).power_level_control.processing_rate = rate;
+                    (*state).power_level_control.processing_rate_reciprocal =
+                        SchedProcessingRate::from(SchedDuration::from_raw(1) / rate);
+                    if !self.power_level_control_is_enabled() {
+                        (*state).power_level_control.max_processing_rate = rate;
+                        let clamped_max =
+                            (*state).power_level_control.clamped_max_processing_rate();
+                        (*state).exported_max_processing_rate.store(clamped_max.raw_value());
+                    }
+                    (*state).exported_processing_rate.store(rate.raw_value());
+                    self.trace_processing_rate(rate, boot_ticks);
+                    return true;
                 }
-                (*state).exported_processing_rate.store(rate.raw_value());
-                self.trace_processing_rate(rate, boot_ticks);
-                true
-            } else {
-                false
             }
+            false
         }
     }
 
@@ -15303,11 +15332,12 @@ mod tests {
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidateLoad,
         CandidatePlacement, EffectiveProfile, INVALID_CPU, K_MINIMUM_FAIR_CAPACITY,
         K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, NO_RESERVATION_CPU,
-        PiNodeState, PiTargetContext, SchedDeadlineParams, SchedDuration, SchedProcessingRate,
-        SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand,
-        join_deadline_pi_nodes, join_node_to_pi_graph_impl, pi_target_eligibility_enabled,
-        projected_fair_share, sched_ms, sched_ns, sched_us, should_steal_fair,
-        split_node_from_pi_graph_impl, update_base_profile_changed_dynamic_params,
+        PiNodeState, PiTargetContext, PowerLevelControlState, PowerLevelUpdateRequest,
+        SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
+        SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand, join_deadline_pi_nodes,
+        join_node_to_pi_graph_impl, pi_target_eligibility_enabled, projected_fair_share, sched_ms,
+        sched_ns, sched_us, should_steal_fair, split_node_from_pi_graph_impl,
+        update_base_profile_changed_dynamic_params,
     };
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
@@ -17735,5 +17765,38 @@ mod tests {
             unittest::expect_eq!(remaining, 0);
             unittest::expect_eq!(target.finish_time.raw_value(), t_ms(-1).raw_value());
         }
+    }
+
+    /// Verifies same-rate coefficient updates mark processing rate updates pending.
+    #[test]
+    fn test_power_level_control_pending_coefficient_update() {
+        let one = SchedProcessingRate::from_raw(1 << 31);
+        let half = SchedProcessingRate::from_raw(1 << 30);
+        let zero = SchedProcessingRate::from_raw(0);
+        let mut state = PowerLevelControlState {
+            processing_rate: one,
+            processing_rate_reciprocal: one,
+            updated_processing_rate: one,
+            default_processing_rate: one,
+            max_processing_rate: one,
+            processing_rate_limit_min: zero,
+            processing_rate_limit_max: one,
+            active_power_coefficient_nw: 0,
+            idle_power_nw: 0,
+            pending_update_request: PowerLevelUpdateRequest::default(),
+            has_pending_update_request: false,
+            has_pending_power_coefficient_update: false,
+        };
+
+        unittest::expect_false!(state.is_processing_rate_update_pending());
+
+        // Same processing rate with a pending coefficient update still triggers re-latching.
+        state.has_pending_power_coefficient_update = true;
+        unittest::expect_true!(state.is_processing_rate_update_pending());
+
+        // Clearing the coefficient flag with a distinct updated rate also triggers an update.
+        state.has_pending_power_coefficient_update = false;
+        state.updated_processing_rate = half;
+        unittest::expect_true!(state.is_processing_rate_update_pending());
     }
 }

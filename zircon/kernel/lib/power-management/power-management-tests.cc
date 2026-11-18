@@ -42,12 +42,12 @@ using power_management::PowerDomainSet;
 using power_management::PowerLevelController;
 using power_management::PowerLevelUpdateRequest;
 
-constexpr size_t kIdleLevels = 1;
+constexpr size_t kIdleStates = 1;
 constexpr size_t kActiveLevels = 4;
-constexpr uint8_t kLowPowerLevel = 1;
-constexpr uint8_t kMediumPowerLevel = 2;
-constexpr uint8_t kHighPowerLevel = 3;
-constexpr uint8_t kMaxPowerLevel = 4;
+constexpr uint8_t kLowPowerLevel = 0;
+constexpr uint8_t kMediumPowerLevel = 1;
+constexpr uint8_t kHighPowerLevel = 2;
+constexpr uint8_t kMaxPowerLevel = 3;
 
 class FakePowerLevelController final : public PowerLevelController {
  public:
@@ -91,7 +91,7 @@ bool SchedulerFlushesPendingControlRequests() {
   // from a different CPU than the target CPU.
   Scheduler& scheduler = percpu::GetCurrent().scheduler;
 
-  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleLevels, kActiveLevels);
+  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleStates, kActiveLevels);
 
   fbl::AllocChecker ac;
   fbl::RefPtr controller = fbl::MakeRefCountedChecked<FakePowerLevelController>(&ac);
@@ -111,7 +111,18 @@ bool SchedulerFlushesPendingControlRequests() {
     }
   });
   ASSERT_EQ(domain.get(), scheduler.GetPowerDomainForTesting().get());
+  EXPECT_EQ(scheduler.GetIdlePowerNwForTesting(), 0u);
+
+  auto reschedule_target_cpu = [&] {
+    const cpu_mask_t previous_affinity =
+        Thread::Current::Get()->SetCpuAffinity(cpu_num_to_mask(scheduler.this_cpu()));
+    Thread::Current::Yield();
+    Thread::Current::Get()->SetCpuAffinity(previous_affinity);
+  };
+
   ASSERT_OK(scheduler.UpdateActivePowerLevel(kMaxPowerLevel).status_value());
+  reschedule_target_cpu();
+  EXPECT_EQ(scheduler.GetIdlePowerNwForTesting(), (kMaxPowerLevel + 1u) * 10u);
 
   // Request a transition to each active power level.
   for (size_t count = 0;
@@ -136,6 +147,8 @@ bool SchedulerFlushesPendingControlRequests() {
     // loop to get stuck in FakePowerLevelController::Wait if the requested transition matches the
     // current power level (i.e. kMaxPowerLevel set above), since redundant requests are dropped.
     ASSERT_OK(scheduler.UpdateActivePowerLevel(power_level).status_value());
+    reschedule_target_cpu();
+    EXPECT_EQ(scheduler.GetIdlePowerNwForTesting(), (power_level + 1u) * 10u);
 
     controller->reset_request();
   }
@@ -157,7 +170,7 @@ bool SchedulerElidesPendingControlRequests() {
   // from a different CPU than the target CPU.
   Scheduler& scheduler = percpu::GetCurrent().scheduler;
 
-  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleLevels, kActiveLevels);
+  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleStates, kActiveLevels);
 
   fbl::AllocChecker ac;
   fbl::RefPtr controller = fbl::MakeRefCountedChecked<FakePowerLevelController>(&ac);
@@ -206,7 +219,7 @@ bool SchedulerCanPendControlRequestsInIrqContext() {
   // from a different CPU than the target CPU.
   Scheduler& scheduler = percpu::GetCurrent().scheduler;
 
-  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleLevels, kActiveLevels);
+  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleStates, kActiveLevels);
 
   fbl::AllocChecker ac;
   fbl::RefPtr controller = fbl::MakeRefCountedChecked<FakePowerLevelController>(&ac);
@@ -265,7 +278,7 @@ bool SchedulerCanPendControlRequestsAcrossCpus() {
   // from a different CPU than the target CPU.
   Scheduler& scheduler = percpu::GetCurrent().scheduler;
 
-  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleLevels, kActiveLevels);
+  EnergyModel energy_model = EnergyModel::CreateForTest(kIdleStates, kActiveLevels);
 
   fbl::AllocChecker ac;
   fbl::RefPtr controller = fbl::MakeRefCountedChecked<FakePowerLevelController>(&ac);

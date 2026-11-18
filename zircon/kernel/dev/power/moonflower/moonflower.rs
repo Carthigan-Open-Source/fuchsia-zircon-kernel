@@ -13,10 +13,10 @@
 
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
-    ControlInterface, POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PdevPowerOps, PowerCpuState,
-    PowerDomainConfig, PowerLevelConfig, PowerRebootFlags, pdev_register_power,
-    power_management_boot_boost_enabled, power_management_register_domains,
-    power_management_rppm_enabled, power_management_set_rate_limits,
+    ActivePowerLevelConfig, ControlInterface, IdlePowerStateConfig, PdevPowerOps, PowerCpuState,
+    PowerDomainConfig, PowerRebootFlags, pdev_register_power, power_management_boot_boost_enabled,
+    power_management_register_domains, power_management_rppm_enabled,
+    power_management_set_rate_limits,
 };
 use core::sync::atomic::{AtomicPtr, Ordering};
 use debug::dprintf;
@@ -227,51 +227,54 @@ pub extern "C" fn moonflower_power_init() {
 
     dprintf!(INFO, "POWER: initializing moonflower power domain\n");
 
-    let levels = [
-        PowerLevelConfig {
-            options: POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT,
-            processing_rate: 0,
-            power_coefficient_nw: 100_000,
-            control_interface: ControlInterface::ArmWfi,
-            control_argument: 0,
-            diagnostic_name: "WFI",
-        },
-        PowerLevelConfig {
+    let idle_states = [IdlePowerStateConfig::ARM_WFI];
+
+    let active_levels = [
+        ActivePowerLevelConfig {
             options: 0,
             processing_rate: 360,
-            power_coefficient_nw: 20_000_000,
+            active_power_nw: 20_000_000,
+            static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 3,
             diagnostic_name: "LowSVS",
         },
-        PowerLevelConfig {
+        ActivePowerLevelConfig {
             options: 0,
             processing_rate: 506,
-            power_coefficient_nw: 31_000_000,
+            active_power_nw: 31_000_000,
+            static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 2,
             diagnostic_name: "SVS",
         },
-        PowerLevelConfig {
+        ActivePowerLevelConfig {
             options: 0,
             processing_rate: 798,
-            power_coefficient_nw: 66_000_000,
+            active_power_nw: 66_000_000,
+            static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 1,
             diagnostic_name: "Nominal",
         },
-        PowerLevelConfig {
+        ActivePowerLevelConfig {
             options: 0,
             processing_rate: 1000,
-            power_coefficient_nw: 102_000_000,
+            active_power_nw: 102_000_000,
+            static_power_nw: 0,
             control_interface: ControlInterface::CpuDriver,
             control_argument: 0,
             diagnostic_name: "Turbo",
         },
     ];
 
-    let domain_config =
-        [PowerDomainConfig { domain_id: 0, cpu_mask: 0xf, levels: &levels, transitions: &[] }];
+    let domain_config = [PowerDomainConfig {
+        domain_id: 0,
+        cpu_mask: 0xf,
+        active_levels: &active_levels,
+        idle_states: &idle_states,
+        active_transitions: &[],
+    }];
 
     if let Err(status) = power_management_register_domains(&domain_config) {
         dprintf!(
