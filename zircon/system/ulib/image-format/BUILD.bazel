@@ -40,9 +40,6 @@ fx_cc_source_library_zx(
     name = "image-format",
     srcs = ["image_format.cc"],
     hdrs = ["include/lib/image-format/image_format.h"],
-    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
-    # rather than builders.
-    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = [
         "-Wno-conversion",

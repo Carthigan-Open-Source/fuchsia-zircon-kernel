@@ -35,9 +35,6 @@ fx_cc_test_binary(
         "image-format-test.cc",
         "intel-image-formats.cc",
     ],
-    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
-    # rather than builders.
-    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
     deps = [
         "//sdk/lib/fdio",
         "//sdk/lib/zbi-format",

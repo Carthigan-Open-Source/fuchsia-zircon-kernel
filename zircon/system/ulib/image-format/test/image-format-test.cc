@@ -136,14 +136,14 @@ TEST(ImageFormat, LinearRowBytesChecked_V2) {
 
 TEST(ImageFormat, LinearRowBytes_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 1u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 0xFFFFFFFF});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+                         .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 1u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 0xFFFFFFFF})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   uint32_t row_bytes;
   EXPECT_TRUE(ImageFormatMinimumRowBytes(constraints, 17, &row_bytes));
@@ -158,14 +158,14 @@ TEST(ImageFormat, LinearRowBytes_V2_wire) {
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 TEST(ImageFormat, LinearRowBytesChecked_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 1u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 0xFFFFFFFF});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+                         .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 1u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 0xFFFFFFFF})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   auto row_bytes_checked = ImageFormatMinimumRowBytesChecked(constraints, 17);
   EXPECT_TRUE(row_bytes_checked.IsValid());
@@ -475,14 +475,14 @@ TEST(ImageFormat, PlaneByteOffsetChecked_V2) {
 
 TEST(ImageFormat, PlaneByteOffset_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+                         .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
@@ -524,14 +524,14 @@ TEST(ImageFormat, PlaneByteOffset_V2_wire) {
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 TEST(ImageFormat, PlaneByteOffsetChecked_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+                         .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
@@ -838,13 +838,14 @@ TEST(ImageFormat, TransactionEliminationFormats_V2_wire) {
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format2));
 
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(format2.pixel_format);
-  constraints.set_pixel_format_modifier(allocator, format2.pixel_format_modifier);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(format2.pixel_format)
+                         .pixel_format_modifier(format2.pixel_format_modifier)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
@@ -884,13 +885,14 @@ TEST(ImageFormat, TransactionEliminationFormatsChecked_V2_wire) {
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format2));
 
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(format2.pixel_format);
-  constraints.set_pixel_format_modifier(allocator, format2.pixel_format_modifier);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints = sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+                         .pixel_format(format2.pixel_format)
+                         .pixel_format_modifier(format2.pixel_format_modifier)
+                         .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+                         .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+                         .bytes_per_row_divisor(4u * 8u)
+                         .max_bytes_per_row(100000u)
+                         .Build();
 
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
@@ -1129,10 +1131,11 @@ TEST(ImageFormat, BasicSizes_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::wire::ImageFormat image_format_bgra32(allocator);
-  image_format_bgra32.set_pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
-  image_format_bgra32.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  image_format_bgra32.set_bytes_per_row(kStride);
+  auto image_format_bgra32 = fuchsia_images2::wire::ImageFormat::Builder(allocator)
+                                 .pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8)
+                                 .size(fuchsia_math::wire::SizeU{kWidth, kHeight})
+                                 .bytes_per_row(kStride)
+                                 .Build();
   EXPECT_EQ(kHeight * kStride, ImageFormatImageSize(image_format_bgra32));
   auto pixel_format_and_modifier_bgra32 =
       PixelFormatAndModifierFromImageFormat(image_format_bgra32);
@@ -1140,10 +1143,11 @@ TEST(ImageFormat, BasicSizes_V2_wire) {
   EXPECT_EQ(1, ImageFormatSurfaceHeightMinDivisor(pixel_format_and_modifier_bgra32));
   EXPECT_EQ(4, ImageFormatSampleAlignment(pixel_format_and_modifier_bgra32));
 
-  fuchsia_images2::wire::ImageFormat image_format_nv12(allocator);
-  image_format_nv12.set_pixel_format(fuchsia_images2::PixelFormat::kNv12);
-  image_format_nv12.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  image_format_nv12.set_bytes_per_row(kStride);
+  auto image_format_nv12 = fuchsia_images2::wire::ImageFormat::Builder(allocator)
+                               .pixel_format(fuchsia_images2::PixelFormat::kNv12)
+                               .size(fuchsia_math::wire::SizeU{kWidth, kHeight})
+                               .bytes_per_row(kStride)
+                               .Build();
   EXPECT_EQ(kHeight * kStride * 3 / 2, ImageFormatImageSize(image_format_nv12));
   auto pixel_format_and_modifier_nv12 = PixelFormatAndModifierFromImageFormat(image_format_nv12);
   EXPECT_EQ(2, ImageFormatSurfaceWidthMinDivisor(pixel_format_and_modifier_nv12));
@@ -1158,10 +1162,11 @@ TEST(ImageFormat, BasicSizesChecked_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::wire::ImageFormat image_format_bgra32(allocator);
-  image_format_bgra32.set_pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
-  image_format_bgra32.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  image_format_bgra32.set_bytes_per_row(kStride);
+  auto image_format_bgra32 = fuchsia_images2::wire::ImageFormat::Builder(allocator)
+                                 .pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8)
+                                 .size(fuchsia_math::wire::SizeU{kWidth, kHeight})
+                                 .bytes_per_row(kStride)
+                                 .Build();
   auto size_checked_bgra32 = ImageFormatImageSizeChecked(image_format_bgra32);
   EXPECT_TRUE(size_checked_bgra32.IsValid());
   EXPECT_EQ(kHeight * kStride, size_checked_bgra32.ValueOrDie());
@@ -1171,10 +1176,11 @@ TEST(ImageFormat, BasicSizesChecked_V2_wire) {
   EXPECT_EQ(1, ImageFormatSurfaceHeightMinDivisor(pixel_format_and_modifier_bgra32));
   EXPECT_EQ(4, ImageFormatSampleAlignment(pixel_format_and_modifier_bgra32));
 
-  fuchsia_images2::wire::ImageFormat image_format_nv12(allocator);
-  image_format_nv12.set_pixel_format(fuchsia_images2::PixelFormat::kNv12);
-  image_format_nv12.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  image_format_nv12.set_bytes_per_row(kStride);
+  auto image_format_nv12 = fuchsia_images2::wire::ImageFormat::Builder(allocator)
+                               .pixel_format(fuchsia_images2::PixelFormat::kNv12)
+                               .size(fuchsia_math::wire::SizeU{kWidth, kHeight})
+                               .bytes_per_row(kStride)
+                               .Build();
   auto size_checked_nv12 = ImageFormatImageSizeChecked(image_format_nv12);
   EXPECT_TRUE(size_checked_nv12.IsValid());
   EXPECT_EQ(kHeight * kStride * 3 / 2, size_checked_nv12.ValueOrDie());
@@ -1334,19 +1340,22 @@ TEST(ImageFormat, AfbcFlagFormats_V2_wire) {
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format));
 
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(format.pixel_format);
-  constraints.set_pixel_format_modifier(allocator, format.pixel_format_modifier);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto make_constraints = [&](fuchsia_images2::wire::PixelFormatModifier modifier) {
+    return sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+        .pixel_format(format.pixel_format)
+        .pixel_format_modifier(modifier)
+        .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+        .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+        .bytes_per_row_divisor(4u * 8u)
+        .max_bytes_per_row(100000u)
+        .Build();
+  };
 
+  auto constraints = make_constraints(format.pixel_format_modifier);
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
 
-  constraints.set_pixel_format_modifier(
-      allocator,
+  constraints = make_constraints(
       fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuvTiledHeader);
 
   image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
@@ -1368,19 +1377,22 @@ TEST(ImageFormat, AfbcFlagFormatsChecked_V2_wire) {
 
   EXPECT_FALSE(ImageFormatCompatibleWithProtectedMemory(format));
 
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(format.pixel_format);
-  constraints.set_pixel_format_modifier(allocator, format.pixel_format_modifier);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(4u * 8u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto make_constraints = [&](fuchsia_images2::wire::PixelFormatModifier modifier) {
+    return sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+        .pixel_format(format.pixel_format)
+        .pixel_format_modifier(modifier)
+        .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+        .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+        .bytes_per_row_divisor(4u * 8u)
+        .max_bytes_per_row(100000u)
+        .Build();
+  };
 
+  auto constraints = make_constraints(format.pixel_format_modifier);
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   EXPECT_TRUE(image_format_result.is_ok());
 
-  constraints.set_pixel_format_modifier(
-      allocator,
+  constraints = make_constraints(
       fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuvTiledHeader);
 
   image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
@@ -1596,15 +1608,18 @@ TEST(ImageFormat, R8G8FormatsChecked_V2) {
 
 TEST(ImageFormat, R8G8Formats_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kR8G8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(1u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto make_constraints = [&](fuchsia_images2::wire::PixelFormat pixel_format) {
+    return sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+        .pixel_format(pixel_format)
+        .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+        .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+        .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+        .bytes_per_row_divisor(1u)
+        .max_bytes_per_row(100000u)
+        .Build();
+  };
 
+  auto constraints = make_constraints(fuchsia_images2::wire::PixelFormat::kR8G8);
   {
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
     EXPECT_TRUE(optional_format.is_ok());
@@ -1613,7 +1628,7 @@ TEST(ImageFormat, R8G8Formats_V2_wire) {
     EXPECT_EQ(18u * 17u * 2, ImageFormatImageSize(image_format));
   }
 
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kR8);
+  constraints = make_constraints(fuchsia_images2::wire::PixelFormat::kR8);
 
   {
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
@@ -1627,15 +1642,18 @@ TEST(ImageFormat, R8G8Formats_V2_wire) {
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 TEST(ImageFormat, R8G8FormatsChecked_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kR8G8);
-  constraints.set_pixel_format_modifier(allocator,
-                                        fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(1u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto make_constraints = [&](fuchsia_images2::wire::PixelFormat pixel_format) {
+    return sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+        .pixel_format(pixel_format)
+        .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+        .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+        .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+        .bytes_per_row_divisor(1u)
+        .max_bytes_per_row(100000u)
+        .Build();
+  };
 
+  auto constraints = make_constraints(fuchsia_images2::wire::PixelFormat::kR8G8);
   {
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
     EXPECT_TRUE(optional_format.is_ok());
@@ -1648,7 +1666,7 @@ TEST(ImageFormat, R8G8FormatsChecked_V2_wire) {
     EXPECT_EQ(18u * 17u * 2, size_checked.ValueOrDie());
   }
 
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kR8);
+  constraints = make_constraints(fuchsia_images2::wire::PixelFormat::kR8);
 
   {
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
@@ -1773,14 +1791,15 @@ TEST(ImageFormat, A2R10G10B10_Formats_V2_wire) {
   for (const auto& pixel_format : {fuchsia_images2::wire::PixelFormat::kA2R10G10B10,
                                    fuchsia_images2::wire::PixelFormat::kA2B10G10R10}) {
     fidl::Arena allocator;
-    sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-    constraints.set_pixel_format(pixel_format);
-    constraints.set_pixel_format_modifier(allocator,
-                                          fuchsia_images2::wire::PixelFormatModifier::kLinear);
-    constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-    constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-    constraints.set_bytes_per_row_divisor(1u);
-    constraints.set_max_bytes_per_row(100000u);
+    auto constraints =
+        sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+            .pixel_format(pixel_format)
+            .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+            .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+            .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+            .bytes_per_row_divisor(1u)
+            .max_bytes_per_row(100000u)
+            .Build();
 
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
     EXPECT_TRUE(optional_format.is_ok());
@@ -1826,14 +1845,15 @@ TEST(ImageFormat, A2R10G10B10_FormatsChecked_V2_wire) {
   for (const auto& pixel_format : {fuchsia_images2::wire::PixelFormat::kA2R10G10B10,
                                    fuchsia_images2::wire::PixelFormat::kA2B10G10R10}) {
     fidl::Arena allocator;
-    sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-    constraints.set_pixel_format(pixel_format);
-    constraints.set_pixel_format_modifier(allocator,
-                                          fuchsia_images2::wire::PixelFormatModifier::kLinear);
-    constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-    constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-    constraints.set_bytes_per_row_divisor(1u);
-    constraints.set_max_bytes_per_row(100000u);
+    auto constraints =
+        sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+            .pixel_format(pixel_format)
+            .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+            .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+            .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+            .bytes_per_row_divisor(1u)
+            .max_bytes_per_row(100000u)
+            .Build();
 
     auto optional_format = ImageConstraintsToFormat(allocator, constraints, 18, 17);
     EXPECT_TRUE(optional_format.is_ok());
@@ -1964,20 +1984,22 @@ TEST(ImageFormat, GoldfishOptimal_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  sysmem_v2::wire::ImageFormatConstraints linear_constraints(allocator);
-  linear_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  linear_constraints.set_pixel_format_modifier(allocator,
-                                               fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  linear_constraints.set_min_bytes_per_row(kStride);
+  auto linear_constraints =
+      sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+          .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+          .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+          .min_bytes_per_row(kStride)
+          .Build();
   auto linear_result = ImageConstraintsToFormat(allocator, linear_constraints, kWidth, kHeight);
   ASSERT_TRUE(linear_result.is_ok());
   auto linear_image_format_bgra32 = linear_result.take_value();
 
-  sysmem_v2::wire::ImageFormatConstraints goldfish_constraints(allocator);
-  goldfish_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  goldfish_constraints.set_pixel_format_modifier(
-      allocator, fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal);
-  goldfish_constraints.set_min_bytes_per_row(kStride);
+  auto goldfish_constraints =
+      sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+          .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+          .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal)
+          .min_bytes_per_row(kStride)
+          .Build();
   auto goldfish_result = ImageConstraintsToFormat(allocator, goldfish_constraints, kWidth, kHeight);
   ASSERT_TRUE(goldfish_result.is_ok());
   auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
@@ -2084,20 +2106,22 @@ TEST(ImageFormat, GoldfishOptimalChecked_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  sysmem_v2::wire::ImageFormatConstraints linear_constraints(allocator);
-  linear_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  linear_constraints.set_pixel_format_modifier(allocator,
-                                               fuchsia_images2::wire::PixelFormatModifier::kLinear);
-  linear_constraints.set_min_bytes_per_row(kStride);
+  auto linear_constraints =
+      sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+          .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+          .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kLinear)
+          .min_bytes_per_row(kStride)
+          .Build();
   auto linear_result = ImageConstraintsToFormat(allocator, linear_constraints, kWidth, kHeight);
   ASSERT_TRUE(linear_result.is_ok());
   auto linear_image_format_bgra32 = linear_result.take_value();
 
-  sysmem_v2::wire::ImageFormatConstraints goldfish_constraints(allocator);
-  goldfish_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  goldfish_constraints.set_pixel_format_modifier(
-      allocator, fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal);
-  goldfish_constraints.set_min_bytes_per_row(kStride);
+  auto goldfish_constraints =
+      sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+          .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+          .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal)
+          .min_bytes_per_row(kStride)
+          .Build();
   auto goldfish_result = ImageConstraintsToFormat(allocator, goldfish_constraints, kWidth, kHeight);
   ASSERT_TRUE(goldfish_result.is_ok());
   auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
@@ -2460,14 +2484,15 @@ TEST(ImageFormat, PvricFormats_V2) {
 
 TEST(ImageFormat, PvricFormats_V2_wire) {
   fidl::Arena allocator;
-  sysmem_v2::wire::ImageFormatConstraints constraints(allocator);
-  constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  constraints.set_pixel_format_modifier(
-      allocator, fuchsia_images2::wire::PixelFormatModifier::kPvrFbcdc16X4V14);
-  constraints.set_min_size(allocator, fuchsia_math::wire::SizeU{12u, 12u});
-  constraints.set_max_size(allocator, fuchsia_math::wire::SizeU{100u, 100u});
-  constraints.set_bytes_per_row_divisor(32u);
-  constraints.set_max_bytes_per_row(100000u);
+  auto constraints =
+      sysmem_v2::wire::ImageFormatConstraints::Builder(allocator)
+          .pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8)
+          .pixel_format_modifier(fuchsia_images2::wire::PixelFormatModifier::kPvrFbcdc16X4V14)
+          .min_size(fuchsia_math::wire::SizeU{12u, 12u})
+          .max_size(fuchsia_math::wire::SizeU{100u, 100u})
+          .bytes_per_row_divisor(32u)
+          .max_bytes_per_row(100000u)
+          .Build();
 
   auto image_format_result = ImageConstraintsToFormat(allocator, constraints, 18, 17);
   ASSERT_TRUE(image_format_result.is_ok());

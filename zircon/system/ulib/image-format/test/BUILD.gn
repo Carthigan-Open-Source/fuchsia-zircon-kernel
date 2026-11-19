@@ -43,7 +43,6 @@ cc_test_executable("image-format-test") {
     "image-format-test.cc",
     "intel-image-formats.cc",
   ]
-  configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
   deps = [
     "//sdk/lib/fdio",
     "//sdk/lib/zbi-format",
