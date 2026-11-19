@@ -269,4 +269,92 @@ mod tests {
         expect_eq!(bti_disp.quarantine_count(), 0);
         expect_false!(bti_disp.bti().in_fault_state());
     }
+
+    /// Tests that late BTI `release_quarantine` after `on_zero_handles` is a no-op (b/575647999).
+    #[test]
+    fn test_bti_release_quarantine_after_zero_handles() {
+        let desc =
+            fbl::Array::<u8>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
+                .expect("failed to allocate stub iommu desc");
+        let (iommu_handle, _iommu_rights) =
+            IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
+
+        let vmo_paged =
+            VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
+        let vmo: fbl::RefPtr<VmObject> = fbl::RefPtr::from_ref(&vmo_paged);
+
+        // 1. Orphaned BTI with only an active (non-quarantined) PMT: dropping the BTI handle
+        //    orphans `StubBti` without emitting `DRIVER OOPS`; a late `release_quarantine` must
+        //    short-circuit in the dispatcher without reaching `StubBti::release_quarantine`'s
+        //    `!is_orphaned` assertion, and unpinning the active PMT naturally removes the BTI from
+        //    `ORPHAN_LIST`.
+        {
+            let (bti_handle, _bti_rights) =
+                BusTransactionInitiatorDispatcher::create(iommu_handle.dispatcher().iommu(), 0x67)
+                    .expect("failed to create bti");
+            let (pmt_handle, _pmt_rights) = bti_handle
+                .dispatcher()
+                .pin(vmo.clone(), 0, page::SIZE as u64, IOMMU_FLAG_PERM_READ)
+                .expect("failed to pin vmo");
+            pmt_handle.dispatcher().clear_kernel_cleanup_needed();
+
+            let racing = bti_handle.dispatcher().clone();
+            drop(bti_handle);
+
+            racing.release_quarantine();
+            expect_eq!(racing.pmo_count(), 1);
+            expect_eq!(racing.quarantine_count(), 0);
+            expect_false!(racing.bti().in_fault_state());
+
+            pmt_handle.dispatcher().unpin();
+            drop(pmt_handle);
+            expect_eq!(racing.pmo_count(), 0);
+            expect_eq!(racing.quarantine_count(), 0);
+            expect_false!(racing.bti().in_fault_state());
+            drop(racing);
+        }
+
+        // 2. Orphaned BTI with a quarantined PMT: a late `release_quarantine` must leave the
+        //    orphaned BTI's quarantine intact rather than draining `quarantined_pmts` and
+        //    stranding `StubBti` on `ORPHAN_LIST`.
+        let (bti_handle, _bti_rights) =
+            BusTransactionInitiatorDispatcher::create(iommu_handle.dispatcher().iommu(), 0x68)
+                .expect("failed to create bti");
+
+        // Pin and leak a PMT so it enters `StubBti::quarantined_pmts` (emits `DRIVER WARNING`).
+        {
+            let (pmt_handle, _pmt_rights) = bti_handle
+                .dispatcher()
+                .pin(vmo, 0, page::SIZE as u64, IOMMU_FLAG_PERM_READ)
+                .expect("failed to pin vmo");
+            pmt_handle.dispatcher().clear_kernel_cleanup_needed();
+            drop(pmt_handle);
+        }
+        expect_eq!(bti_handle.dispatcher().pmo_count(), 1);
+        expect_eq!(bti_handle.dispatcher().quarantine_count(), 1);
+        expect_true!(bti_handle.dispatcher().bti().in_fault_state());
+
+        // Hold a strong `RefPtr` to the dispatcher (simulating a concurrent thread already inside
+        // `sys_bti_release_quarantine`) while the last user handle to the BTI closes. Suppress the
+        // intentional `DRIVER OOPS` log during `drop(bti_handle)` so `tefmocheck` does not flag it.
+        let racing = bti_handle.dispatcher().clone();
+        crate::iommu::set_suppress_quarantine_oops_for_test(true);
+        drop(bti_handle);
+        crate::iommu::set_suppress_quarantine_oops_for_test(false);
+
+        // The late `release_quarantine` lost the race with `on_zero_handles` and must leave the
+        // orphaned BTI's quarantine intact.
+        racing.release_quarantine();
+        expect_eq!(racing.pmo_count(), 1);
+        expect_eq!(racing.quarantine_count(), 1);
+        expect_true!(racing.bti().in_fault_state());
+
+        // Clean up the test's orphaned `StubBti` and pinned page so `ORPHAN_LIST` and the PMM
+        // remain clean for subsequent tests.
+        racing.bti().reclaim_orphaned_for_test();
+        expect_eq!(racing.pmo_count(), 0);
+        expect_eq!(racing.quarantine_count(), 0);
+        expect_false!(racing.bti().in_fault_state());
+        drop(racing);
+    }
 }

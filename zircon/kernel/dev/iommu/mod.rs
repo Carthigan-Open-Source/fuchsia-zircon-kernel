@@ -20,6 +20,8 @@ use zx_types::ZX_MAX_NAME_LEN;
 
 use crate::vm::pinned_vm_object::PinnedVmObject;
 
+#[cfg(ktest)]
+pub(crate) use bti::set_suppress_quarantine_oops_for_test;
 pub use bti::{BtiPageLeakReason, print_quarantine_warning};
 pub use escaped_name::EscapedName;
 pub use stub::{StubBti, StubIommu, StubPmt};
@@ -338,6 +340,17 @@ impl Bti {
             Self::Stub(bti) => bti.in_fault_state(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.in_fault_state(),
+        }
+    }
+
+    /// Reclaims an orphaned [`StubBti`] and its quarantined PMTs at the end of a kernel unit test
+    /// so `ORPHAN_LIST` and the PMM do not retain leaked test state.
+    #[cfg(ktest)]
+    pub(crate) fn reclaim_orphaned_for_test(&self) {
+        match self {
+            Self::Stub(bti) => bti.reclaim_orphaned_for_test(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV2(_) => {}
         }
     }
 }

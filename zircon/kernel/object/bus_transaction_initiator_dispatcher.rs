@@ -70,23 +70,6 @@ impl BusTransactionInitiatorDispatcherState {
     fn bti(&self) -> &Bti {
         &self.bti
     }
-
-    /// Marks the dispatcher as having zero handles.
-    fn set_zero_handles(&self) {
-        ksync::lock!(let mut guard = self.lock_lock());
-        // Prevent new pinning from happening. The Dispatcher will stick around
-        // until all of the PMTs are closed.
-        *guard.as_mut().fields_mut().zero_handles = true;
-    }
-
-    /// Returns whether this dispatcher has hit zero handles.
-    fn zero_handles_locked(
-        &self,
-        token: &ksync::LockToken<'_, BusTransactionInitiatorDispatcherStateLockClass>,
-    ) -> bool {
-        // SAFETY: `token` proves that `self.lock` is held.
-        unsafe { *self.zero_handles.get(token) }
-    }
 }
 
 #[pinned_drop]
@@ -150,7 +133,7 @@ impl BusTransactionInitiatorDispatcher {
         // state, user-mode driver code is expected to take the steps to stop their
         // DMA, and then call `zx_bti_release_quarantine` before proceeding to pin new
         // memory.
-        if self.zero_handles_locked(guard.token()) || self.bti().in_fault_state() {
+        if *guard.fields().zero_handles || self.bti().in_fault_state() {
             return Err(Status::BAD_STATE);
         }
 
@@ -199,23 +182,24 @@ impl BusTransactionInitiatorDispatcher {
     /// be immediately destroyed, and the underlying physical memory may be reallocated.
     pub fn release_quarantine(&self) {
         self.state().canary.assert();
-        self.bti().release_quarantine();
+        ksync::lock!(let guard = self.state().lock_lock());
+        // If all handles have already closed (`on_zero_handles` won the race),
+        // ignore this late call: the driver BTI has already handled zero-handles
+        // teardown or orphaning and reported any permanently leaked pages.
+        if !*guard.fields().zero_handles {
+            self.bti().release_quarantine();
+        }
     }
 
     /// Called when the handle count drops to zero.
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
-        self.state().set_zero_handles();
+        ksync::lock!(let mut guard = self.state().lock_lock());
+        debug_assert!(!*guard.fields().zero_handles);
+        // Prevent new pinning or quarantine releases from happening. The
+        // Dispatcher will stick around until all of the PMTs are closed.
+        *guard.as_mut().fields_mut().zero_handles = true;
         self.bti().on_dispatcher_zero_handles();
-    }
-
-    /// Returns whether this dispatcher has hit zero handles.
-    fn zero_handles_locked(
-        &self,
-        token: &ksync::LockToken<'_, BusTransactionInitiatorDispatcherStateLockClass>,
-    ) -> bool {
-        self.state().canary.assert();
-        self.state().zero_handles_locked(token)
     }
 
     /// Returns the information for `zx_object_get_info(ZX_INFO_BTI, ...)`.

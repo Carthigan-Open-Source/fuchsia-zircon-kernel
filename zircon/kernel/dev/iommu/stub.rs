@@ -261,6 +261,12 @@ impl StubBti {
         // destroyed.
         {
             ksync::lock!(let mut guard = self.lock_collection_lock());
+
+            // `BusTransactionInitiatorDispatcher` holds its state lock across both
+            // `release_quarantine` and `on_zero_handles`, checking `!zero_handles` before
+            // reaching here, so we cannot have transitioned to the orphaned state.
+            debug_assert!(!*guard.is_orphaned());
+
             let mut released_pages: u64 = 0;
             loop {
                 let Some(pmt) = guard.as_mut().quarantined_pmts_mut().pop_front() else {
@@ -376,6 +382,48 @@ impl StubBti {
     pub fn in_fault_state(&self) -> bool {
         ksync::lock!(let guard = self.lock_collection_lock());
         !guard.quarantined_pmts().is_empty()
+    }
+
+    /// Drains an orphaned [`StubBti`]'s quarantine list and unlinks it from `ORPHAN_LIST` at the
+    /// end of a kernel unit test so test-induced leaks do not persist across the test suite.
+    #[cfg(ktest)]
+    pub(super) fn reclaim_orphaned_for_test(&self) {
+        pin_init::stack_pin_init!(
+            let was_quarantined_list =
+                DoublyLinkedList::<RefPtr<StubPmt>, DefaultObjectTag, TrackingSize>::new()
+        );
+        let mut removed_bti: Option<RefPtr<StubBti>> = None;
+        {
+            ksync::lock!(let mut guard = self.lock_collection_lock());
+            debug_assert!(*guard.is_orphaned());
+            if !*guard.is_orphaned() {
+                return;
+            }
+            while let Some(pmt) = guard.as_mut().quarantined_pmts_mut().pop_front() {
+                // SAFETY: `pmt` was on this BTI's quarantine list, so `self` owns it, and `guard`
+                // holds `self.collection_lock`.
+                let mut pmt_inner =
+                    unsafe { pmt.guard_collection_lock_mut(guard.as_mut().token_mut()) };
+                *pmt_inner.state_mut() = StubPmtState::Released;
+                was_quarantined_list.as_mut().push_back(pmt);
+            }
+            *guard.as_mut().quarantined_pages_mut() = 0;
+            if guard.active_pmts().is_empty() {
+                ksync::lock!(let mut orphan_guard = GlobalOrphanLock::lock());
+                debug_assert!(self.list_node.in_container());
+                if self.list_node.in_container() {
+                    let orphan_list = ORPHAN_LIST.get_mut(orphan_guard.as_mut().token_mut());
+                    // SAFETY: `GlobalOrphanLock` is held and `self.list_node.in_container()`
+                    // verified that `self` is linked in `ORPHAN_LIST` (the sole list using
+                    // `StubBti::list_node`).
+                    removed_bti = unsafe { orphan_list.erase(self) };
+                }
+            }
+        }
+        while let Some(release_me) = was_quarantined_list.as_mut().pop_front() {
+            release_me.release_quarantined_vmo();
+        }
+        drop(removed_bti);
     }
 
     fn add_to_active_list(

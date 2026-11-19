@@ -31,6 +31,19 @@ pub enum BtiPageLeakReason {
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);
 
+/// Suppresses `DRIVER OOPS` log emission during kernel unit tests that deliberately orphan a BTI
+/// with quarantined PMTs (since `tefmocheck` treats `"DRIVER OOPS"` in serial logs as a test
+/// failure).
+#[cfg(ktest)]
+static SUPPRESS_QUARANTINE_OOPS_FOR_TEST: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables `DRIVER OOPS` log suppression for kernel unit tests.
+#[cfg(ktest)]
+pub(crate) fn set_suppress_quarantine_oops_for_test(suppress: bool) {
+    SUPPRESS_QUARANTINE_OOPS_FOR_TEST.store(suppress, core::sync::atomic::Ordering::Relaxed);
+}
+
 enum ThreadName<'a> {
     Name(EscapedName<'a>),
     Koid(zx_koid_t),
@@ -104,6 +117,10 @@ pub fn print_quarantine_warning(
              \"{thread_name}\"\n"
         );
         if reason != BtiPageLeakReason::PmtQuarantined {
+            #[cfg(ktest)]
+            if SUPPRESS_QUARANTINE_OOPS_FOR_TEST.load(core::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             driver_oops!("{msg}");
         } else {
             driver_warn!("{msg}");
