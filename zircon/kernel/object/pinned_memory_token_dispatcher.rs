@@ -200,9 +200,11 @@ impl PinnedMemoryTokenDispatcher {
 mod tests {
     use super::BusTransactionInitiatorDispatcher;
     use crate::object::{IOMMU_FLAG_PERM_READ, IommuDispatcher};
+    use crate::vm::pmm;
     use crate::vm::vm_object::VmObject;
     use crate::vm::vm_object_paged::VmObjectPaged;
-    use unittest::{expect_eq, expect_false, expect_true};
+    use unittest::{expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
+    use zx_status::Status;
     use zx_types::{ZX_IOMMU_TYPE_STUB, zx_iommu_desc_stub_t};
 
     /// Tests PMT cleanup responsibility before and after `clear_kernel_cleanup_needed`.
@@ -356,5 +358,85 @@ mod tests {
         expect_eq!(racing.quarantine_count(), 0);
         expect_false!(racing.bti().in_fault_state());
         drop(racing);
+    }
+
+    /// Tests that `StubPmt::query_address` enforces pinned sub-range bounds and error precedence.
+    #[test]
+    fn test_stub_pmt_query_address_bounds() {
+        let desc =
+            fbl::Array::<u8>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
+                .expect("failed to allocate stub iommu desc");
+        let (iommu_handle, _iommu_rights) =
+            IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
+
+        let (bti_handle, _bti_rights) =
+            BusTransactionInitiatorDispatcher::create(iommu_handle.dispatcher().iommu(), 0x69)
+                .expect("failed to create bti");
+        let bti_disp = bti_handle.dispatcher();
+
+        // Create a 4-page contiguous VMO and pin its middle 2 pages (pages 1 and 2) so that both
+        // page 0 (before the pin) and page 3 (after the pin) remain unpinned inside the VMO.
+        const VMO_SIZE: u64 = 4 * (page::SIZE as u64);
+        const PIN_OFFSET: u64 = page::SIZE as u64;
+        const PIN_SIZE: u64 = 2 * (page::SIZE as u64);
+
+        let vmo_paged = VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, VMO_SIZE, 0)
+            .expect("failed to create contiguous VMO");
+        let vmo: fbl::RefPtr<VmObject> = fbl::RefPtr::from_ref(&vmo_paged);
+        let base_paddr = u64::from(unwrap_ok!(vmo.lookup_contiguous(0, VMO_SIZE)));
+
+        let (pmt_handle, _pmt_rights) =
+            unwrap_ok!(bti_disp.pin(vmo, PIN_OFFSET, PIN_SIZE, IOMMU_FLAG_PERM_READ));
+        let pmt_disp = pmt_handle.dispatcher();
+
+        // In-bounds queries return physical addresses relative to the pinned sub-range.
+        let full = unwrap_ok!(pmt_disp.query_address(0, PIN_SIZE as usize));
+        expect_eq!(base_paddr + PIN_OFFSET, full.device_vaddr);
+        expect_eq!(PIN_SIZE as usize, full.size);
+
+        let second_page = unwrap_ok!(pmt_disp.query_address(page::SIZE as u64, page::SIZE));
+        expect_eq!(base_paddr + PIN_OFFSET + (page::SIZE as u64), second_page.device_vaddr);
+        expect_eq!(page::SIZE, second_page.size);
+
+        let sub_page = unwrap_ok!(pmt_disp.query_address(page::SIZE as u64, 1));
+        expect_eq!(base_paddr + PIN_OFFSET + (page::SIZE as u64), sub_page.device_vaddr);
+        expect_eq!(page::SIZE, sub_page.size);
+
+        // Basic parameter validation rejects unaligned offsets and zero sizes with `INVALID_ARGS`.
+        expect_err!(pmt_disp.query_address(1, page::SIZE), Status::INVALID_ARGS);
+        expect_err!(pmt_disp.query_address(0, 0), Status::INVALID_ARGS);
+        expect_err!(pmt_disp.query_address(PIN_SIZE, 0), Status::INVALID_ARGS);
+
+        // Queries past the end of the pin (into unpinned page 3 of the VMO), wrapping around
+        // before the pin (into unpinned page 0), or overflowing `page::round_up` must fail with
+        // `OUT_OF_RANGE`.
+        expect_err!(pmt_disp.query_address(0, (PIN_SIZE as usize) + 1), Status::OUT_OF_RANGE);
+        expect_err!(
+            pmt_disp.query_address(0, (PIN_SIZE as usize) + page::SIZE),
+            Status::OUT_OF_RANGE
+        );
+        expect_err!(
+            pmt_disp.query_address(page::SIZE as u64, PIN_SIZE as usize),
+            Status::OUT_OF_RANGE
+        );
+        expect_err!(pmt_disp.query_address(PIN_SIZE, page::SIZE), Status::OUT_OF_RANGE);
+        expect_err!(
+            pmt_disp.query_address(0u64.wrapping_sub(PIN_OFFSET), page::SIZE),
+            Status::OUT_OF_RANGE
+        );
+        expect_err!(pmt_disp.query_address(0, usize::MAX), Status::OUT_OF_RANGE);
+        expect_err!(pmt_disp.query_address(page::SIZE as u64, usize::MAX), Status::OUT_OF_RANGE);
+
+        // Once unpinned, `BAD_STATE` takes precedence over `OUT_OF_RANGE`, while `INVALID_ARGS`
+        // still takes precedence over `BAD_STATE`.
+        pmt_disp.unpin();
+        expect_err!(pmt_disp.query_address(0, page::SIZE), Status::BAD_STATE);
+        expect_err!(pmt_disp.query_address(PIN_SIZE, page::SIZE), Status::BAD_STATE);
+        expect_err!(pmt_disp.query_address(1, page::SIZE), Status::INVALID_ARGS);
+
+        drop(pmt_handle);
+        expect_eq!(0, bti_disp.pmo_count());
+        expect_eq!(0, bti_disp.quarantine_count());
+        expect_false!(bti_disp.bti().in_fault_state());
     }
 }

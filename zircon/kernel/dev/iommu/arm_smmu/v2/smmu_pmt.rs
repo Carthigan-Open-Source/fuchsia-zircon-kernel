@@ -224,8 +224,17 @@ impl SmmuPmt {
         // it will return `Status::NOT_FOUND` when it hits the first discontinuity. In that case,
         // retry the operation for a single page so that we return the physical address of the
         // first page of the range to satisfy the user's request.
+        //
+        // The query is relative to what this PMT pinned, which may be a sub-range of the VMO.
+        // `lookup_contiguous` checks against the whole VMO, so the bounds of the pin are checked
+        // here, before the offset is rebased or the size rounded: otherwise a query could reach
+        // pages of the VMO this PMT never pinned, or wrap around.
         debug_assert_eq!(self.bti_mode, BtiMode::Bypass);
-        let query_offset = query_offset.wrapping_add(inner.pinned_vmo().offset());
+        let pinned_size = inner.pinned_vmo().size();
+        if query_offset >= pinned_size || (query_size as u64) > (pinned_size - query_offset) {
+            return Err(Status::OUT_OF_RANGE);
+        }
+        let query_offset = query_offset + inner.pinned_vmo().offset();
         let mut query_size_u64 = round_up_page_size(query_size as u64);
 
         for attempt in 0..2 {

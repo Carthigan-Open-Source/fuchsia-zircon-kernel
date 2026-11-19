@@ -800,6 +800,14 @@ impl StubPmt {
                 return Err(Status::BAD_STATE);
             }
             let pinned = inner.pinned_vmo().as_ref().expect("active PMT must have pinned_vmo");
+            // The query is relative to what this PMT pinned, which may be a sub-range of the VMO.
+            // `lookup_contiguous` checks against the whole VMO, so the bounds of the pin are
+            // checked here, before the offset is rebased or the size rounded: otherwise a query
+            // could reach pages of the VMO this PMT never pinned, or wrap around.
+            let pinned_size = pinned.size();
+            if query_offset >= pinned_size || (query_size as u64) > (pinned_size - query_offset) {
+                return Err(Status::OUT_OF_RANGE);
+            }
             let vmo = pinned.vmo().expect("active PMT must have VMO").clone();
             (vmo, pinned.offset())
         };
@@ -813,7 +821,7 @@ impl StubPmt {
         //
         // Otherwise, try again, but this time query a region starting at the user's offset, but
         // which is only a page long (the minimum possible continuous region).
-        let query_offset = query_offset.wrapping_add(vmo_offset);
+        let query_offset = query_offset + vmo_offset;
         let mut query_size = page::round_up(query_size);
         for attempt in 0..2 {
             match vmo.lookup_contiguous(query_offset, query_size as u64) {
