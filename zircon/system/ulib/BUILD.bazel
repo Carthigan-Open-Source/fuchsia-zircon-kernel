@@ -20,6 +20,7 @@ test_suite(
         "//zircon/system/ulib/fbl/test:tests",
         "//zircon/system/ulib/ffl/test:ffl-test-pkg",
         "//zircon/system/ulib/fzl/tests",
+        "//zircon/system/ulib/hwreg/test:tests",
         "//zircon/system/ulib/id_allocator/test:tests",
         "//zircon/system/ulib/image-format/test:tests",
         "//zircon/system/ulib/inspect/tests",
@@ -49,6 +50,7 @@ test_suite(
     tests = [
         "//zircon/system/ulib/concurrent/tests:host_tests",
         "//zircon/system/ulib/fbl/test:host_tests",
+        "//zircon/system/ulib/hwreg/test:host_tests",
         "//zircon/system/ulib/perftest/test:host_tests",
         "//zircon/system/ulib/zxtest/test:host_tests",
         "//zircon/system/ulib/zxtest/test/integration:host_tests",
