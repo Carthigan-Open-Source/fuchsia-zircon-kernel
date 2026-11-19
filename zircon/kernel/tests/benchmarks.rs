@@ -10,7 +10,6 @@
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
-use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -18,38 +17,19 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use affine::Round;
 use debug::tracef;
 use kprint::kprintln;
+use libc::string::{memcpy, memset};
 
+use super::{InactiveCpuGuard, opaque_const_ptr, opaque_ptr};
+use crate::arch_rs::InterruptSavedState;
 use crate::arch_rs::ops::zero_page;
-use crate::arch_rs::{InterruptDisableGuard, InterruptSavedState, curr_cpu_num};
 use crate::console::CmdArgs;
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi, BrwLockNoPi, BrwLockPi};
 use crate::kernel::mutex::Mutex;
-use crate::kernel::scheduler::{Scheduler, peek_is_active};
 use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
 use crate::kernel::types::VAddr;
 use crate::pdev_watchdog::{hw_watchdog_is_enabled, hw_watchdog_present, hw_watchdog_set_enabled};
 use crate::platform_rs::timer::{timer_current_mono_ticks, timer_get_ticks_to_time_ratio, zx_sec};
-
-unsafe extern "C" {
-    /// Fills `n` bytes starting at `s` with the low byte of `c` using the kernel's `libc`
-    /// `memset` implementation.
-    ///
-    /// # Safety
-    ///
-    /// If `n > 0`, `s` must be valid for writes of `n` bytes.
-    fn memset(s: *mut c_void, c: c_int, n: usize) -> *mut c_void;
-
-    /// Copies `n` non-overlapping bytes from `src` to `dst` using the kernel's `libc` `memcpy`
-    /// implementation.
-    ///
-    /// # Safety
-    ///
-    /// If `n > 0`, `src` must be valid for reads of `n` initialized bytes, `dst` must be valid
-    /// for writes of `n` bytes, and the `[src, src + n)` and `[dst, dst + n)` regions must not
-    /// overlap.
-    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
-}
 
 /// Must be smaller than max allowed heap allocation.
 const BUFSIZE: usize = 512 * 1024;
@@ -74,64 +54,6 @@ fn cycles_fenced() -> u64 {
     let c = libarch::cycles();
     compiler_fence(Ordering::SeqCst);
     c
-}
-
-/// Passes `ptr` through an empty register-only inline assembly constraint so LLVM cannot merge
-/// adjacent per-page `memset` calls or fold repeated `memset`/`memcpy` calls across iterations,
-/// without spilling `ptr` to the stack or SafeStack.
-#[inline(always)]
-fn opaque_ptr<T>(mut ptr: *mut T) -> *mut T {
-    // SAFETY: Empty inline assembly with `inout(reg)` returns `ptr` unchanged in a register and
-    // has no side effects.
-    unsafe {
-        core::arch::asm!("/* {0} */", inout(reg) ptr, options(nostack, preserves_flags));
-    }
-    ptr
-}
-
-/// Disables interrupts and marks the calling CPU as inactive for the lifetime of the object.
-///
-/// The purpose of this guard is to "isolate" the calling CPU from the rest of the system to ensure
-/// benchmarks are not impacted by interrupts and ensure the lockup detector does not think the
-/// calling CPU has become unresponsive (the lockup detector only monitors active CPUs).
-struct InactiveCpuGuard {
-    _interrupt_guard: InterruptDisableGuard,
-    was_active: bool,
-    _not_send_sync: PhantomData<*mut ()>,
-}
-
-impl InactiveCpuGuard {
-    /// # Safety
-    ///
-    /// - The calling CPU's [`Scheduler`] must be initialized.
-    /// - The calling CPU's scheduler `queue_lock_` must not be held when `new` is called or when
-    ///   the returned guard is dropped.
-    /// - Interrupts must not be re-enabled on the calling CPU while the returned guard is alive,
-    ///   so the calling thread remains pinned to the same CPU until `Drop` restores its active
-    ///   state.
-    unsafe fn new() -> Self {
-        let interrupt_guard = InterruptDisableGuard::new();
-        let was_active = peek_is_active(curr_cpu_num());
-        if was_active {
-            // SAFETY: Interrupts were just disabled by `interrupt_guard`, and the caller
-            // guarantees the current CPU's `Scheduler` is initialized and its `queue_lock_` is
-            // not held.
-            unsafe { Scheduler::set_curr_cpu_active(false) };
-        }
-        Self { _interrupt_guard: interrupt_guard, was_active, _not_send_sync: PhantomData }
-    }
-}
-
-impl Drop for InactiveCpuGuard {
-    fn drop(&mut self) {
-        if self.was_active {
-            // SAFETY: `Drop::drop` runs before `_interrupt_guard` is dropped and
-            // `InactiveCpuGuard` is `!Send`, so we are still on the same initialized CPU with
-            // interrupts disabled until after the active bit is restored, and `new`'s caller
-            // guaranteed `queue_lock_` is not held at drop time.
-            unsafe { Scheduler::set_curr_cpu_active(self.was_active) };
-        }
-    }
 }
 
 #[inline(never)]
@@ -453,14 +375,10 @@ fn bench_memcpy() {
             // SAFETY: `split_at_mut(BUFSIZE / 2)` yields two disjoint initialized halves of length
             // `BUFSIZE / 2` with independent sibling provenances, so `src_ptr` is valid for reads,
             // `dst_ptr` is valid for writes, and the two `BUFSIZE / 2`-byte regions do not
-            // overlap. `opaque_ptr` prevents LLVM from folding repeated `memcpy` calls across
-            // iterations without spilling to the stack.
+            // overlap. `opaque_ptr` and `opaque_const_ptr` prevent LLVM from folding repeated
+            // `memcpy` calls across iterations without spilling to the stack.
             unsafe {
-                memcpy(
-                    opaque_ptr(dst_ptr),
-                    opaque_ptr(src_ptr.cast_mut()).cast_const(),
-                    BUFSIZE / 2,
-                );
+                memcpy(opaque_ptr(dst_ptr), opaque_const_ptr(src_ptr), BUFSIZE / 2);
             }
         }
         cycles_fenced().wrapping_sub(start)
