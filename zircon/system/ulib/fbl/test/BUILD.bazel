@@ -115,8 +115,8 @@ fx_cc_test_binary(
         "@platforms//os:fuchsia": [],
         "//conditions:default": ["FBL_TEST_ENABLE_WAVL_TREE_BALANCE_TEST=1"],
     }),
-    # LTO OOMs and coverage mode times out on RBE default workers,
-    # so use bigger workers (e.g. n2-standard-8).
+    # LTO OOMs and coverage mode times out on default RBE workers,
+    # so use large RBE workers.
     # TODO(https://fxbug.dev/570694755): bazel2gn does not translate
     # `exec_properties` on fx_cc_test_binary; restored via raw_attribute above.
     # @bazel2gn:skip
