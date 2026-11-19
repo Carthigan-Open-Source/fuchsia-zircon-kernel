@@ -919,6 +919,31 @@ pub fn test_page_cache_trim() -> bool {
 pub fn test_page_cache_oom() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheOom\n");
 
+    // The budget belongs to this cache alone, so it cannot affect (or be consumed by) any
+    // other address space, and it goes away with the cache.
+    let mut cache = TestPageCache::new();
+    cache.set_test_alloc_budget(Some(1));
+    let Ok(p1) = cache.get_page() else {
+        return false;
+    };
+    check_eq!(cache.in_flight_pages(), 1);
+
+    // Second allocation from PMM must fail with `Status::NO_MEMORY`.
+    check_eq!(cache.get_page(), Err(Status::NO_MEMORY));
+    check_eq!(cache.in_flight_pages(), 1);
+
+    // Returning `p1` to the cache allows `get_page()` to succeed from the cache without
+    // allocating a new page from the PMM.
+    cache.return_page(p1);
+    check_eq!(cache.cache_entries(), 1);
+    let Ok(reused) = cache.get_page() else {
+        return false;
+    };
+    check_eq!(reused, p1);
+
+    cache.return_page(reused);
+    cache.trim(0);
+
     true
 }
 
@@ -1512,6 +1537,75 @@ pub fn test_device_aspace_map_straddling_table_levels() -> bool {
 /// shared L0/L1/L2 tables.
 pub fn test_device_aspace_map_failure_injection() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] DeviceAspaceMapFailureInjection\n");
+
+    let aspace_start: u64 = 0x1000;
+    let aspace_end: u64 = 1u64 << 48;
+    let Ok(aspace) = DeviceAspace::create(aspace_start, aspace_end - aspace_start, 0) else {
+        return false;
+    };
+    let mut aspace = TestAspace(aspace);
+    check!(verify_allocated_regions(&aspace, &[]));
+
+    let segments = [(0x0070_0000, PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
+    let vmo = MockPinnedVmo::new(&segments);
+    let straddle_vaddr: u64 = (1u64 << 39) - PAGE_SIZE;
+    let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    let mut inval = RecordingInvalidator::default();
+
+    for limit in 0..=5u32 {
+        inval = RecordingInvalidator::default();
+        aspace.set_test_alloc_budget(Some(limit));
+        let res = aspace.map(&vmo, perms, &mut inval, Some(straddle_vaddr));
+        aspace.set_test_alloc_budget(None);
+        check_eq!(res.err(), Some(Status::NO_MEMORY));
+        // Since it failed, it should have unmapped and invalidated.
+        check_eq!(inval.count, 1);
+        check_eq!(inval.last_base, straddle_vaddr);
+        check_eq!(inval.last_size, 2 * PAGE_SIZE);
+
+        // Confirm that nothing remained allocated in the RegionAllocator and the page tables
+        // were properly cleaned up.
+        check!(verify_allocated_regions(&aspace, &[]));
+        check_eq!(aspace.page_cache().in_flight_pages(), 1);
+        check_eq!(aspace.page_cache().cache_entries(), 0);
+    }
+
+    // Now map `vmo1` at `0x1000`, then inject failure while mapping `vmo2` at `(1 << 30) -
+    // PAGE_SIZE` (which shares L0[0] and L1[0] with `vmo1` for its first page, then fails when
+    // allocating L1[1]/L2[0]/L3[0] for its second page). Verify `vmo1` remains intact!
+    let vmo1_segs = [(0x0090_0000, PAGE_SIZE)];
+    let vmo1 = MockPinnedVmo::new(&vmo1_segs);
+    let Ok(alloc1) = aspace.map(&vmo1, perms, &mut inval, Some(0x1000)) else {
+        return false;
+    };
+    let expected_vmo1 =
+        [ExpectedRegion { vaddr: 0x1000, paddr: 0x0090_0000, len: PAGE_SIZE, perms }];
+    check!(verify_allocated_regions(&aspace, &expected_vmo1));
+
+    let straddle_l1 = (1u64 << 30) - PAGE_SIZE;
+    // Because `vmo1` at `0x1000` already allocated the L1 table under `L0[0]` and the L2 table
+    // under `L1[0]`, `straddle_l1` needs 1 new page (`L3` under `L2[511]`) for page 0 and 2 new
+    // pages (`L2` and `L3` under `L1[1]`) for page 1 (3 new pages total). Limit the countdown
+    // to `0..=2` pages so it fails at each step and preserves `vmo1`'s shared L0/L1/L2 tables!
+    for limit in 0..=2u32 {
+        inval = RecordingInvalidator::default();
+        aspace.set_test_alloc_budget(Some(limit));
+        let res2 = aspace.map(&vmo, perms, &mut inval, Some(straddle_l1));
+        aspace.set_test_alloc_budget(None);
+        check_eq!(res2.err(), Some(Status::NO_MEMORY));
+        check_eq!(inval.count, 1);
+        check_eq!(inval.last_base, straddle_l1);
+        check_eq!(inval.last_size, 2 * PAGE_SIZE);
+
+        // `vmo1` must still be mapped and intact, and all tables allocated for `res2` must be
+        // reclaimed.
+        check!(verify_allocated_regions(&aspace, &expected_vmo1));
+        check_eq!(aspace.page_cache().in_flight_pages(), 4);
+    }
+
+    aspace.unmap(alloc1, &mut inval);
+    check!(verify_allocated_regions(&aspace, &[]));
+    aspace.free_translation_tables(&mut inval);
 
     true
 }
@@ -2344,28 +2438,139 @@ pub fn test_escaped_name() -> bool {
     true
 }
 
-/// Runs all 22 native Rust (`Rust -> Rust`) component unit tests in sequence.
-pub fn run_all_unit_tests() -> bool {
-    test_smmu_mode_defaults()
-        && test_smmu_mode_advanced()
-        && test_smmu_mode_case_insensitive()
-        && test_smmu_mode_whitespace()
-        && test_smmu_mode_validation()
-        && test_vmsav8_64_descriptors()
-        && test_smr_value_and_iter()
-        && test_bitmask128()
-        && test_page_cache_add_and_get()
-        && test_page_cache_trim()
-        && test_page_cache_oom()
-        && test_translation_table_helper_walk_and_reclaim()
-        && test_device_aspace_map_and_unmap()
-        && test_device_aspace_map_at_specific_location()
-        && test_device_aspace_map_straddling_table_levels()
-        && test_device_aspace_map_failure_injection()
-        && test_device_aspace_shared_table_levels()
-        && test_device_aspace_map_at_location_edge_cases()
-        && test_stream_match_reg_group()
-        && test_context_bank()
-        && test_registers_and_bitfields()
-        && test_escaped_name()
+/// In-kernel `k ut arm_smmu` test suite wrapping all 22 ARM SMMUv2 component unit tests.
+#[cfg(ktest)]
+#[unittest::suite(name = "arm_smmu")]
+mod ktest_suite {
+    /// Tests default SMMU mode strings (`"disabled"`, `"passthru"`, `"enforced"`).
+    #[test]
+    fn smmu_mode_defaults() {
+        unittest::assert_true!(super::test_smmu_mode_defaults());
+    }
+
+    /// Tests per-base-address overrides, radix parsing, and malformed segment skipping.
+    #[test]
+    fn smmu_mode_advanced() {
+        unittest::assert_true!(super::test_smmu_mode_advanced());
+    }
+
+    /// Tests ASCII case-insensitivity of SMMU mode tokens and hexadecimal base addresses.
+    #[test]
+    fn smmu_mode_case_insensitive() {
+        unittest::assert_true!(super::test_smmu_mode_case_insensitive());
+    }
+
+    /// Tests whitespace trimming around commas, `=`, and mode tokens.
+    #[test]
+    fn smmu_mode_whitespace() {
+        unittest::assert_true!(super::test_smmu_mode_whitespace());
+    }
+
+    /// Tests validation of valid and malformed SMMU mode strings.
+    #[test]
+    fn smmu_mode_validation() {
+        unittest::assert_true!(super::test_smmu_mode_validation());
+    }
+
+    /// Tests VMSAv8-64 stage-1 address validation, descriptor encoding, and atomic PTE writes.
+    #[test]
+    fn vmsav8_64_descriptors() {
+        unittest::assert_true!(super::test_vmsav8_64_descriptors());
+    }
+
+    /// Tests `SmrValue` construction, intersection, containment, and `SmrValueIter`.
+    #[test]
+    fn smr_value_and_iter() {
+        unittest::assert_true!(super::test_smr_value_and_iter());
+    }
+
+    /// Tests `Bitmask128` bit manipulation, boundary indices, and `Bitmask128Iter`.
+    #[test]
+    fn bitmask128() {
+        unittest::assert_true!(super::test_bitmask128());
+    }
+
+    /// Tests `PageCache` allocation (`get_page`), zero-filling, `return_page`, and LIFO reuse.
+    #[test]
+    fn page_cache_add_and_get() {
+        unittest::assert_true!(super::test_page_cache_add_and_get());
+    }
+
+    /// Tests `PageCache::trim` FIFO tail eviction and LIFO head retention.
+    #[test]
+    fn page_cache_trim() {
+        unittest::assert_true!(super::test_page_cache_trim());
+    }
+
+    /// Tests `PageCache` OOM handling when the underlying PMM reaches its allocation limit.
+    #[test]
+    fn page_cache_oom() {
+        unittest::assert_true!(super::test_page_cache_oom());
+    }
+
+    /// Tests `TranslationTableHelper` 4-level cursor walks and intermediate table reclamation.
+    #[test]
+    fn translation_table_helper_walk_and_reclaim() {
+        unittest::assert_true!(super::test_translation_table_helper_walk_and_reclaim());
+    }
+
+    /// Tests `DeviceAspace` map and unmap across all permission flag combinations.
+    #[test]
+    fn device_aspace_map_and_unmap() {
+        unittest::assert_true!(super::test_device_aspace_map_and_unmap());
+    }
+
+    /// Tests `DeviceAspace::map` at a caller-specified virtual address.
+    #[test]
+    fn device_aspace_map_at_specific_location() {
+        unittest::assert_true!(super::test_device_aspace_map_at_specific_location());
+    }
+
+    /// Tests `DeviceAspace::map` straddling the 512 GiB L0[0] -> L0[1] boundary.
+    #[test]
+    fn device_aspace_map_straddling_table_levels() {
+        unittest::assert_true!(super::test_device_aspace_map_straddling_table_levels());
+    }
+
+    /// Tests `DeviceAspace::map` OOM rollback and preservation of pre-existing sibling mappings.
+    #[test]
+    fn device_aspace_map_failure_injection() {
+        unittest::assert_true!(super::test_device_aspace_map_failure_injection());
+    }
+
+    /// Tests reference-free reclamation of shared L0/L1/L2/L3 translation tables on reverse unmap.
+    #[test]
+    fn device_aspace_shared_table_levels() {
+        unittest::assert_true!(super::test_device_aspace_shared_table_levels());
+    }
+
+    /// Tests alignment, overflow, bounds checks, overlap rejection, and adjacent region placement.
+    #[test]
+    fn device_aspace_map_at_location_edge_cases() {
+        unittest::assert_true!(super::test_device_aspace_map_at_location_edge_cases());
+    }
+
+    /// Tests `StreamMatchRegGroup` creation, lockdown, adoption, enabling, and teardown.
+    #[test]
+    fn stream_match_reg_group() {
+        unittest::assert_true!(super::test_stream_match_reg_group());
+    }
+
+    /// Tests `ContextBank` lockdown, mode transitions, TLB invalidation, and hardware adoption.
+    #[test]
+    fn context_bank() {
+        unittest::assert_true!(super::test_context_bank());
+    }
+
+    /// Tests `define_smmu_reg!` 32-bit, 64-bit, and indexed register bitfields and metadata.
+    #[test]
+    fn registers_and_bitfields() {
+        unittest::assert_true!(super::test_registers_and_bitfields());
+    }
+
+    /// Tests `EscapedName` NUL termination, UTF-8 passthrough, and invalid-byte escaping.
+    #[test]
+    fn escaped_name() {
+        unittest::assert_true!(super::test_escaped_name());
+    }
 }

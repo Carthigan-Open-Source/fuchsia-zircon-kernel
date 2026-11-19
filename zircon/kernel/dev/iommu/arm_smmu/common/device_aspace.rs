@@ -478,6 +478,14 @@ impl DeviceAspace {
         &self.page_cache
     }
 
+    /// Limits the number of further translation table pages this address space may fetch from the
+    /// PMM. See [`PageCache::set_test_alloc_budget`].
+    #[cfg(ktest)]
+    #[inline]
+    pub fn set_test_alloc_budget(&mut self, budget: Option<u32>) {
+        self.page_cache.set_test_alloc_budget(budget);
+    }
+
     /// Returns a reference to this address space's [`RegionAllocator`].
     #[cfg(any(ktest, not(is_kernel)))]
     #[inline]

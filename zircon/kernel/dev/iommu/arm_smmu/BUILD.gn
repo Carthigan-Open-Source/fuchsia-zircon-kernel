@@ -44,6 +44,7 @@ kernel_rust_mod("arm_smmu_rs") {
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",
   ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
 source_set("arm_smmu") {
