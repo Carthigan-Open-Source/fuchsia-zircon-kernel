@@ -9,8 +9,6 @@ use core::ffi::c_void;
 use zx_status::Status;
 use zx_types::zx_status_t;
 
-use crate::kernel::thread::Thread;
-
 /// # Safety
 ///
 /// The caller must ensure that:
@@ -241,15 +239,6 @@ mod ffi {
         ///
         /// At least 264 bytes of kernel stack space must be available below `%rsp`.
         pub(super) fn x86_ras_fill();
-
-        /// Overwrites the CPU's microarchitectural buffers (`verw`).
-        // SAFETY: `mds_buff_overwrite` (`arch/x86/asm.S`) only copies `%ds` to an 8-byte temporary
-        // slot allocated on the stack (`subq $8, %rsp` / `addq $8, %rsp`), executes the
-        // non-privileged `verw (%rsp)` instruction (which is valid in all processor modes and only
-        // modifies caller-saved `RFLAGS.ZF` while flushing microarchitectural buffers when
-        // `MD_CLEAR` is supported), and returns via `RET_AND_SPECULATION_POSTFENCE` while
-        // preserving `%rsp`, callee-saved registers, and all other memory.
-        pub(super) safe fn mds_buff_overwrite();
     }
 }
 
@@ -299,41 +288,6 @@ pub fn x86_ras_fill() {
     // SAFETY: `x86_ras_fill` (`ops.S`) uses 264 bytes of temporary kernel stack space and restores
     // `%rcx` and `%rsp` before returning.
     unsafe { ffi::x86_ras_fill() };
-}
-
-/// Overwrites the CPU's microarchitectural buffers, to mitigate MDS and TAA (`mds_buff_overwrite`).
-#[inline]
-pub fn mds_buff_overwrite() {
-    ffi::mds_buff_overwrite();
-}
-
-/// Returns the user `fs_base` of `thread` (`thread->arch().fs_base`).
-///
-/// # Safety
-///
-/// The caller must ensure that `thread` points to a live `Thread` whose `arch.fs_base` is
-/// initialized and is not concurrently mutated or exclusively borrowed (`&mut ArchThread`) during
-/// this call.
-#[inline]
-pub unsafe fn x86_thread_fs_base(thread: *const Thread) -> usize {
-    // SAFETY: The caller guarantees that `thread` points to a live `Thread` whose `arch.fs_base`
-    // is initialized and not concurrently mutated or exclusively borrowed.
-    unsafe { (*super::thread::thread_arch_const(thread)).fs_base }
-}
-
-/// Returns the buffer that holds the saved extended register state of `thread`
-/// (`thread->arch().extended_register_buffer`).
-///
-/// # Safety
-///
-/// `thread` must point to a live `Thread`.
-#[inline]
-pub unsafe fn x86_thread_extended_register_buffer(thread: *mut Thread) -> *mut u8 {
-    // SAFETY: The caller guarantees that `thread` points to a live `Thread`, so projecting to its
-    // embedded `arch_thread` stays in bounds. No reference is created.
-    unsafe {
-        (&raw mut (*super::thread::thread_arch(thread)).extended_register_buffer).cast::<u8>()
-    }
 }
 
 /// Safely reads a 64-bit Model Specific Register (MSR) with fault recovery.

@@ -11,14 +11,14 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("hypervisor") {
   public_deps = [ ":headers" ]
 
-  sources = [ "trap_map_ffi.cc" ]
+  sources = [
+    "trap_map_ffi.cc",
+    "vcpu_ffi.cc",
+  ]
 
-  # On x86, guests and VCPUs are implemented in Rust (arch/x86/hypervisor/).
+  # On x86, guests are implemented in Rust (arch/x86/hypervisor/guest.rs).
   if (current_cpu != "x64") {
-    sources += [
-      "guest_ffi.cc",
-      "vcpu_ffi.cc",
-    ]
+    sources += [ "guest_ffi.cc" ]
   }
   deps = [
     ":hypervisor-rs",

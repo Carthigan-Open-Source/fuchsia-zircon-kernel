@@ -8,16 +8,25 @@ import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("hypervisor") {
-  sources = [ "vmx.S" ]
+  sources = [
+    "vcpu.cc",
+    "vmx.S",
+  ]
   deps = [
     ":hypervisor-rs",
     "//zircon/kernel/arch/x86:headers",
+    "//zircon/kernel/hypervisor:headers",
+    "//zircon/kernel/lib/boot-options",
   ]
 }
 
 kernel_bindgen_crate("guest-bindings") {
   visibility = [ ":*" ]
-  headers = [ "//zircon/kernel/arch/x86/include/arch/hypervisor.h" ]
+  headers = [
+    "//zircon/kernel/arch/x86/include/arch/hypervisor.h",
+    "vcpu_priv.h",
+    "vmx_cpu_state_priv.h",
+  ]
   non_rust_deps = [
     "//zircon/kernel/arch/x86:headers",
     "//zircon/kernel/hypervisor:headers",
@@ -27,39 +36,71 @@ kernel_bindgen_crate("guest-bindings") {
   notice_year = 2026
 
   # Layout contract only: the Rust `Guest`, `GuestState`, `HostState`,
-  # `VmxPage` and `VmxState` assert their size, alignment and field offsets
-  # against the C++ types of the same name. The remaining field types of `Guest`
-  # are opaque C++ facades over Rust types, so only their sizes and alignments
-  # are taken from C++.
+  # `LocalApicState`, `VmxPage`, `VmxInfo`, `VmxRegion` and `VmxState` assert
+  # their size, alignment and field offsets against the C++ types of the same
+  # name. The remaining field types of `Guest` and `LocalApicState` are opaque
+  # C++ facades over Rust types, so only their sizes and alignments are taken
+  # from C++. The VMX CR4 fixed MSR numbers are shared with vcpu.cc. The C++
+  # `AutoVmcs` is an opaque facade over the Rust type, whose size and alignment
+  # are asserted against it.
   type_allowlist = [
+    "AutoVmcs",
     "Guest",
     "GuestState",
     "HostState",
+    "LocalApicState",
+    "Timer",
+    "VmcsField16",
+    "VmcsField32",
+    "VmcsField64",
+    "VmcsFieldXX",
+    "VmxInfo",
     "VmxPage",
+    "VmxRegion",
     "VmxState",
     "VpidAllocator",
     "hypervisor::Page",
     "hypervisor::GuestPhysicalAspace",
+    "hypervisor::InterruptTracker",
     "hypervisor::TrapMap",
   ]
   opaque_types = [
+    "AutoVmcs",
+    "Timer",
     "VpidAllocator",
     "hypervisor::Page",
     "hypervisor::GuestPhysicalAspace",
+    "hypervisor::InterruptTracker",
     "hypervisor::TrapMap",
   ]
 
   # bindgen still emits nested types of allowlisted opaque classes.
-  type_blocklist = [ "hypervisor::TrapMap_LockType" ]
+  type_blocklist = [
+    "Timer_Callback",
+    "Timer_Storage",
+    "hypervisor::InterruptTracker_LockType",
+    "hypervisor::TrapMap_LockType",
+  ]
   function_blocklist = [ ".*" ]
   var_allowlist = [
     "Guest_kMaxGuestVcpus",
+    "X86_MSR_IA32_VMX_CR4_FIXED[01]",
 
     # Offsets used by vmx.S, checked against the Rust `VmxState` in
     # vmx_state.rs.
     "GS_.*",
     "HS_.*",
     "VS_RESUME",
+
+    # Checked against the Rust copies in vmcs.rs while vcpu.cc still uses them.
+    "X86_MSR_IA32_VMX_(TRUE_)?(PINBASED|PROCBASED|EXIT|ENTRY)_CTLS2?",
+    "kEntryCtls.*",
+    "kExitCtls.*",
+    "kGuest(Xx|Tr)AccessRights.*",
+    "kInterruptibility.*",
+    "kLinkPointerInvalidate",
+    "kPinbasedCtls.*",
+    "kProcbasedCtls.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   expect_lints = [ "non_upper_case_globals" ]
@@ -74,9 +115,12 @@ kernel_rust_mod("hypervisor-rs") {
     "invalidate_ffi.rs",
     "mod.rs",
     "pv.rs",
+    "pv_ffi.rs",
     "vcpu.rs",
     "vmcs.rs",
+    "vmcs_ffi.rs",
     "vmexit.rs",
+    "vmexit_ffi.rs",
     "vmx_cpu_state.rs",
     "vmx_cpu_state_ffi.rs",
     "vmx_state.rs",
@@ -86,13 +130,11 @@ kernel_rust_mod("hypervisor-rs") {
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
-    "//src/lib/kprint",
     "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/hypervisor:hypervisor-rs",
-    "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/id_allocator:id-allocator-rs",
     "//zircon/kernel/lib/init:init_rust",

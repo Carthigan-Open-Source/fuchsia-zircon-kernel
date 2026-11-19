@@ -4,11 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::arch_rs::ops::num_spinlocks_held;
-use crate::arch_rs::{blocking_disallowed, ints_disabled};
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
-use core::pin::Pin;
 use fbl::{Canary, RefPtr, UniquePtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -53,10 +50,11 @@ pub struct VcpuDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"VCPU") }>,
 
-    /// Owned pointer to the underlying `Vcpu` object (not protected by lock).
+    /// Owned pointer to the underlying C++ `Vcpu` object (not protected by lock).
     ///
-    /// Declared before `guest_dispatcher` so that it is dropped first, as it refers to the guest.
-    vcpu: Pin<UniquePtr<Vcpu>>,
+    /// Declared before `guest_dispatcher` so that it is dropped first, as the `Vcpu` refers to the
+    /// guest until it is destroyed.
+    vcpu: UniquePtr<Vcpu>,
 
     /// The guest this VCPU belongs to. Keeps the guest alive for the VCPU's lifetime.
     guest_dispatcher: RefPtr<GuestDispatcher>,
@@ -78,7 +76,7 @@ impl VcpuDispatcherState {
     pub fn init(
         _dispatcher: *const VcpuDispatcher,
         guest_dispatcher: RefPtr<GuestDispatcher>,
-        vcpu: Pin<UniquePtr<Vcpu>>,
+        vcpu: UniquePtr<Vcpu>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_VCPU_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -116,34 +114,24 @@ impl VcpuDispatcher {
         guest_dispatcher: RefPtr<GuestDispatcher>,
         entry: zx_vaddr_t,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
-        // SAFETY: The guest outlives the VCPU, as the `VcpuDispatcherState` that owns the VCPU
-        // holds a reference to the guest dispatcher, which owns the guest, and drops the VCPU
-        // first. If creating the dispatcher fails, the VCPU is dropped before the reference. The
-        // assertion above ensures normal thread context with interrupts and blocking enabled and no
-        // spinlocks or active `ChainLockTransaction` held.
+        // SAFETY: `guest_dispatcher` owns the guest. The `Vcpu` is either owned by a
+        // `VcpuDispatcherState` that also holds `guest_dispatcher` and drops the `Vcpu` first, or
+        // destroyed by `cpp_vcpu_dispatcher_create` before it releases `guest_dispatcher`.
         let vcpu = unsafe { Vcpu::create(guest_dispatcher.guest(), entry) }?;
 
-        // SAFETY: The VCPU stays pinned, as ownership is only passed through C++ to
-        // `rust_vcpu_dispatcher_state_init`, which pins it again, or returned below.
-        let vcpu_raw = UniquePtr::into_raw(unsafe { Pin::into_inner_unchecked(vcpu) });
-        let guest_dispatcher_raw = RefPtr::into_raw(guest_dispatcher).cast_mut();
-        // SAFETY: `cpp_vcpu_dispatcher_create` takes ownership of the guest reference and the
-        // `Vcpu`, and initializes `out`, on `ZX_OK`, and leaves their ownership with the caller
-        // otherwise.
+        // SAFETY: `RefPtr::into_raw` and `UniquePtr::into_raw` transfer ownership of the guest
+        // reference and the `Vcpu` to `cpp_vcpu_dispatcher_create`, which adopts them into
+        // `fbl::RefPtr<GuestDispatcher>` and `ktl::unique_ptr<Vcpu>`, and initializes `out` on
+        // `ZX_OK`.
         let handle = unsafe {
             KernelHandle::create(|out| {
-                cpp_vcpu_dispatcher_create(guest_dispatcher_raw, vcpu_raw, out)
+                cpp_vcpu_dispatcher_create(
+                    RefPtr::into_raw(guest_dispatcher).cast_mut(),
+                    UniquePtr::into_raw(vcpu),
+                    out,
+                )
             })
-        }
-        .inspect_err(|_| {
-            // SAFETY: `cpp_vcpu_dispatcher_create` failed, so these are still the sole owners of
-            // the `Vcpu` and the guest reference released above. The `Vcpu` is dropped first.
-            unsafe {
-                drop(UniquePtr::from_raw(vcpu_raw));
-                drop(RefPtr::from_raw(guest_dispatcher_raw));
-            }
-        })?;
+        }?;
 
         Ok((handle, Self::default_rights()))
     }
@@ -151,42 +139,42 @@ impl VcpuDispatcher {
     /// Enters the guest, returning once the guest traps, faults, or is kicked.
     pub fn enter(&self, packet: &mut zx_port_packet_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::enter(&self.state().vcpu, packet)
+        self.state().vcpu.enter(packet)
     }
 
     /// Kicks the VCPU out of the guest.
     pub fn kick(&self) {
         self.state().canary.assert();
-        Vcpu::kick(&self.state().vcpu)
+        self.state().vcpu.kick()
     }
 
     /// Raises an interrupt on the VCPU.
     pub fn interrupt(&self, vector: u32) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::interrupt(&self.state().vcpu, vector)
+        self.state().vcpu.interrupt(vector)
     }
 
     /// Reads the VCPU's register state.
     pub fn read_state(&self) -> Result<zx_vcpu_state_t, Status> {
         self.state().canary.assert();
-        Vcpu::read_state(&self.state().vcpu)
+        self.state().vcpu.read_state()
     }
 
     /// Writes the VCPU's register state.
     pub fn write_state(&self, vcpu_state: &zx_vcpu_state_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::write_state(&self.state().vcpu, vcpu_state)
+        self.state().vcpu.write_state(vcpu_state)
     }
 
     /// Writes the VCPU's pending I/O state.
     pub fn write_io_state(&self, io_state: &zx_vcpu_io_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::write_io_state(&self.state().vcpu, io_state)
+        self.state().vcpu.write_io_state(io_state)
     }
 
     /// Returns information about the VCPU.
     pub fn get_info(&self) -> zx_info_vcpu_t {
         self.state().canary.assert();
-        Vcpu::get_info(&self.state().vcpu)
+        self.state().vcpu.get_info()
     }
 }

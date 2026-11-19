@@ -9,8 +9,42 @@
 
 #include <zircon/types.h>
 
+// INVVPID invalidation types.
+//
+// From Volume 3, Section 30.3: There are four INVVPID types currently defined:
+// * Individual-address invalidation: If the INVVPID type is 0, the logical
+//   processor invalidates mappings for the linear address and VPID specified in
+//   the INVVPID descriptor. In some cases, it may invalidate mappings for other
+//   linear addresses (or other VPIDs) as well.
+// * Single-context invalidation: If the INVVPID type is 1, the logical
+//   processor invalidates all mappings tagged with the VPID specified in the
+//   INVVPID descriptor. In some cases, it may invalidate mappings for other
+//   VPIDs as well.
+// * All-contexts invalidation: If the INVVPID type is 2, the logical processor
+//   invalidates all mappings tagged with all VPIDs except VPID 0000H. In some
+//   cases, it may invalidate translations with VPID 0000H as well.
+// * Single-context invalidation, retaining global translations: If the INVVPID
+//   type is 3, the logical processor invalidates all mappings tagged with the
+//   VPID specified in the INVVPID descriptor except global translations. In
+//   some cases, it may invalidate global translations (and mappings with other
+//   VPIDs) as well.
+//
+// Must match the Rust `InvVpid` in arch/x86/hypervisor/invalidate.rs, as it is passed across FFI.
+enum class InvVpid : uint64_t {
+  INDIVIDUAL_ADDRESS = 0,
+  SINGLE_CONTEXT = 1,
+  ALL_CONTEXTS = 2,
+  SINGLE_CONTEXT_RETAIN_GLOBALS = 3,
+};
+
 // Implemented in Rust in arch/x86/hypervisor/invalidate.rs; exported from invalidate_ffi.rs.
+//
+// `invalidation` must be one of the named enumerators, as any other value is undefined behavior
+// in Rust.
+//
+// TODO(https://fxbug.dev/576430432): Remove rust_invvpid once its C++ callers are ported to Rust.
 extern "C" {
+void rust_invvpid(InvVpid invalidation, uint16_t vpid, zx_vaddr_t address);
 uint64_t rust_ept_pointer_from_pml4(zx_paddr_t ept_pml4);
 }  // extern "C"
 
@@ -18,6 +52,10 @@ uint64_t rust_ept_pointer_from_pml4(zx_paddr_t ept_pml4);
 extern "C" {
 void rust_broadcast_invept(uint64_t eptp);
 }  // extern "C"
+
+inline void invvpid(InvVpid invalidation, uint16_t vpid, zx_vaddr_t address) {
+  rust_invvpid(invalidation, vpid, address);
+}
 
 // Returns an EPT pointer based on an EPT PML4 address.
 inline uint64_t ept_pointer_from_pml4(zx_paddr_t ept_pml4) {

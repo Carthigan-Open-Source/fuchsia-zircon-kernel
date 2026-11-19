@@ -6,9 +6,9 @@
 
 //! Guests of the x86 hypervisor.
 //!
-//! The layout of `Guest` is asserted at compile time against the C++ `Guest` class declared in
-//! `<arch/hypervisor.h>`, using the definitions bindgen generates from the C++ header (the
-//! `guest_bindings` crate).
+//! C++ `Vcpu` still accesses guests through the layout-compatible C++ `Guest` class declared in
+//! `<arch/hypervisor.h>`. The layout is asserted at compile time against the definitions bindgen
+//! generates from the C++ header (the `guest_bindings` crate).
 
 use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -31,7 +31,6 @@ use crate::arch_rs::x86::registers::{
 };
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::trap_map::TrapMap;
-use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedMutex;
 use crate::object::PortDispatcher;
 use crate::vm::vm_address_region::VmAddressRegion;
@@ -121,7 +120,9 @@ unsafe fn ignore_msr(mut msr_bitmaps: *mut u8, msr: u32) {
 
 /// Represents a guest within the hypervisor.
 ///
-/// The C++ `Guest` in `<arch/hypervisor.h>` is a layout-compatible view of this type.
+/// The C++ `Guest` in `<arch/hypervisor.h>` is a layout-compatible view of this type, through which
+/// C++ `Vcpu` accesses its guest. C++ must only mutate the guest through Rust exports that take
+/// shared references and rely on interior mutability, as Rust may hold a `&Guest` concurrently.
 ///
 /// Dropping a guest frees the VMX state (`free_vmx_state`) before dropping its fields. The fields
 /// are independent of each other, so their drop order does not matter.
@@ -259,34 +260,17 @@ impl Guest {
         self.traps.insert_trap(kind, addr, len, port, key)
     }
 
-    /// Returns the guest physical address space.
-    pub fn physical_aspace(&self) -> &GuestPhysicalAspace {
-        &self.gpa
-    }
-
     /// Returns the root `VmAddressRegion` of the guest physical address space.
     pub fn root_vmar(&self) -> RefPtr<VmAddressRegion> {
         self.gpa.root_vmar()
     }
 
-    /// Returns the traps of the guest.
-    pub fn traps(&self) -> &TrapMap {
-        &self.traps
-    }
-
-    /// Returns the physical address of the MSR bitmaps page.
-    pub fn msr_bitmaps_address(&self) -> PAddr {
-        self.msr_bitmaps_page.physical_address()
-    }
-
-    /// Allocates a VPID for a VCPU of the guest.
-    pub fn try_alloc_vpid(&self) -> Result<u16, Status> {
-        self.vpid_allocator.try_alloc()
-    }
-
-    /// Frees a VPID allocated by `try_alloc_vpid`.
-    pub fn free_vpid(&self, vpid: u16) -> Result<(), Status> {
-        self.vpid_allocator.free(vpid)
+    /// Returns a raw pointer to this `Guest`, for passing to `cpp_vcpu_create`.
+    ///
+    /// C++ never writes to the guest directly: it only reads its fields, or mutates its state
+    /// through Rust exports that take shared references and rely on interior mutability.
+    pub fn as_ffi(&self) -> *const Self {
+        core::ptr::from_ref(self)
     }
 }
 
@@ -393,8 +377,7 @@ mod tests {
             "Failed to set trap"
         );
 
-        // SAFETY: `guest` outlives `vcpu`, which is declared after it, and this test runs in
-        // normal thread context with interrupts and blocking enabled and no locks held.
+        // SAFETY: `vcpu` is declared after `guest`, so it is dropped first.
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),
@@ -460,8 +443,7 @@ mod tests {
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 
-        // SAFETY: `vcpu` is declared after `guest`, so it is dropped first, and this test runs in
-        // normal thread context with interrupts and blocking enabled and no locks held.
+        // SAFETY: `vcpu` is declared after `guest`, so it is dropped first.
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),

@@ -32,8 +32,10 @@ use crate::platform_rs::timer::{current_boot_time, current_mono_time, ticks_per_
 ///
 /// System time is time since boot time, and boot time is some fixed point in the
 /// past.
+///
+/// This mirrors the layout of the C++ `PvClockState` in `<arch/hypervisor.h>`, which embeds it in
+/// `Vcpu`.
 #[repr(C)]
-#[derive(Default)]
 pub struct PvClockState {
     is_stable: bool,
     version: u32,
@@ -49,13 +51,6 @@ static_assert!(offset_of!(PvClockState, system_time) == 8);
 static_assert!(offset_of!(PvClockState, guest_ptr) == 16);
 static_assert!(size_of::<PvClockState>() == 56);
 static_assert!(align_of::<PvClockState>() == 8);
-
-impl PvClockState {
-    /// Sets whether the clock is stable, which is reported to the guest.
-    pub fn set_is_stable(&mut self, is_stable: bool) {
-        self.is_stable = is_stable;
-    }
-}
 
 /// This structure contains mapping between TSC and host wall time at some point
 /// in time. KVM has a hypercall that asks the VMM to populate this structure and

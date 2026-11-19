@@ -18,7 +18,6 @@ use crate::kernel::bits::bits_shift;
 
 /// Holds the register state used to restore a host.
 #[repr(C)]
-#[derive(Default)]
 pub struct HostState {
     /// Host stack pointer.
     pub rsp: u64,
@@ -97,7 +96,6 @@ impl GuestState {
 
 /// Holds the register state saved and restored by `vmx_enter_asm`.
 #[repr(C)]
-#[derive(Default)]
 pub struct VmxState {
     pub resume: bool,
     pub host_state: HostState,

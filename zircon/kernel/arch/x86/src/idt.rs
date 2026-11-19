@@ -7,7 +7,6 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use super::descriptor::CODE_64_SELECTOR;
 use super::feature;
 use super::interrupts::{X86_INT_BREAKPOINT, X86InterruptVector};
 use super::x86::x86_lidt;
@@ -19,6 +18,9 @@ use crate::vm::vm_aspace::VmAspace;
 
 /// The size of the `clac` instruction.
 const CLAC_SIZE: usize = 3;
+
+/// Kernel 64-bit code segment selector (`CODE_64_SELECTOR` in `arch/x86/descriptor.h`).
+const CODE_64_SELECTOR: u16 = 0x10;
 
 /// Single 16-byte Interrupt Descriptor Table (IDT) gate descriptor on x86_64.
 #[repr(C)]
