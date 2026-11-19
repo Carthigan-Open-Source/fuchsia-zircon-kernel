@@ -69,9 +69,6 @@ library_headers("headers") {
   headers = []
 
   public_deps = [
-    # <vm/page.h> has #include <vm/phys/arena.h>.
-    "phys:headers",
-
     # <vm/vm_object.h> has #include <lib/fit/function.h>
     "//sdk/lib/fit:headers",
 

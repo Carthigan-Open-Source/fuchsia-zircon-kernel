@@ -149,9 +149,6 @@ template("kernel_switchset") {
         # <kernel/thread.h> has #include <vm/kstack.h>.
         "//zircon/kernel/vm:headers.config",
 
-        # <vm/page.h> has #include <vm/phys/arena.h>
-        "//zircon/kernel/vm/phys:headers.config",
-
         # <vm/vm_object.h> has #include <lib/user_copy/user_ptr.h>.
         "//zircon/kernel/lib/user_copy:headers.config",
 
@@ -161,9 +158,6 @@ template("kernel_switchset") {
         "//sdk/lib/devicetree:headers.config",
         "//zircon/system/ulib/uart:headers.config",
         "//zircon/system/ulib/hwreg:headers.config",
-
-        # <vm/phys/arena.h> has #include <lib/memalloc/range.h>
-        "//zircon/kernel/phys/lib/memalloc:range.headers.config",
 
         # <lib/ktrace.h> has #include <lib/zircon-internal/ktrace.h>.
         "//zircon/system/ulib/zircon-internal:headers.config",
