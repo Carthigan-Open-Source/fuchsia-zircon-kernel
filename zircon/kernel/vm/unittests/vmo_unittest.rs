@@ -323,6 +323,25 @@ mod vmo_rs {
         unsafe { pmm::free_page(vm_page) };
     }
 
+    /// Tests deferred deletion of a deep chain of physical VMO slices.
+    #[test]
+    fn vmo_physical_slice_deferred_delete_test() {
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+
+        let mut vmo = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            pa,
+            PAGE_SIZE_USIZE,
+        )));
+        for _ in 0..512 {
+            vmo = unwrap_ok!(vmo.create_child_slice(0, PAGE_SIZE, false));
+        }
+
+        // Dropping the leaf slice triggers deferred deletion of the entire ancestor chain.
+        drop(vmo);
+        // SAFETY: vm_page was allocated via alloc_page above and is no longer referenced by vmo.
+        unsafe { pmm::free_page(vm_page) };
+    }
+
     /// Creates a vm object that commits contiguous memory.
     #[test]
     fn vmo_create_contiguous_test() {

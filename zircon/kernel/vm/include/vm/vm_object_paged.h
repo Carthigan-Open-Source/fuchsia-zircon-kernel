@@ -39,7 +39,7 @@ extern "C" bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint
                                                   ffi::Uninitialized<VmCowRange>* out);
 
 // the main VM object type, based on a copy-on-write set of pages.
-class VmObjectPaged final : public VmObject, public VmDeferredDeleter<VmObjectPaged> {
+class VmObjectPaged final : public VmObject {
  public:
   // |VmObject::options_| bitmask is extended with:
   static constexpr uint32_t kResizable = (1u << 1);
@@ -409,8 +409,6 @@ class VmObjectPaged final : public VmObject, public VmDeferredDeleter<VmObjectPa
   PriorityChanger MakePriorityChanger(int64_t delta) {
     return PriorityChanger(delta, cow_pages_.get());
   }
-
-  void MaybeDeadTransition() {}
 
   // Constructs and returns a |DeferredOps| that can be passed into other methods on this VMO that
   // require one.

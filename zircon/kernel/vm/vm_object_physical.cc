@@ -99,11 +99,13 @@ VmObjectPhysical::~VmObjectPhysical() {
     Guard<CriticalMutex> guard{ChildListLock::Get()};
     fbl::RefPtr<VmObjectPhysical> parent_ptr = parent_locked();
     if (parent_ptr) {
+      // Clear state.parent while ChildListLock is still held and parent_ptr keeps the parent
+      // alive, so DoDeferredDelete below handles any final reference drop.
+      set_parent_locked(nullptr);
       parent_ptr->RemoveChild(this, guard.take());
       // Avoid recursing destructors when we delete our parent by using the deferred deletion
       // method.
-      VmDeferredDeleter<VmObjectPhysical>::DoDeferredDelete(ktl::move(parent_ptr));
-      set_parent_locked(nullptr);
+      VmDeferredDeleter::DoDeferredDelete(ktl::move(parent_ptr));
     }
   }
 

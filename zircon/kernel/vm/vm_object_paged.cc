@@ -167,7 +167,7 @@ void VmObjectPaged::RehomeChildrenOnDestroy() {
     // As we constructed a RefPtr to our parent, and we are in our own destructor, there is now
     // the potential for recursive destruction if we need to delete the parent due to holding the
     // last ref, hit this same path, etc.
-    VmDeferredDeleter<VmObjectPaged>::DoDeferredDelete(ktl::move(maybe_parent));
+    VmDeferredDeleter::DoDeferredDelete(ktl::move(maybe_parent));
   }
 }
 
