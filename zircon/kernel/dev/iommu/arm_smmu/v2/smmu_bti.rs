@@ -602,7 +602,20 @@ impl SmmuBti {
         ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
         ksync::lock!(let mut guard = self.lock_lock());
 
-        let smmu = guard.smmu().as_ref().expect("active BTI must have SMMU").clone();
+        // A BTI which has reached the end of its life has nothing left to release. While
+        // `BusTransactionInitiatorDispatcher` gates `zx_bti_release_quarantine` on
+        // `zero_handles`, keep this public driver method self-contained for direct callers.
+        let Some(smmu) = guard.smmu().clone() else {
+            return;
+        };
+        // Nor does one whose last handle has gone but which still has PMTs. For any direct
+        // call arriving after `on_dispatcher_zero_handles`, treat it as if it had never been
+        // made: an orphaned BTI's end of life is decided as its PMTs go, from the quarantine
+        // counts as they were when it was orphaned. Clearing them here could leave a BTI with
+        // no handles, no PMTs and nothing left to end its life.
+        if *pmt_guard.orphaned() {
+            return;
+        }
         let op_mode = smmu.op_mode();
         // The mode we will want to return to depends on the mode our SMMU is operating in.
         let target_mode = match op_mode {
@@ -613,9 +626,15 @@ impl SmmuBti {
             }
         };
 
+        // `on_end_of_life` shuts the BTI down before clearing `self.smmu`, so a direct call in
+        // that window can still see `Some(smmu)` with `BtiMode::Shutdown`.
+        let mode = *guard.mode();
+        if mode == BtiMode::Shutdown {
+            return;
+        }
+
         // No one should be calling `release_quarantine` on us unless we are in one of
         // the 3 operational states: Fault, Bypass, or Translation.
-        let mode = *guard.mode();
         debug_assert!(
             mode == BtiMode::Fault || mode == BtiMode::Bypass || mode == BtiMode::Translation
         );
@@ -636,6 +655,13 @@ impl SmmuBti {
             // recorded while we were in our fault state, under the same hold of our lock
             // as the change of mode.
             smmu.reenable_context_bank_irq_locked(self, &guard);
+        }
+
+        // The debug console can invalidate our stream match registers (`smmu isids`), which
+        // takes our streams away without changing our mode. Releasing the quarantine is how
+        // user mode says it is in control of its hardware again, so give them back.
+        for smrg in guard.smrg_list().iter() {
+            smrg.revalidate();
         }
     }
 
@@ -768,10 +794,17 @@ impl SmmuBti {
     }
 
     /// Returns the minimum contiguity guaranteed by this BTI.
+    ///
+    /// This and the other queries below can be called for a BTI which has reached the end of its
+    /// life: the dispatcher does not hold off `zx_object_get_info` while another thread closes
+    /// the last handle. Such a BTI guarantees nothing and maps nothing.
     pub fn minimum_contiguity(&self) -> u64 {
         let op_mode = {
             ksync::lock!(let guard = self.lock_lock());
-            guard.smmu().as_ref().expect("BTI must have SMMU").op_mode()
+            let Some(ref smmu) = *guard.smmu() else {
+                return PAGE_SIZE;
+            };
+            smmu.op_mode()
         };
         match op_mode {
             // If we are operating in passthru mode, then we are not actually doing any
@@ -800,7 +833,6 @@ impl SmmuBti {
     pub fn aspace_size(&self) -> u64 {
         ksync::lock!(let guard = self.lock_lock());
         let Some(ref smmu) = *guard.smmu() else {
-            debug_assert!(false);
             return 0;
         };
         match smmu.op_mode() {
@@ -811,9 +843,8 @@ impl SmmuBti {
 
             // If we are operating in fully-enforced mode, then the address space that
             // initiator HW sees depends on this BTI's context bank's configuration.
-            ArmSmmuMode::Enforced => {
-                guard.context_bank().as_ref().expect("Enforced BTI must have CB").aspace_size()
-            }
+            // The context bank goes before the SMMU reference does as a BTI is shut down.
+            ArmSmmuMode::Enforced => guard.context_bank().as_ref().map_or(0, |cb| cb.aspace_size()),
 
             // See above, it should be impossible to get here.
             ArmSmmuMode::Disabled => {
@@ -838,10 +869,14 @@ impl SmmuBti {
     /// Returns whether this BTI is currently in `BtiMode::Fault`.
     pub fn in_fault_state(&self) -> bool {
         ksync::lock!(let guard = self.lock_lock());
-        // It should not be possible to get here unless we are in an operational state.
+        // It should not be possible to get here unless we are in an operational state, or have
+        // reached the end of our life.
         let mode = *guard.mode();
         debug_assert!(
-            mode == BtiMode::Fault || mode == BtiMode::Bypass || mode == BtiMode::Translation
+            mode == BtiMode::Fault
+                || mode == BtiMode::Bypass
+                || mode == BtiMode::Translation
+                || mode == BtiMode::Shutdown
         );
         mode == BtiMode::Fault
     }
