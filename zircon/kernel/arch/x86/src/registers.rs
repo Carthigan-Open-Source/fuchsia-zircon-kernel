@@ -34,6 +34,7 @@ pub const X86_CR4_PGE: u64 = 0x00000080; /* page global enable */
 pub const X86_CR4_OSFXSR: u64 = 0x00000200; /* os supports fxsave */
 pub const X86_CR4_OSXMMEXPT: u64 = 0x00000400; /* os supports xmm exception */
 pub const X86_CR4_UMIP: u64 = 0x00000800; /* User-mode instruction prevention */
+pub const X86_CR4_LA57: u64 = 0x00001000; /* 57-bit linear addresses */
 pub const X86_CR4_VMXE: u64 = 0x00002000; /* enable vmx */
 pub const X86_CR4_FSGSBASE: u64 = 0x00010000; /* enable {rd,wr}{fs,gs}base */
 pub const X86_CR4_PCIDE: u64 = 0x00020000; /* Process-context ID enable  */

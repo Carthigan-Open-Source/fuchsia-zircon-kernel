@@ -14,8 +14,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use debug::dprintf;
 use guest_bindings as bindings;
-// The CR4 fixed MSRs are shared with C++ (vcpu.cc), so they come from `vmx_cpu_state_priv.h`.
-use guest_bindings::{X86_MSR_IA32_VMX_CR4_FIXED0, X86_MSR_IA32_VMX_CR4_FIXED1};
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
@@ -41,9 +39,13 @@ const X86_MSR_IA32_FEATURE_CONTROL: u32 = 0x003a;
 /// Basic info.
 const X86_MSR_IA32_VMX_BASIC: u32 = 0x0480;
 /// CR0 bits fixed to 1 in VMX (if 1).
-pub(super) const X86_MSR_IA32_VMX_CR0_FIXED0: u32 = 0x0486;
+pub const X86_MSR_IA32_VMX_CR0_FIXED0: u32 = 0x0486;
 /// CR0 bits fixed to 0 in VMX (if 0).
-pub(super) const X86_MSR_IA32_VMX_CR0_FIXED1: u32 = 0x0487;
+pub const X86_MSR_IA32_VMX_CR0_FIXED1: u32 = 0x0487;
+/// CR4 bits fixed to 1 in VMX (if 1).
+pub const X86_MSR_IA32_VMX_CR4_FIXED0: u32 = 0x0488;
+/// CR4 bits fixed to 0 in VMX (if 0).
+pub const X86_MSR_IA32_VMX_CR4_FIXED1: u32 = 0x0489;
 /// VPID and EPT Capabilities.
 const X86_MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x048c;
 
@@ -58,10 +60,6 @@ const X86_MSR_IA32_FEATURE_CONTROL_LOCK: u64 = 1 << 0;
 const X86_MSR_IA32_FEATURE_CONTROL_VMXON: u64 = 1 << 2;
 
 /// Stores VMX info from the IA32_VMX_BASIC MSR.
-///
-/// This mirrors the layout of the C++ `VmxInfo` in `vmx_cpu_state_priv.h`, which C++ constructs
-/// through `rust_vmx_info_init`.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmxInfo {
     pub revision_id: u32,
@@ -70,14 +68,6 @@ pub struct VmxInfo {
     pub io_exit_info: bool,
     pub vmx_controls: bool,
 }
-
-static_assert!(size_of::<VmxInfo>() == size_of::<bindings::VmxInfo>());
-static_assert!(align_of::<VmxInfo>() == align_of::<bindings::VmxInfo>());
-static_assert!(offset_of!(VmxInfo, revision_id) == offset_of!(bindings::VmxInfo, revision_id));
-static_assert!(offset_of!(VmxInfo, region_size) == offset_of!(bindings::VmxInfo, region_size));
-static_assert!(offset_of!(VmxInfo, write_back) == offset_of!(bindings::VmxInfo, write_back));
-static_assert!(offset_of!(VmxInfo, io_exit_info) == offset_of!(bindings::VmxInfo, io_exit_info));
-static_assert!(offset_of!(VmxInfo, vmx_controls) == offset_of!(bindings::VmxInfo, vmx_controls));
 
 impl VmxInfo {
     /// Reads the VMX info of the current CPU.
@@ -174,13 +164,9 @@ unsafe fn ept_vpid_cap_exists() -> bool {
 
 /// VMX region to be used with both VMXON and VMCS.
 #[repr(C)]
-struct VmxRegion {
-    revision_id: u32,
+pub struct VmxRegion {
+    pub revision_id: u32,
 }
-
-static_assert!(size_of::<VmxRegion>() == size_of::<bindings::VmxRegion>());
-static_assert!(align_of::<VmxRegion>() == align_of::<bindings::VmxRegion>());
-static_assert!(offset_of!(VmxRegion, revision_id) == offset_of!(bindings::VmxRegion, revision_id));
 
 /// A page of memory used by VMX, such as a VMXON region, an MSR bitmap or a VMCS.
 ///

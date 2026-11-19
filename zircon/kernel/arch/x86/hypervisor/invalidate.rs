@@ -30,9 +30,6 @@ use super::vmx_cpu_state::VMX_MEMORY_TYPE_WRITE_BACK;
 ///   VPID specified in the INVVPID descriptor except global translations. In
 ///   some cases, it may invalidate global translations (and mappings with other
 ///   VPIDs) as well.
-///
-/// Must match the C++ `InvVpid` in `<arch/x86/hypervisor/invalidate.h>`, as it is passed across
-/// FFI.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvVpid {

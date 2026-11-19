@@ -153,8 +153,9 @@ impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
     /// Pops the specified vector, if it is pending.
     #[inline]
     pub fn try_pop(&self, vector: u32) -> bool {
-        // TODO(https://fxbug.dev/572853263): Once x86 `vcpu.cc` is ported to Rust, combine the
-        // `X86_INT_NMI` check and priority `pop` under one spinlock acquisition in `Vcpu::Enter`.
+        // TODO(https://fxbug.dev/572853263): Combine the `X86_INT_NMI` check and priority `pop`
+        // under one spinlock acquisition in `local_apic_maybe_interrupt`
+        // (`arch/x86/hypervisor/vcpu.rs`).
         if (vector as usize) >= N {
             core::hint::cold_path();
             return false;

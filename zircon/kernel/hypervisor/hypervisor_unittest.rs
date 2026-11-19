@@ -80,6 +80,7 @@ pub fn create_mapping(
 #[unittest::suite(name = "hypervisor")]
 mod tests {
     use core::ffi::c_void;
+    use core::pin::Pin;
     use fbl::UniquePtr;
     use pin_init::stack_pin_init;
     use unittest::{assert_ok, expect_eq, expect_err, unwrap_ok};
@@ -147,12 +148,12 @@ mod tests {
         assert_ok!(vmo.write(ENTRY_ADDR as u64, guest_code), "Failed to write guest code to VMO");
 
         assert_ok!(
-            create_mapping(&guest.root_vmar(), vmo, 0, MMU_FLAGS),
+            create_mapping(&Guest::root_vmar(&guest), vmo, 0, MMU_FLAGS),
             "Failed to map guest code into GPA"
         );
 
         assert_ok!(
-            guest.set_trap(ZX_GUEST_TRAP_MEM, TRAP_ADDR, page::SIZE, None, TRAP_KEY),
+            Guest::set_trap(&guest, ZX_GUEST_TRAP_MEM, TRAP_ADDR, page::SIZE, None, TRAP_KEY),
             "Failed to set trap"
         );
 
@@ -174,7 +175,7 @@ mod tests {
         };
 
         let mut packet = zx_port_packet_t::default();
-        assert_ok!(vcpu.enter(&mut packet), "Failed to enter Vcpu");
+        assert_ok!(Vcpu::enter(&vcpu, &mut packet), "Failed to enter Vcpu");
         expect_eq!(zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM, packet.packet_type);
         expect_eq!(TRAP_KEY, packet.key);
         // `zx_packet_guest_mem_t::addr` is the first field of the packet's union.
@@ -182,7 +183,7 @@ mod tests {
         let guest_mem_addr = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         expect_eq!(TRAP_ADDR as u64, guest_mem_addr);
 
-        let vcpu_state = unwrap_ok!(vcpu.read_state(), "Failed to read Vcpu state");
+        let vcpu_state = unwrap_ok!(Vcpu::read_state(&vcpu), "Failed to read Vcpu state");
 
         #[cfg(target_arch = "aarch64")]
         {
@@ -245,7 +246,7 @@ mod tests {
         assert_ok!(vmo.write(ENTRY_ADDR as u64, guest_code), "Failed to write guest code to VMO");
 
         assert_ok!(
-            create_mapping(&guest.root_vmar(), vmo, 0, MMU_FLAGS),
+            create_mapping(&Guest::root_vmar(&guest), vmo, 0, MMU_FLAGS),
             "Failed to map guest code into GPA"
         );
 
@@ -277,13 +278,14 @@ mod tests {
         ///
         /// # Safety
         ///
-        /// The caller must ensure `arg` is non-null, properly aligned for `Vcpu`, and points to a
-        /// valid, initialized `Vcpu` that outlives the callback without exclusive aliases.
+        /// The caller must ensure `arg` is non-null, properly aligned for `Pin<UniquePtr<Vcpu>>`,
+        /// and points to a valid, initialized `Pin<UniquePtr<Vcpu>>` that outlives the callback
+        /// without exclusive aliases.
         unsafe extern "C" fn set_preempt_pending_and_kick(_: *mut Timer, _: i64, arg: *mut c_void) {
             preempt_set_pending();
             // SAFETY: The caller guarantees `arg` is non-null, aligned, and points to a valid
-            // `Vcpu` that outlives the callback without exclusive aliases.
-            unsafe { &*arg.cast::<Vcpu>() }.kick();
+            // `Pin<UniquePtr<Vcpu>>` that outlives the callback without exclusive aliases.
+            Vcpu::kick(unsafe { &*arg.cast::<Pin<UniquePtr<Vcpu>>>() });
         }
 
         stack_pin_init!(let timer1 = Timer::init(ZX_CLOCK_MONOTONIC));
@@ -299,19 +301,19 @@ mod tests {
             );
         }
         // SAFETY: `timer2` is stack-pinned and canceled before either `timer2` or `vcpu` goes out
-        // of scope, is not modified concurrently, and `UniquePtr::as_ptr(&vcpu)` returns a
-        // non-null, aligned pointer to an initialized `Vcpu` with no exclusive references created
-        // while the timer is active.
+        // of scope, is not modified concurrently, and `core::ptr::from_ref(&vcpu)` returns a
+        // non-null, aligned pointer to an initialized `Pin<UniquePtr<Vcpu>>` with no exclusive
+        // references created while the timer is active.
         unsafe {
             timer2.as_ref().set_deadline(
                 &Deadline::after_mono(DurationMono::from_millis(3), TimerSlack::none()),
                 set_preempt_pending_and_kick,
-                UniquePtr::as_ptr(&vcpu).cast_mut().cast(),
+                core::ptr::from_ref(&vcpu).cast_mut().cast(),
             );
         }
 
         let mut packet = zx_port_packet_t::default();
-        let enter_result = vcpu.enter(&mut packet);
+        let enter_result = Vcpu::enter(&vcpu, &mut packet);
         timer1.cancel();
         timer2.cancel();
         preempt_clear_timeslice_extension();
