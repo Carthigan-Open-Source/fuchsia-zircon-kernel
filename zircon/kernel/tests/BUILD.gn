@@ -89,7 +89,6 @@ if (toolchain_environment == "kernel") {
       "kstack_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
-      "loop_limiter_tests.cc",
       "mp_hotplug_tests.cc",
       "pow2_tests.cc",
       "range_check_tests.cc",

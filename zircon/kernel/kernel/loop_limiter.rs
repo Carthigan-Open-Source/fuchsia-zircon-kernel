@@ -91,7 +91,7 @@ impl<const ITERS_PER_GET_TICKS: u64> LoopLimiter<ITERS_PER_GET_TICKS> {
 
 /// Unit tests for [`LoopLimiter`].
 #[cfg(ktest)]
-#[unittest::suite(name = "loop_limiter_rust")]
+#[unittest::suite(name = "loop_limiter")]
 mod tests {
     use unittest::{expect_false, expect_true};
 
