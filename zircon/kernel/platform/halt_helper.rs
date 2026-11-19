@@ -19,7 +19,6 @@ use crate::kernel::types::BOOT_CPU_ID;
 use crate::vm::pmm::pmm_checker_check_all_free_pages;
 use kprint::kprintln;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 /// Gracefully halt and perform `action`.
 ///
@@ -135,20 +134,4 @@ pub fn platform_halt_secondary_cpus(deadline: InstantMono) -> Result<(), Status>
     }
 
     status
-}
-
-/// FFI trampoline for [`platform_graceful_halt_helper`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_graceful_halt_helper(
-    action: PlatformHaltAction,
-    reason: ZirconCrashReason,
-    panic_deadline: InstantMono,
-) -> ! {
-    platform_graceful_halt_helper(action, reason, panic_deadline)
-}
-
-/// FFI trampoline for [`platform_halt_secondary_cpus`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_halt_secondary_cpus(deadline: InstantMono) -> zx_status_t {
-    Status::result_into_raw(platform_halt_secondary_cpus(deadline))
 }
