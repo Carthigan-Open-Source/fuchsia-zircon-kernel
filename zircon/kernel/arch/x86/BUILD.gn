@@ -198,7 +198,7 @@ source_set("x86") {
     ":syscall",
     "retpoline",
     "user-copy",
-    "//zircon/kernel/dev/iommu/stub",
+    "//zircon/kernel/dev/iommu",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",

@@ -11,7 +11,6 @@ use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
 use super::escaped_name::EscapedName;
 use crate::object::{ProcessDispatcher, RootJobObserver, ThreadDispatcher};
 
-// LINT.IfChange(BtiPageLeakReason)
 /// Reason why a BTI quarantined or leaked pinned memory pages.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +27,6 @@ pub enum BtiPageLeakReason {
     /// The final handle to a PMT was closed without it having been unpinned.
     PmtQuarantined = 2,
 }
-// LINT.ThenChange(
-//   //zircon/kernel/dev/iommu/bti_ffi.cc:BtiPageLeakReason,
-//   //zircon/kernel/dev/iommu/include/dev/iommu/bti.h:BtiPageLeakReason,
-// )
 
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);
@@ -114,18 +109,4 @@ pub fn print_quarantine_warning(
             driver_warn!("{msg}");
         }
     }
-}
-
-/// FFI entry point for C++ `iommu::Bti::PrintQuarantineWarning`.
-// SAFETY: `rust_bti_print_quarantine_warning` is a unique global symbol matching the `extern "C"`
-// declaration in `//zircon/kernel/dev/iommu/bti_ffi.cc`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_bti_print_quarantine_warning(
-    bti_id: u64,
-    bti_name: &[u8; ZX_MAX_NAME_LEN],
-    reason: BtiPageLeakReason,
-    total_leaked_pages: u64,
-    total_leaked_vmos: usize,
-) {
-    print_quarantine_warning(bti_id, bti_name, reason, total_leaked_pages, total_leaked_vmos);
 }

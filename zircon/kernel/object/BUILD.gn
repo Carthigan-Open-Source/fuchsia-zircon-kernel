@@ -71,7 +71,7 @@ source_set("object") {
   deps = [
     ":object-rs",
     "//sdk/lib/fit",
-    "//zircon/kernel/dev/iommu/stub",
+    "//zircon/kernel/dev/iommu",
     "//zircon/kernel/hypervisor",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/counters",
