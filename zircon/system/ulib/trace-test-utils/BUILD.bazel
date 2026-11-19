@@ -47,10 +47,10 @@ fx_cc_source_library_zx(
         # <trace-test-utils/fixture.h> needs these
         "//sdk/lib/async-loop",
         "//sdk/lib/async-loop:async-loop-default",
+        "//third_party/re2",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/trace-engine",
         "//zircon/system/ulib/trace-reader",
-        "@re2",
     ],
 )
 
