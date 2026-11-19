@@ -37,9 +37,6 @@ enum class ResourceOwnership {
 // Whether a block or a sleep can be interrupted.
 enum class Interruptible : bool { No, Yes };
 
-// Whether to force base profile inheritance.
-enum class ForceInheritance : bool { No, Yes };
-
 extern "C" {
 void rust_wait_queue_base_destroy(WaitQueueBase* wait_queue);
 uint32_t rust_wait_queue_base_magic(const WaitQueueBase* wait_queue);
@@ -97,8 +94,6 @@ class WaitQueueCollection {
 
     bool InWaitQueue() const { return blocked_threads_tree_node_.InContainer(); }
 
-    void AssertNoOwnedWaitQueues() const {}
-
     WaitQueueBase* blocking_wait_queue() { return blocking_wait_queue_; }
     const WaitQueueBase* blocking_wait_queue() const { return blocking_wait_queue_; }
     Interruptible interruptible() const { return interruptible_; }
@@ -106,7 +101,6 @@ class WaitQueueCollection {
    private:
     // WaitQueues, WaitQueueCollections, and their List types, can
     // directly manipulate the contents of the per-thread state, for now.
-    friend class OwnedWaitQueue;
     friend class Scheduler;
     friend class WaitQueue;
     friend class WaitQueueBase;

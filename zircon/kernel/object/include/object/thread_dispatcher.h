@@ -23,7 +23,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/event.h>
 #include <kernel/ffi.h>
-#include <kernel/owned_wait_queue.h>
 #include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 #include <ktl/atomic.h>

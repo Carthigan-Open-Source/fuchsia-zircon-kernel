@@ -21,7 +21,6 @@
 #include <ktl/atomic.h>
 
 class Event;
-class OwnedWaitQueue;
 
 extern "C" {
 
@@ -30,9 +29,7 @@ extern "C" {
 // ChainLockTransaction active.
 zx_status_t rust_event_wait_worker(Event* event, const Deadline* deadline,
                                    Interruptible interruptible, uint32_t signal_mask);
-// |queue_to_own| may be null; otherwise its lock must not be held and it must not be downstream
-// of the event's waiters' PI chains.
-void rust_event_signal(Event* event, zx_status_t wait_result, OwnedWaitQueue* queue_to_own);
+void rust_event_signal(Event* event, zx_status_t wait_result);
 zx_status_t rust_event_unsignal(Event* event);
 // ~Event: asserts the magic and resets the fields; the embedded WaitQueue is destroyed by C++.
 void rust_event_destroy_fields(Event* event);
@@ -100,12 +97,8 @@ class Event {
   // All waiting threads are allowed to proceed until such time as Unsignal() is called.
   //
   // |wait_result| is the value to return for Wait(), if the wait was successful.
-  // |queue_to_own| is the OwnedWaitQueue that the first unblocked thread will take ownership of. If
-  // this is not-null, then we will perform an assign-owner operation on the queue. If there is no
-  // thread waiting, then no assign-owner operation will occur.
-  void Signal(zx_status_t wait_result = ZX_OK, OwnedWaitQueue* queue_to_own = nullptr)
-      TA_EXCL(chainlock_transaction_token) {
-    rust_event_signal(this, wait_result, queue_to_own);
+  void Signal(zx_status_t wait_result = ZX_OK) TA_EXCL(chainlock_transaction_token) {
+    rust_event_signal(this, wait_result);
   }
   zx_status_t Unsignal() { return rust_event_unsignal(this); }
   bool is_signaled() const { return result_.load(ktl::memory_order_relaxed) != kNotSignaled; }

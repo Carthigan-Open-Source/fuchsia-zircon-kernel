@@ -15,7 +15,6 @@
 #include <zircon/errors.h>
 
 #include <kernel/auto_preempt_disabler.h>
-#include <kernel/owned_wait_queue.h>
 #include <kernel/scheduler.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>

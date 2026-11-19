@@ -20,8 +20,6 @@ source_set("kernel") {
     "interrupt_ffi.cc",
     "koid_ffi.cc",
     "mp_ffi.cc",
-    "owned_wait_queue.cc",
-    "owned_wait_queue_ffi.cc",
     "restricted_ffi.cc",
     "scheduler.cc",
     "scheduler_ffi.cc",
@@ -224,7 +222,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
   type_allowlist = [
     "ResourceOwnership",
     "Interruptible",
-    "ForceInheritance",
     "WaitQueueCollection",
     "WaitQueueCollection::ThreadState",
     "WaitQueueCollection_ThreadState",
@@ -246,7 +243,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
   rustified_enum = [
     "ResourceOwnership",
     "Interruptible",
-    "ForceInheritance",
   ]
   type_blocklist = [
     "Deadline",
@@ -282,72 +278,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
     "pub type Thread = core::ffi::c_void;",
     "pub type Timer = core::ffi::c_void;",
   ]
-}
-
-kernel_bindgen_crate("owned-wait-queue-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/owned_wait_queue.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-  function_allowlist = [ "cpp_thread_unblock_list_.*" ]
-  type_allowlist = [
-    "WaitQueueBase",
-    "OwnedWaitQueue",
-    "SchedulerState::EffectiveProfile",
-    "SchedulerState_EffectiveProfile",
-    "Thread::UnblockList",
-    "Thread_UnblockList",
-  ]
-  var_allowlist = [ "OwnedWaitQueue_kOwnedMagic" ]
-  opaque_types = [
-    "WaitQueueBase",
-    "SchedulerState::EffectiveProfile",
-    "SchedulerState_EffectiveProfile",
-    "Thread::UnblockList",
-    "Thread_UnblockList",
-  ]
-  type_blocklist = [
-    "WaitQueueBase_.*",
-    "SchedulerState_BaseProfile",
-    "SchedulerState_WaitQueueInheritedSchedulerState",
-    "Thread",
-  ]
-  function_blocklist = [
-    "WaitQueueBase_.*",
-    "OwnedWaitQueue_.*",
-    "SchedulerState_EffectiveProfile_.*",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "pub type Thread = core::ffi::c_void;",
-    "pub type SchedulerState_BaseProfile = core::ffi::c_void;",
-    "pub type SchedulerState_WaitQueueInheritedSchedulerState = core::ffi::c_void;",
-  ]
-}
-
-kernel_bindgen_crate("owned-wait-queue-pool-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/owned_wait_queue_pool.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  # Layout contract only: the Rust `OwnedWaitQueuePool` asserts its size and
-  # alignment against the C++ `OwnedWaitQueuePool`.
-  type_allowlist = [ "OwnedWaitQueuePool" ]
-  opaque_types = [ "OwnedWaitQueuePool" ]
-  function_blocklist = [ ".*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("mp-unplug-event-bindings") {
@@ -480,8 +410,6 @@ kernel_rust_mod("kernel-rs") {
     ":idle-power-thread-bindings",
     ":mp-unplug-event-bindings",
     ":mutex-bindings",
-    ":owned-wait-queue-bindings",
-    ":owned-wait-queue-pool-bindings",
     ":percpu-bindings",
     ":thread-layout-bindings",
     ":wait-queue-bindings",

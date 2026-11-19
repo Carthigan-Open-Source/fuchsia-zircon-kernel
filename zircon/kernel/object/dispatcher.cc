@@ -239,7 +239,7 @@ zx_status_t Dispatcher::UserSignalSelfSolo(Dispatcher* dispatcher, uint32_t clea
   return ZX_OK;
 }
 
-void Dispatcher::NotifyObserversLocked(zx_signals_t signals, OwnedWaitQueue* queue_to_own) {
+void Dispatcher::NotifyObserversLocked(zx_signals_t signals, void* queue_to_own) {
   for (auto it = observers_.begin(); it != observers_.end(); /* nothing */) {
     // Ignore observers that don't need to be notified.
     if ((it->triggering_signals_ & signals) == 0) {

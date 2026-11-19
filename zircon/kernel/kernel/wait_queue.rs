@@ -142,16 +142,11 @@ impl From<bindings::Interruptible> for Interruptible {
 }
 
 /// Whether to force base profile inheritance.
-#[repr(u8)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ForceInheritance {
     No,
     Yes,
 }
-static_assert!(ForceInheritance::No as u8 == bindings::ForceInheritance::No as u8);
-static_assert!(ForceInheritance::Yes as u8 == bindings::ForceInheritance::Yes as u8);
-static_assert!(size_of::<ForceInheritance>() == size_of::<bindings::ForceInheritance>());
-static_assert!(align_of::<ForceInheritance>() == align_of::<bindings::ForceInheritance>());
 
 /// Primary key used to sort threads in a [`WaitQueueCollection`].
 pub type PrimaryKey = InstantMono;
@@ -1240,13 +1235,15 @@ impl WaitQueueBase {
     /// The caller must ensure that:
     /// - `wq` points to a live `WaitQueueBase` and `t` points to a live, non-idle `Thread`
     ///   actively blocked in `wq`, with both `wq`'s lock and `t`'s lock held by the active
-    ///   transaction; no `&mut WaitQueueBase`, `&mut OwnedWaitQueue`, `&mut Thread`, guard, or
-    ///   proof for `wq`, `t`, or any node in `t`'s downstream PI chain is live, and no
-    ///   `&WaitQueueBase`, `&OwnedWaitQueue`, or `&Thread` for `wq` or `t` is live unless the
-    ///   caller otherwise keeps that object alive across this call.
-    /// - The active transaction is finalized, interrupts are disabled, and all `ChainLock`s
-    ///   downstream of `t` in its PI graph (in addition to `wq`'s lock and `t`'s lock) are held by
-    ///   the active transaction; this call takes over releasing them.
+    ///   transaction; no `&mut WaitQueueBase`, `&mut OwnedWaitQueue`, `&mut Thread`, guard,
+    ///   proof, or borrow of `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or
+    ///   `WaitQueueInheritedSchedulerState` for `wq`, `t`, or any node in `t`'s downstream PI
+    ///   chain is live, and no `&WaitQueueBase`, `&OwnedWaitQueue`, or `&Thread` for `wq` or `t`
+    ///   is live unless the caller otherwise keeps that object alive across this call.
+    /// - The active transaction is finalized, interrupts are disabled, no scheduler `queue_lock_`
+    ///   is held on the current CPU, and all `ChainLock`s downstream of `t` in its acyclic PI
+    ///   graph (in addition to `wq`'s lock and `t`'s lock) are held by the active transaction;
+    ///   this call takes over releasing them.
     /// - Neither `wq` nor `t` is dereferenced after this call unless the caller otherwise keeps
     ///   that object alive.
     /// - If `wq`'s magic is `OWNED_MAGIC`, `wq` is the `base` subobject of a live
@@ -1306,8 +1303,10 @@ impl WaitQueueBase {
                 let old_target_ep =
                     owq_proof.has_deadline_pressure().then(|| owq_proof.get_effective_profile());
                 // SAFETY: `t_proof.owner()` was just dequeued from `owq`, and the caller
-                // guarantees all downstream locks in the PI graph are held by the finalized
-                // transaction.
+                // guarantees that the acyclic downstream PI chain is locked by the finalized
+                // transaction without conflicting proofs, guards, or scheduler/storage borrows,
+                // and that interrupts and preemption (`preempt_disabled_token`) are disabled with
+                // no scheduler `queue_lock_` held on the current CPU.
                 unsafe {
                     OwnedWaitQueue::begin_propagate_thread_owq(
                         &mut t_proof,
@@ -1968,7 +1967,7 @@ impl WaitQueueLockOps {
     #[inline]
     pub unsafe fn lock_for_wake_all_in_place(
         queue: &mut ChainLockProof<'_, WaitQueue>,
-        unblock_list: Pin<&mut ThreadUnblockList>,
+        mut unblock_list: Pin<&mut ThreadUnblockList>,
         clt_token: &ChainLockTransactionToken,
     ) -> bool {
         assert_transaction_active(clt_token);
@@ -1985,11 +1984,11 @@ impl WaitQueueLockOps {
         //
         // TODO(https://fxbug.dev/473385363): The in-place operations prevent us from collapsing the
         // storage requirements of an UnblockList and WaitQueueCollection.
-        let mut list = unblock_list.as_list();
         for t in queue.collection().iter() {
             debug_assert!(t.lock().is_held(clt_token));
-            // SAFETY: `t` is blocked in `queue` (so live) and in no unblock list.
-            unsafe { list.as_mut().push_back_raw(NonNull::from(t)) };
+            // SAFETY: `t` is blocked in `queue` (so live and stays alive while its lock is held)
+            // and in no unblock list.
+            unsafe { unblock_list.as_mut().push_back(t) };
         }
 
         true
@@ -2025,7 +2024,7 @@ impl WaitQueueLockOps {
             // collapsing the storage requirements of an UnblockList and WaitQueueCollection.
             //
             // SAFETY: `t` is live (its lock is held) and in no unblock list.
-            unsafe { unblock_list.as_list().push_back_raw(NonNull::from(t)) };
+            unsafe { unblock_list.push_back(t) };
 
             return true;
         }
@@ -2184,8 +2183,9 @@ impl BrwLockOps {
 /// `list` must point to a valid, empty, properly constructed `Thread::UnblockList` that stays
 /// pinned and is not otherwise accessed for `'a`.
 unsafe fn unblock_list_out_param<'a>(list: *mut c_void) -> Pin<&'a mut ThreadUnblockList> {
-    // SAFETY: `ThreadUnblockList` is `repr(C)` over the opaque `Thread::UnblockList` storage, and
-    // the caller guarantees validity, emptiness, exclusivity and pinning.
+    // SAFETY: `ThreadUnblockList` is `repr(C)` over `UnblockList`, which shares C++
+    // `Thread::UnblockList`'s single-word sentinel-encoded head layout, and the caller guarantees
+    // validity, emptiness, exclusivity, and pinning.
     let list = unsafe { Pin::new_unchecked(&mut *list.cast::<ThreadUnblockList>()) };
     debug_assert!(list.is_empty());
     list
@@ -4508,7 +4508,7 @@ mod tests {
                     unsafe { t.lock().as_chain_lock() }.release(token);
                 }
             }
-            list.as_mut().as_list().clear();
+            list.as_mut().clear();
             guard.release();
             ChainLockTransaction::finalize(token);
             DONE
@@ -4651,7 +4651,7 @@ mod tests {
                 // transaction and no `ChainLockProof` for `first` is live.
                 unsafe { first_ref.lock().as_chain_lock() }.release(token);
             }
-            list.as_mut().as_list().clear();
+            list.as_mut().clear();
             guard.release();
             ChainLockTransaction::finalize(token);
             DONE

@@ -13,12 +13,11 @@
 
 #include <fbl/intrusive_double_list.h>
 
-class OwnedWaitQueue;
 class SignalObserver;
 
 extern "C" {
 void rust_signal_observer_on_match(SignalObserver* observer, zx_signals_t signals,
-                                   OwnedWaitQueue* queue_to_own);
+                                   void* queue_to_own);
 void rust_signal_observer_on_cancel(SignalObserver* observer, zx_signals_t signals);
 bool rust_signal_observer_matches_key(const SignalObserver* observer, const void* port,
                                       uint64_t key);
@@ -35,7 +34,8 @@ class SignalObserver : public fbl::DoublyLinkedListable<SignalObserver*> {
 
   const void* handle() const { return handle_; }
 
-  void OnMatch(zx_signals_t signals, OwnedWaitQueue* queue_to_own = nullptr) {
+  // |queue_to_own| is an opaque pointer to a Rust OwnedWaitQueue, or nullptr.
+  void OnMatch(zx_signals_t signals, void* queue_to_own = nullptr) {
     rust_signal_observer_on_match(this, signals, queue_to_own);
   }
 

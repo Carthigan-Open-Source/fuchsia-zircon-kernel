@@ -12,7 +12,7 @@ use super::scheduler_state::{
     HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
 };
 use super::stats::CpuStats;
-use super::thread::{MigrateStage, Thread, ThreadName, ThreadPtr};
+use super::thread::{MigrateStage, Thread, ThreadName, ThreadPtr, UnblockList};
 use super::types::{
     AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
     cpu_num_to_mask, remove_cpu_from_mask,
@@ -31,6 +31,7 @@ use crate::vm::vm_aspace::VmAspace;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use fbl::{
     Cursor, DefaultObjectTag, TrackingSize, WavlTree, WavlTreeAugmentedInvariantObserver,
     WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
@@ -1208,10 +1209,6 @@ pub enum SchedDiscipline {
     Fair = 0,
     Deadline = 1,
 }
-
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForceInheritance(pub bool);
 
 mod base_profile {
     use super::{SchedDeadlineParams, SchedDiscipline, SchedWeight, SchedulerState};
@@ -2559,9 +2556,6 @@ pub struct SchedulerPowerStateSnapshot {
 #[repr(C, align(8))]
 pub struct SaveStateList(zr::Opaque<[*mut Thread; 1]>);
 
-#[repr(C, align(8))]
-pub struct UnblockList(zr::Opaque<[*mut Thread; 1]>);
-
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     fn cpp_wait_queue_get_lock(wq: *const WaitQueueBase) -> *const ChainLock;
@@ -2576,17 +2570,10 @@ unsafe extern "C" {
 
     fn cpp_thread_set_ready(thread: *mut Thread);
     fn cpp_arch_num_spinlocks_held() -> u32;
-    fn cpp_unblock_list_pop_back(list: *mut UnblockList) -> *mut Thread;
 
     fn cpp_thread_get_queue_node(thread: *mut Thread) -> *mut WavlTreeNode<Thread, bool>;
     fn cpp_thread_get_scheduler_state(thread: *mut Thread) -> *mut SchedulerState;
     fn cpp_thread_get_queue_state(thread: *mut Thread) -> *mut SchedulerQueueState;
-    fn cpp_owq_get_inherited_state(
-        owq: *mut OwnedWaitQueue,
-    ) -> *mut WaitQueueInheritedSchedulerState;
-    fn cpp_owq_get_inherited_state_const(
-        owq: *const OwnedWaitQueue,
-    ) -> *const WaitQueueInheritedSchedulerState;
     fn cpp_scheduler_get_normalized_utilization(sched: *const Scheduler) -> SchedUtilization;
 
     fn cpp_scheduler_get(cpu: CpuNum) -> *mut Scheduler;
@@ -8760,23 +8747,25 @@ impl Drop for QueueLockIrqSaveGuard {
 // 3) The effective profile of the upstream node which gave rise to the change
 //    in target profile pressure.
 //
-// `owq_get_effective_profile` and `PiNodeState::effective_profile` provide a uniform
-// way to compute an OWQ's effective profile, based on its IPVs, or to retrieve
-// a thread's existing effective profile.
-/// Computes an `OwnedWaitQueue`'s effective profile from its inherited
-/// scheduler state.
+// `PiNodeState::effective_profile` provides a uniform way to compute an OWQ's
+// effective profile from its IPVs or retrieve a thread's existing effective
+// profile.
+
+/// Returns a pointer to `owq`'s inherited scheduler state storage.
+///
+/// # Panics
+/// Panics if `owq`'s `inherited_scheduler_state_storage` is `None`.
 ///
 /// # Safety
-/// `owq` must point to a valid `OwnedWaitQueue` whose lock is held by the
-/// caller (`TA_REQ(owq->get_lock())`) with non-null
-/// `inherited_scheduler_state_storage()`.
-unsafe fn owq_get_effective_profile(owq: *const OwnedWaitQueue) -> EffectiveProfile {
-    // SAFETY: `owq` is valid and its lock is held by the caller.
-    let iss_ptr = unsafe { cpp_owq_get_inherited_state_const(owq) };
-    debug_assert!(!iss_ptr.is_null());
-    // SAFETY: `iss_ptr` is non-null and synchronized by `owq`'s lock.
-    let iss = unsafe { &*iss_ptr };
-    iss.get_effective_profile()
+/// `owq`'s lock must be held by the active `ChainLockTransaction` with no conflicting
+/// `ChainLockProof` or live borrow of its `inherited_scheduler_state_storage` `KCell`.
+#[inline]
+unsafe fn owq_inherited_state(owq: &OwnedWaitQueue) -> NonNull<WaitQueueInheritedSchedulerState> {
+    // SAFETY: `owq`'s lock is held by the caller with no conflicting proof or borrow, and the
+    // proof is dropped immediately after reading the pointer.
+    unsafe { ChainLockProof::assume_held_unchecked(owq) }
+        .inherited_scheduler_state_storage()
+        .expect("OwnedWaitQueue has inherited scheduler state storage")
 }
 
 // Handle all of the common tasks associated with each of the possible PI
@@ -9122,35 +9111,35 @@ where
     debug_assert!(finish_time.raw_value() >= 0, "finish_time {}", finish_time.raw_value());
 }
 
-/// Common priority inheritance handler for a target `OwnedWaitQueue`.
-///
-/// # Safety
-/// - `owq` must point to a valid, initialized `OwnedWaitQueue` whose lock is
-///   held exclusively by an active `ChainLockTransaction` (`TA_REQ(owq->get_lock())`)
-///   and whose `inherited_scheduler_state_storage()` is non-null.
 #[inline]
 fn current_sched_time() -> SchedTime {
     SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0)
 }
 
+/// Common priority inheritance handler for a target `OwnedWaitQueue`.
+///
+/// # Panics
+/// Panics if `owq`'s `inherited_scheduler_state_storage` is `None`.
+///
+/// # Safety
+/// - `owq`'s lock must be held exclusively by an active `ChainLockTransaction` with no conflicting
+///   `ChainLockProof` or live borrow of its `inherited_scheduler_state_storage` `KCell` or of the
+///   `WaitQueueInheritedSchedulerState` storage it points to.
 unsafe fn pi_common_owq<F>(
-    owq: *mut OwnedWaitQueue,
+    owq: &OwnedWaitQueue,
     update_dynamic_params: F,
     old_target_ep: Option<&EffectiveProfile>,
 ) where
     F: FnOnce(&mut WaitQueueInheritedSchedulerState, &EffectiveProfile, &EffectiveProfile),
 {
     let _trace = local_ktrace_begin_scope!(COMMON, "Pi::Common(OwnedWaitQueue)");
-    let old_ep = match old_target_ep {
-        Some(ep) => *ep,
-        // SAFETY: `owq` is valid and locked by the caller.
-        None => unsafe { owq_get_effective_profile(owq) },
-    };
-    // SAFETY: `owq` is valid and locked by the caller.
-    let new_ep = unsafe { owq_get_effective_profile(owq) };
-    // SAFETY: `owq` is valid, locked exclusively by the caller, and has non-null
-    // inherited scheduler state storage.
-    let iss = unsafe { &mut *cpp_owq_get_inherited_state(owq) };
+    // SAFETY: `owq` is locked exclusively by the caller with no conflicting proof or borrow of its
+    // `inherited_scheduler_state_storage` `KCell` or of the `WaitQueueInheritedSchedulerState` it
+    // points to (`OwnedWaitQueue`'s field invariant guarantees the storage is valid and initialized
+    // while locked).
+    let iss = unsafe { owq_inherited_state(owq).as_mut() };
+    let new_ep = iss.get_effective_profile();
+    let old_ep = old_target_ep.copied().unwrap_or(new_ep);
 
     update_dynamic_params(iss, &old_ep, &new_ep);
 
@@ -9653,11 +9642,11 @@ fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
 /// parameters.
 ///
 /// # Safety
-/// - `_upstream` and `target` must point to distinct, valid, initialized `Thread`s
-///   whose locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, _upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(
+/// - `_upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
+///   (and the lock of any wait queue `target` is blocked in) are held by an active
+///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+unsafe fn pi_upstream_thread_base_profile_changed_thread(
     _upstream: *const Thread,
     target: *mut Thread,
 ) {
@@ -9672,7 +9661,8 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
     // 3) Handle any updates to the target's dynamic scheduling parameters (e.g.,
     //    start time, finish time, time slice remaining).
     debug_assert!(!core::ptr::eq(_upstream, target));
-    // SAFETY: `_upstream` and `target` are distinct, valid, and locked by the caller.
+    // SAFETY: `_upstream` and `target` are distinct, valid, and locked by the caller with no
+    // conflicting `SchedulerState` borrows.
     unsafe {
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
@@ -9680,6 +9670,10 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
         (*cpp_thread_get_scheduler_state(_upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `target` is valid and locked (along with any blocking wait queue), interrupts are
+    // disabled, no `queue_lock_` is held, and no conflicting `SchedulerState` borrow is live.
+    unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             update_base_profile_changed_dynamic_params(
                 target_state,
@@ -9696,21 +9690,29 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
 /// target's new effective profile, position in container, and dynamic
 /// scheduling parameters.
 ///
+/// # Panics
+/// Panics if `target`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `_upstream` and `target` must point to valid, initialized objects whose
-///   locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, _upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_owq(
+/// - `_upstream` must point to a valid, initialized `Thread`, and both `_upstream` and `target`
+///   must have their locks held by an active `ChainLockTransaction` with preemption disabled.
+/// - No conflicting `ChainLockProof` or live borrow of `_upstream`'s `SchedulerState` or `target`'s
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_upstream_thread_base_profile_changed_owq(
     _upstream: *const Thread,
-    target: *mut OwnedWaitQueue,
+    target: &OwnedWaitQueue,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: base profile changed");
-    // SAFETY: `_upstream` and `target` are valid and locked by the caller.
+    // SAFETY: `_upstream` is valid and locked by the caller with no conflicting `SchedulerState`
+    // borrow.
     unsafe {
         (*cpp_thread_get_scheduler_state(_upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `target` is locked by the caller with no conflicting proof or storage borrow.
+    unsafe {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
@@ -9729,18 +9731,15 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_upstream_thread_base_profile_c
 /// Joins an upstream thread to a target thread in the PI graph.
 ///
 /// # Safety
-/// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s
-///   whose locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_thread(
-    upstream: *const Thread,
-    target: *mut Thread,
-    _force_inheritance: super::wait_queue::ForceInheritance,
-) {
+/// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
+///   (and the lock of any wait queue `target` is blocked in) are held by an active
+///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+unsafe fn pi_join_thread_thread(upstream: *const Thread, target: *mut Thread) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller.
+    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
+    // conflicting `SchedulerState` borrows.
     unsafe {
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
@@ -9748,6 +9747,12 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_thread(
         (*cpp_thread_get_scheduler_state(upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `target` and `upstream` are distinct, valid, and locked (along with any blocking
+    // wait queue of `target`), interrupts are disabled, no `queue_lock_` is held, and no
+    // conflicting `SchedulerState` borrow is live (`upstream_state` and `target_state` belong to
+    // distinct threads).
+    unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_state = &*cpp_thread_get_scheduler_state(upstream.cast_mut());
             join_node_to_pi_graph_impl(
@@ -9763,22 +9768,28 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_thread(
 
 /// Joins an upstream thread to a target OwnedWaitQueue in the PI graph.
 ///
+/// # Panics
+/// Panics if `target`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to valid, initialized objects whose
-///   locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_owq(
-    upstream: *const Thread,
-    target: *mut OwnedWaitQueue,
-    _force_inheritance: super::wait_queue::ForceInheritance,
-) {
+/// - `upstream` must point to a valid, initialized `Thread`, and both `upstream` and `target` must
+///   have their locks held by an active `ChainLockTransaction` with preemption disabled.
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s `SchedulerState` or `target`'s
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
-    // SAFETY: `upstream` and `target` are valid and locked by the caller.
+    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
+    // borrow.
     unsafe {
         (*cpp_thread_get_scheduler_state(upstream.cast_mut()))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `upstream` and `target` are locked with no conflicting proof or borrow;
+    // `SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct subobjects on `Thread`,
+    // so `upstream_state` never aliases `target_iss`.
+    unsafe {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
@@ -9798,24 +9809,32 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_thread_owq(
 
 /// Joins an upstream OwnedWaitQueue to a target thread in the PI graph.
 ///
+/// # Panics
+/// Panics if `upstream`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to valid, initialized objects whose
-///   locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_thread(
-    upstream: *const OwnedWaitQueue,
-    target: *mut Thread,
-    _force_inheritance: super::wait_queue::ForceInheritance,
-) {
+/// - `target` must point to a valid, initialized `Thread`, and `upstream`, `target`, and any wait
+///   queue `target` is blocked in must have their locks held by an active `ChainLockTransaction`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_join_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
-    // SAFETY: `upstream` and `target` are valid and locked by the caller.
+    // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
+    // borrow.
     unsafe {
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
+    }
+    // SAFETY: `upstream` and `target` are valid and locked (along with any blocking wait queue of
+    // `target`), interrupts are disabled, no `queue_lock_` is held, and no conflicting proof or
+    // borrow is live (`SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct
+    // subobjects on `Thread`, so `upstream_iss` never aliases `target_state`).
+    unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_iss = &*cpp_owq_get_inherited_state_const(upstream);
+            let upstream_iss = owq_inherited_state(upstream).as_ref();
             join_node_to_pi_graph_impl(
                 upstream_iss,
                 target_state,
@@ -9829,24 +9848,26 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_thread(
 
 /// Joins an upstream OwnedWaitQueue to a target OwnedWaitQueue in the PI graph.
 ///
+/// # Panics
+/// Panics if `upstream`'s or `target`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to distinct, valid, initialized
-///   `OwnedWaitQueue`s whose locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_owq(
-    upstream: *const OwnedWaitQueue,
-    target: *mut OwnedWaitQueue,
-    _force_inheritance: super::wait_queue::ForceInheritance,
-) {
+/// - `upstream` and `target` must refer to distinct `OwnedWaitQueue`s whose locks are both held by
+///   an active `ChainLockTransaction` with preemption disabled.
+/// - No conflicting `ChainLockProof` or live borrow of either queue's
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_join_owq_owq(upstream: &OwnedWaitQueue, target: &OwnedWaitQueue) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller.
+    // SAFETY: `upstream` and `target` are distinct locked `OwnedWaitQueue`s with no conflicting
+    // proof or borrow; distinct locked queues never share `WaitQueueInheritedSchedulerState`
+    // storage, so `upstream_iss` does not alias `target_iss`.
     unsafe {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
-                let upstream_iss = &*cpp_owq_get_inherited_state_const(upstream);
+                let upstream_iss = owq_inherited_state(upstream).as_ref();
                 join_node_to_pi_graph_impl(
                     upstream_iss,
                     target_iss,
@@ -9863,17 +9884,15 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_join_owq_owq(
 /// Splits an upstream thread from a target thread in the PI graph.
 ///
 /// # Safety
-/// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s
-///   whose locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_thread(
-    upstream: *mut Thread,
-    target: *mut Thread,
-) {
+/// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
+///   (and the lock of any wait queue `target` is blocked in) are held by an active
+///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+unsafe fn pi_split_thread_thread(upstream: *mut Thread, target: *mut Thread) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller.
+    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
+    // conflicting `SchedulerState` borrows.
     unsafe {
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
@@ -9881,6 +9900,12 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_thread(
         (*cpp_thread_get_scheduler_state(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `target` and `upstream` are distinct, valid, and locked (along with any blocking
+    // wait queue of `target`), interrupts are disabled, no `queue_lock_` is held, and no
+    // conflicting `SchedulerState` borrow is live (`upstream_state` and `target_state` belong to
+    // distinct threads).
+    unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
             let upstream_state = &mut *cpp_thread_get_scheduler_state(upstream);
             split_node_from_pi_graph_impl(
@@ -9896,24 +9921,32 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_thread(
 
 /// Splits an upstream thread from a target OwnedWaitQueue in the PI graph.
 ///
+/// # Panics
+/// Panics if `target`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to valid, initialized objects whose
-///   locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-/// - `old_target_ep` may be null or point to a valid `EffectiveProfile`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_owq(
+/// - `upstream` must point to a valid, initialized `Thread`, and both `upstream` and `target` must
+///   have their locks held by an active `ChainLockTransaction` with preemption disabled.
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s `SchedulerState` or `target`'s
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_split_thread_owq(
     upstream: *mut Thread,
-    target: *mut OwnedWaitQueue,
-    old_target_ep: *const EffectiveProfile,
+    target: &OwnedWaitQueue,
+    old_target_ep: Option<&EffectiveProfile>,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
-    // SAFETY: `upstream` and `target` are valid and locked by the caller, and
-    // `old_target_ep` is either null or points to a valid `EffectiveProfile`.
+    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
+    // borrow.
     unsafe {
         (*cpp_thread_get_scheduler_state(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+    // SAFETY: `upstream` and `target` are locked with no conflicting proof or borrow;
+    // `SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct subobjects on `Thread`,
+    // so `upstream_state` never aliases `target_iss`.
+    unsafe {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
@@ -9926,30 +9959,39 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_thread_owq(
                     PiTargetContext::current_detached,
                 );
             },
-            old_target_ep.as_ref(),
+            old_target_ep,
         );
     }
 }
 
 /// Splits an upstream OwnedWaitQueue from a target thread in the PI graph.
 ///
+/// # Panics
+/// Panics if `upstream`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to valid, initialized objects whose
-///   locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_thread(
-    upstream: *mut OwnedWaitQueue,
-    target: *mut Thread,
-) {
+/// - `target` must point to a valid, initialized `Thread`, and `upstream`, `target`, and any wait
+///   queue `target` is blocked in must have their locks held by an active `ChainLockTransaction`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_split_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
-    // SAFETY: `upstream` and `target` are valid and locked by the caller.
+    // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
+    // borrow.
     unsafe {
         (*cpp_thread_get_scheduler_state(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
+    }
+    // SAFETY: `upstream` and `target` are valid and locked (along with any blocking wait queue of
+    // `target`), interrupts are disabled, no `queue_lock_` is held, and no conflicting proof or
+    // borrow is live (`SchedulerState` and `WaitQueueInheritedSchedulerState` are distinct
+    // subobjects on `Thread`, so `upstream_iss` never aliases `target_state`).
+    unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_iss = &mut *cpp_owq_get_inherited_state(upstream);
+            let upstream_iss = owq_inherited_state(upstream).as_mut();
             split_node_from_pi_graph_impl(
                 upstream_iss,
                 target_state,
@@ -9963,26 +10005,30 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_thread(
 
 /// Splits an upstream OwnedWaitQueue from a target OwnedWaitQueue in the PI graph.
 ///
+/// # Panics
+/// Panics if `upstream`'s or `target`'s `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
-/// - `upstream` and `target` must point to distinct, valid, initialized
-///   `OwnedWaitQueue`s whose locks are both held by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, upstream->get_lock(), target->get_lock(), preempt_disabled_token)`).
-/// - `old_target_ep` may be null or point to a valid `EffectiveProfile`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_owq(
-    upstream: *mut OwnedWaitQueue,
-    target: *mut OwnedWaitQueue,
-    old_target_ep: *const EffectiveProfile,
+/// - `upstream` and `target` must refer to distinct `OwnedWaitQueue`s whose locks are both held by
+///   an active `ChainLockTransaction` with preemption disabled.
+/// - No conflicting `ChainLockProof` or live borrow of either queue's
+///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
+///   may exist across the call.
+unsafe fn pi_split_owq_owq(
+    upstream: &OwnedWaitQueue,
+    target: &OwnedWaitQueue,
+    old_target_ep: Option<&EffectiveProfile>,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller,
-    // and `old_target_ep` is either null or points to a valid `EffectiveProfile`.
+    // SAFETY: `upstream` and `target` are distinct locked `OwnedWaitQueue`s with no conflicting
+    // proof or borrow; distinct locked queues never share `WaitQueueInheritedSchedulerState`
+    // storage, so `upstream_iss` does not alias `target_iss`.
     unsafe {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
-                let upstream_iss = &mut *cpp_owq_get_inherited_state(upstream);
+                let upstream_iss = owq_inherited_state(upstream).as_mut();
                 split_node_from_pi_graph_impl(
                     upstream_iss,
                     target_iss,
@@ -9991,7 +10037,7 @@ pub unsafe extern "C" fn rust_kernel_scheduler_pi_split_owq_owq(
                     PiTargetContext::current_detached,
                 );
             },
-            old_target_ep.as_ref(),
+            old_target_ep,
         );
     }
 }
@@ -13900,23 +13946,19 @@ unsafe fn unblock_raw(thread: *mut Thread) {
 /// scheduler.
 ///
 /// # Safety
-/// - `list` must point to a valid `Thread::UnblockList` whose contained threads
-///   are all valid, non-idle, and have their locks held by an active, finalized
-///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`).
+/// - Every thread in `list` must be a valid, non-idle `Thread` whose lock is
+///   held by an active, finalized `ChainLockTransaction`
+///   (`TA_REQ(chainlock_transaction_token)`).
 /// - Interrupts must be disabled.
-unsafe fn unblock_list_raw(list: *mut UnblockList) {
+unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_list");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
     let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
     let mut reschedule_mask = 0;
-    loop {
-        // SAFETY: `list` is a valid pointer to a C++ `Thread::UnblockList`.
-        let thread = unsafe { cpp_unblock_list_pop_back(list) };
-        if thread.is_null() {
-            break;
-        }
+    while let Some(thread) = list.as_mut().pop_back() {
+        let thread = thread.as_ptr();
         // SAFETY: `thread` is a valid `Thread` popped from `list`.
         debug_assert!(!unsafe { Thread::is_idle_ptr(thread) });
         // SAFETY: `thread` is valid and its lock is held in `token`.
@@ -14296,11 +14338,18 @@ pub unsafe extern "C" fn rust_scheduler_unblock(thread: *mut Thread) {
 /// Unblocks all threads in `list`, releasing each thread's lock and rescheduling as needed.
 ///
 /// # Safety
-/// `list` must point to a valid, initialized `Thread::UnblockList` whose threads'
-/// locks are held by an active `ChainLockTransaction`
-/// (`TA_REQ(chainlock_transaction_token)`); each lock is released on return.
+/// - `list` must point to a valid, initialized, pinned `Thread::UnblockList` that is exclusively
+///   accessed for the duration of the call, and whose contained threads are all valid, non-idle
+///   `Thread`s with their locks held by an active, finalized `ChainLockTransaction`
+///   (`TA_REQ(chainlock_transaction_token)`). Each lock is released on return.
+/// - Interrupts must be disabled.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_unblock_list(list: *mut UnblockList) {
+    debug_assert!(!list.is_null());
+    // SAFETY: C++ `Thread::UnblockList` shares `UnblockList`'s single-word sentinel-encoded head
+    // layout over `Thread::unblock_list_node`, and the caller guarantees `list` is valid,
+    // exclusively accessed, and stays pinned in the caller's frame before being destroyed empty.
+    let list = unsafe { Pin::new_unchecked(&mut *list) };
     // SAFETY: Forwarded from the caller.
     unsafe { unblock_list_raw(list) };
 }
@@ -15070,11 +15119,14 @@ pub unsafe fn unblock_list(
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    // SAFETY: Every thread in `list` has its lock held in the finalized active transaction and is
-    // ready to be unblocked in the scheduler, and `unblock_list_raw` pops the threads out of
-    // `list` in-place, leaving `list` as a valid empty `Thread::UnblockList`.
+    // SAFETY:
+    // - `unblock_list_raw` only pops elements via `pop_back`; it neither inserts elements nor
+    //   calls mutable element accessors (`front_mut`, `iter_mut`, etc.) on the underlying
+    //   `UnblockList`.
+    // - Forwarded from the caller: every thread in `list` is a valid, non-idle `Thread` with its
+    //   lock held in the finalized active transaction, and interrupts are disabled.
     unsafe {
-        unblock_list_raw(list.as_raw().cast());
+        unblock_list_raw(list.as_list());
     }
 }
 
@@ -15160,13 +15212,23 @@ pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLock
 }
 
 /// Called when a thread in a graph whose target is either an [`OwnedWaitQueue`] or a different
-/// [`Thread`] changes its base profile in order update the target's new effective profile,
+/// [`Thread`] changes its base profile in order to update the target's new effective profile,
 /// position in container, and dynamic scheduling parameters.
+///
+/// # Panics
+///
+/// Panics if `target` is an [`OwnedWaitQueue`] whose `inherited_scheduler_state_storage` is `None`.
 ///
 /// # Safety
 ///
-/// The caller must ensure that the locks of `upstream`, `target`, and every node in the PI chain
-/// downstream of `target` are held by the active transaction, and that preemption is disabled.
+/// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the PI
+///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
+///   the active `ChainLockTransaction`.
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
+///   current CPU.
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
+///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
+///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
 pub unsafe fn upstream_thread_base_profile_changed<T: PiNode>(
     upstream: &Thread,
@@ -15174,23 +15236,14 @@ pub unsafe fn upstream_thread_base_profile_changed<T: PiNode>(
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    // SAFETY: The caller guarantees that the required PI chain locks are held. The `*mut` derived
-    // from `&OwnedWaitQueue` is only written through `UnsafeCell`-backed fields (the `KCell`
-    // collection) or through the thread-owned inherited scheduler state storage.
-    unsafe {
-        match target.pi_node_ref() {
-            PiNodeRef::Thread(t) => {
-                rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(
-                    upstream,
-                    t.as_raw(),
-                )
-            }
-            PiNodeRef::OwnedWaitQueue(t) => {
-                rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_owq(
-                    upstream,
-                    core::ptr::from_ref(t).cast_mut(),
-                )
-            }
+    match target.pi_node_ref() {
+        PiNodeRef::Thread(t) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_upstream_thread_base_profile_changed_thread(upstream, t.as_raw()) }
+        }
+        PiNodeRef::OwnedWaitQueue(t) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_upstream_thread_base_profile_changed_owq(upstream, t) }
         }
     }
 }
@@ -15198,45 +15251,45 @@ pub unsafe fn upstream_thread_base_profile_changed<T: PiNode>(
 /// Called when a new edge is added connecting the target of one PI graph (the upstream node) to a
 /// different PI graph.
 ///
+/// # Panics
+///
+/// Panics if `upstream` or `target` is an [`OwnedWaitQueue`] whose
+/// `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
 ///
-/// The caller must ensure that the locks of `upstream`, `target`, and every node in the PI chain
-/// downstream of `target` are held by the active transaction, and that preemption is disabled.
-/// (The transaction need not be finalized; `OwnedWaitQueue::assign_owner` propagates before
-/// finalizing, as in C++.)
+/// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the PI
+///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
+///   the active `ChainLockTransaction`. (The transaction need not be finalized;
+///   `OwnedWaitQueue::assign_owner` propagates before finalizing, as in C++.)
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
+///   current CPU.
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
+///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
+///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
 pub unsafe fn join_node_to_pi_graph<U: PiNode, T: PiNode>(
     upstream: &U,
     target: &T,
-    force_inheritance: super::wait_queue::ForceInheritance,
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    // SAFETY: The caller guarantees that the required PI chain locks are held. Each `*mut`
-    // derived from `&OwnedWaitQueue` is only written through `UnsafeCell`-backed fields
-    // (the `KCell` collection) or through the thread-owned inherited scheduler state storage.
-    unsafe {
-        match (upstream.pi_node_ref(), target.pi_node_ref()) {
-            (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
-                rust_kernel_scheduler_pi_join_thread_thread(u, t.as_raw(), force_inheritance)
-            }
-            (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
-                rust_kernel_scheduler_pi_join_thread_owq(
-                    u,
-                    core::ptr::from_ref(t).cast_mut(),
-                    force_inheritance,
-                )
-            }
-            (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
-                rust_kernel_scheduler_pi_join_owq_thread(u, t.as_raw(), force_inheritance)
-            }
-            (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
-                rust_kernel_scheduler_pi_join_owq_owq(
-                    u,
-                    core::ptr::from_ref(t).cast_mut(),
-                    force_inheritance,
-                )
-            }
+    match (upstream.pi_node_ref(), target.pi_node_ref()) {
+        (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_join_thread_thread(u, t.as_raw()) }
+        }
+        (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_join_thread_owq(u, t) }
+        }
+        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_join_owq_thread(u, t.as_raw()) }
+        }
+        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_join_owq_owq(u, t) }
         }
     }
 }
@@ -15244,12 +15297,22 @@ pub unsafe fn join_node_to_pi_graph<U: PiNode, T: PiNode>(
 /// Called when an upstream node has its downstream edge removed, splitting it from the PI graph it
 /// was a member of and becoming the target of a new graph in the process.
 ///
+/// # Panics
+///
+/// Panics if `upstream` or `target` is an [`OwnedWaitQueue`] whose
+/// `inherited_scheduler_state_storage` is `None`.
+///
 /// # Safety
 ///
-/// The caller must ensure that the locks of `upstream`, `target`, and every node in the PI chain
-/// downstream of `target` are held by the active transaction, and that preemption is disabled.
-/// (The transaction need not be finalized; `OwnedWaitQueue::assign_owner` propagates before
-/// finalizing, as in C++.)
+/// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the PI
+///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
+///   the active `ChainLockTransaction`. (The transaction need not be finalized;
+///   `OwnedWaitQueue::assign_owner` propagates before finalizing, as in C++.)
+/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
+///   current CPU.
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
+///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
+///   `WaitQueueInheritedSchedulerState` may exist across the call.
 #[inline]
 pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
     upstream: &U,
@@ -15258,38 +15321,24 @@ pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
     clt_token: &ChainLockTransactionToken,
 ) {
     assert_transaction_active(clt_token);
-    let old_target_ep = old_target_ep.map_or(core::ptr::null(), core::ptr::from_ref);
-    // SAFETY: The caller guarantees that the required PI chain locks are held. Each `*mut`
-    // derived from `&OwnedWaitQueue` is only written through `UnsafeCell`-backed fields
-    // (the `KCell` collection) or through the thread-owned inherited scheduler state storage
-    // (for example, the upstream queue's dynamic scheduling parameters).
-    unsafe {
-        match (upstream.pi_node_ref(), target.pi_node_ref()) {
-            (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
-                debug_assert!(old_target_ep.is_null());
-                rust_kernel_scheduler_pi_split_thread_thread(u.as_raw(), t.as_raw())
-            }
-            (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
-                rust_kernel_scheduler_pi_split_thread_owq(
-                    u.as_raw(),
-                    core::ptr::from_ref(t).cast_mut(),
-                    old_target_ep,
-                )
-            }
-            (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
-                debug_assert!(old_target_ep.is_null());
-                rust_kernel_scheduler_pi_split_owq_thread(
-                    core::ptr::from_ref(u).cast_mut(),
-                    t.as_raw(),
-                )
-            }
-            (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
-                rust_kernel_scheduler_pi_split_owq_owq(
-                    core::ptr::from_ref(u).cast_mut(),
-                    core::ptr::from_ref(t).cast_mut(),
-                    old_target_ep,
-                )
-            }
+    match (upstream.pi_node_ref(), target.pi_node_ref()) {
+        (PiNodeRef::Thread(u), PiNodeRef::Thread(t)) => {
+            debug_assert!(old_target_ep.is_none());
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_split_thread_thread(u.as_raw(), t.as_raw()) }
+        }
+        (PiNodeRef::Thread(u), PiNodeRef::OwnedWaitQueue(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_split_thread_owq(u.as_raw(), t, old_target_ep) }
+        }
+        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::Thread(t)) => {
+            debug_assert!(old_target_ep.is_none());
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_split_owq_thread(u, t.as_raw()) }
+        }
+        (PiNodeRef::OwnedWaitQueue(u), PiNodeRef::OwnedWaitQueue(t)) => {
+            // SAFETY: Forwarded from the caller.
+            unsafe { pi_split_owq_owq(u, t, old_target_ep) }
         }
     }
 }

@@ -32,9 +32,8 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
+use fbl::{DoublyLinkedListContainable, DoublyLinkedListNode};
 use ksync::KCell;
-use owned_wait_queue_bindings as bindings;
 use pin_init::{PinInit, pin_data, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;
@@ -42,19 +41,6 @@ use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
 /// Magic value identifying an [`OwnedWaitQueue`].
 pub const OWNED_MAGIC: u32 = fbl::magic(b"ownq");
-static_assert!(OWNED_MAGIC == bindings::OwnedWaitQueue_kOwnedMagic);
-
-static_assert!(
-    size_of::<EffectiveProfile>() == size_of::<bindings::SchedulerState_EffectiveProfile>()
-);
-static_assert!(
-    align_of::<EffectiveProfile>() == align_of::<bindings::SchedulerState_EffectiveProfile>()
-);
-
-// `Thread::owned_wait_queues_` is a `fbl::DoublyLinkedList<OwnedWaitQueue*>`, which consists of a
-// single head pointer.
-static_assert!(size_of::<DoublyLinkedList<*mut OwnedWaitQueue>>() == size_of::<*mut c_void>());
-static_assert!(align_of::<DoublyLinkedList<*mut OwnedWaitQueue>>() == align_of::<*mut c_void>());
 
 // Notes on the defined kernel counters.
 //
@@ -178,14 +164,24 @@ pub(crate) trait PropagateOpTag: Copy {
     /// Informs the scheduler of the PI change between `upstream` and `downstream`, and updates
     /// the PI kcounters.
     ///
+    /// # Panics
+    ///
+    /// Panics if `upstream` or `downstream` is an [`OwnedWaitQueue`] whose
+    /// `inherited_scheduler_state_storage` is `None`.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that the locks of `upstream`, `downstream`, and every node in the
-    /// PI chain downstream of `downstream` are held by the active transaction.
+    /// - `upstream` and `downstream` must be distinct nodes whose locks, along with every lock in
+    ///   the PI chain downstream of `downstream` (including any wait queue `downstream` is blocked
+    ///   in), are held by the active `ChainLockTransaction`.
+    /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on
+    ///   the current CPU.
+    /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `downstream`'s
+    ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
+    ///   `WaitQueueInheritedSchedulerState` may exist across the call.
     unsafe fn propagate<U: PiNode, D: PiNode>(
         upstream: &U,
         downstream: &D,
-        force_inheritance: ForceInheritance,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -218,7 +214,6 @@ impl PropagateOpTag for AddSingleEdgeTag {
     unsafe fn propagate<U: PiNode, D: PiNode>(
         upstream: &U,
         downstream: &D,
-        force_inheritance: ForceInheritance,
         _old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -226,7 +221,7 @@ impl PropagateOpTag for AddSingleEdgeTag {
         preempt_disabled_token.assert_held();
         // SAFETY: Forwarded from the caller.
         unsafe {
-            scheduler::join_node_to_pi_graph(upstream, downstream, force_inheritance, clt_token);
+            scheduler::join_node_to_pi_graph(upstream, downstream, clt_token);
         }
         if D::IS_THREAD {
             PI_PROMOTIONS.add(1);
@@ -244,7 +239,6 @@ impl PropagateOpTag for RemoveSingleEdgeTag {
     unsafe fn propagate<U: PiNode, D: PiNode>(
         upstream: &U,
         downstream: &D,
-        _force_inheritance: ForceInheritance,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -270,7 +264,6 @@ impl PropagateOpTag for BaseProfileChangedTag {
     unsafe fn propagate<U: PiNode, D: PiNode>(
         upstream: &U,
         downstream: &D,
-        _force_inheritance: ForceInheritance,
         _old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -630,32 +623,25 @@ pub enum WakeOption {
     AssignOwner,
 }
 
-/// Pinned opaque wrapper around C++ `Thread::UnblockList`.
+/// Pinned wrapper around [`UnblockList`] (`DoublyLinkedList<NonNull<Thread>, UnblockListTag>`).
 ///
-/// C++ `Thread::UnblockList` (`fbl::DoublyLinkedListCustomTraits<Thread*, ...>`) is
-/// self-referential: its end sentinel encodes the address of the list object itself
-/// (`(uintptr_t)this | 1`). Moving it by value in Rust (`memcpy`) without running the C++ move
-/// constructor would invalidate its sentinel. Consequently, `ThreadUnblockList` is pinned in place
-/// via [`ThreadUnblockList::init`].
-///
-/// `raw` is structurally pinned so that `ThreadUnblockList` is `!Unpin`. Otherwise
-/// `&mut ThreadUnblockList` would be `noalias`, and LLVM could assume that the C++ list's head is
-/// not modified through pointers recovered from its (self-referential) sentinel, caching stale
-/// list state across FFI calls that inline the C++ list operations.
+/// [`UnblockList`] (and C++ `Thread::UnblockList`, which shares its single-word sentinel-encoded
+/// head pointer layout over `Thread::unblock_list_node`) is self-referential: its end sentinel
+/// encodes the address of the list object itself (`(uintptr_t)this | 1`). Consequently,
+/// `ThreadUnblockList` is pinned in place via [`ThreadUnblockList::init`] and structurally pins
+/// `list` so it remains `!Unpin`.
 #[repr(C)]
-#[pin_data(PinnedDrop)]
+#[pin_data]
 pub struct ThreadUnblockList {
+    // Safety invariant: Every linked `NonNull<Thread>` is a valid, live `Thread` (relied upon by
+    // `ThreadPtr::from_raw` in `front_ptr` and `pop_front`) that may have concurrent shared
+    // `&Thread` references.
     #[pin]
-    raw: zr::Opaque<bindings::Thread_UnblockList>,
+    list: UnblockList,
 }
 
-static_assert!(size_of::<ThreadUnblockList>() == size_of::<bindings::Thread_UnblockList>());
-static_assert!(align_of::<ThreadUnblockList>() == align_of::<bindings::Thread_UnblockList>());
-// `Thread::UnblockList` and the Rust `UnblockList` are two views of one list: both are a single
-// sentinel-encoded head pointer over the same `unblock_list_node` of `Thread` (whose offset is
-// asserted in `thread.rs`), which is what lets `as_list` reinterpret the storage.
-static_assert!(size_of::<UnblockList>() == size_of::<bindings::Thread_UnblockList>());
-static_assert!(align_of::<UnblockList>() == align_of::<bindings::Thread_UnblockList>());
+static_assert!(size_of::<ThreadUnblockList>() == size_of::<UnblockList>());
+static_assert!(align_of::<ThreadUnblockList>() == align_of::<UnblockList>());
 static_assert!(size_of::<UnblockList>() == size_of::<*mut Thread>());
 static_assert!(align_of::<UnblockList>() == align_of::<*mut Thread>());
 
@@ -663,37 +649,43 @@ impl ThreadUnblockList {
     /// Returns an in-place pinned initializer for a new, empty `ThreadUnblockList`.
     #[inline]
     pub fn init() -> impl PinInit<Self, Infallible> {
-        // SAFETY: `bindings::cpp_thread_unblock_list_init` placement-new initializes a valid,
-        // empty `Thread::UnblockList` in-place in the provided slot.
-        zr::pin_init_ffi!(bindings::cpp_thread_unblock_list_init)
+        pin_init::pin_init!(Self { list <- UnblockList::new() })
     }
 
-    /// Domain-specific conversion: returns raw pointer for `ThreadUnblockList`.
+    /// Views the list as the underlying [`UnblockList`].
+    ///
+    /// # Safety
+    ///
+    /// - Any element inserted through the returned [`UnblockList`] must point to a valid, live
+    ///   [`Thread`] that is not currently in any unblock list and remains alive while linked in
+    ///   this list.
+    /// - Because linked [`Thread`]s may have concurrent shared `&Thread` references (for example,
+    ///   threads pushed via [`Self::push_back`]), the caller must not invoke mutable element
+    ///   accessors (such as `front_mut`, `back_mut`, `iter_mut`, `forward_iter_mut`,
+    ///   `reverse_iter_mut`, or `CursorMut::get_mut`) on the returned [`UnblockList`] unless
+    ///   exclusive access to the accessed [`Thread`] is independently guaranteed for the lifetime
+    ///   of the `Pin<&mut Thread>` borrow (and the [`Thread`] satisfies [`Pin`]'s drop guarantee).
     #[inline]
-    pub fn as_raw(&self) -> *mut bindings::Thread_UnblockList {
-        self.raw.get()
+    pub(crate) unsafe fn as_list(self: Pin<&mut Self>) -> Pin<&mut UnblockList> {
+        self.project().list
     }
 
-    /// Views the list as the Rust [`UnblockList`] over the same storage.
-    #[inline]
-    pub fn as_list(self: Pin<&mut Self>) -> Pin<&mut UnblockList> {
-        // SAFETY: `Self::init` constructed a valid `Thread::UnblockList` in `raw`, which shares
-        // its layout and sentinel encoding with `UnblockList` (asserted above); the projection
-        // keeps the list pinned and the `&mut` borrow of `self` makes it unique.
-        unsafe { self.map_unchecked_mut(|list| &mut *list.raw.get().cast::<UnblockList>()) }
-    }
-
-    /// Views the list as the Rust [`UnblockList`] over the same storage, shared.
+    /// Views the list as the underlying [`UnblockList`], shared.
     #[inline]
     pub fn as_list_ref(&self) -> &UnblockList {
-        // SAFETY: As in `as_list`; only shared access is handed out.
-        unsafe { &*self.raw.get().cast::<UnblockList>() }
+        &self.list
     }
 
     /// Returns whether the list is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.as_list_ref().is_empty()
+        self.list.is_empty()
+    }
+
+    /// Removes all [`Thread`]s from the list.
+    #[inline]
+    pub fn clear(self: Pin<&mut Self>) {
+        self.project().list.clear();
     }
 
     /// Returns the [`Thread`] at the front of the list, if any, without materializing a `&Thread`
@@ -703,9 +695,13 @@ impl ThreadUnblockList {
         if self.is_empty() {
             None
         } else {
-            // SAFETY: `UnblockList` is `repr(C)` with a single `head: *mut Thread` field (asserted
-            // above), and every member of a non-empty unblock list is a live `Thread`.
-            let head = unsafe { *self.raw.get().cast::<*mut Thread>() };
+            // SAFETY: `fbl::DoublyLinkedList` (`UnblockList`) is defined `#[repr(C)]` with
+            // `head: *mut Thread` at offset 0 followed only by zero-sized fields (whose overall
+            // pointer size and alignment are asserted above), and `self` is non-empty so `head`
+            // holds a raw element pointer rather than the sentinel.
+            let head = unsafe { *core::ptr::from_ref(&self.list).cast::<*mut Thread>() };
+            // SAFETY: By the `list` safety invariant, every linked element is a valid, live
+            // `Thread`.
             unsafe { ThreadPtr::from_raw(head) }
         }
     }
@@ -718,8 +714,11 @@ impl ThreadUnblockList {
     /// that it remains alive while it is a member of this list.
     #[inline]
     pub unsafe fn push_back(self: Pin<&mut Self>, thread: &Thread) {
-        // SAFETY: Forwarded from the caller.
-        unsafe { self.as_list().push_back_raw(NonNull::from(thread)) }
+        // SAFETY: Forwarded from the caller (`thread` is a live `Thread` not in any unblock list
+        // that remains alive while in `self.list`, preserving the `list` safety invariant; mutable
+        // element accessors on `UnblockList` are gated behind `Self::as_list`'s `# Safety`
+        // contract).
+        unsafe { self.project().list.push_back_raw(NonNull::from(thread)) }
     }
 
     /// Adds the [`Thread`] pointed to by `thread` to the back of the list.
@@ -735,33 +734,24 @@ impl ThreadUnblockList {
     pub unsafe fn push_back_ptr(self: Pin<&mut Self>, thread: ThreadPtr) {
         // SAFETY: A `ThreadPtr` wraps a `NonNull<Thread>`, so `thread.as_raw()` is non-null.
         let thread = unsafe { NonNull::new_unchecked(thread.as_raw()) };
-        // SAFETY: Forwarded from the caller.
-        unsafe { self.as_list().push_back_raw(thread) }
+        // SAFETY: Forwarded from the caller (`thread` points to a live `Thread` not in any unblock
+        // list that remains alive while in `self.list`, preserving the `list` safety invariant;
+        // mutable element accessors on `UnblockList` are gated behind `Self::as_list`'s `# Safety`
+        // contract).
+        unsafe { self.project().list.push_back_raw(thread) }
     }
 
     /// Removes and returns the [`Thread`] at the front of the list, if any.
     #[inline]
     pub fn pop_front(self: Pin<&mut Self>) -> Option<ThreadPtr> {
-        // SAFETY: Every member of the list is a live `Thread`.
-        self.as_list().pop_front().and_then(|p| unsafe { ThreadPtr::from_raw(p.as_ptr()) })
+        // SAFETY: By the `list` safety invariant, every linked element is a valid, live `Thread`.
+        self.project().list.pop_front().and_then(|p| unsafe { ThreadPtr::from_raw(p.as_ptr()) })
     }
 
     /// Returns an iterator over the [`Thread`]s in the list.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = ThreadPtr> + '_ {
-        self.as_list_ref().iter().map(ThreadPtr::from)
-    }
-}
-
-#[pinned_drop]
-impl PinnedDrop for ThreadUnblockList {
-    #[inline]
-    fn drop(self: Pin<&mut Self>) {
-        // SAFETY: `self.as_raw()` points to a valid `Thread::UnblockList` initialized in-place by
-        // `Self::init`.
-        unsafe {
-            bindings::cpp_thread_unblock_list_destroy(self.as_raw());
-        }
+        self.list.iter().map(ThreadPtr::from)
     }
 }
 
@@ -910,18 +900,9 @@ pub struct OwnedWaitQueue {
         KCell<Option<NonNull<WaitQueueInheritedSchedulerState>>, WaitQueueLockClass>,
 }
 
-// Compile-time layout assertions against the C++ OwnedWaitQueue type via bindgen.
-static_assert!(size_of::<OwnedWaitQueue>() == size_of::<bindings::OwnedWaitQueue>());
-static_assert!(align_of::<OwnedWaitQueue>() == align_of::<bindings::OwnedWaitQueue>());
-static_assert!(offset_of!(OwnedWaitQueue, base) == offset_of!(bindings::OwnedWaitQueue, _base));
-static_assert!(
-    offset_of!(OwnedWaitQueue, dll_node) == offset_of!(bindings::OwnedWaitQueue, _base_1)
-);
-static_assert!(offset_of!(OwnedWaitQueue, owner) == offset_of!(bindings::OwnedWaitQueue, owner_));
-static_assert!(
-    offset_of!(OwnedWaitQueue, inherited_scheduler_state_storage)
-        == offset_of!(bindings::OwnedWaitQueue, inherited_scheduler_state_storage_)
-);
+// `WaitQueueBase` downcasts to `OwnedWaitQueue` via pointer cast when `magic == OWNED_MAGIC`,
+// relying on `base` residing at offset 0.
+static_assert!(offset_of!(OwnedWaitQueue, base) == 0);
 
 // SAFETY: `OwnedWaitQueue` has no thread-local ownership invariants: its `ThreadPtr` and `NonNull`
 // fields refer to kernel-global objects which are not tied to the creating CPU or thread, so
@@ -1291,16 +1272,10 @@ impl OwnedWaitQueue {
         })
     }
 
-    /// Domain-specific conversion: returns raw pointer for `OwnedWaitQueue`.
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::OwnedWaitQueue {
-        core::ptr::from_ref(self).cast_mut().cast()
-    }
-
-    /// Returns a raw mutable pointer to the underlying C++ `OwnedWaitQueue`.
+    /// Returns a raw mutable pointer to this `OwnedWaitQueue` as `*mut c_void`.
     #[inline]
     pub fn as_ptr(&self) -> *mut c_void {
-        self.as_raw().cast()
+        core::ptr::from_ref(self).cast_mut().cast()
     }
 
     /// Returns a default no-op [`DefaultWakeHooks`] instance.
@@ -1634,12 +1609,26 @@ impl OwnedWaitQueue {
     /// calling this. No locks are released by this operation; the caller unlocks the chain
     /// afterwards.
     ///
+    /// # Panics
+    ///
+    /// Panics if `downstream_node` (when pressure is non-zero) or any visited downstream
+    /// [`OwnedWaitQueue`] has `None` `inherited_scheduler_state_storage`.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that the locks of every node in the PI chain downstream of
-    /// `downstream_node` are held by the active transaction, and that no proofs or guards for
-    /// those nodes are used during the call. (The locks of `upstream_node` and `downstream_node`
-    /// themselves are proven held by their proofs.)
+    /// The caller must ensure that:
+    /// - The locks of every node in the PI chain downstream of `downstream_node` (including any
+    ///   wait queue a downstream thread is blocked in) are held by the active
+    ///   `ChainLockTransaction`, and that PI chain is acyclic and does not contain
+    ///   `upstream_node.owner()`. (The locks of `upstream_node` and `downstream_node` themselves
+    ///   are proven held by their `ChainLockProof`s.)
+    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
+    ///   current CPU.
+    /// - Other than `upstream_node` and `downstream_node` (which are mutably borrowed for this
+    ///   call), no conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
+    ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
+    ///   `WaitQueueInheritedSchedulerState` exists across the call for `upstream_node.owner()`,
+    ///   `downstream_node.owner()`, or any node in the PI chain downstream of `downstream_node`.
     #[inline(always)]
     pub(crate) unsafe fn begin_propagate_thread_owq<Op: PropagateOpTag>(
         upstream_node: &mut ChainLockProof<'_, Thread>,
@@ -1704,16 +1693,17 @@ impl OwnedWaitQueue {
         let upstream_node: &Thread = upstream_node.owner();
         let downstream_node: &OwnedWaitQueue = downstream_node.owner();
         // SAFETY: The locks of `upstream_node` and `downstream_node` are held (proven by the
-        // proofs borrowed above), the caller guarantees the rest of the downstream chain is
-        // locked by the active transaction, and no proofs or guards for those nodes are used
-        // during the call.
+        // proofs mutably borrowed above and unused across this call), `ipv_snapshot` is a stack
+        // copy, and the caller guarantees that the downstream PI chain is locked and acyclic
+        // (without `upstream_node`), that interrupts and preemption are disabled with no scheduler
+        // `queue_lock_` held on the current CPU, and that no conflicting proofs, guards, or
+        // scheduler/storage borrows exist across the call.
         unsafe {
             Self::begin_propagate_thread_owq_slow(
                 upstream_node,
                 downstream_node,
                 &ipv_snapshot,
                 op,
-                force_inheritance,
                 old_target_ep,
                 clt_token,
                 preempt_disabled_token,
@@ -1727,14 +1717,12 @@ impl OwnedWaitQueue {
     /// # Safety
     ///
     /// Same as [`Self::finish_propagate`] for `upstream_node` and `downstream_node`.
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     unsafe fn begin_propagate_thread_owq_slow<Op: PropagateOpTag>(
         upstream_node: &Thread,
         downstream_node: &OwnedWaitQueue,
         ipv_snapshot: &InheritedProfileValues,
         op: Op,
-        force_inheritance: ForceInheritance,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -1748,7 +1736,6 @@ impl OwnedWaitQueue {
                     None,
                     Some(ipv_snapshot),
                     op,
-                    force_inheritance,
                     old_target_ep,
                     clt_token,
                     preempt_disabled_token,
@@ -1760,7 +1747,6 @@ impl OwnedWaitQueue {
                     Some(ipv_snapshot),
                     None,
                     op,
-                    force_inheritance,
                     old_target_ep,
                     clt_token,
                     preempt_disabled_token,
@@ -1780,14 +1766,27 @@ impl OwnedWaitQueue {
     /// calling this. No locks are released by this operation; the caller unlocks the chain
     /// afterwards.
     ///
+    /// # Panics
+    ///
+    /// Panics if `upstream_proof` is non-empty and its `inherited_scheduler_state_storage` (or
+    /// that of any visited downstream [`OwnedWaitQueue`]) is `None`.
+    ///
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - The locks of `downstream_node` and every node in the PI chain downstream of it are held
-    ///   by the active transaction, and no proofs or guards for those nodes are used during the
-    ///   call. (The lock of the upstream queue is proven held by `upstream_proof`.) The
-    ///   transaction need not be finalized: the `assign_owner` paths propagate before finalizing,
-    ///   as in C++.
+    /// - The locks of `downstream_node` and every node in the PI chain downstream of it (including
+    ///   any wait queue a downstream thread is blocked in) are held by the active
+    ///   `ChainLockTransaction`, and that PI chain is acyclic and does not contain
+    ///   `upstream_proof.owner()`. (The lock of the upstream queue is proven held by
+    ///   `upstream_proof`.) The transaction need not be finalized: the `assign_owner` paths
+    ///   propagate before finalizing, as in C++.
+    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
+    ///   current CPU.
+    /// - Other than `upstream_proof` (which is mutably borrowed for this call), no conflicting
+    ///   `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
+    ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
+    ///   `WaitQueueInheritedSchedulerState` exists across the call for `upstream_proof.owner()`,
+    ///   `downstream_node`, or any node in the PI chain downstream of `downstream_node`.
     /// - For `RemoveSingleEdge`, `downstream_node` is the queue's current owner, and for
     ///   `AddSingleEdge`, the queue currently has no owner.
     unsafe fn begin_propagate_owq_thread<Op: PropagateOpTag>(
@@ -1824,28 +1823,27 @@ impl OwnedWaitQueue {
             .inherited_scheduler_state_storage()
             .expect("non-empty OwnedWaitQueue has inherited scheduler state storage");
         // SAFETY: `iss_ptr` is `upstream_node`'s storage, guarded by its lock (proven held by
-        // `upstream_proof`). Propagation from `upstream_node` never applies deltas to
-        // `upstream_node` itself, so `ipvs` is not mutated while this reference is live. Only
-        // `ipvs` is borrowed: during the call, the scheduler (`SplitNodeFromPiGraph`) may write
-        // the sibling dynamic scheduling parameter fields of this same storage, which are
-        // disjoint.
-        let ipvs: &InheritedProfileValues = unsafe { &(*iss_ptr.as_ptr()).ipvs };
+        // `upstream_proof`). Copy `ipvs` by value so no borrow of the storage remains live while
+        // the scheduler (`split_node_from_pi_graph`) updates its dynamic scheduling parameters.
+        let ipvs: InheritedProfileValues = unsafe { (*iss_ptr.as_ptr()).ipvs };
         ipvs.assert_consistency();
 
         let upstream_node: &OwnedWaitQueue = upstream_proof.owner();
         // SAFETY: `upstream_node`'s lock is held (proven by `upstream_proof`, which is mutably
-        // borrowed and unused during the call), and the caller guarantees that `downstream_node`
-        // and the rest of the chain downstream of it are locked by the active transaction with no
-        // proofs or guards for those nodes in use.
+        // borrowed and unused during the call), `ipvs` was copied by value onto the stack so no
+        // borrow of `*iss_ptr` remains live, and the caller guarantees that `downstream_node` and
+        // the acyclic PI chain downstream of it (not containing `upstream_node`) are locked by the
+        // active transaction, that interrupts and preemption are disabled with no scheduler
+        // `queue_lock_` held on the current CPU, and that no conflicting proofs, guards, or
+        // scheduler/storage borrows exist across the call.
         unsafe {
             if Op::OP == PropagateOp::RemoveSingleEdge {
                 Self::finish_propagate(
                     upstream_node,
                     downstream_node,
                     None,
-                    Some(ipvs),
+                    Some(&ipvs),
                     op,
-                    ForceInheritance::No,
                     None,
                     clt_token,
                     preempt_disabled_token,
@@ -1854,10 +1852,9 @@ impl OwnedWaitQueue {
                 Self::finish_propagate(
                     upstream_node,
                     downstream_node,
-                    Some(ipvs),
+                    Some(&ipvs),
                     None,
                     op,
-                    ForceInheritance::No,
                     None,
                     clt_token,
                     preempt_disabled_token,
@@ -1871,11 +1868,26 @@ impl OwnedWaitQueue {
     /// propagating IPV deltas, and calls into the scheduler to finish the
     /// operation once the end of the chain is reached.
     ///
+    /// # Panics
+    ///
+    /// Panics if a consequence-bearing propagation visits an [`OwnedWaitQueue`] (including
+    /// `upstream_node`) whose `inherited_scheduler_state_storage` is `None`.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that the locks of `upstream_node`, `downstream_node`, and every node
-    /// in the PI chain downstream of `downstream_node` are held by the active transaction, and
-    /// that no proofs or guards for those nodes are used during the call.
+    /// The caller must ensure that:
+    /// - The locks of `upstream_node`, `downstream_node`, and every node in the PI chain
+    ///   downstream of `downstream_node` (including any wait queue a downstream thread is blocked
+    ///   in) are held by the active `ChainLockTransaction`, and the chain starting at
+    ///   `upstream_node` through `downstream_node` is acyclic (so `upstream_node` is distinct from
+    ///   `downstream_node` and from every node downstream of `downstream_node`).
+    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
+    ///   current CPU.
+    /// - No conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
+    ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
+    ///   `WaitQueueInheritedSchedulerState` (including via `added_ipv` or `lost_ipv`) exists
+    ///   across the call for `upstream_node`, `downstream_node`, or any node in the PI chain
+    ///   downstream of `downstream_node`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn finish_propagate<Op: PropagateOpTag, U: PiNode, D: PiNode>(
         upstream_node: &U,
@@ -1883,7 +1895,6 @@ impl OwnedWaitQueue {
         added_ipv: Option<&InheritedProfileValues>,
         lost_ipv: Option<&InheritedProfileValues>,
         _op: Op,
-        force_inheritance: ForceInheritance,
         old_target_ep: Option<&EffectiveProfile>,
         clt_token: &ChainLockTransactionToken,
         preempt_disabled_token: &PreemptDisabledToken,
@@ -2063,12 +2074,21 @@ impl OwnedWaitQueue {
                         }
                     } else if utilization_after == SchedUtilization::from_raw(0) {
                         // Last deadline thread just left, propagate before resetting.
-                        // SAFETY: Forwarded from the caller.
+                        // SAFETY:
+                        // - `upstream_node` and `owq_iter` are distinct nodes in the acyclic
+                        //   locked PI chain (disjoint types when `U = Thread`; strictly downstream
+                        //   of `downstream_node` after `skip_phase1` when `U = OwnedWaitQueue`),
+                        //   and their locks plus every lock downstream of `owq_iter` are held by
+                        //   the active transaction.
+                        // - Interrupts and preemption are disabled and no scheduler `queue_lock_`
+                        //   is held on the current CPU (per caller).
+                        // - No external conflicting proof or scheduler/storage borrow exists (per
+                        //   caller), and all local `owq_proof` and `*owq_iss` borrows above have
+                        //   ended (`old_owq_ep` is a local value copy).
                         unsafe {
                             Op::propagate(
                                 upstream_node,
                                 owq_iter,
-                                force_inheritance,
                                 old_owq_ep.as_ref(),
                                 clt_token,
                                 preempt_disabled_token,
@@ -2080,12 +2100,21 @@ impl OwnedWaitQueue {
                         // The overall utilization has changed, but there was deadline
                         // pressure both before and after.  We need to recompute the dynamic
                         // scheduler parameters.
-                        // SAFETY: Forwarded from the caller.
+                        // SAFETY:
+                        // - `upstream_node` and `owq_iter` are distinct nodes in the acyclic
+                        //   locked PI chain (disjoint types when `U = Thread`; strictly downstream
+                        //   of `downstream_node` after `skip_phase1` when `U = OwnedWaitQueue`),
+                        //   and their locks plus every lock downstream of `owq_iter` are held by
+                        //   the active transaction.
+                        // - Interrupts and preemption are disabled and no scheduler `queue_lock_`
+                        //   is held on the current CPU (per caller).
+                        // - No external conflicting proof or scheduler/storage borrow exists (per
+                        //   caller), and all local `owq_proof` and `*owq_iss` borrows above have
+                        //   ended (`old_owq_ep` is a local value copy).
                         unsafe {
                             Op::propagate(
                                 upstream_node,
                                 owq_iter,
-                                force_inheritance,
                                 old_owq_ep.as_ref(),
                                 clt_token,
                                 preempt_disabled_token,
@@ -2121,12 +2150,21 @@ impl OwnedWaitQueue {
                 thread_iter.lock().assert_held(clt_token);
                 // SAFETY: `thread_iter`'s lock (and the rest of the PI chain) is held.
                 unsafe { Self::apply_ipv_delta_to_thread(lost_ipv, added_ipv, thread_iter) };
-                // SAFETY: Forwarded from the caller.
+                // SAFETY:
+                // - `upstream_node` and `thread_iter` are distinct nodes in the acyclic locked PI
+                //   chain (disjoint types when `U = OwnedWaitQueue`; strictly downstream via
+                //   `owq_iter.owner_thread()` when `U = Thread`), and their locks plus every lock
+                //   downstream of `thread_iter` (including any wait queue it is blocked in) are
+                //   held by the active transaction.
+                // - Interrupts and preemption are disabled and no scheduler `queue_lock_` is held
+                //   on the current CPU (per caller).
+                // - No external conflicting proof or scheduler/storage borrow exists (per caller),
+                //   and all local `owq_proof`, `*owq_iss`, and `apply_ipv_delta_to_thread` borrows
+                //   above have ended.
                 unsafe {
                     Op::propagate(
                         upstream_node,
                         thread_iter,
-                        force_inheritance,
                         None,
                         clt_token,
                         preempt_disabled_token,
@@ -2716,8 +2754,12 @@ impl OwnedWaitQueue {
                 owq.lock().assert_held(token);
                 let new_ipvs =
                     Self::snapshot_thread_ipv(&thread_guard.proof(), ForceInheritance::No);
-                // SAFETY: The entire PI chain starting from `thread` is locked, and no proofs or
-                // guards for its nodes are used during the call.
+                // SAFETY: The entire acyclic PI chain starting from `thread` was locked by
+                // `lock_pi_chain_from_thread`, interrupts and preemption are disabled by
+                // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION` with no scheduler `queue_lock_` held
+                // (`assert_no_transaction_active` at entry), `new_ipvs` and `old_ipvs` are stack
+                // copies, and no conflicting proofs, guards, or scheduler/storage borrows exist
+                // across the call.
                 unsafe {
                     Self::finish_propagate(
                         thread,
@@ -2725,7 +2767,6 @@ impl OwnedWaitQueue {
                         Some(&new_ipvs),
                         Some(&old_ipvs),
                         BASE_PROFILE_CHANGED_OP,
-                        ForceInheritance::No,
                         None,
                         token,
                         &preempt_disabled,
@@ -3675,10 +3716,16 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the transaction is not finalized, that no locks in the PI
-    /// chains of this queue's owner or `new_owner` are held (other than `new_owner`'s own lock if
-    /// `new_owner_is_locked`), and that no proofs or guards for `new_owner` are used during the
-    /// call.
+    /// The caller must ensure that:
+    /// - The transaction is not finalized, and no locks in the PI chains of this queue's owner or
+    ///   `new_owner` are held (other than `new_owner`'s own lock if `new_owner_is_locked`, in
+    ///   which case `new_owner`'s downstream PI chain is acyclic without `self.owner()`).
+    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
+    ///   current CPU.
+    /// - Other than `self`, no conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of
+    ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or
+    ///   `WaitQueueInheritedSchedulerState` exists across the call for `self.owner()` or any node
+    ///   in the PI chains of this queue's owner or `new_owner`.
     unsafe fn assign_owner_common(
         &mut self,
         new_owner: Option<&Thread>,
@@ -3774,9 +3821,15 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the locks of the PI chains starting from this queue and from
-    /// `new_owner` are held by the active (finalized) transaction, and that no proofs or guards
-    /// for those nodes (other than `self`) are used during the call.
+    /// The caller must ensure that:
+    /// - The locks of the acyclic PI chains starting from this queue and from `new_owner` (neither
+    ///   containing `self.owner()` downstream) are held by the active (finalized) transaction.
+    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
+    ///   current CPU.
+    /// - Other than `self`, no conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of
+    ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or
+    ///   `WaitQueueInheritedSchedulerState` exists across the call for `self.owner()` or any node
+    ///   in those PI chains.
     unsafe fn assign_owner_internal(
         &mut self,
         new_owner: Option<&Thread>,
@@ -3833,11 +3886,13 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the transaction is finalized, that the PI chain starting from
-    /// `self.owner_thread()` (if `Some`) is locked by the active transaction, and that no
-    /// [`ChainLockProof`] or [`OwnerGuard`] for any node in `self`'s downstream PI chain (other
-    /// than `self`) is live or used during or after the call (as required by
-    /// [`Self::assign_owner_internal`] and [`OwnedWaitQueue::unlock_pi_chain_common`]).
+    /// The caller must ensure that the transaction is finalized, that interrupts and preemption
+    /// are disabled with no scheduler `queue_lock_` held on the current CPU, that the acyclic PI
+    /// chain starting from `self.owner_thread()` (if `Some`) is locked by the active transaction,
+    /// and that no [`ChainLockProof`], [`OwnerGuard`], or scheduler/storage borrow for
+    /// `self.owner()` or any node in `self`'s downstream PI chain (other than `self`) is live or
+    /// used during or after the call (as required by [`Self::assign_owner_internal`] and
+    /// [`OwnedWaitQueue::unlock_pi_chain_common`]).
     #[inline(always)]
     unsafe fn clear_and_unlock_owner_locked(
         &mut self,
@@ -3863,8 +3918,9 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     /// # Safety
     ///
     /// The caller must ensure that `t` is live, locked by the finalized transaction `clt_token`
-    /// with no other proof or guard for `t` live, and blocked in `self.owner()`, and that
-    /// `self.owner_thread()` is `None`.
+    /// with no other proof, guard, or scheduler/storage borrow for `t` or `self.owner()` live, and
+    /// blocked in `self.owner()`, that `self.owner_thread()` is `None`, and that interrupts and
+    /// preemption are disabled with no scheduler `queue_lock_` held on the current CPU.
     #[inline(always)]
     unsafe fn dequeue_waiter_and_update_pi_locked<H: IWakeRequeueHook + ?Sized>(
         &mut self,
@@ -3972,7 +4028,11 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
     ///   `option == WakeOption::AssignOwner`) is dereferenced after this call unless the caller
     ///   otherwise keeps that thread alive.
     /// - The active transaction has been finalized via
-    ///   [`ChainLockTransaction::finalize`](crate::kconcurrent::ChainLockTransaction::finalize).
+    ///   [`ChainLockTransaction::finalize`](crate::kconcurrent::ChainLockTransaction::finalize),
+    ///   interrupts and preemption are disabled, no scheduler `queue_lock_` is held on the current
+    ///   CPU, and no conflicting borrow of `SchedulerState`, `inherited_scheduler_state_storage`
+    ///   `KCell`, or `WaitQueueInheritedSchedulerState` exists across the call for `self.owner()`,
+    ///   its downstream PI chain, or `threads`.
     /// - If `option == WakeOption::AssignOwner`, `threads` contains at most one thread.
     pub(crate) unsafe fn wake_threads_locked<H: IWakeRequeueHook + ?Sized>(
         &mut self,
@@ -4181,7 +4241,11 @@ impl OwnedWaitQueue {
     ///   `&mut Thread` for it is live across this call.
     /// - If `thread` is `Some(t)`, the caller must subsequently unblock `t` via
     ///   [`scheduler::unblock`] before ending the transaction.
-    /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`].
+    /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`],
+    ///   interrupts and preemption are disabled, no scheduler `queue_lock_` is held on the current
+    ///   CPU, and no borrow of `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or
+    ///   `WaitQueueInheritedSchedulerState` for the queue, its downstream PI chain, or `thread` is
+    ///   live across this call.
     #[inline]
     pub(crate) unsafe fn dequeue_one_and_release_locked<H: IWakeRequeueHook + ?Sized>(
         guard: WakeOneGuard<'_>,
@@ -4276,7 +4340,11 @@ impl OwnedWaitQueue {
     /// - Neither `thread` nor [`WakeThreadsResult::owner`] (when
     ///   `option == WakeOption::AssignOwner`) is dereferenced after this call unless the caller
     ///   otherwise keeps the thread alive.
-    /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`].
+    /// - The active transaction has been finalized via [`ChainLockTransaction::finalize`],
+    ///   interrupts and preemption are disabled, no scheduler `queue_lock_` is held on the current
+    ///   CPU, and no borrow of `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or
+    ///   `WaitQueueInheritedSchedulerState` for the queue, its downstream PI chain, or `thread` is
+    ///   live across this call.
     #[inline]
     unsafe fn wake_one_and_release_locked<H: IWakeRequeueHook + ?Sized>(
         guard: WakeOneGuard<'_>,
@@ -4709,7 +4777,11 @@ impl OwnedWaitQueue {
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - The active transaction has not yet been finalized, and `self.lock()` is not held by it.
+    /// - The active transaction has not yet been finalized, `self.lock()` is not held by it,
+    ///   interrupts and preemption are disabled, no scheduler `queue_lock_` is held on the current
+    ///   CPU, and no conflicting proof, guard, or scheduler/storage borrow exists across the call
+    ///   for `self`, its owner's PI chain, or `new_owner.owner()`'s PI chain (other than
+    ///   `new_owner`).
     /// - `new_owner.owner()` has been started (`state != Initial`, so that
     ///   [`ChainLockProof::can_own_wait_queues`] is valid).
     /// - `new_owner.owner()`'s downstream PI chain is either empty (not blocked in any wait queue)
@@ -4877,7 +4949,10 @@ impl OwnedWaitQueue {
     ///
     /// The caller must ensure that:
     /// - `current_thread.owner()` is the valid, currently executing [`Thread`] in a valid state to
-    ///   block (not holding any spinlocks).
+    ///   block (not holding any spinlocks, including any scheduler `queue_lock_`), with interrupts
+    ///   and preemption disabled and no conflicting proof, guard, or scheduler/storage borrow live
+    ///   across the call for `guard.owner()`, `current_thread.owner()`, or the locked PI chains
+    ///   (other than `guard` and `current_thread`).
     /// - `guard.owner()` remains alive and valid at its pinned address for the entire duration
     ///   that `current_thread.owner()` remains blocked in `guard.owner()`, and remains allocated
     ///   until this call returns (even if it is no longer valid as a wait queue once
@@ -5457,7 +5532,10 @@ impl OwnedWaitQueue {
     ///
     /// The caller must ensure that `details`, `guard`, and `requeue_target_guard` were produced by
     /// a preceding successful call to [`Self::lock_for_requeue_operation_or_backoff`] in the
-    /// current transaction, with no intervening mutations, and that the transaction is finalized.
+    /// current transaction, with no intervening mutations, that the transaction is finalized with
+    /// interrupts and preemption disabled and no scheduler `queue_lock_` held on the current CPU,
+    /// and that no conflicting proof, guard, or scheduler/storage borrow exists across the call
+    /// for the queues, locked threads, or locked PI chains.
     #[allow(clippy::too_many_arguments)]
     unsafe fn wake_and_requeue_internal<
         WH: IWakeRequeueHook + ?Sized,
@@ -5710,88 +5788,6 @@ impl OwnedWaitQueue {
         guard.release();
         wtr
     }
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::AssertNotOwned()`.
-///
-/// # Safety
-///
-/// `wait_queue` must point to a live [`OwnedWaitQueue`] which satisfies the preconditions of
-/// [`OwnedWaitQueue::assert_not_owned`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_assert_not_owned(
-    wait_queue: *const bindings::OwnedWaitQueue,
-) {
-    debug_assert!(!wait_queue.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ caller (`TA_NO_THREAD_SAFETY_ANALYSIS`) guarantees that `owner_` cannot be
-    // concurrently mutated (the lock is held, or the queue is quiescent).
-    unsafe { owq.assert_not_owned() };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::AssertSafeForPooling()`.
-///
-/// # Safety
-///
-/// `wait_queue` must point to a live [`OwnedWaitQueue`] which satisfies the preconditions of
-/// [`OwnedWaitQueue::assert_safe_for_pooling`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_assert_safe_for_pooling(
-    wait_queue: *const bindings::OwnedWaitQueue,
-) {
-    debug_assert!(!wait_queue.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ caller (`TA_NO_THREAD_SAFETY_ANALYSIS`) guarantees that the queue cannot be
-    // concurrently mutated (it is quiescent while being returned to the pool).
-    unsafe { owq.assert_safe_for_pooling() };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::~OwnedWaitQueue()`.
-///
-/// # Safety
-///
-/// `wait_queue` must point to a live [`OwnedWaitQueue`] which is being destroyed with no
-/// concurrent accesses.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_destroy(wait_queue: *mut bindings::OwnedWaitQueue) {
-    debug_assert!(!wait_queue.is_null());
-    // SAFETY: C++ passes `this` from the destructor, a non-null pointer to a live
-    // `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: An object being destroyed by C++ is not concurrently accessed.
-    unsafe { owq.teardown() };
-}
-
-/// C++ FFI entry point for `OwnedWaitQueue::GetEffectiveProfile()`.
-///
-/// # Safety
-///
-/// `wait_queue` must point to a live [`OwnedWaitQueue`] whose lock is held by the active
-/// transaction, and `out_profile` must be valid for writes of an `EffectiveProfile`.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/owned_wait_queue.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_owned_wait_queue_get_effective_profile(
-    wait_queue: *const bindings::OwnedWaitQueue,
-    out_profile: *mut bindings::SchedulerState_EffectiveProfile,
-) {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!out_profile.is_null());
-    // SAFETY: C++ passes `this`, a non-null pointer to a live `OwnedWaitQueue`.
-    let owq: &OwnedWaitQueue = unsafe { &*wait_queue.cast::<OwnedWaitQueue>() };
-    // SAFETY: The C++ declaration is `TA_REQ(get_lock())`, and the proof is only used for reads.
-    let proof = unsafe { ChainLockProof::assume_held_unchecked(owq) };
-    // SAFETY: `out_profile` points to a C++ `SchedulerState::EffectiveProfile` in the caller's
-    // frame, which has the same layout as `EffectiveProfile`.
-    unsafe { out_profile.cast::<EffectiveProfile>().write(proof.get_effective_profile()) };
 }
 
 /// Unit tests for the Rust `OwnedWaitQueue` implementation.

@@ -95,10 +95,6 @@ FFI_ALWAYS_INLINE Thread* cpp_thread_current_get() { return Thread::Current::Get
 FFI_ALWAYS_INLINE void cpp_thread_set_ready(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
   thread->set_ready();
 }
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_unblock_list_pop_back(Thread::UnblockList* list) {
-  return list->pop_back();
-}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void* cpp_thread_get_queue_node(Thread* t) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -109,18 +105,6 @@ FFI_ALWAYS_INLINE void* cpp_thread_get_queue_node(Thread* t) TA_NO_THREAD_SAFETY
 FFI_ALWAYS_INLINE SchedulerState* cpp_thread_get_scheduler_state(Thread* t)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return &t->scheduler_state();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE SchedulerState::WaitQueueInheritedSchedulerState* cpp_owq_get_inherited_state(
-    OwnedWaitQueue* owq) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return owq->inherited_scheduler_state_storage();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const SchedulerState::WaitQueueInheritedSchedulerState*
-cpp_owq_get_inherited_state_const(const OwnedWaitQueue* owq) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return owq->inherited_scheduler_state_storage();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

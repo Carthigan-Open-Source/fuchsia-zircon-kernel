@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <kernel/ffi.h>
-#include <kernel/owned_wait_queue.h>
 #include <kernel/scheduler.h>
 #include <ktl/memory.h>
 #include <ktl/type_traits.h>
@@ -76,67 +75,6 @@ FFI_ALWAYS_INLINE void cpp_save_state_list_destroy(Thread::SaveStateList* holder
 }
 
 }  // extern "C"
-
-template <>
-void Scheduler::UpstreamThreadBaseProfileChanged<Thread>(const Thread& upstream, Thread& target) {
-  rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(&upstream, &target);
-}
-template <>
-void Scheduler::UpstreamThreadBaseProfileChanged<OwnedWaitQueue>(const Thread& upstream,
-                                                                 OwnedWaitQueue& target) {
-  rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_owq(&upstream, &target);
-}
-
-template <>
-void Scheduler::JoinNodeToPiGraph<Thread, Thread>(const Thread& upstream, Thread& target,
-                                                  ForceInheritance force_inheritance) {
-  rust_kernel_scheduler_pi_join_thread_thread(&upstream, &target, force_inheritance);
-}
-template <>
-void Scheduler::JoinNodeToPiGraph<Thread, OwnedWaitQueue>(const Thread& upstream,
-                                                          OwnedWaitQueue& target,
-                                                          ForceInheritance force_inheritance) {
-  rust_kernel_scheduler_pi_join_thread_owq(&upstream, &target, force_inheritance);
-}
-template <>
-void Scheduler::JoinNodeToPiGraph<OwnedWaitQueue, Thread>(const OwnedWaitQueue& upstream,
-                                                          Thread& target,
-                                                          ForceInheritance force_inheritance) {
-  rust_kernel_scheduler_pi_join_owq_thread(&upstream, &target, force_inheritance);
-}
-template <>
-void Scheduler::JoinNodeToPiGraph<OwnedWaitQueue, OwnedWaitQueue>(
-    const OwnedWaitQueue& upstream, OwnedWaitQueue& target, ForceInheritance force_inheritance) {
-  rust_kernel_scheduler_pi_join_owq_owq(&upstream, &target, force_inheritance);
-}
-
-template <>
-void Scheduler::SplitNodeFromPiGraph<Thread, Thread>(
-    Thread& upstream, Thread& target, const SchedulerState::EffectiveProfile* old_target_ep) {
-  // A target thread stores its effective profile prior to recomputing it, so
-  // only OwnedWaitQueue targets supply the old effective profile.
-  DEBUG_ASSERT(old_target_ep == nullptr);
-  rust_kernel_scheduler_pi_split_thread_thread(&upstream, &target);
-}
-template <>
-void Scheduler::SplitNodeFromPiGraph<Thread, OwnedWaitQueue>(
-    Thread& upstream, OwnedWaitQueue& target,
-    const SchedulerState::EffectiveProfile* old_target_ep) {
-  rust_kernel_scheduler_pi_split_thread_owq(&upstream, &target, old_target_ep);
-}
-template <>
-void Scheduler::SplitNodeFromPiGraph<OwnedWaitQueue, Thread>(
-    OwnedWaitQueue& upstream, Thread& target,
-    const SchedulerState::EffectiveProfile* old_target_ep) {
-  DEBUG_ASSERT(old_target_ep == nullptr);
-  rust_kernel_scheduler_pi_split_owq_thread(&upstream, &target);
-}
-template <>
-void Scheduler::SplitNodeFromPiGraph<OwnedWaitQueue, OwnedWaitQueue>(
-    OwnedWaitQueue& upstream, OwnedWaitQueue& target,
-    const SchedulerState::EffectiveProfile* old_target_ep) {
-  rust_kernel_scheduler_pi_split_owq_owq(&upstream, &target, old_target_ep);
-}
 
 static_assert(sizeof(Thread::SaveStateList) == 8);
 static_assert(alignof(Thread::SaveStateList) == 8);

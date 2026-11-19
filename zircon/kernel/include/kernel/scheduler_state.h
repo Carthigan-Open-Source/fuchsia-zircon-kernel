@@ -633,7 +633,6 @@ class SchedulerState {
 
  private:
   friend class Scheduler;
-  friend class OwnedWaitQueue;
   friend class WaitQueue;
   friend class WaitQueueBase;
 

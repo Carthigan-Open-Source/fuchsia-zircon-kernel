@@ -26,12 +26,12 @@ use super::signal_observer::SignalObserver;
 pub unsafe extern "C" fn rust_signal_observer_on_match(
     observer: *mut SignalObserver,
     signals: zx_signals_t,
-    queue_to_own: *mut OwnedWaitQueue,
+    queue_to_own: *mut c_void,
 ) {
-    // SAFETY: Caller guarantees `queue_to_own` is null or valid for the duration of the call, and
-    // upholds all `SignalObserver::on_match` preconditions.
+    // SAFETY: Caller guarantees `queue_to_own` is null or a valid `OwnedWaitQueue` for the
+    // duration of the call, and upholds all `SignalObserver::on_match` preconditions.
     unsafe {
-        SignalObserver::on_match(observer, signals, queue_to_own.as_ref());
+        SignalObserver::on_match(observer, signals, queue_to_own.cast::<OwnedWaitQueue>().as_ref());
     }
 }
 

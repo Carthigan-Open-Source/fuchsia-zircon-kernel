@@ -53,7 +53,6 @@
 #include <lockdep/thread_lock_state.h>
 #include <vm/kstack.h>
 
-class OwnedWaitQueue;
 class ThreadDispatcher;
 class VmAspace;
 struct WaitQueueLockOps;
@@ -1085,9 +1084,6 @@ struct Thread : public ChainLockable {
   friend inline Thread* arch_get_current_thread();
   friend inline void arch_set_current_thread(Thread*);
 
-  // OwnedWaitQueues manipulate wait queue state.
-  friend class OwnedWaitQueue;
-
   // Packs a C++ callable (or nullptr) into a `(func, ctx)` pair for the Rust
   // `zr::SendInlineFnMut` FFI setter shims.
   template <typename... Args>
@@ -1134,7 +1130,10 @@ struct Thread : public ChainLockable {
   SchedulerState scheduler_state_ TA_GUARDED(get_lock());
   SchedulerQueueState scheduler_queue_state_ TA_GUARDED(scheduler_variable_lock_);
   WaitQueueCollection::ThreadState wait_queue_state_ TA_GUARDED(get_lock());
-  fbl::DoublyLinkedList<OwnedWaitQueue*> owned_wait_queues_ TA_GUARDED(get_lock());
+  // Rust-owned `OwnedWaitQueueList` (`fbl::DoublyLinkedList<NonNull<OwnedWaitQueue>>`),
+  // initialized and dropped in Rust.
+  [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> owned_wait_queues_
+      TA_GUARDED(get_lock());
   TaskState task_state_;
   PreemptionState preemption_state_;
   MemoryAllocationState memory_allocation_state_;
@@ -1158,12 +1157,12 @@ struct Thread : public ChainLockable {
 
   // Saved by SignalPolicyException() to store the type of policy error, and
   // passed to exception disptach in ProcessPendingSignals().
-  uint32_t extra_policy_exception_code_ TA_GUARDED(get_lock()) = 0;
-  uint32_t extra_policy_exception_data_ TA_GUARDED(get_lock()) = 0;
+  [[maybe_unused]] uint32_t extra_policy_exception_code_ TA_GUARDED(get_lock()) = 0;
+  [[maybe_unused]] uint32_t extra_policy_exception_data_ TA_GUARDED(get_lock()) = 0;
 
   // Is this thread allowed to own wait queues?  Set to false by a thread as
   // it exits, but before it reaches the DEAD state.
-  bool can_own_wait_queues_ TA_GUARDED(get_lock()) = true;
+  [[maybe_unused]] bool can_own_wait_queues_ TA_GUARDED(get_lock()) = true;
 
   // Strong reference to user thread if one exists for this thread.
   // In the common case freeing Thread will also free ThreadDispatcher when this
@@ -1188,7 +1187,7 @@ struct Thread : public ChainLockable {
   void* recursive_object_deletion_list_ = nullptr;
 
   // This always includes the trailing NUL.
-  char name_[ZX_MAX_NAME_LEN]{};
+  [[maybe_unused]] char name_[ZX_MAX_NAME_LEN]{};
 
   // Buffering for Debuglog output.
   Linebuffer linebuffer_;
@@ -1211,7 +1210,7 @@ struct Thread : public ChainLockable {
   // TODO(johngro): What to do about this?  Should it be protected by the
   // thread's lock?  Does the thread's lock need to be held exclusively when a
   // thread's migrate function is called?
-  bool migrate_pending_ TA_GUARDED(get_lock()){};
+  [[maybe_unused]] bool migrate_pending_ TA_GUARDED(get_lock()){};
 
   // Provides a way to execute custom logic when a thread must be migrated between CPUs.
   // Rust-owned `Option<MigrateFn>` (`zr::SendInlineFnMut`), initialized and dropped in Rust.
@@ -1254,7 +1253,7 @@ struct Thread : public ChainLockable {
   //
   // It can only be accessed by the thread's current CPU. Hence, preemption must
   // be disabled while accessing it.
-  ThreadStallState memory_stall_state_ TA_GUARDED(preempt_disabled_token) =
+  [[maybe_unused]] ThreadStallState memory_stall_state_ TA_GUARDED(preempt_disabled_token) =
       ThreadStallState::IgnoredKernelOnly;
   // LINT.ThenChange(
   //   //zircon/kernel/kernel/thread.rs:ThreadLayout,

@@ -427,9 +427,10 @@ pub type SaveStateList = fbl::SinglyLinkedList<NonNull<Thread>, SaveStateListTag
 /// The list of `OwnedWaitQueue`s a [`Thread`] owns.
 pub type OwnedWaitQueueList = DoublyLinkedList<NonNull<OwnedWaitQueue>>;
 
-// `Thread::owned_wait_queues_`, `ThreadList`, and `MigrateList` are `fbl::DoublyLinkedList`s
-// whose only non-ZST field is their `head` pointer (relied upon by `for_each_thread_raw` and
-// `call_migrate_fn_for_cpu` for raw-pointer traversal).
+// `OwnedWaitQueueList`, `ThreadList`, and `MigrateList` are `fbl::DoublyLinkedList`s whose only
+// non-ZST field is their `head` pointer (relied upon by `for_each_thread_raw` and
+// `call_migrate_fn_for_cpu` for raw-pointer traversal, and matched by `Thread::owned_wait_queues_`
+// `OpaqueStorage` in `thread.h`).
 static_assert!(size_of::<OwnedWaitQueueList>() == size_of::<*mut c_void>());
 static_assert!(align_of::<OwnedWaitQueueList>() == align_of::<*mut c_void>());
 static_assert!(size_of::<ThreadList>() == size_of::<*mut c_void>());
@@ -1647,6 +1648,7 @@ pub struct Thread {
     // Guard: `get_lock()`; each member of `ThreadState` carries its own cell type.
     #[pin]
     pub(super) wait_queue_state: ThreadState,
+    // Guard: `get_lock()`. Matches `Thread::owned_wait_queues_` `OpaqueStorage` in `thread.h`.
     #[pin]
     owned_wait_queues: KCell<OwnedWaitQueueList, ThreadLockClass>,
     #[pin]

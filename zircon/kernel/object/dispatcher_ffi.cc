@@ -40,7 +40,7 @@ FFI_ALWAYS_INLINE zx_signals_t cpp_dispatcher_raise_signals_locked(
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dispatcher_notify_observers_locked(
     Dispatcher* disp, zx_signals_t signals, void* queue_to_own) TA_NO_THREAD_SAFETY_ANALYSIS {
-  disp->NotifyObserversLocked(signals, static_cast<OwnedWaitQueue*>(queue_to_own));
+  disp->NotifyObserversLocked(signals, queue_to_own);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

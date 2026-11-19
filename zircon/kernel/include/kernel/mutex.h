@@ -22,7 +22,6 @@
 #include <kernel/lock_trace_config.h>
 #include <kernel/lock_validation_guard.h>
 #include <kernel/lockdep.h>
-#include <kernel/owned_wait_queue.h>
 #include <kernel/spin_tracing_config.h>
 #include <kernel/thread.h>
 

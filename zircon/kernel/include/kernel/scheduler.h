@@ -31,7 +31,6 @@
 #include <kernel/dpc.h>
 #include <kernel/ffi.h>
 #include <kernel/mp.h>
-#include <kernel/owned_wait_queue.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
 #include <kernel/thread.h>
@@ -141,12 +140,8 @@ void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace);
 WaitQueueBase* cpp_thread_get_blocking_wait_queue(const Thread* thread);
 void cpp_wait_queue_update_blocked_thread_effective_profile(WaitQueueBase* wq, Thread* thread);
 const ChainLock* cpp_wait_queue_get_lock(const WaitQueueBase* wq);
-SchedulerState::WaitQueueInheritedSchedulerState* cpp_owq_get_inherited_state(OwnedWaitQueue* owq);
-const SchedulerState::WaitQueueInheritedSchedulerState* cpp_owq_get_inherited_state_const(
-    const OwnedWaitQueue* owq);
 SchedUtilization cpp_scheduler_get_normalized_utilization(const Scheduler* sched);
 void cpp_thread_set_ready(Thread* thread);
-Thread* cpp_unblock_list_pop_back(Thread::UnblockList* list);
 
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);
@@ -160,25 +155,6 @@ void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
 void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
 
-void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_thread(const Thread* upstream,
-                                                                          Thread* target);
-void rust_kernel_scheduler_pi_upstream_thread_base_profile_changed_owq(const Thread* upstream,
-                                                                       OwnedWaitQueue* target);
-void rust_kernel_scheduler_pi_join_thread_thread(const Thread* upstream, Thread* target,
-                                                 ForceInheritance force_inheritance);
-void rust_kernel_scheduler_pi_join_thread_owq(const Thread* upstream, OwnedWaitQueue* target,
-                                              ForceInheritance force_inheritance);
-void rust_kernel_scheduler_pi_join_owq_thread(const OwnedWaitQueue* upstream, Thread* target,
-                                              ForceInheritance force_inheritance);
-void rust_kernel_scheduler_pi_join_owq_owq(const OwnedWaitQueue* upstream, OwnedWaitQueue* target,
-                                           ForceInheritance force_inheritance);
-void rust_kernel_scheduler_pi_split_thread_thread(Thread* upstream, Thread* target);
-void rust_kernel_scheduler_pi_split_thread_owq(
-    Thread* upstream, OwnedWaitQueue* target,
-    const SchedulerState::EffectiveProfile* old_target_ep);
-void rust_kernel_scheduler_pi_split_owq_thread(OwnedWaitQueue* upstream, Thread* target);
-void rust_kernel_scheduler_pi_split_owq_owq(OwnedWaitQueue* upstream, OwnedWaitQueue* target,
-                                            const SchedulerState::EffectiveProfile* old_target_ep);
 void rust_kernel_scheduler_state_recompute_effective_profile(SchedulerState* state);
 int32_t rust_kernel_effective_profile_get_weight_or_packed_deadline_params(
     SchedulerState::EffectiveProfile* ep);
@@ -368,47 +344,6 @@ class Scheduler {
   static void MigrateUnpinnedThreads() {
     rust_kernel_scheduler_migrate_unpinned_threads(Get(arch_curr_cpu_num()));
   }
-
-  // Called when the base profile of a thread (|upstream|) which exists upstream
-  // of |target| has changed its base profile.  It is possible for the rules
-  // regarding scheduling penalties base profile changes to be slightly
-  // different for when a thread's effective profile changes as a result of its
-  // own base profile changing, vs the base profile of a thread which exists
-  // upstream of it in a PI graph.  Because of this, the two scenarios are
-  // handled separately using two different methods.
-  template <typename TargetType>
-  static void UpstreamThreadBaseProfileChanged(const Thread& upstream, TargetType& target)
-      TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(upstream),
-             ChainLockable::GetLock(target), preempt_disabled_token);
-
-  // Called when a thread (|upstream|) blocks in an OwnedWaitQueue, and the
-  // target of that OWQ (|target|) is running or runnable.  At the point that
-  // this method is called, propagation of the static profile pressure
-  // parameters (weight, deadline utilization, and minimum deadline) should have
-  // already been propagated to |target|, and its EffectiveProfile should be
-  // dirty.  This method is called in order to update the dynamic scheduling
-  // parameters (start time, finish time, time slice remaining) of |target| as
-  // needed because of the join operation.
-  template <typename UpstreamType, typename TargetType>
-  static void JoinNodeToPiGraph(const UpstreamType& upstream, TargetType& target,
-                                ForceInheritance force_inheritance)
-      TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(upstream),
-             ChainLockable::GetLock(target), preempt_disabled_token);
-
-  // Called when a thread (|upstream|) unblocks from an OwnedWaitQueue and
-  // leaves the PI graph whose running or runnable target is |target|.
-  //
-  // At the point that this method is called, propagation of the static profile
-  // pressure parameters (weight, deadline utilization, and minimum deadline)
-  // should have already been propagated to |target|, and its EffectiveProfile
-  // should be dirty.  This method is called in order to update the dynamic
-  // scheduling parameters (start time, finish time, time slice remaining) in
-  // both |target| and |upstream| as needed because of the split operation.
-  template <typename UpstreamType, typename TargetType>
-  static void SplitNodeFromPiGraph(UpstreamType& upstream, TargetType& target,
-                                   const SchedulerState::EffectiveProfile* old_target_ep = nullptr)
-      TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(upstream),
-             ChainLockable::GetLock(target), preempt_disabled_token);
 
   // Peek at the current active mask for all schedulers.
   //

@@ -530,7 +530,7 @@ impl Event {
                         drop(front_proof);
                         if assigned.is_err() {
                             core::hint::cold_path();
-                            while let Some(t) = unblock_list.as_mut().as_list().pop_front() {
+                            while let Some(t) = unblock_list.as_mut().pop_front() {
                                 // SAFETY: `t` is blocked in `event.wait` (so live); its lock was
                                 // acquired by `lock_for_wake_*_in_place` in this transaction with
                                 // no guard or proof left, and is released exactly once here.
@@ -726,20 +726,12 @@ pub unsafe extern "C" fn rust_event_wait_worker(
 ///
 /// # Safety
 /// `event` must point to a valid, initialized `Event` that stays live through the signal operation
-/// (see [`Event::signal_worker`]), `queue_to_own` must be null or point to a valid, initialized
-/// `OwnedWaitQueue`, and no `ChainLockTransaction` may be active on this CPU.
+/// (see [`Event::signal_worker`]), and no `ChainLockTransaction` may be active on this CPU.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_event_signal(
-    event: *const Event,
-    wait_result: zx_status_t,
-    queue_to_own: *mut OwnedWaitQueue,
-) {
-    // SAFETY: The caller guarantees `queue_to_own` is null or a valid `OwnedWaitQueue`; only a
-    // shared reference is formed, all mutation goes through its locked cells.
-    let queue_to_own: Option<&OwnedWaitQueue> = unsafe { queue_to_own.as_ref() };
+pub unsafe extern "C" fn rust_event_signal(event: *const Event, wait_result: zx_status_t) {
     // SAFETY: Forwarded from the caller; `event` is passed as `*const Event` so no `&Event`
     // outlives `wait.lock()` inside `signal_worker`.
-    unsafe { Event::signal_worker(event, Status::ok(wait_result), queue_to_own) };
+    unsafe { Event::signal_worker(event, Status::ok(wait_result), None) };
 }
 
 /// FFI entry point for `Event::Unsignal`.
