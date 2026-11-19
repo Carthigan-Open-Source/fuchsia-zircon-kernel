@@ -33,6 +33,7 @@ test_suite(
         "//zircon/system/ulib/runtests-utils/test:tests",
         "//zircon/system/ulib/sysmem-version/test:sysmem-version-test-pkg",
         "//zircon/system/ulib/test-exceptions/test:tests",
+        "//zircon/system/ulib/trace-engine/test:tests",
         "//zircon/system/ulib/trace-provider/test:tests",
         "//zircon/system/ulib/trace-test-utils:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",

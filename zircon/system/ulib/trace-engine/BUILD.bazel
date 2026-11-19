@@ -8,6 +8,18 @@ load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "buffer.cc",
+        "buffer.h",
+        "context_impl.h",
+        "hash_table.h",
+        "rolling_buffer.cc",
+        "rolling_buffer.h",
+    ],
+    visibility = ["//zircon/system/ulib/trace-engine/test:__pkg__"],
+)
+
 idk_cc_shared_library_zx(
     name = "trace-engine",
     srcs = [
