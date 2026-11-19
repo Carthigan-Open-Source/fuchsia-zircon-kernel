@@ -91,7 +91,7 @@ void PlatformDriverHandoffLate(const ArchPhysHandoff& arch_handoff) {
   // boot because we currently use the heap in the driver.  Consider moving to
   // static allocation so we can init early instead.
   if (arch_handoff.generic_timer_mmio_driver) {
-    Armv7MmioTimer::Init(*arch_handoff.generic_timer_mmio_driver.to_std());
+    Armv7MmioTimerInit(*arch_handoff.generic_timer_mmio_driver.to_std());
   }
 
   // If we have any SMMU descriptions in the ZBI, check the kernel.arm-smmu-mode
