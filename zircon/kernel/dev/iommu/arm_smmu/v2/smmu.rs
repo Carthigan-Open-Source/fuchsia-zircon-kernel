@@ -1387,6 +1387,12 @@ impl Smmu {
 
             let early_stream_ids = SmrValue::from_raw(sid, valid_stream_id_mask);
             for i in 0..self.num_smrgs() {
+                // A group adopted for an earlier entry of the list stays valid in hardware, and
+                // a later entry may name the same stream IDs, or others it also matches. It is
+                // already ours; adopting it twice would claim it twice.
+                if !guard.available_smrgs().test_bit(i) {
+                    continue;
+                }
                 let smr = Smr::read_at(&gr0_base, i);
 
                 // When attempting to decide whether or not to adopt an SMRG, we compute
