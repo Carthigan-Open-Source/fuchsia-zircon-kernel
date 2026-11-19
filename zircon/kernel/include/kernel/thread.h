@@ -55,7 +55,6 @@
 
 class ThreadDispatcher;
 class VmAspace;
-struct WaitQueueLockOps;
 struct Thread;
 
 // These forward declarations are needed so that Thread can friend
@@ -1334,27 +1333,5 @@ inline void PreemptionState::AssertCapabilityHeld(
     concurrent::CapabilityToken<PreemptionState>::TagType) {
   DEBUG_ASSERT(Thread::Current::preemption_state().PreemptIsEnabled() == false);
 }
-
-struct WaitQueueLockOps {
-  // Attempt to lock one or all threads for waking.
-  //
-  // When successful, removes the threads from the wait queue, moving them to a
-  // temporary unblock list and setting their wake result in the process.
-  // Callers may then perform any internal bookkeeping before dropping the queue
-  // lock, and finally waking the threads using Scheduler::Unblock.
-  //
-  // Returns std::nullopt in the case that a backoff condition is encountered.
-  static ktl::optional<Thread::UnblockList> LockForWakeAllInQueue(WaitQueue& queue,
-                                                                  zx_status_t wait_queue_error)
-      TA_REQ(chainlock_transaction_token, queue.get_lock());
-
-  // Same as LockForWakeAllInQueue(), but does not dequeue the threads from the wait queue.
-  static ktl::optional<Thread::UnblockList> LockForWakeAllInPlace(WaitQueue& queue)
-      TA_REQ(chainlock_transaction_token, queue.get_lock());
-
-  // Same as LockForWakeAllInPlace(), but only locks the first thread.
-  static ktl::optional<Thread::UnblockList> LockForWakeOneInPlace(WaitQueue& queue)
-      TA_REQ(chainlock_transaction_token, queue.get_lock());
-};
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_

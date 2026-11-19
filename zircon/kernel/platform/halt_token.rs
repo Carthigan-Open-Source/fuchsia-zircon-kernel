@@ -15,14 +15,17 @@ use zx_status::Status;
 
 static G_INSTANCE: LazyInit<HaltToken> = LazyInit::uninit();
 
-fn halt_token_init(_level: init::LkInitLevel) {
-    // SAFETY: `LK_INIT_LEVEL_EARLIEST` primary-CPU hooks run once on the boot CPU with interrupts
-    // disabled before threading or secondary CPUs start, and `HaltToken::init` does not access
-    // `G_INSTANCE`, so `init_pin` is serialized with respect to all other accesses to `G_INSTANCE`.
-    let Ok(()) = unsafe { Pin::static_ref(&G_INSTANCE).init_pin(HaltToken::init()) };
-}
-
-init::lk_init_hook!(halt_token, halt_token_init, init::LK_INIT_LEVEL_EARLIEST);
+init::lk_init_hook!(
+    halt_token,
+    |_level| {
+        // SAFETY: `LK_INIT_LEVEL_EARLIEST` primary-CPU hooks run once on the boot CPU with
+        // interrupts disabled before threading or secondary CPUs start, and `HaltToken::init` does
+        // not access `G_INSTANCE`, so `init_pin` is serialized with respect to all other accesses
+        // to `G_INSTANCE`.
+        let Ok(()) = unsafe { Pin::static_ref(&G_INSTANCE).init_pin(HaltToken::init()) };
+    },
+    init::LK_INIT_LEVEL_EARLIEST
+);
 
 /// This object is used to coordinate concurrent halt/reboot operations.
 ///

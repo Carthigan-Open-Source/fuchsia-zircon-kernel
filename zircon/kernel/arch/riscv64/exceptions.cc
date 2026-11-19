@@ -14,7 +14,6 @@
 #include <arch/arch_ops.h>
 #include <arch/regs.h>
 #include <arch/riscv64.h>
-#include <arch/thread.h>
 #include <kernel/ffi.h>
 #include <kernel/thread.h>
 #include <pretty/hexdump.h>

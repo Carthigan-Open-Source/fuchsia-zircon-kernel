@@ -17,7 +17,6 @@
 #include <kernel/preempt_disabled_token.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/timer.h>
-#include <kernel/wait_ffi.h>
 
 struct Thread;
 class WaitQueueCollection;
@@ -42,14 +41,6 @@ void rust_wait_queue_base_destroy(WaitQueueBase* wait_queue);
 uint32_t rust_wait_queue_base_magic(const WaitQueueBase* wait_queue);
 bool rust_wait_queue_base_is_empty(const WaitQueueBase* wait_queue);
 uint32_t rust_wait_queue_base_count(const WaitQueueBase* wait_queue);
-zx_status_t rust_wait_queue_base_block_etc_preamble(WaitQueueBase* wait_queue,
-                                                    Thread* current_thread,
-                                                    const Deadline* deadline, uint32_t signal_mask,
-                                                    ResourceOwnership reason,
-                                                    Interruptible interruptible);
-zx_status_t rust_wait_queue_base_block_etc_postamble(const WaitQueueBase* wait_queue,
-                                                     Thread* current_thread,
-                                                     const Deadline* deadline);
 void rust_wait_queue_base_dequeue(WaitQueueBase* wait_queue, Thread* t,
                                   zx_status_t wait_queue_error);
 void rust_wait_queue_base_validate_queue(const WaitQueueBase* wait_queue);
@@ -192,15 +183,6 @@ class WaitQueueBase : public ChainLockable {
 
   explicit constexpr WaitQueueBase(uint32_t magic) : magic_(magic) {}
   ~WaitQueueBase();
-
-  inline zx_status_t BlockEtcPreamble(Thread* current_thread, const Deadline& deadline,
-                                      uint signal_mask, ResourceOwnership reason,
-                                      Interruptible interruptible)
-      TA_REQ(get_lock(), ChainLockable::GetLock(*current_thread));
-
-  inline zx_status_t BlockEtcPostamble(Thread* current_thread, const Deadline& deadline)
-      TA_EXCL(get_lock())
-          TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(*current_thread));
 
   void Dequeue(Thread* t, zx_status_t wait_queue_error)
       TA_REQ(get_lock(), ChainLockable::GetLock(*t));

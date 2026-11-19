@@ -196,7 +196,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [ "cpp_wait_queue_.*" ]
   type_allowlist = [
     "ResourceOwnership",
     "Interruptible",

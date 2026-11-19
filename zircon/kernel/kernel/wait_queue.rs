@@ -1894,12 +1894,12 @@ impl ChainLockProof<'_, WaitQueue> {
 
 /// Operations for locking threads in a [`WaitQueue`] for waking.
 ///
-/// The `ktl::optional<Thread::UnblockList>` results of the C++ API become a `bool` plus the
-/// `unblock_list` out-parameter (a [`ThreadUnblockList`] is pinned, so it cannot be returned by
-/// value): `unblock_list` must be empty on entry; on `true` it holds the threads to wake, each
-/// with its lock held by the active transaction and no guard or proof left for it, so the caller
-/// must eventually release those locks (normally via [`scheduler::unblock_list`]); on `false` (a
-/// backoff condition was encountered) it is left empty and no thread lock is held.
+/// Each operation takes a pinned `unblock_list` out-parameter (a [`ThreadUnblockList`] is `!Unpin`,
+/// so it cannot be returned by value) and returns a `bool`: `unblock_list` must be empty on entry;
+/// on `true` it holds the threads to wake, each with its lock held by the active transaction and no
+/// guard or proof left for it, so the caller must eventually release those locks (normally via
+/// [`scheduler::unblock_list`]); on `false` (a backoff condition was encountered) it is left empty
+/// and no thread lock is held.
 pub struct WaitQueueLockOps;
 
 impl WaitQueueLockOps {
@@ -2160,120 +2160,6 @@ impl BrwLockOps {
         // Out of threads to lock.  Whatever we have so far is our result.
         Some(count)
     }
-}
-
-// FFI entries for the C++ `WaitQueueLockOps` forwarders in `kernel/wait.cc`.
-//
-// Shared preconditions for every `rust_wait_queue_lock_ops_*` entry below:
-// - A `ChainLockTransaction` must be active on this CPU and not finalized (`assert_active` is
-//   debug-only; calling with no active transaction is UB in release).
-// - `queue` must be a valid `WaitQueue` whose lock is held by the active transaction's *current*
-//   token; this is checked only in debug builds (`debug_assert!`), so inside a reserved-token
-//   window the lock must have been `sync_token`ed. No Rust `ChainLockProof` for `queue` may be
-//   live.
-// - `unblock_list` must point to a valid, empty, pinned `Thread::UnblockList` (a nested type, so
-//   passed as `void*`) that is not otherwise accessed during the call. On success it receives the
-//   threads to wake, each with its lock held by the active transaction; the caller must
-//   eventually release those locks (normally via `Scheduler::Unblock`).
-
-/// Reborrows a C++-provided, empty `Thread::UnblockList` as a pinned [`ThreadUnblockList`].
-///
-/// # Safety
-///
-/// `list` must point to a valid, empty, properly constructed `Thread::UnblockList` that stays
-/// pinned and is not otherwise accessed for `'a`.
-unsafe fn unblock_list_out_param<'a>(list: *mut c_void) -> Pin<&'a mut ThreadUnblockList> {
-    // SAFETY: `ThreadUnblockList` is `repr(C)` over `UnblockList`, which shares C++
-    // `Thread::UnblockList`'s single-word sentinel-encoded head layout, and the caller guarantees
-    // validity, emptiness, exclusivity, and pinning.
-    let list = unsafe { Pin::new_unchecked(&mut *list.cast::<ThreadUnblockList>()) };
-    debug_assert!(list.is_empty());
-    list
-}
-
-/// Attempts to lock all threads in `queue` for waking and dequeues them with `wait_queue_error`;
-/// `false` on backoff.
-///
-/// # Safety
-///
-/// The shared preconditions above hold.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_lock_ops_lock_for_wake_all_in_queue(
-    queue: *const WaitQueue,
-    wait_queue_error: zx_status_t,
-    unblock_list: *mut c_void,
-) -> bool {
-    // SAFETY: A transaction is active by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY: The caller guarantees `queue` is a valid `WaitQueue`; only a shared reference is
-    // formed, all mutation goes through locked cells.
-    let queue = unsafe { &*queue };
-    debug_assert!(queue.lock().is_held(&token));
-    // SAFETY: The caller guarantees the active transaction holds `queue`'s lock for the call
-    // (checked above in debug builds) and that no live proof exists for it.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(queue) };
-    // SAFETY: `unblock_list` is a valid, empty, pinned `Thread::UnblockList` (precondition).
-    let unblock_list = unsafe { unblock_list_out_param(unblock_list) };
-    // SAFETY: `unblock_list` is empty, and the C++ caller takes over the locked threads.
-    unsafe {
-        WaitQueueLockOps::lock_for_wake_all_in_queue(
-            &mut proof,
-            Status::ok(wait_queue_error),
-            unblock_list,
-            &token,
-        )
-    }
-}
-
-/// Attempts to lock all threads in `queue` for waking without dequeuing them; `false` on backoff.
-///
-/// # Safety
-///
-/// The shared preconditions above hold.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_lock_ops_lock_for_wake_all_in_place(
-    queue: *const WaitQueue,
-    unblock_list: *mut c_void,
-) -> bool {
-    // SAFETY: A transaction is active by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY: The caller guarantees `queue` is a valid `WaitQueue`; only a shared reference is
-    // formed, all mutation goes through locked cells.
-    let queue = unsafe { &*queue };
-    debug_assert!(queue.lock().is_held(&token));
-    // SAFETY: The caller guarantees the active transaction holds `queue`'s lock for the call
-    // (checked above in debug builds) and that no live proof exists for it.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(queue) };
-    // SAFETY: `unblock_list` is a valid, empty, pinned `Thread::UnblockList` (precondition).
-    let unblock_list = unsafe { unblock_list_out_param(unblock_list) };
-    // SAFETY: `unblock_list` is empty, and the C++ caller takes over the locked threads.
-    unsafe { WaitQueueLockOps::lock_for_wake_all_in_place(&mut proof, unblock_list, &token) }
-}
-
-/// Attempts to lock the first thread in `queue` for waking without dequeuing it; `false` on
-/// backoff.
-///
-/// # Safety
-///
-/// The shared preconditions above hold.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_lock_ops_lock_for_wake_one_in_place(
-    queue: *const WaitQueue,
-    unblock_list: *mut c_void,
-) -> bool {
-    // SAFETY: A transaction is active by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY: The caller guarantees `queue` is a valid `WaitQueue`; only a shared reference is
-    // formed, all mutation goes through locked cells.
-    let queue = unsafe { &*queue };
-    debug_assert!(queue.lock().is_held(&token));
-    // SAFETY: The caller guarantees the active transaction holds `queue`'s lock for the call
-    // (checked above in debug builds) and that no live proof exists for it.
-    let mut proof = unsafe { ChainLockProof::assume_held_unchecked(queue) };
-    // SAFETY: `unblock_list` is a valid, empty, pinned `Thread::UnblockList` (precondition).
-    let unblock_list = unsafe { unblock_list_out_param(unblock_list) };
-    // SAFETY: `unblock_list` is empty, and the C++ caller takes over the locked threads.
-    unsafe { WaitQueueLockOps::lock_for_wake_one_in_place(&mut proof, unblock_list, &token) }
 }
 
 impl WaitQueue {
@@ -2823,86 +2709,6 @@ pub unsafe extern "C" fn rust_wait_queue_base_count(
     // SAFETY: Synchronized access to `wq` is guaranteed by the caller.
     let proof = unsafe { ChainLockProof::assume_held_unchecked(wq) };
     proof.count()
-}
-
-/// C++ FFI entry point for `WaitQueueBase::BlockEtcPreamble()`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `wait_queue`, `current_thread`, and `deadline` are valid non-null pointers to a live
-///   [`WaitQueueBase`], [`Thread`], and [`Deadline`].
-/// - Both `wait_queue`'s lock and `current_thread`'s lock are exclusively held by the caller.
-/// - All other preconditions of [`ChainLockProof::block_etc_preamble`] are satisfied.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_base_block_etc_preamble(
-    wait_queue: *mut bindings::WaitQueueBase,
-    current_thread: *mut bindings::Thread,
-    deadline: *const bindings::Deadline,
-    signal_mask: u32,
-    reason: bindings::ResourceOwnership,
-    interruptible: bindings::Interruptible,
-) -> zx_status_t {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!current_thread.is_null());
-    debug_assert!(!deadline.is_null());
-    // SAFETY: The caller guarantees `wait_queue`, `current_thread`, and `deadline` are valid,
-    // both `wait_queue`'s lock and `current_thread`'s lock are held, and the blocking preamble
-    // preconditions are satisfied.
-    unsafe {
-        let wq: &WaitQueueBase = &*wait_queue.cast::<WaitQueueBase>();
-        let thread: &Thread = &*current_thread.cast::<Thread>();
-        let dl: &Deadline = &*deadline.cast::<Deadline>();
-        let mut wq_proof = ChainLockProof::assume_held_unchecked(wq);
-        let mut t_proof = ChainLockProof::assume_held_unchecked(thread);
-        Status::result_into_raw(wq_proof.block_etc_preamble(
-            &mut t_proof,
-            dl,
-            signal_mask,
-            reason.into(),
-            interruptible.into(),
-        ))
-    }
-}
-
-/// C++ FFI entry point for `WaitQueueBase::BlockEtcPostamble()`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `wait_queue`, `current_thread`, and `deadline` are valid non-null pointers to a
-///   [`WaitQueueBase`], [`Thread`], and [`Deadline`].
-/// - An active [`ChainLockTransaction`] is finalized on the current CPU with `current_thread`'s
-///   lock held as the only held chain lock and `wait_queue`'s lock not held.
-/// - All other preconditions of [`WaitQueueBase::block_etc_postamble`] are satisfied.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_base_block_etc_postamble(
-    wait_queue: *const bindings::WaitQueueBase,
-    current_thread: *mut bindings::Thread,
-    deadline: *const bindings::Deadline,
-) -> zx_status_t {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!current_thread.is_null());
-    debug_assert!(!deadline.is_null());
-    // SAFETY: The caller guarantees `wait_queue`, `current_thread`, and `deadline` are valid,
-    // an active transaction is finalized with `current_thread`'s lock held and `wait_queue`'s
-    // lock not held, and the blocking postamble preconditions are satisfied.
-    unsafe {
-        let thread: &Thread = &*current_thread.cast::<Thread>();
-        let dl: &Deadline = &*deadline.cast::<Deadline>();
-        let token = ChainLockTransaction::mark_active();
-        let t_proof = ChainLockProof::assume_held_unchecked(thread);
-        Status::result_into_raw(WaitQueueBase::block_etc_postamble(
-            wait_queue.cast::<WaitQueueBase>(),
-            t_proof,
-            dl,
-            &token,
-        ))
-    }
 }
 
 /// C++ FFI entry point for `WaitQueueBase::Dequeue()`.

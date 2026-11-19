@@ -6,7 +6,6 @@
 
 import("//build/cpp/library_headers.gni")
 import("//build/zircon/zircon_cpu.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("platform") {

@@ -7,14 +7,15 @@
 #include <lib/system-topology.h>
 
 #include <kernel/cpu_distance_map.h>
-#include <kernel/topology.h>
 
 #include <ktl/enforce.h>
 
 // Entry points that stay in C++: their signatures or callees have no Rust
 // counterpart yet.
 
-void topology_init() {
+extern "C" void topology_init();
+
+extern "C" void topology_init() {
   // Setup the CPU distance map with the already initialized topology.
   const auto processor_count =
       static_cast<uint>(system_topology::GetSystemTopology().processor_count());

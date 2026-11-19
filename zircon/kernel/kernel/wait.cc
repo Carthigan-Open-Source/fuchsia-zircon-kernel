@@ -18,7 +18,6 @@
 #include <kernel/scheduler.h>
 #include <kernel/thread.h>
 #include <kernel/timer.h>
-#include <kernel/wait_queue_internal.h>
 #include <ktl/algorithm.h>
 #include <ktl/utility.h>
 
@@ -145,29 +144,4 @@ WaitQueueBase::~WaitQueueBase() { rust_wait_queue_base_destroy(this); }
 
 void WaitQueueBase::UpdateBlockedThreadEffectiveProfile(Thread& t) {
   rust_wait_queue_base_update_blocked_thread_effective_profile(this, &t);
-}
-
-ktl::optional<Thread::UnblockList> WaitQueueLockOps::LockForWakeAllInPlace(WaitQueue& queue) {
-  ktl::optional<Thread::UnblockList> res{ktl::in_place};
-  if (!rust_wait_queue_lock_ops_lock_for_wake_all_in_place(&queue, &*res)) {
-    res.reset();
-  }
-  return res;
-}
-
-ktl::optional<Thread::UnblockList> WaitQueueLockOps::LockForWakeAllInQueue(
-    WaitQueue& queue, zx_status_t wait_queue_error) {
-  ktl::optional<Thread::UnblockList> res{ktl::in_place};
-  if (!rust_wait_queue_lock_ops_lock_for_wake_all_in_queue(&queue, wait_queue_error, &*res)) {
-    res.reset();
-  }
-  return res;
-}
-
-ktl::optional<Thread::UnblockList> WaitQueueLockOps::LockForWakeOneInPlace(WaitQueue& queue) {
-  ktl::optional<Thread::UnblockList> res{ktl::in_place};
-  if (!rust_wait_queue_lock_ops_lock_for_wake_one_in_place(&queue, &*res)) {
-    res.reset();
-  }
-  return res;
 }
