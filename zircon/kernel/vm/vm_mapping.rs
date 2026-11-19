@@ -657,11 +657,6 @@ unsafe impl Send for VmMapping {}
 // held, or atomically.
 unsafe impl Sync for VmMapping {}
 
-zr::static_assert!(
-    VmMapping::PAGE_FAULT_MAX_OPTIMISTIC_PAGES as u64
-        == constants::kVmMappingPageFaultMaxOptimisticPages
-);
-
 impl VmMapping {
     /// The maximum number of pages that a page fault can optimistically extend the fault to
     /// include. This is defined and exposed here for the purposes of unittests.
@@ -4416,28 +4411,6 @@ pub extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
     this.object_offset()
 }
 
-/// # Safety
-///
-/// The aspace lock is held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_arch_mmu_flags_locked(
-    this: &VmMapping,
-    offset: usize,
-) -> ArchMmuFlags {
-    // SAFETY: The aspace lock is held.
-    let token = unsafe { LockToken::new() };
-    this.arch_mmu_flags_locked(&token, VAddr(offset))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_decommit_range(
-    this: &VmMapping,
-    offset: usize,
-    len: usize,
-) -> zx_status_t {
-    Status::result_into_raw(this.decommit_range(offset, len))
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_map_range(
     this: &VmMapping,
@@ -4447,32 +4420,6 @@ pub extern "C" fn rust_vm_mapping_map_range(
     ignore_existing: bool,
 ) -> zx_status_t {
     Status::result_into_raw(this.map_range(offset, len, commit, ignore_existing))
-}
-
-/// # Safety
-///
-/// The aspace lock is held and the object lock is not held. The mapping is alive, `va` is
-/// page-aligned and within it, `additional_pages` is less than `usize::MAX`, and `page_request`
-/// does not hold an active request. The mapping's aspace is a user or guest-physical aspace.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_page_fault_locked(
-    this: &VmMapping,
-    va: usize,
-    pf_flags: u32,
-    additional_pages: usize,
-    page_request: Pin<&MultiPageRequest>,
-    out_mapped: &mut MaybeUninit<u32>,
-) -> zx_status_t {
-    // SAFETY: The aspace lock is held.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: The mapping is alive and the object lock is not held. `va` is page-aligned and within
-    // it, `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
-    // request. The mapping's aspace is a user or guest-physical aspace.
-    let (status, mapped) = unsafe {
-        this.page_fault_locked(&mut token, VAddr(va), pf_flags, additional_pages, page_request)
-    };
-    out_mapped.write(mapped);
-    Status::result_into_raw(status)
 }
 
 /// # Safety
@@ -4557,40 +4504,6 @@ pub unsafe extern "C" fn rust_vm_mapping_aspace_debug_unpin_locked_object(
     // SAFETY: The object lock is held by the caller.
     let token = unsafe { LockToken::new() };
     this.aspace_debug_unpin_locked_object(&token, offset, len);
-}
-
-/// # Safety
-///
-/// `this` points to a live `VmMapping`. The region lock, the aspace lock, and the object lock are
-/// not held, and the children of the parent are not being iterated. `size` is not zero, `base` and
-/// `size` are page aligned, `[base, base + size)` is a strict subrange of
-/// `[this.base(), this.base() + this.size())`, and nothing may access that range, or the rest of
-/// any large page it partly covers, in a way that relies on it staying mapped, and no Rust
-/// reference into that memory may be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_debug_unmap(
-    this: &VmMapping,
-    base: usize,
-    size: usize,
-) -> zx_status_t {
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is a
-    // strict subrange of `[this.base(), this.base() + this.size())`, and nothing relies on that
-    // range, or on the rest of any large page it partly covers, staying mapped, and no Rust
-    // reference into that memory is live.
-    Status::result_into_raw(unsafe { this.debug_unmap(base, size) })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_get_attributed_memory(
-    this: &VmMapping,
-    out_counts: &mut MaybeUninit<AttributionCounts>,
-) {
-    out_counts.write(this.get_attributed_memory());
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_mark_mergeable(mapping: RefPtr<VmMapping>) {
-    VmMapping::mark_mergeable(mapping);
 }
 
 /// # Safety

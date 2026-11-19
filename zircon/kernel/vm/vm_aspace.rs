@@ -15,8 +15,8 @@ use super::name::{name_or_unnamed, name_to_c_buf};
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
 use super::vm_address_region::{
-    OwnedVmAddressRegionOrMapping, RegionOrMappingCommon, VmAddressRegion, VmAspaceGuard,
-    VmEnumerator, allocate_exposed, flag as vmar_flag, free_exposed,
+    OwnedVmAddressRegionOrMapping, VmAddressRegion, VmAspaceGuard, VmEnumerator, allocate_exposed,
+    flag as vmar_flag, free_exposed,
 };
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
@@ -2008,20 +2008,6 @@ impl VmEnumerator for VmCounter {
 ///
 /// `name` is null or points to a NUL-terminated string that is not modified during the call.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_create(
-    type_: Type,
-    name: *const c_char,
-) -> Option<RefPtr<VmAspace>> {
-    // SAFETY: `name` is null or points to a NUL-terminated string that is not modified during the
-    // call.
-    let name = unsafe { name_or_unnamed(name) };
-    VmAspace::create(type_, name)
-}
-
-/// # Safety
-///
-/// `name` is null or points to a NUL-terminated string that is not modified during the call.
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_aspace_create_with_opts(
     base: usize,
     size: usize,
@@ -2081,14 +2067,6 @@ extern "C" fn rust_vm_aspace_root_vmar(this: &VmAspace) -> Option<RefPtr<VmAddre
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
     this.is_destroyed()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_find_region(
-    this: &VmAspace,
-    va: usize,
-) -> Option<NonNull<RegionOrMappingCommon>> {
-    this.find_region(va).map(OwnedVmAddressRegionOrMapping::into_raw)
 }
 
 /// # Safety

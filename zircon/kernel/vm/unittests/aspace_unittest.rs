@@ -10,7 +10,7 @@ mod sizes {
     pub const GB: usize = 1024 * MB;
 }
 
-/// Address space tests duplicated from aspace_unittest.cc.
+/// Address space unit tests.
 #[cfg(ktest)]
 #[unittest::suite]
 mod aspace_rs {
@@ -23,17 +23,24 @@ mod aspace_rs {
     use crate::kernel::deadline::Deadline;
     use crate::kernel::event::AutounsignalEvent;
     use crate::kernel::thread;
-    use crate::kernel::types::VAddr;
+    use crate::kernel::types::{PAddr, VAddr};
     use crate::platform_rs::timer::InstantMono;
     use crate::user_copy::internal::validate_user_accessible_range;
     use crate::user_memory::UserMemory;
     use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-        NonTerminalAction, TerminalAction,
+        ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER,
+        ARCH_MMU_FLAG_PERM_WRITE, ARCH_UNMAP_OPTION_ENLARGE, ArchMmuFlags, ArchVmAspace,
+        ExistingEntryAction, NonTerminalAction, TerminalAction,
     };
-    use crate::vm::attribution::FractionalBytes;
+    use crate::vm::attribution::{AttributionCounts, FractionalBytes};
+    use crate::vm::fault::flag as pf_flag;
+    use crate::vm::page::{VmPage, VmPageDoublyLinkedList};
+    use crate::vm::page_source::MultiPageRequest;
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm::vaddr_to_paddr;
+    use crate::vm::vm::{
+        __code_end, __code_start, __data_start, __executable_start, __relro_end, __relro_start,
+        __rodata_end, __rodata_start, _end, vaddr_to_paddr,
+    };
     use crate::vm::vm_address_region::{
         self as vmar, MemoryPriority, OwnedVmAddressRegionOrMapping, VmAddressRegion,
         VmAddressRegionOpChildren,
@@ -51,7 +58,9 @@ mod aspace_rs {
     use crate::vm::{pmm, vmm};
     use crate::vm_unittests::test_helper::{
         ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, alloc_user, fill_and_test, fill_and_test_user,
-        make_committed_pager_vmo, make_private_attribution_counts,
+        make_committed_pager_vmo, make_partially_committed_pager_vmo,
+        make_private_attribution_counts, verify_continuous_attribution_bytes,
+        verify_mapped_page_range,
     };
     use core::ffi::c_void;
     use core::marker::PhantomData;
@@ -68,8 +77,53 @@ mod aspace_rs {
         expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
+    use zx_types::{ZX_MAX_PAGE_SHIFT, ZX_PAGER_VMO_STATS_MODIFIED};
 
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
+
+    struct KernelRegion {
+        name: &'static str,
+        base: usize,
+        size: usize,
+        arch_mmu_flags: ArchMmuFlags,
+    }
+
+    fn kernel_regions() -> [KernelRegion; 4] {
+        let code_start = (&raw const __code_start).addr();
+        let code_end = (&raw const __code_end).addr();
+        let rodata_start = (&raw const __rodata_start).addr();
+        let rodata_end = (&raw const __rodata_end).addr();
+        let relro_start = (&raw const __relro_start).addr();
+        let relro_end = (&raw const __relro_end).addr();
+        let data_start = (&raw const __data_start).addr();
+        let end = (&raw const _end).addr();
+        [
+            KernelRegion {
+                name: "kernel_code",
+                base: code_start,
+                size: page::round_up(code_end - code_start),
+                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+            },
+            KernelRegion {
+                name: "kernel_rodata",
+                base: rodata_start,
+                size: page::round_up(rodata_end - rodata_start),
+                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ,
+            },
+            KernelRegion {
+                name: "kernel_relro",
+                base: relro_start,
+                size: page::round_up(relro_end - relro_start),
+                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ,
+            },
+            KernelRegion {
+                name: "kernel_data_bss",
+                base: data_start,
+                size: page::round_up(end - data_start),
+                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            },
+        ]
+    }
 
     /// Allocates a contiguous region in kernel space, reads/writes it, then destroys it.
     #[test]
@@ -1609,6 +1663,1402 @@ mod aspace_rs {
         // Destroy the aspace and verify get_memory_usage fails with INTERNAL.
         assert_ok!(aspace.destroy());
         expect_err!(aspace.get_memory_usage(), Status::INTERNAL);
+    }
+
+    /// Tests VmMapping memory attribution under commits and decommits on the VMO range.
+    #[test]
+    fn vm_mapping_attribution_commit_decommit_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a test VmAspace to temporarily switch to for creating test mappings.
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let mut cleanup_aspace = zr::defer(|| {
+            aspace.destroy().expect("destroy test aspace");
+        });
+
+        // Create a VMO to map.
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            16 * PAGE_SIZE,
+        ));
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+
+        // Map the left half of the VMO.
+        expect_eq!(aspace.is_user(), true);
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let mapping = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+            0,
+            8 * PAGE_SIZE_USIZE,
+            0,
+            0,
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
+
+        // Commit pages a little into the mapping, and past it.
+        let status = vmo.commit_range(4 * PAGE_SIZE, 8 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+
+        // Decommit the pages committed above, returning the VMO to zero committed pages.
+        let status = vmo.decommit_range(4 * PAGE_SIZE, 8 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
+
+        // Commit some pages in the VMO again.
+        let status = vmo.commit_range(0, 10 * PAGE_SIZE);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(10 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 10 * PAGE_SIZE));
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+
+        // Decommit pages in the vmo via the mapping.
+        let status = mapping.decommit_range(0, mapping.size());
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
+
+        // Destroy the mapping.
+        let status = mapping.destroy();
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(AttributionCounts::default() == mapping.get_attributed_memory());
+
+        // Free the test address space.
+        cleanup_aspace.cancel();
+        let status = aspace.destroy();
+        expect_ok!(status);
+    }
+
+    /// Tests VmMapping memory attribution under map and unmap operations on the mapping.
+    #[test]
+    fn vm_mapping_attribution_map_unmap_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a test VmAspace to temporarily switch to for creating test mappings.
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let mut cleanup_aspace = zr::defer(|| {
+            aspace.destroy().expect("destroy test aspace");
+        });
+
+        // Create a VMO to map.
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            16 * PAGE_SIZE,
+        ));
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+
+        // Map the left half of the VMO.
+        expect_eq!(aspace.is_user(), true);
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let mut mapping = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+            0,
+            8 * PAGE_SIZE_USIZE,
+            0,
+            0,
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
+
+        // Commit pages in the vmo via the mapping.
+        let status = mapping.map_range(0, mapping.size(), true, false);
+        assert_ok!(status);
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+
+        // Unmap from the right end of the mapping.
+        let old_base = mapping.base().0;
+        // SAFETY: The unmapped page is a page-aligned strict subrange of a mapping in an isolated
+        // test user address space, so nothing accesses it or holds a Rust reference into it.
+        let status = unsafe {
+            mapping
+                .debug_unmap(mapping.base().0 + mapping.size() - PAGE_SIZE_USIZE, PAGE_SIZE_USIZE)
+        };
+        assert_ok!(status);
+        let region = unwrap_some!(aspace.find_region(old_base));
+        mapping = unwrap_some!(region.into_vm_mapping());
+        expect_eq!(old_base, mapping.base().0);
+        assert_eq!(7 * PAGE_SIZE_USIZE, mapping.size());
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(7 * PAGE_SIZE, 0)
+        );
+
+        // Unmap from the center of the mapping.
+        // SAFETY: The unmapped page is a page-aligned strict subrange of a mapping in an isolated
+        // test user address space, so nothing accesses it or holds a Rust reference into it.
+        let status =
+            unsafe { mapping.debug_unmap(mapping.base().0 + 4 * PAGE_SIZE_USIZE, PAGE_SIZE_USIZE) };
+        assert_ok!(status);
+        let region = unwrap_some!(aspace.find_region(old_base));
+        mapping = unwrap_some!(region.into_vm_mapping());
+        expect_eq!(old_base, mapping.base().0);
+        assert_eq!(4 * PAGE_SIZE_USIZE, mapping.size());
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
+        );
+
+        // Unmap from the left end of the mapping.
+        // SAFETY: The unmapped page is a page-aligned strict subrange of a mapping in an isolated
+        // test user address space, so nothing accesses it or holds a Rust reference into it.
+        let status = unsafe { mapping.debug_unmap(mapping.base().0, PAGE_SIZE_USIZE) };
+        assert_ok!(status);
+        let region = unwrap_some!(aspace.find_region(old_base + PAGE_SIZE_USIZE));
+        mapping = unwrap_some!(region.into_vm_mapping());
+        expect_ne!(old_base, mapping.base().0);
+        expect_eq!(3 * PAGE_SIZE_USIZE, mapping.size());
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
+        );
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(
+            mapping.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+
+        // Free the test address space.
+        cleanup_aspace.cancel();
+        let status = aspace.destroy();
+        expect_ok!(status);
+    }
+
+    /// Tests VmMapping memory attribution when adjacent mappings are merged.
+    #[test]
+    fn vm_mapping_attribution_merge_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a test VmAspace to temporarily switch to for creating test mappings.
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
+        let mut cleanup_aspace = zr::defer(|| {
+            aspace.destroy().expect("destroy test aspace");
+        });
+        expect_eq!(aspace.is_user(), true);
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+
+        // Create a VMO to map.
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            16 * PAGE_SIZE,
+        ));
+
+        expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+
+        // Create some contiguous mappings, marked unmergeable (default behavior) to begin with.
+        #[derive(Default)]
+        struct MappingEntry {
+            ref_: Option<RefPtr<VmMapping>>,
+            expected_attribution_counts: AttributionCounts,
+        }
+        let mut mappings: [MappingEntry; 4] = Default::default();
+
+        let mut offset: u64 = 0;
+        const SIZE: u64 = 4 * PAGE_SIZE;
+        for mapping_entry in &mut mappings {
+            let mapping_result = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                offset as usize,
+                SIZE as usize,
+                0,
+                vmar::flag::SPECIFIC,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                offset,
+                ARCH_RW_USER_FLAGS,
+            ));
+            mapping_entry.ref_ = Some(mapping_result.mapping);
+            expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
+            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(
+                unwrap_some!(mapping_entry.ref_.as_ref()).get_attributed_memory()
+                    == mapping_entry.expected_attribution_counts
+            );
+            offset += SIZE;
+        }
+        expect_eq!(offset, 16 * PAGE_SIZE);
+
+        // Commit pages in the VMO.
+        let status = vmo.commit_range(0, 16 * PAGE_SIZE);
+        assert_ok!(status);
+        for mapping_entry in &mut mappings {
+            mapping_entry.expected_attribution_counts =
+                make_private_attribution_counts(4 * PAGE_SIZE, 0);
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(16 * PAGE_SIZE, 0)
+            );
+            expect_true!(
+                unwrap_some!(mapping_entry.ref_.as_ref()).get_attributed_memory()
+                    == mapping_entry.expected_attribution_counts
+            );
+        }
+
+        // Mark mappings 0 and 2 mergeable. This should not change anything since they're separated
+        // by an unmergeable mapping.
+        VmMapping::mark_mergeable(unwrap_some!(mappings[0].ref_.take()));
+        VmMapping::mark_mergeable(unwrap_some!(mappings[2].ref_.take()));
+        let root_base = root_vmar.base().0;
+        for (i, mapping_entry) in mappings.iter().enumerate() {
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(16 * PAGE_SIZE, 0)
+            );
+            let region = unwrap_some!(aspace.find_region(root_base + (SIZE as usize) * i));
+            let map = unwrap_some!(region.into_vm_mapping());
+            expect_true!(map.get_attributed_memory() == mapping_entry.expected_attribution_counts);
+        }
+
+        // Mark mapping 3 mergeable. This will merge mappings 2 and 3, destroying mapping 3 and
+        // moving all of its pages into mapping 2.
+        VmMapping::mark_mergeable(unwrap_some!(mappings[3].ref_.take()));
+        let counts3 = mappings[3].expected_attribution_counts;
+        mappings[2].expected_attribution_counts += counts3;
+        for (i, mapping_entry) in mappings.iter().enumerate().take(3) {
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(16 * PAGE_SIZE, 0)
+            );
+            let region = unwrap_some!(aspace.find_region(root_base + (SIZE as usize) * i));
+            let map = unwrap_some!(region.into_vm_mapping());
+            expect_true!(map.get_attributed_memory() == mapping_entry.expected_attribution_counts);
+        }
+
+        // Mark mapping 1 mergeable. This will merge mappings 0, 1 and 2, with only mapping 0
+        // surviving the merge. All the VMO's pages will have been moved to mapping 0.
+        VmMapping::mark_mergeable(unwrap_some!(mappings[1].ref_.take()));
+        let counts1 = mappings[1].expected_attribution_counts;
+        let counts2 = mappings[2].expected_attribution_counts;
+        mappings[0].expected_attribution_counts += counts1;
+        mappings[0].expected_attribution_counts += counts2;
+        expect_true!(
+            vmo.get_attributed_memory() == make_private_attribution_counts(16 * PAGE_SIZE, 0)
+        );
+        let region = unwrap_some!(aspace.find_region(root_base));
+        let map = unwrap_some!(region.into_vm_mapping());
+        expect_true!(map.get_attributed_memory() == mappings[0].expected_attribution_counts);
+
+        // Free the test address space.
+        cleanup_aspace.cancel();
+        let status = aspace.destroy();
+        expect_ok!(status);
+    }
+
+    /// Tests optimistic page fault extension up to `PAGE_FAULT_MAX_OPTIMISTIC_PAGES`.
+    #[test]
+    fn vm_mapping_page_fault_optimisation_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const MAX_OPT_PAGES: usize = VmMapping::PAGE_FAULT_MAX_OPTIMISTIC_PAGES;
+
+        // Size the allocation of the VMO / mapping to be double the optimistic extension so we can
+        // validate that it is limited by the optimistic cap, not the size of the VMO.
+        const ALLOC_SIZE: usize = MAX_OPT_PAGES * 2 * PAGE_SIZE_USIZE;
+        const ALIGN_POW2: u8 = ALLOC_SIZE.ilog2() as u8;
+
+        // Mapped & fully committed VMO.
+        let committed_vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, ALLOC_SIZE as u64,));
+
+        let mapping = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(committed_vmo.clone()),
+            0,
+            ALIGN_POW2,
+        ));
+
+        assert_ok!(committed_vmo.commit_range(0, ALLOC_SIZE as u64));
+
+        // Trigger a page fault on the first page in the VMO/Mapping.
+        assert_ok!(mapping.put::<i32>(42, 0));
+
+        // Optimisation will fault the minimum of MAX_OPT_PAGES pages and the end of the VMO,
+        // protection range, mapping or page table. We have ensured that all of these will be >
+        // MAX_OPT_PAGES in this case.
+        // SAFETY: Unit tests run on an initialized kernel thread with a valid active `VmAspace`.
+        assert_true!(unsafe {
+            verify_mapped_page_range(mapping.base(), ALLOC_SIZE, MAX_OPT_PAGES)
+        });
+
+        // Mapped but not committed VMO.
+        let uncommitted_vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, ALLOC_SIZE as u64,));
+
+        let mapping2 = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(uncommitted_vmo),
+            0,
+            ALIGN_POW2,
+        ));
+
+        // Trigger a page fault on the first page in the VMO/Mapping.
+        assert_ok!(mapping2.put::<i32>(42, 0));
+
+        // As the VMO is uncommitted, only the requested page should have been faulted.
+        // SAFETY: Unit tests run on an initialized kernel thread with a valid active `VmAspace`.
+        assert_true!(unsafe { verify_mapped_page_range(mapping2.base(), ALLOC_SIZE, 1) });
+
+        // Single committed page.
+        let onepage_committed_vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, ALLOC_SIZE as u64,));
+
+        let mapping3 = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(onepage_committed_vmo.clone()),
+            0,
+            ALIGN_POW2,
+        ));
+
+        assert_ok!(onepage_committed_vmo.commit_range(0, PAGE_SIZE));
+
+        // Trigger a page fault on the first page in the VMO/Mapping.
+        assert_ok!(mapping3.put::<i32>(42, 0));
+
+        // Only the requested page should have been faulted.
+        // SAFETY: Unit tests run on an initialized kernel thread with a valid active `VmAspace`.
+        assert_true!(unsafe { verify_mapped_page_range(mapping3.base(), ALLOC_SIZE, 1) });
+
+        // 4 committed pages.
+        zr::static_assert!(4 <= MAX_OPT_PAGES);
+        let partially_committed_vmo =
+            unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, ALLOC_SIZE as u64,));
+
+        let mapping4 = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(partially_committed_vmo.clone()),
+            0,
+            ALIGN_POW2,
+        ));
+
+        assert_ok!(partially_committed_vmo.commit_range(0, 4 * PAGE_SIZE));
+
+        // Trigger a page fault on the first page in the VMO/Mapping.
+        assert_ok!(mapping4.put::<i32>(42, 0));
+
+        // Only the already committed pages should be committed.
+        // SAFETY: Unit tests run on an initialized kernel thread with a valid active `VmAspace`.
+        assert_true!(unsafe { verify_mapped_page_range(mapping4.base(), ALLOC_SIZE, 4) });
+    }
+
+    /// Validate that the page fault optimisation correctly respects page table boundaries.
+    #[test]
+    fn vm_mapping_page_fault_optimization_pt_limit_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const MAX_OPT_PAGES: usize = VmMapping::PAGE_FAULT_MAX_OPTIMISTIC_PAGES;
+        // Size our top level vmar allocation to be two page tables in size, ensuring that we will
+        // both have a page table boundary crossing in the allocation, as well as some amount of
+        // allocation on either side of it.
+        let page_table_size: usize = ArchVmAspace::next_user_page_table_offset(0);
+        let vmar_size: usize = page_table_size * 2;
+        // Align our allocation on a page table boundary, ensuring we have 1 page table worth of
+        // space before and after our PT crossing point.
+        let vmar_align: u8 = page_table_size.ilog2() as u8;
+        // Size the allocation of the VMO / mapping to be double the optimistic extension so we can
+        // validate that it is limited by the optimistic cap, not the size of the VMO.
+        const MAP_SIZE: usize = MAX_OPT_PAGES * 2 * PAGE_SIZE_USIZE;
+
+        // Allocate our large top level vmar in root vmar of the current aspace.
+        // SAFETY: Unit tests execute on a valid kernel thread whose active address space remains
+        // valid for the duration of this test.
+        let active_aspace = unwrap_some!(unsafe { thread::current_active_aspace() });
+        let root_vmar = unwrap_some!(active_aspace.root_vmar());
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            vmar_size,
+            vmar_align,
+            vmar::flag::CAN_MAP_READ
+                | vmar::flag::CAN_MAP_WRITE
+                | vmar::flag::CAN_MAP_EXECUTE
+                | vmar::flag::CAN_MAP_SPECIFIC,
+            b"unittest",
+        ));
+        let _cleanup_vmar = zr::defer(|| {
+            vmar.destroy().expect("destroy vmar");
+        });
+
+        let next_pt_base = ArchVmAspace::next_user_page_table_offset(vmar.base().0);
+        // If our alignment was specified correctly the next pt should be exactly one pt from our
+        // base.
+        assert_eq!(vmar.base().0 + page_table_size, next_pt_base);
+
+        // Try touching at different distances from the start of the next page table and validate
+        // that mappings are not added beyond it.
+        for page_offset in 0..=(MAX_OPT_PAGES + 1) {
+            // Create a subvmar at the correct offset that will precisely hold our mapping.
+            let offset = page_table_size - PAGE_SIZE_USIZE * page_offset;
+            let sub_vmar = unwrap_ok!(vmar.create_sub_vmar(
+                offset,
+                MAP_SIZE,
+                0,
+                vmar::flag::CAN_MAP_READ
+                    | vmar::flag::CAN_MAP_WRITE
+                    | vmar::flag::CAN_MAP_EXECUTE
+                    | vmar::flag::SPECIFIC,
+                b"unittest",
+            ));
+            let _cleanup_sub_vmar = zr::defer(|| {
+                sub_vmar.destroy().expect("destroy sub_vmar");
+            });
+
+            let committed_vmo =
+                unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, MAP_SIZE as u64,));
+
+            let mapping = unwrap_some!(UserMemory::create_in_vmar(
+                VmObjectPaged::into_vm_object(committed_vmo.clone()),
+                sub_vmar.clone(),
+                0,
+                0,
+            ));
+
+            assert_ok!(committed_vmo.commit_range(0, MAP_SIZE as u64));
+
+            // Trigger a page fault on the first page of the mapping.
+            assert_ok!(mapping.put::<i32>(42, 0));
+
+            // We expect the number of pages that are mapped in to be clipped at the page table
+            // boundary, which would be `page_offset`. The two exceptions to this are if
+            // page_offset is greater than MAX_OPT_PAGES, in which case that becomes the cap, or if
+            // the page_offset is 0, in which case we are actually at the *start* of the next page
+            // table, and so MAX_OPT_PAGES should get mapped.
+            let expected_pages = if page_offset == 0 {
+                MAX_OPT_PAGES
+            } else {
+                core::cmp::min(MAX_OPT_PAGES, page_offset)
+            };
+
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            assert_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), MAP_SIZE, expected_pages)
+            });
+        }
+    }
+
+    /// Tests faulting page ranges via `soft_fault_in_range`, `page_fault_locked`, and `read_user`.
+    #[test]
+    fn vm_mapping_page_fault_range_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const TEST_PAGES: usize = VmMapping::PAGE_FAULT_MAX_OPTIMISTIC_PAGES * 2;
+        const ALLOC_SIZE: usize = TEST_PAGES * PAGE_SIZE_USIZE;
+        const READ_FLAGS: u32 = pf_flag::USER;
+        const WRITE_FLAGS: u32 = pf_flag::USER | pf_flag::WRITE;
+        // Aligning the mapping is for when testing the optimistic fault handler to ensure that
+        // there are no spurious failures due to crossing a page table boundary.
+        const ALIGN_POW2: u8 = ALLOC_SIZE.ilog2() as u8;
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            VmObjectPaged::RESIZABLE,
+            ALLOC_SIZE as u64,
+        ));
+
+        let mapping = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            ALIGN_POW2,
+        ));
+
+        // Faulting even 1 additional page should prevent optimistic faulting.
+        {
+            // Decommit and recommit the VMO to ensure no page table mappings.
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            expect_ok!(vmo.commit_range(0, ALLOC_SIZE as u64));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+
+            // Fault a two page range should only give two pages.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), READ_FLAGS, PAGE_SIZE_USIZE * 2)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 2) });
+
+            // Reset and fault a single page to validate optimistic faulting would otherwise have
+            // happened.
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            expect_ok!(vmo.commit_range(0, ALLOC_SIZE as u64));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), READ_FLAGS, PAGE_SIZE_USIZE)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(
+                    mapping.base(),
+                    ALLOC_SIZE,
+                    VmMapping::PAGE_FAULT_MAX_OPTIMISTIC_PAGES,
+                )
+            });
+        }
+
+        // Will map in pages that are not committed on read without allocating.
+        {
+            // Start with one page committed.
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+
+            // Read faulting the range should map without allocating.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), READ_FLAGS, ALLOC_SIZE)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), ALLOC_SIZE, TEST_PAGES)
+            });
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+        }
+
+        // Write faulting should cause allocations
+        {
+            // Start with one page committed.
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+            expect_true!(
+                vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+
+            // Write faulting the range should both map and allocate the pages.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), ALLOC_SIZE, TEST_PAGES)
+            });
+            expect_true!(
+                vmo.get_attributed_memory()
+                    == make_private_attribution_counts(ALLOC_SIZE as u64, 0)
+            );
+        }
+
+        // Faulting a partial range should not overrun
+        {
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+            expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(0, 0));
+
+            // Write faulting the range should both map and allocate the requested pages, but no
+            // more.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE / 2)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), ALLOC_SIZE, TEST_PAGES / 2)
+            });
+            expect_true!(
+                vmo.get_attributed_memory()
+                    == make_private_attribution_counts((ALLOC_SIZE / 2) as u64, 0)
+            );
+        }
+
+        // Should not error if > VMO length.
+        {
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            // Shrink the VMO so that it is smaller than the mapping.
+            expect_ok!(vmo.resize((ALLOC_SIZE / 2) as u64));
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+
+            // Attempt to fault the entire mapping range, which is now larger than the VMO.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
+            });
+            // Only half should have been mapped and what is now the whole VMO should be committed.
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), ALLOC_SIZE, TEST_PAGES / 2)
+            });
+            expect_true!(
+                vmo.get_attributed_memory()
+                    == make_private_attribution_counts((ALLOC_SIZE / 2) as u64, 0)
+            );
+
+            // Restore the VMO size.
+            expect_ok!(vmo.resize(ALLOC_SIZE as u64));
+        }
+
+        // Will respect protection boundaries.
+        {
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            // Remove write permissions from half the mapping.
+            expect_ok!(mapping.protect(ARCH_MMU_FLAG_PERM_READ, ALLOC_SIZE / 2));
+
+            // Attempt to write fault the entire mapping.
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(mapping.base(), WRITE_FLAGS, ALLOC_SIZE)
+            });
+            // Only the writable half should have been mapped and committed.
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(mapping.base(), ALLOC_SIZE, TEST_PAGES / 2)
+            });
+            expect_true!(
+                vmo.get_attributed_memory()
+                    == make_private_attribution_counts((ALLOC_SIZE / 2) as u64, 0)
+            );
+
+            // Reset protections.
+            expect_ok!(mapping.protect(ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, 0));
+        }
+
+        // Will mark modified if even one writable page is mapped even if mapping aborts early due
+        // to an error.
+        {
+            // Create a pager backed VMO with one page committed and map it.
+            let (paged_vmo, [_page]) = unwrap_ok!(make_partially_committed_pager_vmo::<1>(
+                TEST_PAGES, false, false, true,
+            ));
+            let paged_mapping = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(paged_vmo.clone()),
+                0,
+                0,
+            ));
+
+            // Consume any existing modified flag.
+            assert_ok!(paged_vmo.query_pager_vmo_stats(true).map(|_| ()));
+            let stats = unwrap_ok!(paged_vmo.query_pager_vmo_stats(true));
+            expect_eq!(stats.modified, 0u32);
+
+            // Perform a fault that will have to generate a page request. To avoid blocking on the
+            // page request we must directly call the page_fault_locked method instead of the
+            // VmAspace fault.
+            {
+                let base = paged_mapping.base();
+                let mut result: (Result<(), Status>, u32);
+                let mut retry_count: usize = 0;
+                loop {
+                    ksync::lock!(let mut guard = paged_mapping.mapping().lock().lock());
+                    stack_pin_init!(let page_request = MultiPageRequest::new());
+                    // Although the first page is supplied to paged_vmo, attempting to map it could
+                    // still fail due to either it being deduped to a marker, or it being a loaned
+                    // page and needing to be swapped. Both of these cases require an allocation,
+                    // which could need to wait. This wait request should only be due to the pmm
+                    // random delayed allocations, and so we can just ignore it and try again.
+                    // SAFETY: `paged_mapping.mapping()` is alive in a user aspace, the object lock
+                    // is not held, `base` is page-aligned and within the mapping, `TEST_PAGES - 1`
+                    // is less than `usize::MAX`, and `page_request` has no active request.
+                    result = unsafe {
+                        paged_mapping.mapping().page_fault_locked(
+                            guard.as_mut().token_mut(),
+                            VAddr(base),
+                            WRITE_FLAGS,
+                            TEST_PAGES - 1,
+                            page_request.as_ref(),
+                        )
+                    };
+                    page_request.as_ref().cancel_requests();
+                    retry_count += 1;
+                    if !(result.0 == Err(Status::SHOULD_WAIT) && result.1 == 0 && retry_count < 100)
+                    {
+                        break;
+                    }
+                }
+                expect_err!(result.0, Status::SHOULD_WAIT);
+                expect_eq!(result.1, 1u32);
+            }
+
+            // The one previously committed page should have been mapped in and the VMO marked
+            // modified.
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe { verify_mapped_page_range(paged_mapping.base(), ALLOC_SIZE, 1) });
+
+            let stats = unwrap_ok!(paged_vmo.query_pager_vmo_stats(true));
+            expect_eq!(stats.modified, ZX_PAGER_VMO_STATS_MODIFIED);
+        }
+
+        // Read fault on copy-on-write hierarchy with some leaf pages will map both parent and
+        // child pages without committing extra pages into the child.
+        {
+            expect_ok!(vmo.commit_range(0, ALLOC_SIZE as u64));
+            // Create a snapshot with some committed pages and map it in.
+            let child_vmo = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                ALLOC_SIZE as u64,
+                true,
+            ));
+            expect_ok!(child_vmo.commit_range(0, PAGE_SIZE));
+            expect_ok!(child_vmo.commit_range((ALLOC_SIZE / 2) as u64, PAGE_SIZE));
+            let child_mapping = unwrap_some!(UserMemory::create_from_vmo(child_vmo.clone(), 0, 0));
+
+            // Read fault the entire range. Everything should get mapped with the child's memory
+            // attribution being unchanged.
+            let original_counts = child_vmo.get_attributed_memory();
+            // SAFETY: Called from a valid kernel thread with an attached user address space and no
+            // locks held.
+            expect_ok!(unsafe {
+                thread::soft_fault_in_range(child_mapping.base(), READ_FLAGS, ALLOC_SIZE)
+            });
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            expect_true!(unsafe {
+                verify_mapped_page_range(child_mapping.base(), ALLOC_SIZE, TEST_PAGES)
+            });
+            expect_true!(original_counts == child_vmo.get_attributed_memory());
+            expect_true!(verify_continuous_attribution_bytes(
+                &child_vmo,
+                (original_counts.uncompressed_bytes + original_counts.compressed_bytes) as u64,
+            ));
+        }
+
+        // Calling read_user will fault the requested range.
+        {
+            expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
+            expect_ok!(vmo.commit_range(0, ALLOC_SIZE as u64));
+
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            assert_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
+
+            let (status, read_actual) = vmo.read_user(
+                mapping.user_out::<u8>(),
+                0,
+                PAGE_SIZE_USIZE * 2,
+                VmObjectReadWriteOptions::NONE,
+            );
+            assert_ok!(status);
+            assert_eq!(read_actual, PAGE_SIZE_USIZE * 2);
+
+            // The page fault optimisation should not have been triggered so the exact range is
+            // mapped.
+            // SAFETY: Unit tests run on an initialized kernel thread with a valid active
+            // `VmAspace`.
+            assert_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 2) });
+        }
+    }
+
+    /// Tests mapping noncontiguous physical pages with `ExistingEntryAction::Error`.
+    #[test]
+    fn arch_noncontiguous_map() {
+        // Get some phys pages to test on
+        let mut phys = [PAddr(0); 3];
+        stack_pin_init!(let phys_list = VmPageDoublyLinkedList::new());
+        let mut status = pmm::alloc_pages(phys.len(), 0, phys_list.as_mut());
+        assert_ok!(status, "non contig map alloc");
+        {
+            for (i, p) in phys_list.iter().enumerate() {
+                phys[i] = p.paddr();
+            }
+        }
+        let free_phys = zr::defer(|| {
+            // SAFETY: All pages in `phys_list` were allocated above and are unmapped before drop.
+            unsafe { pmm::free_list(phys_list) };
+        });
+
+        {
+            const BASE: usize = USER_ASPACE_BASE + 10 * PAGE_SIZE_USIZE;
+
+            // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user
+            // address space range, and the deferred guards ensure mappings are unmapped and
+            // `destroy` is called before `aspace` is dropped.
+            stack_pin_init!(
+                let aspace = unsafe { ArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, 0) }
+            );
+            // SAFETY: `aspace` was just constructed and is not concurrently accessed.
+            status = unsafe { aspace.init() };
+            let mut cleanup_destroy = zr::defer(|| {
+                // SAFETY: `aspace` is inactive and has no remaining mappings.
+                unsafe { aspace.destroy() }.expect("destroy aspace");
+            });
+            assert_ok!(status, "failed to init aspace");
+            let mut cleanup_unmap = zr::defer(|| {
+                // SAFETY: `aspace` is initialized, non-unified, and inactive, so unmapping its
+                // entire range on an early failure path is sound.
+                unsafe {
+                    aspace.unmap(
+                        USER_ASPACE_BASE,
+                        USER_ASPACE_SIZE / PAGE_SIZE_USIZE,
+                        ARCH_UNMAP_OPTION_ENLARGE,
+                    )
+                }
+                .expect("unmap aspace");
+            });
+
+            // Attempt to map a set of vm_page_t
+            // SAFETY: `aspace` is initialized and non-unified, and `phys` holds `phys.len()` valid
+            // physical page addresses mapped into a valid user virtual range.
+            status = unsafe {
+                aspace.map(
+                    BASE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Error,
+                )
+            };
+            assert_ok!(status, "failed first map");
+
+            // Expect that the map succeeded
+            for (i, &expected_phys) in phys.iter().enumerate() {
+                let query_res = aspace.query(BASE + i * PAGE_SIZE_USIZE);
+                expect_ok!(query_res.map(|_| ()), "bad first map");
+                if let Ok((paddr, mmu_flags)) = query_res {
+                    expect_eq!(expected_phys.0, paddr.0, "bad first map");
+                    expect_eq!(ARCH_MMU_FLAG_PERM_READ, mmu_flags, "bad first map");
+                }
+            }
+
+            // Attempt to map again, should fail
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Error,
+                )
+            };
+            expect_err!(status, Status::ALREADY_EXISTS, "double map");
+
+            // Attempt to map partially overlapping, should fail
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE + 2 * PAGE_SIZE_USIZE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Error,
+                )
+            };
+            expect_err!(status, Status::ALREADY_EXISTS, "double map");
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE - 2 * PAGE_SIZE_USIZE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Error,
+                )
+            };
+            expect_err!(status, Status::ALREADY_EXISTS, "double map");
+
+            // No entries should have been created by the partial failures
+            expect_err!(
+                aspace.query(BASE - 2 * PAGE_SIZE_USIZE),
+                Status::NOT_FOUND,
+                "bad first map"
+            );
+            expect_err!(aspace.query(BASE - PAGE_SIZE_USIZE), Status::NOT_FOUND, "bad first map");
+            expect_err!(
+                aspace.query(BASE + 3 * PAGE_SIZE_USIZE),
+                Status::NOT_FOUND,
+                "bad first map"
+            );
+            expect_err!(
+                aspace.query(BASE + 4 * PAGE_SIZE_USIZE),
+                Status::NOT_FOUND,
+                "bad first map"
+            );
+
+            // Unmap all remaining entries
+            // The partial failures did not create any new entries, so only entries
+            // created by the first map should be unmapped.
+            // SAFETY: `aspace` is initialized, non-unified, and inactive, and `[BASE, BASE + 3 *
+            // PAGE_SIZE_USIZE)` lies within its bounds.
+            status = unsafe { aspace.unmap(BASE, phys.len(), ARCH_UNMAP_OPTION_ENLARGE) };
+            assert_ok!(status, "failed unmap");
+            cleanup_unmap.cancel();
+
+            cleanup_destroy.cancel();
+            // SAFETY: `aspace` is inactive and all mappings have been unmapped.
+            status = unsafe { aspace.destroy() };
+            expect_ok!(status, "failed to destroy aspace");
+        }
+
+        drop(free_phys);
+    }
+
+    /// Tests mapping noncontiguous physical pages with `ExistingEntryAction::Upgrade`.
+    #[test]
+    fn arch_noncontiguous_map_with_upgrade() {
+        // Get some phys pages to test on
+        let mut phys = [PAddr(0); 3];
+        stack_pin_init!(let phys_list = VmPageDoublyLinkedList::new());
+        let mut status = pmm::alloc_pages(phys.len(), 0, phys_list.as_mut());
+        assert_ok!(status, "non contig map alloc");
+        {
+            for (i, p) in phys_list.iter().enumerate() {
+                phys[i] = p.paddr();
+            }
+        }
+        let free_phys = zr::defer(|| {
+            // SAFETY: All pages in `phys_list` were allocated above and are unmapped before drop.
+            unsafe { pmm::free_list(phys_list) };
+        });
+
+        {
+            const BASE: usize = USER_ASPACE_BASE + 10 * PAGE_SIZE_USIZE;
+            const WINDOW_BASE: usize = BASE - 2 * PAGE_SIZE_USIZE;
+
+            // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user
+            // address space range, and the deferred guards ensure mappings are unmapped and
+            // `destroy` is called before `aspace` is dropped.
+            stack_pin_init!(
+                let aspace = unsafe { ArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, 0) }
+            );
+            // SAFETY: `aspace` was just constructed and is not concurrently accessed.
+            status = unsafe { aspace.init() };
+            let mut cleanup_destroy = zr::defer(|| {
+                // SAFETY: `aspace` is inactive and has no remaining mappings.
+                unsafe { aspace.destroy() }.expect("destroy aspace");
+            });
+            assert_ok!(status, "failed to init aspace");
+            let mut cleanup_unmap = zr::defer(|| {
+                // SAFETY: `aspace` is initialized, non-unified, and inactive, so unmapping its
+                // entire range on an early failure path is sound.
+                unsafe {
+                    aspace.unmap(
+                        USER_ASPACE_BASE,
+                        USER_ASPACE_SIZE / PAGE_SIZE_USIZE,
+                        ARCH_UNMAP_OPTION_ENLARGE,
+                    )
+                }
+                .expect("unmap aspace");
+            });
+
+            // Attempt to map a set of vm_page_t
+            // SAFETY: `aspace` is initialized and non-unified, and `phys` holds `phys.len()` valid
+            // physical page addresses mapped into a valid user virtual range.
+            status = unsafe {
+                aspace.map(
+                    BASE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Error,
+                )
+            };
+            assert_ok!(status, "failed first map");
+
+            // Attempt to map with upgrades allowed, should succeed
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ExistingEntryAction::Upgrade,
+                )
+            };
+            expect_ok!(status, "map upgrade failed");
+
+            // Attempt to map with upgrades allowed, should succeed but not remap anything
+            // b/c downgrade to read not allowed
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Upgrade,
+                )
+            };
+            expect_ok!(status, "map upgrade failed");
+
+            // Expect that the upgrade maps succeeded
+            for i in 0..phys.len() {
+                const MAP_WINDOW_PADDR_INDEX: [usize; 3] = [0, 1, 2];
+                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; 3] = [
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ];
+
+                let query_res = aspace.query(BASE + i * PAGE_SIZE_USIZE);
+                expect_ok!(query_res.map(|_| ()), "bad map upgrade");
+                if let Ok((paddr, mmu_flags)) = query_res {
+                    expect_eq!(phys[MAP_WINDOW_PADDR_INDEX[i]].0, paddr.0, "bad map upgrade");
+                    expect_eq!(MAP_WINDOW_MMU_FLAGS[i], mmu_flags, "bad map upgrade");
+                }
+            }
+
+            // Attempt to map partially overlapping with upgrades allowed, should succeed
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE + 2 * PAGE_SIZE_USIZE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ExistingEntryAction::Upgrade,
+                )
+            };
+            expect_ok!(status, "map upgrade failed");
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
+            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            status = unsafe {
+                aspace.map(
+                    BASE - 2 * PAGE_SIZE_USIZE,
+                    phys.as_mut_ptr(),
+                    phys.len(),
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ExistingEntryAction::Upgrade,
+                )
+            };
+            expect_ok!(status, "map upgrade failed");
+
+            // Expect that the `Upgrade` maps succeeded
+            // We check the entire [BASE - 2, BASE + 4] "window" covered by the partial maps
+            const MAP_WINDOW_SIZE: usize = 7;
+            for i in 0..MAP_WINDOW_SIZE {
+                const MAP_WINDOW_PADDR_INDEX: [usize; MAP_WINDOW_SIZE] = [0, 1, 2, 1, 0, 1, 2];
+                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; MAP_WINDOW_SIZE] = [
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ARCH_MMU_FLAG_PERM_READ,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ];
+
+                let query_res = aspace.query(WINDOW_BASE + i * PAGE_SIZE_USIZE);
+                expect_ok!(query_res.map(|_| ()), "bad map upgrade");
+                if let Ok((paddr, mmu_flags)) = query_res {
+                    expect_eq!(phys[MAP_WINDOW_PADDR_INDEX[i]].0, paddr.0, "bad map upgrade");
+                    expect_eq!(MAP_WINDOW_MMU_FLAGS[i], mmu_flags, "bad map upgrade");
+                }
+            }
+
+            // Unmap any remaining entries
+            // SAFETY: `aspace` is initialized, non-unified, and inactive, and `[WINDOW_BASE,
+            // WINDOW_BASE + MAP_WINDOW_SIZE * PAGE_SIZE_USIZE)` lies within its bounds.
+            status =
+                unsafe { aspace.unmap(WINDOW_BASE, MAP_WINDOW_SIZE, ARCH_UNMAP_OPTION_ENLARGE) };
+            assert_ok!(status, "failed unmap");
+            cleanup_unmap.cancel();
+
+            cleanup_destroy.cancel();
+            // SAFETY: `aspace` is inactive and all mappings have been unmapped.
+            status = unsafe { aspace.destroy() };
+            expect_ok!(status, "failed to destroy aspace");
+        }
+
+        drop(free_phys);
+    }
+
+    /// Get the `mmu_flags` of the given `vaddr` of the given `aspace`.
+    ///
+    /// Return 0 if the page is unmapped or on error.
+    fn get_vaddr_flags(aspace: &ArchVmAspace, vaddr: usize) -> ArchMmuFlags {
+        let Ok((_unused_paddr, mmu_flags)) = aspace.query(vaddr) else {
+            return 0;
+        };
+        mmu_flags
+    }
+
+    /// Determine if the given page is mapped in.
+    fn is_vaddr_mapped(aspace: &ArchVmAspace, vaddr: usize) -> bool {
+        get_vaddr_flags(aspace, vaddr) != 0
+    }
+
+    /// Tests splitting large pages in `ArchVmAspace::protect`.
+    #[test]
+    fn arch_vm_aspace_protect_split_pages() {
+        const READ_ONLY: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+        const READ_WRITE: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+
+        // Create a basic address space, starting from vaddr 0.
+        // SAFETY: `[0, USER_ASPACE_SIZE)` is a valid user address space configuration, and
+        // `_destroy` and `_cleanup` unmap all mappings and destroy `aspace` before drop.
+        stack_pin_init!(let aspace = unsafe { ArchVmAspace::new(0, USER_ASPACE_SIZE, 0) });
+        let _destroy = zr::defer(|| {
+            // SAFETY: `aspace` is inactive and has no remaining mappings when `_destroy` runs.
+            unsafe { aspace.destroy() }.expect("destroy aspace");
+        });
+        // SAFETY: `aspace` was just constructed and is not concurrently accessed.
+        assert_ok!(unsafe { aspace.init() });
+        let _cleanup = zr::defer(|| {
+            // SAFETY: `aspace` is initialized, non-unified, and inactive, so unmapping its full
+            // range is sound.
+            unsafe {
+                aspace.unmap(0, USER_ASPACE_SIZE / PAGE_SIZE_USIZE, ARCH_UNMAP_OPTION_ENLARGE)
+            }
+            .expect("unmap aspace");
+        });
+
+        // Map in a large contiguous area, which should be mapped by two large pages.
+        const ZX_MAX_PAGE_SIZE: usize = 1usize << ZX_MAX_PAGE_SHIFT;
+        zr::static_assert!(ZX_MAX_PAGE_SIZE > PAGE_SIZE_USIZE);
+        const REGION_SIZE: usize = 16 * GB; // 16 GiB.
+        // SAFETY: `aspace` is an initialized, isolated non-unified user `ArchVmAspace` that is
+        // never activated, so mapping `[0, REGION_SIZE)` to physical `[0, REGION_SIZE)` is sound.
+        assert_ok!(unsafe {
+            aspace.map_contiguous(
+                /*vaddr=*/ 0,
+                /*paddr=*/ PAddr(0),
+                /*count=*/ REGION_SIZE / PAGE_SIZE_USIZE,
+                READ_ONLY,
+            )
+        });
+
+        // Attempt to protect a subrange in the middle of the region, which will require splitting
+        // pages.
+        const PROTECTED_RANGE: usize = REGION_SIZE / 2 - PAGE_SIZE_USIZE;
+        const PROTECTED_PAGES: usize = 2;
+        // SAFETY: `aspace` is an initialized, isolated, non-unified user `ArchVmAspace`,
+        // `[PROTECTED_RANGE, PROTECTED_RANGE + PROTECTED_PAGES * PAGE_SIZE_USIZE)` is mapped, and
+        // `ARCH_UNMAP_OPTION_HARVEST` is not set so synthetic physical addresses are permitted.
+        assert_ok!(unsafe {
+            aspace.protect(
+                PROTECTED_RANGE,
+                /*count=*/ PROTECTED_PAGES,
+                READ_WRITE,
+                ARCH_UNMAP_OPTION_ENLARGE,
+            )
+        });
+
+        // Ensure the pages inside the range changed.
+        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE), READ_WRITE);
+        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PAGE_SIZE_USIZE), READ_WRITE);
+
+        // Ensure the pages surrounding the range did not change.
+        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE), READ_ONLY);
+        expect_eq!(
+            get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_PAGES * PAGE_SIZE_USIZE),
+            READ_ONLY
+        );
+    }
+
+    /// Tests out-of-memory handling when splitting large pages in `ArchVmAspace::protect`.
+    #[test]
+    fn arch_vm_aspace_protect_split_pages_out_of_memory() {
+        const READ_ONLY: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+        const READ_WRITE: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+
+        // Create a custom allocator that we can cause to stop returning allocations.
+        //
+        // ArchVmAspace doesn't allow us to send state to the allocator, so we use an `AtomicBool`
+        // for `Sync` interior mutability across the stateless `extern "C"` callback without
+        // `static mut`.
+        static ALLOW_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        ///
+        /// The caller must ensure that `p` and `pa` are non-null, properly aligned, and valid for
+        /// non-overlapping writes. On `Ok(())`, `*p` and `*pa` are initialized with a freshly
+        /// allocated, exclusively owned PMM `VmPage` in `ALLOC` state and its physical address.
+        unsafe extern "C" fn allocator(
+            _alloc_flags: u32,
+            p: *mut *mut VmPage,
+            pa: *mut PAddr,
+        ) -> Result<(), Status> {
+            if !ALLOW_ALLOCATIONS.load(Ordering::SeqCst) {
+                return Err(Status::NO_MEMORY);
+            }
+            let (page, paddr) = pmm::alloc_page(0)?;
+            // SAFETY: By this function's `# Safety` contract, `p` and `pa` are non-null, aligned,
+            // and valid for non-overlapping writes; ownership of `page` transfers to the caller.
+            unsafe {
+                p.write(page.as_raw());
+                pa.write(paddr);
+            }
+            Ok(())
+        }
+        ALLOW_ALLOCATIONS.store(true, Ordering::SeqCst);
+
+        // Create a basic address space, starting from vaddr 0.
+        // SAFETY: `[0, USER_ASPACE_SIZE)` is a valid user address space configuration, `allocator`
+        // satisfies `ArchVmAspace::new_with_page_alloc_fn`'s contract, and `_destroy` and
+        // `_cleanup` unmap all mappings and destroy `aspace` before drop.
+        stack_pin_init!(
+            let aspace =
+                unsafe { ArchVmAspace::new_with_page_alloc_fn(0, USER_ASPACE_SIZE, 0, allocator) }
+        );
+        let _destroy = zr::defer(|| {
+            // SAFETY: `aspace` is inactive and has no remaining mappings when `_destroy` runs.
+            unsafe { aspace.destroy() }.expect("destroy aspace");
+        });
+        // SAFETY: `aspace` was just constructed and is not concurrently accessed.
+        assert_ok!(unsafe { aspace.init() });
+        let _cleanup = zr::defer(|| {
+            // SAFETY: `aspace` is initialized, non-unified, and inactive, so unmapping its full
+            // range is sound.
+            unsafe {
+                aspace.unmap(0, USER_ASPACE_SIZE / PAGE_SIZE_USIZE, ARCH_UNMAP_OPTION_ENLARGE)
+            }
+            .expect("unmap aspace");
+        });
+
+        // Map in a large contiguous area, large enough to use large pages to fill.
+        const REGION_SIZE: usize = 16 * GB; // 16 GiB.
+        // SAFETY: `aspace` is an initialized, isolated non-unified user `ArchVmAspace` that is
+        // never activated, so mapping `[0, REGION_SIZE)` to physical `[0, REGION_SIZE)` is sound.
+        assert_ok!(unsafe {
+            aspace.map_contiguous(
+                /*vaddr=*/ 0,
+                /*paddr=*/ PAddr(0),
+                /*count=*/ REGION_SIZE / PAGE_SIZE_USIZE,
+                READ_ONLY,
+            )
+        });
+
+        // Prevent further allocations.
+        ALLOW_ALLOCATIONS.store(false, Ordering::SeqCst);
+
+        // Attempt to protect a subrange in the middle of the region, which will require splitting
+        // pages. Expect this to fail.
+        const PROTECTED_RANGE: usize = REGION_SIZE / 2 - PAGE_SIZE_USIZE;
+        const PROTECTED_SIZE: usize = 2 * PAGE_SIZE_USIZE;
+        // SAFETY: `aspace` is an initialized, isolated, non-unified user `ArchVmAspace`,
+        // `[PROTECTED_RANGE, PROTECTED_RANGE + PROTECTED_SIZE)` is mapped, and
+        // `ARCH_UNMAP_OPTION_HARVEST` is not set so synthetic physical addresses are permitted.
+        let status = unsafe {
+            aspace.protect(
+                PROTECTED_RANGE,
+                /*count=*/ 2,
+                READ_WRITE,
+                ARCH_UNMAP_OPTION_ENLARGE,
+            )
+        };
+        expect_err!(status, Status::NO_MEMORY);
+
+        // The pages surrounding our protect range should still be mapped.
+        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE), READ_ONLY);
+        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_SIZE), READ_ONLY);
+
+        // The pages we tried to protect should still be mapped, albeit permissions might
+        // be changed.
+        expect_true!(is_vaddr_mapped(&aspace, PROTECTED_RANGE));
+        expect_true!(is_vaddr_mapped(&aspace, PROTECTED_RANGE + PAGE_SIZE_USIZE));
+    }
+
+    /// Tests that all VM kernel regions are mapped with expected MMU flags and gaps are in a VMAR.
+    #[test]
+    fn vm_kernel_region_test() {
+        let executable_start = (&raw const __executable_start).addr();
+        let end = (&raw const _end).addr();
+        let kernel_regions = kernel_regions();
+
+        let root_vmar = unwrap_some!(VmAspace::kernel_aspace().root_vmar());
+        let kernel_vmar = unwrap_some!(root_vmar.find_region(VAddr(executable_start)));
+        expect_false!(kernel_vmar.is_mapping());
+        let kernel_vmar_region = unwrap_some!(kernel_vmar.into_vm_address_region());
+        let mut base = executable_start;
+        while base < end {
+            let mut within_region = false;
+            for kernel_region in &kernel_regions {
+                // This would not overflow because the region base and size are hard-coded.
+                if kernel_region.size != 0
+                    && base >= kernel_region.base
+                    && base + PAGE_SIZE_USIZE <= kernel_region.base + kernel_region.size
+                {
+                    // If this page exists within a kernel region, then it should be within a
+                    // VmMapping with the correct arch MMU flags.
+                    within_region = true;
+                    // Every page from __code_start to _end should either be a VmMapping or a VMAR.
+                    let region = unwrap_some!(kernel_vmar_region.find_region(VAddr(base)));
+                    expect_true!(region.is_mapping());
+                    let mapping = unwrap_some!(region.into_vm_mapping());
+                    ksync::lock!(let guard = mapping.lock().lock());
+                    expect_eq!(
+                        kernel_region.arch_mmu_flags,
+                        mapping.arch_mmu_flags_locked(guard.token(), VAddr(base)),
+                        kernel_region.name
+                    );
+                    break;
+                }
+            }
+            if !within_region {
+                let region =
+                    root_vmar.find_region(VAddr(base)).and_then(|r| r.into_vm_address_region());
+                expect_eq!(
+                    region.as_ref().map_or(core::ptr::null(), RefPtr::as_ptr),
+                    RefPtr::as_ptr(&kernel_vmar_region)
+                );
+            }
+            base += PAGE_SIZE_USIZE;
+        }
     }
 
     /// Tests memory priority propagation through hierarchies.

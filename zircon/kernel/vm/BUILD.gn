@@ -110,7 +110,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   var_allowlist = [
     "kVmObjectPhysicalState.*",
     "kRefCountedAdoptionValidator",
-    "kVmMappingPageFaultMaxOptimisticPages",
     "kVmCowPagesState.*",
     "kPhysicalPageProviderState.*",
     "kMultiPageRequest.*",
@@ -1337,14 +1336,12 @@ kernel_bindgen_crate("test-helper-bindings") {
     "cpp_fill_region",
     "cpp_make_committed_pager_vmo",
     "cpp_make_partially_committed_pager_vmo",
-    "cpp_make_private_attribution_counts",
     "cpp_supply_pager_vmo_pages",
     "cpp_test_rand",
     "cpp_test_region",
     "cpp_verify_continuous_attribution_bytes",
   ]
   type_blocklist = [
-    "AttributionCounts",
     "VmObject",
     "VmObjectPaged",
     "vm_page_t",
@@ -1404,7 +1401,6 @@ kernel_rust_mod("vm-rs-unittests") {
 source_set("tests") {
   testonly = true
   sources = [
-    "unittests/aspace_unittest.cc",
     "unittests/test_helper.cc",
     "unittests/test_helper_ffi.cc",
   ]

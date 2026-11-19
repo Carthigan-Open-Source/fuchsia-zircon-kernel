@@ -20,7 +20,6 @@
 #include <vm/arch_vm_aspace.h>
 
 class VmAddressRegion;
-class VmAddressRegionOrMapping;
 
 // Size and alignment of the aspace lock of the Rust `VmAspace` (vm_aspace.rs), which C++ uses
 // as `Lock<CriticalMutex>`. Rust asserts both values.
@@ -43,13 +42,6 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
     // Used to construct an address space representing hypervisor guest memory.
     GuestPhysical,
   };
-
-  // Create an address space of the type specified in |type| with name |name|.
-  //
-  // Although reference counted, the returned VmAspace must be explicitly destroyed via Destroy.
-  //
-  // Returns null on failure (e.g. due to resource starvation).
-  static fbl::RefPtr<VmAspace> Create(Type type, const char* name);
 
   // Create an address space of the type specified in |type| with name |name|.
   //
@@ -93,11 +85,6 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
   // accessor for singleton kernel address space
   static VmAspace* kernel_aspace();
 
-  // Convenience method for traversing the tree of VMARs to find the deepest
-  // VMAR in the tree that includes *va*.
-  // Returns nullptr if the aspace has been destroyed or is not yet initialized.
-  fbl::RefPtr<VmAddressRegionOrMapping> FindRegion(vaddr_t va);
-
   // legacy functions to assist in the transition to VMARs
   // These all assume a flat VMAR structure in which all VMOs are mapped
   // as children of the root.  They will all assert if used on user aspaces
@@ -125,7 +112,6 @@ static_assert(ktl::is_standard_layout_v<VmAspace>);
 
 extern "C" {
 void rust_vm_aspace_recycle(VmAspace* aspace);
-VmAspace* rust_vm_aspace_create(VmAspace::Type type, const char* name);
 VmAspace* rust_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Type type,
                                           const char* name, VmAspace::ShareOpt share_opt);
 zx_status_t rust_vm_aspace_destroy(VmAspace* aspace);
@@ -136,7 +122,6 @@ Lock<CriticalMutex>* rust_vm_aspace_lock(const VmAspace* aspace);
 zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
                                           void** ptr, uint8_t align_pow2, paddr_t paddr,
                                           uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
 bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
 VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
 }
@@ -149,10 +134,6 @@ inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace
 inline fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type,
                                               const char* name, ShareOpt share_opt) {
   return fbl::ImportFromRawPtr(rust_vm_aspace_create_with_opts(base, size, type, name, share_opt));
-}
-
-inline fbl::RefPtr<VmAspace> VmAspace::Create(Type type, const char* name) {
-  return fbl::ImportFromRawPtr(rust_vm_aspace_create(type, name));
 }
 
 inline void VmAspace::fbl_recycle() { rust_vm_aspace_recycle(this); }

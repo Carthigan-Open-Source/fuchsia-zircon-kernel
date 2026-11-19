@@ -75,18 +75,8 @@ static_assert(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE
 // user address space, defaults to below kernel space with a 16MB guard gap on either side
 static_assert(USER_ASPACE_BASE + (USER_ASPACE_SIZE - 1) > USER_ASPACE_BASE, "");
 
-// linker script provided variables for various virtual kernel addresses
+// linker script provided start of the kernel virtual image
 extern const char __executable_start[];
-extern const char __code_start[];
-extern const char __code_end[];
-extern const char __rodata_start[];
-extern const char __rodata_end[];
-extern const char __relro_start[];
-extern const char __relro_end[];
-extern char __data_start[];
-extern char __data_end[];
-extern char __bss_start[];
-extern char _end[];
 
 __BEGIN_CDECLS
 

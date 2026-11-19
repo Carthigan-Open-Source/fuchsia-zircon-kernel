@@ -71,8 +71,6 @@ class VmAddressRegionOrMapping;
 class VmAddressRegion;
 class VmMapping;
 
-class MultiPageRequest;
-
 // A VmAddressRegion represents a contiguous region of the virtual address
 // space.  It is partitioned by non-overlapping children of the following types:
 // 1) child VmAddressRegion
@@ -94,11 +92,6 @@ class alignas(8) VmAddressRegionOrMapping : public fbl::RefCounted<VmAddressRegi
   vaddr_t base() const;
   size_t size() const;
 
-  // Concrete type query and conversions
-  bool is_mapping() const;
-  fbl::RefPtr<VmAddressRegion> as_vm_address_region();
-  fbl::RefPtr<VmMapping> as_vm_mapping();
-
  private:
   VmAddressRegionOrMapping() = delete;
   ~VmAddressRegionOrMapping() = delete;
@@ -113,12 +106,6 @@ extern "C" {
 void rust_vm_address_region_or_mapping_recycle(VmAddressRegionOrMapping* region_or_mapping);
 vaddr_t rust_vm_address_region_or_mapping_base(const VmAddressRegionOrMapping* region_or_mapping);
 size_t rust_vm_address_region_or_mapping_size(const VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegion* rust_vm_address_region_or_mapping_as_vm_address_region(
-    VmAddressRegionOrMapping* region_or_mapping);
-VmMapping* rust_vm_address_region_or_mapping_as_vm_mapping(
-    VmAddressRegionOrMapping* region_or_mapping);
-bool rust_vm_address_region_or_mapping_is_mapping(
-    const VmAddressRegionOrMapping* region_or_mapping);
 }
 
 inline void VmAddressRegionOrMapping::fbl_recycle() {
@@ -130,9 +117,6 @@ inline vaddr_t VmAddressRegionOrMapping::base() const {
 }
 inline size_t VmAddressRegionOrMapping::size() const {
   return rust_vm_address_region_or_mapping_size(this);
-}
-inline bool VmAddressRegionOrMapping::is_mapping() const {
-  return rust_vm_address_region_or_mapping_is_mapping(this);
 }
 
 // A representation of a contiguous range of virtual address space
@@ -168,10 +152,6 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
                                         uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
                                         const char* name);
 
-  // Finds the child region that contains the given addr.  If addr is in a gap,
-  // returns nullptr.  This is a non-recursive search.
-  fbl::RefPtr<VmAddressRegionOrMapping> FindRegion(vaddr_t addr);
-
   // Change protections on a subset of the region of memory in the containing
   // address space. If the requested range overlaps with a subregion and op_children is No,
   // Protect() will fail, otherwise the mapping permissions in the sub-region may only be reduced.
@@ -179,10 +159,6 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
                       VmAddressRegionOpChildren op_children);
 
   bool has_parent() const;
-
-  // Recursively compute the amount of attributed memory within this region
-  using AttributionCounts = VmObject::AttributionCounts;
-  AttributionCounts GetAttributedMemory() const;
 
  private:
   VmAddressRegion() = delete;
@@ -215,9 +191,6 @@ void rust_vm_address_region_recycle(VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                            arch_mmu_flags_t new_arch_mmu_flags,
                                            VmAddressRegionOpChildren op_children);
-VmAddressRegionOrMapping* rust_vm_address_region_find_region(VmAddressRegion* vmar, vaddr_t addr);
-void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
-                                                  VmObject::AttributionCounts* out_counts);
 }
 
 inline void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
@@ -254,14 +227,6 @@ inline zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
   }
   return zx::ok(MapResult{.mapping = fbl::ImportFromRawPtr(mapping), .base = base});
 }
-inline fbl::RefPtr<VmAddressRegionOrMapping> VmAddressRegion::FindRegion(vaddr_t addr) {
-  return fbl::ImportFromRawPtr(rust_vm_address_region_find_region(this, addr));
-}
-inline VmAddressRegion::AttributionCounts VmAddressRegion::GetAttributedMemory() const {
-  AttributionCounts counts;
-  rust_vm_address_region_get_attributed_memory(this, &counts);
-  return counts;
-}
 inline zx_status_t VmAddressRegion::Protect(vaddr_t base, size_t size,
                                             arch_mmu_flags_t new_arch_mmu_flags,
                                             VmAddressRegionOpChildren op_children) {
@@ -288,12 +253,7 @@ class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclabl
 
   // Accessors for VMO-mapping state
   // These can be read under either lock (both locks being held for writing).
-  arch_mmu_flags_t arch_mmu_flags_locked(vaddr_t offset) const TA_REQ(lock());
   uint64_t object_offset() const;
-
-  // Convenience wrapper for VmObject::DecommitRange() with the necessary
-  // offset modification and locking.
-  zx_status_t DecommitRange(size_t offset, size_t len) TA_EXCL(lock());
 
   // Map in pages from the underlying vm object, optionally committing pages as it goes.
   // |ignore_existing| controls whether existing hardware mappings in the specified range should be
@@ -303,21 +263,9 @@ class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclabl
   zx_status_t MapRange(size_t offset, size_t len, bool commit, bool ignore_existing = false)
       TA_EXCL(lock());
 
-  using AttributionCounts = VmObject::AttributionCounts;
-  AttributionCounts GetAttributedMemory() const TA_EXCL(lock());
-
-  // Unlocked convenience wrapper of `VmMapping::unmap_locked` for testing.
-  zx_status_t DebugUnmap(vaddr_t base, size_t size) TA_EXCL(lock());
-
   // Unlocked convenience wrapper of `VmMapping::protect_locked` for testing.
   zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_EXCL(lock());
-
-  // Convenience wrapper around `VmMapping::page_fault` that can be called with the aspace lock
-  // held and will never return ZX_ERR_UNAVAILABLE.
-  ktl::pair<zx_status_t, uint32_t> PageFaultLocked(vaddr_t va, uint pf_flags,
-                                                   size_t additional_pages,
-                                                   MultiPageRequest* page_request) TA_REQ(lock());
 
   // APIs intended for use by VmObject
 
@@ -356,18 +304,6 @@ class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclabl
   void AspaceDebugUnpinLockedObject(uint64_t offset, uint64_t len) const
       TA_REQ(object_locked()->lock());
 
-  // Marks this mapping as being a candidate for merging, and will immediately attempt to merge with
-  // any neighboring mappings. Making a mapping mergeable essentially indicates that you will no
-  // longer use this specific VmMapping instance to refer to the referenced region, and will access
-  // the region via the parent vmar in the future, and so the region merely needs to remain valid
-  // through some VmMapping.
-  // For this the function requires you to hand in your last remaining refptr to the mapping.
-  static void MarkMergeable(fbl::RefPtr<VmMapping> mapping);
-
-  // The maximum number of pages that a page fault can optimistically extend the fault to include.
-  // This is defined and exposed here for the purposes of unittests.
-  static constexpr uint64_t kPageFaultMaxOptimisticPages = kVmMappingPageFaultMaxOptimisticPages;
-
  private:
   VmMapping() = delete;
   ~VmMapping() = delete;
@@ -387,14 +323,9 @@ size_t rust_vm_mapping_size(const VmMapping* mapping);
 const fbl::RefPtr<VmAspace>* rust_vm_mapping_aspace(const VmMapping* mapping);
 const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
-arch_mmu_flags_t rust_vm_mapping_arch_mmu_flags_locked(const VmMapping* mapping, vaddr_t offset);
 void rust_vm_mapping_recycle(VmMapping* mapping);
-zx_status_t rust_vm_mapping_decommit_range(VmMapping* mapping, size_t offset, size_t len);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
                                       bool ignore_existing);
-zx_status_t rust_vm_mapping_page_fault_locked(VmMapping* mapping, vaddr_t va, uint pf_flags,
-                                              size_t additional_pages,
-                                              MultiPageRequest* page_request, uint32_t* out_mapped);
 zx_status_t rust_vm_mapping_debug_protect(VmMapping* mapping, vaddr_t base, size_t size,
                                           arch_mmu_flags_t new_arch_mmu_flags);
 void rust_vm_mapping_aspace_unmap_locked_object(const VmMapping* mapping, uint64_t offset,
@@ -403,10 +334,6 @@ void rust_vm_mapping_aspace_remove_write_locked_object(const VmMapping* mapping,
                                                        uint64_t len);
 void rust_vm_mapping_aspace_debug_unpin_locked_object(const VmMapping* mapping, uint64_t offset,
                                                       uint64_t len);
-zx_status_t rust_vm_mapping_debug_unmap(VmMapping* mapping, vaddr_t base, size_t size);
-void rust_vm_mapping_mark_mergeable(VmMapping* mapping);
-void rust_vm_mapping_get_attributed_memory(const VmMapping* mapping,
-                                           VmObject::AttributionCounts* out_counts);
 }
 
 inline void VmMapping::fbl_recycle() { rust_vm_mapping_recycle(this); }
@@ -416,29 +343,10 @@ inline size_t VmMapping::size() const { return rust_vm_mapping_size(this); }
 inline const fbl::RefPtr<VmAspace>& VmMapping::aspace() const {
   return *rust_vm_mapping_aspace(this);
 }
-inline VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
-  AttributionCounts counts;
-  rust_vm_mapping_get_attributed_memory(this, &counts);
-  return counts;
-}
-inline zx_status_t VmMapping::DecommitRange(size_t offset, size_t len) {
-  return rust_vm_mapping_decommit_range(this, offset, len);
-}
 inline const fbl::RefPtr<VmObject>& VmMapping::object_locked() const {
   return *rust_vm_mapping_object(this);
 }
 inline uint64_t VmMapping::object_offset() const { return rust_vm_mapping_object_offset(this); }
-inline arch_mmu_flags_t VmMapping::arch_mmu_flags_locked(vaddr_t offset) const {
-  return rust_vm_mapping_arch_mmu_flags_locked(this, offset);
-}
-inline ktl::pair<zx_status_t, uint32_t> VmMapping::PageFaultLocked(vaddr_t va, uint pf_flags,
-                                                                   size_t additional_pages,
-                                                                   MultiPageRequest* page_request) {
-  __UNINITIALIZED uint32_t mapped;
-  zx_status_t status = rust_vm_mapping_page_fault_locked(this, va, pf_flags, additional_pages,
-                                                         page_request, &mapped);
-  return {status, mapped};
-}
 inline zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit,
                                        bool ignore_existing) {
   return rust_vm_mapping_map_range(this, offset, len, commit, ignore_existing);
@@ -457,29 +365,10 @@ inline void VmMapping::AspaceRemoveWriteLockedObject(uint64_t offset, uint64_t l
 inline void VmMapping::AspaceDebugUnpinLockedObject(uint64_t offset, uint64_t len) const {
   rust_vm_mapping_aspace_debug_unpin_locked_object(this, offset, len);
 }
-inline zx_status_t VmMapping::DebugUnmap(vaddr_t base, size_t size) {
-  return rust_vm_mapping_debug_unmap(this, base, size);
-}
-inline void VmMapping::MarkMergeable(fbl::RefPtr<VmMapping> mapping) {
-  rust_vm_mapping_mark_mergeable(fbl::ExportToRawPtr(&mapping));
-}
 
-// Now that VmAddressRegion and VmMapping are defined, finish declaring inline methods that use
-// them.
-inline fbl::RefPtr<VmAddressRegion> VmAddressRegionOrMapping::as_vm_address_region() {
-  return fbl::RefPtr<VmAddressRegion>(rust_vm_address_region_or_mapping_as_vm_address_region(this));
-}
-
-inline fbl::RefPtr<VmMapping> VmAddressRegionOrMapping::as_vm_mapping() {
-  return fbl::RefPtr<VmMapping>(rust_vm_address_region_or_mapping_as_vm_mapping(this));
-}
-
+// Now that VmAddressRegion is defined, finish declaring inline methods that use it.
 inline fbl::RefPtr<VmAddressRegion> VmAspace::RootVmar() {
   return fbl::ImportFromRawPtr(rust_vm_aspace_root_vmar(this));
-}
-
-inline fbl::RefPtr<VmAddressRegionOrMapping> VmAspace::FindRegion(vaddr_t va) {
-  return fbl::ImportFromRawPtr(rust_vm_aspace_find_region(this, va));
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_

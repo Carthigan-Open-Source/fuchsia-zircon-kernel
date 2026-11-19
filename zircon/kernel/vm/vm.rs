@@ -31,8 +31,37 @@ use page_bindings::vm_page_t;
 
 const LOCAL_TRACE: u32 = 0;
 
+// SAFETY: All symbols below are linker-defined boundary addresses provided by `kernel.ld` and
+// typed as 1-byte-aligned zero-sized `[c_char; 0]` statics so taking their addresses cannot
+// cause alignment or out-of-bounds UB.
+#[allow(non_upper_case_globals)]
 unsafe extern "C" {
-    static __executable_start: [c_char; 0];
+    /// Start of the kernel executable image, provided by the linker script.
+    pub static __executable_start: [c_char; 0];
+}
+
+// SAFETY: All symbols below are linker-defined boundary addresses provided by `kernel.ld` and
+// typed as 1-byte-aligned zero-sized `[c_char; 0]` statics so taking their addresses cannot
+// cause alignment or out-of-bounds UB.
+#[cfg(ktest)]
+#[allow(non_upper_case_globals)]
+unsafe extern "C" {
+    /// Start of the kernel code segment, provided by the linker script.
+    pub static __code_start: [c_char; 0];
+    /// End of the kernel code segment, provided by the linker script.
+    pub static __code_end: [c_char; 0];
+    /// Start of the kernel read-only data segment, provided by the linker script.
+    pub static __rodata_start: [c_char; 0];
+    /// End of the kernel read-only data segment, provided by the linker script.
+    pub static __rodata_end: [c_char; 0];
+    /// Start of the kernel RELRO segment, provided by the linker script.
+    pub static __relro_start: [c_char; 0];
+    /// End of the kernel RELRO segment, provided by the linker script.
+    pub static __relro_end: [c_char; 0];
+    /// Start of the kernel data segment, provided by the linker script.
+    pub static __data_start: [c_char; 0];
+    /// End of the kernel image, provided by the linker script.
+    pub static _end: [c_char; 0];
 }
 
 #[repr(transparent)]

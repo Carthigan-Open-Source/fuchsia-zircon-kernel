@@ -3906,45 +3906,6 @@ pub extern "C" fn rust_vm_address_region_or_mapping_size(this: &RegionOrMappingC
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_is_mapping(
-    this: &RegionOrMappingCommon,
-) -> bool {
-    this.is_mapping()
-}
-
-/// # Safety
-///
-/// `this` points to the `RegionOrMappingCommon` of a region or mapping that the caller holds a
-/// reference to for the duration of the call, and has the provenance of that whole object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_as_vm_address_region(
-    this: NonNull<RegionOrMappingCommon>,
-) -> Option<NonNull<VmAddressRegion>> {
-    // SAFETY: `this` is non-null, aligned, points to the `RegionOrMappingCommon` of a region or
-    // mapping that is live for the duration of the call, and has the provenance of that whole
-    // object.
-    unsafe { VmAddressRegionOrMapping::from_raw(this.as_ptr()) }
-        .as_vm_address_region_ptr()
-        .map(NonNull::from)
-}
-
-/// # Safety
-///
-/// `this` points to the `RegionOrMappingCommon` of a region or mapping that the caller holds a
-/// reference to for the duration of the call, and has the provenance of that whole object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_as_vm_mapping(
-    this: NonNull<RegionOrMappingCommon>,
-) -> Option<NonNull<VmMapping>> {
-    // SAFETY: `this` is non-null, aligned, points to the `RegionOrMappingCommon` of a region or
-    // mapping that is live for the duration of the call, and has the provenance of that whole
-    // object.
-    unsafe { VmAddressRegionOrMapping::from_raw(this.as_ptr()) }
-        .as_vm_mapping_ptr()
-        .map(NonNull::from)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_destroy(this: &VmAddressRegion) -> Result<(), Status> {
     this.destroy()
 }
@@ -3994,22 +3955,6 @@ pub unsafe extern "C" fn rust_vm_address_region_protect(
     Status::result_into_raw(unsafe {
         this.protect(VAddr(base), size, new_arch_mmu_flags, op_children)
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_find_region(
-    this: &VmAddressRegion,
-    addr: usize,
-) -> Option<NonNull<RegionOrMappingCommon>> {
-    this.find_region(VAddr(addr)).map(OwnedVmAddressRegionOrMapping::into_raw)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_get_attributed_memory(
-    this: &VmAddressRegion,
-    out_counts: &mut MaybeUninit<AttributionCounts>,
-) {
-    out_counts.write(this.get_attributed_memory());
 }
 
 /// # Safety
