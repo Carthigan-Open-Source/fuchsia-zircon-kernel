@@ -738,15 +738,10 @@ impl ContextBank {
             // accesses _should_ end up faulting, even though the HW is in translation mode. Said
             // another way, Fault mode is Translate mode but with no valid PTEs.
             BtiMode::Fault => {
-                // Temporary porting note: the C++ `SetMode` guarded this block with
-                // `#ifdef ZX_DEBUG_ASSERT_IMPLEMENTED`, and that macro is always defined (as 0
-                // when debug asserts are off), so the three register reads below happened in
-                // every build even though the asserts using them compiled away. Here they
-                // happen only in builds with debug assertions (`ZX_ASSERT_LEVEL > 1`), which is
-                // what the C++ evidently meant. In other builds the hardware therefore sees
-                // three fewer reads (TCR, SCTLR and CBAR) at the end of each transition to
-                // fault mode. None of the three has read side effects, and no register is
-                // written differently, so nothing about the context bank's behavior changes.
+                // Nothing more needs to be written. Read TCR, SCTLR and CBAR back to check that
+                // the faulting configuration took. The reads exist only to feed the assertions,
+                // so they are made only in builds with debug assertions; in other builds the
+                // registers are not touched here.
                 if cfg!(debug_assertions) {
                     let tcr = Tcr64Bit::read_from(&self.cb_base);
                     debug_assert!(

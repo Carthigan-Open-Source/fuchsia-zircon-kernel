@@ -236,9 +236,6 @@ impl StreamMatchRegGroup {
         Self::validate_ndx(smmu, smrg_ndx)?;
         let mut smrg = Self::create(smmu, smrg_ndx, stream_ids)?;
         if let Err(status) = smrg.adopt_register_state(smmu) {
-            // Temporary porting note: the C++ `CreateAndAdopt` returned the error without doing
-            // any of this, so a failed adoption tripped `~StreamMatchRegGroup`'s debug asserts.
-            //
             // `create` initialized `smrg.gr0_base` and `adopt_register_state` may have updated
             // `smrg.mode` / `smrg.cb_ndx` before returning an error. Reset these fields back to
             // their disabled/uninitialized sentinels before `smrg` is dropped so `Drop`'s debug
@@ -320,11 +317,6 @@ impl StreamMatchRegGroup {
                 .set_privcfg(S2crPrivCfg::Unprivileged)
                 .write_at(&self.gr0_base, self.smrg_ndx);
 
-            // Temporary porting note: the C++ `EnableForContextBank` passed the entire encoded
-            // `stream_ids_.value()` (`(MASK << 16) | ID`) to `set_ID` rather than just the ID.
-            // That tripped hwreg's field-range debug assert for any non-zero mask, and only
-            // produced the right register value in release builds because the stray bits landed
-            // exactly on the MASK field. Only the ID is written to the ID field here.
             Smr::from_value(0)
                 .set_valid(1)
                 .set_mask(u32::from(self.stream_ids.mask()))

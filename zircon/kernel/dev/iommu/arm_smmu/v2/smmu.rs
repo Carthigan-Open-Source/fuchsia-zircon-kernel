@@ -329,13 +329,11 @@ impl IrqDef {
 /// The cookie registered with the interrupt controller for one global or context interrupt
 /// vector: which SMMU the vector belongs to, and its index in that SMMU's vector table.
 ///
-/// Temporary porting note: in C++ these two members live in the vector structures themselves
-/// (`GlobalIrqVector` / `ContextIrqVector`), and the cookie is a pointer to the vector. The
-/// interrupt thunks read them without holding `irq_lock`, which is fine in C++ because they never
-/// change after initialization. In Rust the vector tables are guarded by `irq_lock` and are
-/// accessed through `&mut` references to the whole table, which an unlocked read of one of their
-/// elements would alias. So the two immutable members are kept here, outside of the guarded
-/// tables.
+/// The interrupt thunks read these two members without holding `irq_lock`, which is sound
+/// because they never change after initialization. They are kept here and not in the vector
+/// structures (`GlobalIrqVector` / `ContextIrqVector`) because the vector tables are guarded by
+/// `irq_lock` and are accessed through `&mut` references to the whole table, which an unlocked
+/// read of one of their elements would alias.
 #[derive(Default)]
 pub(crate) struct IrqCookie {
     smmu: *const Smmu,
@@ -927,16 +925,10 @@ impl Smmu {
         let cb = match ContextBank::create_and_lockdown(&params, cb_ndx) {
             Ok(cb) => cb,
             Err(err) => {
-                // Temporary porting note: the C++ `CreateBti` simply returned here, destroying an
-                // SMRG whose register bookkeeping had not been reset, which tripped
-                // `~StreamMatchRegGroup`'s debug asserts. Explicitly disable it first.
-                //
-                // What the hardware sees which it did not with the C++: one more pass of
-                // `StreamMatchRegGroup::disable_regs` (SMR read and write with VALID, MASK and
-                // ID zero, S2CR read and write with TYPE = Fault, then a barrier). These are the
-                // values `create_and_lockdown` wrote a moment ago with `lock` held throughout,
-                // so no register changes value and the SMRG stays disabled, as it was left by
-                // the C++. This is at least as good: same final state, a few redundant accesses.
+                // An SMRG has to be disabled before it is dropped (its `Drop` asserts this).
+                // The register writes repeat the values `create_and_lockdown` wrote a moment
+                // ago with `lock` held throughout, so no register changes value and the SMRG
+                // stays disabled.
                 let mut smrg = smrg;
                 smrg.disable();
                 return Err(err);
@@ -1164,21 +1156,12 @@ impl Smmu {
         // Allocate storage for our global and context interrupts based on the values
         // passed to us, and make copies of the configuration.
         //
-        // Temporary porting note: the C++ `Init` only debug-asserted that these counts were
-        // consistent, and went on to build out-of-bounds spans from them in release builds. A
-        // malformed configuration is rejected here instead.
-        //
-        // What the hardware sees for such a configuration: only the reads of IDR0, IDR1, IDR2,
-        // IDR7, CR0 and CR2 above. Nothing is written, no interrupt is configured, and there is
-        // no lockdown or TLB invalidation, so the SMMU stays exactly as the bootloader left it.
-        // That is what both implementations do for every other configuration they reject
-        // before this point (unsupported version, no stream matching, and so on). The C++
-        // either panicked (debug asserts on) or carried on with interrupt definitions read from
-        // past the end of the array, configuring and registering whatever interrupt numbers it
-        // found there, after which what reached the hardware was undefined. A defined refusal
-        // is at least as good as that. It does mean a bad IRQ count leaves bootloader stream
-        // mappings in place where a C++ release build might, by luck, have gone on to lock
-        // them down.
+        // A configuration whose IRQ counts are inconsistent is rejected. So far the SMMU has
+        // only been read (IDR0, IDR1, IDR2, IDR7, CR0 and CR2): nothing has been written, no
+        // interrupt is configured, and there is no lockdown or TLB invalidation, so the SMMU
+        // stays exactly as the bootloader left it, as it does for every other configuration
+        // rejected above (unsupported version, no stream matching, and so on). In particular,
+        // stream mappings set up by the bootloader are left in place, not locked down.
         if (config.irq_cnt as usize) > config.irqs.len() || config.global_irq_cnt > config.irq_cnt {
             dprintf!(
                 INFO,
@@ -1251,15 +1234,8 @@ impl Smmu {
         // associated stream match register groups and context banks so that they are
         // not automatically locked down, or claimed by user-mode.
         //
-        // Temporary porting note: the C++ `Init` used `config.handoff_smr_cnt` unchecked. The
-        // count is clamped to the size of the array here.
-        //
-        // For a count within the array the register accesses are identical. For a larger one
-        // the C++ read past the end of `handoff_smrs` and treated whatever it found as stream
-        // IDs; any which happened to intersect a valid SMR caused that SMRG to be adopted, and
-        // so left enabled instead of locked down. With the clamp, only stream IDs which are
-        // really in the configuration can exempt an SMRG from lockdown, which is at least as
-        // good: everything else is locked down, as it should be.
+        // The count comes from the bootloader, so it is clamped to the size of the array: only
+        // stream IDs which are really in the configuration can exempt an SMRG from lockdown.
         let handoff_cnt = (config.handoff_smr_cnt as usize).min(config.handoff_smrs.len());
         let handoff_stream_ids = &config.handoff_smrs[..handoff_cnt];
         for &sid in handoff_stream_ids {
@@ -1770,13 +1746,9 @@ impl Smmu {
             self.print_common_context_irq_fault_details(cb_ndx, None);
         }
 
-        // Clear our `in_flight` flag if we set it above.
-        //
-        // Temporary porting note: the C++ `HandleContextIrq` cleared the flag from an
-        // unconditional deferred action which debug-asserted `vec.in_flight == true`, even though
-        // the flag is only set when a target BTI was found. A context IRQ arriving with no BTI
-        // registered therefore tripped that assert in C++ debug builds. Here the flag is only
-        // checked and cleared when it was set.
+        // Clear our `in_flight` flag if we set it above. It is only set when a target BTI was
+        // found; a context IRQ can arrive with no BTI registered, and then there is nothing to
+        // clear.
         if target.is_some() {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             let vec = &mut irq_guard.as_mut().context_irqs_mut()[cb_ndx as usize];
@@ -2203,38 +2175,25 @@ impl Smmu {
             match ContextBank::create_and_adopt(&self.controller_params(guard), smrg.cb_ndx()) {
                 Ok(cb) => Some(cb),
                 Err(err) => {
-                    // Temporary porting note: the C++ `AdoptSmrg` returned here without
-                    // resetting the SMRG's bookkeeping, tripping `~StreamMatchRegGroup`'s debug
-                    // asserts. Disable the SMRG instead (the C++ would have locked it down
-                    // moments later in `Lockdown` anyway, since it was never marked as in use).
+                    // An SMRG has to be disabled before it is dropped (its `Drop` asserts
+                    // this), so a stream match which cannot be adopted is turned off here, not
+                    // left for `lockdown`. In practice this path is an allocation failure
+                    // during early init. What follows from disabling it now:
                     //
-                    // What the hardware sees differently from the C++ on this path (in
-                    // practice, an allocation failure during early init):
-                    //
-                    // 1) The SMR is cleared (VALID, MASK and ID zero) and the S2CR set to Fault
-                    //    now, not when `init` reaches `lockdown`. Until then the C++ let the
-                    //    stream carry on translating through a context bank we had failed to
-                    //    adopt. The order is the one `lockdown` uses (stream matches first,
-                    //    context banks after), and CR0 has already been written, so the
-                    //    now-unmatched stream is handled as it would be after lockdown.
-                    // 2) `lockdown` still finds this SMRG available and disables it again.
-                    //    Those writes repeat the values written here. As the SMR no longer
-                    //    reads as valid, `lockdown` also skips its diagnostic reads (CBAR and
-                    //    SCTLR of the context bank) and its log lines for this SMRG; the caller
-                    //    logs the failure instead.
+                    // 1) The SMR is cleared (VALID, MASK and ID zero) and the S2CR set to
+                    //    Fault, so the stream stops translating through a context bank we
+                    //    failed to adopt. The order is the one `lockdown` uses (stream matches
+                    //    first, context banks after), and CR0 has already been written, so the
+                    //    now-unmatched stream is handled as it will be after lockdown.
+                    // 2) `lockdown` still finds this SMRG available and disables it again,
+                    //    repeating the values written here. As the SMR no longer reads as
+                    //    valid, `lockdown` skips its diagnostic reads (CBAR and SCTLR of the
+                    //    context bank) and its log lines for this SMRG; our caller logs the
+                    //    failure.
                     // 3) A later handoff stream ID which intersects this same SMR no longer
-                    //    sees it as valid, so adoption is not attempted again. The C++ would
-                    //    have called `AdoptSmrg` a second time, and if that attempt succeeded
-                    //    the stream would have stayed adopted.
-                    //
-                    // 1) and 2) end in the state the C++ reached, sooner, and are at least as
-                    // good. 3) is a real difference in outcome, but only for a configuration
-                    // which lists two handoff stream IDs matching one SMR, and only when the
-                    // first attempt failed and the second would not have. The C++ retry was a
-                    // side effect of leaving the SMR valid, not a designed recovery, and gave a
-                    // result which depended on the order of the handoff list. Here a failed
-                    // adoption always ends locked down, which is the fail-closed result the
-                    // C++ gave in every other case.
+                    //    sees it as valid, so adoption is not attempted a second time. A failed
+                    //    adoption always ends locked down, whatever the order of the handoff
+                    //    list.
                     smrg.disable();
                     return Err(err);
                 }

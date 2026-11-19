@@ -99,11 +99,6 @@ impl DeviceAspace {
             return Err(Status::INVALID_ARGS);
         }
 
-        // Temporary porting note: the C++ `DeviceAspace::Create` took the root page from the page
-        // cache first and added the region afterwards, so a failure to add the region destroyed
-        // the object with the root page still in flight: a leaked PMM page in release builds, and
-        // a tripped destructor assert in debug builds. The steps are reordered here.
-        //
         // Pre-allocate the `DeviceAspace` and `RegionAllocator` boxes and add the initial valid
         // address space region to `avail_regions` before checking out `root_tt_page` from
         // `PageCache`. Because `PageCache::drop` debug-asserts `in_flight_pages == 0`, allocating

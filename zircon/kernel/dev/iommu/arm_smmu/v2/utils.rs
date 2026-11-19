@@ -82,10 +82,8 @@ impl Bitmask128 {
     #[inline]
     pub fn set_lowest_n_bits(&mut self, n: u32) {
         debug_assert!(n <= Self::NUM_BITS);
-        // Temporary porting note: the C++ `Bitmask<128>::SetLowestNBits(128)` indexed one element
-        // past the end of its storage array (harmlessly ORing in zero). `n == 128`, which is what
-        // an SMMU with the architectural maximum of 128 SMRGs or context banks produces, is
-        // handled explicitly here.
+        // `n == 128` is what an SMMU with the architectural maximum of 128 SMRGs or context
+        // banks produces. It is handled explicitly, as `1u128 << 128` would overflow.
         if n == Self::NUM_BITS {
             self.0 = u128::MAX;
         } else if n > 0 {

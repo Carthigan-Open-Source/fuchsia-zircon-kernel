@@ -243,43 +243,31 @@ impl SmmuBti {
     /// On success, the supplied resources (`smrg` and `context_bank`) are marked as unavailable in
     /// the owning `Smmu`'s bookkeeping.
     ///
-    /// Temporary porting note: the C++ `SmmuBti::Create` marked the SMRG and context bank as in
-    /// use in the SMMU's bookkeeping *before* its fallible steps. If creating the address space
-    /// then failed, it returned without undoing that, permanently leaking one SMRG and one context
-    /// bank, and destroyed objects which had not been shut down (tripping their destructors' debug
-    /// asserts). The ordering below avoids both.
-    ///
-    /// On success the register accesses, and their order, are the same as the C++. On the two
-    /// failure paths (no memory for the address space or for the BTI) the C++ wrote no registers
-    /// at all, and this does:
-    ///
-    /// 1) The SMRG is disabled: SMR read and write with VALID, MASK and ID zero, S2CR read and
-    ///    write with TYPE = Fault, then a barrier. From `Smmu::create_bti` this repeats what
-    ///    `create_and_lockdown` just wrote, so no register changes value. From
-    ///    `Smmu::adopt_smrg` (`initial_mode` is `Adopted`, and only the BTI allocation can fail)
-    ///    it turns off a stream match which the bootloader had enabled; the consequences are the
-    ///    three listed in the porting note in `adopt_smrg`, and the same evaluation applies.
-    /// 2) A context bank which is not adopted goes through `set_mode(Shutdown)`: a second
-    ///    `disable_regs` (TCR EPD0/EPD1 set, barrier, SCTLR, CBAR, TTBR0, TTBR1, TLBIASID and
-    ///    sync), then a read and write each of CBA2R and TCR, which the C++ never touched on this
-    ///    path. This is exactly the sequence both implementations run whenever a BTI is shut
-    ///    down, so the context bank ends in the state every released context bank is in:
-    ///    faulting, with table walks disabled. The SMRG is disabled throughout, so no stream can
-    ///    reach the context bank while it is rewritten. An adopted context bank is not touched
-    ///    here, as with the C++; `Smmu::lockdown` disables it afterwards in both, as it is still
-    ///    marked available.
-    ///
-    /// This is at least as good as the C++: every register ends in a faulting state the C++ also
-    /// produces, the only cost is some redundant accesses on a path which needs an allocation to
-    /// fail, and the SMRG and context bank remain available for a later BTI instead of being lost
-    /// until reboot. The one exception is consequence 3) in `adopt_smrg`.
-    ///
     /// Note: Fallible allocations (`Self::create_aspace()` and `pin_make_ref_counted!`) are
     /// performed upfront before clearing `available_cbs` / `available_smrgs` or linking hardware
     /// resources into `bti`. This avoids dropping `bti.lock` mid-initialization while interacting
     /// with the heap/PMM and guarantees that if allocation fails, `available_cbs` and
     /// `available_smrgs` remain untouched while `smrg` and `context_bank` are cleanly disabled and
     /// dropped.
+    ///
+    /// On those two failure paths (no memory for the address space or for the BTI), what is
+    /// written to the hardware before the resources are dropped is:
+    ///
+    /// 1) The SMRG is disabled: SMR read and write with VALID, MASK and ID zero, S2CR read and
+    ///    write with TYPE = Fault, then a barrier. From `Smmu::create_bti` this repeats what
+    ///    `create_and_lockdown` just wrote, so no register changes value. From
+    ///    `Smmu::adopt_smrg` (`initial_mode` is `Adopted`, and only the BTI allocation can fail)
+    ///    it turns off a stream match which the bootloader had enabled; what follows from that
+    ///    is listed in the comment on the context bank failure in `adopt_smrg`.
+    /// 2) A context bank which is not adopted goes through `set_mode(Shutdown)`, the sequence
+    ///    run whenever a BTI is shut down: `disable_regs` (TCR EPD0/EPD1 set, barrier, SCTLR,
+    ///    CBAR, TTBR0, TTBR1, TLBIASID and sync), then a read and write each of CBA2R and TCR.
+    ///    It ends in the state every released context bank is in: faulting, with table walks
+    ///    disabled. The SMRG is disabled throughout, so no stream can reach the context bank
+    ///    while it is rewritten. An adopted context bank is not touched here; it is still
+    ///    marked available, so `Smmu::lockdown` disables it afterwards.
+    ///
+    /// Both resources stay available for a later BTI.
     pub(crate) fn create(
         smmu: &Smmu,
         smmu_guard: &mut Pin<&mut SmmuLockGuard<'_>>,
@@ -1177,11 +1165,10 @@ impl SmmuBti {
         // Stop accumulating characters and automatically truncate the string if we run out of room
         // in `buffer`.
         //
-        // Temporary porting note: the C++ `RenderSidList` printed into a `StringFile`, which cut
-        // the text off mid-entry once the buffer was full, and it kept iterating over every
-        // remaining Stream ID (up to 32768 of them for a fully wildcarded mask, with the BTI
-        // spinlock held, at interrupt time when called from the fault handler). Here the list
-        // ends with the last whole entry which fits, and the loops stop there.
+        // The list ends with the last whole entry which fits, and the loops stop there. A fully
+        // wildcarded mask matches up to 32768 Stream IDs, and we can be called from the fault
+        // handler, at interrupt time with the BTI spinlock held, so we do not iterate over
+        // entries which cannot be shown.
         let mut pos = 0usize;
         let mut first = true;
         const HEX: &[u8; 16] = b"0123456789abcdef";

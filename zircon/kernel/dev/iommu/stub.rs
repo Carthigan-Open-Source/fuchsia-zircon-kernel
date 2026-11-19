@@ -214,11 +214,8 @@ impl StubBti {
         let vmo_offset = pinned_vmo.offset();
         let vmo_size = pinned_vmo.size();
 
-        // Temporary porting note: the C++ `StubBti::Map` allocated the `StubPmt` first and
-        // validated these arguments afterwards (in `StubPmt::Map`). Here the arguments are
-        // validated before the `StubPmt` is allocated. The only observable difference is that a
-        // request which is both invalid and unlucky enough to hit an allocation failure now
-        // reports `ZX_ERR_INVALID_ARGS` rather than `ZX_ERR_NO_MEMORY`.
+        // Validate the arguments before allocating the `StubPmt`, so that an invalid request
+        // reports `ZX_ERR_INVALID_ARGS` even when memory is short.
         if !page::is_aligned(vmo_offset as usize) || vmo_size == 0 {
             return Err(Status::INVALID_ARGS);
         }

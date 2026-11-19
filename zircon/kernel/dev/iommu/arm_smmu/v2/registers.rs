@@ -8,8 +8,7 @@
 //! `s1cbr`, `s2cbr`).
 //!
 //! Defines [`SmmuMmio`], [`FieldDesc`], and the declarative [`define_smmu_reg!`] macro that stamps
-//! out zero-cost `#[repr(transparent)]` register types backed by [`MmioBank`] and [`Offset`] in
-//! kernel builds and by the `FakeSmmuMmioRouter` FFI bridge in host unit tests.
+//! out zero-cost `#[repr(transparent)]` register types backed by [`MmioBank`] and [`Offset`] .
 
 use core::mem::align_of;
 #[cfg(is_kernel)]
@@ -1038,15 +1037,9 @@ macro_rules! define_smmu_reg {
         pub fn $set(&mut self, val: $enum_ty) -> &mut Self {
             const MASK: $val_ty = define_smmu_reg!(@bit_mask $val_ty, $msb, $lsb);
             let raw = (val as u32) as $val_ty;
-            // Temporary porting note: like hwreg, this debug-asserts that `val` fits in the
-            // field. In builds without that assert hwreg ORs an oversized value in unmasked, so
-            // it spills into the fields above; here it is masked to the width of the field.
-            // The register value therefore differs from the C++ only when a caller passes a
-            // value too wide for the field, and no caller does: the one place the C++ did so
-            // (the SMR ID in `StreamMatchRegGroup::enable_for_context_bank`, see the note
-            // there) now passes just the ID and writes the same register value. Were it to
-            // happen, both would write a wrong value; here the damage is confined to the one
-            // field instead of also corrupting its neighbors, which is at least as good.
+            // A value too wide for the field is a caller bug, caught here in builds with debug
+            // assertions. In other builds it is masked to the width of the field, so the wrong
+            // value stays in this field and cannot spill into the fields above it.
             debug_assert!(raw.checked_shr(($msb - $lsb) + 1).unwrap_or(0) == 0);
             self.0 = (self.0 & !(MASK << $lsb)) | ((raw & MASK) << $lsb);
             self
@@ -1072,15 +1065,9 @@ macro_rules! define_smmu_reg {
         #[inline]
         pub fn $set(&mut self, val: $val_ty) -> &mut Self {
             const MASK: $val_ty = define_smmu_reg!(@bit_mask $val_ty, $msb, $lsb);
-            // Temporary porting note: like hwreg, this debug-asserts that `val` fits in the
-            // field. In builds without that assert hwreg ORs an oversized value in unmasked, so
-            // it spills into the fields above; here it is masked to the width of the field.
-            // The register value therefore differs from the C++ only when a caller passes a
-            // value too wide for the field, and no caller does: the one place the C++ did so
-            // (the SMR ID in `StreamMatchRegGroup::enable_for_context_bank`, see the note
-            // there) now passes just the ID and writes the same register value. Were it to
-            // happen, both would write a wrong value; here the damage is confined to the one
-            // field instead of also corrupting its neighbors, which is at least as good.
+            // A value too wide for the field is a caller bug, caught here in builds with debug
+            // assertions. In other builds it is masked to the width of the field, so the wrong
+            // value stays in this field and cannot spill into the fields above it.
             debug_assert!(val.checked_shr(($msb - $lsb) + 1).unwrap_or(0) == 0);
             self.0 = (self.0 & !(MASK << $lsb)) | ((val & MASK) << $lsb);
             self

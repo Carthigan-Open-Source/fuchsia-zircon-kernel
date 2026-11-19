@@ -343,18 +343,15 @@ impl PinnedDrop for SmmuPmt {
                 || state == SmmuPmtState::Quarantined
         );
 
-        // Temporary porting note: the C++ `~SmmuPmt` asserted `vmo == nullptr || state !=
-        // kInitial`, the opposite of what its own comment (and this one) describes, and the
-        // `iommu::Pmt` base destructor asserted that the VMO was gone. Both fired in debug builds
-        // when a BTI faulted while a pin was in progress.
+        // As described above: still holding a pinned VMO is only legitimate in the `Initial`
+        // state.
         debug_assert!(!this.pinned_vmo.get_inner_mut().has_vmo() || state == SmmuPmtState::Initial);
 
-        // Temporary porting note: the C++ `~SmmuPmt` released a mapping which was still attached,
-        // relying on its only caller (the abort path of `SmmuBti::Map`) to be holding `pmt_lock_`.
-        // Here that path releases the mapping itself before dropping the PMT, so a mapping must
-        // never reach this point. Returning it would need `pmt_lock`, and letting it drop would
-        // free the address range while leaving the device able to reach memory which is about to
-        // be unpinned, so treat it as fatal.
+        // A mapping must never reach this point: `on_pmt_unpin` and `on_pmt_zero_handles` take
+        // it, and the abort path of `SmmuBti::map` releases it before dropping the PMT.
+        // Returning it here would need `pmt_lock`, and letting it drop would free the address
+        // range while leaving the device able to reach memory which is about to be unpinned, so
+        // treat it as fatal.
         assert!(
             this.map_location.get_inner_mut().is_none(),
             "SmmuPmt dropped with a mapping still attached (state {state:?})"
