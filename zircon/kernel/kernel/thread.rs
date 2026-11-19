@@ -1707,7 +1707,8 @@ pub struct Thread {
     #[pin]
     stack: Opaque<layout::ThreadStackStorage>,
 
-    /// This is used by dispatcher.cc:SafeDeleter.
+    /// Per-thread deferred object deletion state (`deferred_deleter` and legacy
+    /// `dispatcher.cc:SafeDeleter`).
     // Guard: the owning thread.
     recursive_object_deletion_list: UnsafeCell<*mut c_void>,
 
@@ -2898,6 +2899,21 @@ impl Thread {
     #[inline]
     pub fn linebuffer_ptr(this: *mut Self) -> *mut Linebuffer {
         this.wrapping_byte_add(offset_of!(Self, linebuffer)).cast::<Linebuffer>()
+    }
+
+    /// Raw slot of `this`'s `recursive_object_deletion_list`, without forming a `&Thread`.
+    ///
+    /// Only the owning thread may read or write the returned slot.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub unsafe fn recursive_object_deletion_list_ptr(this: *mut Self) -> *mut *mut c_void {
+        // SAFETY: `this` points to a valid, live `Thread` per the caller, and `&raw const` projects
+        // the `recursive_object_deletion_list` field place without forming a reference to the whole
+        // `Thread`.
+        unsafe { UnsafeCell::raw_get(&raw const (*this).recursive_object_deletion_list) }
     }
 
     /// Writes `name` into `dst`, truncated so that it (including a trailing NUL byte) fits in

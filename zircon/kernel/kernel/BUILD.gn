@@ -440,6 +440,7 @@ kernel_rust_mod("kernel-rs") {
     "cpu_search_set.rs",
     "deadline.rs",
     "debug.rs",
+    "deferred_deleter.rs",
     "dpc.rs",
     "event.rs",
     "event_limiter.rs",

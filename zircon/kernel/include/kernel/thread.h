@@ -1183,7 +1183,8 @@ struct Thread : public ChainLockable {
 
   KernelStack stack_;
 
-  // This is used by dispatcher.cc:SafeDeleter.
+  // Per-thread deferred object deletion state (deferred_deleter and legacy
+  // dispatcher.cc:SafeDeleter).
   void* recursive_object_deletion_list_ = nullptr;
 
   // This always includes the trailing NUL.

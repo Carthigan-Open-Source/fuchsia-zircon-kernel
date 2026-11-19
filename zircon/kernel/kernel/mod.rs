@@ -13,6 +13,7 @@ pub mod cpu_search_set;
 pub mod deadline;
 #[cfg(console_enabled)]
 pub mod debug;
+pub mod deferred_deleter;
 pub mod dpc;
 pub mod event;
 pub mod event_limiter;
