@@ -19,11 +19,13 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/zircon/bin/kcounter:__pkg__",
+        "//src/zircon/bin/kcounter/lib:__pkg__",
         "//src/zircon/tests/kcounter:__pkg__",
         "//zircon/kernel:__subpackages__",
         "//zircon/system/ulib/kcounter:__subpackages__",
     ],
     deps = [
         "//src/lib/zr",
+        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )

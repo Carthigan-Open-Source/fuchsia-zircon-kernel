@@ -19,6 +19,7 @@
 //! The counters exist only for kernel-specific diagnostic and logging purposes.
 
 use core::mem::{align_of, offset_of, size_of};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// The aggregation type of a kernel counter.
 ///
@@ -37,13 +38,29 @@ pub enum Type {
     Max = 3,
 }
 
+impl TryFrom<u64> for Type {
+    /// The raw value that does not correspond to any known [`Type`].
+    type Error = u64;
+
+    /// Converts a raw [`Descriptor::type_`] value into a [`Type`].
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        match value {
+            v if v == Type::Padding as u64 => Ok(Type::Padding),
+            v if v == Type::Sum as u64 => Ok(Type::Sum),
+            v if v == Type::Min as u64 => Ok(Type::Min),
+            v if v == Type::Max as u64 => Ok(Type::Max),
+            v => Err(v),
+        }
+    }
+}
+
 /// Binary-stable C-compatible representation of a kernel counter descriptor.
 ///
 /// The memory layout of this structure matches Zircon's `counters::Descriptor` exactly,
 /// enabling the linker and userspace diagnostic tools to parse Rust-declared counters
 /// seamlessly from the kernel's binary segments.
 #[repr(C, align(8))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct Descriptor {
     pub name: [u8; 56],
     pub type_: u64,
@@ -59,6 +76,13 @@ impl Descriptor {
     pub const fn new(name: [u8; 56], type_: u64) -> Self {
         Self { name, type_ }
     }
+
+    /// Returns the bytes of the name up to (not including) the first NUL
+    /// terminator, or the whole `name` array if it contains no NUL.
+    pub fn name_bytes(&self) -> &[u8] {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        &self.name[..len]
+    }
 }
 
 /// Header layout of the kernel counter descriptor VMO (`counters::DescriptorVmo`).
@@ -66,7 +90,9 @@ impl Descriptor {
 /// Followed in the VMO by `num_counters()` entries of [`Descriptor`], sorted by name.
 /// Each index into that table corresponds to an index into a per-CPU array in the arena.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
 pub struct DescriptorVmo {
     /// Magic number identifying the `DescriptorVmo` layout (`DescriptorVmo::MAGIC`).
     pub magic: u64,

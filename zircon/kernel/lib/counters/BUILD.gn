@@ -12,8 +12,6 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("counters") {
   visibility = [
-    "//src/zircon/bin/kcounter:*",
-    "//src/zircon/tests/kcounter:*",
     "//zircon/kernel/*",
     "//zircon/system/ulib/kcounter/*",
   ]
