@@ -1894,17 +1894,24 @@ TEST(ImageFormat, GoldfishOptimal_V2) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::ImageFormat linear_image_format_bgra32;
-  linear_image_format_bgra32.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  linear_image_format_bgra32.size() = {kWidth, kHeight};
-  linear_image_format_bgra32.bytes_per_row().emplace(kStride);
+  sysmem_v2::ImageFormatConstraints linear_constraints;
+  linear_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  linear_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  linear_constraints.min_bytes_per_row() = kStride;
+  auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  fuchsia_images2::ImageFormat goldfish_optimal_image_format_bgra32;
-  goldfish_optimal_image_format_bgra32.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  goldfish_optimal_image_format_bgra32.pixel_format_modifier() =
+  sysmem_v2::ImageFormatConstraints goldfish_constraints;
+  goldfish_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  goldfish_constraints.pixel_format_modifier() =
       fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal;
-  goldfish_optimal_image_format_bgra32.size() = {kWidth, kHeight};
-  goldfish_optimal_image_format_bgra32.bytes_per_row().emplace(kStride);
+  goldfish_constraints.min_bytes_per_row() = kStride;
+  auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
+
+  EXPECT_EQ(kStride, goldfish_optimal_image_format_bgra32.bytes_per_row());
   EXPECT_EQ(ImageFormatImageSize(linear_image_format_bgra32),
             ImageFormatImageSize(goldfish_optimal_image_format_bgra32));
   auto pixel_format_and_modifier_linear_bgra32 =
@@ -1917,6 +1924,38 @@ TEST(ImageFormat, GoldfishOptimal_V2) {
             ImageFormatSurfaceHeightMinDivisor(pixel_format_and_modifier_goldfish_bgra32));
   EXPECT_EQ(ImageFormatSampleAlignment(pixel_format_and_modifier_linear_bgra32),
             ImageFormatSampleAlignment(pixel_format_and_modifier_goldfish_bgra32));
+
+  // Multi-plane YUV formats on GOOGLE_GOLDFISH_OPTIMAL match LINEAR plane offsets and row bytes.
+  for (auto yuv_format :
+       {fuchsia_images2::PixelFormat::kNv12, fuchsia_images2::PixelFormat::kI420}) {
+    SCOPED_TRACE(std::to_string(fidl::ToUnderlying(yuv_format)));
+    linear_constraints.pixel_format() = yuv_format;
+    goldfish_constraints.pixel_format() = yuv_format;
+    auto linear_yuv_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
+    ASSERT_TRUE(linear_yuv_result.is_ok());
+    auto linear_yuv = linear_yuv_result.take_value();
+    auto goldfish_yuv_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
+    ASSERT_TRUE(goldfish_yuv_result.is_ok());
+    auto goldfish_yuv = goldfish_yuv_result.take_value();
+    EXPECT_EQ(ImageFormatImageSize(linear_yuv), ImageFormatImageSize(goldfish_yuv));
+    for (uint32_t plane = 0; plane <= 3; ++plane) {
+      SCOPED_TRACE("plane=" + std::to_string(plane));
+      uint64_t linear_offset = 0, goldfish_offset = 0;
+      uint32_t linear_row_bytes = 0, goldfish_row_bytes = 0;
+      bool linear_has_offset = ImageFormatPlaneByteOffset(linear_yuv, plane, &linear_offset);
+      bool goldfish_has_offset = ImageFormatPlaneByteOffset(goldfish_yuv, plane, &goldfish_offset);
+      EXPECT_EQ(linear_has_offset, goldfish_has_offset);
+      if (linear_has_offset) {
+        EXPECT_EQ(linear_offset, goldfish_offset);
+      }
+      bool linear_has_row = ImageFormatPlaneRowBytes(linear_yuv, plane, &linear_row_bytes);
+      bool goldfish_has_row = ImageFormatPlaneRowBytes(goldfish_yuv, plane, &goldfish_row_bytes);
+      EXPECT_EQ(linear_has_row, goldfish_has_row);
+      if (linear_has_row) {
+        EXPECT_EQ(linear_row_bytes, goldfish_row_bytes);
+      }
+    }
+  }
 }
 
 TEST(ImageFormat, GoldfishOptimal_V2_wire) {
@@ -1925,19 +1964,24 @@ TEST(ImageFormat, GoldfishOptimal_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::wire::ImageFormat linear_image_format_bgra32(allocator);
-  linear_image_format_bgra32.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  linear_image_format_bgra32.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  linear_image_format_bgra32.set_bytes_per_row(kStride);
+  sysmem_v2::wire::ImageFormatConstraints linear_constraints(allocator);
+  linear_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
+  linear_constraints.set_pixel_format_modifier(allocator,
+                                               fuchsia_images2::wire::PixelFormatModifier::kLinear);
+  linear_constraints.set_min_bytes_per_row(kStride);
+  auto linear_result = ImageConstraintsToFormat(allocator, linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  fuchsia_images2::wire::ImageFormat goldfish_optimal_image_format_bgra32(allocator);
-  goldfish_optimal_image_format_bgra32.set_pixel_format(
-      fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  goldfish_optimal_image_format_bgra32.set_pixel_format_modifier(
+  sysmem_v2::wire::ImageFormatConstraints goldfish_constraints(allocator);
+  goldfish_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
+  goldfish_constraints.set_pixel_format_modifier(
       allocator, fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal);
-  goldfish_optimal_image_format_bgra32.set_size(allocator,
-                                                fuchsia_math::wire::SizeU{kWidth, kHeight});
-  goldfish_optimal_image_format_bgra32.set_bytes_per_row(kStride);
+  goldfish_constraints.set_min_bytes_per_row(kStride);
+  auto goldfish_result = ImageConstraintsToFormat(allocator, goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
+
   EXPECT_EQ(ImageFormatImageSize(linear_image_format_bgra32),
             ImageFormatImageSize(goldfish_optimal_image_format_bgra32));
   auto linear_pixel_format_and_modifier =
@@ -1957,29 +2001,31 @@ TEST(ImageFormat, GoldfishOptimal_V1_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  sysmem_v1::wire::ImageFormat2 linear_image_format_bgra32 = {
+  sysmem_v1::wire::ImageFormatConstraints linear_constraints = {
       .pixel_format =
           {
               .type = sysmem_v1::wire::PixelFormatType::kBgra32,
               .has_format_modifier = true,
               .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
           },
-      .coded_width = kWidth,
-      .coded_height = kHeight,
-      .bytes_per_row = kStride,
+      .min_bytes_per_row = kStride,
   };
+  auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  sysmem_v1::wire::ImageFormat2 goldfish_optimal_image_format_bgra32 = {
+  sysmem_v1::wire::ImageFormatConstraints goldfish_constraints = {
       .pixel_format =
           {
               .type = sysmem_v1::wire::PixelFormatType::kBgra32,
               .has_format_modifier = true,
               .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
           },
-      .coded_width = kWidth,
-      .coded_height = kHeight,
-      .bytes_per_row = kStride,
+      .min_bytes_per_row = kStride,
   };
+  auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
 
   EXPECT_EQ(ImageFormatImageSize(linear_image_format_bgra32),
             ImageFormatImageSize(goldfish_optimal_image_format_bgra32));
@@ -1997,17 +2043,22 @@ TEST(ImageFormat, GoldfishOptimalChecked_V2) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::ImageFormat linear_image_format_bgra32;
-  linear_image_format_bgra32.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  linear_image_format_bgra32.size() = {kWidth, kHeight};
-  linear_image_format_bgra32.bytes_per_row().emplace(kStride);
+  sysmem_v2::ImageFormatConstraints linear_constraints;
+  linear_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  linear_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+  linear_constraints.min_bytes_per_row() = kStride;
+  auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  fuchsia_images2::ImageFormat goldfish_optimal_image_format_bgra32;
-  goldfish_optimal_image_format_bgra32.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
-  goldfish_optimal_image_format_bgra32.pixel_format_modifier() =
+  sysmem_v2::ImageFormatConstraints goldfish_constraints;
+  goldfish_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+  goldfish_constraints.pixel_format_modifier() =
       fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal;
-  goldfish_optimal_image_format_bgra32.size() = {kWidth, kHeight};
-  goldfish_optimal_image_format_bgra32.bytes_per_row().emplace(kStride);
+  goldfish_constraints.min_bytes_per_row() = kStride;
+  auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
 
   auto linear_size = ImageFormatImageSizeChecked(linear_image_format_bgra32);
   EXPECT_TRUE(linear_size.IsValid());
@@ -2033,19 +2084,23 @@ TEST(ImageFormat, GoldfishOptimalChecked_V2_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  fuchsia_images2::wire::ImageFormat linear_image_format_bgra32(allocator);
-  linear_image_format_bgra32.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  linear_image_format_bgra32.set_size(allocator, fuchsia_math::wire::SizeU{kWidth, kHeight});
-  linear_image_format_bgra32.set_bytes_per_row(kStride);
+  sysmem_v2::wire::ImageFormatConstraints linear_constraints(allocator);
+  linear_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
+  linear_constraints.set_pixel_format_modifier(allocator,
+                                               fuchsia_images2::wire::PixelFormatModifier::kLinear);
+  linear_constraints.set_min_bytes_per_row(kStride);
+  auto linear_result = ImageConstraintsToFormat(allocator, linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  fuchsia_images2::wire::ImageFormat goldfish_optimal_image_format_bgra32(allocator);
-  goldfish_optimal_image_format_bgra32.set_pixel_format(
-      fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
-  goldfish_optimal_image_format_bgra32.set_pixel_format_modifier(
+  sysmem_v2::wire::ImageFormatConstraints goldfish_constraints(allocator);
+  goldfish_constraints.set_pixel_format(fuchsia_images2::wire::PixelFormat::kB8G8R8A8);
+  goldfish_constraints.set_pixel_format_modifier(
       allocator, fuchsia_images2::wire::PixelFormatModifier::kGoogleGoldfishOptimal);
-  goldfish_optimal_image_format_bgra32.set_size(allocator,
-                                                fuchsia_math::wire::SizeU{kWidth, kHeight});
-  goldfish_optimal_image_format_bgra32.set_bytes_per_row(kStride);
+  goldfish_constraints.set_min_bytes_per_row(kStride);
+  auto goldfish_result = ImageConstraintsToFormat(allocator, goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
 
   auto linear_size = ImageFormatImageSizeChecked(linear_image_format_bgra32);
   EXPECT_TRUE(linear_size.IsValid());
@@ -2070,29 +2125,31 @@ TEST(ImageFormat, GoldfishOptimalChecked_V1_wire) {
   constexpr uint32_t kHeight = 128;
   constexpr uint32_t kStride = kWidth * 6;
 
-  sysmem_v1::wire::ImageFormat2 linear_image_format_bgra32 = {
+  sysmem_v1::wire::ImageFormatConstraints linear_constraints = {
       .pixel_format =
           {
               .type = sysmem_v1::wire::PixelFormatType::kBgra32,
               .has_format_modifier = true,
               .format_modifier = {.value = sysmem_v1::wire::kFormatModifierLinear},
           },
-      .coded_width = kWidth,
-      .coded_height = kHeight,
-      .bytes_per_row = kStride,
+      .min_bytes_per_row = kStride,
   };
+  auto linear_result = ImageConstraintsToFormat(linear_constraints, kWidth, kHeight);
+  ASSERT_TRUE(linear_result.is_ok());
+  auto linear_image_format_bgra32 = linear_result.take_value();
 
-  sysmem_v1::wire::ImageFormat2 goldfish_optimal_image_format_bgra32 = {
+  sysmem_v1::wire::ImageFormatConstraints goldfish_constraints = {
       .pixel_format =
           {
               .type = sysmem_v1::wire::PixelFormatType::kBgra32,
               .has_format_modifier = true,
               .format_modifier = {.value = sysmem_v1::wire::kFormatModifierGoogleGoldfishOptimal},
           },
-      .coded_width = kWidth,
-      .coded_height = kHeight,
-      .bytes_per_row = kStride,
+      .min_bytes_per_row = kStride,
   };
+  auto goldfish_result = ImageConstraintsToFormat(goldfish_constraints, kWidth, kHeight);
+  ASSERT_TRUE(goldfish_result.is_ok());
+  auto goldfish_optimal_image_format_bgra32 = goldfish_result.take_value();
 
   auto linear_size = ImageFormatImageSizeChecked(linear_image_format_bgra32);
   EXPECT_TRUE(linear_size.IsValid());

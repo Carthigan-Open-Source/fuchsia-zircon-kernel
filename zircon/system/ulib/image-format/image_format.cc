@@ -1099,8 +1099,9 @@ class GoldfishFormats : public ImageFormatSet {
         fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal) {
       return false;
     }
-    // The goldfish-optimal layout is opaque, but its size is computed as if it were linear (see
-    // ImageFormatImageSize() below), so only the pixel formats with a linear layout are supported.
+    // The goldfish-optimal layout is host-managed and opaque, but guest-side image size, plane
+    // layout, and minimum row bytes are modeled as linear, so only pixel formats with a linear
+    // layout are supported.
     return linear_is_supported_pixel_format(pixel_format.pixel_format);
   }
   CheckedNumeric<uint64_t> ImageFormatImageSize(const ImageFormat& image_format) const override {
@@ -1114,23 +1115,20 @@ class GoldfishFormats : public ImageFormatSet {
   }
   CheckedNumeric<uint64_t> ImageFormatPlaneByteOffset(const ImageFormat& image_format,
                                                       uint32_t plane) const override {
-    ZX_ASSERT(IsSupported(PixelFormatAndModifier(image_format.pixel_format().value(),
-                                                 image_format.pixel_format_modifier().value())));
-    if (plane == 0) {
-      return 0;
-    }
-    return kInvalidCheckedNumeric64;
+    ZX_ASSERT(IsSupported(PixelFormatAndModifierFromImageFormat(image_format)));
+    return kLinearFormats.ImageFormatPlaneByteOffset(image_format, plane);
   }
   CheckedNumeric<uint32_t> ImageFormatPlaneRowBytes(const ImageFormat& image_format,
                                                     uint32_t plane) const override {
-    if (plane == 0) {
-      return linear_validated_bytes_per_row(image_format,
-                                            PixelFormatAndModifierFromImageFormat(image_format));
-    }
-    return kInvalidCheckedNumeric32;
+    ZX_ASSERT(IsSupported(PixelFormatAndModifierFromImageFormat(image_format)));
+    return kLinearFormats.ImageFormatPlaneRowBytes(image_format, plane);
   }
   bool ImageFormatIsNonTiledSinglePlane(
       const PixelFormatAndModifier& pixel_format_and_modifier) const override {
+    // The host-managed layout is opaque and may be tiled. Returning false here causes sysmem to
+    // reject pad_for_block_size > 1 in either dimension, which is acceptable for now since
+    // Goldfish buffer size is host-managed anyway and no guest participant should be demanding
+    // pad_for_block_size adjustments.
     return false;
   }
   uint32_t ImageFormatRowBytesMinDivisor(
@@ -1141,7 +1139,12 @@ class GoldfishFormats : public ImageFormatSet {
   CheckedNumeric<uint32_t> ImageFormatMinimumRowBytes(
       const fuchsia_sysmem2::ImageFormatConstraints& constraints,
       CheckedNumeric<uint32_t> width) const override {
-    return kInvalidCheckedNumeric32;
+    // Although the GOOGLE_GOLDFISH_OPTIMAL layout is host-managed, GoldfishFormats models the
+    // guest-side image size and plane layout as linear (requiring ImageFormat.bytes_per_row).
+    // Computing minimum row bytes using the linear rules keeps GoldfishFormats internally
+    // consistent, enables ImageConstraintsToFormat(), and lets sysmem validate and size
+    // GOOGLE_GOLDFISH_OPTIMAL uniformly alongside all other supported formats.
+    return linear_minimum_row_bytes(constraints, width);
   }
 };
 

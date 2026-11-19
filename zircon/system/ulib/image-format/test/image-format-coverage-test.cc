@@ -1094,14 +1094,16 @@ TEST(ImageFormatCoverage, IntelMinimumRowBytes) {
   EXPECT_TRUE(ImageFormatMinimumRowBytesChecked(constraints, 17).IsValid());
 }
 
-TEST(ImageFormatCoverage, GoldfishMinimumRowBytesIsInvalid) {
+TEST(ImageFormatCoverage, GoldfishMinimumRowBytesMatchesLinear) {
   fuchsia_sysmem2::ImageFormatConstraints constraints;
   constraints.pixel_format() = PixelFormat::kB8G8R8A8;
   constraints.pixel_format_modifier() = PixelFormatModifier::kGoogleGoldfishOptimal;
   auto row_bytes = ImageFormatMinimumRowBytesChecked(constraints, 64);
-  EXPECT_FALSE(row_bytes.IsValid());
+  ASSERT_TRUE(row_bytes.IsValid());
+  EXPECT_EQ(64u * 4, row_bytes.ValueOrDie());
   auto format = ImageConstraintsToFormat(constraints, 64, 64);
-  EXPECT_FALSE(format.is_ok());
+  ASSERT_TRUE(format.is_ok());
+  EXPECT_EQ(64u * 4, format.value().bytes_per_row());
 }
 
 TEST(ImageFormatCoverage, ImageConstraintsToFormatFields) {
