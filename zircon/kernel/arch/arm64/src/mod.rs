@@ -40,7 +40,7 @@ pub const MAX_CACHE_LINE: usize = 64;
 #[repr(align(64))]
 pub struct CpuAlignMarker;
 
-pub use arch::arm64_allow_pct_in_el0;
+pub use arch::{arm64_allow_pct_in_el0, arm64_get_boot_el};
 pub use cache::clean_dcache_range;
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
 pub use exceptions::{
@@ -96,17 +96,61 @@ fn arm64_feature_test(feature: u32) -> bool {
     unsafe { (feature::arm64_isa_features & feature) != 0 }
 }
 
-/// Returns whether FEAT_PAN (Privileged Access Never) is enabled on this system.
+/// Returns whether FEAT_PAN (Privileged Access Never) is supported by the CPU.
+///
+/// Returns `false` if called before the boot CPU's `arm64_feature_init` completes in
+/// `arch_early_init`.
+///
+/// # Safety-usable invariant
+///
+/// If this function returns `true`, `arm64_feature_init` has completed and `FEAT_PAN` is supported
+/// on every online CPU (`arm64_cpu_early_init` enables `PSTATE.PAN` on each CPU before it comes
+/// online).
+#[inline]
+pub fn arm64_mmu_features_pan() -> bool {
+    // SAFETY: `arm64_mmu_features` is statically initialized with `pan: false` and is only ever
+    // written once by value on the boot CPU in `arm64_feature_init` with interrupts disabled and
+    // before any secondary CPU starts, so no write can race with or alias this read.
+    unsafe { feature::arm64_mmu_features.pan }
+}
+
+/// Reads the architectural `PAN` (`S3_0_C4_C2_3`) system register.
 ///
 /// # Safety
 ///
-/// Must only be called after the boot CPU's `arm64_feature_init` has completed in
-/// `arch_early_init`.
+/// The caller must ensure `FEAT_PAN` is implemented on the calling CPU
+/// (`arm64_mmu_features_pan()`) and the CPU is executing at EL1 or higher
+/// (`CurrentEL.EL >= 1`), as reading `S3_0_C4_C2_3` (`PAN`) is UNDEFINED otherwise.
 #[inline]
-pub(crate) unsafe fn arm64_mmu_features_pan() -> bool {
-    // SAFETY: Caller guarantees `arm64_feature_init` on the boot CPU has completed, and
-    // `arm64_mmu_features` is read-only thereafter.
-    unsafe { feature::arm64_mmu_features.pan }
+pub unsafe fn arm64_read_pan() -> u64 {
+    let pan: u64;
+    // SAFETY: The caller guarantees `FEAT_PAN` is implemented and the CPU is at EL1 or higher, so
+    // reading `S3_0_C4_C2_3` (`PAN`) is defined and has no memory or flag side effects.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, s3_0_c4_c2_3",
+            out(reg) pan,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    pan
+}
+
+/// Returns whether FEAT_VHE (Virtualization Host Extensions) is supported by the CPU.
+///
+/// Returns `false` if called before the boot CPU's `arm64_feature_init` completes in
+/// `arch_early_init`.
+///
+/// # Safety-usable invariant
+///
+/// If this function returns `true`, `arm64_feature_init` has completed and `FEAT_VHE` is supported
+/// by the CPU.
+#[inline]
+pub fn arm64_mmu_features_vhe() -> bool {
+    // SAFETY: `arm64_mmu_features` is statically initialized with `vhe: false` and is only ever
+    // written once by value on the boot CPU in `arm64_feature_init` with interrupts disabled and
+    // before any secondary CPU starts, so no write can race with or alias this read.
+    unsafe { feature::arm64_mmu_features.vhe }
 }
 
 /// Architectural interrupt frame for aarch64 user space entry/exit.

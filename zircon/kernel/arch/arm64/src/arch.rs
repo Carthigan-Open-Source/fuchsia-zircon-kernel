@@ -273,8 +273,16 @@ fn arm64_install_vbar(table: usize) {
     isb();
 }
 
+/// Returns the current exception level (`CurrentEL.EL`).
+///
+/// # Safety-usable invariant
+///
+/// The returned value equals `CurrentEL.EL` on the calling CPU. Because every CPU runs
+/// `ArmDropToEl1` (`drop-el.S`) before entering the kernel, a return value `>= 2` in the kernel
+/// guarantees execution at EL2h (`CurrentEL.EL == 2`) with `FEAT_VHE` enabled
+/// (`HCR_EL2.E2H == 1`).
 #[inline(always)]
-fn arm64_get_boot_el() -> u64 {
+pub fn arm64_get_boot_el() -> u64 {
     u64::from(CURRENT_EL.read().el())
 }
 

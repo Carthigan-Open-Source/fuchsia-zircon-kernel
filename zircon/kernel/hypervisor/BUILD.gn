@@ -34,6 +34,7 @@ kernel_rust_mod("hypervisor-rs") {
     "aspace_ffi.rs",
     "cpu.rs",
     "cpu_ffi.rs",
+    "hypervisor_unittest.rs",
     "interrupt_tracker.rs",
     "interrupt_tracker_ffi.rs",
     "ktrace.rs",
@@ -58,7 +59,10 @@ kernel_rust_mod("hypervisor-rs") {
     "//zircon/system/ulib/bitmap/rust:bitmap",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
-  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  test_deps = [
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
 }
 
 library_headers("headers") {
@@ -77,20 +81,7 @@ library_headers("headers") {
   }
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "hypervisor_unittest.cc" ]
-  deps = [
-    ":hypervisor",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 group("kernel-tests") {
   testonly = true
-  deps = [
-    ":tests",
-    "//zircon/kernel/arch/$zircon_cpu/hypervisor:kernel-tests",
-  ]
+  deps = [ "//zircon/kernel/arch/$zircon_cpu/hypervisor:kernel-tests" ]
 }

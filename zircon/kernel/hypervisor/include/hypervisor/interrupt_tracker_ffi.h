@@ -14,19 +14,10 @@
 
 namespace hypervisor {
 template <uint32_t N>
-class InterruptBitmap;
-template <uint32_t N>
 class InterruptTracker;
 }  // namespace hypervisor
 
 extern "C" {
-
-void rust_interrupt_bitmap_init(hypervisor::InterruptBitmap<8>* bitmap);
-bool rust_interrupt_bitmap_get(const hypervisor::InterruptBitmap<8>* bitmap, uint32_t vector);
-void rust_interrupt_bitmap_set(hypervisor::InterruptBitmap<8>* bitmap, uint32_t vector);
-void rust_interrupt_bitmap_clear(hypervisor::InterruptBitmap<8>* bitmap, uint32_t min,
-                                 uint32_t max);
-bool rust_interrupt_bitmap_scan(const hypervisor::InterruptBitmap<8>* bitmap, uint32_t* vector_out);
 
 void rust_interrupt_tracker_init(hypervisor::InterruptTracker<256>* tracker);
 void rust_interrupt_tracker_destroy(hypervisor::InterruptTracker<256>* tracker);

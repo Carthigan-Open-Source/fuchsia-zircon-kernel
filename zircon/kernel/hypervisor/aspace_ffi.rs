@@ -57,15 +57,6 @@ pub extern "C" fn rust_guest_physical_aspace_root_vmar(gpa: &GuestPhysicalAspace
     RefPtr::into_raw(gpa.root_vmar()).cast_mut().cast()
 }
 
-/// FFI entry point for `hypervisor::GuestPhysicalAspace::IsMapped`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_guest_physical_aspace_is_mapped(
-    gpa: &GuestPhysicalAspace,
-    guest_paddr: zx_gpaddr_t,
-) -> bool {
-    gpa.is_mapped(guest_paddr)
-}
-
 /// FFI entry point for `hypervisor::GuestPhysicalAspace::MapInterruptController`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_guest_physical_aspace_map_interrupt_controller(

@@ -345,6 +345,9 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "cpp_arch_vm_aspace_unmap",
     "cpp_arch_vm_aspace_unmap_only_enlarge_on_oom",
   ]
+  if (zircon_cpu == "arm64") {
+    function_allowlist += [ "cpp_arch_vm_aspace_arch_set_asid" ]
+  }
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",

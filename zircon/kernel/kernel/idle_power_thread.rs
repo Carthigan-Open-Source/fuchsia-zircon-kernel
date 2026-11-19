@@ -1987,8 +1987,7 @@ mod tests {
                 // that may have powered down. PSTATE.PAN is not saved and restored per-thread, so
                 // if a CPU had resumed with PAN clear, the threads it switches to would observe it
                 // clear as well. Run on each CPU and check.
-                // SAFETY: `arm64_feature_init` on the boot CPU completed during `arch_early_init`.
-                if unsafe { crate::arch_rs::arm64::arm64_mmu_features_pan() } {
+                if crate::arch_rs::arm64::arm64_mmu_features_pan() {
                     // SAFETY: Called from normal thread context with no spinlocks held.
                     let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
                     let _restore = zr::defer(move || {
@@ -2002,12 +2001,10 @@ mod tests {
                         // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
                         let _ =
                             unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
-                        let pan: u64;
-                        // SAFETY: Reading `S3_0_C4_C2_3` (`PAN`) is valid at EL1 when
-                        // `arm64_mmu_features.pan` is true.
-                        unsafe {
-                            core::arch::asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan);
-                        }
+                        // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
+                        // every online CPU, and kernel code executes at EL1 or higher
+                        // (`CurrentEL.EL >= 1`).
+                        let pan = unsafe { crate::arch_rs::arm64::arm64_read_pan() };
                         if pan == 0 {
                             kprintln!("PSTATE.PAN is clear on CPU {}", cpu);
                         }

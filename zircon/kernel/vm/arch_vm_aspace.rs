@@ -611,6 +611,27 @@ impl ArchVmAspace {
         PAddr(phys)
     }
 
+    /// Sets the ASID or VMID assigned to this address space.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    /// - `self` is an initialized, undestroyed guest (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace` with
+    ///   no mappings installed yet, and no concurrent operations on `self` race with this call
+    ///   (establishing happens-before any subsequent operations on `self`).
+    /// - The kernel is executing at EL2 with `FEAT_VHE` enabled.
+    /// - `asid` is non-zero (`0` is reserved for the host and `MMU_ARM64_UNUSED_ASID` is invalid)
+    ///   and fits within the active hardware VMID width (`1..=u8::MAX as u16`, or `1..u16::MAX`
+    ///   when 16-bit VMIDs are enabled in `VTCR_EL2.VS`).
+    /// - If `self` is entered by a VCPU (`HCR_EL2.VM == 1`), `asid` does not collide with any VMID
+    ///   concurrently active on any CPU until `self` is destroyed.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn arch_set_asid(&self, asid: u16) {
+        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, and the caller upholds the
+        // synchronization, guest stage-2 state, EL2/VHE, and VMID validity preconditions.
+        unsafe { bindings::cpp_arch_vm_aspace_arch_set_asid(self.as_ffi_ptr(), asid) }
+    }
+
     #[inline(always)]
     pub fn next_user_page_table_offset(va: usize) -> usize {
         // SAFETY: This has no preconditions.

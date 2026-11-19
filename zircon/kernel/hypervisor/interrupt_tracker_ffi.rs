@@ -4,70 +4,17 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! FFI bindings for `hypervisor::InterruptBitmap` and `hypervisor::InterruptTracker`.
+//! FFI bindings for `hypervisor::InterruptTracker`.
 // TODO(https://fxbug.dev/572853263): Remove once all C++ callers are ported to Rust.
 
 use core::mem::MaybeUninit;
-use pin_init::{Init, PinInit};
-use zr::static_assert;
+use pin_init::PinInit;
 use zx_status::Status;
 
-use super::interrupt_tracker::{InterruptBitmap, InterruptTracker};
+use super::interrupt_tracker::InterruptTracker;
 use crate::platform_rs::timer::InstantMono;
 
-type FfiInterruptBitmap = InterruptBitmap<8, 1>;
 type FfiInterruptTracker = InterruptTracker<256>;
-
-// `hypervisor::InterruptBitmap<8>` omits an FFI destructor in C++ because `FfiInterruptBitmap` has
-// no drop glue.
-static_assert!(!core::mem::needs_drop::<FfiInterruptBitmap>());
-
-/// Initializes an `InterruptBitmap<8>` in place at `bitmap`.
-// SAFETY: Symbol name is prefixed and unique across the kernel link unit.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_interrupt_bitmap_init(bitmap: &mut MaybeUninit<FfiInterruptBitmap>) {
-    // SAFETY: `bitmap.as_mut_ptr()` is non-null, properly aligned, and valid for exclusive writes
-    // of `size_of::<FfiInterruptBitmap>()` bytes for the duration of `__init` (note that
-    // `InPlaceWrite::write_init` is only implemented for `'static` borrows and `Box`).
-    let Ok(()) = unsafe { FfiInterruptBitmap::init().__init(bitmap.as_mut_ptr()) };
-}
-
-/// Returns whether `vector` is set in `bitmap`.
-// SAFETY: Symbol name is prefixed and unique across the kernel link unit.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_interrupt_bitmap_get(bitmap: &FfiInterruptBitmap, vector: u32) -> bool {
-    bitmap.get(vector)
-}
-
-/// Sets `vector` in `bitmap`.
-// SAFETY: Symbol name is prefixed and unique across the kernel link unit.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_interrupt_bitmap_set(bitmap: &mut FfiInterruptBitmap, vector: u32) {
-    bitmap.set(vector);
-}
-
-/// Clears `[min, max)` in `bitmap`.
-// SAFETY: Symbol name is prefixed and unique across the kernel link unit.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_interrupt_bitmap_clear(bitmap: &mut FfiInterruptBitmap, min: u32, max: u32) {
-    bitmap.clear(min, max);
-}
-
-/// Scans `bitmap` for the highest-priority pending interrupt, writing it to `*vector_out` on
-/// success.
-// SAFETY: Symbol name is prefixed and unique across the kernel link unit.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_interrupt_bitmap_scan(
-    bitmap: &FfiInterruptBitmap,
-    vector_out: &mut MaybeUninit<u32>,
-) -> bool {
-    if let Some(vector) = bitmap.scan() {
-        vector_out.write(vector);
-        true
-    } else {
-        false
-    }
-}
 
 /// Initializes an `InterruptTracker<256>` in place at `tracker`.
 ///

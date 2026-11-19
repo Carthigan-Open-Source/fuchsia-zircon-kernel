@@ -29,8 +29,6 @@ void rust_guest_physical_aspace_destroy(hypervisor::GuestPhysicalAspace* gpa);
 size_t rust_guest_physical_aspace_size(const hypervisor::GuestPhysicalAspace* gpa);
 ArchVmAspace* rust_guest_physical_aspace_arch_aspace(hypervisor::GuestPhysicalAspace* gpa);
 VmAddressRegion* rust_guest_physical_aspace_root_vmar(const hypervisor::GuestPhysicalAspace* gpa);
-bool rust_guest_physical_aspace_is_mapped(const hypervisor::GuestPhysicalAspace* gpa,
-                                          zx_gpaddr_t guest_paddr);
 zx_status_t rust_guest_physical_aspace_map_interrupt_controller(
     const hypervisor::GuestPhysicalAspace* gpa, zx_gpaddr_t guest_paddr, zx_paddr_t host_paddr,
     size_t len);
@@ -99,9 +97,6 @@ class GuestPhysicalAspace {
     return fbl::ImportFromRawPtr(rust_guest_physical_aspace_root_vmar(this));
   }
 
-  bool IsMapped(zx_gpaddr_t guest_paddr) const {
-    return rust_guest_physical_aspace_is_mapped(this, guest_paddr);
-  }
   zx::result<> MapInterruptController(zx_gpaddr_t guest_paddr, zx_paddr_t host_paddr,
                                       size_t len) const {
     return zx::make_result(

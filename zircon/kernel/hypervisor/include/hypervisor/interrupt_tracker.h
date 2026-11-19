@@ -18,28 +18,6 @@
 
 namespace hypervisor {
 
-template <uint32_t N>
-class InterruptBitmap {
- public:
-  static_assert(N == 8, "InterruptBitmap FFI expects N == 8");
-
-  InterruptBitmap() { rust_interrupt_bitmap_init(this); }
-  DISALLOW_COPY_ASSIGN_AND_MOVE(InterruptBitmap);
-
-  bool Get(uint32_t vector) const { return rust_interrupt_bitmap_get(this, vector); }
-  void Set(uint32_t vector) { rust_interrupt_bitmap_set(this, vector); }
-  void Clear(uint32_t min, uint32_t max) { rust_interrupt_bitmap_clear(this, min, max); }
-
-  bool Scan(uint32_t* vector) const { return rust_interrupt_bitmap_scan(this, vector); }
-
- private:
-  static constexpr size_t kBitmapStorageSize = 16;
-
-  [[maybe_unused]] OpaqueStorage<kBitmapStorageSize, 8> storage_{};
-};
-static_assert(sizeof(InterruptBitmap<8>) == 16);
-static_assert(alignof(InterruptBitmap<8>) == 8);
-
 // |N| is the maximum number of interrupts to be tracked.
 template <uint32_t N>
 class InterruptTracker {

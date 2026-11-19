@@ -25,35 +25,27 @@ use crate::platform_rs::timer::InstantMono;
 const DEFAULT_INTERRUPT_VECTORS: usize = 256;
 
 /// Returns the number of `usize` words needed to store `n` interrupt bits.
-pub const fn bitmap_words(n: usize) -> usize {
+const fn bitmap_words(n: usize) -> usize {
     n.div_ceil(usize::BITS as usize)
 }
 
-/// Bitmap of `N` interrupt vectors (`hypervisor::InterruptBitmap<N>`), backed by `WORDS` words of
-/// inline storage (`WORDS == bitmap_words(N)`).
+/// Bitmap of `N` interrupt vectors, backed by `WORDS` words of inline storage
+/// (`WORDS == bitmap_words(N)`).
 #[derive(Debug)]
 #[repr(C)]
-pub struct InterruptBitmap<
+struct InterruptBitmap<
     const N: usize = DEFAULT_INTERRUPT_VECTORS,
     const WORDS: usize = { bitmap_words(DEFAULT_INTERRUPT_VECTORS) },
 > {
     bitmap: RawBitmapGeneric<FixedStorage<WORDS>>,
 }
 
-static_assert!(size_of::<InterruptBitmap<8, 1>>() == 16);
-static_assert!(align_of::<InterruptBitmap<8, 1>>() == 8);
 static_assert!(size_of::<InterruptBitmap>() == 40);
 static_assert!(align_of::<InterruptBitmap>() == 8);
 
-impl<const N: usize, const WORDS: usize> Default for InterruptBitmap<N, WORDS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
     /// Creates an in-place initializer for a cleared `InterruptBitmap<N, WORDS>`.
-    pub fn init() -> impl Init<Self, Infallible> {
+    fn init() -> impl Init<Self, Infallible> {
         const {
             assert!(N <= u32::MAX as usize, "N must fit in u32");
             assert!(WORDS == bitmap_words(N), "WORDS must equal N.div_ceil(usize::BITS)");
@@ -62,7 +54,8 @@ impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
     }
 
     /// Creates a new cleared `InterruptBitmap<N, WORDS>`.
-    pub fn new() -> Self {
+    #[cfg(ktest)]
+    fn new() -> Self {
         const {
             assert!(N <= u32::MAX as usize, "N must fit in u32");
             assert!(WORDS == bitmap_words(N), "WORDS must equal N.div_ceil(usize::BITS)");
@@ -76,13 +69,13 @@ impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
 
     /// Returns whether `vector` (where `vector < N`) is set in the bitmap.
     #[inline]
-    pub fn get(&self, vector: u32) -> bool {
+    fn get(&self, vector: u32) -> bool {
         self.bitmap.get_one(vector as usize)
     }
 
     /// Sets `vector` in the bitmap.
     #[inline]
-    pub fn set(&mut self, vector: u32) {
+    fn set(&mut self, vector: u32) {
         // TODO(https://fxbug.dev/572853263): Slice `RawBitmapGeneric` storage directly and add
         // `#[inline]` single-word `set_one` / `clear_one` specializations (also used in `try_pop`
         // and `pop`) to inline single-bit updates without iterator spills.
@@ -91,13 +84,13 @@ impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
 
     /// Clears all vectors in `[min, max)`.
     #[inline]
-    pub fn clear(&mut self, min: u32, max: u32) {
+    fn clear(&mut self, min: u32, max: u32) {
         let _ = self.bitmap.clear(min as usize, max as usize);
     }
 
     /// Scans for the highest-priority pending interrupt vector.
     #[inline]
-    pub fn scan(&self) -> Option<u32> {
+    fn scan(&self) -> Option<u32> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let bitoff = self.bitmap.scan(0, N, false);
         #[cfg(target_arch = "x86_64")]

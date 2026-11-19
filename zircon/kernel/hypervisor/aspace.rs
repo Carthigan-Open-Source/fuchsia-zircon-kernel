@@ -91,6 +91,12 @@ static_assert!(align_of::<GuestPhysicalAspace>() == align_of::<usize>());
 
 impl GuestPhysicalAspace {
     /// Creates a new `GuestPhysicalAspace`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(gpa)`, `gpa` exclusively owns a freshly initialized, undestroyed guest
+    /// (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace` with no mappings installed and no concurrent
+    /// operations on `gpa.arch_aspace()`.
     pub fn create() -> Result<Self, Status> {
         let physical_aspace =
             VmAspace::create(Type::GuestPhysical, b"guest_physical").ok_or(Status::NO_MEMORY)?;
@@ -119,7 +125,8 @@ impl GuestPhysicalAspace {
 
     /// Returns true if `guest_paddr` is backed by a `VmMapping` in this guest physical address
     /// space.
-    pub fn is_mapped(&self, guest_paddr: zx_gpaddr_t) -> bool {
+    #[cfg(ktest)]
+    fn is_mapped(&self, guest_paddr: zx_gpaddr_t) -> bool {
         ksync::lock!(let guard = self.physical_aspace().lock().lock());
         self.find_mapping(guard.token(), guest_paddr).is_some()
     }
@@ -306,50 +313,45 @@ impl Drop for GuestPhysicalAspace {
     }
 }
 
-// Note: `hypervisor_unittest.cc` exercises `GuestPhysicalAspace` on both `x86_64` and `aarch64`
-// via the C++ facade; `aspace_rust` is currently gated on `x86_64` because `aarch64` requires
-// `arm64_get_boot_el()`, `arm64_mmu_features.vhe`, and `ArchVmAspace::arch_set_asid`, which are
-// not yet exposed in Rust.
 /// Unit tests for `GuestPhysicalAspace` and `GuestPtr`.
-#[cfg(all(ktest, target_arch = "x86_64"))]
+#[cfg(ktest)]
 #[unittest::suite(name = "aspace_rust")]
 mod tests {
+    use super::super::hypervisor_unittest::{
+        MMU_FLAGS, commit_vmo, create_mapping, create_vmo, hypervisor_supported,
+    };
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object_paged::VmObjectPaged;
-    use unittest::{expect_eq, expect_err, expect_false, expect_ok, expect_true};
+    use unittest::{
+        assert_nonnull, expect_eq, expect_err, expect_false, expect_null, expect_ok, expect_true,
+        unwrap_ok,
+    };
     use zx_types::{
         ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
     };
 
-    const MMU_FLAGS: ArchMmuFlags =
-        ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
-
-    fn create_vmo(vmo_size: usize) -> Result<RefPtr<VmObjectPaged>, Status> {
-        VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, vmo_size as u64)
-    }
-
-    fn commit_vmo(vmo: &VmObjectPaged) -> Result<(), Status> {
-        vmo.commit_range(0, vmo.size())
-    }
-
-    fn create_mapping(
-        vmar: &VmAddressRegion,
-        vmo: RefPtr<VmObjectPaged>,
-        addr: zx_gpaddr_t,
-        mmu_flags: ArchMmuFlags,
-    ) -> Result<(), Status> {
-        let vmo_size = vmo.size() as usize;
-        vmar.create_vm_mapping_no_overwrite(
-            addr,
-            vmo_size,
-            0,
-            vmar_flag::SPECIFIC,
-            VmObjectPaged::into_vm_object(vmo),
-            0,
-            mmu_flags,
-        )
-        .map(|_| ())
+    fn create_gpas() -> Result<GuestPhysicalAspace, Status> {
+        if !hypervisor_supported() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let gpa = GuestPhysicalAspace::create()?;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY:
+        // - By `GuestPhysicalAspace::create`'s safety-usable invariant, `gpa` exclusively owns a
+        //   freshly initialized, undestroyed guest (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace` with
+        //   no mappings installed and no concurrent operations.
+        // - By `hypervisor_supported`'s safety-usable invariant, the kernel is executing at EL2
+        //   with `FEAT_VHE` enabled.
+        // - `1` is non-zero and fits within the 8-bit hardware VMID width.
+        // - By type encapsulation, no safe API can attach or enter a `Vcpu` on a standalone
+        //   `GuestPhysicalAspace` (`Vcpu::create` requires `&Guest`, which allocates its own
+        //   private `GuestPhysicalAspace` and VMID), so `gpa` is never entered with
+        //   `HCR_EL2.VM == 1`.
+        unsafe {
+            gpa.arch_aspace().arch_set_asid(1);
+        }
+        Ok(gpa)
     }
 
     fn create_sub_vmar(
@@ -363,101 +365,141 @@ mod tests {
     /// Verifies that `unmap_range` unmaps a mapped page in the guest physical address space.
     #[test]
     fn guest_physical_aspace_unmap_range() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
 
         // Unmap page.
-        expect_ok!(gpa.unmap_range(0, page::SIZE));
+        expect_ok!(gpa.unmap_range(0, page::SIZE), "Failed to unmap page from GuestPhysicalAspace");
 
         // Verify `is_mapped` for unmapped address fails.
-        expect_false!(gpa.is_mapped(0));
+        expect_false!(gpa.is_mapped(0), "Expected address to be unmapped");
     }
 
     /// Verifies that `unmap_range` succeeds when the range is outside any existing mapping.
     #[test]
     fn guest_physical_aspace_unmap_range_outside_of_mapping() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
 
         // Unmap page.
-        expect_ok!(gpa.unmap_range(page::SIZE * 8, page::SIZE));
+        expect_ok!(
+            gpa.unmap_range(page::SIZE * 8, page::SIZE),
+            "Failed to unmap page from GuestPhysicalAspace"
+        );
     }
 
     /// Verifies that `unmap_range` unmaps ranges spanning multiple mappings.
     #[test]
     fn guest_physical_aspace_unmap_range_multiple_mappings() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
 
-        let vmo1 = create_vmo(page::SIZE * 2).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo1, 0, MMU_FLAGS));
+        let vmo1 = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&gpa.root_vmar(), vmo1, 0, MMU_FLAGS),
+            "Failed to create mapping"
+        );
 
-        let vmo2 = create_vmo(page::SIZE * 2).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo2, page::SIZE * 3, MMU_FLAGS));
+        let vmo2 = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&gpa.root_vmar(), vmo2, page::SIZE * 3, MMU_FLAGS),
+            "Failed to create mapping"
+        );
 
         // Unmap pages.
-        expect_ok!(gpa.unmap_range(page::SIZE, page::SIZE * 3));
+        expect_ok!(
+            gpa.unmap_range(page::SIZE, page::SIZE * 3),
+            "Failed to unmap multiple pages from GuestPhysicalAspace"
+        );
 
         // Verify `is_mapped` for unmapped addresses fails.
         for addr in (page::SIZE..page::SIZE * 4).step_by(page::SIZE) {
-            expect_false!(gpa.is_mapped(addr));
+            expect_false!(gpa.is_mapped(addr), "Expected address to be unmapped");
         }
 
         // Verify `is_mapped` for mapped addresses succeeds.
-        expect_true!(gpa.is_mapped(0));
-        expect_true!(gpa.is_mapped(page::SIZE * 4));
+        expect_true!(gpa.is_mapped(0), "Expected address to be mapped");
+        expect_true!(gpa.is_mapped(page::SIZE * 4), "Expected address to be mapped");
     }
 
     /// Verifies that `unmap_range` rejects ranges intersecting sub-VMARs.
     #[test]
     fn guest_physical_aspace_unmap_range_sub_region() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
         let root_vmar = gpa.root_vmar();
         // To test partial unmapping within sub-VMAR:
         // Sub-VMAR from [0, page::SIZE * 2).
         // Map within sub-VMAR from [page::SIZE, page::SIZE * 2).
         let sub_vmar1 =
-            create_sub_vmar(&root_vmar, 0, page::SIZE * 2).expect("Failed to create sub-VMAR");
-        expect_true!(sub_vmar1.has_parent());
-        let vmo1 = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&sub_vmar1, vmo1, page::SIZE, MMU_FLAGS));
+            unwrap_ok!(create_sub_vmar(&root_vmar, 0, page::SIZE * 2), "Failed to create sub-VMAR");
+        expect_true!(sub_vmar1.has_parent(), "Sub-VMAR does not have a parent");
+        let vmo1 = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&sub_vmar1, vmo1, page::SIZE, MMU_FLAGS),
+            "Failed to create mapping"
+        );
         // To test destroying of sub-VMAR:
         // Sub-VMAR from [page::SIZE * 2, page::SIZE * 3).
         // Map within sub-VMAR from [0, page::SIZE).
-        let sub_vmar2 = create_sub_vmar(&root_vmar, page::SIZE * 2, page::SIZE)
-            .expect("Failed to create sub-VMAR");
-        expect_true!(sub_vmar2.has_parent());
-        let vmo2 = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&sub_vmar2, vmo2, 0, MMU_FLAGS));
+        let sub_vmar2 = unwrap_ok!(
+            create_sub_vmar(&root_vmar, page::SIZE * 2, page::SIZE),
+            "Failed to create sub-VMAR"
+        );
+        expect_true!(sub_vmar2.has_parent(), "Sub-VMAR does not have a parent");
+        let vmo2 = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(create_mapping(&sub_vmar2, vmo2, 0, MMU_FLAGS), "Failed to create mapping");
         // To test partial unmapping within root-VMAR:
         // Map within root-VMAR from [page::SIZE * 3, page::SIZE * 5).
-        let vmo3 = create_vmo(page::SIZE * 2).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&root_vmar, vmo3, page::SIZE * 3, MMU_FLAGS));
+        let vmo3 = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&root_vmar, vmo3, page::SIZE * 3, MMU_FLAGS),
+            "Failed to create mapping"
+        );
 
         // Cannot unmap spanning across two different sub-vmars.
         expect_err!(gpa.unmap_range(page::SIZE, page::SIZE * 3), Status::INVALID_ARGS);
 
         // Verify `is_mapped` for mapped addresses succeeds.
-        expect_true!(gpa.is_mapped(page::SIZE * 4));
+        expect_true!(gpa.is_mapped(page::SIZE * 4), "Expected address to be mapped");
 
         // Verify that sub-VMARs still have a parent.
-        expect_true!(sub_vmar1.has_parent());
-        expect_true!(sub_vmar2.has_parent());
+        expect_true!(sub_vmar1.has_parent(), "Sub-VMAR does not have a parent");
+        expect_true!(sub_vmar2.has_parent(), "Sub-VMAR does not have a parent");
     }
 
     /// Verifies that multiple mappings of a single VMO at different offsets work properly.
     #[test]
     fn guest_physical_address_space_single_vmo_multiple_mappings() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE * 4).expect("Failed to create VMO");
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 4), "Failed to create VMO");
 
         // Map a single page of this four page VMO at offset 0x1000 and offset 0x3000.
         expect_ok!(
@@ -471,7 +513,8 @@ mod tests {
                     page::SIZE as u64,
                     MMU_FLAGS,
                 )
-                .map(|_| ())
+                .map(|_| ()),
+            "Failed to create first mapping"
         );
         expect_ok!(
             gpa.root_vmar()
@@ -484,66 +527,85 @@ mod tests {
                     (page::SIZE * 3) as u64,
                     MMU_FLAGS,
                 )
-                .map(|_| ())
+                .map(|_| ()),
+            "Failed to create second mapping"
         );
 
-        expect_ok!(commit_vmo(&vmo));
+        expect_ok!(commit_vmo(&vmo), "Failed to commit VMO");
 
         // No mapping at 0x0 or 0x2000.
-        expect_false!(gpa.is_mapped(0));
-        expect_false!(gpa.is_mapped(page::SIZE * 2));
+        expect_false!(gpa.is_mapped(0), "Expected address to be unmapped");
+        expect_false!(gpa.is_mapped(page::SIZE * 2), "Expected address to be unmapped");
 
         // There is a mapping at 0x1000 and 0x3000.
-        expect_true!(gpa.is_mapped(page::SIZE));
-        expect_true!(gpa.is_mapped(page::SIZE * 3));
+        expect_true!(gpa.is_mapped(page::SIZE), "Expected address to be mapped");
+        expect_true!(gpa.is_mapped(page::SIZE * 3), "Expected address to be mapped");
     }
 
     /// Verifies that `page_fault` faults in pages across mappings with different permission flags.
     #[test]
     fn guest_physical_aspace_page_fault() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo.clone(), 0, MMU_FLAGS));
-        expect_ok!(create_mapping(
-            &gpa.root_vmar(),
-            vmo.clone(),
-            page::SIZE,
-            ARCH_MMU_FLAG_PERM_READ
-        ));
-        expect_ok!(create_mapping(
-            &gpa.root_vmar(),
-            vmo.clone(),
-            page::SIZE * 2,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-        ));
-        expect_ok!(create_mapping(
-            &gpa.root_vmar(),
-            vmo,
-            page::SIZE * 3,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
-        ));
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(
+            create_mapping(&gpa.root_vmar(), vmo.clone(), 0, MMU_FLAGS),
+            "Failed to create mapping"
+        );
+        expect_ok!(
+            create_mapping(&gpa.root_vmar(), vmo.clone(), page::SIZE, ARCH_MMU_FLAG_PERM_READ),
+            "Failed to create mapping"
+        );
+        expect_ok!(
+            create_mapping(
+                &gpa.root_vmar(),
+                vmo.clone(),
+                page::SIZE * 2,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ),
+            "Failed to create mapping"
+        );
+        expect_ok!(
+            create_mapping(
+                &gpa.root_vmar(),
+                vmo,
+                page::SIZE * 3,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ),
+            "Failed to create mapping"
+        );
 
         // Fault in each page.
         for addr in (0..page::SIZE * 4).step_by(page::SIZE) {
-            expect_ok!(gpa.page_fault(addr));
+            expect_ok!(gpa.page_fault(addr), "Failed to fault page");
         }
     }
 
     /// Verifies that `map_interrupt_controller` maps a physical page into the guest address space.
     #[test]
     fn guest_physical_aspace_map_interrupt_controller() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Setup.
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
 
         // Allocate a page to use as the interrupt controller.
-        let (vm_page, paddr) = pmm::alloc_page(0).expect("Unable to allocate a page");
+        let (vm_page, paddr) = unwrap_ok!(pmm::alloc_page(0), "Unable to allocate a page");
 
         // Map interrupt controller page in an arbitrary location.
         const GICV_ADDRESS: zx_gpaddr_t = 0x800001000;
-        expect_ok!(gpa.map_interrupt_controller(GICV_ADDRESS, paddr, page::SIZE));
+        expect_ok!(
+            gpa.map_interrupt_controller(GICV_ADDRESS, paddr, page::SIZE),
+            "Failed to map interrupt controller page"
+        );
 
         // Cleanup: must destroy `gpa` (which unmaps the physical page) before freeing `vm_page`.
         drop(gpa);
@@ -556,69 +618,99 @@ mod tests {
     /// Verifies mapping a VMO with `ZX_CACHE_POLICY_UNCACHED` into a `GuestPhysicalAspace`.
     #[test]
     fn guest_physical_aspace_uncached() {
-        // Setup.
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        // SAFETY: `vmo` was just created and has no mappings or children.
-        expect_ok!(unsafe {
-            vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
-        });
+        if !hypervisor_supported() {
+            return true;
+        }
 
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        // Setup.
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        // SAFETY: `vmo` was just created and has no mappings or children.
+        expect_ok!(
+            unsafe { vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags) },
+            "Failed to set cache policy"
+        );
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
     }
 
     /// Verifies mapping a VMO with `ZX_CACHE_POLICY_UNCACHED_DEVICE` into a `GuestPhysicalAspace`.
     #[test]
     fn guest_physical_aspace_uncached_device() {
-        // Setup.
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        // SAFETY: `vmo` was just created and has no mappings or children.
-        expect_ok!(unsafe {
-            vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE as ArchMmuFlags)
-        });
+        if !hypervisor_supported() {
+            return true;
+        }
 
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        // Setup.
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        // SAFETY: `vmo` was just created and has no mappings or children.
+        expect_ok!(
+            unsafe {
+                vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE as ArchMmuFlags)
+            },
+            "Failed to set cache policy"
+        );
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
     }
 
     /// Verifies mapping a VMO with `ZX_CACHE_POLICY_WRITE_COMBINING` into a `GuestPhysicalAspace`.
     #[test]
     fn guest_physical_aspace_write_combining() {
-        // Setup.
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        // SAFETY: `vmo` was just created and has no mappings or children.
-        expect_ok!(unsafe {
-            vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_WRITE_COMBINING as ArchMmuFlags)
-        });
+        if !hypervisor_supported() {
+            return true;
+        }
 
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        // Setup.
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        // SAFETY: `vmo` was just created and has no mappings or children.
+        expect_ok!(
+            unsafe {
+                vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_WRITE_COMBINING as ArchMmuFlags)
+            },
+            "Failed to set cache policy"
+        );
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
     }
 
     /// Verifies `VmAddressRegion::protect` on a mapping in a `GuestPhysicalAspace`.
     #[test]
     fn guest_physical_aspace_protect() {
-        // Setup.
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
+        if !hypervisor_supported() {
+            return true;
+        }
 
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+        // Setup.
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS), "Failed to create mapping");
 
         // SAFETY: Changes permissions on a guest physical address range rather than active host
         // kernel memory.
-        expect_ok!(unsafe {
-            gpa.root_vmar().protect(
-                VAddr(0),
-                page::SIZE,
-                ARCH_MMU_FLAG_PERM_WRITE,
-                VmAddressRegionOpChildren::Yes,
-            )
-        });
+        expect_ok!(
+            unsafe {
+                gpa.root_vmar().protect(
+                    VAddr(0),
+                    page::SIZE,
+                    ARCH_MMU_FLAG_PERM_WRITE,
+                    VmAddressRegionOpChildren::Yes,
+                )
+            },
+            "Failed to enable write access"
+        );
     }
 
     /// Verifies `ArchVmAspace::query` across mappings with various permission flags.
     #[test]
     fn guest_physical_aspace_query() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
         // Disable the VM scanner to ensure pages stay committed into the VMO, and hence stay
         // mapped into the aspace before we query.
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -632,25 +724,22 @@ mod tests {
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
         ];
 
-        let vmo = create_vmo(page::SIZE).expect("Failed to create VMO");
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE));
+        let gpa = unwrap_ok!(create_gpas());
 
         for flags in MMU_FLAG_TESTS {
-            let mapping_result = gpa
-                .root_vmar()
-                .create_vm_mapping_no_overwrite(
-                    0,
-                    page::SIZE,
-                    0,
-                    vmar_flag::SPECIFIC,
-                    VmObjectPaged::into_vm_object(vmo.clone()),
-                    0,
-                    flags,
-                )
-                .expect("Failed to create mapping");
+            let mapping_result = unwrap_ok!(gpa.root_vmar().create_vm_mapping_no_overwrite(
+                0,
+                page::SIZE,
+                0,
+                vmar_flag::SPECIFIC,
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                flags,
+            ));
             expect_ok!(mapping_result.mapping.map_range(0, page::SIZE, true, false));
 
-            let (_, query_flags) = gpa.arch_aspace().query(0).expect("Failed to query");
+            let (_, query_flags) = unwrap_ok!(gpa.arch_aspace().query(0));
             expect_eq!(flags, query_flags);
 
             // Cleanup the mapping for next iteration.
@@ -661,22 +750,30 @@ mod tests {
     /// Verifies that `create_guest_ptr` maps and pins a guest region accessible from the host.
     #[test]
     fn guest_physical_aspace_create_guest_ptr() {
-        let gpa = GuestPhysicalAspace::create().expect("Failed to create GuestPhysicalAspace");
-        let vmo = create_vmo(page::SIZE * 2).expect("Failed to create VMO");
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, page::SIZE, MMU_FLAGS));
 
-        let mut guest_ptr = gpa
-            .create_guest_ptr(page::SIZE + 64, size_of::<u64>())
-            .expect("Failed to create GuestPtr");
+        let mut guest_ptr = unwrap_ok!(
+            gpa.create_guest_ptr(page::SIZE + 64, size_of::<u64>()),
+            "Failed to create GuestPtr"
+        );
         let ptr = guest_ptr.as_ptr::<u64>();
-        expect_true!(!ptr.is_null());
-        // SAFETY: `ptr` points to a mapped, pinned `u64` at `page::SIZE + 64`.
+        assert_nonnull!(ptr);
+        // SAFETY: `ptr` was verified non-null and points to `size_of::<u64>()` writable, pinned
+        // bytes at intra-page offset `64` from a page-aligned host mapping (`page::SIZE + 64` is
+        // 8-byte aligned for `u64`), and `vmo` is local to this test with no concurrent aliases
+        // during this write and read.
         unsafe {
             *ptr = 0xdeadbeef_cafebabe;
             expect_eq!(0xdeadbeef_cafebabe, *ptr);
         }
         // Requesting a type larger than the mapped page must return null.
-        expect_true!(guest_ptr.as_ptr::<[u8; page::SIZE]>().is_null());
+        expect_null!(guest_ptr.as_ptr::<[u8; page::SIZE]>());
         guest_ptr.reset();
     }
 }
