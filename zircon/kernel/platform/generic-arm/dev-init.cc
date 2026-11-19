@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <dev/arm_smmu/smmu.h>
+#include <dev/arm_smmu/init.h>
 #include <dev/hdcp/amlogic_s912/init.h>
 #include <dev/hw_rng/amlogic_rng/init.h>
 #include <dev/hw_rng/qcom_rng/init.h>
