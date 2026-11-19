@@ -10,7 +10,6 @@
 #include <arch/regs.h>
 #include <dev/power.h>
 #include <kernel/ffi.h>
-#include <platform/halt_token.h>
 
 static_assert(sizeof(PlatformAllowDomainPowerDown) == sizeof(uint8_t));
 static_assert(alignof(PlatformAllowDomainPowerDown) == alignof(uint8_t));
@@ -34,9 +33,6 @@ static_assert(static_cast<uint32_t>(ZirconCrashReason::Oom) == 3);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::Panic) == 4);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::SoftwareWatchdog) == 5);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::UserspaceRootJobTermination) == 6);
-
-// Storage for the global halt token singleton
-HaltToken HaltToken::g_instance;
 
 static_assert(sizeof(power_cpu_state) == sizeof(uint32_t));
 static_assert(static_cast<uint32_t>(power_cpu_state::ON) == 0);
