@@ -208,7 +208,9 @@ where
     unsafe fn recycle(ptr: NonNull<Self>) {
         // SAFETY: `ptr` is verified to be valid and dereferenceable.
         // We release the region back to its owner.
-        // `owner` is guaranteed to outlive all regions in flight.
+        // `RegionAllocator::drop` aborts without unwinding if any allocated regions remain in
+        // flight, so as long as `RegionAllocator::drop` does not run concurrently with
+        // `Region::recycle` on another thread, `owner` outlives all regions in flight.
         unsafe {
             let owner = ptr.as_ref().owner;
             owner.as_ref().release_region(ptr);
@@ -260,12 +262,30 @@ impl<M: RawLock> WavlTreeKeyable<RegionKey> for Region<M> {
 }
 
 #[fbl::ref_counted]
-#[pin_init::pin_data]
+#[pin_init::pin_data(PinnedDrop)]
 #[derive(fbl::Recyclable)]
 #[repr(C)]
 pub struct RegionPool<M: RawLock> {
     #[pin]
-    allocator: fbl::SlabAllocator<Region<M>, M, { REGION_POOL_SLAB_SIZE }>,
+    allocator: fbl::SlabAllocator<Region<M>, M, { REGION_POOL_SLAB_SIZE }, true>,
+}
+
+/// Aborts without unwinding if a `RegionPool` is dropped while regions remain allocated,
+/// preventing `SlabAllocator::drop` from freeing slabs backing live regions.
+#[cold]
+#[inline(never)]
+extern "C" fn abort_pool_with_live_regions(live_count: usize) -> ! {
+    panic!("RegionPool destroyed with {} regions still allocated", live_count);
+}
+
+#[pin_init::pinned_drop]
+impl<M: RawLock> pin_init::PinnedDrop for RegionPool<M> {
+    fn drop(self: core::pin::Pin<&mut Self>) {
+        let obj_count = self.allocator.obj_count();
+        if obj_count != 0 {
+            abort_pool_with_live_regions(obj_count);
+        }
+    }
 }
 
 impl<M: RawLock> RegionPool<M> {
@@ -850,8 +870,14 @@ where
 
         // SAFETY: `region_ptr` is guaranteed to be a valid pointer in the allocated set.
         let region = unsafe { region_ptr.as_ref() };
+        assert!(region.node_base.in_container());
+        assert!(!region.node_size.in_container());
         let removed = fields.allocated_regions_by_base.as_mut().erase(&region.base());
-        debug_assert!(removed.is_some());
+        assert_eq!(
+            removed,
+            Some(region_ptr),
+            "Released region was not present in the allocator's allocated set",
+        );
 
         self.add_region_to_avail_locked(&mut fields, region_ptr, AllowOverlap::No);
     }
@@ -1181,6 +1207,15 @@ impl<M: RawLock> RegionAllocator<M> {
     }
 }
 
+/// Panicking inside an `extern "C"` function aborts without unwinding even on `panic = "unwind"`
+/// targets, preventing stack unwinding from running `RegionAllocator` field destructors or
+/// dropping surviving `UniquePtr<Region<M>>` handles against a destroyed allocator.
+#[cold]
+#[inline(never)]
+extern "C" fn abort_with_live_regions(live_count: usize) -> ! {
+    panic!("RegionAllocator destroyed with {} allocated regions still in flight", live_count);
+}
+
 #[pin_init::pinned_drop]
 impl<M: RawLock> pin_init::PinnedDrop for RegionAllocator<M> {
     fn drop(self: core::pin::Pin<&mut Self>) {
@@ -1192,7 +1227,9 @@ impl<M: RawLock> pin_init::PinnedDrop for RegionAllocator<M> {
         let mut avail_regions_by_size = this.avail_regions_by_size.get_pinned_mut();
         let region_pool = this.region_pool.get_inner_mut();
 
-        debug_assert!(allocated_regions_by_base.is_empty());
+        if !allocated_regions_by_base.is_empty() {
+            abort_with_live_regions(allocated_regions_by_base.len());
+        }
         debug_assert_eq!(avail_regions_by_base.len(), avail_regions_by_size.len());
 
         avail_regions_by_base.as_mut().clear();
