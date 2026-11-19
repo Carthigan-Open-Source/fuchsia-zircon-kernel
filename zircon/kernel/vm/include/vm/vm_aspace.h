@@ -65,7 +65,7 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
   // Although reference counted, the returned VmAspace must be explicitly destroyed via Destroy.
   //
   // Returns null on failure (e.g. due to resource starvation).
-  enum class ShareOpt {
+  enum class ShareOpt : uint8_t {
     None,
     Restricted,
     Shared,
@@ -106,9 +106,9 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
                             paddr_t paddr, uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
 
  protected:
-  // Share the aspace lock with VmAddressRegion/VmMapping so they can serialize
+  // Share the aspace lock with VmMapping so it can serialize
   // changes to the aspace.
-  friend class VmAddressRegionOrMapping;
+  friend class VmMapping;
   Lock<CriticalMutex>* lock() const;
 
  private:
@@ -146,6 +146,26 @@ inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
 inline Lock<CriticalMutex>* VmAspace::lock() const { return rust_vm_aspace_lock(this); }
 inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace(); }
 
+inline fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type,
+                                              const char* name, ShareOpt share_opt) {
+  return fbl::ImportFromRawPtr(rust_vm_aspace_create_with_opts(base, size, type, name, share_opt));
+}
+
+inline fbl::RefPtr<VmAspace> VmAspace::Create(Type type, const char* name) {
+  return fbl::ImportFromRawPtr(rust_vm_aspace_create(type, name));
+}
+
 inline void VmAspace::fbl_recycle() { rust_vm_aspace_recycle(this); }
+
+inline zx_status_t VmAspace::Destroy() { return rust_vm_aspace_destroy(this); }
+
+inline bool VmAspace::is_destroyed() const { return rust_vm_aspace_is_destroyed(this); }
+
+inline zx_status_t VmAspace::AllocPhysical(const char* name, size_t size, void** ptr,
+                                           uint8_t align_pow2, paddr_t paddr, uint vmm_flags,
+                                           arch_mmu_flags_t arch_mmu_flags) {
+  return rust_vm_aspace_alloc_physical(this, name, size, ptr, align_pow2, paddr, vmm_flags,
+                                       arch_mmu_flags);
+}
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_

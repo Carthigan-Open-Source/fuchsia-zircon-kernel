@@ -27,7 +27,6 @@ source_set("vm") {
     "pmm_node.cc",
     "scanner.cc",
     "vm_address_region_ffi.cc",
-    "vm_aspace.cc",
     "vm_cow_pages.cc",
     "vm_cow_pages_ffi.cc",
     "vm_mapping_ffi.cc",

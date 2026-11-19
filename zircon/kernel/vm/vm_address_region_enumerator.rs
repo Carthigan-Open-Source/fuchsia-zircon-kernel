@@ -349,9 +349,9 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
                     itr
                 };
                 self.itr = Some(Self::unbind_cursor(itr));
-                // Free the refptr. Note that the actual destructors of VmAddressRegionOrMapping
-                // objects themselves do very little, so we are safe to potentially invoke the
-                // destructor here.
+                // Free the refptr. Note that the actual destructors of VmAddressRegion and
+                // VmMapping objects themselves do very little, so we are safe to potentially
+                // invoke the destructor here.
                 drop(region_or_mapping);
             }
             PauseState::PausedAtEnd => {

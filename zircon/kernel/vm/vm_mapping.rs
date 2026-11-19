@@ -2037,8 +2037,7 @@ impl VmMapping {
             // Insert empty protection ranges for now as we will transform the existing
             // protection ranges tree into the target.
             let vmo = this.object_locked(aspace_token).clone().expect("object must be set");
-            stack_pin_init!(let left_prot_ranges = ProtectionRanges::new());
-            left = Self::create_with_ranges(
+            let Some(mapping) = Self::create(
                 parent,
                 this.private_clone,
                 this.base().0,
@@ -2047,13 +2046,12 @@ impl VmMapping {
                 vmo,
                 this.object_offset(),
                 0,
-                left_prot_ranges,
                 Mergeable::Yes,
-            );
-            if left.is_none() {
+            ) else {
                 hint::cold_path();
                 return Err(Status::NO_MEMORY);
-            }
+            };
+            left = Some(mapping);
         }
         if base + size != this.base().0 + this.size() {
             // If we also have a left mapping then we need to build a copy of the subset of the
@@ -2378,8 +2376,7 @@ impl VmMapping {
         // SAFETY: An `Alive` mapping always has a backing `object`.
         let vmo = unsafe { this.object_locked(aspace_token).clone().unwrap_unchecked() };
         let object = RefPtr::as_ptr(&vmo);
-        stack_pin_init!(let prot_ranges = ProtectionRanges::new());
-        let Some(new_mapping) = Self::create_with_ranges(
+        let Some(new_mapping) = Self::create(
             parent,
             this.private_clone,
             this.base().0,
@@ -2388,7 +2385,6 @@ impl VmMapping {
             vmo,
             this.object_offset(),
             0,
-            prot_ranges,
             Mergeable::Yes,
         ) else {
             hint::cold_path();
@@ -4389,6 +4385,26 @@ impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
 zr::static_assert!(
     core::mem::size_of::<Option<RefPtr<VmObject>>>() == core::mem::size_of::<*const VmObject>()
 );
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_mapping_destroy(this: &VmMapping) -> Result<(), Status> {
+    this.destroy()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_mapping_base(this: &VmMapping) -> usize {
+    this.base().0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_mapping_size(this: &VmMapping) -> usize {
+    this.size()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_mapping_aspace(this: &VmMapping) -> &RefPtr<VmAspace> {
+    this.aspace()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_object(this: &VmMapping) -> *const Option<RefPtr<VmObject>> {

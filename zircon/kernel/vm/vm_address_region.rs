@@ -165,7 +165,8 @@ pub struct MapResult {
 }
 
 /// The state shared by `VmAddressRegion` and `VmMapping`. Each stores it as its first field, at
-/// offset 0, and C++ sees it as the opaque `VmAddressRegionOrMapping` base class of both.
+/// offset 0, and C++ sees it as the opaque `VmAddressRegionOrMapping`, at the same address as the
+/// `VmAddressRegion` or `VmMapping` that contains it.
 ///
 /// Safety invariant: `is_mapping` is `true` exactly when this is the `common` field of a
 /// `VmMapping`, and `false` exactly when it is the `common` field of a `VmAddressRegion`.
@@ -184,7 +185,7 @@ pub struct RegionOrMappingCommon {
     ref_count: RefCounted,
     canary: Canary<{ fbl::magic(b"VMRM") }>,
     is_mapping: bool,
-    /// current state of the VMAR. If `LifeCycleState::Dead`, then all other
+    /// The current state of the region or mapping. If `LifeCycleState::Dead`, then all other
     /// fields are invalid.
     ///
     /// # Safety
@@ -194,29 +195,30 @@ pub struct RegionOrMappingCommon {
     /// `VmMapping` that has an `object` also with the object lock held, or before the region or
     /// mapping is shared.
     ///
-    /// While this is `Alive`, a non-null `parent` points to a live `VmAddressRegion` whose
-    /// subregions contain this region or mapping, and a `VmMapping` has a non-null `parent` and a
-    /// `Some` `object`. Every child in the subregions of a `VmAddressRegion` is `Alive` and has
-    /// that region as its `parent`. Once `Dead`, `parent` is null and a `VmMapping` has no
-    /// `object`. Splitting, merging or replacing mappings may break this only while the region
-    /// lock and the aspace lock stay held.
+    /// While this is `Alive`, a `Some` `parent` points to a live `VmAddressRegion` whose subregions
+    /// contain this region or mapping, and a `VmMapping` has a `Some` `parent` and a `Some`
+    /// `object`. Every child in the subregions of a `VmAddressRegion` is `Alive` and has that
+    /// region as its `parent`. Once `Dead`, `parent` is `None` and a `VmMapping` has no `object`.
+    /// Splitting, merging or replacing mappings may break this only while the region lock and the
+    /// aspace lock stay held.
     life_cycle: UnsafeCell<LifeCycleState>,
-    /// Priority of the VMAR. This starts at `Default` and must be reset back to `Default` as part
-    /// of the destroy path to ensure any propagation is undone correctly.
+    /// The priority of the region or mapping. This starts at `Default` and must be reset back to
+    /// `Default` as part of the destroy path to ensure any propagation is undone correctly.
     memory_priority: KCell<MemoryPriority, VmAspaceLockClass>,
-    /// flags from VMAR creation time
+    /// The flags given at creation.
     flags: u32,
-    /// address/size within the container address space
+    /// The address and size within the containing address space.
     base: VAddr,
     size: usize,
-    /// pointer back to our member address space. The aspace's lock is used
-    /// to serialize all modifications.
+    /// A pointer back to the address space this belongs to. The aspace's lock is used to serialize
+    /// all modifications.
     aspace: RefPtr<VmAspace>,
-    /// pointer back to our parent region (null if root or destroyed)
-    parent: KCell<*const VmAddressRegion, VmAspaceLockClass>,
+    /// A pointer back to the parent region, or `None` if this is a root or has been destroyed.
+    parent: KCell<Option<NonNull<VmAddressRegion>>, VmAspaceLockClass>,
 }
 
 ::zr::static_assert!(cfg!(debug_assertions) == constants::kRefCountedAdoptionValidator);
+zr::static_assert!(offset_of!(RegionOrMappingCommon, ref_count) == 0);
 zr::static_assert!(
     align_of::<RegionOrMappingCommon>() >= align_of::<bindings::VmAddressRegionOrMapping>()
 );
@@ -259,7 +261,7 @@ impl RegionOrMappingCommon {
             base: VAddr(base),
             size,
             aspace: aspace.clone(),
-            parent: KCell::new(parent.map_or(ptr::null(), |parent| parent.as_ptr().cast_const())),
+            parent: KCell::new(parent),
         }
     }
 
@@ -284,19 +286,20 @@ impl RegionOrMappingCommon {
         &self.aspace
     }
 
-    /// Subtype information and safe down-casting.
+    /// Returns whether this is the first field of a `VmMapping` rather than of a
+    /// `VmAddressRegion`.
     #[inline]
     pub fn is_mapping(&self) -> bool {
         self.is_mapping
     }
 
-    /// Expose our backing lock for annotation purposes.
+    /// Returns the aspace lock of `aspace()`.
     #[inline]
     pub fn lock(&self) -> &VmAspaceMutex {
         self.aspace.lock()
     }
 
-    /// Expose our backing lock for annotation purposes.
+    /// Returns the region lock of `aspace()`.
     #[inline]
     pub fn region_lock(&self) -> &VmAspaceRegionMutex {
         self.aspace.region_lock()
@@ -390,7 +393,7 @@ impl RegionOrMappingCommon {
         token: &LockToken<'_, VmAspaceLockClass>,
     ) -> Option<NonNull<VmAddressRegion>> {
         // SAFETY: The aspace lock is held.
-        NonNull::new(unsafe { *self.parent.get(token) }.cast_mut())
+        unsafe { *self.parent.get(token) }
     }
 
     /// # Safety
@@ -437,7 +440,7 @@ impl RegionOrMappingCommon {
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
     ) {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.parent.get_mut(aspace_token) } = ptr::null();
+        *unsafe { self.parent.get_mut(aspace_token) } = None;
         // SAFETY: The region lock and the aspace lock are held, and for a `VmMapping` also the
         // object lock of the object it had.
         unsafe { *self.life_cycle.get() = LifeCycleState::Dead };
@@ -649,7 +652,7 @@ impl<'a> VmAddressRegionOrMapping<'a> {
     ///
     /// Returns `Ok(())` on success, `Err(Status::BAD_STATE)` if already dead, and other
     /// values on error (typically unmap failure).
-    pub fn destroy(self) -> Result<(), Status> {
+    fn destroy(self) -> Result<(), Status> {
         self.canary.assert();
 
         ksync::lock!(let mut region_guard = self.region_lock().lock());
@@ -3903,29 +3906,10 @@ pub extern "C" fn rust_vm_address_region_or_mapping_size(this: &RegionOrMappingC
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_flags(this: &RegionOrMappingCommon) -> u32 {
-    this.flags()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_aspace(
-    this: &RegionOrMappingCommon,
-) -> &RefPtr<VmAspace> {
-    this.aspace()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_or_mapping_is_mapping(
     this: &RegionOrMappingCommon,
 ) -> bool {
     this.is_mapping()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_or_mapping_ref_counted(
-    this: &RegionOrMappingCommon,
-) -> *const RefCounted {
-    this.ref_count()
 }
 
 /// # Safety
@@ -3961,6 +3945,31 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_as_vm_mapping(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_destroy(this: &VmAddressRegion) -> Result<(), Status> {
+    this.destroy()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_base(this: &VmAddressRegion) -> usize {
+    this.base().0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_size(this: &VmAddressRegion) -> usize {
+    this.size()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_flags(this: &VmAddressRegion) -> u32 {
+    this.flags()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_vm_address_region_aspace(this: &VmAddressRegion) -> &RefPtr<VmAspace> {
+    this.aspace()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_has_parent(this: &VmAddressRegion) -> bool {
     this.has_parent()
 }
@@ -3987,32 +3996,6 @@ pub unsafe extern "C" fn rust_vm_address_region_protect(
     })
 }
 
-/// # Safety
-///
-/// `this` is in the kernel aspace, only the current CPU is online, and `arch_mmu_flags` must be
-/// valid kernel MMU flags for `[base, base + size)`. Nothing may access `[base, base + size)` in
-/// a way that `arch_mmu_flags` does not permit; no Rust reference into `[base, base + size)` may
-/// be live if `arch_mmu_flags` grants no permissions, and no mutable Rust reference into it may
-/// be live if `arch_mmu_flags` is not writable. If splitting a partly covered large page may
-/// perform break-before-make, nothing may access the rest of that large page in a way that relies
-/// on it staying mapped, and no Rust reference into the rest of that large page may be live.
-/// `name` points to a valid NUL-terminated string within a single allocation that is not modified
-/// during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_reserve_space(
-    this: &VmAddressRegion,
-    name: *const c_char,
-    base: usize,
-    size: usize,
-    arch_mmu_flags: ArchMmuFlags,
-) -> Result<(), Status> {
-    // SAFETY: `name` points to a valid NUL-terminated string that is not modified during the call.
-    let name = unsafe { CStr::from_ptr(name) };
-    // SAFETY: Caller upholds `reserve_space`'s preconditions for `this`, `[base, base + size)`,
-    // `arch_mmu_flags`, and any partly covered large page.
-    unsafe { this.reserve_space(name, VAddr(base), size, arch_mmu_flags) }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_find_region(
     this: &VmAddressRegion,
@@ -4027,20 +4010,6 @@ pub extern "C" fn rust_vm_address_region_get_attributed_memory(
     out_counts: &mut MaybeUninit<AttributionCounts>,
 ) {
     out_counts.write(this.get_attributed_memory());
-}
-
-/// # Safety
-///
-/// `this` points to the `RegionOrMappingCommon` of a live region or mapping that the caller holds
-/// a reference to for the duration of the call, and has the provenance of that whole object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy(
-    this: NonNull<RegionOrMappingCommon>,
-) -> zx_status_t {
-    // SAFETY: `this` points to the `RegionOrMappingCommon` of a live region or mapping that the
-    // caller holds a reference to for the duration of the call, and has the provenance of that
-    // whole object.
-    Status::result_into_raw(unsafe { VmAddressRegionOrMapping::from_raw(this.as_ptr()) }.destroy())
 }
 
 /// # Safety

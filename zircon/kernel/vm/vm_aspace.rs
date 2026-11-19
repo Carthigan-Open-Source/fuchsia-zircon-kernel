@@ -102,7 +102,7 @@ zr::static_assert!(Type::Kernel as u32 == bindings::VmAspace_Type::Kernel.0 as u
 zr::static_assert!(Type::LowKernel as u32 == bindings::VmAspace_Type::LowKernel.0 as u32);
 zr::static_assert!(Type::GuestPhysical as u32 == bindings::VmAspace_Type::GuestPhysical.0 as u32);
 
-#[repr(i32)]
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareOpt {
     /// A normal independent address space initialized using [`ArchVmAspace::init`].
@@ -212,6 +212,7 @@ struct AslrConfig {
 /// `repr(C)`, here and on the embedded types, because `VmAspace` is used in `extern "C"`
 /// signatures, and C++ uses the reference count at offset 0.
 #[ksync::guarded]
+#[derive(DoublyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmAspace {
@@ -288,6 +289,7 @@ pub struct VmAspace {
     high_priority_count: AtomicI64,
 
     #[pin]
+    #[dll_node(tag = AspaceListTag)]
     list_node: DoublyLinkedListNode<VmAspace>,
 
     /// Conceptually the `region_lock` represents the authority to manipulate the portions of the
@@ -420,13 +422,6 @@ unsafe impl Sync for VmAspace {}
 
 /// Tag for the list of all aspaces.
 struct AspaceListTag;
-
-impl DoublyLinkedListContainable<VmAspace, AspaceListTag> for VmAspace {
-    #[inline]
-    fn get_node(&self) -> &DoublyLinkedListNode<VmAspace> {
-        &self.list_node
-    }
-}
 
 #[ksync::guarded]
 struct AspaceList {
@@ -878,8 +873,7 @@ impl VmAspace {
     }
 
     fn initialize_aslr(&self) {
-        let seed: &[u8; Prng::MIN_ENTROPY] = &self.aslr_config.seed;
-        self.aslr_prng.add_entropy(seed);
+        self.aslr_prng.add_entropy(&self.aslr_config.seed);
     }
 
     fn create_aslr_config(type_: Type) -> AslrConfig {
@@ -924,18 +918,18 @@ impl VmAspace {
         assert!(!ptr::eq(self, KERNEL_ASPACE.as_ptr()));
 
         ksync::lock!(let mut region_guard = self.region_lock().lock());
-        ksync::lock!(let mut guard = self.lock().lock());
         let region_token = region_guard.token_mut();
-        let token = guard.token_mut();
+        ksync::lock!(let mut guard = self.lock_lock());
+        let mut guard = guard.as_mut().as_token_guard_mut();
 
         // Don't let a vDSO mapping prevent destroying a VMAR
         // when the whole process is being destroyed.
-        // SAFETY: The aspace lock is held.
-        drop(unsafe { self.vdso_code_mapping.get_mut(token) }.take());
+        drop(guard.vdso_code_mapping_mut().take());
 
         // tear down and free all of the regions in our address space
-        if let Some(root_vmar) = self.root_vmar_locked(token).cloned() {
-            let status = VmAddressRegion::destroy_locked(root_vmar, region_token, token);
+        if let Some(root_vmar) = guard.root_vmar().clone() {
+            let status =
+                VmAddressRegion::destroy_locked(root_vmar, region_token, guard.token_mut());
             if let Err(status) = status
                 && status != Status::BAD_STATE
             {
@@ -943,11 +937,9 @@ impl VmAspace {
                 return Err(status);
             }
         }
-        // SAFETY: The aspace lock is held.
-        *unsafe { self.aspace_destroyed.get_mut(token) } = true;
+        *guard.aspace_destroyed_mut() = true;
 
-        // SAFETY: The aspace lock is held.
-        drop(unsafe { self.root_vmar.get_mut(token) }.take());
+        drop(guard.root_vmar_mut().take());
 
         // Now that we've removed all mappings we can put the arch aspace into a sort of read-only
         // mode.
@@ -986,7 +978,7 @@ impl VmAspace {
     ///
     /// TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
     #[inline]
-    pub(crate) fn is_guest_physical(&self) -> bool {
+    pub fn is_guest_physical(&self) -> bool {
         self.type_ == Type::GuestPhysical
     }
 
@@ -1065,16 +1057,15 @@ impl VmAspace {
 
     /// Expose the PRNG for ASLR to `VmAddressRegion`.
     #[inline]
-    pub(crate) fn aslr_prng(&self) -> &Prng {
+    pub fn aslr_prng(&self) -> &Prng {
         debug_assert!(self.is_aslr_enabled());
         &self.aslr_prng
     }
 
     /// Providing entropy bits for ASLR.
     #[inline]
-    pub(crate) fn aslr_entropy_bits(&self, compact: bool) -> u8 {
-        let aslr_config = &self.aslr_config;
-        if compact { aslr_config.compact_entropy_bits } else { aslr_config.entropy_bits }
+    pub(super) fn aslr_entropy_bits(&self, compact: bool) -> u8 {
+        if compact { self.aslr_config.compact_entropy_bits } else { self.aslr_config.entropy_bits }
     }
 
     /// Returns true if this address space has been destroyed.
@@ -1101,8 +1092,8 @@ impl VmAspace {
     ///
     /// May return `None` if the aspace has been destroyed or is not yet initialized.
     pub fn root_vmar(&self) -> Option<RefPtr<VmAddressRegion>> {
-        ksync::lock!(let guard = self.lock().lock());
-        self.root_vmar_locked(guard.token()).cloned()
+        ksync::lock!(let guard = self.lock_lock());
+        guard.root_vmar().clone()
     }
 
     /// Returns the root address region while holding the aspace lock.
@@ -1153,17 +1144,7 @@ impl VmAspace {
     /// Dumps information about this address space to the kernel console.
     pub fn dump(&self, verbose: bool) {
         ksync::lock!(let region_guard = self.region_lock().lock());
-        ksync::lock!(let guard = self.lock().lock());
-        self.dump_locked(region_guard.token(), guard.token(), verbose);
-    }
-
-    /// Dumps information about this address space while holding the region and aspace locks.
-    fn dump_locked(
-        &self,
-        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-        token: &LockToken<'_, VmAspaceLockClass>,
-        verbose: bool,
-    ) {
+        ksync::lock!(let guard = self.lock_lock());
         self.canary.assert();
         kprintln!(
             "as {:p} [{:#x} {:#x}] sz {:#x} typ {:u} ref {:d} '{:cs}' destroyed {:d}",
@@ -1174,13 +1155,11 @@ impl VmAspace {
             self.type_ as u32,
             self.ref_count().ref_count_debug(),
             self.name_ptr(),
-            // SAFETY: The aspace lock is held.
-            *unsafe { self.aspace_destroyed.get(token) } as i32
+            *guard.aspace_destroyed() as i32
         );
 
-        // SAFETY: The aspace lock is held.
-        if verbose && let Some(root_vmar) = unsafe { self.root_vmar.get(token) }.as_ref() {
-            root_vmar.dump_locked(region_token, token, 1, verbose);
+        if verbose && let Some(root_vmar) = guard.root_vmar().as_ref() {
+            root_vmar.dump_locked(region_guard.token(), guard.token(), 1, verbose);
         }
     }
 
@@ -1595,8 +1574,8 @@ impl VmAspace {
     #[inline(never)]
     fn dump_root_vmar_after_timeout(&self) {
         ksync::lock!(let region_guard = self.region_lock().lock());
-        ksync::lock!(let guard = self.lock().lock());
-        let root_vmar = self.root_vmar_locked(guard.token()).expect("root vmar is null");
+        ksync::lock!(let guard = self.lock_lock());
+        let root_vmar = guard.root_vmar().as_ref().expect("root vmar is null");
         root_vmar.dump_locked(region_guard.token(), guard.token(), 0, false);
     }
 
