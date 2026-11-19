@@ -133,7 +133,7 @@ template("kernel_switchset") {
         # <stdlib.h> has #include <lib/heap.h>.
         "//zircon/kernel/lib/heap:headers.config",
 
-        # <kernel/idle_power_thread.h> has #include <lib/lazy_init/lazy_init.h>.
+        # <kernel/ffi.h> has #include <lib/lazy_init/lazy_init.h>.
         "//src/lib/lazy_init:headers.config",
 
         # <kernel/spinlock.h> has #include <lockdep/lock_policy.h>.
@@ -211,9 +211,6 @@ template("kernel_switchset") {
 
         # <kernel/scheduler.h> depends on <lib/power-management/power-state.h>
         "//zircon/kernel/lib/power-management:headers.config",
-
-        # <kernel/scheduler.h> depends on <lib/stall.h>
-        "//zircon/kernel/lib/stall:headers.config",
 
         # <kernel/thread.h> depends on <lib/page-map/accessor.h>
         "//zircon/kernel/lib/page-map:headers.config",

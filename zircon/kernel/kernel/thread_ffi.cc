@@ -6,7 +6,6 @@
 
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/object-constants.h>
-#include <lib/stall.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
@@ -111,12 +110,6 @@ FFI_ALWAYS_INLINE SchedulerState* cpp_thread_get_scheduler_state(Thread* t)
 FFI_ALWAYS_INLINE SchedUtilization cpp_scheduler_get_normalized_utilization(const Scheduler* sched)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return sched->normalized_utilization();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_stall_accumulator_apply_context_switch(
-    Thread* current_thread, Thread* next_thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  StallAccumulator::ApplyContextSwitch(current_thread, next_thread);
 }
 
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);

@@ -21,7 +21,6 @@
 #include <hwreg/x86msr.h>
 #include <hypervisor/cpu.h>
 #include <hypervisor/ktrace.h>
-#include <kernel/percpu.h>
 #include <kernel/stats.h>
 #include <vm/fault.h>
 #include <vm/pmm.h>

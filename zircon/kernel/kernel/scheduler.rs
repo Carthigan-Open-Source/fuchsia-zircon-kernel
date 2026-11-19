@@ -2586,10 +2586,6 @@ unsafe extern "C" {
     fn cpp_scheduler_unlock_queue_irq_restore(sched: *mut Scheduler, state: u64);
 
     fn cpp_thread_get_disposition(thread: *const Thread) -> i32;
-    fn cpp_stall_accumulator_apply_context_switch(
-        current_thread: *const Thread,
-        next_thread: *const Thread,
-    );
 
     fn cpp_scheduler_power_level_control_is_enabled(sched: *const Scheduler) -> bool;
     fn cpp_scheduler_power_state_scheduler_control_enabled(sched: *const Scheduler) -> bool;
@@ -7973,8 +7969,14 @@ impl Scheduler {
         if current_thread != next_thread {
             need_context_switch = true;
             // Update stall contributions of the current and next thread.
-            // SAFETY: Both `current_thread` and `next_thread` are valid and locked.
-            unsafe { cpp_stall_accumulator_apply_context_switch(current_thread, next_thread) };
+            // SAFETY: `current_thread` and `next_thread` are valid, live, distinct, and locked
+            // (`current_thread` on entry, `next_thread` acquired above); interrupts are disabled
+            // on the calling CPU per `reschedule_common_helper`'s precondition (giving exclusive
+            // access to both threads' `memory_stall_state_`, as `next_thread` is not running
+            // while its lock is held); `next_thread` is being switched to on this CPU; and by
+            // `ThreadStallState`'s safety invariant, if `next_thread` is `Stalling` its
+            // `last_cpu` is `< PerCpu::processor_count()`.
+            unsafe { crate::stall::apply_context_switch(current_thread, next_thread) };
 
             // If the current thread is not the idle thread and not migrating, return it
             // to the run queue or remove its bookkeeping, depending on whether it is

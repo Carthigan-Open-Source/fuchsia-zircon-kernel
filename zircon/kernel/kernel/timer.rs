@@ -21,15 +21,14 @@
 //! - Timers aren't permanently bound to a particular CPU and may fire on a CPU other than the one
 //!   on which they were set.
 //!
-//! The C++ `Timer` and `TimerQueue` classes in `kernel/timer.h` reserve opaque storage of the same
-//! size and alignment for these types (so that timers can be embedded in C++ objects and
-//! constructed in static storage) and forward to the `rust_*` functions at the bottom of this
-//! file.
+//! The C++ `Timer` class in `kernel/timer.h` reserves opaque storage of the same size and
+//! alignment (so that timers can be embedded in C++ objects and constructed in static storage) and
+//! forwards to the `rust_*` functions at the bottom of this file.
 
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::fmt::Write;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -40,7 +39,7 @@ use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
 use ksync::{KCell, LockToken, kcell_init, source_tag};
 use libarch::device_memory_barrier;
 use libc::stdio::StringFile;
-use pin_init::{InPlaceWrite, PinInit, pin_data, pin_init, pinned_drop};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_TIME_INFINITE, zx_status_t};
@@ -732,9 +731,8 @@ type TimerList = DoublyLinkedList<NonNull<Timer>, TimerQueueTag>;
 ///
 /// Note: A preemption timer may fire even after it has been canceled.
 ///
-/// `TimerQueue`s are constructed in place by the C++ `percpu` constructor (through
-/// [`rust_timer_queue_init`]) and live in [`PerCpu`] for the lifetime of the system, so they are
-/// never moved.
+/// `TimerQueue`s are constructed in place in [`PerCpu`] and live there for the lifetime of the
+/// system, so they are never moved.
 #[pin_data]
 #[repr(C)]
 pub struct TimerQueue {
@@ -761,8 +759,8 @@ pub struct TimerQueue {
     next_timer_deadline: UnsafeCell<i64>,
 }
 
-// The C++ `TimerQueue` is `OpaqueStorage<32, 8>`. `percpu.rs` also checks the size and alignment
-// against the bindgen view of the C++ class.
+// `struct percpu` reserves `OpaqueStorage<32, 8>` for `timer_queue`; `percpu.rs` also checks this
+// size and alignment against the bindgen view of `struct percpu`.
 static_assert!(size_of::<TimerQueue>() == 32);
 static_assert!(align_of::<TimerQueue>() == 8);
 
@@ -1616,54 +1614,6 @@ pub unsafe extern "C" fn rust_timer_scheduled_time_for_test(
     unsafe { timer.scheduled_time_for_test(expected_clock_id) }
 }
 
-/// C++ FFI entry point for `TimerQueue::TimerQueue()`.
-///
-/// # Safety
-///
-/// `timer_queue` must point to valid, aligned, writable storage for a [`TimerQueue`] that does not
-/// hold a live `TimerQueue`. The initialized `TimerQueue` must not be moved until it is destroyed
-/// by [`rust_timer_queue_destroy`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_init(timer_queue: *mut MaybeUninit<TimerQueue>) {
-    // SAFETY: The caller guarantees that `timer_queue` points to valid, aligned, writable storage
-    // that stays pinned once initialized.
-    let slot = unsafe { &mut *timer_queue };
-    let _ = slot.write_pin_init(TimerQueue::init());
-}
-
-/// C++ FFI entry point for `TimerQueue::~TimerQueue()`.
-///
-/// # Safety
-///
-/// `timer_queue` must point to an initialized [`TimerQueue`] with empty timer lists that is not
-/// used again.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_destroy(timer_queue: *mut TimerQueue) {
-    // SAFETY: The caller guarantees that `timer_queue` points to an initialized `TimerQueue` that
-    // is not used again.
-    unsafe { ptr::drop_in_place(timer_queue) };
-}
-
-/// C++ FFI entry point for `TimerQueue::TransitionOffCpu()`.
-///
-/// # Safety
-///
-/// Same as [`TimerQueue::transition_off_cpu`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_queue_transition_off_cpu(
-    timer_queue: &TimerQueue,
-    source: &TimerQueue,
-) {
-    // SAFETY: The caller upholds the requirements of `TimerQueue::transition_off_cpu`.
-    unsafe { timer_queue.transition_off_cpu(source) }
-}
-
 /// # Safety
 ///
 /// Nothing: `argv` is never dereferenced. The function is `unsafe` only to match the console
@@ -1715,8 +1665,9 @@ mod tests {
         current_mono_time, timer_current_boot_ticks, timer_current_mono_and_boot_ticks,
         timer_current_mono_ticks, zx_hour, zx_msec, zx_usec,
     };
+    use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use pin_init::stack_pin_init;
+    use pin_init::{InPlaceWrite, stack_pin_init};
     use unittest::{assert_eq, assert_false, assert_ge, assert_le, assert_lt, assert_true};
     use zx_types::{ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST};
 
@@ -2114,17 +2065,11 @@ mod tests {
         }
     }
 
-    // Check that `rust_timer_queue_init`, which backs the C++ TimerQueue constructor, creates an
-    // empty TimerQueue with no deadlines set.
+    // Check that `TimerQueue::init` creates an empty TimerQueue with no deadlines set.
     /// timer_queue_init
     #[test]
     fn timer_queue_init() {
-        let mut storage = MaybeUninit::<TimerQueue>::uninit();
-        // SAFETY: `storage` is valid storage for a `TimerQueue`, and is not moved before
-        // `rust_timer_queue_destroy` below.
-        unsafe { rust_timer_queue_init(&mut storage) };
-        // SAFETY: `rust_timer_queue_init` initialized `storage`.
-        let timer_queue = unsafe { storage.assume_init_ref() };
+        stack_pin_init!(let timer_queue = TimerQueue::init());
 
         {
             ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
@@ -2139,9 +2084,5 @@ mod tests {
         // SAFETY: Only this test can see `timer_queue`, so nothing else accesses its deadlines.
         let next_timer_deadline = unsafe { timer_queue.next_timer_deadline() };
         assert_eq!(ZX_TIME_INFINITE, next_timer_deadline);
-
-        // SAFETY: `storage` holds an initialized `TimerQueue` with empty timer lists, which is not
-        // used again.
-        unsafe { rust_timer_queue_destroy(storage.as_mut_ptr()) };
     }
 }

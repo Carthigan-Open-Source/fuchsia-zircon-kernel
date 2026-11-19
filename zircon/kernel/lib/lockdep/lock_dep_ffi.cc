@@ -73,6 +73,8 @@ static_assert(alignof(lockdep::LockResult) == alignof(uint8_t));
 static_assert(lockdep::kMaxLockDependencies == 193);
 static_assert(sizeof(lockdep::LockDependencySet) == lockdep::kMaxLockDependencies * sizeof(void*));
 static_assert(alignof(lockdep::LockDependencySet) == alignof(void*));
+static_assert(sizeof(lockdep::ThreadLockState) == 2 * sizeof(uintptr_t));
+static_assert(alignof(lockdep::ThreadLockState) == alignof(uintptr_t));
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE lockdep::ValidatorLockClassState* cpp_lockdep_iter_begin() {

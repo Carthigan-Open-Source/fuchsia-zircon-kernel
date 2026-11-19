@@ -165,7 +165,7 @@ impl LockResult {
 
 /// An opaque type representing the C++ `lockdep::ThreadLockState` class.
 #[repr(transparent)]
-pub struct ThreadLockState(zr::Opaque<percpu_bindings::lockdep_ThreadLockState>);
+pub struct ThreadLockState(zr::Opaque<[usize; 2]>);
 
 impl ThreadLockState {
     /// Constructs a default `ThreadLockState` in place.

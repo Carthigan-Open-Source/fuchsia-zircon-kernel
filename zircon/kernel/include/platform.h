@@ -28,13 +28,6 @@ typedef enum {
   HALT_ACTION_SHUTDOWN,           // Shutdown and power off.
 } platform_halt_action;
 
-// Holds platform-specific, per-cpu state used to suspend/resume a CPU.
-struct PlatformCpuResumeState {
-#if defined(__aarch64__)
-  uint64_t cntkctl_el1{};
-#endif
-};
-
 /* platform_halt halts the system and performs the |suggested_action|.
  *
  * This function is used in both the graceful shutdown and panic paths so it

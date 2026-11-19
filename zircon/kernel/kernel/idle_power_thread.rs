@@ -10,12 +10,11 @@ use core::cell::UnsafeCell;
 #[cfg(console_enabled)]
 use core::ffi::c_int;
 use core::ffi::c_void;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{offset_of, size_of};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use debug::{dprintf, kernel_oops};
-use idle_power_thread_bindings as bindings;
 use kprint::kprintln;
 use ksync::LockToken;
 use lazy_init::{AtomicCheck, LazyInit, NoCheck};
@@ -61,9 +60,9 @@ use crate::userabi::vdso::VDso;
 use crate::wake_vector::{Diagnostics, WakeEvent, WakeResult};
 
 unsafe extern "C" {
-    /// Initializes the global `IdlePowerThread::resume_timer_wake_vector_` singleton.
+    /// Initializes the global resume timer wake vector singleton.
     fn cpp_resume_timer_wake_vector_init();
-    /// Returns a pointer to the `WakeEvent` embedded in `resume_timer_wake_vector_`.
+    /// Returns a pointer to the `WakeEvent` embedded in the resume timer wake vector singleton.
     fn cpp_resume_timer_wake_vector_get_wake_event() -> *const WakeEvent;
 }
 
@@ -366,11 +365,11 @@ static RESUME_TIMER: LazyInit<SuspendWakeupTimer, AtomicCheck> = LazyInit::unini
 ///
 /// # Safety
 ///
-/// `LK_INIT_LEVEL_EARLIEST` (`init_hook`) must have completed so that
-/// `IdlePowerThread::resume_timer_wake_vector_` is initialized.
+/// `LK_INIT_LEVEL_EARLIEST` (`init_hook`) must have completed so that the resume timer wake vector
+/// singleton is initialized.
 #[inline]
 unsafe fn resume_timer_wake_event() -> &'static WakeEvent {
-    // SAFETY: Caller guarantees `resume_timer_wake_vector_` has been initialized at
+    // SAFETY: Caller guarantees the resume timer wake vector singleton has been initialized at
     // `LK_INIT_LEVEL_EARLIEST`, and it lives in static storage for the lifetime of the kernel.
     unsafe { &*cpp_resume_timer_wake_vector_get_wake_event() }
 }
@@ -449,25 +448,6 @@ unsafe impl Send for IdlePowerThread {}
 // SAFETY: Shared references only mutate state through atomic operations (`state`), internally
 // locked primitives (`complete`), or `Thread`'s synchronized APIs.
 unsafe impl Sync for IdlePowerThread {}
-
-static_assert!(size_of::<IdlePowerThread>() == bindings::IdlePowerThreadLayout_kSize);
-static_assert!(align_of::<IdlePowerThread>() == bindings::IdlePowerThreadLayout_kAlign);
-static_assert!(
-    size_of::<AutounsignalMpUnplugEvent>() == bindings::IdlePowerThreadLayout_kCompleteSize
-);
-static_assert!(
-    align_of::<AutounsignalMpUnplugEvent>() == bindings::IdlePowerThreadLayout_kCompleteAlign
-);
-static_assert!(offset_of!(IdlePowerThread, state) == bindings::IdlePowerThreadLayout_kStateOffset);
-static_assert!(
-    offset_of!(IdlePowerThread, complete) == bindings::IdlePowerThreadLayout_kCompleteOffset
-);
-static_assert!(
-    offset_of!(IdlePowerThread, thread) == bindings::IdlePowerThreadLayout_kThreadOffset
-);
-static_assert!(
-    offset_of!(IdlePowerThread, this_cpu) == bindings::IdlePowerThreadLayout_kThisCpuOffset
-);
 
 impl IdlePowerThread {
     /// Constructs a default `IdlePowerThread` in place.
@@ -1096,8 +1076,8 @@ impl IdlePowerThread {
     ///
     /// # Safety
     ///
-    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and
-    ///   `resume_timer_wake_vector_` initialized).
+    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and the
+    ///   resume timer wake vector singleton initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
     ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held.
     #[inline]
@@ -1133,8 +1113,8 @@ impl IdlePowerThread {
     ///
     /// # Safety
     ///
-    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and
-    ///   `resume_timer_wake_vector_` initialized).
+    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and the
+    ///   resume timer wake vector singleton initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
     ///   permitted, with no spinlocks, [`mp::HotplugLock`], `TransitionLock`, or active
     ///   `ChainLockTransaction` held.
@@ -1163,8 +1143,8 @@ impl IdlePowerThread {
     ///
     /// # Safety
     ///
-    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and
-    ///   `resume_timer_wake_vector_` initialized).
+    /// - Must be called after `LK_INIT_LEVEL_PLATFORM` has completed (`RESUME_TIMER` and the
+    ///   resume timer wake vector singleton initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
     ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held
     ///   (when `mode` is [`SuspendMode::System`], [`mp::HotplugLock`] is held as proven by its
@@ -1189,7 +1169,7 @@ impl IdlePowerThread {
         if resume_at < suspend_start_time {
             core::hint::cold_path();
             // SAFETY: `suspend_all_active` runs long after `LK_INIT_LEVEL_EARLIEST` (`init_hook`),
-            // so `resume_timer_wake_vector_` is initialized.
+            // so the resume timer wake vector singleton is initialized.
             unsafe { resume_timer_wake_event() }.strobe(current_boot_time().0);
             return suspend_start_time;
         }
@@ -1685,7 +1665,7 @@ impl IdlePowerThread {
 
         // SAFETY: `RESUME_TIMER` is only initialized at `LK_INIT_LEVEL_PLATFORM` and armed by
         // `suspend_all_active`, both after `LK_INIT_LEVEL_EARLIEST` (`init_hook`) has initialized
-        // `resume_timer_wake_vector_`.
+        // the resume timer wake vector singleton.
         let wake_result = unsafe { resume_timer_wake_event() }.strobe(now.0);
         let message_prefix = if wake_result == WakeResult::SuspendAborted {
             "Wakeup before suspend completed. Aborting suspend"
@@ -1704,7 +1684,7 @@ impl IdlePowerThread {
     }
 }
 
-/// Populates diagnostic metadata for `IdlePowerThread::ResumeTimerWakeVector`.
+/// Populates diagnostic metadata for `ResumeTimerWakeVector`.
 fn resume_timer_wake_vector_get_diagnostics(diagnostics_out: &mut Diagnostics) {
     diagnostics_out.enabled = true;
     diagnostics_out.koid = ZX_KOID_KERNEL;
@@ -1755,7 +1735,7 @@ fn init_hook(level: init::LkInitLevel) {
 init::lk_init_hook!(idle_power_thread_earliest, init_hook, init::LK_INIT_LEVEL_EARLIEST);
 init::lk_init_hook!(idle_power_thread_platform, init_hook, init::LK_INIT_LEVEL_PLATFORM);
 
-/// FFI trampoline populating diagnostics for `IdlePowerThread::ResumeTimerWakeVector`.
+/// FFI trampoline populating diagnostics for `ResumeTimerWakeVector`.
 ///
 /// # Safety
 ///

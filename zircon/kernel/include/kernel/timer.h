@@ -24,11 +24,10 @@
 #include <ktl/byte.h>
 
 class Timer;
-class TimerQueue;
 
-// Timer and TimerQueue are implemented in Rust (kernel/timer.rs). The C++ classes below only
-// reserve opaque storage for the Rust objects, so that timers can be embedded in C++ objects and
-// constructed in static storage, and forward to these functions.
+// Timer is implemented in Rust (kernel/timer.rs). The C++ class below only reserves opaque storage
+// for the Rust object, so that timers can be embedded in C++ objects and constructed in static
+// storage, and forwards to these functions.
 extern "C" {
 void rust_timer_destroy(const Timer* timer);
 void rust_timer_set(Timer* timer, const Deadline* deadline,
@@ -38,9 +37,6 @@ zx_status_t rust_timer_trylock_or_cancel(Timer* timer, ChainLock* lock);
 bool rust_timer_cancel_pending(const Timer* timer);
 zx_duration_t rust_timer_slack_for_test(const Timer* timer);
 zx_time_t rust_timer_scheduled_time_for_test(const Timer* timer, zx_clock_t expected_clock_id);
-void rust_timer_queue_init(TimerQueue* timer_queue);
-void rust_timer_queue_destroy(TimerQueue* timer_queue);
-void rust_timer_queue_transition_off_cpu(TimerQueue* timer_queue, TimerQueue* source);
 }  // extern "C"
 
 #ifdef UNITTESTS_ENABLED
@@ -165,46 +161,6 @@ class Timer {
   }
 
   [[maybe_unused]] Storage storage_;
-};
-
-// Preemption Timers
-//
-// Each CPU has a dedicated preemption timer that's managed using specialized
-// functions (prefixed with timer_preempt_).
-//
-// Preemption timers are different from general timers. Preemption timers:
-//
-// - are reset frequently by the scheduler so performance is important
-// - should not be migrated off their CPU when the CPU is shutdown
-//
-// Note: A preemption timer may fire even after it has been canceled.
-class TimerQueue {
- public:
-  // An empty timer list points back at itself, so the Rust TimerQueue is initialized at runtime.
-  TimerQueue() { rust_timer_queue_init(this); }
-  ~TimerQueue() {
-    static_assert(sizeof(TimerQueue) == kStorageSize);
-    static_assert(alignof(TimerQueue) == kStorageAlign);
-    rust_timer_queue_destroy(this);
-  }
-
-  // TimerQueues are not moved or copied.
-  TimerQueue(const TimerQueue&) = delete;
-  TimerQueue(TimerQueue&&) = delete;
-  TimerQueue& operator=(const TimerQueue&) = delete;
-  TimerQueue& operator=(TimerQueue&&) = delete;
-
-  // Internal routines used when bringing cpus online/offline
-
-  // Moves |source|'s timers (except its preemption timer) to this TimerQueue.
-  void TransitionOffCpu(TimerQueue& source) { rust_timer_queue_transition_off_cpu(this, &source); }
-
- private:
-  // The Rust TimerQueue (kernel/timer.rs) lives in this storage; only Rust interprets it.
-  static constexpr size_t kStorageSize = 32;
-  static constexpr size_t kStorageAlign = 8;
-
-  [[maybe_unused]] OpaqueStorage<kStorageSize, kStorageAlign> storage_{};
 };
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_TIMER_H_

@@ -26,7 +26,7 @@ use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, S
 use ksync::{KMutex, LockToken, PhantomMutex};
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_instant_mono_t, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
 
 const DPC_THREAD_PRIORITY: i32 = HIGH_PRIORITY;
 
@@ -572,22 +572,7 @@ fn dpc_init(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(dpc, dpc_init, init::LK_INIT_LEVEL_THREADING);
 
-// FFI entry points for C++ callers in `<kernel/dpc.h>`.
-
-/// Shuts down `runner`, waiting up to `deadline` for its worker threads to join.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dpc_runner_shutdown(
-    runner: &DpcRunner,
-    deadline: zx_instant_mono_t,
-) -> zx_status_t {
-    Status::result_into_raw(runner.shutdown(InstantMono(deadline)))
-}
-
-/// Moves queued `Dpc`s from `source` to `runner`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dpc_runner_transition_off_cpu(runner: &DpcRunner, source: &DpcRunner) {
-    runner.transition_off_cpu(source);
-}
+// FFI entry point for C++ callers in `<kernel/dpc.h>`.
 
 /// Enqueues `dpc` onto the current CPU's `DpcRunner` in queue `queue_type`.
 ///

@@ -82,7 +82,6 @@ source_set("object") {
     "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/object-constants",
     "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/stall:headers",
     "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/zx",
   ]

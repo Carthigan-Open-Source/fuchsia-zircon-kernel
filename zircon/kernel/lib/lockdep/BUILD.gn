@@ -35,7 +35,6 @@ kernel_rust_mod("lockdep-rs") {
     "//src/lib/lockdep/rust:lockdep",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
-    "//zircon/kernel/kernel:percpu-bindings",
     "//zircon/kernel/lib/backtrace:backtrace-rs",
     "//zircon/kernel/lib/console:console_rs",
     "//zircon/kernel/lib/debug",

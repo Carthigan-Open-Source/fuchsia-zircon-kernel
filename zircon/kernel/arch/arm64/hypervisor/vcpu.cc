@@ -19,7 +19,6 @@
 #include <hypervisor/cpu.h>
 #include <hypervisor/ktrace.h>
 #include <kernel/event.h>
-#include <kernel/percpu.h>
 #include <kernel/stats.h>
 #include <ktl/utility.h>
 #include <platform/timer.h>

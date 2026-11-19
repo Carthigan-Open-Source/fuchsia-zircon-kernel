@@ -7,25 +7,25 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_PERCPU_H_
 
 #include <align.h>
-#include <lib/stall.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
 
+#include <arch/mp_unplug_event.h>
 #include <arch/ops.h>
+#include <kernel/cpu.h>
 #include <kernel/cpu_search_set.h>
-#include <kernel/dpc.h>
-#include <kernel/idle_power_thread.h>
+#include <kernel/ffi.h>
 #include <kernel/scheduler.h>
+#include <kernel/spinlock.h>
 #include <kernel/stats.h>
 #include <kernel/thread.h>
-#include <kernel/timer.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/forward.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
-#include <lockdep/thread_lock_state.h>
 #include <vm/page_state.h>
 
 // Fwd decl.  Concrete definition is in lib/kconcurrent/chainlock_transaction.h
@@ -72,7 +72,37 @@ extern percpu** rust_percpu_processor_index;
 }
 
 struct percpu {
+ private:
+  static constexpr size_t kTimerQueueSize = 32;
+  static constexpr size_t kTimerQueueAlign = 8;
+
+  static constexpr size_t kIdlePowerThreadAlign = alignof(Thread);
+  static_assert(kIdlePowerThreadAlign >= alignof(uint16_t));
+  static_assert(kIdlePowerThreadAlign >= alignof(AutounsignalMpUnplugEvent));
+  static_assert(kIdlePowerThreadAlign >= alignof(cpu_num_t));
+  static constexpr size_t kIdlePowerThreadCompleteEnd =
+      ROUNDUP(sizeof(uint16_t), alignof(AutounsignalMpUnplugEvent)) +
+      sizeof(AutounsignalMpUnplugEvent);
+  static constexpr size_t kIdlePowerThreadThreadEnd =
+      ROUNDUP(kIdlePowerThreadCompleteEnd, alignof(Thread)) + sizeof(Thread);
+  static constexpr size_t kIdlePowerThreadThisCpuEnd =
+      ROUNDUP(kIdlePowerThreadThreadEnd, alignof(cpu_num_t)) + sizeof(cpu_num_t);
+  static constexpr size_t kIdlePowerThreadSize =
+      ROUNDUP(kIdlePowerThreadThisCpuEnd, kIdlePowerThreadAlign);
+
+  static constexpr size_t kDpcRunnerSize = 200;
+  static constexpr size_t kDpcRunnerAlign = 8;
+
+  static constexpr size_t kTimerSize = 72;
+  static constexpr size_t kTimerAlign = 8;
+
+  static_assert(alignof(Lock<SpinLock>) <= 8);
+  static constexpr size_t kStallAccumulatorSize = ROUNDUP(sizeof(Lock<SpinLock>), size_t{8}) + 48;
+  static constexpr size_t kStallAccumulatorAlign = 8;
+
+ public:
   percpu() = delete;
+  ~percpu() = delete;
 
   // percpus cannot be moved or copied.
   percpu(const percpu&) = delete;
@@ -80,8 +110,8 @@ struct percpu {
   percpu& operator=(const percpu&) = delete;
   percpu& operator=(percpu&&) = delete;
 
-  // Each CPU maintains a per-cpu queue of timers.
-  TimerQueue timer_queue;
+  // Each CPU maintains a per-cpu queue of timers (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kTimerQueueSize, kTimerQueueAlign> timer_queue;
 
   // per cpu search set
   CpuSearchSet search_set;
@@ -90,8 +120,8 @@ struct percpu {
   Scheduler scheduler;
 
 #if WITH_LOCK_DEP
-  // state for runtime lock validation when in irq context
-  lockdep::ThreadLockState lock_state;
+  // state for runtime lock validation when in irq context (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<2 * sizeof(uintptr_t), alignof(uintptr_t)> lock_state;
 #endif
 
   // The state of the currently active chain-lock transaction if any, nullptr
@@ -113,14 +143,14 @@ struct percpu {
   // thread/cpu level statistics
   cpu_stats stats = {};
 
-  // per cpu idle/power thread
-  IdlePowerThread idle_power_thread;
+  // per cpu idle/power thread (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kIdlePowerThreadSize, kIdlePowerThreadAlign> idle_power_thread;
 
   // kernel counters arena
   int64_t* counters = nullptr;
 
-  // Each cpu maintains a DpcRunner.
-  DpcRunner dpc_runner;
+  // Each cpu maintains a DpcRunner (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kDpcRunnerSize, kDpcRunnerAlign> dpc_runner;
 
   // Page state counts are percpu because they change frequently and we don't want to pay for
   // either heavy synchronization, or transferring the counters between CPUs a lot. Using percpu
@@ -140,27 +170,20 @@ struct percpu {
   // a consistent snapshot of these counters, it should be good enough for diagnostic uses.
   vm_page_counts_t vm_page_counts{};
 
-  // lockup_detector state.
-  //
-  // Every active CPU wakes up periodically (even during periods of suspend-to-idle) to record a
-  // heartbeat, as well as to check to see if any of its peers are showing signs of problems.  The
-  // lockup detector timer is the timer used for this.
-  //
-  // This field is not a member of LockupDetectorState because Timer depends on
-  // SpinLock, which depends on lockup_detector.  By pulling it out of
-  // LockupDetectorState we can inline performance critical lockup_detector
-  // functions.  See also LOCKUP_DETECTOR_PER_CPU_STATE.
-  Timer lockup_detector_timer{ZX_CLOCK_BOOT};
+  // lockup_detector timer (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kTimerSize, kTimerAlign> lockup_detector_timer;
 
-  // When thread sampling is enabled, we use this timer to periodically mark that the active
-  // thread should be sampled when safe to do so.
-  Timer sampling_timer{ZX_CLOCK_MONOTONIC};
+  // Thread sampling timer (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kTimerSize, kTimerAlign> sampling_timer;
 
-  // The accumulated memory stall timers for this CPU.
-  StallAccumulator memory_stall_accumulator;
+  // The accumulated memory stall timers for this CPU (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kStallAccumulatorSize, kStallAccumulatorAlign>
+      memory_stall_accumulator;
 
-  // See |PlatformResumeState| type declaration.
-  PlatformCpuResumeState resume_state;
+#ifdef __aarch64__
+  // Per-CPU suspend/resume state (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<sizeof(uint64_t), alignof(uint64_t)> resume_state;
+#endif
 
   // Per-CPU line and flush staging buffers for kernel stdout.
   PerCpuStdoutState stdout_state;

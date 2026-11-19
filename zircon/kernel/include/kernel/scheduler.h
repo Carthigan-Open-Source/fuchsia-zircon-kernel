@@ -101,7 +101,6 @@ uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
 int32_t cpp_thread_get_disposition(const Thread* thread);
 SchedulerState* cpp_thread_get_scheduler_state(Thread* t);
-void cpp_stall_accumulator_apply_context_switch(Thread* current_thread, Thread* next_thread);
 
 bool cpp_scheduler_power_level_control_is_enabled(const Scheduler* sched);
 bool cpp_scheduler_power_state_scheduler_control_enabled(const Scheduler* sched);

@@ -45,23 +45,17 @@ pub type guest_stats = GuestStats;
 pub type cpu_stats = CpuStats;
 
 /// Holds platform-specific, per-cpu state used to suspend/resume a CPU.
+#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 pub struct PlatformCpuResumeState {
     /// CNTKCTL_EL1 saved by `platform_suspend_timer_curr_cpu` and restored on resume.
-    #[cfg(target_arch = "aarch64")]
     pub cntkctl_el1: AtomicU64,
-    #[cfg(not(target_arch = "aarch64"))]
-    pub _opaque: bindings::PlatformCpuResumeState,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl PlatformCpuResumeState {
     fn new() -> Self {
-        Self {
-            #[cfg(target_arch = "aarch64")]
-            cntkctl_el1: AtomicU64::new(0),
-            #[cfg(not(target_arch = "aarch64"))]
-            _opaque: bindings::PlatformCpuResumeState::default(),
-        }
+        Self { cntkctl_el1: AtomicU64::new(0) }
     }
 }
 
@@ -222,6 +216,7 @@ pub struct PerCpu {
     /// The accumulated memory stall timers for this CPU.
     #[pin]
     pub memory_stall_accumulator: StallAccumulator,
+    #[cfg(target_arch = "aarch64")]
     /// See [`PlatformCpuResumeState`] type declaration.
     pub resume_state: PlatformCpuResumeState,
     /// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
@@ -288,23 +283,33 @@ zr::static_assert!(
     align_of::<lazy_init::LazyInit<PerCpu, lazy_init::BasicCheck>>() == MAX_CACHE_LINE
 );
 
+const fn field_size<T>(_: fn(&bindings::percpu) -> &T) -> usize {
+    size_of::<T>()
+}
+
+const fn field_align<T>(_: fn(&bindings::percpu) -> &T) -> usize {
+    align_of::<T>()
+}
+
+macro_rules! assert_percpu_field {
+    ($field:ident, $ty:ty) => {
+        zr::static_assert!(offset_of!(PerCpu, $field) == offset_of!(bindings::percpu, $field));
+        zr::static_assert!(field_size(|p| &p.$field) == size_of::<$ty>());
+        zr::static_assert!(field_align(|p| &p.$field) == align_of::<$ty>());
+    };
+}
+
 // Compile-time layout assertions against C++ `struct percpu` via bindgen.
 zr::static_assert!(size_of::<PerCpu>() == size_of::<bindings::percpu>());
 zr::static_assert!(align_of::<PerCpu>() == align_of::<bindings::percpu>());
 
-zr::static_assert!(offset_of!(PerCpu, timer_queue) == offset_of!(bindings::percpu, timer_queue));
-zr::static_assert!(offset_of!(PerCpu, search_set) == offset_of!(bindings::percpu, search_set));
-zr::static_assert!(offset_of!(PerCpu, scheduler) == offset_of!(bindings::percpu, scheduler));
+assert_percpu_field!(timer_queue, TimerQueue);
+assert_percpu_field!(search_set, CpuSearchSet);
+assert_percpu_field!(scheduler, Scheduler);
 #[cfg(with_lock_dep)]
-zr::static_assert!(offset_of!(PerCpu, lock_state) == offset_of!(bindings::percpu, lock_state));
-zr::static_assert!(
-    offset_of!(PerCpu, active_cl_transaction)
-        == offset_of!(bindings::percpu, active_cl_transaction)
-);
-zr::static_assert!(
-    offset_of!(PerCpu, chain_lock_conflict_id)
-        == offset_of!(bindings::percpu, chain_lock_conflict_id)
-);
+assert_percpu_field!(lock_state, ThreadLockState);
+assert_percpu_field!(active_cl_transaction, AtomicPtr<ChainLockTransaction>);
+assert_percpu_field!(chain_lock_conflict_id, AtomicU64);
 // Other CPUs take `scheduler.queue_lock_` to wake threads onto this CPU and to steal work from it,
 // while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
 // transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
@@ -315,65 +320,19 @@ const QUEUE_LOCK_LINE: usize =
 zr::static_assert!(offset_of!(PerCpu, active_cl_transaction) % MAX_CACHE_LINE == 0);
 zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE);
 zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE);
-zr::static_assert!(offset_of!(PerCpu, gstats) == offset_of!(bindings::percpu, gstats));
-zr::static_assert!(offset_of!(PerCpu, stats) == offset_of!(bindings::percpu, stats));
-zr::static_assert!(
-    offset_of!(PerCpu, idle_power_thread) == offset_of!(bindings::percpu, idle_power_thread)
-);
-zr::static_assert!(offset_of!(PerCpu, counters) == offset_of!(bindings::percpu, counters));
-zr::static_assert!(offset_of!(PerCpu, dpc_runner) == offset_of!(bindings::percpu, dpc_runner));
-zr::static_assert!(
-    offset_of!(PerCpu, vm_page_counts) == offset_of!(bindings::percpu, vm_page_counts)
-);
-zr::static_assert!(
-    offset_of!(PerCpu, lockup_detector_timer)
-        == offset_of!(bindings::percpu, lockup_detector_timer)
-);
-zr::static_assert!(
-    offset_of!(PerCpu, sampling_timer) == offset_of!(bindings::percpu, sampling_timer)
-);
-zr::static_assert!(
-    offset_of!(PerCpu, memory_stall_accumulator)
-        == offset_of!(bindings::percpu, memory_stall_accumulator)
-);
-zr::static_assert!(offset_of!(PerCpu, resume_state) == offset_of!(bindings::percpu, resume_state));
-zr::static_assert!(offset_of!(PerCpu, stdout_state) == offset_of!(bindings::percpu, stdout_state));
+assert_percpu_field!(gstats, GuestStats);
+assert_percpu_field!(stats, UnsafeCell<CpuStats>);
+assert_percpu_field!(idle_power_thread, IdlePowerThread);
+assert_percpu_field!(counters, *mut i64);
+assert_percpu_field!(dpc_runner, DpcRunner);
+assert_percpu_field!(vm_page_counts, VmPageCounts);
+assert_percpu_field!(lockup_detector_timer, Timer);
+assert_percpu_field!(sampling_timer, Timer);
+assert_percpu_field!(memory_stall_accumulator, StallAccumulator);
+#[cfg(target_arch = "aarch64")]
+assert_percpu_field!(resume_state, PlatformCpuResumeState);
+assert_percpu_field!(stdout_state, PerCpuStdoutState);
 
-// Compile-time layout assertions for member types.
-zr::static_assert!(size_of::<TimerQueue>() == size_of::<bindings::TimerQueue>());
-zr::static_assert!(align_of::<TimerQueue>() == align_of::<bindings::TimerQueue>());
-
-zr::static_assert!(size_of::<Timer>() == size_of::<bindings::Timer>());
-zr::static_assert!(align_of::<Timer>() == align_of::<bindings::Timer>());
-
-zr::static_assert!(size_of::<Scheduler>() == size_of::<bindings::Scheduler>());
-zr::static_assert!(align_of::<Scheduler>() == align_of::<bindings::Scheduler>());
-
-#[cfg(with_lock_dep)]
-zr::static_assert!(size_of::<ThreadLockState>() == size_of::<bindings::lockdep_ThreadLockState>());
-#[cfg(with_lock_dep)]
-zr::static_assert!(
-    align_of::<ThreadLockState>() == align_of::<bindings::lockdep_ThreadLockState>()
-);
-
-zr::static_assert!(size_of::<IdlePowerThread>() == size_of::<bindings::IdlePowerThread>());
-zr::static_assert!(align_of::<IdlePowerThread>() == align_of::<bindings::IdlePowerThread>());
-
-zr::static_assert!(size_of::<DpcRunner>() == size_of::<bindings::DpcRunner>());
-zr::static_assert!(align_of::<DpcRunner>() == align_of::<bindings::DpcRunner>());
-
-zr::static_assert!(size_of::<StallAccumulator>() == size_of::<bindings::StallAccumulator>());
-zr::static_assert!(align_of::<StallAccumulator>() == align_of::<bindings::StallAccumulator>());
-
-zr::static_assert!(
-    size_of::<PlatformCpuResumeState>() == size_of::<bindings::PlatformCpuResumeState>()
-);
-zr::static_assert!(
-    align_of::<PlatformCpuResumeState>() == align_of::<bindings::PlatformCpuResumeState>()
-);
-
-zr::static_assert!(size_of::<PerCpuStdoutState>() == size_of::<bindings::PerCpuStdoutState>());
-zr::static_assert!(align_of::<PerCpuStdoutState>() == align_of::<bindings::PerCpuStdoutState>());
 zr::static_assert!(
     PerCpuStdoutState::NUM_FLUSH_BUFFERS == bindings::PerCpuStdoutStateLayout_kNumFlushBuffers
 );
@@ -429,6 +388,7 @@ impl PerCpu {
             lockup_detector_timer <- Timer::init(ZX_CLOCK_BOOT),
             sampling_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             memory_stall_accumulator <- StallAccumulator::init(),
+            #[cfg(target_arch = "aarch64")]
             resume_state: PlatformCpuResumeState::new(),
             stdout_state: PerCpuStdoutState::new(),
         });

@@ -12,9 +12,6 @@
 #include <zircon/types.h>
 
 #include <fbl/intrusive_double_list.h>
-#include <kernel/cpu.h>
-#include <kernel/event.h>
-#include <kernel/thread.h>
 
 // Deferred Procedure Calls - queue callback to invoke on the current cpu in thread context.
 // Dpcs are executed with interrupts enabled, and do not ever migrate cpus while executing.
@@ -39,12 +36,8 @@ class Dpc : public fbl::DoublyLinkedListable<Dpc*, fbl::NodeOptions::AllowCopyMo
   void* const arg_;
 };
 
-class DpcRunner;
-
 extern "C" {
 
-zx_status_t rust_dpc_runner_shutdown(const DpcRunner* runner, zx_instant_mono_t deadline);
-void rust_dpc_runner_transition_off_cpu(const DpcRunner* runner, const DpcRunner* source);
 zx_status_t rust_dpc_runner_enqueue(const Dpc* dpc, uint32_t queue_type);
 
 }  // extern "C"
@@ -62,41 +55,6 @@ class DpcRunner {
   DpcRunner& operator=(const DpcRunner&) = delete;
   DpcRunner(DpcRunner&&) = delete;
   DpcRunner& operator=(DpcRunner&&) = delete;
-
-  // Begins the DpcRunner shutdown process.
-  //
-  // Shutting down a DpcRunner is a two-phase process.  This is the first phase.  See
-  // |TransitionOffCpu| for the second phase.
-  //
-  // This method:
-  // - tells the owning cpu's DpcRunner's thread to stop servicing its queue then
-  // - waits, up to |deadline|, for it to finish any in-progress DPC and join
-  //
-  // Because this method blocks until the thread has terminated, it is critical that the caller
-  // not hold any locks that might be needed by any previously queued DPCs.  Otheriwse, deadlock may
-  // occur.
-  //
-  // Upon successful completion, this DpcRunner may contain unexecuted DPCs and new ones may be
-  // added by |Enqueue|.  However, they will not execute (on any cpu) until |TransitionOffCpu| is
-  // called.
-  //
-  // Once |Shutdown| has completed successfully, finish the shutdown process by calling
-  // |TransitionOffCpu| on some cpu other than the owning cpu.
-  //
-  // If |Shutdown| fails, this DpcRunner is left in an undefined state and
-  // |TransitionOffCpu| must not be called.
-  zx_status_t Shutdown(zx_instant_mono_t deadline) {
-    return rust_dpc_runner_shutdown(this, deadline);
-  }
-
-  // Moves queued Dpcs from |source| to this DpcRunner.
-  //
-  // This is the second phase of Dpc shutdown.  See |Shutdown|.
-  //
-  // This must only be called after |Shutdown| has completed successfully.
-  //
-  // This must only be called on the current cpu.
-  void TransitionOffCpu(DpcRunner& source) { rust_dpc_runner_transition_off_cpu(this, &source); }
 
   // Dpc are placed into different queues depending on their ServiceLevel.  One queue for those that
   // need to execute with |LowLatency| (e.g. signaling a TimerDispatcher from interrupt context).
@@ -128,25 +86,10 @@ class DpcRunner {
       TA_EXCL(chainlock_transaction_token) {
     return rust_dpc_runner_enqueue(&dpc, static_cast<uint32_t>(type));
   }
-
- private:
-  struct QueueLayout {
-    bool stop;
-    void* list;
-    Thread* thread;
-    alignas(Event) uint8_t event[sizeof(Event)];
-  };
-
-  [[maybe_unused]] cpu_num_t cpu_;
-  [[maybe_unused]] bool initialized_;
-  [[maybe_unused]] QueueLayout queue_general_;
-  [[maybe_unused]] QueueLayout queue_low_latency_;
 };
 
 static_assert(sizeof(Dpc) == 32);
 static_assert(alignof(Dpc) == 8);
-static_assert(sizeof(DpcRunner) == 200);
-static_assert(alignof(DpcRunner) == 8);
 static_assert(static_cast<uint32_t>(DpcRunner::QueueType::General) == 0);
 static_assert(static_cast<uint32_t>(DpcRunner::QueueType::LowLatency) == 1);
 
