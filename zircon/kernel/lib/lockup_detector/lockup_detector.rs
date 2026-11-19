@@ -255,8 +255,7 @@ impl HeartbeatLockupChecker {
             // wrong.
             kernel_oops!("");
             // SAFETY: `output_target` is one of the two `'static` `FILE`s, the format string's
-            // conversions match the arguments, `observed_name` is null or a `'static` C string,
-            // and the timer callback runs with interrupts disabled.
+            // conversions match the arguments, and `observed_name` is null or a `'static` C string.
             unsafe {
                 fprintf(
                     output_target,
@@ -274,8 +273,33 @@ impl HeartbeatLockupChecker {
                     },
                     arch_curr_cpu_num(),
                 );
-                dump_common_diagnostics(cpu, output_target, severity);
             }
+            // SAFETY: `dump_common_diagnostics`'s requirements, in its order:
+            // - Interrupts are disabled: `timer_tick` runs timer callbacks with them disabled.
+            // - `cpu < PerCpu::processor_count()`: `do_heartbeat_and_check_peer_cpus`, the only
+            //   caller of this check, passes only CPUs below that count.
+            // - `output_target` is one of the two `'static` `FILE`s.
+            // - This CPU holds no `queue_lock_` and has no active `ChainLockTransaction`. Both keep
+            //   interrupts disabled until they end (`SpinLock::acquire`, `KernelTransactionHooks`),
+            //   so the interrupted code had neither, and `TimerQueue::tick_internal` drops
+            //   `TimerLock` before it calls back.
+            // For a fatal report:
+            // - `cpu` is not this CPU: the caller skips `current_cpu`, and with interrupts disabled
+            //   this callback cannot migrate.
+            // - Terminal panic path: `FATAL_CONDITION_REPORTER_ROLE.acquire()` succeeded,
+            //   `platform_panic_start_with_option` ran, and `platform_halt` follows.
+            // - On `aarch64`, `cpu` is powered up: `do_heartbeat_and_check_peer_cpus` checks only
+            //   online, active peers, this check returned early unless `cpu`'s heartbeats were
+            //   active, and the kernel's power-down paths (unplug, `platform_suspend_cpu`,
+            //   `platform_suspend_system`) stop a CPU's heartbeats before powering it down. The
+            //   console's `power cpu-off` does not, and nothing in its contract covers a report
+            //   that follows: not shown. The read's EDPRSR check refuses such a CPU only while its
+            //   debug power domain stays on. A CPU past the fatal threshold is taken to be wedged,
+            //   not partway into one of the other paths.
+            // - On `x86_64`, `(cpu as usize) < SMP_MAX_CPUS`, because
+            //   `PerCpu::initialize_secondaries_begin` asserts that its count is at most that.
+            //   Kernel code runs at CPL 0.
+            unsafe { dump_common_diagnostics(cpu, output_target, severity) };
         };
 
         // If we have a fatal threshold configured, and we have exceeded that
@@ -463,8 +487,8 @@ impl CriticalSectionLockupChecker {
                 // why this curious empty-string OOPS is here.
                 kernel_oops!("");
                 // SAFETY: `output_target` is one of the two `'static` `FILE`s, the format string's
-                // conversions match the arguments, `observed_name` is null or a `'static` C
-                // string, and the timer callback runs with interrupts disabled.
+                // conversions match the arguments, and `observed_name` is null or a `'static` C
+                // string.
                 unsafe {
                     fprintf(
                         output_target,
@@ -484,9 +508,17 @@ impl CriticalSectionLockupChecker {
                         },
                         arch_curr_cpu_num(),
                     );
-
-                    dump_common_diagnostics(cpu, output_target, severity);
                 }
+
+                // SAFETY: As for the `dump_common_diagnostics` call in
+                // `HeartbeatLockupChecker::perform_check`, with this argument for power: on
+                // `aarch64`, `cpu` is powered up for a fatal report because `begin_ticks` is set
+                // only while a timed critical section is open, `lockup_timed_begin`'s `# Safety`
+                // keeps preemption or interrupts disabled on `cpu` until the matching
+                // `lockup_timed_end`, and every path that powers a CPU down runs on another
+                // thread. The operator who holds a section past the fatal threshold vouches that
+                // nothing powers `cpu` down during the report.
+                unsafe { dump_common_diagnostics(cpu, output_target, severity) };
             };
 
             // Check the fatal condition first.

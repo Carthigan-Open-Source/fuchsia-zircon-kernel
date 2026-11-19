@@ -110,7 +110,6 @@ if (toolchain_environment == "kernel.phys" ||
       "arm64_ffi.cc",
       "asm.S",
       "cache-ops.S",
-      "dap.cc",
       "exceptions.S",
       "fpu_asm.S",
       "secondary.S",
@@ -119,31 +118,22 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       "user-copy",
-      "//sdk/lib/fit",
-      "//zircon/kernel/dev/coresight",
       "//zircon/kernel/dev/iommu",
       "//zircon/kernel/dev/iommu/arm_smmu",
       "//zircon/kernel/dev/psci",
       "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/console",
       "//zircon/kernel/lib/counters",
       "//zircon/kernel/lib/heap",
-      "//zircon/kernel/lib/init",
       "//zircon/kernel/lib/instrumentation",
       "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/page",
       "//zircon/kernel/lib/syscalls",
       "//zircon/kernel/lib/thread-stack",
       "//zircon/kernel/lib/userabi:headers",
       "//zircon/kernel/object",
       "//zircon/kernel/phys/handoff",
       "//zircon/kernel/platform:headers",
-      "//zircon/kernel/vm",
-      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/pretty",
-      "//zircon/system/ulib/zx",
     ]
     if (toolchain_environment == "kernel") {
       # Provide the functions called by code compiled with :outline-atomics.
@@ -399,12 +389,14 @@ if (toolchain_environment == "kernel.phys" ||
       ":arm64-user-copy-bindings",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",
+      "//src/lib/kalloc",
       "//src/lib/kprint",
       "//src/lib/ksync",
       "//src/lib/lazy_init:lazy_init_rs",
       "//src/lib/lockdep/rust:lockdep",
       "//src/lib/regio",
       "//third_party/rust_crates:pin-init",
+      "//third_party/rust_crates:zerocopy",
       "//zircon/kernel/arch:arch-types-bindings",
       "//zircon/kernel/dev/coresight:coresight-rs",
       "//zircon/kernel/lib/arch:arch-rs",
@@ -421,10 +413,7 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/system/ulib/mmio-ptr:mmio-ptr-rs",
       "//zircon/system/ulib/pretty/rust:pretty",
     ]
-    test_deps = [
-      "//src/lib/kalloc",
-      "//zircon/kernel/lib/unittest:unittest-rs",
-    ]
+    test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
   }
 
   group("kernel-tests") {

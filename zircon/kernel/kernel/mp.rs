@@ -1156,13 +1156,16 @@ fn mp_all_cpu_startup_sync_hook(_rl: init::LkInitLevel) {
             if target_cpu == INVALID_CPU {
                 break;
             }
-            // SAFETY: `platform_panic_start_with_option` has disabled interrupts and entered a
-            // terminal panic path, `target_cpu` was extracted from `expected_ready_mask` (`<
-            // max_num_cpus()`, `< SMP_MAX_CPUS`) and did not check into `ready_mask` (whereas the
-            // calling CPU did, so `target_cpu != curr_cpu_num()`), a current `Thread` is
-            // initialized at `LK_INIT_LEVEL_SMP_WAIT` with no concurrent DAP query, and
+            // SAFETY: `platform_panic_start_with_option` has disabled interrupts, so this CPU
+            // cannot migrate, and entered a terminal panic path. `target_cpu` was extracted from
+            // `expected_ready_mask` (`< max_num_cpus()`, `< SMP_MAX_CPUS`) and did not check into
+            // `ready_mask` (whereas the calling CPU did, so `target_cpu != curr_cpu_num()`), and
             // `libc::stdio::stdout()` points to a `'static` `FILE` valid for the lifetime of the
-            // kernel.
+            // kernel. On `aarch64`, with interrupts disabled no current `Thread` is needed, and
+            // `target_cpu` is powered up: `dump_registers_and_backtrace` touches it only if
+            // `can_dump_registers_and_backtrace`, which is `arm64_dap_is_enabled`, and that means
+            // every CPU has started. Nothing unplugs or suspends a CPU until the kernel shell and
+            // user space start, after this level.
             if let Err(status) =
                 unsafe { dump_registers_and_backtrace(target_cpu, libc::stdio::stdout()) }
             {

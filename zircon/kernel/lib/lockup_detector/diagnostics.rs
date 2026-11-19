@@ -6,6 +6,9 @@
 
 //! Diagnostics dumped when the lockup detector notices a CPU in trouble.
 
+#[cfg(target_arch = "aarch64")]
+use core::mem::MaybeUninit;
+
 #[cfg(target_arch = "x86_64")]
 use boot_options::BootOptions;
 use libc::stdio::{FILE, fprintf};
@@ -52,6 +55,8 @@ pub(super) enum FailureSeverity {
 ///
 /// If this function returns false, [`dump_registers_and_backtrace`] should not be called.  Of
 /// course, even if this function returns true, [`dump_registers_and_backtrace`] may still fail.
+///
+/// This is [`arm64_dap_is_enabled`].
 #[cfg(target_arch = "aarch64")]
 pub fn can_dump_registers_and_backtrace() -> bool {
     arm64_dap_is_enabled()
@@ -84,20 +89,27 @@ pub fn can_dump_registers_and_backtrace() -> bool {
 ///   `Status::NOT_SUPPORTED` - there is no debug facility present to support this.
 ///   `Status::TIMED_OUT` - timed out trying to get CPU context.
 ///
+/// Unless [`can_dump_registers_and_backtrace`] is true, this returns `Status::NOT_SUPPORTED`
+/// without touching `cpu`.
+///
 /// # Safety
 ///
-/// - `cpu` must be a valid CPU number less than `max_num_cpus()`.
-/// - `cpu` must not be the calling CPU, and the caller must not be able to migrate to `cpu` for
-///   the duration of the call.
-/// - A current `Thread` must be initialized on the calling CPU, and either interrupts/preemption
-///   must already be disabled or the caller must be in a thread context where
-///   `AutoPreemptDisabler` re-enabling preemption on return is valid.
-/// - No concurrent caller may invoke `dump_registers_and_backtrace` or
-///   `arm64_dap_read_processor_state` for the same `cpu`.
+/// - `cpu` must stay powered up for the duration of the call, not offline or in a power-down
+///   state.
+/// - Unless interrupts are disabled on the calling CPU, its current `Thread` must be initialized.
 /// - This must only be called during a terminal kernel panic path where permanently halting `cpu`
 ///   into hardware debug state and clobbering its `x0` register cannot violate safety invariants
 ///   on `cpu`.
 /// - `output_target` must point to a valid `FILE` for the duration of the call.
+///
+/// The read needs only the power and `Thread` bullets. The terminal-panic bullet stays because
+/// the backtrace below reads memory through the `x18` the read returns, and its SAFETY relies on
+/// that being read from a halted `cpu` during a terminal panic.
+///
+/// # Correctness
+///
+/// As for [`arm64_dap_read_processor_state`]: `cpu` must be less than `max_num_cpus()` and must
+/// not be the calling CPU, and the caller must not be able to migrate to it.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn dump_registers_and_backtrace(
     cpu: cpu_num_t,
@@ -109,25 +121,21 @@ pub unsafe fn dump_registers_and_backtrace(
 
     // TODO(https://fxbug.dev/42175838): Update the DAP to make use of
     // lockup_detector_diagnostic_query_timeout_ms.
-    // SAFETY: Forwarded from the caller's contract on `cpu`, `AutoPreemptDisabler`, exclusivity,
-    // and terminal-panic context.
-    let result = unsafe { arm64_dap_read_processor_state(cpu) };
+    let mut state = MaybeUninit::<Arm64DapProcessorState>::uninit();
+    // SAFETY: The caller keeps `cpu` powered up for the call, and gives this CPU a current
+    // `Thread` unless interrupts are disabled.
+    let result = unsafe { arm64_dap_read_processor_state(cpu, &mut state) };
 
-    let state = match result {
-        Ok(state) => state,
-        Err(err) => {
-            // SAFETY: The caller guarantees `output_target` is a valid `FILE`, and the format
-            // string's `%d` matches the `zx_status_t` argument.
-            unsafe {
-                fprintf(
-                    output_target,
-                    c"Failed to read DAP state (res %d)\n".as_ptr(),
-                    err.into_raw(),
-                )
-            };
-            return Err(err);
-        }
-    };
+    if let Err(err) = result {
+        // SAFETY: The caller guarantees `output_target` is a valid `FILE`, and the format string's
+        // `%d` matches the `zx_status_t` argument.
+        unsafe {
+            fprintf(output_target, c"Failed to read DAP state (res %d)\n".as_ptr(), err.into_raw())
+        };
+        return Err(err);
+    }
+    // SAFETY: `arm64_dap_read_processor_state` returned `Ok`, so it filled in all of `state`.
+    let state = unsafe { state.assume_init_ref() };
 
     // SAFETY: The caller guarantees `output_target` is a valid `FILE`.
     unsafe {
@@ -141,7 +149,7 @@ pub unsafe fn dump_registers_and_backtrace(
         // SAFETY: `state` was captured from halted `cpu` during a terminal panic, so if `cpu` was
         // in EL1 with a mapped kernel shadow-call-stack page, that page is valid readable kernel
         // memory disjoint from `bt` on this CPU's stack.
-        let status = unsafe { get_backtrace_from_dap_state(&state, &mut bt) };
+        let status = unsafe { get_backtrace_from_dap_state(state, &mut bt) };
         // SAFETY: The caller guarantees `output_target` is a valid `FILE`, and each format
         // string's conversions match its arguments.
         unsafe {
@@ -226,12 +234,15 @@ pub fn can_dump_registers_and_backtrace() -> bool {
 ///
 /// # Safety
 ///
-/// - `cpu` must be a valid CPU number less than `max_num_cpus()` and
-///   `(cpu as usize) < crate::kernel::mp::SMP_MAX_CPUS`.
+/// - `(cpu as usize) < crate::kernel::mp::SMP_MAX_CPUS`.
 /// - `cpu` must not be the calling CPU, and the caller must not be able to migrate to `cpu` for
 ///   the duration of the call.
 /// - The caller must be running at CPL 0 on a terminal kernel panic path.
 /// - `output_target` must point to a valid `FILE` for the duration of the call.
+///
+/// # Correctness
+///
+/// `cpu` must be a valid CPU number less than `max_num_cpus()`.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn dump_registers_and_backtrace(
     cpu: cpu_num_t,
@@ -332,11 +343,14 @@ pub fn can_dump_registers_and_backtrace() -> bool {
 ///
 /// # Safety
 ///
-/// - `cpu` must be a valid CPU number less than `max_num_cpus()`.
 /// - `cpu` must not be the calling CPU, and the caller must not be able to migrate to `cpu` for
 ///   the duration of the call.
 /// - This must only be called during a terminal kernel panic path.
 /// - `output_target` must point to a valid `FILE` for the duration of the call.
+///
+/// # Correctness
+///
+/// `cpu` must be a valid CPU number less than `max_num_cpus()`.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn dump_registers_and_backtrace(
     _cpu: cpu_num_t,
@@ -354,13 +368,16 @@ compile_error!("Unknown architecture!");
 /// `output_target` must point to a valid `FILE` for the duration of the call, `cpu`'s scheduler
 /// `queue_lock_` must not already be held on the calling CPU, and no `ChainLockTransaction` may
 /// be active on the calling CPU. When `severity == FailureSeverity::Fatal`:
-/// - `cpu` must be `< crate::arch_rs::max_num_cpus()` and distinct from the calling CPU, and the
-///   system must be on a terminal kernel panic path.
-/// - On `aarch64`, a current `Thread` must be initialized on the calling CPU in a valid
-///   `AutoPreemptDisabler` context, and no concurrent caller may invoke
-///   `dump_registers_and_backtrace` or `arm64_dap_read_processor_state` for `cpu`.
+/// - `cpu` must be distinct from the calling CPU, and the system must be on a terminal kernel
+///   panic path.
+/// - On `aarch64`, `cpu` must stay powered up for the duration of the call.
 /// - On `x86_64`, `(cpu as usize) < crate::kernel::mp::SMP_MAX_CPUS` and the caller must be
 ///   running at CPL 0.
+///
+/// # Correctness
+///
+/// For a fatal report, as for [`dump_registers_and_backtrace`]: `cpu` must be less than
+/// `crate::arch_rs::max_num_cpus()`.
 pub(super) unsafe fn dump_common_diagnostics(
     cpu: cpu_num_t,
     output_target: *mut FILE,
@@ -395,11 +412,11 @@ pub(super) unsafe fn dump_common_diagnostics(
     if severity == FailureSeverity::Fatal {
         // SAFETY: The caller guarantees `output_target` is a valid `FILE`.
         unsafe { fprintf(output_target, c"\n".as_ptr()) };
-        // SAFETY: Interrupts are disabled (`arch_ints_disabled()`), `output_target` is a valid
-        // `FILE`, and for `FailureSeverity::Fatal` the caller guarantees the architecture's
-        // preconditions (`cpu < max_num_cpus()`, `cpu != curr_cpu_num()`, terminal panic path,
-        // initialized current `Thread` and no concurrent DAP query on `aarch64`, and
-        // `(cpu as usize) < SMP_MAX_CPUS` at CPL 0 on `x86_64`).
+        // SAFETY: Interrupts are disabled, so this CPU cannot migrate and, on `aarch64`, needs no
+        // current `Thread`, and `output_target` is a valid `FILE`. For `FailureSeverity::Fatal`
+        // the caller guarantees the architecture's preconditions (`cpu != curr_cpu_num()`,
+        // terminal panic path, `cpu` powered up on `aarch64`, and `(cpu as usize) < SMP_MAX_CPUS`
+        // at CPL 0 on `x86_64`).
         let status = unsafe { dump_registers_and_backtrace(cpu, output_target) };
         if let Err(err) = status {
             // SAFETY: The caller guarantees `output_target` is a valid `FILE`, and the format

@@ -332,9 +332,6 @@ pub mod test_mod;
 pub mod kernel_tests;
 
 // Force linking of extern crates that provide C entry points:
-// Only arch/arm64 depends on coresight today.
-#[cfg(target_arch = "aarch64")]
-use coresight as _;
 use flow_id as _;
 use init as _;
 use relaxed_atomic as _;
