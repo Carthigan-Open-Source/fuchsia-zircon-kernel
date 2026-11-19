@@ -5,8 +5,10 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
+use crate::iommu::{Pmt, RequireContiguousMapping};
+pub use crate::iommu::{QueryAddressResult, dev_vaddr_t};
 use crate::ksync_kernel::TrackedCriticalMutex;
-use core::mem::MaybeUninit;
+use crate::vm::pinned_vm_object::PinnedVmObject;
 use debug::ltrace_entry;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
@@ -17,9 +19,6 @@ use zx_types::{ZX_DEFAULT_PMT_RIGHTS, ZX_OBJ_TYPE_PMT, zx_rights_t};
 use super::KernelHandle;
 use super::bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
 use super::pinned_memory_token_dispatcher_ffi::cpp_pinned_memory_token_dispatcher_create;
-use super::pmt::Pmt;
-pub use super::pmt::{QueryAddressResult, dev_vaddr_t};
-use crate::vm::pinned_vm_object::PinnedVmObject;
 
 use object_constants_rs as object_constants;
 
@@ -59,9 +58,9 @@ pub struct PinnedMemoryTokenDispatcherState {
     /// Reference to the containing BTI dispatcher.
     bti: RefPtr<BusTransactionInitiatorDispatcher>,
 
-    /// Reference to the underlying IOMMU PMT object.
+    /// Underlying `Pmt`.
     #[guarded_by(lock)]
-    pmt: Option<RefPtr<Pmt>>,
+    pmt: Option<Pmt>,
 
     /// Mutex guarding state operations.
     #[mutex]
@@ -72,20 +71,20 @@ impl PinnedMemoryTokenDispatcherState {
     /// Initializes the `PinnedMemoryTokenDispatcherState`.
     pub fn init(
         _dispatcher: *const PinnedMemoryTokenDispatcher,
-        bti: RefPtr<BusTransactionInitiatorDispatcher>,
+        bti: &RefPtr<BusTransactionInitiatorDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PINNED_MEMORY_TOKEN_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
             kernel_cleanup_needed: true.into(),
-            bti,
+            bti: bti.clone(),
             pmt: None.into(),
             lock <- KMutex::init(),
         })
     }
 
-    /// Stores the PMT reference into state.
-    pub fn set_pmt(&self, pmt: RefPtr<Pmt>) {
+    /// Stores the `Pmt` into state.
+    fn set_pmt(&self, pmt: Pmt) {
         ksync::lock!(let mut guard = self.lock_lock());
         *guard.as_mut().fields_mut().pmt = Some(pmt);
     }
@@ -110,10 +109,10 @@ impl PinnedMemoryTokenDispatcher {
     /// Creates a new `PinnedMemoryTokenDispatcher` representing pinned pages in `pinned_vmo`.
     ///
     /// Sets the permissions of `pinned_vmo`'s pinned range to `perms` on behalf of `bti`.
-    /// `perms` should be flags suitable for the `Iommu::map()` interface.
+    /// `perms` should be flags suitable for [`crate::iommu::Bti::map`].
     pub fn create(
         bti: RefPtr<BusTransactionInitiatorDispatcher>,
-        mut pinned_vmo: PinnedVmObject,
+        pinned_vmo: PinnedVmObject,
         perms: u32,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         ltrace_entry!();
@@ -121,27 +120,21 @@ impl PinnedMemoryTokenDispatcher {
         debug_assert!(page::is_aligned(pinned_vmo.size() as usize));
         debug_assert!(pinned_vmo.vmo().is_some());
 
-        // Note: Do not move our BTI reference into the PMT dispatcher we are
-        // creating. Instead, give the new PMT dispatcher its own reference. We
-        // still need to hold onto our reference for now so that we can access the
-        // underlying driver BTI instance to perform the map operation.
-        let bti_driver = bti.bti().clone();
-        let bti_raw = RefPtr::into_raw(bti);
-        let mut handle_out = MaybeUninit::<KernelHandle<Self>>::uninit();
-        // SAFETY: `bti_raw` is a valid pointer carrying an acquired refcount, and
-        // `handle_out` points to valid uninitialized memory for `KernelHandle<Self>`.
-        let status = unsafe {
-            cpp_pinned_memory_token_dispatcher_create(bti_raw as *mut _, &raw mut handle_out)
-        };
-        Status::ok(status)?;
-        // SAFETY: `cpp_pinned_memory_token_dispatcher_create` initialized `handle_out`.
-        let handle = unsafe { handle_out.assume_init() };
+        // SAFETY: `cpp_pinned_memory_token_dispatcher_create` initializes `out` on `ZX_OK`.
+        let handle = unsafe {
+            KernelHandle::create(|out| cpp_pinned_memory_token_dispatcher_create(&bti, out))
+        }?;
 
         // TODO(b/502262026): It feels like whether or not we require a contiguous
         // mapping should come as a flag from user mode, not as an expectation based
         // on whether or not the underlying VMO is actually physically contiguous.
-        let contiguous_vmo = pinned_vmo.vmo().expect("pinned_vmo must have a vmo").is_contiguous();
-        let pmt = bti_driver.map(&mut pinned_vmo, perms, contiguous_vmo)?;
+        let contiguous_vmo =
+            if pinned_vmo.vmo().expect("pinned_vmo must have a vmo").is_contiguous() {
+                RequireContiguousMapping::Yes
+            } else {
+                RequireContiguousMapping::No
+            };
+        let pmt = handle.dispatcher().state().bti.bti().map(pinned_vmo, perms, contiguous_vmo)?;
 
         handle.dispatcher().state().set_pmt(pmt);
 
@@ -150,6 +143,7 @@ impl PinnedMemoryTokenDispatcher {
 
     /// Unpins and unmaps the memory which was managed by this PMT.
     pub fn unpin(&self) {
+        self.state().canary.assert();
         ksync::lock!(let mut guard = self.state().lock_lock());
         // If kernel code calls `unpin()` directly without having cleared
         // `kernel_cleanup_needed` (for example, kernel tests or any in-kernel
@@ -165,6 +159,7 @@ impl PinnedMemoryTokenDispatcher {
 
     /// Query the pinned and mapped VMO for a region specified by offset/size.
     pub fn query_address(&self, offset: u64, size: usize) -> Result<QueryAddressResult, Status> {
+        self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
         let pmt = guard.fields().pmt.as_ref().expect("PMT must be initialized");
         pmt.query_address(offset, size)
@@ -175,12 +170,14 @@ impl PinnedMemoryTokenDispatcher {
     /// space is now responsible for calling `zx_pmt_unpin` before closing all
     /// handles.
     pub fn clear_kernel_cleanup_needed(&self) {
+        self.state().canary.assert();
         ksync::lock!(let mut guard = self.state().lock_lock());
         *guard.as_mut().fields_mut().kernel_cleanup_needed = false;
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
     pub fn on_zero_handles(&self) {
+        self.state().canary.assert();
         ksync::lock!(let mut guard = self.state().lock_lock());
         // We may not have a driver level PMT if we never fully constructed
         // successfully. In this case, we will be dropping the kernel handle to the

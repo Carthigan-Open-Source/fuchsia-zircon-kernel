@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_DEV_IOMMU_ARM_SMMU_INCLUDE_DEV_ARM_SMMU_SMMU_H_
 #define ZIRCON_KERNEL_DEV_IOMMU_ARM_SMMU_INCLUDE_DEV_ARM_SMMU_SMMU_H_
 
-#include <lib/console.h>
 #include <zircon/compiler.h>
 #include <zircon/syscalls/iommu.h>
 
@@ -110,14 +109,6 @@ class Smmu final : public iommu::Iommu, public fbl::DoublyLinkedListable<fbl::Re
   const auto& get_irq_lock() const TA_RET_CAP(irq_lock_) { return irq_lock_; }
   const char* name() const { return name_; }
 
-  // Console support
-  using BtiOpFunc = void (*)(const Smmu& smmu, SmmuBti& bti, uint32_t ndx);
-  static int ConsoleCmd(int argc, const cmd_args* argv, uint32_t flags);
-  int CmdShow(int argc, const cmd_args* argv, int cmd_ndx) const TA_EXCL(lock_);
-  void CmdDumpRegs() TA_EXCL(lock_);
-  int CmdBtiOp(int argc, const cmd_args* argv, int cmd_ndx, BtiOpFunc op) TA_EXCL(lock_);
-  zx::result<fbl::RefPtr<SmmuBti>> FindCmdTarget(int argc, const cmd_args* argv,
-                                                 uint32_t* out_ndx = nullptr) const TA_REQ(lock_);
   ktl::optional<IrqDef> get_context_irq(uint32_t ndx) const TA_EXCL(irq_lock_) {
     Guard<SpinLock, IrqSave> guard{&irq_lock_};
     return (ndx < context_irqs_.size()) ? ktl::optional<IrqDef>(context_irqs_[ndx].irq_def)
@@ -299,5 +290,9 @@ class Smmu final : public iommu::Iommu, public fbl::DoublyLinkedListable<fbl::Re
 }  // namespace arm_smmu
 
 using ArmSmmu = arm_smmu::Smmu;
+
+extern "C" {
+void rust_arm_smmu_init(const zbi_dcfg_arm_smmu_driver_t* v2_configs, size_t v2_count);
+}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_DEV_IOMMU_ARM_SMMU_INCLUDE_DEV_ARM_SMMU_SMMU_H_

@@ -14,7 +14,9 @@
 
 #include <dev/arm_smmu/smmu_registers.h>
 #include <ktl/array.h>
+#include <ktl/bit.h>
 #include <ktl/limits.h>
+#include <ktl/optional.h>
 
 namespace arm_smmu {
 

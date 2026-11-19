@@ -57,12 +57,16 @@ pub enum RequireContiguousMapping {
     Yes = 1,
 }
 
+/// Device virtual address type (`dev_vaddr_t`), matching `zx_paddr_t` in `zx_bti_pin`.
+#[allow(non_camel_case_types)]
+pub type dev_vaddr_t = u64;
+
 /// Result of querying a device virtual address range from a pinned memory token.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueryAddressResult {
     /// Base device virtual address (IOVA or physical address in bypass mode).
-    pub device_vaddr: u64,
+    pub device_vaddr: dev_vaddr_t,
     /// Contiguous byte length starting at `device_vaddr`.
     pub size: usize,
 }
@@ -70,10 +74,19 @@ pub struct QueryAddressResult {
 zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
 zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
 
+// `Iommu`, `Bti`, and `Pmt` are embedded inside `#[repr(C)]` `*DispatcherState` structs backed by
+// C++ `OpaqueStorage`, so their layout must be explicitly specified rather than left to
+// `repr(Rust)`. On non-`aarch64` targets `Stub` is the sole variant, so `repr(transparent)` keeps
+// each enum pointer-sized (8 bytes) with `NonNull` niche optimization for `Option<Pmt>` rather
+// than paying 8 bytes of tag and padding on every dispatcher. On `aarch64`, `repr(C, u8)` fixes a
+// 16-byte `(u8 tag + pad + RefPtr)` layout matching `kIommuEnumTagSize` in `object-constants.h`.
+
 /// Closed enum over supported kernel IOMMU controller implementations.
 ///
 /// `Iommu` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
 /// indirection and avoiding double heap allocation (`SoloDispatcher` + `RefPtr`).
+#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
 #[derive(Clone)]
 pub enum Iommu {
     /// Pass-through stub IOMMU.
@@ -127,6 +140,8 @@ impl Iommu {
 ///
 /// `Bti` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
 /// indirection and avoiding double heap allocation.
+#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
 #[derive(Clone)]
 pub enum Bti {
     /// Pass-through stub BTI.
@@ -331,6 +346,8 @@ impl Bti {
 ///
 /// `Pmt` holds a `RefPtr` per variant rather than a `dyn` trait object, eliminating vtable
 /// indirection and avoiding double heap allocation.
+#[cfg_attr(target_arch = "aarch64", repr(C, u8))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(transparent))]
 #[derive(Clone)]
 pub enum Pmt {
     /// Pass-through stub PMT.
@@ -404,3 +421,18 @@ impl Pmt {
         self.size() / (page::SIZE as u64)
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+const EXPECTED_IOMMU_ENUM_SIZE: usize = 16;
+#[cfg(not(target_arch = "aarch64"))]
+const EXPECTED_IOMMU_ENUM_SIZE: usize = 8;
+
+zr::static_assert!(core::mem::size_of::<Iommu>() == EXPECTED_IOMMU_ENUM_SIZE);
+zr::static_assert!(core::mem::align_of::<Iommu>() == 8);
+zr::static_assert!(core::mem::size_of::<Bti>() == EXPECTED_IOMMU_ENUM_SIZE);
+zr::static_assert!(core::mem::align_of::<Bti>() == 8);
+zr::static_assert!(core::mem::size_of::<Pmt>() == EXPECTED_IOMMU_ENUM_SIZE);
+zr::static_assert!(core::mem::align_of::<Pmt>() == 8);
+// `PinnedMemoryTokenDispatcherState` embeds `Option<Pmt>`, relying on niche optimization.
+zr::static_assert!(core::mem::size_of::<Option<Pmt>>() == EXPECTED_IOMMU_ENUM_SIZE);
+zr::static_assert!(core::mem::align_of::<Option<Pmt>>() == 8);

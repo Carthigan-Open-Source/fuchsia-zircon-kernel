@@ -131,9 +131,6 @@ class SmmuBti final : public iommu::Bti, public fbl::DoublyLinkedListable<fbl::R
     iommu::Bti::PrintQuarantineWarning(reason, total_leaked_pages, total_leaked_vmos);
   }
 
-  // Console support
-  void CmdShow(int ilvl, bool show_pmts, bool verbose) const TA_EXCL(pmt_lock_, lock_);
-  void CmdLock(uint32_t ndx) TA_EXCL(pmt_lock_, lock_);
   zx::result<> InvalidateSids() TA_EXCL(lock_);
   const char* RenderSidList(ktl::span<char> buffer) const TA_REQ(lock_);
   BtiMode mode() const TA_REQ(lock_) { return mode_; }

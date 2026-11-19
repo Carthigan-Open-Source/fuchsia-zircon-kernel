@@ -7,9 +7,8 @@
 //! ARM SMMUv2 kernel debug console commands (`smmu help`, `smmu list`, `smmu set`, `smmu show`,
 //! `smmu dumpregs`, `smmu lock`, and `smmu isids`).
 //!
-//! Console command output is printed with `dprintf!(ALWAYS, ...)` so that, like the `printf`
-//! calls in the original C++ `console.cc`, it is never compiled out by a reduced
-//! `kernel_debug_print_level`.
+//! Console command output is printed with `dprintf!(ALWAYS, ...)` so that it is never compiled out
+//! by a reduced `kernel_debug_print_level`.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -37,6 +36,57 @@ use crate::arm_smmu::v2::utils::{
     AddrMode, Bitmask128, BtiMode, SmrValue, addr_mode_to_string, arm_cbar_type_to_string,
     arm_s2cr_type_to_string, arm_smmu_mode_to_string, bti_mode_to_string,
 };
+
+#[cfg(console_enabled)]
+crate::console::static_command!(
+    CMD_SMMU,
+    c"smmu".as_ptr(),
+    c"SMMUv2 commands".as_ptr(),
+    cmd_smmu,
+    crate::console::CMD_AVAIL_NORMAL
+);
+
+/// Kernel console command entry point for `smmu`.
+///
+/// # Safety
+///
+/// If `argc > 0` and `!argv.is_null()`, `argv` must point to at least `argc` initialized
+/// [`crate::console::CmdArgs`] elements within a single allocation that remain valid for reads and
+/// unmutated for the duration of this call, and each element's `arg_str` must be either null or a
+/// valid pointer to a NUL-terminated C string that likewise remains valid for reads and unmutated
+/// for the duration of this call.
+#[cfg(console_enabled)]
+unsafe extern "C" fn cmd_smmu(
+    argc: core::ffi::c_int,
+    argv: *const crate::console::CmdArgs,
+    flags: u32,
+) -> core::ffi::c_int {
+    let Ok(mut parsed_args) =
+        kalloc::Box::try_new([ConsoleArg { str_val: "", u: 0 }; MAX_CONSOLE_ARGS])
+    else {
+        return Status::NO_MEMORY.into_raw();
+    };
+    let count =
+        if argc <= 0 || argv.is_null() { 0usize } else { (argc as usize).min(parsed_args.len()) };
+    if count > 0 {
+        // SAFETY: Caller guarantees `argv` points to at least `argc` initialized `CmdArgs`
+        // elements valid for reads for the duration of this call.
+        let raw_args = unsafe { zr::slice_from_raw_parts(argv, count) };
+        for (dst, src) in parsed_args[..count].iter_mut().zip(raw_args.iter()) {
+            // `as_str()` yields an empty string for an argument which is not valid UTF-8. Such
+            // an argument is rejected like any other unrecognized one, but the "Invalid command"
+            // / "Invalid target" message shows `""` instead of the bytes which were typed.
+            *dst = ConsoleArg { str_val: src.as_str(), u: src.arg_uint };
+        }
+    }
+    Smmu::console_cmd(&parsed_args[..count], flags)
+}
+
+/// The most arguments [`Smmu::console_cmd`] takes, the command's own name included.
+pub const MAX_CONSOLE_ARGS: usize = 16;
+
+#[cfg(console_enabled)]
+zr::static_assert!(MAX_CONSOLE_ARGS == crate::console::MAX_NUM_ARGS);
 
 /// Parsed console argument passed to [`Smmu::console_cmd`].
 #[derive(Clone, Copy, Debug)]

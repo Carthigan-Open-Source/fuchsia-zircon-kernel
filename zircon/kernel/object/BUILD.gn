@@ -111,7 +111,6 @@ library_headers("headers") {
 
 kernel_rust_mod("object-rs") {
   sources = [
-    "bti.rs",
     "buffer_chain.rs",
     "bus_transaction_initiator_dispatcher.rs",
     "bus_transaction_initiator_dispatcher_ffi.rs",
@@ -150,7 +149,6 @@ kernel_rust_mod("object-rs") {
     "io_buffer_dispatcher.rs",
     "io_buffer_dispatcher_ffi.rs",
     "io_buffer_shared_region_dispatcher.rs",
-    "iommu.rs",
     "iommu_dispatcher.rs",
     "iommu_dispatcher_ffi.rs",
     "job_dispatcher.rs",
@@ -172,7 +170,6 @@ kernel_rust_mod("object-rs") {
     "pager_proxy.rs",
     "pinned_memory_token_dispatcher.rs",
     "pinned_memory_token_dispatcher_ffi.rs",
-    "pmt.rs",
     "port_dispatcher.rs",
     "port_dispatcher_ffi.rs",
     "process_dispatcher.rs",

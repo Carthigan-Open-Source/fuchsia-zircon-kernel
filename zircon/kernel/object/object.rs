@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-mod bti;
 pub mod buffer_chain;
 mod bus_transaction_initiator_dispatcher;
 #[allow(improper_ctypes)]
@@ -52,7 +51,6 @@ mod io_buffer_dispatcher;
 #[allow(improper_ctypes)]
 mod io_buffer_dispatcher_ffi;
 mod io_buffer_shared_region_dispatcher;
-mod iommu;
 mod iommu_dispatcher;
 #[allow(improper_ctypes)]
 mod iommu_dispatcher_ffi;
@@ -79,7 +77,6 @@ mod pager_proxy;
 mod pinned_memory_token_dispatcher;
 #[allow(improper_ctypes)]
 mod pinned_memory_token_dispatcher_ffi;
-mod pmt;
 #[allow(improper_ctypes)]
 mod port_dispatcher;
 mod port_dispatcher_ffi;
@@ -129,7 +126,7 @@ mod vm_object_dispatcher;
 mod vm_object_dispatcher_ffi;
 mod wait_signal_observer;
 
-pub use bti::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
+pub use crate::iommu::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
 pub use buffer_chain::BufferChain;
 pub use bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
 pub use channel_dispatcher::ChannelDispatcher;

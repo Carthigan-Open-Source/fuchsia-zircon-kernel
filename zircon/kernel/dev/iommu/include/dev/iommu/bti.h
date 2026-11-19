@@ -16,7 +16,6 @@
 #include <fbl/name.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <kernel/ffi.h>
 #include <vm/pinned_vm_object.h>
 
 class VmObject;  // fwd decl; declared in <vm/vm_object.h>.
@@ -26,25 +25,6 @@ namespace iommu {
 class Iommu;  // fwd decl; declared in <dev/iommu/iommu.h>.
 class Pmt;    // fwd decl; declared in <dev/iommu/pmt.h>.
 class Bti;
-
-}  // namespace iommu
-
-extern "C" {
-void cpp_bti_recycle(iommu::Bti* bti);
-void* cpp_bti_get_ref_counted(const iommu::Bti* bti);
-void cpp_bti_release_quarantine(iommu::Bti* bti);
-void cpp_bti_on_dispatcher_zero_handles(iommu::Bti* bti);
-uint64_t cpp_bti_minimum_contiguity(const iommu::Bti* bti);
-uint64_t cpp_bti_aspace_size(const iommu::Bti* bti);
-uint64_t cpp_bti_pmo_count(const iommu::Bti* bti);
-uint64_t cpp_bti_quarantine_count(const iommu::Bti* bti);
-bool cpp_bti_in_fault_state(const iommu::Bti* bti);
-zx_status_t cpp_bti_map(iommu::Bti* bti, PinnedVmObject* pinned_vmo, uint32_t perms,
-                        bool require_contiguous,
-                        ffi::Uninitialized<fbl::RefPtr<iommu::Pmt>>* pmt_out);
-}
-
-namespace iommu {
 
 class Bti : public fbl::RefCounted<Bti> {
  public:
@@ -203,7 +183,6 @@ class Bti : public fbl::RefCounted<Bti> {
 
  protected:
   friend class fbl::RefPtr<Bti>;
-  friend void ::cpp_bti_recycle(iommu::Bti*);
 
   Bti(uint64_t bti_id) : bti_id_(bti_id) {}
   virtual ~Bti() = default;

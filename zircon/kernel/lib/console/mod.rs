@@ -37,7 +37,7 @@ const DOWN_ARROW: u8 = 0x42;
 #[cfg(feature = "console_enable_history")]
 const HISTORY_LEN: usize = 16;
 const LINE_LEN: usize = 128;
-const MAX_NUM_ARGS: usize = 16;
+pub const MAX_NUM_ARGS: usize = 16;
 const PANIC_LINE_LEN: usize = 32;
 
 #[cfg(feature = "console_enable_history")]
@@ -858,7 +858,6 @@ where
     let mut ret = Ok(());
 
     // Allocate large buffers on the heap to avoid kernel stack overflows.
-    const MAX_NUM_ARGS: usize = 16;
     let mut args = match kalloc::Box::<[CmdArgs; MAX_NUM_ARGS]>::try_new_zeroed() {
         Ok(b) => unsafe { b.assume_init() },
         Err(_) => return Err(zx_status::Status::NO_MEMORY),

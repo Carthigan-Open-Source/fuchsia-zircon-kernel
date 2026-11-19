@@ -22,8 +22,15 @@ constexpr size_t kLockClassIdSize = 8;
 constexpr size_t kLockClassIdSize = 0;
 #endif
 
+#ifdef __aarch64__
+constexpr size_t kIommuEnumTagSize = 8;
+#else
+constexpr size_t kIommuEnumTagSize = 0;
+#endif
+
 // Size, alignment, and offset for BusTransactionInitiatorDispatcherState.
-constexpr size_t kBusTransactionInitiatorDispatcherStateSize = 56 + kLockClassIdSize;
+constexpr size_t kBusTransactionInitiatorDispatcherStateSize =
+    56 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kBusTransactionInitiatorDispatcherStateAlign = 8;
 constexpr size_t kBusTransactionInitiatorDispatcherStateOffset = 48;
 
@@ -91,7 +98,7 @@ constexpr size_t kIoBufferSharedRegionDispatcherStateAlign = 8;
 constexpr size_t kIoBufferSharedRegionDispatcherStateOffset = 48;
 
 // Size, alignment, and offset for IommuDispatcherState.
-constexpr size_t kIommuDispatcherStateSize = 48 + kLockClassIdSize;
+constexpr size_t kIommuDispatcherStateSize = 48 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kIommuDispatcherStateAlign = 8;
 constexpr size_t kIommuDispatcherStateOffset = 48;
 
@@ -123,7 +130,7 @@ constexpr size_t kPagerProxyStateAlign = 8;
 constexpr size_t kPagerProxyStateOffset = 16;
 
 // Size, alignment, and offset for PinnedMemoryTokenDispatcherState.
-constexpr size_t kPinnedMemoryTokenDispatcherStateSize = 56 + kLockClassIdSize;
+constexpr size_t kPinnedMemoryTokenDispatcherStateSize = 56 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kPinnedMemoryTokenDispatcherStateAlign = 8;
 constexpr size_t kPinnedMemoryTokenDispatcherStateOffset = 48;
 
