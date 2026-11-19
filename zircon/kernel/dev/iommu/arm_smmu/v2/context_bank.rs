@@ -72,7 +72,7 @@ use crate::arm_smmu::common::{
 };
 use crate::arm_smmu::v2::registers::gr1::{Cba2r, Cba2rVa64, Cbar, CbarS1TS2Bypass, CbarType};
 use crate::arm_smmu::v2::registers::s1cbr::{
-    Sctlr, Tcr, Tcr32Bit, Tcr64Bit, TcrExt32Bit, TcrTg0, TcrTg1, Tlbiasid, TlbivaAArch64,
+    Sctlr, Tcr, Tcr2, Tcr32Bit, Tcr64Bit, TcrExt32Bit, TcrTg0, TcrTg1, Tlbiasid, TlbivaAArch64,
     Tlbstatus, Tlbsync, Ttbr0_32Bit, Ttbr0_64Bit, Ttbr0Ext32Bit, Ttbr1_32Bit, Ttbr1_64Bit,
     Ttbr1Ext32Bit,
 };
@@ -870,7 +870,20 @@ impl ContextBank {
         // Unconditionally disable page table walking for both TTBRs. If any transaction makes it
         // to this context bank, we want it to fail, and we definitely do not want it touching
         // stale TTBRs.
-        Tcr64Bit::read_from(&cb_base).set_epd0(1).set_epd1(1).write_to(&cb_base);
+        //
+        // Also make this bank's ASID the one the driver means. Stage 1 leaf descriptors are not
+        // global, so both the bank's TLB entries and every invalidation of them are matched by
+        // ASID: `A1 = 0` takes the ASID from `TTBR0`, and `TCR2.AS = 1` makes all 16 bits of it
+        // count. With `AS == 0` the upper 8 bits are treated as zero in the TLB, and must be
+        // written as zero in an invalidation (IHI 0062D.c sections 16.5.31, 16.5.32, 16.5.39),
+        // which the ASIDs used here are not. Neither field has a defined reset value.
+        Tcr64Bit::read_from(&cb_base).set_epd0(1).set_epd1(1).set_a1(0).write_to(&cb_base);
+        Tcr2::read_from(&cb_base).set_as_bit(1).write_to(&cb_base);
+        // `AS` is not read back. `SmmuV2::init` refuses anything but architecture version 2,
+        // which is what provides `TCR2` (SMMUv1 has no such register), and the specification
+        // gives 16-bit ASIDs to every SMMUv2 AArch64 context: section 1.6.5 says so, the field
+        // carries no condition, and there is no ID field for the ASID size. This bank is an
+        // AArch64 context because `CBA2R.VA64` was set just above.
         SmmuEnv::device_memory_barrier();
 
         // And explicitly _enable_ the MMU. When the MMU is enabled, but both TTBRs are disabled,
