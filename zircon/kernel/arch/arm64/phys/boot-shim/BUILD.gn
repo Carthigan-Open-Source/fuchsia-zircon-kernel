@@ -19,9 +19,9 @@ shim_executable("linux-arm64-boot-shim") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
-    "//zircon/kernel/phys/boot-shim:devicetree",
     "//zircon/kernel/phys/boot-zbi",
     "//zircon/kernel/phys/lib/boot-shim",
+    "//zircon/kernel/phys/linuxboot-runtime",
     "//zircon/kernel/phys/runtime",
     "//zircon/kernel/phys/uart",
   ]

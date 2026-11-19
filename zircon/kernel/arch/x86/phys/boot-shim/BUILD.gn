@@ -38,7 +38,6 @@ if (toolchain_environment == "kernel.phys") {
     sources = [ "legacy-boot-shim.cc" ]
     public_deps = [
       ":stdout",
-      "..:legacy-boot",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",
@@ -49,6 +48,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys/boot-zbi",
       "//zircon/kernel/phys/elf",
       "//zircon/kernel/phys/lib/boot-shim",
+      "//zircon/kernel/phys/linuxboot-runtime",
       "//zircon/kernel/phys/memory:headers",
       "//zircon/kernel/phys/runtime",
       "//zircon/kernel/phys/uart",
@@ -61,10 +61,10 @@ if (toolchain_environment == "kernel.phys") {
     sources = [ "stdout.cc" ]
     public = [ "stdout.h" ]
     deps = [
-      "//zircon/kernel/arch/x86/phys:legacy-boot",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys/lib/boot-shim",
+      "//zircon/kernel/phys/linuxboot-runtime",
       "//zircon/kernel/phys/uart",
     ]
   }
@@ -77,7 +77,7 @@ if (toolchain_environment == "kernel.phys") {
           sources = [ "linux-x86-boot-shim.cc" ]
           deps = [
             ":legacy-boot-shim",
-            "..:${shim.format}",
+            "//zircon/kernel/phys/linuxboot-runtime",
           ]
         }
       }
@@ -101,6 +101,7 @@ test("legacy-boot-shim-tests") {
   deps = [
     "//zircon/kernel/phys/lib/boot-shim",
     "//zircon/kernel/phys/lib/boot-shim:boot-shim-test",
+    "//zircon/kernel/phys/linuxboot-runtime:headers.x86",
     "//zircon/system/ulib/zxtest",
   ]
 }

@@ -6,7 +6,7 @@
 
 #include <lib/boot-shim/devicetree-boot-shim.h>
 
-#include <phys/boot-shim/devicetree.h>
+#include <phys/linuxboot-runtime/devicetree.h>
 
 #include <ktl/enforce.h>
 

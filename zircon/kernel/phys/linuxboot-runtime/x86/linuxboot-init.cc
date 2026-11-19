@@ -12,11 +12,11 @@
 #include <ktl/byte.h>
 #include <ktl/span.h>
 #include <phys/address-space/address-space.h>
+#include <phys/linuxboot-runtime/x86/legacy-boot.h>
 #include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 
-#include "legacy-boot.h"
 #include "linuxboot.h"
 
 #include <ktl/enforce.h>

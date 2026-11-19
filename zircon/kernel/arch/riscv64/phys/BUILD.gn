@@ -15,12 +15,6 @@ if (toolchain_environment == "kernel.phys") {
     # anywhere, so they are linked at 0.
     configs = [ "//zircon/kernel/phys:load-pic" ]
   }
-
-  source_set("linuxboot") {
-    sources = [ "linuxboot-header.S" ]
-    deps = [ "//zircon/kernel/lib/arch" ]
-    libs = [ "//zircon/kernel/phys/linuxboot-pic.ld" ]
-  }
 }
 
 group("tests") {

@@ -4,113 +4,10 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/testing/boot_tests/kernel_zbi_test.gni")
-import("//build/testing/boot_tests/zbi_test.gni")
-import("//build/testing/environments.gni")
 import("//build/zircon/zircon_cpu.gni")
-import("//zircon/kernel/phys/boot-shim/devicetree.gni")
-import("//zircon/kernel/phys/phys_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 group("boot-shim") {
   deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim" ]
-}
-
-template("devicetree_zbi_test") {
-  test_target = "devicetree-shim-$target_name"
-
-  zbi_test(test_target) {
-    qemu_kernel = "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:linux-$zircon_cpu-boot-shim(${phys_toolchain})"
-
-    environments = [ qemu_env ]
-
-    forward_variables_from(invoker, "*")
-    if (!defined(timeout)) {
-      timeout = qemu_short_timeout
-    }
-  }
-}
-
-if (have_devicetree) {
-  devicetree_zbi_test("phys-unittests") {
-    deps =
-        [ "//zircon/kernel/phys/test:zbi-phys-unittests.zbi($phys_toolchain)" ]
-  }
-
-  devicetree_zbi_test("memory-test") {
-    deps = [ "//zircon/kernel/phys/test:zbi-memory-test.zbi($phys_toolchain)" ]
-
-    # This value should match `//zircon/kernel/phys/test:qemu-memory-test
-    # timeout`.
-    timeout = 150
-  }
-
-  devicetree_zbi_test("core-tests") {
-    deps = [ "//zircon/system/utest/core:core-tests.${default_kernel_test_image}.zbi($default_toolchain)" ]
-
-    # We've observed the ASAN variant of core-tests take as long as 701 seconds
-    # when booted via firmware on certain types of hardware. Leave a little
-    # buffer for growth.
-    timeout = 840
-  }
-
-  # Shim whose purpose is to dump a devicetree.
-  phys_executable("devicetree-dump") {
-    sources = [ "devicetree-dump-boot-shim.cc" ]
-    include_dirs = [ "//" ]
-    deps = [
-      ":devicetree",
-      "//sdk/lib/devicetree",
-      "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys/address-space",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/memory:headers",
-      "//zircon/kernel/phys/runtime",
-      "//zircon/system/ulib/fbl",
-    ]
-  }
-}
-
-if (toolchain_environment == "kernel.phys") {
-  config("includes") {
-    visibility = [ ":*" ]
-    include_dirs = [ "include" ]
-  }
-
-  source_set("devicetree") {
-    public_configs = [ ":includes" ]
-    sources = [ "devicetree.cc" ]
-    public = [ "include/phys/boot-shim/devicetree.h" ]
-
-    public_deps = [
-      "//sdk/lib/fit",
-      "//sdk/lib/zbi-format",
-      "//src/lib/zbitl",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys:boot-options",
-      "//zircon/kernel/phys:stdout",
-      "//zircon/kernel/phys/address-space",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/boot-zbi",
-      "//zircon/kernel/phys/lib/boot-shim",
-      "//zircon/kernel/phys/lib/linux-boot-config",
-      "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/kernel/phys/memory",
-      "//zircon/kernel/phys/runtime",
-      "//zircon/kernel/phys/uart",
-      "//zircon/system/ulib/fbl",
-    ]
-
-    deps = [
-      "//zircon/kernel/arch/$zircon_cpu/phys:linuxboot",
-      "//zircon/kernel/lib/arch",
-      "//zircon/kernel/phys/lib/linux-initramfs",
-      "//zircon/kernel/phys/linuxboot-embed",
-      "//zircon/system/ulib/uart",
-    ]
-  }
 }
 
 group("tests") {
@@ -125,12 +22,4 @@ group("tests") {
 group("boot_tests") {
   testonly = true
   deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:boot_tests" ]
-
-  if (have_devicetree) {
-    deps += [
-      ":devicetree-shim-core-tests",
-      ":devicetree-shim-memory-test",
-      ":devicetree-shim-phys-unittests",
-    ]
-  }
 }

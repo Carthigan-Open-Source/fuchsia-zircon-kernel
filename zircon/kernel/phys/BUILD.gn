@@ -225,6 +225,7 @@ group("boot_tests") {
     "boot-shim:boot_tests",
     "test",
     "//zircon/kernel/phys/linuxboot-embed:boot_tests",
+    "//zircon/kernel/phys/linuxboot-runtime:boot_tests",
   ]
   if (all_cpu_phys_boot_tests) {
     foreach(cpu, standard_fuchsia_cpus) {

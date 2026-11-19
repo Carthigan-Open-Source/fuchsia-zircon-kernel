@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "legacy-boot.h"
-
 #include <inttypes.h>
 #include <lib/acpi_lite.h>
 #include <lib/boot-shim/acpi.h>
@@ -24,6 +22,7 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/address-space/address-space.h>
+#include <phys/linuxboot-runtime/x86/legacy-boot.h>
 #include <phys/memory/init.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>

@@ -19,25 +19,6 @@ if (toolchain_environment == "kernel.phys") {
     # anywhere, so they are linked at 0.
     configs = [ "//zircon/kernel/phys:load-pic" ]
   }
-
-  source_set("linuxboot") {
-    sources = [ "linuxboot-header.S" ]
-    configs += [ ":ikconfig.config" ]
-    deps = [ "//zircon/kernel/lib/arch" ]
-    libs = [ "//zircon/kernel/phys/linuxboot-pic.ld" ]
-  }
-
-  config("ikconfig.config") {
-    visibility = [ ":linuxboot" ]
-
-    # This input is a gzipped linux in-kernel config.
-    # To update this file, edit ikconfig.txt in this directory and run:
-    #   gzip --no-name --stdout zircon/kernel/arch/arm64/phys/ikconfig.txt \
-    #        > zircon/kernel/arch/arm64/phys/ikconfig.gz
-    inputs = [ "ikconfig.gz" ]
-    ikconfig_file = rebase_path("ikconfig.gz", root_build_dir)
-    defines = [ "IKCONFIG_FILE=\"$ikconfig_file\"" ]
-  }
 }
 
 group("tests") {

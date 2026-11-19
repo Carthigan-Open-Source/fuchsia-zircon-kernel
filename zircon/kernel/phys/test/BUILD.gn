@@ -11,9 +11,9 @@ import("//build/zbi/kernel_cmdline.gni")
 import("//build/zbi/zbi_input.gni")
 import("//zircon/kernel/lib/code-patching/code-patching.gni")
 import("//zircon/kernel/params.gni")
-import("//zircon/kernel/phys/boot-shim/devicetree.gni")
 import("//zircon/kernel/phys/devicetree_boot_test.gni")
 import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
+import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
 import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/qemu_kernel_test.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
@@ -61,9 +61,10 @@ source_set("devicetree-test-main") {
   sources = [ "devicetree-test-main.cc" ]
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
+    "..:boot-options",
     "..:stdout",
     "../address-space",
-    "../boot-shim:devicetree",
+    "../linuxboot-runtime",
     "../runtime",
     "../uart",
     "//zircon/kernel/lib/arch",
@@ -216,7 +217,7 @@ common_test("memory-test") {
   # because that means the timeout is likely not the issue.
   #
   # Any changes to this timeout should be reflected in
-  # `//zircon/kernel/phys/boot-shim:devicetree-shim-memory-test`
+  # `//zircon/kernel/phys/linuxboot-runtime:devicetree-shim-memory-test`
   timeout = 150
 }
 

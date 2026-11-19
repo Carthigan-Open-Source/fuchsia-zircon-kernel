@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_X86_PHYS_LINUXBOOT_H_
-#define ZIRCON_KERNEL_ARCH_X86_PHYS_LINUXBOOT_H_
+#ifndef ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_X86_LINUXBOOT_H_
+#define ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_X86_LINUXBOOT_H_
 
 #include <lib/zircon-internal/e820.h>
 #include <stddef.h>
@@ -383,4 +383,4 @@ constexpr uint32_t kE820Magic = 0x534d4150;  // 'SMAP'
 
 }  // namespace linuxboot
 
-#endif  // ZIRCON_KERNEL_ARCH_X86_PHYS_LINUXBOOT_H_
+#endif  // ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_X86_LINUXBOOT_H_

@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_X86_PHYS_LEGACY_BOOT_H_
-#define ZIRCON_KERNEL_ARCH_X86_PHYS_LEGACY_BOOT_H_
+#ifndef ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_INCLUDE_PHYS_LINUXBOOT_RUNTIME_X86_LEGACY_BOOT_H_
+#define ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_INCLUDE_PHYS_LINUXBOOT_RUNTIME_X86_LEGACY_BOOT_H_
 
 #include <lib/boot-shim/tty.h>
 #include <lib/uart/all.h>
@@ -49,4 +49,4 @@ void LegacyBootInitMemory(AddressSpace* aspace);
 //
 std::optional<uart::ns8250::PioDriver> LegacyUartFromTty(const boot_shim::Tty& tty);
 
-#endif  // ZIRCON_KERNEL_ARCH_X86_PHYS_LEGACY_BOOT_H_
+#endif  // ZIRCON_KERNEL_PHYS_LINUXBOOT_RUNTIME_INCLUDE_PHYS_LINUXBOOT_RUNTIME_X86_LEGACY_BOOT_H_
