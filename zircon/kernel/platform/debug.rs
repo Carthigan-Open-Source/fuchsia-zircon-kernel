@@ -1402,20 +1402,6 @@ pub unsafe extern "C" fn rust_platform_dputs_thread(
     platform_dputs_thread(s)
 }
 
-/// FFI trampoline for [`platform_dputs_irq`].
-///
-/// # Safety
-///
-/// When `len > 0` and `str_ptr` is non-null, `str_ptr` must be valid for reads of `len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_dputs_irq(str_ptr: *const c_char, len: usize) {
-    if len == 0 || str_ptr.is_null() {
-        return;
-    }
-    // SAFETY: `str_ptr` is non-null and the caller guarantees it is valid for `len` bytes.
-    platform_dputs_irq(unsafe { slice::from_raw_parts(str_ptr.cast::<u8>(), len) });
-}
-
 /// FFI trampoline for [`platform_dgetc`].
 ///
 /// # Safety
@@ -1466,7 +1452,8 @@ mod tests {
     use zr::defer;
     use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
-    use crate::debuglog_rs::{dlog_serial_write, dlog_serial_write_interruptible, serial_write};
+    use crate::debuglog_rs::{dlog_serial_write, dlog_serial_write_interruptible};
+    use crate::io::serial_write;
     use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
     use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr};

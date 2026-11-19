@@ -103,14 +103,16 @@ impl Backtrace {
     }
 
     /// Pretty-prints this backtrace to `stdout`.
+    ///
+    /// Safe to call prior to `call_constructors()` (`ConstructorsCalled() == false`), in which
+    /// case output is silently dropped.
     #[inline]
     pub fn print(&self) {
-        // SAFETY: `stdout()` is non-null and aligned, pointing to `gStdout`, which is initialized
-        // by global constructors during early boot (`lk_main`) with a thread-safe write callback
-        // that does not mutate `gStdout`, and is not mutated thereafter during normal kernel
-        // operation (like C++ `printf`, `print()` must not be called before global constructors
-        // run; note that `console_rust` ktests temporarily overwrite `gStdout` assuming quiescent
-        // output).
+        // SAFETY: `stdout()` is non-null and aligned, pointing to `gStdout`, which is statically
+        // initialized with a thread-safe write callback (a safe no-op prior to
+        // `call_constructors()`, dropping output) that does not mutate `gStdout`, and is not
+        // mutated during normal kernel operation (note that `console_rust` ktests temporarily
+        // overwrite `gStdout` assuming quiescent output).
         unsafe { self.print_to_file(stdout()) };
     }
 

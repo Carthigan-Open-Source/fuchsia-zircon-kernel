@@ -10,7 +10,6 @@
 #include <lib/fxt/fields.h>
 #include <lib/fxt/interned_category.h>
 #include <lib/fxt/interned_string.h>
-#include <lib/io.h>
 #include <lib/ktrace.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <platform.h>

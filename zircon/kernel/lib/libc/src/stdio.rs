@@ -84,9 +84,10 @@ impl fmt::Write for FILE {
 
 /// Returns a pointer to the kernel's global `gStdout`, matching `<stdio.h>` `stdout`.
 ///
-/// `gStdout` is initialized during early boot once global constructors run and uses a thread-safe
-/// write callback without further mutation during normal kernel operation (note that `console_rust`
-/// unit tests temporarily overwrite `*stdout()` assuming quiescent output).
+/// `gStdout` is statically initialized with a thread-safe write callback that is a safe no-op
+/// (dropping output) until `call_constructors()` has completed (`ConstructorsCalled() == true`),
+/// and is not mutated during normal kernel operation (note that `console_rust` unit tests
+/// temporarily overwrite `*stdout()` assuming quiescent output).
 #[inline]
 pub fn stdout() -> *mut FILE {
     &raw mut gStdout

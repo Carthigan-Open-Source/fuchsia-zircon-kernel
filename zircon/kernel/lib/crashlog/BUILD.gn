@@ -29,6 +29,7 @@ kernel_rust_mod("crashlog-rs") {
     "//third_party/rust_crates:bitflags",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/console:console_rs",
+    "//zircon/kernel/lib/io:io-rs",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/fbl/rust:fbl",

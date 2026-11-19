@@ -96,6 +96,9 @@ pub mod gparena;
 #[path = "lib/instrumentation/mod.rs"]
 pub mod instrumentation;
 
+#[path = "lib/io/console.rs"]
+pub mod io;
+
 #[path = "lib/jtrace/jtrace.rs"]
 pub mod jtrace;
 
@@ -283,6 +286,10 @@ pub mod console_tests_rust;
 #[cfg(ktest)]
 #[path = "lib/control-region/tests/kernel.rs"]
 pub mod control_region_tests;
+
+#[cfg(ktest)]
+#[path = "lib/io/tests/io_tests.rs"]
+pub mod io_tests;
 
 #[cfg(ktest)]
 #[path = "lib/libc/tests/string_file_tests.rs"]

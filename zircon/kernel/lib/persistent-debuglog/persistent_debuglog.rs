@@ -902,19 +902,6 @@ pub unsafe extern "C" fn rust_persistent_dlog_set_location(vaddr: *mut c_void, l
     }
 }
 
-/// FFI entry point for C++ `persistent_dlog_write(ktl::string_view str)`.
-///
-/// # Safety
-/// If `len > 0`, `ptr` must be non-null and point to at least `len` initialized, readable
-/// bytes that are not mutated for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_persistent_dlog_write(ptr: *const c_char, len: usize) {
-    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes whenever `len > 0`; the helper
-    // yields an empty slice when `len == 0` regardless of `ptr`.
-    let bytes = unsafe { zr::slice_from_raw_parts(ptr.cast::<u8>(), len) };
-    persistent_dlog_write(bytes);
-}
-
 /// FFI entry point for C++ `persistent_dlog_invalidate()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_persistent_dlog_invalidate() {

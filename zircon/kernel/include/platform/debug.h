@@ -39,15 +39,6 @@ static inline zx_status_t platform_dputs_thread(const char* str, size_t len) {
   return rust_platform_dputs_thread(str, len);
 }
 
-// Writes |len| bytes of |str| to the debug serial port without blocking.  Safe
-// to call from contexts which may not block (e.g. with interrupts disabled).
-//
-// If the debug serial port has been suspended, the output is silently dropped.
-void rust_platform_dputs_irq(const char* str, size_t len);
-static inline void platform_dputs_irq(const char* str, size_t len) {
-  rust_platform_dputs_irq(str, len);
-}
-
 // Returns 1 if a character was retrieved, 0 if no character was retrieved,
 // and negative on error.
 //

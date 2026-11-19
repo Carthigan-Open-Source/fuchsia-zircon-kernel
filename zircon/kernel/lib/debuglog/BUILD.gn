@@ -19,11 +19,7 @@ source_set("debuglog") {
   public_deps = [ ":headers" ]
 
   sources = [ "debuglog_ffi.cc" ]
-  deps = [
-    ":debuglog-rs",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/phys/handoff",
-  ]
+  deps = [ ":debuglog-rs" ]
 }
 
 group("tests") {
@@ -78,9 +74,7 @@ kernel_rust_mod("debuglog-rs") {
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
-
-    # Needed for cpp_serial_write.
-    "//zircon/kernel/lib/io",
+    "//zircon/kernel/lib/io:io-rs",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]

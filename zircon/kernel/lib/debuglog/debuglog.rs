@@ -6,7 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -20,9 +20,9 @@ use libc::stdio::StringFile;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zerocopy::{FromZeros, IntoBytes};
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
+use crate::io::serial_write;
 use crate::kconcurrent::ChainLockTransaction;
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::event::{AutounsignalEvent, Event};
@@ -87,16 +87,6 @@ zr::static_assert!((DLOG_SIZE & DLOG_MASK) == 0);
 zr::static_assert!(DLOG_MAX_RECORD <= DLOG_SIZE);
 // E_DONT_DO_THAT
 zr::static_assert!((DLOG_MAX_RECORD & 3) == 0);
-
-unsafe extern "C" {
-    fn cpp_serial_write(ptr: *const c_char, len: usize);
-}
-
-/// Writes `bytes` directly to the kernel serial port without going through debuglog.
-pub fn serial_write(bytes: &[u8]) {
-    // SAFETY: `bytes.as_ptr()` points to `bytes.len()` initialized bytes.
-    unsafe { cpp_serial_write(bytes.as_ptr() as *const c_char, bytes.len()) }
-}
 
 /// Accessor to quickly determine if the debuglog bypass is enabled.
 pub fn dlog_bypass() -> bool {
@@ -1528,11 +1518,11 @@ fn debuglog_init(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(debuglog, debuglog_init, init::LK_INIT_LEVEL_PLATFORM);
 
-// C++ FFI trampolines.
-// TODO(https://fxbug.dev/576429701): Remove these FFI entry points once `main.cc`, `console.cc`,
-// and `generic-arm/platform.cc` are ported to Rust.
+// C++ FFI trampoline.
+// TODO(https://fxbug.dev/576429701): Remove this FFI entry point once `top/main.rs` calls
+// `crate::debuglog_rs::dlog_init_early()` directly instead of `extern "C" { fn dlog_init_early(); }`.
 
-/// FFI entry point for C++ `dlog_init_early()`.
+/// FFI entry point for `dlog_init_early()`.
 ///
 /// # Safety
 ///
@@ -1542,35 +1532,6 @@ init::lk_init_hook!(debuglog, debuglog_init, init::LK_INIT_LEVEL_PLATFORM);
 unsafe extern "C" fn rust_dlog_init_early() {
     // SAFETY: Upheld by the caller.
     unsafe { dlog_init_early() };
-}
-
-/// FFI entry point for C++ `dlog_write(uint32_t severity, uint32_t flags, ktl::string_view str)`.
-///
-/// # Safety
-///
-/// `ptr` must be valid for reads of `len` bytes if `len > 0`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_dlog_write(
-    severity: u32,
-    flags: u32,
-    ptr: *const u8,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes when `len > 0`.
-    let bytes = unsafe { zr::slice_from_raw_parts(ptr, len) };
-    Status::result_into_raw(dlog_write(severity, flags, bytes))
-}
-
-/// FFI entry point for C++ `dlog_bluescreen_init()`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_dlog_bluescreen_init() {
-    dlog_bluescreen_init();
-}
-
-/// FFI entry point for C++ `dlog_panic_start()`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_dlog_panic_start() {
-    dlog_panic_start();
 }
 
 #[cfg(ktest)]

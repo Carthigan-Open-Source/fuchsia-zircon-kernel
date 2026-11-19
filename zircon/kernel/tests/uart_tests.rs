@@ -15,7 +15,8 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::console::CmdArgs;
-use crate::debuglog_rs::{dlog_serial_write, serial_write};
+use crate::debuglog_rs::dlog_serial_write;
+use crate::io::serial_write;
 
 unsafe extern "C" {
     fn cpp_global_prng_draw(buffer: *mut u8, len: usize);

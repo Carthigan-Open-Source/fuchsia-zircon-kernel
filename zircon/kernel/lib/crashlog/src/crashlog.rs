@@ -29,6 +29,7 @@ use zx_types::ZX_KOID_INVALID;
 use crate::arch_rs::crashlog::{CrashlogRegs, render_crashlog_registers};
 use crate::backtrace::Backtrace;
 use crate::debuglog_rs::dlog_render_to_crashlog;
+use crate::io::stdout_write_no_persist;
 use crate::kernel::thread;
 use crate::lockup_detector::{
     lockup_get_critical_section_oops_count, lockup_get_no_heartbeat_oops_count,
@@ -61,12 +62,6 @@ pub const MIN_CRASHLOG_SIZE: usize =
     zr::parse_usize(env!("MIN_CRASHLOG_SIZE")).expect("MIN_CRASHLOG_SIZE invalid");
 // Minimum reserved crashlog size must be a multiple of the persistent RAM allocation granularity.
 zr::static_assert!(MIN_CRASHLOG_SIZE.is_multiple_of(PERSISTENT_RAM_ALLOCATION_GRANULARITY));
-
-unsafe extern "C" {
-    // Defined in //zircon/kernel/lib/io.
-    #[allow(non_upper_case_globals)]
-    static mut gStdoutNoPersist: FILE;
-}
 
 // This banner is load-bearing server-side as it's used to extract Dlog dump.
 // Please notify //src/developer/forensics/OWNERS upon changing.
@@ -202,10 +197,8 @@ unsafe extern "C" fn stdout_panic_buffer_callback(
 /// [`STDOUT_PANIC_BUFFER`] does.
 pub(crate) fn stdout_panic_buffer_write(bytes: &[u8]) -> c_int {
     PANIC_BUFFER.append(bytes);
-    let stdout = &raw const gStdoutNoPersist;
-    // SAFETY: `gStdoutNoPersist` is initialized once by a global constructor during `lk_main` and
-    // never modified afterwards; before then its callback is null, which `FILE::write` handles.
-    unsafe { (*stdout).write(bytes) }
+    stdout_write_no_persist(bytes);
+    bytes.len() as c_int
 }
 
 /// A `FILE` that writes to both stdout and the global [`PANIC_BUFFER`], exported to C++ as
