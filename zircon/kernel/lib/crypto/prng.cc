@@ -9,7 +9,6 @@
 #include <lib/crypto/prng.h>
 #include <lib/crypto/prng_ffi.h>
 #include <lib/fit/defer.h>
-#include <pow2.h>
 #include <string.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
@@ -19,7 +18,9 @@
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/atomic.h>
+#include <ktl/bit.h>
 #include <ktl/memory.h>
+#include <ktl/span.h>
 #include <ktl/utility.h>
 #include <openssl/chacha.h>
 #include <openssl/sha.h>
@@ -108,7 +109,7 @@ void Prng::Draw(void* out, size_t size) {
 uint64_t Prng::RandInt(uint64_t exclusive_upper_bound) {
   ASSERT(exclusive_upper_bound != 0);
 
-  const uint log2 = static_cast<uint>(log2_ceil<uint64_t>(exclusive_upper_bound));
+  const uint log2 = static_cast<uint>(ktl::bit_width(exclusive_upper_bound - 1));
   const size_t mask =
       (log2 != sizeof(uint64_t) * CHAR_BIT) ? (uint64_t(1) << log2) - 1 : UINT64_MAX;
   DEBUG_ASSERT(exclusive_upper_bound - 1 <= mask);
