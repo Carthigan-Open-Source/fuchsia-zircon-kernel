@@ -7,23 +7,20 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_FFI_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_FFI_H_
 
-#include <zircon/types.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include <fbl/ref_counted.h>
+#include <kernel/ffi.h>
 
 #include "vm/vm_aspace.h"
 
 extern "C" {
 
 fbl::RefCounted<VmAspace>* cpp_vm_aspace_get_ref_counted(VmAspace* aspace);
-void* cpp_vm_aspace_state(VmAspace* aspace);
-void* cpp_vm_aspace_canary(VmAspace* aspace);
-VmAspace* cpp_vm_aspace_create(VmAspace::Type type, const char* name);
-VmAspace* cpp_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Type type,
-                                         const char* name, VmAspace::ShareOpt share_opt);
-VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted, const char* name);
-VmAspace* cpp_vm_aspace_kernel_aspace();
-void cpp_vm_aspace_kernel_aspace_init_pre_heap();
-zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace);
-void cpp_vm_aspace_free(VmAspace* aspace);
+void cpp_vm_aspace_construct(ffi::Uninitialized<VmAspace>* storage, vaddr_t base, size_t size,
+                             uint8_t type, const char* name, size_t name_len);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_FFI_H_

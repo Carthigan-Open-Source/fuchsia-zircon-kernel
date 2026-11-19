@@ -265,11 +265,13 @@ extern "C" fn rust_vm_get_kernel_heap_size() -> usize {
 ///
 /// # Safety
 ///
-/// Must be called at most once during single-threaded early boot before `heap_init` or `vm_init`,
-/// while `gPhysHandoff` is valid.
+/// Must be called at most once on the boot CPU before `heap_init`, `vm_init`, or any other thread
+/// runs, after `thread::init_early()`, `ASPACES_LIST` and PMM initialization, and
+/// `arch_prevm_init`, and before any other use of the kernel address space, while `gPhysHandoff`
+/// is valid.
 pub(crate) unsafe fn vm_init_preheap() {
     // Initialize VMM data structures.
-    // SAFETY: The caller guarantees single-threaded early-boot execution at most once.
+    // SAFETY: The caller upholds the requirements of `kernel_aspace_init_pre_heap`.
     unsafe { VmAspace::kernel_aspace_init_pre_heap() };
 
     let root_vmar = VmAspace::kernel_aspace().root_vmar().expect("kernel root VMAR initialized");

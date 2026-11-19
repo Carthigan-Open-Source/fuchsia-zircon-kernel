@@ -859,7 +859,7 @@ impl VmAddressRegion {
     }
 
     /// Creates a root region. This will span the entire aspace.
-    fn create_root_locked(
+    pub(super) fn create_root_locked(
         aspace: &VmAspace,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1483,7 +1483,7 @@ impl VmAddressRegion {
         Ok(())
     }
 
-    fn destroy_locked(
+    pub(super) fn destroy_locked(
         this: RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -3827,49 +3827,6 @@ pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy(
 ) -> zx_status_t {
     // SAFETY: `this` points to a live `VmAddressRegionOrMapping`.
     Status::result_into_raw(unsafe { &*this }.destroy())
-}
-
-/// # Safety
-///
-/// `this` points to a live `VmAddressRegionOrMapping`. The region lock and the aspace lock are held
-/// and the object lock is not held, and the children of the parent are not being iterated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_or_mapping_destroy_locked(
-    this: *const VmAddressRegionOrMapping,
-) -> zx_status_t {
-    // SAFETY: `this` points to a live `VmAddressRegionOrMapping`.
-    let this = RefPtr::from_ref(unsafe { &*this });
-    // SAFETY: The region lock is held by the caller.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held by the caller.
-    let mut aspace_token = unsafe { LockToken::new() };
-    Status::result_into_raw(VmAddressRegionOrMapping::destroy_locked(
-        this,
-        &mut region_token,
-        &mut aspace_token,
-    ))
-}
-
-/// # Safety
-///
-/// The region lock and the aspace lock of `aspace` are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_create_root_locked(
-    aspace: &VmAspace,
-    vmar_flags: u32,
-    out: &mut MaybeUninit<RefPtr<VmAddressRegion>>,
-) -> Result<(), Status> {
-    // SAFETY: The region lock is held.
-    let mut region_token = unsafe { LockToken::new() };
-    // SAFETY: The aspace lock is held.
-    let mut aspace_token = unsafe { LockToken::new() };
-    out.write(VmAddressRegion::create_root_locked(
-        aspace,
-        &mut region_token,
-        &mut aspace_token,
-        vmar_flags,
-    )?);
-    Ok(())
 }
 
 /// # Safety

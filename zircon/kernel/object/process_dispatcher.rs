@@ -315,7 +315,7 @@ pub struct ProcessDispatcherState {
     /// architecture does not support unified aspaces.
     ///
     /// Declared before `restricted_aspace` and `shareable_state` so that its `RefPtr<VmAspace>`
-    /// drops first: `VmAspace::~VmAspace` destroys the underlying `ArchVmAspace`, and a unified
+    /// drops first: `VmAspace::destruct` destroys the underlying `ArchVmAspace`, and a unified
     /// page table must release its references to the constituent restricted and shared page tables
     /// before either constituent `VmAspace` is destroyed.
     ///
@@ -632,8 +632,10 @@ impl ProcessDispatcher {
         };
 
         // SAFETY: `new_process` was just allocated and has not been initialized or published, and
-        // `shared_proc` is a published shared process whose `shareable_state` was initialized with
-        // `ShareOpt::Shared`.
+        // `shared_proc` is a published shared process whose `shareable_state` was initialized over
+        // `[SHARED_ASPACE_BASE, SHARED_ASPACE_BASE + SHARED_ASPACE_SIZE)` with `ShareOpt::Shared`.
+        // `new_process` is a `KernelHandle`, so `on_zero_handles` runs `finish_dead_transition`
+        // (directly, or once the last thread exits) before the process is dropped.
         unsafe {
             new_process.dispatcher().initialize_shared(SharedAspaceType::Shared)?;
         }
@@ -855,7 +857,9 @@ impl ProcessDispatcher {
     /// `self.state().shareable_state` must be freshly created (`share_count() == 1`) and
     /// uninitialized; when `type_ == SharedAspaceType::Shared`, `self.state().shareable_state`
     /// must already have been initialized (`ShareableProcessState::initialize` returned `true`)
-    /// with `ShareOpt::Shared`.
+    /// over `[SHARED_ASPACE_BASE, SHARED_ASPACE_BASE + SHARED_ASPACE_SIZE)` with
+    /// `ShareOpt::Shared`, and `self` must run `finish_dead_transition` before its last reference
+    /// is dropped.
     unsafe fn initialize_shared(&self, type_: SharedAspaceType) -> Result<(), Status> {
         ltrace_entry_obj!(self);
 
@@ -890,25 +894,29 @@ impl ProcessDispatcher {
                 ShareOpt::Restricted,
             )
             .ok_or(Status::NO_MEMORY)?;
-            let restricted_aspace_ptr = RefPtr::as_ptr(&restricted_aspace).cast_mut();
             // SAFETY: `guard` holds `lock`, and `initialize_shared` is the only writer of
             // the cell.
-            let _ = unsafe {
-                self.state().restricted_aspace.set(restricted_aspace, guard.as_mut().token_mut())
+            let restricted_aspace = unsafe {
+                self.state()
+                    .restricted_aspace
+                    .get_or_init(|| restricted_aspace, guard.as_mut().token_mut())
             };
             // Create the unified address space.
             let name = kprint::kformat!(&mut aspace_name, "proc(unified):{:u}", self.get_koid());
             // SAFETY: For `SharedAspaceType::Shared`, the caller guarantees `shareable_state` was
-            // initialized with `ShareOpt::Shared`, and `restricted_aspace_ptr` is the restricted
-            // aspace created just above, which the cell now keeps alive.
-            let unified_aspace = unsafe {
-                VmAspace::create_unified(
-                    core::ptr::from_ref(self.state().shareable_state.aspace()).cast_mut(),
-                    restricted_aspace_ptr,
-                    name,
-                )
-            }
-            .ok_or(Status::NO_MEMORY)?;
+            // initialized.
+            let shared_aspace = unsafe { self.state().shareable_state.aspace() };
+            // SAFETY: `shared_aspace` and `restricted_aspace` were created with `ShareOpt::Shared`
+            // and `ShareOpt::Restricted`, with the private range below the shared range and
+            // sharing no top-level page table entry; `restricted_aspace` was just created, so it
+            // has no mappings and is not part of another unified aspace. The caller guarantees that
+            // `finish_dead_transition` runs, which destroys `unified_aspace`. Its only reference is
+            // the one this process stores below, and the process holds strong references to
+            // `restricted_aspace` and `shared_aspace` (through `shareable_state`) in fields that
+            // field order drops after it.
+            let unified_aspace =
+                unsafe { VmAspace::create_unified(shared_aspace, restricted_aspace, name) }
+                    .ok_or(Status::NO_MEMORY)?;
             // SAFETY: `guard` holds `lock`, and `initialize_shared` is the only writer of
             // the cell.
             let _ = unsafe {

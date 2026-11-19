@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_
 
-#include <assert.h>
 #include <lib/crypto/prng.h>
 #include <zircon/types.h>
 
@@ -23,14 +22,14 @@
 #include <vm/vm_constants.h>
 
 class VmAddressRegion;
-class VmMapping;
 class VmAddressRegionOrMapping;
 
 class VmAspace;
 extern "C" void cpp_vm_aspace_free(VmAspace* aspace);
-extern "C" void cpp_vm_aspace_kernel_aspace_init_pre_heap();
 extern "C" void* cpp_vm_aspace_state(VmAspace* aspace);
 extern "C" void* cpp_vm_aspace_canary(VmAspace* aspace);
+extern "C" VmAspace* cpp_vm_aspace_new(vaddr_t base, size_t size, uint8_t type, const char* name,
+                                       size_t name_len);
 
 // Layout of the Rust `VmAspaceState` (vm_aspace.rs), which owns the C++ objects below at these
 // offsets. The aspace lock comes first; then come the Rust-defined fields
@@ -97,20 +96,6 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
   static fbl::RefPtr<VmAspace> Create(vaddr_t base, size_t size, Type type, const char* name,
                                       ShareOpt share_opt);
 
-  // Create a unified address space that consists of the given constituent address spaces.
-  //
-  // The passed in address spaces must meet the following criteria:
-  // 1. They must manage non-overlapping regions.
-  // 2. The shared VmAspace must have been created with the shared argument set to true.
-  //
-  // Although reference counted, the returned VmAspace must be explicitly destroyed via Destroy.
-  // Note that it must be Destroy()'d before the shared and restricted VmAspaces; Destroy()'ing the
-  // constituent VmAspaces before Destroy()'ing this one will trigger asserts.
-  //
-  // Returns null on failure (e.g. due to resource starvation).
-  static fbl::RefPtr<VmAspace> CreateUnified(VmAspace* shared, VmAspace* restricted,
-                                             const char* name);
-
   // Destroy this address space.
   //
   // Destroy does not free this object, but rather allows it to be freed when the last retaining
@@ -132,7 +117,7 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
   bool is_destroyed() const;
 
   // accessor for singleton kernel address space
-  static VmAspace* kernel_aspace() { return kernel_aspace_; }
+  static VmAspace* kernel_aspace();
 
   // Convenience method for traversing the tree of VMARs to find the deepest
   // VMAR in the tree that includes *va*.
@@ -150,7 +135,6 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
   // Share the aspace lock with VmAddressRegion/VmMapping so they can serialize
   // changes to the aspace.
   friend class VmAddressRegionOrMapping;
-  friend class VmAddressRegion;
   Lock<CriticalMutex>* lock() const {
     return state_member<Lock<CriticalMutex>>(kVmAspaceStateLockOffset);
   }
@@ -163,18 +147,8 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
  private:
   friend lazy_init::Access;
 
-  // Represents the ALSR configuration for a VmAspace. This is grouped in a struct so it can be
-  // conveniently grouped together as it is const over the lifetime of a VmAspace.
-  struct AslrConfig {
-    bool enabled;
-    uint8_t entropy_bits;
-    uint8_t compact_entropy_bits;
-    // We record the PRNG seed to enable reproducible debugging.
-    uint8_t seed[crypto::Prng::kMinEntropy];
-  };
-
-  // can only be constructed via factory or LazyInit
-  VmAspace(vaddr_t base, size_t size, Type type, const AslrConfig& aslr_config, const char* name);
+  // can only be constructed via cpp_vm_aspace_new or cpp_vm_aspace_construct
+  VmAspace(vaddr_t base, size_t size, Type type, const char* name, size_t name_len);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmAspace);
 
@@ -184,22 +158,8 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
   friend void ::cpp_vm_aspace_free(VmAspace* aspace);
   friend void* ::cpp_vm_aspace_state(VmAspace* aspace);
   friend void* ::cpp_vm_aspace_canary(VmAspace* aspace);
-
-  // complete initialization, may fail in OOM cases
-  zx_status_t Init(ShareOpt share_opt);
-
-  void InitializeAslr();
-
-  static AslrConfig CreateAslrConfig(Type type);
-
-  void AssertCanary() const;
-  void set_aspace_destroyed_locked() TA_REQ(lock());
-  const uint8_t* aslr_seed() const;
-  fbl::RefPtr<VmAddressRegion>& root_vmar_locked() TA_REQ(lock());
-  fbl::RefPtr<VmMapping>& vdso_code_mapping_locked() TA_REQ(lock());
-
-  // Returns whether this aspace is currently set to be a high memory priority.
-  bool IsHighMemoryPriority() const;
+  friend VmAspace* ::cpp_vm_aspace_new(vaddr_t base, size_t size, uint8_t type, const char* name,
+                                       size_t name_len);
 
   // Rust canary, first so that it fills the hole after the reference count.
   OpaqueStorage<kVmAspaceCanarySize, kVmAspaceCanaryAlign> canary_storage_;
@@ -210,38 +170,22 @@ class VmAspace : public fbl::RefCounted<VmAspace> {
   T* state_member(size_t offset) const {
     return reinterpret_cast<T*>(const_cast<ktl::byte*>(opaque_storage_.bytes) + offset);
   }
-
-  crypto::Prng& aslr_prng() { return *state_member<crypto::Prng>(kVmAspaceStateAslrPrngOffset); }
-
-  // initialization routines need to construct the singleton kernel address space
-  // at a particular points in the bootup process
-  static void KernelAspaceInitPreHeap();
-  static VmAspace* kernel_aspace_;
-  friend void ::cpp_vm_aspace_kernel_aspace_init_pre_heap();
 };
 
 extern "C" {
 void rust_vm_aspace_state_init(void* canary_storage, void* storage, vaddr_t base, size_t size,
-                               VmAspace::Type type, const void* aslr_config, const char* name,
-                               uint8_t arch_flags);
-void rust_vm_aspace_destruct(void* canary_storage, void* storage);
-bool rust_vm_aspace_state_aspace_destroyed(void* storage);
-fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_state_root_vmar(void* storage);
-fbl::RefPtr<VmMapping>* rust_vm_aspace_state_vdso_code_mapping(void* storage);
-void rust_vm_aspace_assert_canary(const VmAspace* aspace);
+                               VmAspace::Type type, const char* name, size_t name_len);
+VmAspace* rust_vm_aspace_create(VmAspace::Type type, const char* name);
+VmAspace* rust_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::Type type,
+                                          const char* name, VmAspace::ShareOpt share_opt);
+void rust_vm_aspace_destruct(VmAspace* aspace);
+zx_status_t rust_vm_aspace_destroy(VmAspace* aspace);
+VmAspace* rust_vm_aspace_kernel_aspace();
 const char* rust_vm_aspace_name(const VmAspace* aspace);
 bool rust_vm_aspace_is_user(const VmAspace* aspace);
-const uint8_t* rust_vm_aspace_aslr_seed(const VmAspace* aspace);
-void rust_vm_aspace_set_aspace_destroyed_locked(VmAspace* aspace);
-void rust_vm_aspace_list_push_back(VmAspace* aspace);
-void rust_vm_aspace_list_push_front(VmAspace* aspace);
-void rust_vm_aspace_list_erase(VmAspace* aspace);
-fbl::RefPtr<VmAddressRegion>* rust_vm_aspace_root_vmar_ptr_locked(VmAspace* aspace);
-fbl::RefPtr<VmMapping>* rust_vm_aspace_vdso_code_mapping_ptr_locked(VmAspace* aspace);
 zx_status_t rust_vm_aspace_alloc_physical(VmAspace* aspace, const char* name, size_t size,
                                           void** ptr, uint8_t align_pow2, paddr_t paddr,
                                           uint vmm_flags, arch_mmu_flags_t arch_mmu_flags);
-bool rust_vm_aspace_is_high_memory_priority(const VmAspace* aspace);
 VmAddressRegionOrMapping* rust_vm_aspace_find_region(VmAspace* aspace, vaddr_t va);
 bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
 VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
@@ -249,20 +193,6 @@ VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
 
 inline const char* VmAspace::name() const { return rust_vm_aspace_name(this); }
 inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
-inline fbl::RefPtr<VmMapping>& VmAspace::vdso_code_mapping_locked() {
-  return *rust_vm_aspace_vdso_code_mapping_ptr_locked(this);
-}
-inline void VmAspace::AssertCanary() const { rust_vm_aspace_assert_canary(this); }
-inline void VmAspace::set_aspace_destroyed_locked() {
-  rust_vm_aspace_set_aspace_destroyed_locked(this);
-}
-inline const uint8_t* VmAspace::aslr_seed() const { return rust_vm_aspace_aslr_seed(this); }
-inline fbl::RefPtr<VmAddressRegion>& VmAspace::root_vmar_locked() {
-  return *rust_vm_aspace_root_vmar_ptr_locked(this);
-}
-
-inline bool VmAspace::IsHighMemoryPriority() const {
-  return rust_vm_aspace_is_high_memory_priority(this);
-}
+inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace(); }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ASPACE_H_

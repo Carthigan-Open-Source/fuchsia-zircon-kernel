@@ -7,6 +7,7 @@
 //! Kernel cryptography.
 
 pub mod entropy;
+pub mod global_prng;
 pub mod prng;
 
 pub use prng::Prng;

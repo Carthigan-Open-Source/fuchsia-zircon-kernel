@@ -41,8 +41,8 @@ mod aspace_rs {
         MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
     };
     use crate::vm::vm_aspace::{
-        ShareOpt, Type, VmAspace, VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass,
-        VmUsage, vmm_flag,
+        GUEST_PHYSICAL_ASPACE_BASE, GUEST_PHYSICAL_ASPACE_SIZE, ShareOpt, Type, VmAspace,
+        VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmUsage, vmm_flag,
     };
     use crate::vm::vm_mapping::VmMapping;
     use crate::vm::vm_object::{Resizability, SnapshotType, VmObject, VmObjectReadWriteOptions};
@@ -66,7 +66,6 @@ mod aspace_rs {
         assert_eq, assert_err, assert_nonnull, assert_ok, assert_true, expect_eq, expect_err,
         expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
     };
-    use zr::ToMutPtr;
     use zx_status::Status;
 
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
@@ -206,15 +205,11 @@ mod aspace_rs {
     /// Verifies that creating an address space with out-of-range bounds fails.
     #[test]
     fn vmaspace_create_invalid_ranges() {
-        // These are defined in vm_aspace.cc.
-        const GUEST_PHYSICAL_ASPACE_BASE: usize = 0;
-        const GUEST_PHYSICAL_ASPACE_SIZE: usize = 1usize << crate::arch_rs::MMU_GUEST_SIZE_SHIFT;
-
         // Test when base < valid base.
         expect_true!(
             VmAspace::create_with_opts(
-                USER_ASPACE_BASE - 1,
-                4096,
+                USER_ASPACE_BASE - PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
                 Type::User,
                 b"test",
                 ShareOpt::None
@@ -223,8 +218,8 @@ mod aspace_rs {
         );
         expect_true!(
             VmAspace::create_with_opts(
-                KERNEL_ASPACE_BASE - 1,
-                4096,
+                KERNEL_ASPACE_BASE - PAGE_SIZE_USIZE,
+                PAGE_SIZE_USIZE,
                 Type::Kernel,
                 b"test",
                 ShareOpt::None
@@ -233,8 +228,8 @@ mod aspace_rs {
         );
         expect_true!(
             VmAspace::create_with_opts(
-                GUEST_PHYSICAL_ASPACE_BASE.wrapping_sub(1),
-                4096,
+                GUEST_PHYSICAL_ASPACE_BASE.wrapping_sub(PAGE_SIZE_USIZE),
+                PAGE_SIZE_USIZE,
                 Type::GuestPhysical,
                 b"test",
                 ShareOpt::None
@@ -246,7 +241,7 @@ mod aspace_rs {
         expect_true!(
             VmAspace::create_with_opts(
                 USER_ASPACE_BASE,
-                USER_ASPACE_SIZE + 1,
+                USER_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::User,
                 b"test",
                 ShareOpt::None
@@ -256,7 +251,7 @@ mod aspace_rs {
         expect_true!(
             VmAspace::create_with_opts(
                 KERNEL_ASPACE_BASE,
-                KERNEL_ASPACE_SIZE + 1,
+                KERNEL_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::Kernel,
                 b"test",
                 ShareOpt::None
@@ -266,13 +261,84 @@ mod aspace_rs {
         expect_true!(
             VmAspace::create_with_opts(
                 GUEST_PHYSICAL_ASPACE_BASE,
-                GUEST_PHYSICAL_ASPACE_SIZE + 1,
+                GUEST_PHYSICAL_ASPACE_SIZE + PAGE_SIZE_USIZE,
                 Type::GuestPhysical,
                 b"test",
                 ShareOpt::None
             )
             .is_none()
         );
+
+        // Test when size is 0.
+        expect_true!(
+            VmAspace::create_with_opts(USER_ASPACE_BASE, 0, Type::User, b"test", ShareOpt::None)
+                .is_none()
+        );
+        expect_true!(
+            VmAspace::create_with_opts(
+                GUEST_PHYSICAL_ASPACE_BASE,
+                0,
+                Type::GuestPhysical,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+
+        // Test when base or size is not page aligned.
+        expect_true!(
+            VmAspace::create_with_opts(
+                USER_ASPACE_BASE + 1,
+                PAGE_SIZE_USIZE,
+                Type::User,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+        expect_true!(
+            VmAspace::create_with_opts(
+                USER_ASPACE_BASE,
+                PAGE_SIZE_USIZE + 1,
+                Type::User,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+        expect_true!(
+            VmAspace::create_with_opts(
+                GUEST_PHYSICAL_ASPACE_BASE + 1,
+                PAGE_SIZE_USIZE,
+                Type::GuestPhysical,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+        expect_true!(
+            VmAspace::create_with_opts(
+                GUEST_PHYSICAL_ASPACE_BASE,
+                PAGE_SIZE_USIZE + 1,
+                Type::GuestPhysical,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+
+        // Test kernel ranges, which only the singleton kernel aspace may cover.
+        expect_true!(
+            VmAspace::create_with_opts(
+                KERNEL_ASPACE_BASE,
+                PAGE_SIZE_USIZE,
+                Type::Kernel,
+                b"test",
+                ShareOpt::None
+            )
+            .is_none()
+        );
+        expect_true!(VmAspace::create(Type::Kernel, b"test").is_none());
     }
 
     /// Allocates a vm address space object directly, maps something on it, and drops it.
@@ -641,17 +707,18 @@ mod aspace_rs {
             b"test shared aspace",
             ShareOpt::Shared,
         ));
-        // SAFETY: `shared_aspace` and `restricted_aspace` are valid and were created as shared and
-        // restricted respectively.
+        // SAFETY: `shared_aspace` and `restricted_aspace` were created as shared and restricted
+        // respectively, with `restricted_aspace` below `shared_aspace` and sharing no top-level
+        // page table entry. `restricted_aspace` was just created and nothing has been mapped into
+        // it or built from it, so it has no mappings and is not part of another unified aspace.
+        // `_cleanup_aspace` destroys `unified_aspace`, which is its only reference, or panics,
+        // which halts the kernel, and reverse declaration order drops it before the strong
+        // references `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
-            VmAspace::create_unified(
-                (*shared_aspace).to_mut_ptr(),
-                (*restricted_aspace).to_mut_ptr(),
-                b"test unified aspace",
-            )
+            VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
         });
         let _cleanup_aspace = zr::defer(|| {
-            let _ = unified_aspace.destroy();
+            unified_aspace.destroy().expect("destroy unified aspace");
             let _ = restricted_aspace.destroy();
             let _ = shared_aspace.destroy();
         });
@@ -693,18 +760,19 @@ mod aspace_rs {
             b"test shared aspace",
             ShareOpt::Shared,
         ));
-        // SAFETY: `shared_aspace` and `restricted_aspace` are valid and were created as shared and
-        // restricted respectively.
+        // SAFETY: `shared_aspace` and `restricted_aspace` were created as shared and restricted
+        // respectively, with `restricted_aspace` below `shared_aspace` and sharing no top-level
+        // page table entry. `restricted_aspace` was just created and nothing has been mapped into
+        // it or built from it, so it has no mappings and is not part of another unified aspace.
+        // `_cleanup_aspace` destroys `unified_aspace`, which is its only reference, or panics,
+        // which halts the kernel, and reverse declaration order drops it before the strong
+        // references `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
-            VmAspace::create_unified(
-                (*shared_aspace).to_mut_ptr(),
-                (*restricted_aspace).to_mut_ptr(),
-                b"test unified aspace",
-            )
+            VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
         });
 
         let _cleanup_aspace = zr::defer(|| {
-            let _ = unified_aspace.destroy();
+            unified_aspace.destroy().expect("destroy unified aspace");
             let _ = restricted_aspace.destroy();
             let _ = shared_aspace.destroy();
         });

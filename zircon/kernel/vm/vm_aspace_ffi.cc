@@ -4,7 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <fbl/alloc_checker.h>
 #include <vm/vm_aspace_ffi.h>
+
+static_assert(sizeof(ffi::Uninitialized<VmAspace>) == sizeof(VmAspace));
+static_assert(alignof(ffi::Uninitialized<VmAspace>) == alignof(VmAspace));
 
 extern "C" {
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language
@@ -18,31 +22,19 @@ FFI_ALWAYS_INLINE void* cpp_vm_aspace_state(VmAspace* aspace) { return &aspace->
 
 FFI_ALWAYS_INLINE void* cpp_vm_aspace_canary(VmAspace* aspace) { return &aspace->canary_storage_; }
 
-FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_create(VmAspace::Type type, const char* name) {
-  auto aspace = VmAspace::Create(type, name);
-  return fbl::ExportToRawPtr(&aspace);
+FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_new(vaddr_t base, size_t size, uint8_t type,
+                                              const char* name, size_t name_len) {
+  fbl::AllocChecker ac;
+  VmAspace* aspace =
+      new (&ac) VmAspace(base, size, static_cast<VmAspace::Type>(type), name, name_len);
+  return ac.check() ? aspace : nullptr;
 }
 
-FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_create_with_opts(vaddr_t base, size_t size,
-                                                           VmAspace::Type type, const char* name,
-                                                           VmAspace::ShareOpt share_opt) {
-  auto aspace = VmAspace::Create(base, size, type, name, share_opt);
-  return fbl::ExportToRawPtr(&aspace);
+FFI_ALWAYS_INLINE void cpp_vm_aspace_construct(ffi::Uninitialized<VmAspace>* storage, vaddr_t base,
+                                               size_t size, uint8_t type, const char* name,
+                                               size_t name_len) {
+  storage->Initialize(base, size, static_cast<VmAspace::Type>(type), name, name_len);
 }
-
-FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_create_unified(VmAspace* shared, VmAspace* restricted,
-                                                         const char* name) {
-  auto aspace = VmAspace::CreateUnified(shared, restricted, name);
-  return fbl::ExportToRawPtr(&aspace);
-}
-
-FFI_ALWAYS_INLINE VmAspace* cpp_vm_aspace_kernel_aspace() { return VmAspace::kernel_aspace(); }
-
-FFI_ALWAYS_INLINE void cpp_vm_aspace_kernel_aspace_init_pre_heap() {
-  VmAspace::KernelAspaceInitPreHeap();
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_aspace_destroy(VmAspace* aspace) { return aspace->Destroy(); }
 
 FFI_ALWAYS_INLINE void cpp_vm_aspace_free(VmAspace* aspace) { delete aspace; }
 }

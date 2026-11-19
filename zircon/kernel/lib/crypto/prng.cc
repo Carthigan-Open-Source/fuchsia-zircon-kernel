@@ -153,6 +153,11 @@ FFI_ALWAYS_INLINE void cpp_crypto_prng_construct(ffi::Uninitialized<crypto::Prng
 
 FFI_ALWAYS_INLINE void cpp_crypto_prng_destruct(crypto::Prng* prng) { ktl::destroy_at(prng); }
 
+FFI_ALWAYS_INLINE void cpp_crypto_prng_add_entropy(crypto::Prng* prng, const void* data,
+                                                   size_t size) {
+  prng->AddEntropy(data, size);
+}
+
 FFI_ALWAYS_INLINE uint64_t cpp_crypto_prng_rand_int(crypto::Prng* prng,
                                                     uint64_t exclusive_upper_bound) {
   return prng->RandInt(exclusive_upper_bound);

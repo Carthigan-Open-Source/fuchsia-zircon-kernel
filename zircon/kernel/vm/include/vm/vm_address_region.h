@@ -103,7 +103,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
  public:
   void AddRef() const;
   bool Release() const;
-  void Adopt() const;
 
   // If a VMO-mapping, unmap all pages and remove dependency on vm object it has a ref to.
   // Otherwise recursively destroy child VMARs and transition to the DEAD state.
@@ -148,8 +147,6 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
   VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags, VmAspace* aspace,
                            VmAddressRegion* parent, bool is_mapping);
 
-  zx_status_t DestroyLocked() TA_REQ(lock()) TA_REQ(region_lock());
-
   OpaqueStorage<kVmAddressRegionOrMappingStateSize, kVmAddressRegionOrMappingStateAlign>
       opaque_storage_;
 };
@@ -161,8 +158,6 @@ void rust_vm_address_region_or_mapping_state_init(void* storage, vaddr_t base, s
 void rust_vm_address_region_or_mapping_destruct(VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_recycle(VmAddressRegionOrMapping* region_or_mapping);
 zx_status_t rust_vm_address_region_or_mapping_destroy(VmAddressRegionOrMapping* region_or_mapping);
-zx_status_t rust_vm_address_region_or_mapping_destroy_locked(
-    VmAddressRegionOrMapping* region_or_mapping);
 vaddr_t rust_vm_address_region_or_mapping_base(const VmAddressRegionOrMapping* region_or_mapping);
 size_t rust_vm_address_region_or_mapping_size(const VmAddressRegionOrMapping* region_or_mapping);
 uint32_t rust_vm_address_region_or_mapping_flags(const VmAddressRegionOrMapping* region_or_mapping);
@@ -193,17 +188,11 @@ inline void VmAddressRegionOrMapping::fbl_recycle() {
 inline zx_status_t VmAddressRegionOrMapping::Destroy() {
   return rust_vm_address_region_or_mapping_destroy(this);
 }
-inline zx_status_t VmAddressRegionOrMapping::DestroyLocked() {
-  return rust_vm_address_region_or_mapping_destroy_locked(this);
-}
 inline void VmAddressRegionOrMapping::AddRef() const {
   rust_vm_address_region_or_mapping_ref_counted(this)->AddRef();
 }
 inline bool VmAddressRegionOrMapping::Release() const {
   return rust_vm_address_region_or_mapping_ref_counted(this)->Release();
-}
-inline void VmAddressRegionOrMapping::Adopt() const {
-  rust_vm_address_region_or_mapping_ref_counted(this)->Adopt();
 }
 
 inline vaddr_t VmAddressRegionOrMapping::base() const {
@@ -239,10 +228,6 @@ const VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges_const(
 class VmAddressRegion final : public VmAddressRegionOrMapping,
                               public fbl::Recyclable<VmAddressRegion> {
  public:
-  // Creates a root region.  This will span the entire aspace
-  static zx_status_t CreateRootLocked(VmAspace& aspace, uint32_t vmar_flags,
-                                      fbl::RefPtr<VmAddressRegion>* out)
-      TA_REQ(aspace.region_lock()) TA_REQ(aspace.lock());
   // Creates a subregion of this region
   zx_status_t CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
                             const char* name, fbl::RefPtr<VmAddressRegion>* out);
@@ -283,7 +268,6 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   AttributionCounts GetAttributedMemory() const;
 
  protected:
-  friend class VmAspace;
   friend lazy_init::Access;
 
   // Should be considered private and Create...() should be used instead.
@@ -311,8 +295,6 @@ extern "C" {
 void rust_vm_address_region_state_init(void* storage, const char* name, size_t name_len);
 void rust_vm_address_region_destruct(void* storage);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
-zx_status_t rust_vm_address_region_create_root_locked(VmAspace* aspace, uint32_t vmar_flags,
-                                                      VmAddressRegion** out);
 zx_status_t rust_vm_address_region_reserve_space(VmAddressRegion* vmar, const char* name,
                                                  vaddr_t base, size_t size,
                                                  arch_mmu_flags_t arch_mmu_flags);
@@ -330,7 +312,6 @@ void rust_vm_address_region_recycle(VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,
                                            arch_mmu_flags_t new_arch_mmu_flags,
                                            VmAddressRegionOpChildren op_children);
-VmAddressRegion* rust_vm_address_region_kernel_root_init(VmAspace* kernel_aspace);
 VmAddressRegionOrMapping* rust_vm_address_region_find_region(VmAddressRegion* vmar, vaddr_t addr);
 void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
                                                   VmObject::AttributionCounts* out_counts);
@@ -344,16 +325,6 @@ inline VmAddressRegion::VmAddressRegion(vaddr_t base, size_t size, uint32_t vmar
 }
 inline VmAddressRegion::~VmAddressRegion() { rust_vm_address_region_destruct(&opaque_storage_); }
 inline void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
-inline zx_status_t VmAddressRegion::CreateRootLocked(VmAspace& aspace, uint32_t vmar_flags,
-                                                     fbl::RefPtr<VmAddressRegion>* out) {
-  VmAddressRegion* vmar;
-  zx_status_t status = rust_vm_address_region_create_root_locked(&aspace, vmar_flags, &vmar);
-  if (status != ZX_OK) {
-    return status;
-  }
-  *out = fbl::ImportFromRawPtr(vmar);
-  return ZX_OK;
-}
 inline zx_status_t VmAddressRegion::CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2,
                                                   uint32_t vmar_flags, const char* name,
                                                   fbl::RefPtr<VmAddressRegion>* out) {

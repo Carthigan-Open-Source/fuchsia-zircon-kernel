@@ -46,7 +46,6 @@ source_set("vm") {
     "//src/lib/lazy_init",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/btree",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/counters",
@@ -413,7 +412,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   notice_year = 2026
   var_allowlist = [ "kVmAspaceState.*" ]
   type_allowlist = [
-    "VmAspace_AslrConfig",
     "VmAspace_ShareOpt",
     "VmAspace_Type",
     "VmAspace",
@@ -422,14 +420,10 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   function_blocklist = [ "VmAspace_.*" ]
   function_allowlist = [
     "cpp_vm_aspace_canary",
-    "cpp_vm_aspace_create",
-    "cpp_vm_aspace_create_unified",
-    "cpp_vm_aspace_create_with_opts",
-    "cpp_vm_aspace_destroy",
+    "cpp_vm_aspace_construct",
     "cpp_vm_aspace_free",
     "cpp_vm_aspace_get_ref_counted",
-    "cpp_vm_aspace_kernel_aspace",
-    "cpp_vm_aspace_kernel_aspace_init_pre_heap",
+    "cpp_vm_aspace_new",
     "cpp_vm_aspace_state",
   ]
 
@@ -444,7 +438,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   raw_lines = [
     "#![no_std]",
 
-    "use zx_types::zx_status_t;",
     "use zx_types::zx_vaddr_t as vaddr_t;",
   ]
   expect_lints = [

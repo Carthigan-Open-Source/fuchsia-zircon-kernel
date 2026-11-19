@@ -6,6 +6,7 @@
 
 use crate::arch_rs::ints_disabled;
 use crate::counters::define_kcounter;
+use crate::crypto::global_prng;
 use crate::instrumentation::asan::ASAN_PMM_FREE_MAGIC;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::event::{AutounsignalEvent, Event};
@@ -225,7 +226,6 @@ impl PinnedDrop for FreeLoanedPagesHolder {
 
 unsafe extern "C" {
     fn rand_r(seed: *mut usize) -> core::ffi::c_int;
-    fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
 }
 
 /// Poisons the KASAN shadow memory covering `page` with `value`.
@@ -2249,13 +2249,10 @@ impl PmmNode {
         if cfg!(debug_assertions) {
             ksync::lock!(let mut guard = self.lock.lock());
             let token = guard.as_mut().token_mut();
-            // SAFETY: cpp_global_prng_draw writes size bytes into buffer.
-            unsafe {
-                cpp_global_prng_draw(
-                    (self.random_should_wait_seed.get_mut(token) as *mut usize).cast(),
-                    core::mem::size_of::<usize>(),
-                );
-            }
+            let mut seed = [0u8; core::mem::size_of::<usize>()];
+            global_prng::draw(&mut seed);
+            // SAFETY: `token` belongs to `self.lock`, which guards `random_should_wait_seed`.
+            *unsafe { self.random_should_wait_seed.get_mut(token) } = usize::from_ne_bytes(seed);
         }
     }
 

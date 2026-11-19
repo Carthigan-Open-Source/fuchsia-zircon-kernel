@@ -59,6 +59,7 @@ kernel_rust_mod("crypto-rs") {
     "entropy/jitterentropy_collector.rs",
     "entropy/mod.rs",
     "entropy/quality_test.rs",
+    "global_prng.rs",
     "mod.rs",
     "prng.rs",
   ]
@@ -103,7 +104,10 @@ static_library("crypto") {
 
 kernel_bindgen_crate("crypto-bindings") {
   visibility = [ "//zircon/kernel/*" ]
-  headers = [ "include/lib/crypto/prng_ffi.h" ]
+  headers = [
+    "include/lib/crypto/global_prng.h",
+    "include/lib/crypto/prng_ffi.h",
+  ]
   non_rust_deps = [ ":headers" ]
   cpp = true
 
@@ -113,9 +117,11 @@ kernel_bindgen_crate("crypto-bindings") {
   opaque_types = [ "crypto::Prng" ]
   function_blocklist = [ "crypto::Prng_.*" ]
   function_allowlist = [
+    "cpp_crypto_prng_add_entropy",
     "cpp_crypto_prng_construct",
     "cpp_crypto_prng_destruct",
     "cpp_crypto_prng_rand_int",
+    "cpp_global_prng_draw",
   ]
   var_allowlist = [ "kCryptoPrng.*" ]
   expect_lints = [ "non_upper_case_globals" ]
