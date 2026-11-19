@@ -173,9 +173,7 @@
 
 .macro .cfi.iframe.exc.start.el1
   // The previous SP is what it was on entry, which is now the CFA.
-#ifndef __clang__ // TODO(https://fxbug.dev/323770291): missing .cfi_* support
   .cfi_val_offset sp, 0
-#endif
 .endm
 
 // Set up the iframe when coming from EL1, and restore kernel invariants.
