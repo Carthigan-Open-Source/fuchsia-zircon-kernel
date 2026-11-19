@@ -190,9 +190,9 @@ constexpr size_t kVmObjectDispatcherStateAlign = 8;
 constexpr size_t kVmObjectDispatcherStateOffset = 56;
 
 // Size, alignment, and offset for InterruptDispatcherState.
-constexpr size_t kInterruptDispatcherStateSize = 296 + (2 * kLockClassIdSize);
+constexpr size_t kInterruptDispatcherStateSize = 352 + (2 * kLockClassIdSize);
 constexpr size_t kInterruptDispatcherStateAlign = 8;
-constexpr size_t kInterruptDispatcherStateOffset = 56;
+constexpr size_t kInterruptDispatcherStateOffset = 48;
 
 // Size, alignment, and offset for PortDispatcherState.
 constexpr size_t kPortDispatcherStateSize = 176 + (2 * kLockClassIdSize);

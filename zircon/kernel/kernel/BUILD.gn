@@ -16,7 +16,6 @@ source_set("kernel") {
   sources = [
     "cpu_distance_map.cc",
     "cpu_distance_map_ffi.cc",
-    "idle_power_thread_ffi.cc",
     "interrupt_ffi.cc",
     "koid_ffi.cc",
     "mp_ffi.cc",
@@ -60,7 +59,6 @@ source_set("kernel") {
     "//zircon/kernel/lib/sched",
     "//zircon/kernel/lib/topology",
     "//zircon/kernel/lib/userabi",
-    "//zircon/kernel/lib/wake-vector",
     "//zircon/kernel/object",
     "//zircon/kernel/vm",
     "//zircon/system/ulib/affine",

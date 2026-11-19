@@ -16,7 +16,7 @@ use zx_types::{
 };
 
 use super::handle::KernelHandle;
-use super::interrupt_dispatcher::{InterruptDispatcher, InterruptKind, WakeVectorDiagnostics};
+use super::interrupt_dispatcher::{InterruptDispatcher, InterruptKind};
 use super::msi_allocation::MsiAllocation;
 use crate::counters::define_kcounter;
 use crate::dev_interrupt::{
@@ -26,6 +26,7 @@ use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRIT
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::VmObject;
+use crate::wake_vector::Diagnostics;
 use libarch::device_memory_barrier;
 
 const LOCAL_TRACE: u32 = 0;
@@ -113,7 +114,6 @@ const fn msix_table_offset(id: u32) -> usize {
     id as usize * size_of::<MsixTableEntry>()
 }
 
-#[repr(C)]
 enum MsiVariant {
     Msi(MsiInterruptDispatcherImpl),
     Msix(MsixInterruptDispatcherImpl),
@@ -121,7 +121,6 @@ enum MsiVariant {
 
 /// The common interface for all MSI related interrupt handling. This encompasses MSI and MSI-X.
 pub struct MsiInterruptDispatcher {
-    disp: NonNull<InterruptDispatcher>,
     variant: MsiVariant,
     // The config space of the MSI capability controlling this MSI vector.
     mapping: RefPtr<VmMapping>,
@@ -134,11 +133,10 @@ pub struct MsiInterruptDispatcher {
     msi_id: u32,
 }
 
-// SAFETY: `MsiInterruptDispatcher` is owned inline by `InterruptDispatcher`. `disp` points to the
-// thread-safe enclosing `InterruptDispatcher` (`Send + Sync`), `MsiCapability` register accesses in
-// `MsiInterruptDispatcherImpl` are synchronized by `self.alloc.lock()`, and `MsixTableEntry`
-// accesses in `MsixInterruptDispatcherImpl` are isolated to the exclusively reserved `self.msi_id`
-// entry while `self.mapping` is alive.
+// SAFETY: `MsiInterruptDispatcher` is owned inline by `InterruptDispatcher`. `MsiCapability`
+// register accesses in `MsiInterruptDispatcherImpl` are synchronized by `self.alloc.lock()`, and
+// `MsixTableEntry` accesses in `MsixInterruptDispatcherImpl` are isolated to the exclusively
+// reserved `self.msi_id` entry while `self.mapping` is alive.
 unsafe impl Send for MsiInterruptDispatcher {}
 // SAFETY: Shared references only access immutable fields or synchronize MMIO register accesses via
 // `self.alloc.lock()` (MSI) or exclusive per-vector `self.msi_id` reservation (MSI-X).
@@ -164,9 +162,6 @@ impl Drop for MsiInterruptDispatcher {
         }
         ltracef!("MsiInterruptDispatcher: cleaning up MSI id {}\n", self.msi_id);
         DISPATCHER_MSI_DESTROY_COUNT.add(1);
-        // SAFETY: `self.disp` points to the enclosing `InterruptDispatcher`, which is valid
-        // during `~InterruptDispatcher`.
-        unsafe { self.disp.as_ref() }.destroy_wake_event();
     }
 }
 
@@ -278,14 +273,14 @@ impl MsiInterruptDispatcher {
                 return Err(Status::INVALID_ARGS);
             }
 
-            InterruptDispatcher::create_raw(FLAGS, 0, |disp| {
+            InterruptDispatcher::create_raw(FLAGS, 0, || {
                 let variant = MsiVariant::Msix(MsixInterruptDispatcherImpl::new(
                     &alloc,
                     msi_id,
                     &mapping,
                     vmo_offset as zx_off_t,
                 ));
-                Self::new(disp, alloc, mapping, msi_id, register_int_fn, variant);
+                Self::new(alloc, mapping, msi_id, register_int_fn, variant)
             })
         } else {
             // MSI capabilities fit within a given device's configuration space which is either 256
@@ -311,7 +306,7 @@ impl MsiInterruptDispatcher {
             let ctrl_val: u16 = unsafe { read_volatile(&raw const (*cap).control) };
             let has_pvm = (ctrl_val & MSI_PVM_SUPPORTED) != 0;
             let has_64bit = (ctrl_val & MSI_64BIT_SUPPORTED) != 0;
-            InterruptDispatcher::create_raw(FLAGS, 0, |disp| {
+            InterruptDispatcher::create_raw(FLAGS, 0, || {
                 let variant = MsiVariant::Msi(MsiInterruptDispatcherImpl::new(
                     &mapping,
                     vmo_offset as zx_off_t,
@@ -319,7 +314,7 @@ impl MsiInterruptDispatcher {
                     has_64bit,
                     register_int_fn,
                 ));
-                Self::new(disp, alloc, mapping, msi_id, register_int_fn, variant);
+                Self::new(alloc, mapping, msi_id, register_int_fn, variant)
             })
         };
 
@@ -334,7 +329,9 @@ impl MsiInterruptDispatcher {
         let InterruptKind::Msi(msi) = disp.state().kind() else {
             unreachable!();
         };
-        if let Err(status) = msi.register_interrupt_handler() {
+        // SAFETY: `disp` remains alive until `on_zero_handles` / `destroy` calls
+        // `unregister_interrupt_handler`.
+        if let Err(status) = unsafe { msi.register_interrupt_handler(RefPtr::as_ptr(&disp)) } {
             ltracef!(
                 "Failed to register interrupt handler for msi id {} (vector {}): {}\n",
                 msi_id,
@@ -353,26 +350,14 @@ impl MsiInterruptDispatcher {
 
     #[allow(clippy::new_ret_no_self)]
     fn new(
-        disp: &InterruptDispatcher,
         alloc: RefPtr<MsiAllocation>,
         mapping: RefPtr<VmMapping>,
         msi_id: u32,
         register_int_fn: RegisterIntFn,
         variant: MsiVariant,
-    ) {
-        // SAFETY: Called once during `InterruptDispatcher::create_raw` construction.
-        unsafe {
-            disp.init_kind(InterruptKind::Msi(Self {
-                disp: NonNull::from(disp),
-                variant,
-                mapping,
-                alloc,
-                register_int_fn,
-                msi_id,
-            }));
-        }
+    ) -> InterruptKind {
         DISPATCHER_MSI_CREATE_COUNT.add(1);
-        disp.initialize_wake_event();
+        InterruptKind::Msi(Self { variant, mapping, alloc, register_int_fn, msi_id })
     }
 
     fn vector(&self) -> u32 {
@@ -403,15 +388,24 @@ impl MsiInterruptDispatcher {
         }
     }
 
-    fn register_interrupt_handler(&self) -> Result<(), Status> {
-        // SAFETY: `self.alloc.block()` and `self.disp` remain valid until
+    /// Registers `disp` as the MSI interrupt handler for `self.msi_id`.
+    ///
+    /// # Safety
+    ///
+    /// `disp` must point to a valid `InterruptDispatcher` that outlives any registration until
+    /// `unregister_interrupt_handler` is called.
+    unsafe fn register_interrupt_handler(
+        &self,
+        disp: *const InterruptDispatcher,
+    ) -> Result<(), Status> {
+        // SAFETY: `self.alloc.block()` and `disp` remain valid until
         // `unregister_interrupt_handler` is called.
         unsafe {
             (self.register_int_fn)(
                 self.alloc.block(),
                 self.msi_id,
                 InterruptHandler {
-                    cookie: self.disp.as_ptr().cast(),
+                    cookie: disp.cast_mut().cast(),
                     r#fn: Some({
                         extern "C" fn handler(cookie: *mut c_void) {
                             // SAFETY: `cookie` is a valid `*const InterruptDispatcher`.
@@ -427,16 +421,7 @@ impl MsiInterruptDispatcher {
         Ok(())
     }
 
-    // This override of WakeVector::GetDiagnostics is marked final to prevent further overrides.
-    // Because this method cannot be overridden further, it is safe for this class to initialize /
-    // destroy InterruptDispatcher::wake_event in the constructor / destructor. See
-    // lib/wake-vector.h for more details.
-    /// Populates wake vector diagnostics for this MSI interrupt.
-    pub fn get_diagnostics(&self, diagnostics_out: &mut WakeVectorDiagnostics) {
-        // SAFETY: `self.disp` points to the valid enclosing `InterruptDispatcher`.
-        let disp = unsafe { self.disp.as_ref() };
-        diagnostics_out.enabled = disp.is_wake_vector();
-        diagnostics_out.koid = disp.get_koid();
+    pub(super) fn fill_diagnostics(&self, diagnostics_out: &mut Diagnostics) {
         diagnostics_out.print_extra(format_args!("MSI {}", self.vector()));
     }
 }

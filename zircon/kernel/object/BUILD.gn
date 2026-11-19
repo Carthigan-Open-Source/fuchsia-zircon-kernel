@@ -237,6 +237,7 @@ kernel_rust_mod("object-rs") {
     "//zircon/kernel/lib/page_cache:page_cache-rs",
     "//zircon/kernel/lib/range_check:range_check_rs",
     "//zircon/kernel/lib/relaxed_atomic:relaxed_atomic-rs",
+    "//zircon/kernel/lib/wake-vector:wake-vector-rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/concurrent/rust:concurrent",
     "//zircon/system/ulib/fbl/rust:fbl",
