@@ -32,7 +32,7 @@
 #include <phys/handoff/ptr.h>
 #include <phys/handoff/zircon-abi-spec.h>
 #include <phys/kernel-package/kernel-package.h>
-#include <phys/uart/driver.h>
+#include <phys/output/uart.h>
 
 struct ArchPatchInfo;
 struct BootOptions;

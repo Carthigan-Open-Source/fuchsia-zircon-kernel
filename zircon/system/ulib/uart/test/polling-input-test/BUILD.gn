@@ -36,9 +36,9 @@ if (is_phys_toolchain) {
     deps = [
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys/output",
       "//zircon/kernel/phys/runtime",
       "//zircon/kernel/phys/test:zbi-test-main",
-      "//zircon/kernel/phys/uart",
       "//zircon/system/ulib/uart",
     ]
   }

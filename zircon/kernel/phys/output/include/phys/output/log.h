@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_
-#define ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_
+#ifndef ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_
+#define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_
 
 #include <stdio.h>
 
@@ -16,8 +16,8 @@
 // The Log is a FILE-compatible object that accumulates output in a contiguous
 // buffer of whole pages suitable for later handoff.  It knows nothing about
 // stdout; to capture stdout, install FILE{&log} with gPhysStdout.set_log()
-// (see <phys/stdout.h>).  Page allocation failures cause a panic; the panic
-// path detaches the log from stdout before printing anything.
+// (see <phys/output/stdout.h>).  Page allocation failures cause a panic; the
+// panic path detaches the log from stdout before printing anything.
 class Log {
  public:
   // Appends to the log.  This is what FILE{&log} calls.
@@ -58,4 +58,4 @@ class Log {
 // The log being accumulated for handoff, if any.
 extern Log* gLog;
 
-#endif  // ZIRCON_KERNEL_PHYS_LOG_INCLUDE_PHYS_LOG_LOG_H_
+#endif  // ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_

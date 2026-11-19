@@ -29,12 +29,12 @@
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
 #include <phys/kernel-package/kernel-package.h>
-#include <phys/log/log.h>
+#include <phys/output/log.h>
+#include <phys/output/stdout.h>
+#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
-#include <phys/stdout.h>
-#include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
 

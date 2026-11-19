@@ -144,8 +144,9 @@ your particular configuration, e.g.
 #include <lib/uart/xyz.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <phys/output/stdout.h>
+#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
-#include <phys/uart/driver.h>
 
 void PhysMain(void* ptr, arch::EarlyTicks ticks) {
   constexpr dcfg_simple_t kXyzConfig = {.mmio_phys=0x1234000};

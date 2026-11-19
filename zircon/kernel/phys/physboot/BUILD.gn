@@ -26,7 +26,6 @@ zbi_executable("physboot") {
     "//zircon/kernel/phys",
   ]
   deps = [
-    "..:stdout",
     "../address-space",
     "../allocation",
     "../boot-zbi",
@@ -34,10 +33,9 @@ zbi_executable("physboot") {
     "../handoff",
     "../handoff-prep",
     "../kernel-package",
-    "../log",
     "../memory:headers",
+    "../output",
     "../runtime",
-    "../uart",
     "//sdk/lib/fit",
     "//src/lib/elfldltl",
     "//src/lib/zbitl",

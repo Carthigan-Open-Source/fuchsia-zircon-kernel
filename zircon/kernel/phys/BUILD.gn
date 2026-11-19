@@ -133,25 +133,6 @@ if (toolchain_environment == "kernel.phys" ||
     deps = [ "//zircon/kernel/phys/runtime" ]
   }
 
-  library_headers("stdout.headers") {
-    headers = [ "phys/stdout.h" ]
-    include_dir = "./include/"
-    public_deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-  }
-
-  source_set("stdout") {
-    public = [ "include/phys/stdout.h" ]
-
-    public_configs = [ ":includes" ]
-
-    public_deps = [ ":stdout.headers" ]
-
-    sources = [ "stdout.cc" ]
-  }
-
   source_set("boot-options") {
     public = [ "include/phys/boot-options.h" ]
 

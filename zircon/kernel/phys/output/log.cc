@@ -4,9 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/log/log.h"
-
 #include <phys/address-space/address-space.h>
+#include <phys/output/log.h>
+
+#include <ktl/enforce.h>
 
 Log* gLog;
 

@@ -29,10 +29,10 @@
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed/linuxboot-embed.h>
 #include <phys/memory/init.h>
+#include <phys/output/stdout.h>
+#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
-#include <phys/stdout.h>
-#include <phys/uart/driver.h>
 
 #include <ktl/enforce.h>
 

@@ -27,9 +27,8 @@ source_set("zbi-runtime") {
   deps = [
     ":zbi-memory",
     "..:boot-options",
-    "..:stdout",
+    "../output",
     "../runtime",
-    "../uart",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",

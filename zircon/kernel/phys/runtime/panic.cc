@@ -10,10 +10,10 @@
 
 #include <__verbose_abort>
 
+#include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/stack.h>
 #include <phys/runtime/symbolize.h>
-#include <phys/stdout.h>
 
 namespace {
 

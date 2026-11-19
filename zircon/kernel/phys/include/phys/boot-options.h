@@ -24,7 +24,8 @@ void InstallBootOptions(const BootOptions*);
 //
 // This function does not explicitly modify global state. It is the
 // responsibility of the caller to use InstallBootOptions() and to install
-// `SetUartDriver(boot_options.serial)` as the console (see <phys/stdout.h>).
+// `SetUartDriver(boot_options.serial)` as the console (see
+// <phys/output/stdout.h>).
 //
 // |legacy_cmdline| override cmdline items contained in the ZBI.
 //

@@ -38,8 +38,8 @@ library_headers("headers") {
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/elf/image.h>
     "//zircon/kernel/phys/elf:headers",
 
-    # <phys/handoff-prep/handoff-prep.h> has #include <phys/uart/driver.h>
-    "//zircon/kernel/phys/uart:headers",
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/output/uart.h>
+    "//zircon/kernel/phys/output:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include
     # <phys/allocation/zbitl-allocation.h> <phys/handoff-prep/handoff-prep.h>
@@ -86,13 +86,12 @@ source_set("handoff-prep") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys:boot-options",
-    "//zircon/kernel/phys:stdout",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/elf",
     "//zircon/kernel/phys/handoff",
     "//zircon/kernel/phys/lib/memalloc",
-    "//zircon/kernel/phys/log",
+    "//zircon/kernel/phys/output",
     "//zircon/kernel/phys/runtime",
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/fbl",
@@ -113,7 +112,7 @@ phys_zbi_test("zbi-handoff-entropy-test") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/unittest",
-    "//zircon/kernel/phys:stdout",
+    "//zircon/kernel/phys/output",
     "//zircon/kernel/phys/runtime",
     "//zircon/kernel/phys/test:phys-unittest",
     "//zircon/kernel/phys/test:test-main",

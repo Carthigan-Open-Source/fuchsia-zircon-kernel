@@ -10,10 +10,10 @@
 
 #include <ktl/utility.h>
 #include <phys/boot-options.h>
+#include <phys/output/stdout.h>
+#include <phys/output/uart.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
-#include <phys/stdout.h>
-#include <phys/uart/driver.h>
 #include <phys/zbi-runtime/main.h>
 
 #include <ktl/enforce.h>

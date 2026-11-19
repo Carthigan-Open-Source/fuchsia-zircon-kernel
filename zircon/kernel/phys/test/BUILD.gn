@@ -39,9 +39,8 @@ source_set("qemu-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:boot-options",
-    "..:stdout",
+    "../output",
     "../runtime",
-    "../uart",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
@@ -62,17 +61,15 @@ source_set("devicetree-test-main") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "..:boot-options",
-    "..:stdout",
     "../address-space",
     "../linuxboot-runtime",
+    "../output",
     "../runtime",
-    "../uart",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/lib/boot-shim",
-    "//zircon/kernel/phys/uart",
     "//zircon/system/ulib/uart",
   ]
   public_deps = [
@@ -208,7 +205,6 @@ common_test("memory-test") {
     "../address-space",
     "../allocation",
     "../memory:headers",
-    "../uart",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]

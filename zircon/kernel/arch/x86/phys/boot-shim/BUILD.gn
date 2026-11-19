@@ -43,15 +43,14 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys:stdout",
       "//zircon/kernel/phys/address-space",
       "//zircon/kernel/phys/boot-zbi",
       "//zircon/kernel/phys/elf",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/linuxboot-runtime",
       "//zircon/kernel/phys/memory:headers",
+      "//zircon/kernel/phys/output",
       "//zircon/kernel/phys/runtime",
-      "//zircon/kernel/phys/uart",
       "//zircon/system/ulib/hwreg",
     ]
     friend = [ ":legacy-boot-shim-tests" ]
@@ -65,7 +64,6 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/phys:boot-options",
       "//zircon/kernel/phys/lib/boot-shim",
       "//zircon/kernel/phys/linuxboot-runtime",
-      "//zircon/kernel/phys/uart",
     ]
   }
 

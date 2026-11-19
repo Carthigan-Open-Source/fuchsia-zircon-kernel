@@ -21,11 +21,11 @@
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/elf/image.h>
 #include <phys/memory/init.h>
+#include <phys/output/stdout.h>
+#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
-#include <phys/stdout.h>
-#include <phys/uart/driver.h>
 
 #include "stdout.h"
 

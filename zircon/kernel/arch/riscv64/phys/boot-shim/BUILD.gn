@@ -26,8 +26,8 @@ shim_executable("linux-riscv64-boot-shim") {
     "//zircon/kernel/phys/boot-zbi",
     "//zircon/kernel/phys/lib/boot-shim",
     "//zircon/kernel/phys/linuxboot-runtime",
+    "//zircon/kernel/phys/output",
     "//zircon/kernel/phys/runtime",
-    "//zircon/kernel/phys/uart",
   ]
 }
 

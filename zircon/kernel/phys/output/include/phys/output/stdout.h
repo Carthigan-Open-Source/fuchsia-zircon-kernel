@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_STDOUT_H_
-#define ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_STDOUT_H_
+#ifndef ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_STDOUT_H_
+#define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_STDOUT_H_
 
 #include <stdio.h>
 
@@ -44,4 +44,4 @@ class PhysStdout {
 
 extern PhysStdout gPhysStdout;
 
-#endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_STDOUT_H_
+#endif  // ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_STDOUT_H_

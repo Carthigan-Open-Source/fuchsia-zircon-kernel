@@ -106,13 +106,13 @@ library_headers("headers") {
       "//zircon/kernel/phys/memory:headers",
 
       # <phys/linuxboot-runtime/devicetree.h> has #include
+      # <phys/output/uart.h> and calls GetUartDriver().
+      "//zircon/kernel/phys/output",
+
+      # <phys/linuxboot-runtime/devicetree.h> has #include
       # <phys/runtime/info.h>, <phys/runtime/main.h>, and
       # <phys/runtime/symbolize.h>.
       "//zircon/kernel/phys/runtime",
-
-      # <phys/linuxboot-runtime/devicetree.h> has #include
-      # <phys/uart/driver.h>.
-      "//zircon/kernel/phys/uart",
 
       # <phys/linuxboot-runtime/devicetree.h> uses fbl::AllocChecker (via
       # <lib/boot-shim/devicetree-boot-shim.h>).
@@ -147,7 +147,6 @@ if (toolchain_environment == "kernel.phys") {
       deps = [
         "//zircon/kernel/lib/arch",
         "//zircon/kernel/phys:boot-options",
-        "//zircon/kernel/phys:stdout",
         "//zircon/kernel/phys/lib/linux-initramfs",
         "//zircon/kernel/phys/linuxboot-embed",
         "//zircon/kernel/phys/memory",

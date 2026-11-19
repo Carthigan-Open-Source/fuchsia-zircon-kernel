@@ -13,7 +13,6 @@
 
 #include <phys/boot-options.h>
 #include <phys/linuxboot-runtime/x86/legacy-boot.h>
-#include <phys/uart/driver.h>
 
 // Legacy loaders like QEMU provide no means of information about the
 // serial port, just the command line.  So parse it just for kernel.serial.

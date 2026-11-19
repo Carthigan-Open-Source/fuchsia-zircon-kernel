@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_
-#define ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_
+#ifndef ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_UART_H_
+#define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_UART_H_
 
 #include <lib/uart/all.h>
 
@@ -20,4 +20,4 @@ UartDriver& GetUartDriver();
 // To use it as the console: `gPhysStdout.set_console(FILE{&SetUartDriver(config)})`.
 UartDriver& SetUartDriver(const uart::all::Config<>& uart_config);
 
-#endif  // ZIRCON_KERNEL_PHYS_UART_INCLUDE_PHYS_UART_DRIVER_H_
+#endif  // ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_UART_H_

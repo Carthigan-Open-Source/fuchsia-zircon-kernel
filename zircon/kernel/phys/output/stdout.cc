@@ -7,7 +7,7 @@
 #include <stdio.h>
 
 #include <ktl/string_view.h>
-#include <phys/stdout.h>
+#include <phys/output/stdout.h>
 
 #include <ktl/enforce.h>
 
