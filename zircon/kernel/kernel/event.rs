@@ -767,7 +767,7 @@ pub unsafe extern "C" fn rust_event_destroy_fields(event: *mut Event) {
 
 /// [`Event`] and [`AutounsignalEvent`] unit tests.
 #[cfg(ktest)]
-#[unittest::suite(name = "event_rust")]
+#[unittest::suite(name = "event")]
 mod tests {
     use super::{AutounsignalEvent, Event, FLAGS_AUTOUNSIGNAL, FLAGS_NONE, MAGIC, NOT_SIGNALED};
     use crate::arch_rs::curr_cpu_num;
@@ -1079,7 +1079,7 @@ mod tests {
                 // SAFETY: `ctx` outlives the thread, which `Drop` joins.
                 unsafe {
                     thread::spawn(
-                        c"event_rust_waiter".as_ptr(),
+                        c"event_waiter".as_ptr(),
                         wait_entry,
                         core::ptr::from_ref(ctx).cast_mut().cast(),
                     )
@@ -1240,7 +1240,7 @@ mod tests {
         let ctx = unsafe { &*arg.cast::<HolderCtx>() };
         // SAFETY: The spawning test also keeps the `owq` alive until it joins us.
         let owq = unsafe { &*ctx.owq };
-        ChainLockTransaction::until_done(IRQ_SAVE_OPTION, clt_tag!("event_rust_holder"), |token| {
+        ChainLockTransaction::until_done(IRQ_SAVE_OPTION, clt_tag!("event_holder"), |token| {
             // Held first-in-chain in a finalized transaction, released when `_guard` drops.
             let _guard = OwnerGuard::new(owq, token);
             ChainLockTransaction::finalize(token);
@@ -1292,7 +1292,7 @@ mod tests {
         // SAFETY: `holder_ctx` and `owq` outlive the thread, which is joined below.
         let holder = unsafe {
             thread::spawn(
-                c"event_rust_holder".as_ptr(),
+                c"event_holder".as_ptr(),
                 holder_entry,
                 core::ptr::from_ref(&holder_ctx).cast_mut().cast(),
             )
