@@ -5,16 +5,10 @@
 // https://opensource.org/licenses/MIT
 
 //! VMCS fields and controls, and access to a loaded VMCS.
-//!
-//! TODO(https://fxbug.dev/576430432): Remove the C++ copies of these constants in `vcpu_priv.h`,
-//! which must match these, once vcpu.cc is ported to Rust.
 
 use core::arch::asm;
-use core::mem::{align_of, size_of};
 use core::ptr;
 use debug::dprintf;
-use guest_bindings as bindings;
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_paddr_t;
 
@@ -253,225 +247,6 @@ impl VmcsFieldXX {
     pub const HOST_RIP: Self = Self(0x6c16);
 }
 
-// TODO(https://fxbug.dev/576430432): Remove these once the C++ copies of these constants in
-// `vcpu_priv.h` are removed.
-static_assert!(X86_MSR_IA32_VMX_PINBASED_CTLS == bindings::X86_MSR_IA32_VMX_PINBASED_CTLS);
-static_assert!(X86_MSR_IA32_VMX_PROCBASED_CTLS == bindings::X86_MSR_IA32_VMX_PROCBASED_CTLS);
-static_assert!(X86_MSR_IA32_VMX_EXIT_CTLS == bindings::X86_MSR_IA32_VMX_EXIT_CTLS);
-static_assert!(X86_MSR_IA32_VMX_ENTRY_CTLS == bindings::X86_MSR_IA32_VMX_ENTRY_CTLS);
-static_assert!(X86_MSR_IA32_VMX_PROCBASED_CTLS2 == bindings::X86_MSR_IA32_VMX_PROCBASED_CTLS2);
-static_assert!(
-    X86_MSR_IA32_VMX_TRUE_PINBASED_CTLS == bindings::X86_MSR_IA32_VMX_TRUE_PINBASED_CTLS
-);
-static_assert!(
-    X86_MSR_IA32_VMX_TRUE_PROCBASED_CTLS == bindings::X86_MSR_IA32_VMX_TRUE_PROCBASED_CTLS
-);
-static_assert!(X86_MSR_IA32_VMX_TRUE_EXIT_CTLS == bindings::X86_MSR_IA32_VMX_TRUE_EXIT_CTLS);
-static_assert!(X86_MSR_IA32_VMX_TRUE_ENTRY_CTLS == bindings::X86_MSR_IA32_VMX_TRUE_ENTRY_CTLS);
-static_assert!(PROCBASED_CTLS2_EPT == bindings::kProcbasedCtls2Ept);
-static_assert!(PROCBASED_CTLS2_RDTSCP == bindings::kProcbasedCtls2Rdtscp);
-static_assert!(PROCBASED_CTLS2_X2APIC == bindings::kProcbasedCtls2x2Apic);
-static_assert!(PROCBASED_CTLS2_VPID == bindings::kProcbasedCtls2Vpid);
-static_assert!(PROCBASED_CTLS2_UNRESTRICTED_GUEST == bindings::kProcbasedCtls2UnrestrictedGuest);
-static_assert!(PROCBASED_CTLS2_PAUSE_LOOP_EXITING == bindings::kProcbasedCtls2PauseLoopExiting);
-static_assert!(PROCBASED_CTLS2_INVPCID == bindings::kProcbasedCtls2Invpcid);
-static_assert!(PROCBASED_CTLS_INT_WINDOW_EXITING == bindings::kProcbasedCtlsIntWindowExiting);
-static_assert!(PROCBASED_CTLS_HLT_EXITING == bindings::kProcbasedCtlsHltExiting);
-static_assert!(PROCBASED_CTLS_CR3_LOAD_EXITING == bindings::kProcbasedCtlsCr3LoadExiting);
-static_assert!(PROCBASED_CTLS_CR3_STORE_EXITING == bindings::kProcbasedCtlsCr3StoreExiting);
-static_assert!(PROCBASED_CTLS_CR8_LOAD_EXITING == bindings::kProcbasedCtlsCr8LoadExiting);
-static_assert!(PROCBASED_CTLS_CR8_STORE_EXITING == bindings::kProcbasedCtlsCr8StoreExiting);
-static_assert!(PROCBASED_CTLS_TPR_SHADOW == bindings::kProcbasedCtlsTprShadow);
-static_assert!(PROCBASED_CTLS_IO_EXITING == bindings::kProcbasedCtlsIoExiting);
-static_assert!(PROCBASED_CTLS_MSR_BITMAPS == bindings::kProcbasedCtlsMsrBitmaps);
-static_assert!(PROCBASED_CTLS_PROCBASED_CTLS2 == bindings::kProcbasedCtlsProcbasedCtls2);
-static_assert!(PINBASED_CTLS_EXT_INT_EXITING == bindings::kPinbasedCtlsExtIntExiting);
-static_assert!(PINBASED_CTLS_NMI_EXITING == bindings::kPinbasedCtlsNmiExiting);
-static_assert!(EXIT_CTLS_64BIT_MODE == bindings::kExitCtls64bitMode);
-static_assert!(EXIT_CTLS_ACK_INT_ON_EXIT == bindings::kExitCtlsAckIntOnExit);
-static_assert!(EXIT_CTLS_SAVE_IA32_PAT == bindings::kExitCtlsSaveIa32Pat);
-static_assert!(EXIT_CTLS_LOAD_IA32_PAT == bindings::kExitCtlsLoadIa32Pat);
-static_assert!(EXIT_CTLS_SAVE_IA32_EFER == bindings::kExitCtlsSaveIa32Efer);
-static_assert!(EXIT_CTLS_LOAD_IA32_EFER == bindings::kExitCtlsLoadIa32Efer);
-static_assert!(ENTRY_CTLS_64BIT_MODE == bindings::kEntryCtls64bitMode);
-static_assert!(ENTRY_CTLS_LOAD_IA32_PAT == bindings::kEntryCtlsLoadIa32Pat);
-static_assert!(ENTRY_CTLS_LOAD_IA32_EFER == bindings::kEntryCtlsLoadIa32Efer);
-static_assert!(LINK_POINTER_INVALIDATE == bindings::kLinkPointerInvalidate);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_UNUSABLE == bindings::kGuestXxAccessRightsUnusable);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_TYPE_A == bindings::kGuestXxAccessRightsTypeA);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_TYPE_W == bindings::kGuestXxAccessRightsTypeW);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_TYPE_E == bindings::kGuestXxAccessRightsTypeE);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_TYPE_CODE == bindings::kGuestXxAccessRightsTypeCode);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_S == bindings::kGuestXxAccessRightsS);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_DPL_USER == bindings::kGuestXxAccessRightsDplUser);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_P == bindings::kGuestXxAccessRightsP);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_L == bindings::kGuestXxAccessRightsL);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_D == bindings::kGuestXxAccessRightsD);
-static_assert!(GUEST_TR_ACCESS_RIGHTS_TSS_BUSY_16BIT == bindings::kGuestTrAccessRightsTssBusy16Bit);
-static_assert!(GUEST_TR_ACCESS_RIGHTS_TSS_BUSY == bindings::kGuestTrAccessRightsTssBusy);
-static_assert!(GUEST_XX_ACCESS_RIGHTS_DEFAULT == bindings::kGuestXxAccessRightsDefault);
-static_assert!(INTERRUPTIBILITY_STI_BLOCKING == bindings::kInterruptibilityStiBlocking);
-static_assert!(INTERRUPTIBILITY_MOV_SS_BLOCKING == bindings::kInterruptibilityMovSsBlocking);
-static_assert!(INTERRUPTIBILITY_NMI_BLOCKING == bindings::kInterruptibilityNmiBlocking);
-static_assert!(VmcsField16::VPID.0 == bindings::VmcsField16_VPID);
-static_assert!(VmcsField16::GUEST_CS_SELECTOR.0 == bindings::VmcsField16_GUEST_CS_SELECTOR);
-static_assert!(VmcsField16::GUEST_TR_SELECTOR.0 == bindings::VmcsField16_GUEST_TR_SELECTOR);
-static_assert!(VmcsField16::HOST_ES_SELECTOR.0 == bindings::VmcsField16_HOST_ES_SELECTOR);
-static_assert!(VmcsField16::HOST_CS_SELECTOR.0 == bindings::VmcsField16_HOST_CS_SELECTOR);
-static_assert!(VmcsField16::HOST_SS_SELECTOR.0 == bindings::VmcsField16_HOST_SS_SELECTOR);
-static_assert!(VmcsField16::HOST_DS_SELECTOR.0 == bindings::VmcsField16_HOST_DS_SELECTOR);
-static_assert!(VmcsField16::HOST_FS_SELECTOR.0 == bindings::VmcsField16_HOST_FS_SELECTOR);
-static_assert!(VmcsField16::HOST_GS_SELECTOR.0 == bindings::VmcsField16_HOST_GS_SELECTOR);
-static_assert!(VmcsField16::HOST_TR_SELECTOR.0 == bindings::VmcsField16_HOST_TR_SELECTOR);
-static_assert!(VmcsField64::MSR_BITMAPS_ADDRESS.0 == bindings::VmcsField64_MSR_BITMAPS_ADDRESS);
-static_assert!(
-    VmcsField64::EXIT_MSR_STORE_ADDRESS.0 == bindings::VmcsField64_EXIT_MSR_STORE_ADDRESS
-);
-static_assert!(VmcsField64::EXIT_MSR_LOAD_ADDRESS.0 == bindings::VmcsField64_EXIT_MSR_LOAD_ADDRESS);
-static_assert!(
-    VmcsField64::ENTRY_MSR_LOAD_ADDRESS.0 == bindings::VmcsField64_ENTRY_MSR_LOAD_ADDRESS
-);
-static_assert!(VmcsField64::EPT_POINTER.0 == bindings::VmcsField64_EPT_POINTER);
-static_assert!(
-    VmcsField64::GUEST_PHYSICAL_ADDRESS.0 == bindings::VmcsField64_GUEST_PHYSICAL_ADDRESS
-);
-static_assert!(VmcsField64::LINK_POINTER.0 == bindings::VmcsField64_LINK_POINTER);
-static_assert!(VmcsField64::GUEST_IA32_PAT.0 == bindings::VmcsField64_GUEST_IA32_PAT);
-static_assert!(VmcsField64::GUEST_IA32_EFER.0 == bindings::VmcsField64_GUEST_IA32_EFER);
-static_assert!(VmcsField64::HOST_IA32_PAT.0 == bindings::VmcsField64_HOST_IA32_PAT);
-static_assert!(VmcsField64::HOST_IA32_EFER.0 == bindings::VmcsField64_HOST_IA32_EFER);
-static_assert!(VmcsField32::PINBASED_CTLS.0 == bindings::VmcsField32_PINBASED_CTLS);
-static_assert!(VmcsField32::PROCBASED_CTLS.0 == bindings::VmcsField32_PROCBASED_CTLS);
-static_assert!(VmcsField32::EXCEPTION_BITMAP.0 == bindings::VmcsField32_EXCEPTION_BITMAP);
-static_assert!(
-    VmcsField32::PAGEFAULT_ERRORCODE_MASK.0 == bindings::VmcsField32_PAGEFAULT_ERRORCODE_MASK
-);
-static_assert!(
-    VmcsField32::PAGEFAULT_ERRORCODE_MATCH.0 == bindings::VmcsField32_PAGEFAULT_ERRORCODE_MATCH
-);
-static_assert!(VmcsField32::EXIT_CTLS.0 == bindings::VmcsField32_EXIT_CTLS);
-static_assert!(VmcsField32::EXIT_MSR_STORE_COUNT.0 == bindings::VmcsField32_EXIT_MSR_STORE_COUNT);
-static_assert!(VmcsField32::EXIT_MSR_LOAD_COUNT.0 == bindings::VmcsField32_EXIT_MSR_LOAD_COUNT);
-static_assert!(VmcsField32::ENTRY_CTLS.0 == bindings::VmcsField32_ENTRY_CTLS);
-static_assert!(VmcsField32::ENTRY_MSR_LOAD_COUNT.0 == bindings::VmcsField32_ENTRY_MSR_LOAD_COUNT);
-static_assert!(
-    VmcsField32::ENTRY_INTERRUPTION_INFORMATION.0
-        == bindings::VmcsField32_ENTRY_INTERRUPTION_INFORMATION
-);
-static_assert!(
-    VmcsField32::ENTRY_EXCEPTION_ERROR_CODE.0 == bindings::VmcsField32_ENTRY_EXCEPTION_ERROR_CODE
-);
-static_assert!(VmcsField32::PROCBASED_CTLS2.0 == bindings::VmcsField32_PROCBASED_CTLS2);
-static_assert!(VmcsField32::PLE_GAP.0 == bindings::VmcsField32_PLE_GAP);
-static_assert!(VmcsField32::PLE_WINDOW.0 == bindings::VmcsField32_PLE_WINDOW);
-static_assert!(VmcsField32::INSTRUCTION_ERROR.0 == bindings::VmcsField32_INSTRUCTION_ERROR);
-static_assert!(VmcsField32::EXIT_REASON.0 == bindings::VmcsField32_EXIT_REASON);
-static_assert!(
-    VmcsField32::EXIT_INTERRUPTION_INFORMATION.0
-        == bindings::VmcsField32_EXIT_INTERRUPTION_INFORMATION
-);
-static_assert!(
-    VmcsField32::EXIT_INTERRUPTION_ERROR_CODE.0
-        == bindings::VmcsField32_EXIT_INTERRUPTION_ERROR_CODE
-);
-static_assert!(
-    VmcsField32::EXIT_INSTRUCTION_LENGTH.0 == bindings::VmcsField32_EXIT_INSTRUCTION_LENGTH
-);
-static_assert!(
-    VmcsField32::EXIT_INSTRUCTION_INFORMATION.0
-        == bindings::VmcsField32_EXIT_INSTRUCTION_INFORMATION
-);
-static_assert!(VmcsField32::HOST_IA32_SYSENTER_CS.0 == bindings::VmcsField32_HOST_IA32_SYSENTER_CS);
-static_assert!(VmcsField32::GUEST_ES_LIMIT.0 == bindings::VmcsField32_GUEST_ES_LIMIT);
-static_assert!(VmcsField32::GUEST_CS_LIMIT.0 == bindings::VmcsField32_GUEST_CS_LIMIT);
-static_assert!(VmcsField32::GUEST_SS_LIMIT.0 == bindings::VmcsField32_GUEST_SS_LIMIT);
-static_assert!(VmcsField32::GUEST_DS_LIMIT.0 == bindings::VmcsField32_GUEST_DS_LIMIT);
-static_assert!(VmcsField32::GUEST_FS_LIMIT.0 == bindings::VmcsField32_GUEST_FS_LIMIT);
-static_assert!(VmcsField32::GUEST_GS_LIMIT.0 == bindings::VmcsField32_GUEST_GS_LIMIT);
-static_assert!(VmcsField32::GUEST_LDTR_LIMIT.0 == bindings::VmcsField32_GUEST_LDTR_LIMIT);
-static_assert!(VmcsField32::GUEST_TR_LIMIT.0 == bindings::VmcsField32_GUEST_TR_LIMIT);
-static_assert!(VmcsField32::GUEST_GDTR_LIMIT.0 == bindings::VmcsField32_GUEST_GDTR_LIMIT);
-static_assert!(VmcsField32::GUEST_IDTR_LIMIT.0 == bindings::VmcsField32_GUEST_IDTR_LIMIT);
-static_assert!(
-    VmcsField32::GUEST_CS_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_CS_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_ES_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_ES_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_SS_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_SS_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_DS_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_DS_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_FS_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_FS_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_GS_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_GS_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_LDTR_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_LDTR_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_TR_ACCESS_RIGHTS.0 == bindings::VmcsField32_GUEST_TR_ACCESS_RIGHTS
-);
-static_assert!(
-    VmcsField32::GUEST_INTERRUPTIBILITY_STATE.0
-        == bindings::VmcsField32_GUEST_INTERRUPTIBILITY_STATE
-);
-static_assert!(VmcsField32::GUEST_ACTIVITY_STATE.0 == bindings::VmcsField32_GUEST_ACTIVITY_STATE);
-static_assert!(
-    VmcsField32::GUEST_IA32_SYSENTER_CS.0 == bindings::VmcsField32_GUEST_IA32_SYSENTER_CS
-);
-static_assert!(VmcsFieldXX::CR0_GUEST_HOST_MASK.0 == bindings::VmcsFieldXX_CR0_GUEST_HOST_MASK);
-static_assert!(VmcsFieldXX::CR4_GUEST_HOST_MASK.0 == bindings::VmcsFieldXX_CR4_GUEST_HOST_MASK);
-static_assert!(VmcsFieldXX::CR0_READ_SHADOW.0 == bindings::VmcsFieldXX_CR0_READ_SHADOW);
-static_assert!(VmcsFieldXX::CR4_READ_SHADOW.0 == bindings::VmcsFieldXX_CR4_READ_SHADOW);
-static_assert!(VmcsFieldXX::EXIT_QUALIFICATION.0 == bindings::VmcsFieldXX_EXIT_QUALIFICATION);
-static_assert!(VmcsFieldXX::GUEST_LINEAR_ADDRESS.0 == bindings::VmcsFieldXX_GUEST_LINEAR_ADDRESS);
-static_assert!(VmcsFieldXX::GUEST_CR0.0 == bindings::VmcsFieldXX_GUEST_CR0);
-static_assert!(VmcsFieldXX::GUEST_CR3.0 == bindings::VmcsFieldXX_GUEST_CR3);
-static_assert!(VmcsFieldXX::GUEST_CR4.0 == bindings::VmcsFieldXX_GUEST_CR4);
-static_assert!(VmcsFieldXX::GUEST_ES_BASE.0 == bindings::VmcsFieldXX_GUEST_ES_BASE);
-static_assert!(VmcsFieldXX::GUEST_CS_BASE.0 == bindings::VmcsFieldXX_GUEST_CS_BASE);
-static_assert!(VmcsFieldXX::GUEST_SS_BASE.0 == bindings::VmcsFieldXX_GUEST_SS_BASE);
-static_assert!(VmcsFieldXX::GUEST_DS_BASE.0 == bindings::VmcsFieldXX_GUEST_DS_BASE);
-static_assert!(VmcsFieldXX::GUEST_FS_BASE.0 == bindings::VmcsFieldXX_GUEST_FS_BASE);
-static_assert!(VmcsFieldXX::GUEST_GS_BASE.0 == bindings::VmcsFieldXX_GUEST_GS_BASE);
-static_assert!(VmcsFieldXX::GUEST_TR_BASE.0 == bindings::VmcsFieldXX_GUEST_TR_BASE);
-static_assert!(VmcsFieldXX::GUEST_GDTR_BASE.0 == bindings::VmcsFieldXX_GUEST_GDTR_BASE);
-static_assert!(VmcsFieldXX::GUEST_IDTR_BASE.0 == bindings::VmcsFieldXX_GUEST_IDTR_BASE);
-static_assert!(VmcsFieldXX::GUEST_RSP.0 == bindings::VmcsFieldXX_GUEST_RSP);
-static_assert!(VmcsFieldXX::GUEST_RIP.0 == bindings::VmcsFieldXX_GUEST_RIP);
-static_assert!(VmcsFieldXX::GUEST_RFLAGS.0 == bindings::VmcsFieldXX_GUEST_RFLAGS);
-static_assert!(
-    VmcsFieldXX::GUEST_PENDING_DEBUG_EXCEPTIONS.0
-        == bindings::VmcsFieldXX_GUEST_PENDING_DEBUG_EXCEPTIONS
-);
-static_assert!(
-    VmcsFieldXX::GUEST_IA32_SYSENTER_ESP.0 == bindings::VmcsFieldXX_GUEST_IA32_SYSENTER_ESP
-);
-static_assert!(
-    VmcsFieldXX::GUEST_IA32_SYSENTER_EIP.0 == bindings::VmcsFieldXX_GUEST_IA32_SYSENTER_EIP
-);
-static_assert!(VmcsFieldXX::HOST_CR0.0 == bindings::VmcsFieldXX_HOST_CR0);
-static_assert!(VmcsFieldXX::HOST_CR3.0 == bindings::VmcsFieldXX_HOST_CR3);
-static_assert!(VmcsFieldXX::HOST_CR4.0 == bindings::VmcsFieldXX_HOST_CR4);
-static_assert!(VmcsFieldXX::HOST_FS_BASE.0 == bindings::VmcsFieldXX_HOST_FS_BASE);
-static_assert!(VmcsFieldXX::HOST_GS_BASE.0 == bindings::VmcsFieldXX_HOST_GS_BASE);
-static_assert!(VmcsFieldXX::HOST_TR_BASE.0 == bindings::VmcsFieldXX_HOST_TR_BASE);
-static_assert!(VmcsFieldXX::HOST_GDTR_BASE.0 == bindings::VmcsFieldXX_HOST_GDTR_BASE);
-static_assert!(VmcsFieldXX::HOST_IDTR_BASE.0 == bindings::VmcsFieldXX_HOST_IDTR_BASE);
-static_assert!(
-    VmcsFieldXX::HOST_IA32_SYSENTER_ESP.0 == bindings::VmcsFieldXX_HOST_IA32_SYSENTER_ESP
-);
-static_assert!(
-    VmcsFieldXX::HOST_IA32_SYSENTER_EIP.0 == bindings::VmcsFieldXX_HOST_IA32_SYSENTER_EIP
-);
-static_assert!(VmcsFieldXX::HOST_RSP.0 == bindings::VmcsFieldXX_HOST_RSP);
-static_assert!(VmcsFieldXX::HOST_RIP.0 == bindings::VmcsFieldXX_HOST_RIP);
-
 const INTERRUPT_INFO_VALID: u32 = 1 << 31;
 const INTERRUPT_INFO_DELIVER_ERROR_CODE: u32 = 1 << 11;
 const INTERRUPT_TYPE_NMI: u32 = 2 << 8;
@@ -666,9 +441,6 @@ impl_vmcs_field!(VmcsFieldXX, u64);
 ///
 /// An `AutoVmcs` must stay on the thread that created it, so it is neither `Send` nor `Sync`, via
 /// its `AutoPreemptDisabler`.
-///
-/// This is layout-compatible with the C++ `AutoVmcs` facade in `vcpu_priv.h`.
-#[repr(C)]
 #[must_use]
 pub struct AutoVmcs {
     apd: AutoPreemptDisabler,
@@ -679,9 +451,6 @@ pub struct AutoVmcs {
     vmcs_address: PAddr,
     int_state: InterruptSavedState,
 }
-
-static_assert!(size_of::<AutoVmcs>() == size_of::<bindings::AutoVmcs>());
-static_assert!(align_of::<AutoVmcs>() == align_of::<bindings::AutoVmcs>());
 
 impl AutoVmcs {
     /// Loads the VMCS at `vmcs_address`, clearing it first if `clear`.

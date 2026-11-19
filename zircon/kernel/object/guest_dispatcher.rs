@@ -60,8 +60,8 @@ impl GuestDispatcherState {
         })
     }
 
-    /// Returns a reference to the underlying `Guest` object.
-    pub fn guest(&self) -> &Guest {
+    /// Returns a reference to the pinned `Guest` pointer.
+    pub fn guest(&self) -> &Pin<UniquePtr<Guest>> {
         &self.guest
     }
 }
@@ -99,7 +99,7 @@ impl GuestDispatcher {
         }
 
         let guest = Guest::create()?;
-        let vmar = guest.root_vmar();
+        let vmar = Guest::root_vmar(&guest);
 
         // SAFETY: The guest is never moved: its pointer is either adopted by
         // `rust_guest_dispatcher_state_init`, which pins it again, or turned back into a
@@ -121,8 +121,8 @@ impl GuestDispatcher {
         Ok((new_guest_handle, Self::default_rights(), vmar_handle, vmar_rights))
     }
 
-    /// Returns a reference to the underlying `Guest` object.
-    pub fn guest(&self) -> &Guest {
+    /// Returns a reference to the pinned `Guest` pointer.
+    pub fn guest(&self) -> &Pin<UniquePtr<Guest>> {
         self.state().guest()
     }
 
@@ -136,6 +136,6 @@ impl GuestDispatcher {
         key: u64,
     ) -> Result<(), Status> {
         self.state().canary.assert();
-        self.state().guest.set_trap(kind, addr, len, port, key)
+        Guest::set_trap(&self.state().guest, kind, addr, len, port, key)
     }
 }

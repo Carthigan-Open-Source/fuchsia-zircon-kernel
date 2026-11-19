@@ -2042,6 +2042,7 @@ fn handle_vmcall(
 ///   firing, and not have `update_timer`, `set_oneshot`, `set_deadline`, or `cancel` called on
 ///   `local_apic_state.timer` concurrently outside `deadline_callback` (nor `set_oneshot` or
 ///   `set_deadline` while armed or firing without first calling `cancel()`).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn vmexit_handler(
     vmcs: &mut AutoVmcs,

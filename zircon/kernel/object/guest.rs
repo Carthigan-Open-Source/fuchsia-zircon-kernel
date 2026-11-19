@@ -41,16 +41,20 @@ mod facade {
     );
 
     impl Guest {
-        /// Returns a raw pointer to this `Guest` for FFI calls.
+        /// Returns a raw pointer to this `Guest` for FFI calls without materializing `&Self`
+        /// (which would shrink pointer provenance to `size_of::<OpaqueFacade>() == 0`).
         #[inline]
-        pub fn as_ffi(&self) -> *const Self {
-            core::ptr::from_ref(self)
+        pub fn as_ffi(this: &Pin<UniquePtr<Self>>) -> *const Self {
+            // SAFETY: `Pin<P>` is `#[repr(transparent)]` over `P`, and `UniquePtr::as_ptr` only
+            // reads the raw pointer without moving or dereferencing the pinned `UniquePtr<Self>`.
+            UniquePtr::as_ptr(unsafe { &*core::ptr::from_ref(this).cast::<UniquePtr<Self>>() })
         }
 
-        /// Returns a mutable raw pointer to this `Guest` for FFI calls.
+        /// Returns a mutable raw pointer to this `Guest` for FFI calls without materializing
+        /// `&Self`.
         #[inline]
-        fn as_ffi_mut(&self) -> *mut Self {
-            core::ptr::from_ref(self).cast_mut()
+        pub fn as_ffi_mut(this: &Pin<UniquePtr<Self>>) -> *mut Self {
+            Self::as_ffi(this).cast_mut()
         }
 
         /// Creates a new `Guest` instance.
@@ -66,15 +70,15 @@ mod facade {
         }
 
         /// Returns the root `VmAddressRegion` of the guest physical address space.
-        pub fn root_vmar(&self) -> RefPtr<VmAddressRegion> {
-            // SAFETY: `self.as_ffi()` is a valid `Guest` pointer, and `cpp_guest_root_vmar`
+        pub fn root_vmar(this: &Pin<UniquePtr<Self>>) -> RefPtr<VmAddressRegion> {
+            // SAFETY: `Self::as_ffi(this)` is a valid `Guest` pointer, and `cpp_guest_root_vmar`
             // returns a non-null `VmAddressRegion*` exported via `fbl::ExportToRawPtr`.
-            unsafe { RefPtr::from_raw(cpp_guest_root_vmar(self.as_ffi())) }
+            unsafe { RefPtr::from_raw(cpp_guest_root_vmar(Self::as_ffi(this))) }
         }
 
         /// Sets a trap on the guest within the specified address range.
         pub fn set_trap(
-            &self,
+            this: &Pin<UniquePtr<Self>>,
             kind: u32,
             addr: zx_vaddr_t,
             len: usize,
@@ -82,11 +86,13 @@ mod facade {
             key: u64,
         ) -> Result<(), Status> {
             let port_raw = port.map_or(core::ptr::null_mut(), |p| RefPtr::into_raw(p).cast_mut());
-            // SAFETY: `self.as_ffi_mut()` is a valid `Guest` pointer for the lifetime of `self`,
-            // and `port_raw` is either null or a valid raw `PortDispatcher` pointer carrying an
-            // owned reference that `cpp_guest_set_trap` adopts via `fbl::ImportFromRawPtr`.
-            let status =
-                unsafe { cpp_guest_set_trap(self.as_ffi_mut(), kind, addr, len, port_raw, key) };
+            // SAFETY: `Self::as_ffi_mut(this)` is a valid `Guest` pointer for the lifetime of
+            // `this`, and `port_raw` is either null or a valid raw `PortDispatcher` pointer
+            // carrying an owned reference that `cpp_guest_set_trap` adopts via
+            // `fbl::ImportFromRawPtr`.
+            let status = unsafe {
+                cpp_guest_set_trap(Self::as_ffi_mut(this), kind, addr, len, port_raw, key)
+            };
             Status::ok(status)
         }
     }

@@ -4,18 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use zx_types::{zx_paddr_t, zx_vaddr_t};
+use zx_types::zx_paddr_t;
 
-use super::invalidate::{InvVpid, ept_pointer_from_pml4, invvpid};
-
-// TODO(https://fxbug.dev/576430432): Remove `rust_invvpid` once its C++ callers are ported to
-// Rust.
-
-/// FFI entry point for `invvpid`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_invvpid(invalidation: InvVpid, vpid: u16, address: zx_vaddr_t) {
-    invvpid(invalidation, vpid, address)
-}
+use super::invalidate::ept_pointer_from_pml4;
 
 /// FFI entry point for `ept_pointer_from_pml4`.
 #[unsafe(no_mangle)]
