@@ -167,9 +167,6 @@ impl SmmuInstanceLock {
     }
 }
 
-#[cfg(not(is_kernel))]
-ksync::declare_singleton_lock!(pub(crate) SmmuInstanceLock, SmmuRawMutex);
-
 #[cfg(is_kernel)]
 fn smmu_instance_lock_init(_level: init::LkInitLevel) {
     // SAFETY: lk init hooks run once during single-threaded early boot before `SmmuInstanceLock`

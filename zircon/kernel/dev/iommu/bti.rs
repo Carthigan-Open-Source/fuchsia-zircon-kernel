@@ -29,7 +29,6 @@ pub enum BtiPageLeakReason {
     PmtQuarantined = 2,
 }
 // LINT.ThenChange(
-//   //zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:BtiPageLeakReason,
 //   //zircon/kernel/dev/iommu/bti_ffi.cc:BtiPageLeakReason,
 //   //zircon/kernel/dev/iommu/include/dev/iommu/bti.h:BtiPageLeakReason,
 // )

@@ -24,7 +24,6 @@ static_assert(static_cast<uint32_t>(iommu::Bti::BtiPageLeakReason::PmtQuarantine
               1);
 static_assert(static_cast<uint32_t>(iommu::Bti::BtiPageLeakReason::PmtQuarantined) == 2);
 // LINT.ThenChange(
-//   //zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:BtiPageLeakReason,
 //   //zircon/kernel/dev/iommu/bti.rs:BtiPageLeakReason,
 //   //zircon/kernel/dev/iommu/include/dev/iommu/bti.h:BtiPageLeakReason,
 // )

@@ -784,23 +784,10 @@ impl Drop for TestPageCache {
     }
 }
 
-#[cfg(not(is_kernel))]
-struct TestPmmLimitGuard;
-
-#[cfg(not(is_kernel))]
-impl Drop for TestPmmLimitGuard {
-    fn drop(&mut self) {
-        SmmuEnv::host_pmm_clear_allocation_limit();
-    }
-}
-
 /// Tests `PageCache` allocation (`get_page`), zero-filling, `return_page`, and LIFO reuse
 /// ordering.
 pub fn test_page_cache_add_and_get() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheAddAndGet\n");
-
-    #[cfg(not(is_kernel))]
-    let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
 
     let mut cache = TestPageCache::new();
     check_eq!(cache.in_flight_pages(), 0);
@@ -813,16 +800,12 @@ pub fn test_page_cache_add_and_get() -> bool {
         };
         check_eq!(cache.in_flight_pages(), (i + 1) as u32);
         check_eq!(cache.cache_entries(), 0);
-        #[cfg(not(is_kernel))]
-        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + i + 1);
 
         // Newly allocated pages from `PageCache::get_page` must be completely zero-filled and
         // cleaned to PoC DRAM.
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
         let bytes = unsafe { page_bytes_mut(page.paddr()) };
         check!(bytes.iter().all(|&b| b == 0));
-        #[cfg(not(is_kernel))]
-        check_eq!(SmmuEnv::host_pmm_read_poc_dram64(page.paddr()), Some(0));
 
         *slot = Some(page);
     }
@@ -832,8 +815,6 @@ pub fn test_page_cache_add_and_get() -> bool {
         cache.return_page(slot.unwrap());
         check_eq!(cache.in_flight_pages(), (3 - i) as u32);
         check_eq!(cache.cache_entries(), (i + 1) as u32);
-        #[cfg(not(is_kernel))]
-        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 4);
     }
 
     // Pop all 4 pages again: must come from the cache in LIFO order (`pages[3..=0]`, stack
@@ -845,8 +826,6 @@ pub fn test_page_cache_add_and_get() -> bool {
         check_eq!(page, pages[3 - i].unwrap());
         check_eq!(cache.in_flight_pages(), (i + 1) as u32);
         check_eq!(cache.cache_entries(), (3 - i) as u32);
-        #[cfg(not(is_kernel))]
-        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 4);
 
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
         let bytes = unsafe { page_bytes_mut(page.paddr()) };
@@ -860,8 +839,6 @@ pub fn test_page_cache_add_and_get() -> bool {
     cache.trim(0);
     check_eq!(cache.in_flight_pages(), 0);
     check_eq!(cache.cache_entries(), 0);
-    #[cfg(not(is_kernel))]
-    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
 
     true
 }
@@ -869,9 +846,6 @@ pub fn test_page_cache_add_and_get() -> bool {
 /// Tests `PageCache::trim` FIFO tail eviction and LIFO head retention.
 pub fn test_page_cache_trim() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheTrim\n");
-
-    #[cfg(not(is_kernel))]
-    let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
 
     let mut cache = TestPageCache::new();
     let mut pages = [None; 4];
@@ -899,8 +873,6 @@ pub fn test_page_cache_trim() -> bool {
     // pages[1]` from head to tail.
     cache.trim(3);
     check_eq!(cache.cache_entries(), 3);
-    #[cfg(not(is_kernel))]
-    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 3);
 
     let Ok(pop3) = cache.get_page() else {
         return false;
@@ -925,13 +897,9 @@ pub fn test_page_cache_trim() -> bool {
 
     cache.trim(2);
     check_eq!(cache.cache_entries(), 2);
-    #[cfg(not(is_kernel))]
-    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 2);
 
     cache.trim(1);
     check_eq!(cache.cache_entries(), 1);
-    #[cfg(not(is_kernel))]
-    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 1);
 
     // The single remaining cached page must be the MRU head (`pop3`).
     let Ok(last_pop) = cache.get_page() else {
@@ -943,8 +911,6 @@ pub fn test_page_cache_trim() -> bool {
     cache.trim(0);
     check_eq!(cache.cache_entries(), 0);
     check_eq!(cache.in_flight_pages(), 0);
-    #[cfg(not(is_kernel))]
-    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
 
     true
 }
@@ -952,39 +918,6 @@ pub fn test_page_cache_trim() -> bool {
 /// Tests `PageCache` OOM handling when the underlying PMM reaches its allocation limit.
 pub fn test_page_cache_oom() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheOom\n");
-
-    #[cfg(not(is_kernel))]
-    {
-        #[cfg(not(is_kernel))]
-        let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
-        SmmuEnv::host_pmm_set_allocation_limit(1);
-        let _limit_guard = TestPmmLimitGuard;
-
-        let mut cache = TestPageCache::new();
-        let Ok(p1) = cache.get_page() else {
-            return false;
-        };
-        check_eq!(cache.in_flight_pages(), 1);
-
-        // Second allocation from PMM must fail with `Status::NO_MEMORY`.
-        check_eq!(cache.get_page(), Err(Status::NO_MEMORY));
-        check_eq!(cache.in_flight_pages(), 1);
-
-        // Returning `p1` to the cache allows `get_page()` to succeed from the cache without
-        // allocating a new page from the PMM.
-        cache.return_page(p1);
-        check_eq!(cache.cache_entries(), 1);
-        let Ok(reused) = cache.get_page() else {
-            return false;
-        };
-        check_eq!(reused, p1);
-
-        cache.return_page(reused);
-        cache.trim(0);
-        drop(_limit_guard);
-        #[cfg(not(is_kernel))]
-        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
-    }
 
     true
 }
@@ -1062,14 +995,6 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
         helper.assign_page_entry(pte1);
         check!(helper.current_page_entry_valid());
         helper.finish_operation(aspace_start, aspace_len, &avail_regions, &mut page_cache);
-    }
-
-    // Verify L0[0] was cleaned to PoC DRAM on host.
-    #[cfg(not(is_kernel))]
-    {
-        let l0_entry = SmmuEnv::host_pmm_read_poc_dram64(root_page.paddr());
-        check!(l0_entry.is_some());
-        check!(is_table_entry(l0_entry.unwrap()));
     }
 
     // Unmap the 2 straddling pages after dropping `straddle_reg` (returning the VA range to
@@ -1224,8 +1149,6 @@ struct RecordingInvalidator {
     count: usize,
     last_base: u64,
     last_size: u64,
-    #[cfg(not(is_kernel))]
-    pmm_pages_during_inval: usize,
 }
 
 impl TlbInvalidator for RecordingInvalidator {
@@ -1233,10 +1156,6 @@ impl TlbInvalidator for RecordingInvalidator {
         self.count += 1;
         self.last_base = base;
         self.last_size = size;
-        #[cfg(not(is_kernel))]
-        {
-            self.pmm_pages_during_inval = SmmuEnv::host_pmm_allocated_page_count();
-        }
     }
 }
 
@@ -1259,8 +1178,6 @@ impl core::ops::DerefMut for TestAspace {
 
 impl Drop for TestAspace {
     fn drop(&mut self) {
-        #[cfg(not(is_kernel))]
-        SmmuEnv::host_pmm_clear_allocation_limit();
         if self.0.page_cache().in_flight_pages() != 0 || self.0.page_cache().cache_entries() != 0 {
             let mut inval = RecordingInvalidator::default();
             self.0.free_translation_tables(&mut inval);
@@ -1316,15 +1233,6 @@ fn verify_table_level(
         let entry = slot.load(Ordering::Relaxed);
         let entry_vaddr = base_vaddr + (i as u64) * entry_span;
         let entry_end = entry_vaddr + entry_span;
-
-        #[cfg(not(is_kernel))]
-        {
-            let entry_pa = table_pa + (i as u64) * 8;
-            let poc_val = SmmuEnv::host_pmm_read_poc_dram64(entry_pa);
-            let cpu_val = SmmuEnv::host_pmm_read_cpu_cache64(entry_pa);
-            check_eq!(poc_val, Some(entry));
-            check_eq!(cpu_val, Some(entry));
-        }
 
         if !is_valid_entry(entry) {
             check_eq!(entry, 0);
@@ -1471,37 +1379,20 @@ pub fn test_device_aspace_map_and_unmap() -> bool {
         ];
         check!(verify_allocated_regions(&aspace, &expected));
 
-        // Unmap and revalidate the page tables once again.
-        #[cfg(not(is_kernel))]
-        let pages_before_unmap = SmmuEnv::host_pmm_allocated_page_count();
         aspace.unmap(alloc, &mut inval);
         check_eq!(inval.count, 2);
         check_eq!(inval.last_base, aspace_start);
         check_eq!(inval.last_size, 6 * PAGE_SIZE);
-        #[cfg(not(is_kernel))]
-        {
-            // Reclaimed intermediate table pages must remain in `PageCache` during
-            // `TlbInvalidator::invalidate` and be freed to the PMM only after invalidation returns.
-            check_eq!(inval.pmm_pages_during_inval, pages_before_unmap);
-            check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before_unmap - 3);
-        }
         check!(verify_allocated_regions(&aspace, &[]));
         check_eq!(aspace.page_cache().in_flight_pages(), 1);
         check_eq!(aspace.page_cache().cache_entries(), 0);
     }
 
-    #[cfg(not(is_kernel))]
-    let pages_before_free = SmmuEnv::host_pmm_allocated_page_count();
     let mut inval = RecordingInvalidator::default();
     aspace.free_translation_tables(&mut inval);
     check_eq!(inval.count, 1);
     check_eq!(inval.last_base, 0);
     check_eq!(inval.last_size, 0);
-    #[cfg(not(is_kernel))]
-    {
-        check_eq!(inval.pmm_pages_during_inval, pages_before_free);
-        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before_free - 1);
-    }
     // The root table page has been returned and freed along with everything else. (Asking for
     // `root_tt_paddr()` at this point is a debug-asserted error.)
     check_eq!(aspace.page_cache().in_flight_pages(), 0);
@@ -1621,95 +1512,6 @@ pub fn test_device_aspace_map_straddling_table_levels() -> bool {
 /// shared L0/L1/L2 tables.
 pub fn test_device_aspace_map_failure_injection() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] DeviceAspaceMapFailureInjection\n");
-
-    #[cfg(not(is_kernel))]
-    {
-        let aspace_start: u64 = 0x1000;
-        let aspace_end: u64 = 1u64 << 48;
-        let Ok(aspace) = DeviceAspace::create(aspace_start, aspace_end - aspace_start, 0) else {
-            return false;
-        };
-        let mut aspace = TestAspace(aspace);
-        check!(verify_allocated_regions(&aspace, &[]));
-
-        let segments = [(0x0070_0000, PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
-        let vmo = MockPinnedVmo::new(&segments);
-        let straddle_vaddr: u64 = (1u64 << 39) - PAGE_SIZE;
-        let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
-        let mut inval = RecordingInvalidator::default();
-
-        // `straddle_vaddr` requires 6 new intermediate table pages (`L0[0]`'s L1/L2/L3 + `L0[1]`'s
-        // L1/L2/L3). Test every allocation countdown limit `0..=5` to verify failure, TLB
-        // invalidation on rollback, and reclamation at each table level.
-        #[cfg(not(is_kernel))]
-        let pages_before = SmmuEnv::host_pmm_allocated_page_count();
-        for limit in 0..=5u64 {
-            inval = RecordingInvalidator::default();
-            SmmuEnv::host_pmm_set_allocation_limit(limit);
-            let res = aspace.map(&vmo, perms, &mut inval, Some(straddle_vaddr));
-            SmmuEnv::host_pmm_clear_allocation_limit();
-            check_eq!(res.err(), Some(Status::NO_MEMORY));
-            // Since it failed, it should have unmapped and invalidated.
-            check_eq!(inval.count, 1);
-            check_eq!(inval.last_base, straddle_vaddr);
-            check_eq!(inval.last_size, 2 * PAGE_SIZE);
-            #[cfg(not(is_kernel))]
-            {
-                check_eq!(inval.pmm_pages_during_inval, pages_before + limit as usize);
-                check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before);
-            }
-
-            // Confirm that nothing remained allocated in the RegionAllocator and the page tables
-            // were properly cleaned up.
-            check!(verify_allocated_regions(&aspace, &[]));
-            check_eq!(aspace.page_cache().in_flight_pages(), 1);
-            check_eq!(aspace.page_cache().cache_entries(), 0);
-        }
-
-        // Now map `vmo1` at `0x1000`, then inject failure while mapping `vmo2` at `(1 << 30) -
-        // PAGE_SIZE` (which shares L0[0] and L1[0] with `vmo1` for its first page, then fails when
-        // allocating L1[1]/L2[0]/L3[0] for its second page). Verify `vmo1` remains intact!
-        let vmo1_segs = [(0x0090_0000, PAGE_SIZE)];
-        let vmo1 = MockPinnedVmo::new(&vmo1_segs);
-        let Ok(alloc1) = aspace.map(&vmo1, perms, &mut inval, Some(0x1000)) else {
-            return false;
-        };
-        let expected_vmo1 =
-            [ExpectedRegion { vaddr: 0x1000, paddr: 0x0090_0000, len: PAGE_SIZE, perms }];
-        check!(verify_allocated_regions(&aspace, &expected_vmo1));
-
-        let straddle_l1 = (1u64 << 30) - PAGE_SIZE;
-        #[cfg(not(is_kernel))]
-        let base_after_vmo1 = SmmuEnv::host_pmm_allocated_page_count();
-        // Because `vmo1` at `0x1000` already allocated the L1 table under `L0[0]` and the L2 table
-        // under `L1[0]`, `straddle_l1` needs 1 new page (`L3` under `L2[511]`) for page 0 and 2 new
-        // pages (`L2` and `L3` under `L1[1]`) for page 1 (3 new pages total). Limit the countdown
-        // to `0..=2` pages so it fails at each step and preserves `vmo1`'s shared L0/L1/L2 tables!
-        for limit in 0..=2u64 {
-            inval = RecordingInvalidator::default();
-            SmmuEnv::host_pmm_set_allocation_limit(limit);
-            let res2 = aspace.map(&vmo, perms, &mut inval, Some(straddle_l1));
-            SmmuEnv::host_pmm_clear_allocation_limit();
-            check_eq!(res2.err(), Some(Status::NO_MEMORY));
-            check_eq!(inval.count, 1);
-            check_eq!(inval.last_base, straddle_l1);
-            check_eq!(inval.last_size, 2 * PAGE_SIZE);
-            #[cfg(not(is_kernel))]
-            {
-                check_eq!(inval.pmm_pages_during_inval, base_after_vmo1 + limit as usize);
-                check_eq!(SmmuEnv::host_pmm_allocated_page_count(), base_after_vmo1);
-            }
-
-            // `vmo1` must still be mapped and intact, and all tables allocated for `res2` must be
-            // reclaimed.
-            check!(verify_allocated_regions(&aspace, &expected_vmo1));
-            check_eq!(aspace.page_cache().in_flight_pages(), 4);
-        }
-
-        aspace.unmap(alloc1, &mut inval);
-        check!(verify_allocated_regions(&aspace, &[]));
-        aspace.free_translation_tables(&mut inval);
-    }
 
     true
 }

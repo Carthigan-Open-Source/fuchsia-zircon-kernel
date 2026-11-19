@@ -11,18 +11,6 @@ pub use crate::object::{
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, QueryAddressResult,
 };
 
-/// Permission flag allowing device read access to a mapped region.
-#[cfg(not(is_kernel))]
-pub const IOMMU_FLAG_PERM_READ: u32 = 1 << 0;
-
-/// Permission flag allowing device write access to a mapped region.
-#[cfg(not(is_kernel))]
-pub const IOMMU_FLAG_PERM_WRITE: u32 = 1 << 1;
-
-/// Permission flag allowing device instruction-fetch/execute access to a mapped region.
-#[cfg(not(is_kernel))]
-pub const IOMMU_FLAG_PERM_EXECUTE: u32 = 1 << 2;
-
 /// Bitmask of all valid IOMMU permission flags.
 pub const ALL_PERM_FLAGS: u32 =
     IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE | IOMMU_FLAG_PERM_EXECUTE;
@@ -78,17 +66,6 @@ pub enum RequireContiguousMapping {
     Yes = 1,
 }
 
-/// Result of querying a device virtual address range from a pinned memory token.
-#[cfg(not(is_kernel))]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QueryAddressResult {
-    /// Base device virtual address (IOVA or physical address in bypass mode).
-    pub device_vaddr: u64,
-    /// Contiguous byte length starting at `device_vaddr`.
-    pub size: usize,
-}
-
 zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
 zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
 
@@ -108,71 +85,11 @@ pub enum ArmSmmuMode {
 #[cfg(is_kernel)]
 pub use zx_types::{ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO};
 
-// Standalone host test builds (`arm_smmu_host_rs` in `tests/BUILD.gn`) do not link `zx_types`, so
-// we provide matching definitions and re-export them under the canonical names.
-/// Maximum object name length in bytes (`ZX_MAX_NAME_LEN`).
-#[cfg(not(is_kernel))]
-pub const MAX_OBJECT_NAME_LEN: usize = 32;
-/// MMIO resource kind discriminant (`ZX_RSRC_KIND_MMIO`).
-#[cfg(not(is_kernel))]
-pub const MMIO_RESOURCE_KIND: u32 = 0;
-#[cfg(not(is_kernel))]
-pub use self::{MAX_OBJECT_NAME_LEN as ZX_MAX_NAME_LEN, MMIO_RESOURCE_KIND as ZX_RSRC_KIND_MMIO};
-
 #[cfg(is_kernel)]
 pub use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
 
-// In standalone host test builds (`cfg(not(is_kernel))`), `crate::dev_interrupt` is not mounted
-// in `tests/host_lib.rs`, so we define matching trigger-mode and polarity enums for the host
-// `InterruptsMock` seam.
-/// The trigger mode of an interrupt.
-#[cfg(not(is_kernel))]
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InterruptTriggerMode {
-    /// Edge-triggered interrupt (`IRQ_TRIGGER_MODE_EDGE`).
-    Edge = 0,
-    /// Level-triggered interrupt (`IRQ_TRIGGER_MODE_LEVEL`).
-    Level = 1,
-}
-
-/// The polarity of an interrupt.
-#[cfg(not(is_kernel))]
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InterruptPolarity {
-    /// Active-high / rising-edge polarity (`IRQ_POLARITY_ACTIVE_HIGH`).
-    High = 0,
-    /// Active-low / falling-edge polarity (`IRQ_POLARITY_ACTIVE_LOW`).
-    Low = 1,
-}
-
 #[cfg(is_kernel)]
 pub use crate::iommu::BtiPageLeakReason;
-
-// LINT.IfChange(BtiPageLeakReason)
-/// Reason why a BTI quarantined or leaked pinned memory pages.
-#[cfg(not(is_kernel))]
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BtiPageLeakReason {
-    /// The final handle to a BTI was closed while it still had quarantined PMTs.
-    /// User-mode no longer has any way to release the quarantine on these PMTs,
-    /// and they are now permanently leaked.
-    BtiOrphanedWithQuarantinedPmts = 0,
-    /// The final handle to a PMT was closed without it having been formally
-    /// unpinned, and after its BTI had become orphaned. Once again, user-mode
-    /// no longer has any way to release the quarantine on these PMTs, and they
-    /// are now permanently leaked.
-    PmtQuarantinedWhenBtiOrphaned = 1,
-    /// The final handle to a PMT was closed without it having been unpinned.
-    PmtQuarantined = 2,
-}
-// LINT.ThenChange(
-//   //zircon/kernel/dev/iommu/bti.rs:BtiPageLeakReason,
-//   //zircon/kernel/dev/iommu/bti_ffi.cc:BtiPageLeakReason,
-//   //zircon/kernel/dev/iommu/include/dev/iommu/bti.h:BtiPageLeakReason,
-// )
 
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);

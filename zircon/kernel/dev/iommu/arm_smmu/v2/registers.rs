@@ -12,14 +12,9 @@
 //! kernel builds and by the `FakeSmmuMmioRouter` FFI bridge in host unit tests.
 
 use core::mem::align_of;
-#[cfg(not(is_kernel))]
-use core::mem::size_of;
 #[cfg(is_kernel)]
 use regio::{MmioBank, MmioPtr};
 use regio::{Offset, RwSafe};
-
-#[cfg(not(is_kernel))]
-use crate::arm_smmu::common::SmmuEnv;
 
 /// Default size in bytes of an SMMUv2 MMIO register bank (64 KiB, the maximum SMMUv2 page size).
 pub const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
@@ -135,13 +130,6 @@ impl SmmuMmio {
                 bank.at(offset).read()
             }
         }
-        #[cfg(not(is_kernel))]
-        {
-            assert!(offset.value.is_multiple_of(align_of::<u32>()));
-            assert!(size_of::<u32>() <= self.size);
-            assert!(offset.value <= self.size - size_of::<u32>());
-            SmmuEnv::host_mmio_read32(self.base, offset.value as u32)
-        }
     }
 
     /// Writes a 32-bit register value `val` at `offset` within this MMIO bank.
@@ -163,13 +151,6 @@ impl SmmuMmio {
                 let bank = MmioBank::new(ptr, self.size);
                 bank.at(offset).write(val);
             }
-        }
-        #[cfg(not(is_kernel))]
-        {
-            assert!(offset.value.is_multiple_of(align_of::<u32>()));
-            assert!(size_of::<u32>() <= self.size);
-            assert!(offset.value <= self.size - size_of::<u32>());
-            SmmuEnv::host_mmio_write32(self.base, offset.value as u32, val);
         }
     }
 
@@ -193,13 +174,6 @@ impl SmmuMmio {
                 bank.at(offset).read()
             }
         }
-        #[cfg(not(is_kernel))]
-        {
-            assert!(offset.value.is_multiple_of(align_of::<u64>()));
-            assert!(size_of::<u64>() <= self.size);
-            assert!(offset.value <= self.size - size_of::<u64>());
-            SmmuEnv::host_mmio_read64(self.base, offset.value as u32)
-        }
     }
 
     /// Writes a 64-bit register value `val` at `offset` within this MMIO bank.
@@ -221,13 +195,6 @@ impl SmmuMmio {
                 let bank = MmioBank::new(ptr, self.size);
                 bank.at(offset).write(val);
             }
-        }
-        #[cfg(not(is_kernel))]
-        {
-            assert!(offset.value.is_multiple_of(align_of::<u64>()));
-            assert!(size_of::<u64>() <= self.size);
-            assert!(offset.value <= self.size - size_of::<u64>());
-            SmmuEnv::host_mmio_write64(self.base, offset.value as u32, val);
         }
     }
 }

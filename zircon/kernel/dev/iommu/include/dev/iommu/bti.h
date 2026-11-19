@@ -65,7 +65,6 @@ class Bti : public fbl::RefCounted<Bti> {
     PmtQuarantined = 2,
   };
   // LINT.ThenChange(
-  //   //zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:BtiPageLeakReason,
   //   //zircon/kernel/dev/iommu/bti.rs:BtiPageLeakReason,
   //   //zircon/kernel/dev/iommu/bti_ffi.cc:BtiPageLeakReason,
   // )
