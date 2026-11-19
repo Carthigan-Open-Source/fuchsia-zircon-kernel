@@ -25,6 +25,8 @@ use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
+#[cfg(ktest)]
+use crate::arm_smmu::common::PAGE_SIZE_USIZE;
 use crate::arm_smmu::common::{
     ArmSmmuMode, DRIVER_OOPS_BANNER, EscapedName, InterruptPolarity, InterruptTriggerMode, SmmuEnv,
     SmmuNoIrqSavePolicy, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
@@ -382,6 +384,10 @@ pub(crate) struct SmmuInitState {
     pub(in crate::arm_smmu) gr0_base: SmmuMmio,
     pub(in crate::arm_smmu) gr1_base: SmmuMmio,
     pub(in crate::arm_smmu) cb0_base: SmmuMmio,
+    /// Owned fake MMIO register buffer backing `gr0_base`, `gr1_base`, and `cb0_base` for
+    /// unregistered unit-test `Smmu` instances.
+    #[cfg(ktest)]
+    pub(super) unit_test_regs: Option<core::ptr::NonNull<[u64]>>,
 }
 
 /// An implementation of an `Iommu` based on the ARM SMMUv2 specification:
@@ -468,6 +474,13 @@ impl PinnedDrop for Smmu {
         unsafe {
             let mut_ref = self.as_mut().get_unchecked_mut();
             Pin::new_unchecked(mut_ref.bti_list.get_inner_mut()).clear();
+            #[cfg(ktest)]
+            if let Some(raw_regs) = mut_ref.init_state.get_mut().unit_test_regs.take() {
+                // SAFETY: `raw_regs` was allocated via `Array::<u64>::into_raw` in
+                // `create_for_unit_test`, and `self` is in `PinnedDrop::drop` with `bti_list`
+                // empty, so no `SmmuMmio` handle into `raw_regs` remains live.
+                drop(Array::from_raw(raw_regs.as_ptr()));
+            }
         }
     }
 }
@@ -599,9 +612,10 @@ impl Smmu {
 
     #[inline]
     pub(crate) fn init_state(&self) -> &SmmuInitState {
-        // SAFETY: Non-atomic fields of `init_state` are only mutated inside `init()` while holding
-        // `self.lock` before any interrupt handlers are registered or `self` is published to
-        // `INSTANCES`. Post-registration updates to `num_cbs` use atomic operations.
+        // SAFETY: Non-atomic fields of `init_state` are either initialized before `self` is
+        // allocated or mutated inside `init()` while holding `self.lock` before any interrupt
+        // handlers are registered or `self` is published to `INSTANCES`. Post-registration updates
+        // to `num_cbs` use atomic operations.
         unsafe { &*self.init_state.get() }
     }
 
@@ -732,21 +746,14 @@ impl Smmu {
         None
     }
 
-    /// Creates, initializes, and registers a new `Smmu` instance from a ZBI driver config.
-    pub fn create(config: &ZbiDcfgArmSmmuDriver) -> Result<RefPtr<Self>, Status> {
-        // It is an error to attempt to create an SMMU instance with registers which
-        // have already been used.
-        ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
-        if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
-            return Err(Status::ALREADY_BOUND);
-        }
-
-        // Looks like this is a new instance. Allocate an instance, then attempt to
-        // initialize it. If we succeed, add the instance to the global list.
-        let instance = pin_make_ref_counted!(Smmu {
+    fn allocate_empty(
+        phys_reg_base: u64,
+        init_state: SmmuInitState,
+    ) -> Result<RefPtr<Self>, Status> {
+        pin_make_ref_counted!(Smmu {
             list_node: DoublyLinkedListNode::new(),
-            phys_reg_base: config.mmio_phys,
-            init_state: core::cell::UnsafeCell::new(SmmuInitState::default()),
+            phys_reg_base,
+            init_state: core::cell::UnsafeCell::new(init_state),
             global_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             context_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             lock <- KMutex::init(),
@@ -758,10 +765,110 @@ impl Smmu {
             global_irqs: KCell::new(Array::new()),
             context_irqs: KCell::new(Array::new()),
         })
-        .map_err(|_| Status::NO_MEMORY)?;
+        .map_err(|_| Status::NO_MEMORY)
+    }
+
+    /// Creates, initializes, and registers a new `Smmu` instance from a ZBI driver config.
+    pub fn create(config: &ZbiDcfgArmSmmuDriver) -> Result<RefPtr<Self>, Status> {
+        // It is an error to attempt to create an SMMU instance with registers which
+        // have already been used.
+        ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+        if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
+            return Err(Status::ALREADY_BOUND);
+        }
+
+        // Looks like this is a new instance. Allocate an instance, then attempt to
+        // initialize it. If we succeed, add the instance to the global list.
+        let instance = Self::allocate_empty(config.mmio_phys, SmmuInitState::default())?;
 
         instance.init(config)?;
         INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
+        Ok(instance)
+    }
+
+    /// Creates an unregistered `Smmu` backed by an owned fake MMIO register buffer (`GR0`, `GR1`,
+    /// and 6 `CB` pages) for in-kernel unit tests without touching peripheral maps or hardware
+    /// interrupt controllers.
+    #[cfg(ktest)]
+    pub(in crate::arm_smmu) fn create_for_unit_test(
+        op_mode: ArmSmmuMode,
+    ) -> Result<RefPtr<Self>, Status> {
+        const TEST_PHYS_REG_BASE: u64 = 0x0900_0000;
+        const TEST_NUM_SMRGS: u32 = 6;
+        const TEST_NUM_CBS: u32 = 6;
+        // `GR0` + `GR1` + `CB0..CB5` packed back-to-back as independent `SmmuMmio` banks.
+        const TEST_REG_PAGES: usize = 2 + (TEST_NUM_CBS as usize);
+        const UNIT_TEST_FAKE_REG_WORDS: usize =
+            TEST_REG_PAGES * (PAGE_SIZE_USIZE / core::mem::size_of::<u64>());
+
+        let fake_regs = Array::<u64>::try_new_zeroed_slice(UNIT_TEST_FAKE_REG_WORDS)
+            .map_err(|_| Status::NO_MEMORY)?;
+        let raw_regs = fake_regs.into_raw();
+        let mut free_raw_regs = zr::defer(|| {
+            // SAFETY: `raw_regs` came from `fake_regs.into_raw()` above and `allocate_empty`
+            // failed before `Smmu` took ownership.
+            unsafe { drop(Array::from_raw(raw_regs)) };
+        });
+        let base_vaddr = raw_regs.cast::<u64>().expose_provenance();
+        // SAFETY: `raw_regs` is an 8-byte-aligned `TEST_REG_PAGES * PAGE_SIZE_USIZE` heap
+        // allocation with exposed provenance, owned by `SmmuInitState::unit_test_regs` until
+        // `Smmu`'s `PinnedDrop::drop` runs after all child BTIs/PMTs have been torn down, and
+        // writes to this RAM-backed test buffer cannot cause DMA or hardware UB.
+        let (gr0_base, gr1_base, cb0_base) = unsafe {
+            (
+                SmmuMmio::with_size(base_vaddr, PAGE_SIZE_USIZE),
+                SmmuMmio::with_size(base_vaddr + PAGE_SIZE_USIZE, PAGE_SIZE_USIZE),
+                SmmuMmio::with_size(
+                    base_vaddr + 2 * PAGE_SIZE_USIZE,
+                    (TEST_NUM_CBS as usize) * PAGE_SIZE_USIZE,
+                ),
+            )
+        };
+
+        let (name_buf, name_len) = Self::format_smmu_name(TEST_PHYS_REG_BASE);
+        let mut idr0 = Idr0::from_value(0);
+        // Stage-1 translation + stream matching, 15-bit StreamIDs, 1 global fault IRQ.
+        idr0.set_s1ts(1).set_sms(1).set_numsmrg(TEST_NUM_SMRGS).set_numsidb(15).set_numirpt(1);
+        let mut idr1 = Idr1::from_value(0);
+        // 4 KiB register pages (`pagesize = 0`), `2^(1 + 1) = 4` global pages (`numpagendxb = 1`).
+        idr1.set_pagesize(0).set_numpagendxb(1).set_numcb(TEST_NUM_CBS);
+        let mut idr2 = Idr2::from_value(0);
+        // 48-bit input/output address sizes (`5` per SMMUv2 Table 9-5) and VMSAv8-64 4 KiB granule.
+        idr2.set_ias(5).set_oas(5).set_ptfsv8_4kb(1);
+        let mut idr7 = Idr7::from_value(0);
+        idr7.set_major(2).set_minor(0);
+
+        let init_state = SmmuInitState {
+            name_buf,
+            name_len,
+            op_mode,
+            idr0,
+            idr1,
+            idr2,
+            idr7,
+            valid_stream_id_mask: SmrValue::FULL_VALID_MASK,
+            num_cbs: AtomicU32::new(TEST_NUM_CBS),
+            num_smrgs: TEST_NUM_SMRGS,
+            gr0_base,
+            gr1_base,
+            cb0_base,
+            unit_test_regs: core::ptr::NonNull::new(raw_regs),
+        };
+        let instance = Self::allocate_empty(TEST_PHYS_REG_BASE, init_state)?;
+        free_raw_regs.cancel();
+        {
+            ksync::lock!(let mut guard = instance.lock_lock());
+            guard.as_mut().available_smrgs_mut().set_lowest_n_bits(TEST_NUM_SMRGS);
+            guard.as_mut().available_cbs_mut().set_lowest_n_bits(TEST_NUM_CBS);
+            let params = instance.controller_params(&guard);
+            for i in 0..TEST_NUM_SMRGS {
+                StreamMatchRegGroup::disable_at(&params, i);
+            }
+            for i in 0..TEST_NUM_CBS {
+                ContextBank::disable_at(&params, i);
+            }
+        }
+
         Ok(instance)
     }
 
@@ -844,17 +951,48 @@ impl Smmu {
             return;
         };
 
+        target.teardown_btis_for_test();
+
+        {
+            ksync::lock!(let _guard = target.lock_lock());
+            target.unregister_interrupts();
+        }
+        drop(target);
+    }
+
+    /// Tears down an unregistered `Smmu` created by [`Self::create_for_unit_test`], dismantling
+    /// any remaining orphaned or adopted BTIs before dropping the instance.
+    #[cfg(ktest)]
+    pub(in crate::arm_smmu) fn shutdown_for_unit_test(smmu: RefPtr<Self>) {
+        smmu.teardown_btis_for_test();
+        drop(smmu);
+    }
+
+    #[cfg(ktest)]
+    fn teardown_btis_for_test(&self) {
         // Shut down any remaining adopted or quarantined BTIs before unregistering
         // interrupts so all `ContextBank`, `StreamMatchRegGroup`, and `DeviceAspace`
         // resources are cleanly released.
         loop {
             let bti = {
-                ksync::lock!(let guard = target.lock_lock());
+                ksync::lock!(let guard = self.lock_lock());
                 guard.bti_list().front().map(RefPtr::from_ref)
             };
             let Some(bti) = bti else {
                 break;
             };
+
+            // Unpin any PMTs left active by an early test failure before shutting down the BTI.
+            loop {
+                let pmt = {
+                    ksync::lock!(let pmt_guard = bti.lock_pmt_lock());
+                    pmt_guard.active_pmt_list().front().map(RefPtr::from_ref)
+                };
+                let Some(pmt) = pmt else {
+                    break;
+                };
+                pmt.release_pinned_memory();
+            }
 
             let mut handled_adopted_without_cb = false;
             {
@@ -862,6 +1000,7 @@ impl Smmu {
                 ksync::lock!(let mut bti_guard = bti.lock_lock());
                 *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
                 *pmt_guard.as_mut().quarantined_page_count_mut() = 0;
+                *pmt_guard.as_mut().orphaned_mut() = false;
                 if *bti_guard.mode() == BtiMode::Adopted {
                     if let Some(ref mut cb) = *bti_guard.as_mut().context_bank_mut() {
                         cb.force_mode_for_test(BtiMode::Fault);
@@ -880,8 +1019,10 @@ impl Smmu {
 
             if handled_adopted_without_cb {
                 let removed = {
-                    ksync::lock!(let mut guard = target.lock_lock());
-                    // SAFETY: `bti` is at the front of `target.bti_list`.
+                    ksync::lock!(let mut guard = self.lock_lock());
+                    assert!(bti.in_container());
+                    // SAFETY: `bti` was obtained from `self.bti_list` (the only list it can be
+                    // linked in) and verified `in_container()` under `self.lock`.
                     unsafe { guard.as_mut().bti_list_mut().erase(&*bti) }
                 };
                 {
@@ -893,12 +1034,6 @@ impl Smmu {
                 bti.on_end_of_life();
             }
         }
-
-        {
-            ksync::lock!(let _guard = target.lock_lock());
-            target.unregister_interrupts();
-        }
-        drop(target);
     }
 
     /// Creates a new [`SmmuBti`] for `bus_txn_id`.
@@ -1983,6 +2118,7 @@ impl Smmu {
             ksync::lock!(let mut guard = self.lock_lock());
             let maybe_cb_ndx = {
                 ksync::lock!(let bti_guard = bti.lock_lock());
+                assert!(bti_guard.smmu().as_deref().is_some_and(|s| core::ptr::eq(s, self)));
                 bti_guard.context_bank().as_ref().map(|cb| cb.cb_ndx())
             };
 
@@ -1999,9 +2135,10 @@ impl Smmu {
             // and returning all resources to the SMMU's pool in the process. Once we are
             // done with that, we can remove ourselves from the global BTI list and we
             // should be finished.
-            debug_assert!(bti.in_container());
+            assert!(bti.in_container());
             bti.shutdown(&mut guard);
-            // SAFETY: `bti` is in `self.bti_list`.
+            // SAFETY: `bti` was verified to belong to `self` and to be linked in `self.bti_list`
+            // while holding `self.lock`.
             unsafe { guard.as_mut().bti_list_mut().erase(bti) }
         };
         drop(removed);

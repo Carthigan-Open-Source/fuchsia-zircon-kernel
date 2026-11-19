@@ -23,6 +23,11 @@ use crate::vm::pinned_vm_object::PinnedVmObject;
 #[cfg(ktest)]
 pub(crate) use bti::set_suppress_quarantine_oops_for_test;
 pub use bti::{BtiPageLeakReason, print_quarantine_warning};
+#[cfg(all(ktest, target_arch = "aarch64"))]
+pub(crate) use bti::{
+    CapturedQuarantineWarning, start_capturing_quarantine_warnings_for_test,
+    take_captured_quarantine_warning_for_test,
+};
 pub use escaped_name::EscapedName;
 pub use stub::{StubBti, StubIommu, StubPmt};
 

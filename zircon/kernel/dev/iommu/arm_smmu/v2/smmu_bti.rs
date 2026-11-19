@@ -103,10 +103,15 @@ pub struct SmmuBti {
     pub(crate) quarantined_pmt_count: u64,
     #[guarded_by(pmt_lock)]
     pub(crate) quarantined_page_count: u64,
-    /// A flag indicating that the final user-mode handle to this BTI was closed, but it still had
-    /// PMTs (either active or quarantined) under its control.
+    /// Set when the final user-mode handle to this BTI is closed while it still has active PMTs
+    /// (or quarantined PMTs in `Passthru` mode), and cleared once `on_pmt_zero_handles` claims
+    /// end of life.
     #[guarded_by(pmt_lock)]
     pub(crate) orphaned: bool,
+    /// Set once [`Self::on_dispatcher_zero_handles`] has run so repeated calls cannot shut down
+    /// this BTI twice.
+    #[guarded_by(pmt_lock)]
+    pub(crate) zero_handles: bool,
     /// Protected by `pmt_lock` and its own internal page-table/page-cache state.
     #[guarded_by(pmt_lock)]
     pub(crate) aspace: Option<kalloc::Box<DeviceAspace>>,
@@ -319,6 +324,7 @@ impl SmmuBti {
             quarantined_pmt_count: KCell::new(0),
             quarantined_page_count: KCell::new(0),
             orphaned: KCell::new(false),
+            zero_handles: KCell::new(false),
             aspace: KCell::new(None),
             lock <- KMutex::init(),
             smmu: KCell::new(Some(RefPtr::from_ref(smmu))),
@@ -635,9 +641,9 @@ impl SmmuBti {
 
     /// Handles the owning `BusTransactionInitiatorDispatcher` reaching zero handles.
     pub fn on_dispatcher_zero_handles(&self) {
-        // Start by checking to see if we still have any PMTs, either active or
-        // quarantined. If we do, we cannot actually fully shut down yet. Instead,
-        // we have become "orphaned".
+        // Start by checking to see if we still have any PMTs keeping us alive (active PMTs, or
+        // quarantined PMTs in passthru mode). If we do, we cannot actually fully shut down yet.
+        // Instead, we have become "orphaned".
         //
         // If we still have active PMTs (nothing quarantined) we have to stick around,
         // allowing our HW to access the memory it has pinned until it formally unpins
@@ -673,7 +679,9 @@ impl SmmuBti {
         let (was_orphaned, quarantined_page_count, quarantined_pmt_count) = {
             ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
             ksync::lock!(let guard = self.lock_lock());
+            assert!(!*pmt_guard.zero_handles());
             debug_assert!(!*pmt_guard.orphaned());
+            *pmt_guard.as_mut().zero_handles_mut() = true;
 
             let q_pmt = *pmt_guard.quarantined_pmt_count();
             let q_page = *pmt_guard.quarantined_page_count();
@@ -697,30 +705,36 @@ impl SmmuBti {
             (orphaned, q_page, q_pmt)
         };
 
-        if !was_orphaned {
-            // If we were not orphaned, then we have no active PMTs and no quarantined
-            // PMTs, and user-mode no longer has any handles to us. We can now safely
-            // shut down and remove ourselves from our parent SMMU instance.
-            self.on_end_of_life();
-        } else {
-            // If we are now orphaned because we have quarantined PMTs, we need to log a
-            // DRIVER OOPS warning.
+        // If the last handle is gone while PMTs are still quarantined, user mode can no longer
+        // release the quarantine: log it. This is independent of whether we are orphaned. A BTI
+        // closed while it merely has pinned PMTs has leaked nothing (yet), and in Enforced mode a
+        // BTI with only quarantined PMTs is not orphaned but has still leaked them.
+        if quarantined_pmt_count != 0 {
             self.print_quarantine_warning(
                 BtiPageLeakReason::BtiOrphanedWithQuarantinedPmts,
                 quarantined_page_count,
                 quarantined_pmt_count as usize,
             );
         }
+
+        if !was_orphaned {
+            // If we were not orphaned, then nothing keeps us alive: we have no active PMTs, any
+            // quarantined ones do not need us (Enforced mode), and user-mode no longer has any
+            // handles to us. We can now safely shut down and remove ourselves from our parent
+            // SMMU instance.
+            self.on_end_of_life();
+        }
     }
 
     /// Conducts final cleanup when this BTI reaches the end of its life.
     ///
     /// There are two possible ways to get here:
-    /// 1) The final user-mode handle to the BTI is closed, and the BTI does not have any active or
-    ///    quarantined PMTs (`on_dispatcher_zero_handles`).
-    /// 2) The BTI is orphaned (its final handle was closed while it still held PMTs), however the
-    ///    final PMT has now been unpinned and its final handle closed, and there are no
-    ///    quarantined PMTs (`on_pmt_zero_handles`).
+    /// 1) The final user-mode handle to the BTI is closed, the BTI has no active PMTs, and either
+    ///    it has no quarantined PMTs or the SMMU is in `Enforced` mode
+    ///    (`on_dispatcher_zero_handles`).
+    /// 2) An orphaned BTI loses its last active PMT (whether already unpinned or leaked when its
+    ///    final handle closes), and either it has no quarantined PMTs or the SMMU is in `Enforced`
+    ///    mode (`on_pmt_zero_handles`).
     pub(crate) fn on_end_of_life(&self) {
         // We should never be calling `on_end_of_life` twice.
         let smmu = {
@@ -888,10 +902,22 @@ impl SmmuBti {
                     smmu_guard.as_mut().available_cbs_mut().set_bit(cb.cb_ndx());
                 }
 
-                // If we are shutting down, we should not have any active or quarantined PMTs left.
+                // If we are shutting down, we should not have any active PMTs left. Nor any
+                // quarantined ones, except in Enforced mode: there a quarantined PMT's mapping
+                // is already gone, it does not keep us alive, and the last handle can be closed
+                // with the quarantine never released.
                 debug_assert!(pmt_guard.active_pmt_list().is_empty());
-                debug_assert_eq!(*pmt_guard.quarantined_pmt_count(), 0);
-                debug_assert_eq!(*pmt_guard.quarantined_page_count(), 0);
+                debug_assert!(
+                    *pmt_guard.quarantined_pmt_count() == 0
+                        || guard
+                            .smmu()
+                            .as_ref()
+                            .is_some_and(|smmu| smmu.op_mode() == ArmSmmuMode::Enforced)
+                );
+                debug_assert_eq!(
+                    *pmt_guard.quarantined_pmt_count() == 0,
+                    *pmt_guard.quarantined_page_count() == 0
+                );
 
                 // Move our resources outside of our spinlock's scope so that they can
                 // return to the heap after the lock has been dropped.
@@ -1249,12 +1275,10 @@ impl SmmuBti {
     ///
     /// `pmt` must be owned by `self`.
     pub(crate) unsafe fn on_pmt_zero_handles(&self, pmt: &SmmuPmt) {
-        let mut quarantined_page_count: u64 = 0;
-        let mut quarantined_pmt_count: u64 = 0;
-        let has_active_pmts: bool;
+        let quarantined_page_count: u64;
+        let quarantined_pmt_count: u64;
         let was_orphaned: bool;
-        // `None` once this BTI has reached end of life (see below).
-        let op_mode: Option<ArmSmmuMode>;
+        let reached_end_of_life: bool;
         let mut removed_pmt: Option<RefPtr<SmmuPmt>> = None;
 
         // If there is still a PMO to unpin, move it outside of the scope of the lock
@@ -1274,7 +1298,8 @@ impl SmmuBti {
             // point: `zx_pmt_unpin` unpins first and only then drops the handle, and the last BTI
             // handle can be closed in between. So do not demand an SMMU here; the operating mode
             // is only consulted below when deciding whether an orphaned BTI can shut down.
-            op_mode = guard.smmu().as_ref().map(|smmu| smmu.op_mode());
+            // `None` once this BTI has reached end of life.
+            let op_mode = guard.smmu().as_ref().map(|smmu| smmu.op_mode());
 
             // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
             // `self.pmt_lock`.
@@ -1303,8 +1328,6 @@ impl SmmuBti {
                 let pmt_pages = pmt.pages(pmt_guard.token());
                 *pmt_guard.as_mut().quarantined_page_count_mut() += pmt_pages;
                 *pmt_guard.as_mut().quarantined_pmt_count_mut() += 1;
-                quarantined_page_count = *pmt_guard.quarantined_page_count();
-                quarantined_pmt_count = *pmt_guard.quarantined_pmt_count();
             } else {
                 // If this PMT was not active, then it should be in the Released state and
                 // not on the active list.
@@ -1317,8 +1340,24 @@ impl SmmuBti {
                 );
             }
 
-            has_active_pmts = !pmt_guard.active_pmt_list().is_empty();
+            // The BTI's totals, whichever state this PMT was in: PMTs quarantined earlier
+            // count towards the decision below even when this one was properly unpinned.
+            quarantined_page_count = *pmt_guard.quarantined_page_count();
+            quarantined_pmt_count = *pmt_guard.quarantined_pmt_count();
+            debug_assert_eq!(quarantined_page_count == 0, quarantined_pmt_count == 0);
+
+            // If we were orphaned, and this was the last active PMT, and we either have no
+            // quarantined PMTs or are operating in Enforced mode, then we have reached end of
+            // life. Decide it here, under the lock, and stop being orphaned as we do: other PMTs
+            // of ours (already unpinned) may have their last handles closed concurrently or
+            // later, and must not decide it a second time.
             was_orphaned = *pmt_guard.orphaned();
+            reached_end_of_life = was_orphaned
+                && pmt_guard.active_pmt_list().is_empty()
+                && (quarantined_pmt_count == 0 || op_mode == Some(ArmSmmuMode::Enforced));
+            if reached_end_of_life {
+                *pmt_guard.as_mut().orphaned_mut() = false;
+            }
             // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
             // `self.pmt_lock`.
             unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }
@@ -1332,9 +1371,7 @@ impl SmmuBti {
         // tasks:
         //
         // 1) If this PMT was leaked, we need to log a warning.
-        // 2) If we were orphaned, and this was the last active PMT, and we either
-        //    have no quarantined PMTs, or are operating in Enforced mode, then we
-        //    have reached end of life and can clean up now.
+        // 2) If we reached end of life (decided above), we can clean up now.
         // 3) If we quarantined a pinned memory object, we can now return its pages to
         //    the PMM. We don't need to actually keep it around, since we have either
         //    revoked access to that specific region of memory (if we are in enforced
@@ -1356,11 +1393,7 @@ impl SmmuBti {
         }
 
         // #2 : Shutdown if it is time.
-        debug_assert_eq!(quarantined_page_count == 0, quarantined_pmt_count == 0);
-        if was_orphaned
-            && !has_active_pmts
-            && (quarantined_pmt_count == 0 || op_mode == Some(ArmSmmuMode::Enforced))
-        {
+        if reached_end_of_life {
             self.on_end_of_life();
         }
 

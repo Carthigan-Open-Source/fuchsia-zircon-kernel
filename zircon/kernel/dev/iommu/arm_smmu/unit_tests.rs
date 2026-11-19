@@ -6,11 +6,10 @@
 
 //! Fine-grained native Rust (`Rust -> Rust`) unit tests for the ARM SMMUv2 driver components.
 //!
-//! This module is shared between the standalone host test binary (`fx test --host`) and the
-//! in-kernel `#[cfg(ktest)]` test suite, so assertions return `bool` via [`check!`] and
-//! [`check_eq!`] rather than panicking or depending on `std`.
+//! Assertions return `bool` via [`check!`] and [`check_eq!`] rather than panicking inside the
+//! in-kernel `#[cfg(ktest)]` test suite.
 //!
-//! Covers all 10 component areas:
+//! Covers all 11 component areas:
 //! 1. `smmu_mode` boot option string validation and parsing.
 //! 2. `vmsav8_64` stage-1 page/table descriptor encoding, permissions, and atomic PTE stores.
 //! 3. `SmrValue` stream-matching construction, intersection, containment, and iteration.
@@ -23,6 +22,7 @@
 //! 9. `ContextBank` lockdown, mode transitions, adoption (32-bit, Ext32Bit, 64-bit), fault IRQ
 //!    toggling, and ASID/VA TLB invalidation.
 //! 10. `define_smmu_reg!` 32-bit/64-bit/indexed register bitfields, `RSVDZ_MASK`, and metadata.
+//! 11. `SmmuBti` orphan and quarantine end-of-life transitions and warning emission.
 //!
 //! Plus the `EscapedName` formatter used when printing object names in diagnostics.
 
@@ -31,8 +31,17 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use debug::dprintf;
+use fbl::RefPtr;
 use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_status::Status;
+
+use crate::iommu::{
+    CapturedQuarantineWarning, start_capturing_quarantine_warnings_for_test,
+    take_captured_quarantine_warning_for_test,
+};
+use crate::vm::pinned_vm_object::PinnedVmObject;
+use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object_paged::VmObjectPaged;
 
 use super::common::translation_table::{LEVELS, TranslationTableHelper, table_slice};
 use super::common::vmsav8_64::{
@@ -42,11 +51,11 @@ use super::common::vmsav8_64::{
     write_pte,
 };
 use super::common::{
-    ALL_PERM_FLAGS, ArmSmmuMode, DEFAULT_TCR_T0SZ, DeviceAspace, EscapedName,
+    ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_TCR_T0SZ, DeviceAspace, EscapedName,
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_MASK, PAGE_SHIFT,
-    PAGE_SIZE, PAGE_SIZE_USIZE, PageCache, PinnedVmoSource, SmmuEnv, SmmuPage, TlbInvalidator,
-    get_smmu_mode, get_smmu_mode_bytes, get_smmu_mode_cstr, validate_smmu_mode_cstr,
-    validate_smmu_mode_string,
+    PAGE_SIZE, PAGE_SIZE_USIZE, PageCache, PinnedVmoSource, RequireContiguousMapping, SmmuEnv,
+    SmmuPage, SmmuPinnedVmo, TlbInvalidator, ZX_MAX_NAME_LEN, get_smmu_mode, get_smmu_mode_bytes,
+    get_smmu_mode_cstr, validate_smmu_mode_cstr, validate_smmu_mode_string,
 };
 use super::v2::context_bank::{INVALIDATE_ALL_PAGE_COUNT_THRESHOLD, UNUSED_ASID};
 use super::v2::registers::{
@@ -55,9 +64,9 @@ use super::v2::registers::{
 };
 use super::v2::smmu::TagBuf;
 use super::v2::{
-    AddrMode, Bitmask128, BtiMode, ContextBank, SmmuController, SmmuParams, SmrValue,
-    StreamMatchRegGroup, addr_mode_to_string, arm_cbar_type_to_string, arm_s2cr_type_to_string,
-    arm_smmu_mode_to_string, bti_mode_to_string, smr_intersects,
+    AddrMode, Bitmask128, BtiMode, ContextBank, Smmu, SmmuBti, SmmuController, SmmuParams,
+    SmrValue, StreamMatchRegGroup, addr_mode_to_string, arm_cbar_type_to_string,
+    arm_s2cr_type_to_string, arm_smmu_mode_to_string, bti_mode_to_string, smr_intersects,
 };
 
 type RegionAllocator = region_alloc::RegionAllocator<super::common::SmmuRawMutex>;
@@ -2396,7 +2405,388 @@ pub fn test_registers_and_bitfields() -> bool {
 }
 
 // ============================================================================
-// 11. `EscapedName` Unit Tests
+// 11. `SmmuBti` Orphan and Quarantine End-of-Life Unit Tests
+// ============================================================================
+
+/// RAII wrapper around an unregistered unit-test [`Smmu`] that dismantles any remaining orphaned
+/// BTIs on drop (including on early [`check!`] failure).
+struct TestUnitSmmu(Option<RefPtr<Smmu>>);
+
+impl core::ops::Deref for TestUnitSmmu {
+    type Target = Smmu;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("TestUnitSmmu must hold an Smmu while live")
+    }
+}
+
+impl Drop for TestUnitSmmu {
+    fn drop(&mut self) {
+        if let Some(smmu) = self.0.take() {
+            Smmu::shutdown_for_unit_test(smmu);
+        }
+    }
+}
+
+/// Allocates and pins a `pages`-page paged VMO for BTI mapping unit tests.
+fn pin_test_vmo(pages: u64) -> Option<SmmuPinnedVmo> {
+    let size = pages * PAGE_SIZE;
+    let vmo_paged = VmObjectPaged::create(0, 0, size).ok()?;
+    let vmo: RefPtr<VmObject> = RefPtr::from_ref(&vmo_paged);
+    PinnedVmObject::create(vmo, 0, size, true).ok().map(SmmuPinnedVmo::from_kernel_pinned_vmo)
+}
+
+/// Builds an expected [`CapturedQuarantineWarning`] with `name` NUL-padded to `ZX_MAX_NAME_LEN`.
+fn make_expected_warning(
+    bti_id: u64,
+    name: &[u8],
+    reason: BtiPageLeakReason,
+    pages: u64,
+    vmos: usize,
+) -> CapturedQuarantineWarning {
+    let mut bti_name = [0u8; ZX_MAX_NAME_LEN];
+    bti_name[..name.len()].copy_from_slice(name);
+    CapturedQuarantineWarning { bti_id, bti_name, reason, pages, vmos }
+}
+
+/// Verifies that no quarantine warnings have been emitted since the previous check.
+fn check_no_quarantine_warnings() -> bool {
+    check_eq!(take_captured_quarantine_warning_for_test(), None);
+    true
+}
+
+/// Verifies that exactly one quarantine warning matching `(bti_id, name, reason, pages, vmos)` was
+/// emitted since the previous check.
+fn check_single_quarantine_warning(
+    bti_id: u64,
+    name: &[u8],
+    reason: BtiPageLeakReason,
+    pages: u64,
+    vmos: usize,
+) -> bool {
+    check_eq!(
+        take_captured_quarantine_warning_for_test(),
+        Some(make_expected_warning(bti_id, name, reason, pages, vmos))
+    );
+    check_eq!(take_captured_quarantine_warning_for_test(), None);
+    true
+}
+
+/// Verifies post-end-of-life state for a BTI with unreleased quarantine: `Enforced` shuts down and
+/// frees `sid` for reuse, whereas `Passthru` remains orphaned in `Fault` mode blocking `sid`.
+fn check_quarantined_bti_eol(smmu: &Smmu, bti: &SmmuBti, sid: u64, enforced: bool) -> bool {
+    if enforced {
+        check!(!bti.in_container());
+        let Ok(bti_again) = smmu.create_bti(sid) else {
+            return false;
+        };
+        bti_again.on_dispatcher_zero_handles();
+        drop(bti_again);
+    } else {
+        check!(bti.in_container());
+        check!(bti.in_fault_state());
+        let cb_base = smmu.get_cb_base(bti.cb_ndx());
+        check_eq!(s1cbr::Sctlr::read_from(&cb_base).m(), 1);
+        check_eq!(s1cbr::Tcr64Bit::read_from(&cb_base).epd0(), 1);
+        check_eq!(smmu.create_bti(sid).err(), Some(Status::ALREADY_EXISTS));
+    }
+    true
+}
+
+/// Tests `SmmuBti` end-of-life, orphaning, and quarantine warning emission across both `Enforced`
+/// and `Passthru` modes:
+/// 1. Closing a BTI with only pinned PMTs emits no warning and frees the stream once unpinned.
+/// 2. Leaking a PMT and then closing the BTI logs `BtiOrphanedWithQuarantinedPmts` in both modes,
+///    shuts down cleanly in `Enforced` mode without tripping `SmmuBti::shutdown` assertions, and
+///    keeps the `Passthru` BTI alive in `Fault` mode blocking `create_bti` (`ALREADY_EXISTS`).
+/// 3. An orphaned BTI with one leaked PMT and one cleanly unpinned PMT (in either order) counts
+///    earlier quarantine totals when the final PMT closes: `Enforced` shuts down cleanly, whereas
+///    `Passthru` remains orphaned in `Fault` mode.
+/// 4. An orphaned BTI whose last two PMTs are both unpinned before either reaches zero handles
+///    calls `on_end_of_life` once rather than panicking on the second PMT close.
+/// 5. Closing a BTI with both a quarantined PMT and an active PMT logs
+///    `BtiOrphanedWithQuarantinedPmts` immediately while remaining orphaned until the active PMT
+///    closes.
+/// 6. Unpinning a PMT before BTI close and closing the PMT handle after BTI end-of-life handles
+///    `op_mode == None` cleanly with zero warnings.
+pub fn test_smmu_bti_orphan_and_quarantine_end_of_life() -> bool {
+    dprintf!(INFO, "[Backend: Rust->Rust] SmmuBtiOrphanAndQuarantineEndOfLife\n");
+
+    const BASE_SID: u64 = 0x0061;
+    let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+
+    let _capture_guard = start_capturing_quarantine_warnings_for_test();
+
+    for op_mode in [ArmSmmuMode::Enforced, ArmSmmuMode::Passthru] {
+        let enforced = op_mode == ArmSmmuMode::Enforced;
+        let Ok(smmu) = Smmu::create_for_unit_test(op_mode) else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+        while take_captured_quarantine_warning_for_test().is_some() {}
+
+        // Case 1: BTI closed while a PMT is still pinned, then PMT cleanly unpinned and closed.
+        // Nothing was leaked, so zero warnings must be emitted, and the stream becomes free once
+        // the PMT closes.
+        {
+            let Ok(bti) = smmu.create_bti(BASE_SID) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase1");
+            let Some(pin) = pin_test_vmo(2) else {
+                return false;
+            };
+            let Ok(pmt) = bti.map(pin, perms, RequireContiguousMapping::No) else {
+                return false;
+            };
+
+            bti.on_dispatcher_zero_handles();
+            check!(check_no_quarantine_warnings());
+            check_eq!(smmu.create_bti(BASE_SID).err(), Some(Status::ALREADY_EXISTS));
+
+            pmt.release_pinned_memory();
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+            drop(bti);
+
+            check!(check_no_quarantine_warnings());
+        }
+
+        // Case 2: PMT leaked first, then BTI closed with quarantine unreleased. Both modes must
+        // emit `PmtQuarantined` followed by `BtiOrphanedWithQuarantinedPmts`; `Enforced` shuts
+        // down cleanly while `Passthru` remains orphaned in `Fault` mode holding its stream.
+        {
+            let Ok(bti) = smmu.create_bti(BASE_SID) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase2");
+            let Some(pin) = pin_test_vmo(2) else {
+                return false;
+            };
+            let Ok(pmt) = bti.map(pin, perms, RequireContiguousMapping::No) else {
+                return false;
+            };
+
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+            check!(check_single_quarantine_warning(
+                BASE_SID,
+                b"OrphanCase2",
+                BtiPageLeakReason::PmtQuarantined,
+                2,
+                1,
+            ));
+            check!(bti.in_fault_state());
+
+            bti.on_dispatcher_zero_handles();
+            check!(check_single_quarantine_warning(
+                BASE_SID,
+                b"OrphanCase2",
+                BtiPageLeakReason::BtiOrphanedWithQuarantinedPmts,
+                2,
+                1,
+            ));
+            check!(check_quarantined_bti_eol(&smmu, &bti, BASE_SID, enforced));
+            drop(bti);
+        }
+        let sid = if enforced { BASE_SID } else { BASE_SID + 1 };
+
+        // Case 3a: Orphaned BTI has `pmt_a` leaked first, then `pmt_b` cleanly unpinned and
+        // closed. `on_pmt_zero_handles(&pmt_b)` must still account for `pmt_a`'s quarantine.
+        {
+            let Ok(bti) = smmu.create_bti(sid) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase3a");
+            let (Some(pin_a), Some(pin_b)) = (pin_test_vmo(1), pin_test_vmo(1)) else {
+                return false;
+            };
+            let (Ok(pmt_a), Ok(pmt_b)) = (
+                bti.map(pin_a, perms, RequireContiguousMapping::No),
+                bti.map(pin_b, perms, RequireContiguousMapping::No),
+            ) else {
+                return false;
+            };
+
+            bti.on_dispatcher_zero_handles();
+            check!(check_no_quarantine_warnings());
+
+            pmt_a.on_dispatcher_zero_handles();
+            drop(pmt_a);
+            check!(check_single_quarantine_warning(
+                sid,
+                b"OrphanCase3a",
+                BtiPageLeakReason::PmtQuarantinedWhenBtiOrphaned,
+                1,
+                1,
+            ));
+            check_eq!(smmu.create_bti(sid).err(), Some(Status::ALREADY_EXISTS));
+
+            pmt_b.release_pinned_memory();
+            pmt_b.on_dispatcher_zero_handles();
+            drop(pmt_b);
+            check!(check_no_quarantine_warnings());
+            check!(check_quarantined_bti_eol(&smmu, &bti, sid, enforced));
+            drop(bti);
+        }
+        let sid = if enforced { sid } else { sid + 1 };
+
+        // Case 3b: Reverse order on an orphaned BTI (`pmt_b` cleanly unpinned and closed first,
+        // then final active `pmt_a` leaked).
+        {
+            let Ok(bti) = smmu.create_bti(sid) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase3b");
+            let (Some(pin_a), Some(pin_b)) = (pin_test_vmo(2), pin_test_vmo(1)) else {
+                return false;
+            };
+            let (Ok(pmt_a), Ok(pmt_b)) = (
+                bti.map(pin_a, perms, RequireContiguousMapping::No),
+                bti.map(pin_b, perms, RequireContiguousMapping::No),
+            ) else {
+                return false;
+            };
+
+            bti.on_dispatcher_zero_handles();
+            check!(check_no_quarantine_warnings());
+
+            pmt_b.release_pinned_memory();
+            pmt_b.on_dispatcher_zero_handles();
+            drop(pmt_b);
+            check!(check_no_quarantine_warnings());
+            check_eq!(smmu.create_bti(sid).err(), Some(Status::ALREADY_EXISTS));
+
+            pmt_a.on_dispatcher_zero_handles();
+            drop(pmt_a);
+            check!(check_single_quarantine_warning(
+                sid,
+                b"OrphanCase3b",
+                BtiPageLeakReason::PmtQuarantinedWhenBtiOrphaned,
+                2,
+                1,
+            ));
+            check!(check_quarantined_bti_eol(&smmu, &bti, sid, enforced));
+            drop(bti);
+        }
+        let sid = if enforced { sid } else { sid + 1 };
+
+        // Case 4: Orphaned BTI's last two PMTs are both unpinned before either handle closes (as
+        // two threads in `zx_pmt_unpin` can do). The first handle close ends the BTI's life; the
+        // second must not call `on_end_of_life` again.
+        {
+            let Ok(bti) = smmu.create_bti(sid) else {
+                return false;
+            };
+            let (Some(pin_a), Some(pin_b)) = (pin_test_vmo(1), pin_test_vmo(1)) else {
+                return false;
+            };
+            let (Ok(pmt_a), Ok(pmt_b)) = (
+                bti.map(pin_a, perms, RequireContiguousMapping::No),
+                bti.map(pin_b, perms, RequireContiguousMapping::No),
+            ) else {
+                return false;
+            };
+
+            bti.on_dispatcher_zero_handles();
+            pmt_a.release_pinned_memory();
+            pmt_b.release_pinned_memory();
+            check_eq!(smmu.create_bti(sid).err(), Some(Status::ALREADY_EXISTS));
+
+            pmt_a.on_dispatcher_zero_handles();
+            drop(pmt_a);
+            check!(!bti.in_container());
+
+            pmt_b.on_dispatcher_zero_handles();
+            drop(pmt_b);
+            drop(bti);
+
+            check!(check_no_quarantine_warnings());
+            let Ok(bti_again) = smmu.create_bti(sid) else {
+                return false;
+            };
+            bti_again.on_dispatcher_zero_handles();
+            drop(bti_again);
+        }
+
+        // Case 5: BTI closed while both a quarantined PMT (`pmt_a`) and a still-pinned PMT
+        // (`pmt_b`) exist. Both modes must emit `BtiOrphanedWithQuarantinedPmts` on BTI close
+        // while staying orphaned until `pmt_b` closes.
+        {
+            let Ok(bti) = smmu.create_bti(sid) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase5");
+            let (Some(pin_a), Some(pin_b)) = (pin_test_vmo(2), pin_test_vmo(1)) else {
+                return false;
+            };
+            let (Ok(pmt_a), Ok(pmt_b)) = (
+                bti.map(pin_a, perms, RequireContiguousMapping::No),
+                bti.map(pin_b, perms, RequireContiguousMapping::No),
+            ) else {
+                return false;
+            };
+
+            pmt_a.on_dispatcher_zero_handles();
+            drop(pmt_a);
+            check!(check_single_quarantine_warning(
+                sid,
+                b"OrphanCase5",
+                BtiPageLeakReason::PmtQuarantined,
+                2,
+                1,
+            ));
+
+            bti.on_dispatcher_zero_handles();
+            check!(check_single_quarantine_warning(
+                sid,
+                b"OrphanCase5",
+                BtiPageLeakReason::BtiOrphanedWithQuarantinedPmts,
+                2,
+                1,
+            ));
+            check!(bti.in_container());
+            check_eq!(smmu.create_bti(sid).err(), Some(Status::ALREADY_EXISTS));
+
+            pmt_b.release_pinned_memory();
+            pmt_b.on_dispatcher_zero_handles();
+            drop(pmt_b);
+            check!(check_no_quarantine_warnings());
+            check!(check_quarantined_bti_eol(&smmu, &bti, sid, enforced));
+            drop(bti);
+        }
+        let sid = if enforced { sid } else { sid + 1 };
+
+        // Case 6: PMT is unpinned before BTI handle closes, then PMT handle closes after BTI
+        // `on_end_of_life` has already cleared `bti.smmu` (`op_mode == None`).
+        {
+            let Ok(bti) = smmu.create_bti(sid) else {
+                return false;
+            };
+            bti.set_name(b"OrphanCase6");
+            let Some(pin) = pin_test_vmo(1) else {
+                return false;
+            };
+            let Ok(pmt) = bti.map(pin, perms, RequireContiguousMapping::No) else {
+                return false;
+            };
+
+            pmt.release_pinned_memory();
+            bti.on_dispatcher_zero_handles();
+            check!(!bti.in_container());
+            check!(check_no_quarantine_warnings());
+
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+            drop(bti);
+            check!(check_no_quarantine_warnings());
+        }
+    }
+
+    true
+}
+
+// ============================================================================
+// 12. `EscapedName` Unit Tests
 // ============================================================================
 
 /// Tests that `EscapedName` stops at the first NUL, prints valid UTF-8 unchanged, escapes bytes
@@ -2434,7 +2824,7 @@ pub fn test_escaped_name() -> bool {
     true
 }
 
-/// In-kernel `k ut arm_smmu` test suite wrapping all 22 ARM SMMUv2 component unit tests.
+/// In-kernel `k ut arm_smmu` test suite wrapping all 23 ARM SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu")]
 mod ktest_suite {
@@ -2562,6 +2952,12 @@ mod ktest_suite {
     #[test]
     fn registers_and_bitfields() {
         unittest::assert_true!(super::test_registers_and_bitfields());
+    }
+
+    /// Tests `SmmuBti` end-of-life, orphaning, and quarantine warning emission.
+    #[test]
+    fn smmu_bti_orphan_and_quarantine_end_of_life() {
+        unittest::assert_true!(super::test_smmu_bti_orphan_and_quarantine_end_of_life());
     }
 
     /// Tests `EscapedName` NUL termination, UTF-8 passthrough, and invalid-byte escaping.
