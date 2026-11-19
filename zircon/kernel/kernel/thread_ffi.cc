@@ -9,7 +9,7 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <kernel/scheduler.h>
+#include <kernel/scheduler_state.h>
 #include <kernel/thread.h>
 
 extern "C" {
@@ -89,28 +89,6 @@ Thread* cpp_thread_current_get();
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE Thread* cpp_thread_current_get() { return Thread::Current::Get(); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_thread_set_ready(Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-  thread->set_ready();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_thread_get_queue_node(Thread* t) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &t->scheduler_queue_state().run_queue_node();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE SchedulerState* cpp_thread_get_scheduler_state(Thread* t)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return &t->scheduler_state();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE SchedUtilization cpp_scheduler_get_normalized_utilization(const Scheduler* sched)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return sched->normalized_utilization();
-}
 
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);

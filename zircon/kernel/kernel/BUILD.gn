@@ -16,16 +16,12 @@ source_set("kernel") {
   sources = [
     "cpu_distance_map.cc",
     "cpu_distance_map_ffi.cc",
-    "interrupt_ffi.cc",
     "koid_ffi.cc",
     "mp_ffi.cc",
     "restricted_ffi.cc",
     "scheduler.cc",
     "scheduler_ffi.cc",
-    "scheduler_pi.cc",
     "scheduler_state.cc",
-    "scheduler_state_ffi.cc",
-    "stats_ffi.cc",
     "thread_ffi.cc",
     "timer.cc",
     "timer_ffi.cc",
@@ -202,16 +198,12 @@ kernel_bindgen_crate("wait-queue-bindings") {
     "WaitQueueCollection_ThreadState",
     "WaitQueueBase",
     "WaitQueue",
-    "SchedulerState::EffectiveProfile",
-    "SchedulerState_EffectiveProfile",
     "SchedulerState::WaitQueueInheritedSchedulerState",
     "SchedulerState_WaitQueueInheritedSchedulerState",
   ]
   var_allowlist = [ "WaitQueue_kMagic" ]
   var_blocklist = [ "WaitQueueCollection_kPrimaryKeyZero" ]
   opaque_types = [
-    "SchedulerState::EffectiveProfile",
-    "SchedulerState_EffectiveProfile",
     "SchedulerState::WaitQueueInheritedSchedulerState",
     "SchedulerState_WaitQueueInheritedSchedulerState",
   ]
@@ -236,7 +228,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
     "WaitQueueCollection_.*",
     "WaitQueueBase_.*",
     "WaitQueue_.*",
-    "SchedulerState_EffectiveProfile_.*",
     "SchedulerState_WaitQueueInheritedSchedulerState_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]

@@ -14,7 +14,6 @@ unsafe extern "C" {
     fn arch_zero_page(va: *mut core::ffi::c_void);
     fn arch_clean_cache_range(start: usize, len: usize);
     fn cpp_arch_vm_features() -> u32;
-    fn cpp_arch_num_spinlocks_held() -> u32;
     fn cpp_arch_cpu_features() -> u32;
     fn cpp_arch_cpu_sve_features() -> u32;
     fn cpp_arch_dcache_line_size() -> u32;
@@ -149,10 +148,23 @@ pub fn arch_vm_features() -> u32 {
 }
 
 /// Returns the number of spinlocks currently held on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn num_spinlocks_held() -> u32 {
-    // SAFETY: `cpp_arch_num_spinlocks_held` is a pure query of per-CPU spinlock state.
-    unsafe { cpp_arch_num_spinlocks_held() }
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::x86::mp::num_spinlocks_held()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        super::arm64::mp::num_spinlocks_held()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        super::riscv64::mp::num_spinlocks_held()
+    }
 }
 
 /// Enters the architecture-specific processor idle state (`ArchIdlePowerThread::EnterIdleState`).

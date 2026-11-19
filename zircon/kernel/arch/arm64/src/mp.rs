@@ -285,6 +285,15 @@ pub fn arch_curr_cpu_num() -> cpu_num_t {
     read_percpu_field!(cpu_num)
 }
 
+/// Returns the number of spinlocks held on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn num_spinlocks_held() -> u32 {
+    read_percpu_field!(num_spinlocks)
+}
+
 /// Sets the calling CPU's flag that tracks whether it is in restricted mode.
 ///
 /// x20 points at the calling CPU's `arm64_percpu` from that CPU's first

@@ -200,7 +200,8 @@ impl fbl::WavlTreeAugmentedInvariantObserverTraits for MinRelativeDeadlineTraits
     unsafe fn get_node_value(node: &Self::Target) -> Self::Value {
         // SAFETY: Per this hook's contract, `node` is either blocked in the queue being operated
         // on (whose lock is held) or its own thread lock is held; either excludes concurrent
-        // mutation of its scheduler state.
+        // mutation of its effective profile. The reference is only used with the
+        // `effective_profile_*` accessors and does not escape this function.
         let scheduler_state = unsafe { node.scheduler_state_unchecked() };
         if scheduler_state.effective_profile_is_deadline() {
             return scheduler_state.effective_profile_deadline_ns();
@@ -695,7 +696,8 @@ impl WaitQueueCollection {
         let wq_state = &thread.owner().wait_queue_state;
         // SAFETY: The thread's lock is held via `thread` and the queue lock via `self`; the
         // thread is not yet in the tree, so nothing else touches its sort key or subtree
-        // deadline.
+        // deadline. A thread being inserted into a wait queue is in no scheduler run queue, as
+        // `SchedulerState::finish_time` requires.
         unsafe {
             debug_assert!(*wq_state.blocked_threads_tree_sort_key.get() == PRIMARY_KEY_ZERO);
             debug_assert!(*wq_state.subtree_min_deadline.get() == DurationMono::INFINITE);
@@ -2783,34 +2785,6 @@ pub unsafe extern "C" fn rust_wait_queue_base_timeout_handler(
     }
 }
 
-/// C++ FFI entry point for `WaitQueueBase::UpdateBlockedThreadEffectiveProfile()`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `wait_queue` and `t` are valid non-null pointers to a live [`WaitQueueBase`] and [`Thread`].
-/// - Both `wait_queue`'s lock and `t`'s lock are exclusively held by the caller.
-/// - `t` is currently blocked in `wait_queue`.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_base_update_blocked_thread_effective_profile(
-    wait_queue: *mut bindings::WaitQueueBase,
-    t: *mut bindings::Thread,
-) {
-    debug_assert!(!wait_queue.is_null());
-    debug_assert!(!t.is_null());
-    // SAFETY: The caller guarantees `wait_queue` and `t` are valid, both locks are held, and `t`
-    // is currently blocked in `wait_queue`.
-    unsafe {
-        let wq: &WaitQueueBase = &*wait_queue.cast::<WaitQueueBase>();
-        let thread: &Thread = &*t.cast::<Thread>();
-        let mut wq_proof = ChainLockProof::assume_held_unchecked(wq);
-        let mut t_proof = ChainLockProof::assume_held_unchecked(thread);
-        wq_proof.update_blocked_thread_effective_profile(&mut t_proof);
-    }
-}
-
 /// C++ FFI entry point for `WaitQueue::BlockEtc()`.
 ///
 /// # Safety
@@ -3530,7 +3504,8 @@ mod tests {
                 // SAFETY: `t0` is a live test thread whose lock `t0_guard` holds, and it is not
                 // in any queue.
                 unsafe { wqc.as_mut().insert(&mut t0_guard.proof()) };
-                let finish_time = t0_guard.proof().scheduler_state().finish_time();
+                // SAFETY: `t0` is in no scheduler run queue (see above).
+                let finish_time = unsafe { t0_guard.proof().scheduler_state().finish_time() };
                 // SAFETY: `t0`'s lock is held by `t0_guard` and the queue lock by `wq_guard`,
                 // which are the only locks the sort key is written under.
                 let sort_key = unsafe { *t0.wait_queue_state.blocked_threads_tree_sort_key.get() };

@@ -77,7 +77,6 @@ cpp_arch_get_curr_percpu() {
   return arch_get_curr_percpu();
 }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_vm_features() { return arch_vm_features(); }
-FFI_ALWAYS_INLINE uint32_t cpp_arch_num_spinlocks_held() { return arch_num_spinlocks_held(); }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_cpu_features() { return arch_cpu_features(); }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_cpu_sve_features() { return arch_cpu_sve_features(); }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_dcache_line_size() { return arch_dcache_line_size(); }

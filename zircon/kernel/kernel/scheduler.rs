@@ -12,7 +12,7 @@ use super::scheduler_state::{
     HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
 };
 use super::stats::CpuStats;
-use super::thread::{MigrateStage, Thread, ThreadName, ThreadPtr, UnblockList};
+use super::thread::{MigrateStage, SaveStateList, Thread, ThreadName, ThreadPtr, UnblockList};
 use super::types::{
     AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
     cpu_num_to_mask, remove_cpu_from_mask,
@@ -26,7 +26,9 @@ use crate::kconcurrent::{
 };
 use crate::ktrace_rs;
 use crate::platform_rs::timer::InstantMono;
-use crate::power_management::{ControlInterface, PowerDomainSet, PowerState};
+use crate::power_management::{
+    ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
+};
 use crate::vm::vm_aspace::VmAspace;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
@@ -539,7 +541,7 @@ const K_PRIORITY_TO_WEIGHT_TABLE: [SchedWeight; 32] = [
 /// An "inactive" scheduler belongs to a CPU that is offline or being taken
 /// offline and accepts only threads hard-pinned exclusively to that CPU (which
 /// remain queued until the CPU returns online) or threads queued onto
-/// `save_state_list_` while `cpu_deactivating` is set.
+/// `save_state_list` while `cpu_deactivating` is set.
 ///
 /// Note that to change the active state of a scheduler for CPU X (e.g., to
 /// toggle the state of bit X in the `ACTIVE_SCHEDULERS` mask) that scheduler's
@@ -594,13 +596,6 @@ unsafe extern "C" {
     fn cpp_scheduler_get_queue_lock(
         scheduler: *const Scheduler,
     ) -> *const crate::ksync_kernel::KMonitoredSpinlock<SchedulerQueueLockClass>;
-    /// Returns a valid, aligned pointer to `scheduler`'s initialized `power_state_` member.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure `scheduler` is a valid, aligned, non-null pointer to an initialized
-    /// [`Scheduler`] for the duration of the call.
-    fn cpp_scheduler_get_power_state(scheduler: *const Scheduler) -> *const PowerState;
 }
 
 /// Peek at the current active mask state for a given CPU's scheduler.
@@ -912,7 +907,7 @@ impl EvaluateResult {
             // scheduler's `queue_lock_` is also held), and no live references alias
             // `SchedulerState` or those fields.
             unsafe {
-                let state_ptr = cpp_thread_get_scheduler_state(self.thread);
+                let state_ptr = Thread::scheduler_state_raw(self.thread);
                 SchedulerState::apply_pending_fair_timeline_update(
                     state_ptr,
                     self.mono_start_time_ns,
@@ -1024,7 +1019,7 @@ impl DequeueResult {
             // scheduler's `queue_lock_` is also held), and no live references alias
             // `SchedulerState` or those fields.
             unsafe {
-                let state_ptr = cpp_thread_get_scheduler_state(self.thread);
+                let state_ptr = Thread::scheduler_state_raw(self.thread);
                 SchedulerState::apply_pending_fair_timeline_update(
                     state_ptr,
                     self.mono_start_time_ns,
@@ -1555,7 +1550,7 @@ pub struct SubtreeInvariants {
 /// `time_slice_ns`, `time_slice_used_ns`, `activation_count`, the run queue
 /// node, and `subtree_invariants`) are guarded by the owning scheduler's
 /// `queue_lock_`, while `base_profile`, `inherited_profile_values`, and the
-/// `effective_profile` dirty flags are written under the thread's lock alone.
+/// `effective_profile` dirty flags are written under the thread's lock (not `queue_lock_`).
 /// A `&SchedulerState` (or `&EffectiveProfile`) may therefore only be formed
 /// while the thread's lock is held; with only `queue_lock_` held, read the
 /// queue-guarded fields and the stable `effective_profile` parameters through
@@ -2553,106 +2548,21 @@ pub struct SchedulerPowerStateSnapshot {
     pub idle_power_nw: u64,
 }
 
-#[repr(C, align(8))]
-pub struct SaveStateList(zr::Opaque<[*mut Thread; 1]>);
-
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn cpp_wait_queue_get_lock(wq: *const WaitQueueBase) -> *const ChainLock;
-    fn cpp_scheduler_save_state_list_push_front(sched: *mut Scheduler, thread: *mut Thread);
-
-    fn cpp_thread_get_blocking_wait_queue(thread: *const Thread) -> *mut WaitQueueBase;
-    fn cpp_wait_queue_update_blocked_thread_effective_profile(
-        wq: *mut WaitQueueBase,
-        thread: *mut Thread,
-    );
     fn cpp_current_mono_time_and_boot_ticks(out: *mut SchedMonoTimeAndBootTicks);
-
-    fn cpp_thread_set_ready(thread: *mut Thread);
-    fn cpp_arch_num_spinlocks_held() -> u32;
-
-    fn cpp_thread_get_queue_node(thread: *mut Thread) -> *mut WavlTreeNode<Thread, bool>;
-    fn cpp_thread_get_scheduler_state(thread: *mut Thread) -> *mut SchedulerState;
-    fn cpp_thread_get_queue_state(thread: *mut Thread) -> *mut SchedulerQueueState;
-    fn cpp_scheduler_get_normalized_utilization(sched: *const Scheduler) -> SchedUtilization;
-
-    fn cpp_scheduler_get(cpu: CpuNum) -> *mut Scheduler;
-
-    fn cpp_get_cpu_stats(cpu_num: CpuNum) -> *mut CpuStats;
 
     fn cpp_scheduler_lock_queue(sched: *mut Scheduler);
     fn cpp_scheduler_unlock_queue(sched: *mut Scheduler);
     fn cpp_scheduler_lock_queue_irq_save(sched: *mut Scheduler) -> u64;
     fn cpp_scheduler_unlock_queue_irq_restore(sched: *mut Scheduler, state: u64);
 
-    fn cpp_thread_get_disposition(thread: *const Thread) -> i32;
-
-    fn cpp_scheduler_power_level_control_is_enabled(sched: *const Scheduler) -> bool;
-    fn cpp_scheduler_power_state_scheduler_control_enabled(sched: *const Scheduler) -> bool;
-    fn cpp_scheduler_power_state_is_serving(sched: *const Scheduler) -> bool;
-    fn cpp_scheduler_power_state_is_valid_active_power_level(
-        sched: *const Scheduler,
-        power_level: u8,
-    ) -> bool;
-    fn cpp_scheduler_power_state_domain_cpus(sched: *const Scheduler) -> CpuMask;
-    fn cpp_scheduler_power_state_target_processing_rate(
-        sched: *const Scheduler,
-    ) -> SchedProcessingRate;
-    fn cpp_scheduler_power_state_preceding_target_processing_rate(
-        sched: *const Scheduler,
-    ) -> SchedProcessingRate;
-    fn cpp_scheduler_power_state_has_preceding_target_power_level(sched: *const Scheduler) -> bool;
     fn cpp_scheduler_init(out: *mut MaybeUninit<Scheduler>);
-    fn cpp_scheduler_power_state_find_active_power_level_for_rate(
-        sched: *const Scheduler,
-        processing_rate: SchedProcessingRate,
-        out_level: *mut u8,
-    ) -> bool;
-    fn cpp_scheduler_power_state_request_transition(
-        sched: *mut Scheduler,
-        cpu: CpuNum,
-        power_level: u8,
-        out_request: *mut PowerLevelUpdateRequest,
-    ) -> bool;
     fn cpp_scheduler_power_state_post_update_request(
         sched: *mut Scheduler,
         request: *const PowerLevelUpdateRequest,
     ) -> CpuMask;
-    fn cpp_scheduler_power_state_update_active_power_level(
-        sched: *mut Scheduler,
-        power_level: u8,
-        out_active_rate: *mut SchedProcessingRate,
-    ) -> zx_types::zx_status_t;
-    fn cpp_thread_get_aspace(thread: *mut Thread) -> *mut VmAspace;
     fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
-
-    fn cpp_scheduler_get_power_domain_set_count(sched: *const Scheduler) -> usize;
-    fn cpp_scheduler_lookup_power_cost(
-        sched: *const Scheduler,
-        cpu: CpuNum,
-        rate: SchedProcessingRate,
-    ) -> u64;
-    fn cpp_scheduler_lookup_total_normalized_utilization(
-        sched: *const Scheduler,
-        cpu: CpuNum,
-    ) -> SchedUtilization;
-    fn cpp_scheduler_power_level_control_update_normalized_utilization(
-        sched: *mut Scheduler,
-        delta: SchedUtilization,
-    ) -> SchedUtilization;
-    fn cpp_scheduler_power_level_control_domain_id(sched: *const Scheduler) -> u32;
-    fn cpp_scheduler_power_level_control_total_normalized_utilization(
-        sched: *const Scheduler,
-    ) -> SchedUtilization;
-
-    fn cpp_scheduler_save_state_list_is_empty(sched: *mut Scheduler) -> bool;
-    fn cpp_scheduler_save_state_list_move(sched: *mut Scheduler, holder: *mut SaveStateList);
-    fn cpp_scheduler_take_save_state_list(
-        sched: *mut Scheduler,
-        holder: *mut SaveStateList,
-    ) -> bool;
-    fn cpp_save_state_list_pop(holder: *mut SaveStateList) -> *mut Thread;
-    fn cpp_save_state_list_destroy(holder: *mut SaveStateList);
 }
 
 /// Returns a pointer to the `ChainLock` embedded in `thread`.
@@ -2664,6 +2574,83 @@ unsafe fn thread_get_lock(thread: *const Thread) -> *const ChainLock {
     // SAFETY: The caller guarantees `thread` is valid; `Thread::lock_ptr` projects the lock field
     // without forming a `&Thread`, and no guard or proof is formed from it here.
     unsafe { (*Thread::lock_ptr(thread)).as_chain_lock() }
+}
+
+/// Returns the power cost of `cpu` at `rate` in `power_domain_set`
+/// (`PowerDomainSet::lookup_power_cost`).
+#[inline(never)]
+fn lookup_power_cost(
+    power_domain_set: &PowerDomainSet,
+    cpu: CpuNum,
+    rate: SchedProcessingRate,
+) -> u64 {
+    // Out of line: inlining the lookup into `Scheduler::find_target_cpu` grows it (x64).
+    power_domain_set.lookup_power_cost(cpu, rate)
+}
+
+/// Returns the scheduler of `cpu` (`Scheduler::Get(cpu)`).
+///
+/// # Safety
+/// `(cpu as usize) < PerCpu::processor_count()`.
+#[inline]
+unsafe fn scheduler_get(cpu: CpuNum) -> *mut Scheduler {
+    // `Scheduler` is interior-mutable throughout (`state`, `_cpp_queue_lock`, and `tail` are
+    // `UnsafeCell`s), so the pointer derived from the shared `PerCpu` reference may be written
+    // through.
+    // SAFETY: The caller guarantees `(cpu as usize) < PerCpu::processor_count()`.
+    core::ptr::from_ref(&unsafe { PerCpu::get(cpu) }.scheduler).cast_mut()
+}
+
+/// Returns the statistics of `cpu` (`&percpu::Get(cpu).stats`).
+///
+/// # Safety
+/// `(cpu as usize) < PerCpu::processor_count()`.
+#[inline]
+unsafe fn cpu_stats_get(cpu: CpuNum) -> *mut CpuStats {
+    // SAFETY: The caller guarantees `(cpu as usize) < PerCpu::processor_count()`.
+    unsafe { PerCpu::get(cpu) }.stats.get()
+}
+
+/// Returns the disposition of `thread`'s scheduler queue state.
+///
+/// # Safety
+/// `thread` must point to a valid, live `Thread`, and the caller must hold both `thread`'s lock
+/// and the `queue_lock_` of the scheduler the thread is associated with.
+#[inline]
+unsafe fn thread_disposition(thread: *const Thread) -> QueueDisposition {
+    // SAFETY: `thread` is valid and both locks guarding its queue state are held (caller's
+    // contract), so the shared reference does not alias a writer.
+    unsafe { (*Thread::scheduler_queue_state_raw(thread)).disposition() }
+}
+
+/// Returns the wait queue `thread` is currently blocked in, or null if none.
+///
+/// # Safety
+/// `thread` must point to a valid, live `Thread` whose lock the caller holds for the duration of
+/// the call, and no other `ChainLockProof` or guard for `thread` may be used to access the state
+/// its lock protects during the call.
+#[inline]
+unsafe fn thread_blocking_wait_queue(thread: *const Thread) -> *mut WaitQueueBase {
+    // SAFETY: `thread` is a valid `Thread` whose lock the caller holds, and no other proof or
+    // guard for it is used during the call (caller's contract); the temporary proof does not
+    // escape this call.
+    let proof = unsafe { ChainLockProof::assume_held_unchecked(&*thread) };
+    proof
+        .wait_queue_state()
+        .blocking_wait_queue(proof.token())
+        .map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
+}
+
+/// Returns a pointer to the `ChainLock` embedded in `wq` (`WaitQueueBase::get_lock()`).
+///
+/// # Safety
+/// `wq` must point to a valid, live `WaitQueueBase`. The returned lock must not be used to release
+/// the lock or create overlapping guards while any proof or guard for `wq` is live.
+#[inline]
+unsafe fn wait_queue_get_lock(wq: *const WaitQueueBase) -> *const ChainLock {
+    // SAFETY: `wq` is a valid `WaitQueueBase` (caller's contract); `as_chain_lock`'s requirements
+    // about overlapping guards are forwarded to the caller.
+    unsafe { (*wq).get_lock().as_chain_lock() }
 }
 
 /// Reciprocal of the default fair period to minimize runtime divisions in fair
@@ -2706,24 +2693,6 @@ pub fn to_user_performance_scale(
         integer_part: integral as u32,
         fractional_part: fractional as u32,
     }
-}
-
-/// Represents a requested power level update to be executed at a later stage.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PowerLevelUpdateRequest {
-    /// Domain ID where the request is originating from.
-    pub domain_id: u32,
-    /// Target ID of the device or domain that should be transitioned.
-    pub target_id: u32,
-    /// Interface this request should be routed to.
-    pub control: u64,
-    /// Argument used for transitioning through the control interface.
-    pub control_argument: u64,
-    /// Options that determine what `target_id` is. This is determined by the
-    /// power level being transitioned to.
-    pub options: u32,
-    pub _pad: u32,
 }
 
 /// `PowerLevelControlState` encapsulates the CPU energy model and power level control interface
@@ -3323,18 +3292,53 @@ pub struct RustSchedulerState {
 /// `exported_reservation_tids` so the two cannot disagree (C++: `kMaxBandwidthReservations`).
 pub const MAX_BANDWIDTH_RESERVATIONS: usize = 8;
 
-const CPP_SCHEDULER_TAIL_BYTES: usize =
-    core::mem::size_of::<percpu_bindings::Scheduler>() - core::mem::size_of::<RustSchedulerState>();
+/// Rust-owned tail state of [`Scheduler`] placed after `queue_lock_` so that
+/// `queue_lock_` remains at its original offset in `PerCpu` and does not share
+/// a cache line with `PerCpu::active_cl_transaction`.
+#[repr(C)]
+struct RustSchedulerTail {
+    /// The list of threads that need to run the Save stage of their migrate functions.
+    ///
+    /// There are several invariants that must be maintained when interacting with this
+    /// list:
+    /// 1. Other CPUs can put threads into this `save_state_list`, but only this `Scheduler` (and
+    ///    thus this CPU) can remove threads from it. Removal is currently handled in
+    ///    `process_save_state_list`.
+    /// 2. Interrupts must be disabled while removing threads from this list, effectively ensuring
+    ///    that only one call to `process_save_state_list` can be made at a time on a given CPU.
+    /// 3. Threads cannot be destroyed until they are removed from this list. This is guaranteed
+    ///    today by the fact that dead threads clean themselves up when they are scheduled, which is
+    ///    not possible if the thread is in this list.
+    save_state_list: SaveStateList,
+
+    /// Encapsulates the current power level, power domain, and energy model for this processor.
+    power_state: PowerState,
+}
+
+const CPP_SCHEDULER_QUEUE_LOCK_BYTES: usize = core::mem::size_of::<percpu_bindings::Scheduler>()
+    - core::mem::size_of::<RustSchedulerState>()
+    - core::mem::size_of::<RustSchedulerTail>();
 
 /// Implements fair and deadline scheduling algorithms and manages the associated
 /// per-CPU state.
 #[repr(C)]
 pub struct Scheduler {
     pub state: core::cell::UnsafeCell<RustSchedulerState>,
-    _cpp_fields: core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; CPP_SCHEDULER_TAIL_BYTES]>>,
+    _cpp_queue_lock:
+        core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; CPP_SCHEDULER_QUEUE_LOCK_BYTES]>>,
+    /// C++ constructs and destroys these members (`Scheduler::rust_tail_`), so Rust never drops
+    /// them. Access them through [`Scheduler::tail_ptr`].
+    tail: core::cell::UnsafeCell<core::mem::ManuallyDrop<RustSchedulerTail>>,
 }
 
 impl Scheduler {
+    /// Raw place of the Rust-owned tail state (`Scheduler::rust_tail_`), guarded by `queue_lock_`.
+    #[inline(always)]
+    fn tail_ptr(&self) -> *mut RustSchedulerTail {
+        // `ManuallyDrop` is `repr(transparent)`, so this only drops the wrapper from the type.
+        self.tail.get().cast::<RustSchedulerTail>()
+    }
+
     /// Offset of the C++ `Scheduler::queue_lock_` within [`Scheduler`].
     ///
     /// `queue_lock_` is the first C++ field after `rust_state_` (asserted by C++
@@ -3349,15 +3353,6 @@ zr::static_assert!(core::mem::align_of::<Affine>() == 8);
 zr::static_assert!(core::mem::offset_of!(Affine, monotonic_reference_time) == 0);
 zr::static_assert!(core::mem::offset_of!(Affine, variable_reference_time) == 8);
 zr::static_assert!(core::mem::offset_of!(Affine, slope) == 16);
-
-// PowerLevelUpdateRequest layout assertions
-zr::static_assert!(core::mem::size_of::<PowerLevelUpdateRequest>() == 32);
-zr::static_assert!(core::mem::align_of::<PowerLevelUpdateRequest>() == 8);
-zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, domain_id) == 0);
-zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, target_id) == 4);
-zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, control) == 8);
-zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, control_argument) == 16);
-zr::static_assert!(core::mem::offset_of!(PowerLevelUpdateRequest, options) == 24);
 
 // PowerLevelControlState layout assertions
 zr::static_assert!(core::mem::size_of::<PowerLevelControlState>() == 112);
@@ -3436,7 +3431,18 @@ zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 632);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 736);
 
+// RustSchedulerTail layout assertions
+zr::static_assert!(core::mem::size_of::<RustSchedulerTail>() == 64);
+zr::static_assert!(core::mem::align_of::<RustSchedulerTail>() == 8);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerTail, save_state_list) == 0);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerTail, power_state) == 8);
+
 zr::static_assert!(core::mem::offset_of!(Scheduler, state) == 0);
+zr::static_assert!(
+    core::mem::offset_of!(Scheduler, tail)
+        == core::mem::size_of::<percpu_bindings::Scheduler>()
+            - core::mem::size_of::<RustSchedulerTail>()
+);
 zr::static_assert!(
     core::mem::size_of::<Scheduler>() == core::mem::size_of::<percpu_bindings::Scheduler>()
 );
@@ -3507,7 +3513,7 @@ impl Scheduler {
             unsafe {
                 // TODO(johngro): plumb this in from above
                 let now = crate::platform_rs::timer::current_mono_time().0;
-                let state_ptr = cpp_thread_get_scheduler_state(thread.cast_mut());
+                let state_ptr = Thread::scheduler_state_raw(thread);
                 let ep_ptr = &raw const (*state_ptr).effective_profile;
                 let is_fair = EffectiveProfile::discipline_raw(ep_ptr) == SchedDiscipline::Fair;
                 let eligible = is_fair || ((*state_ptr).start_time.raw_value() <= now);
@@ -3564,8 +3570,8 @@ impl Scheduler {
             // access to `curr_cpu`, `stolen_by`, and `active_thread`.
             let (curr_cpu, stolen_by, active_thread) = unsafe {
                 (
-                    (*cpp_thread_get_scheduler_state(thread.cast_mut())).curr_cpu,
-                    (*cpp_thread_get_queue_state(thread.cast_mut())).stolen_by,
+                    (*Thread::scheduler_state_raw(thread)).curr_cpu,
+                    (*Thread::scheduler_queue_state_raw(thread)).stolen_by,
                     (*self.state.get()).active_thread,
                 )
             };
@@ -3603,8 +3609,8 @@ impl Scheduler {
             // access to `curr_cpu` and the run queue node state.
             let (curr_cpu, in_queue) = unsafe {
                 (
-                    (*cpp_thread_get_scheduler_state(thread.cast_mut())).curr_cpu,
-                    (*cpp_thread_get_queue_state(thread.cast_mut())).in_queue(),
+                    (*Thread::scheduler_state_raw(thread)).curr_cpu,
+                    (*Thread::scheduler_queue_state_raw(thread)).in_queue(),
                 )
             };
             // SAFETY: `this_cpu` is initialized during early boot.
@@ -3643,7 +3649,7 @@ impl Scheduler {
             // profile weight stable.
             let discipline = unsafe {
                 EffectiveProfile::discipline_raw(
-                    &raw const (*cpp_thread_get_scheduler_state(t.cast_mut())).effective_profile,
+                    &raw const (*Thread::scheduler_state_raw(t)).effective_profile,
                 )
             };
             assert!(
@@ -3680,7 +3686,7 @@ impl Scheduler {
                     // inherited profile values, and dirty flags cannot change while this
                     // reference is live. The reference is formed only after the lock is
                     // held.
-                    let ss = unsafe { &*cpp_thread_get_scheduler_state(t.cast_mut()) };
+                    let ss = unsafe { &*Thread::scheduler_state_raw(t) };
                     let ep = &ss.effective_profile;
                     let bp = &ss.base_profile;
                     let ipv = &ss.inherited_profile_values;
@@ -3731,7 +3737,7 @@ impl Scheduler {
             // SAFETY: See `observe_fair_thread`.
             let discipline = unsafe {
                 EffectiveProfile::discipline_raw(
-                    &raw const (*cpp_thread_get_scheduler_state(t.cast_mut())).effective_profile,
+                    &raw const (*Thread::scheduler_state_raw(t)).effective_profile,
                 )
             };
             assert!(
@@ -3746,7 +3752,7 @@ impl Scheduler {
                 // Requires `t`'s lock to be held by the current CPU.
                 let extra_checks = |t: *const Thread| {
                     // SAFETY: See `observe_fair_thread`.
-                    let ss = unsafe { &*cpp_thread_get_scheduler_state(t.cast_mut()) };
+                    let ss = unsafe { &*Thread::scheduler_state_raw(t) };
                     let ep = &ss.effective_profile;
                     let bp = &ss.base_profile;
                     let ipv = &ss.inherited_profile_values;
@@ -3806,7 +3812,7 @@ impl Scheduler {
         // above).
         let active_discipline = unsafe {
             EffectiveProfile::discipline_raw(
-                &raw const (*cpp_thread_get_scheduler_state(active_thread)).effective_profile,
+                &raw const (*Thread::scheduler_state_raw(active_thread)).effective_profile,
             )
         };
         if active_discipline == SchedDiscipline::Fair {
@@ -3842,7 +3848,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid and both its lock and `queue_lock_` are held
         // exclusively, so no other reference to its `SchedulerState` is live for
         // the duration of this borrow.
-        let state = unsafe { &mut *cpp_thread_get_scheduler_state(thread) };
+        let state = unsafe { &mut *Thread::scheduler_state_raw(thread) };
         debug_assert_eq!(state.state, ThreadState::Ready);
         // SAFETY: `thread` is valid.
         debug_assert!(!unsafe { Thread::is_idle_ptr(thread) });
@@ -4064,7 +4070,7 @@ impl Scheduler {
         // SAFETY: `this_cpu` is initialized and `queue_lock_` is held, synchronizing
         // writes to `last_updated_instant`, `idle_time`, and `normalized_busy_time`.
         let (last_updated_atomic, idle_time_atomic, busy_time_atomic) = unsafe {
-            let stats_ptr = cpp_get_cpu_stats(self.this_cpu());
+            let stats_ptr = cpu_stats_get(self.this_cpu());
             let last_updated_atomic = &*core::ptr::addr_of!((*stats_ptr).last_updated_instant)
                 .cast::<core::sync::atomic::AtomicI64>();
             let idle_time_atomic = &*core::ptr::addr_of!((*stats_ptr).idle_time)
@@ -4162,7 +4168,7 @@ impl Scheduler {
         );
 
         // SAFETY: `self` is valid and `queue_lock_` is held.
-        if unsafe { cpp_scheduler_power_level_control_is_enabled(self) } {
+        if unsafe { self.power_level_control_is_enabled() } {
             let trace = local_ktrace_begin_scope!(DETAILED, "update_energy");
 
             // Subtract any time the processor spent in the low-power idle state from the
@@ -4174,8 +4180,8 @@ impl Scheduler {
 
             // This method can be called from another CPU during PI adjustments. Make sure
             // to update the stats for the CPU the thread is associated with.
-            // SAFETY: `cpu` is a valid CPU number.
-            let stats_ptr = unsafe { cpp_get_cpu_stats(cpu) };
+            // SAFETY: `cpu` is `self.this_cpu()` (`< PerCpu::processor_count()`).
+            let stats_ptr = unsafe { cpu_stats_get(cpu) };
 
             // Division is performed in the FastFixed domain, which uses 64-bit
             // intermediates: the kernel has no 128-bit division support.
@@ -4201,7 +4207,7 @@ impl Scheduler {
             unsafe {
                 (*stats_ptr).active_energy_consumption_nj +=
                     active_energy_consumption_nj.raw_value();
-                let state = &mut *cpp_thread_get_scheduler_state(current_thread);
+                let state = &mut *Thread::scheduler_state_raw(current_thread);
                 state.estimated_energy_consumption_nj += active_energy_consumption_nj.raw_value();
                 // If the thread is dying, report its active energy consumption after the
                 // final update to ensure an accurate estimate based on its full runtime.
@@ -4273,7 +4279,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid and both its lock and `queue_lock_` are held
         // exclusively, so no other reference to its `SchedulerState` is live for
         // the duration of this borrow.
-        let state = unsafe { &mut *cpp_thread_get_scheduler_state(thread) };
+        let state = unsafe { &mut *Thread::scheduler_state_raw(thread) };
         debug_assert!(state.effective_profile.is_fair());
         debug_assert!(state.remaining_time_slice_ns() > 0 && state.finish_time > now);
 
@@ -4383,8 +4389,8 @@ impl Scheduler {
         // `steal_work` calls `remove` under `queue_lock_` alone while another CPU
         // may hold `thread`'s lock.
         unsafe {
-            let queue_state = &mut *cpp_thread_get_queue_state(thread);
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
+            let state_ptr = Thread::scheduler_state_raw(thread);
             let ep_ptr = &raw const (*state_ptr).effective_profile;
 
             debug_assert!(!Thread::is_idle_ptr(thread));
@@ -4503,8 +4509,8 @@ impl Scheduler {
         // across `adjust_fair_bandwidth`, `update_activation`, and `queue_thread`, which
         // themselves borrow `thread`'s `SchedulerState`.
         unsafe {
-            let queue_state = &mut *cpp_thread_get_queue_state(thread);
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
+            let state_ptr = Thread::scheduler_state_raw(thread);
             let start_time = (*state_ptr).start_time;
             let finish_time = (*state_ptr).finish_time;
 
@@ -4557,7 +4563,7 @@ impl Scheduler {
                         && (*state_ptr).last_cpu != INVALID_CPU
                     {
                         let last_cpu_max_rate = SchedProcessingRate::from_raw(
-                            (*(*cpp_scheduler_get((*state_ptr).last_cpu)).state.get())
+                            (*(*scheduler_get((*state_ptr).last_cpu)).state.get())
                                 .exported_max_processing_rate
                                 .load(),
                         );
@@ -4862,12 +4868,19 @@ impl Scheduler {
 
     /// # Safety
     /// The caller must ensure that the scheduler's queue lock is held.
+    #[inline]
+    unsafe fn normalized_utilization(&self) -> SchedUtilization {
+        // SAFETY: `queue_lock_` is held by the caller, guarding `power_state`.
+        unsafe { (*self.tail_ptr()).power_state.normalized_utilization() }
+    }
+
+    /// # Safety
+    /// The caller must ensure that the scheduler's queue lock is held.
     unsafe fn trace_fair_demand(&self) {
-        // SAFETY: The caller holds `queue_lock_`. We read scalar fields first so no
-        // Rust reference is live across `cpp_scheduler_get_normalized_utilization`.
+        // SAFETY: The caller holds `queue_lock_`.
         let (this_cpu, fair_demand) = unsafe { ((*self.state.get()).this_cpu, self.fair_demand()) };
         // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held.
-        let deadline_util = unsafe { cpp_scheduler_get_normalized_utilization(self) };
+        let deadline_util = unsafe { self.normalized_utilization() };
         let total_demand = deadline_util + fair_demand;
 
         // SAFETY: The caller holds `queue_lock_`, and no FFI calls occur while
@@ -4947,20 +4960,18 @@ impl Scheduler {
             "CPU" => Self::round_1000(total_demand)
         );
 
-        // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held.
-        // `cpp_scheduler_power_level_control_domain_id` is only called when
-        // `cpp_scheduler_power_level_control_is_enabled` returns true.
-        if unsafe { cpp_scheduler_power_level_control_is_enabled(self) } {
-            let domain_id = unsafe { cpp_scheduler_power_level_control_domain_id(self) };
-            let domain_util =
-                unsafe { cpp_scheduler_power_level_control_total_normalized_utilization(self) };
-            local_ktrace_counter_timestamp!(
-                BANDWIDTH,
-                "Demand:Constant",
-                get_ts(),
-                domain_id as u64,
-                "Domain" => Self::round_1000(domain_util)
-            );
+        if local_ktrace_level_enabled!(BANDWIDTH) {
+            // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held.
+            let power_state = unsafe { &(*self.tail_ptr()).power_state };
+            if let Some(domain) = power_state.domain() {
+                local_ktrace_counter_timestamp!(
+                    BANDWIDTH,
+                    "Demand:Constant",
+                    get_ts(),
+                    domain.id() as u64,
+                    "Domain" => Self::round_1000(domain.total_normalized_utilization())
+                );
+            }
         }
     }
 
@@ -5058,9 +5069,23 @@ impl Scheduler {
     ///
     /// The caller must hold this scheduler's `queue_lock_` (or call during
     /// single-threaded early boot before the scheduler is active).
+    #[inline]
     unsafe fn power_level_control_is_enabled(&self) -> bool {
         // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held by the caller.
-        unsafe { cpp_scheduler_power_level_control_is_enabled(self) }
+        unsafe { (*self.tail_ptr()).power_state.is_enabled() }
+    }
+
+    /// Returns the CPUs in this processor's power domain, or an empty mask if it has none.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold this scheduler's `queue_lock_`.
+    #[inline]
+    unsafe fn power_domain_cpus(&self) -> CpuMask {
+        // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held by the caller.
+        unsafe { (*self.tail_ptr()).power_state.domain() }
+            .as_ref()
+            .map_or(0, |domain| domain.cpus() as CpuMask)
     }
 
     /// Returns the target processing rate of this processor (the in-flight
@@ -5074,7 +5099,7 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
             // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-            unsafe { cpp_scheduler_power_state_target_processing_rate(self) }
+            unsafe { (*self.tail_ptr()).power_state.target_processing_rate() }
         } else {
             // SAFETY: `queue_lock_` is held by the caller.
             unsafe { (*self.state.get()).power_level_control.processing_rate }
@@ -5087,12 +5112,13 @@ impl Scheduler {
     /// # Safety
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
-    #[inline]
+    #[inline(never)]
     unsafe fn preceding_target_processing_rate(&self) -> SchedProcessingRate {
+        // Out of line: inlining this into `Scheduler::reschedule_common` grows it (x64).
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
             // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-            unsafe { cpp_scheduler_power_state_preceding_target_processing_rate(self) }
+            unsafe { (*self.tail_ptr()).power_state.preceding_target_processing_rate() }
         } else {
             SchedProcessingRate::from_raw(0)
         }
@@ -5109,7 +5135,7 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
             // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-            unsafe { cpp_scheduler_power_state_has_preceding_target_power_level(self) }
+            unsafe { (*self.tail_ptr()).power_state.has_preceding_target_power_level() }
         } else {
             false
         }
@@ -5124,7 +5150,7 @@ impl Scheduler {
     #[inline]
     unsafe fn clamped_total_demand(&self) -> SchedUtilization {
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        let norm_deadline = unsafe { cpp_scheduler_get_normalized_utilization(self) };
+        let norm_deadline = unsafe { self.normalized_utilization() };
         // SAFETY: `queue_lock_` is held by the caller, guarding `total_expected_runtime_ns`
         // and `power_level_control`.
         unsafe {
@@ -5194,28 +5220,17 @@ impl Scheduler {
         // If there is already a pending request, it can be updated without issuing a reschedule,
         // since this update raced with dispatch of the previous request and won.
         let state = self.state.get();
+        let tail = self.tail_ptr();
         // SAFETY: `queue_lock_` is held by the caller, guarding `power_level_control`
-        // and `power_state_`.
-        let had_pending_request =
-            unsafe { (*state).power_level_control.has_pending_update_request };
-        let mut request = PowerLevelUpdateRequest::default();
-        // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        if unsafe {
-            cpp_scheduler_power_state_request_transition(
-                self as *const Scheduler as *mut Scheduler,
-                cpu,
-                power_level,
-                &mut request,
-            )
-        } {
-            // SAFETY: `queue_lock_` is held by the caller.
-            unsafe {
+        // and `power_state`.
+        unsafe {
+            let had_pending_request = (*state).power_level_control.has_pending_update_request;
+            if let Some(request) = (*tail).power_state.request_transition(cpu, power_level) {
                 (*state).power_level_control.pending_update_request = request;
                 (*state).power_level_control.has_pending_update_request = true;
             }
+            !had_pending_request && (*state).power_level_control.has_pending_update_request
         }
-        // SAFETY: `queue_lock_` is held by the caller.
-        !had_pending_request && unsafe { (*state).power_level_control.has_pending_update_request }
     }
 
     /// Pends a power level request compatible with the given rate that will
@@ -5230,16 +5245,15 @@ impl Scheduler {
     ) -> bool {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
-            let mut level = 0u8;
-            // SAFETY: `self` is valid, `level` is a valid stack slot, and `queue_lock_` is held
-            // by the caller.
-            if unsafe {
-                cpp_scheduler_power_state_find_active_power_level_for_rate(
-                    self,
-                    processing_rate,
-                    &mut level,
-                )
-            } {
+            // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
+            let level =
+                unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref().and_then(|domain| {
+                    domain
+                        .model()
+                        .find_active_power_level_for_rate(processing_rate)
+                        .map(|l| l.level())
+                });
+            if let Some(level) = level {
                 // SAFETY: `queue_lock_` is held by the caller.
                 return unsafe { self.pend_power_level_request(level) };
             }
@@ -5257,7 +5271,7 @@ impl Scheduler {
     #[inline]
     pub unsafe fn get_cpu_clamped_total_utilization(cpu: CpuNum) -> SchedUtilization {
         // SAFETY: `cpu` is a valid CPU number with an initialized `Scheduler`.
-        let sched = unsafe { &*cpp_scheduler_get(cpu) };
+        let sched = unsafe { &*scheduler_get(cpu) };
         // SAFETY: `exported_clamped_total_utilization` is an atomic shadow variable
         // safe for lock-free concurrent reads across CPUs.
         SchedUtilization::from_raw(unsafe {
@@ -5276,7 +5290,8 @@ impl Scheduler {
         let mut max_clamped_demand = SchedUtilization::from_raw(0);
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
         let mut domain_cpus = if unsafe { self.power_level_control_is_enabled() } {
-            unsafe { cpp_scheduler_power_state_domain_cpus(self) }
+            // SAFETY: `queue_lock_` is held by the caller.
+            unsafe { self.power_domain_cpus() }
         } else {
             0
         };
@@ -5337,7 +5352,7 @@ impl Scheduler {
             return 0;
         }
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        if !unsafe { cpp_scheduler_power_state_is_serving(self) } {
+        if !unsafe { (*self.tail_ptr()).power_state.is_serving() } {
             return 0;
         }
         // Move the pending request into a local copy, leaving the pending request
@@ -5384,7 +5399,7 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe {
             self.power_level_control_is_enabled()
-                && cpp_scheduler_power_state_scheduler_control_enabled(self)
+                && (*self.tail_ptr()).power_state.scheduler_control_enabled()
                 && self.processing_rate_should_increase()
         } {
             // SAFETY: `queue_lock_` is held by the caller.
@@ -5406,7 +5421,7 @@ impl Scheduler {
     unsafe fn power_level_control_reevaluate_if_needed(&self) {
         // SAFETY: `queue_lock_` is held by the caller.
         if unsafe {
-            cpp_scheduler_power_state_scheduler_control_enabled(self)
+            (*self.tail_ptr()).power_state.scheduler_control_enabled()
                 && !(*self.state.get()).power_level_control.has_pending_update_request
                 && self.processing_rate_should_change()
         } {
@@ -5429,10 +5444,10 @@ impl Scheduler {
         domain_max_rate: SchedProcessingRate,
         has_domain: bool,
     ) {
-        // SAFETY: `self` is valid, `queue_lock_` is held by the caller, and no mutable access to
-        // `power_state_` occurs while `power_state` is live.
+        // SAFETY: `queue_lock_` is held by the caller, and no mutable access to `power_state`
+        // occurs while `power_state` is live.
         let (active_power_coefficient_nw, idle_power_nw) = unsafe {
-            let power_state = &*cpp_scheduler_get_power_state(self);
+            let power_state = &(*self.tail_ptr()).power_state;
             (power_state.active_power_coefficient_nw(), power_state.idle_power_nw())
         };
         // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
@@ -5476,44 +5491,40 @@ impl Scheduler {
     /// `self` must be a valid `Scheduler` and its `queue_lock_` must not already be held
     /// by the current CPU.
     pub unsafe fn update_active_power_level(&self, power_level: u8) -> zx_types::zx_status_t {
-        let sched_mut = self as *const Scheduler as *mut Scheduler;
+        let sched_mut = core::ptr::from_ref(self).cast_mut();
         // SAFETY: `self` is valid and `queue_lock_` is not already held by the current CPU.
         let _guard = unsafe { QueueLockIrqSaveGuard::acquire(sched_mut) };
 
-        // SAFETY: `this_cpu_` is initialized and immutable after early boot.
-        let cpu = unsafe { self.this_cpu() };
         let trace = local_ktrace_begin_scope!(
             COMMON,
             "UpdateActivePowerLevel",
-            "cpu" => cpu,
+            // SAFETY: `this_cpu_` is initialized and immutable after early boot.
+            "cpu" => unsafe { self.this_cpu() },
             "power_level" => power_level as u32,
         );
 
-        let mut active_rate = SchedProcessingRate::from_raw(0);
-        // SAFETY: `sched_mut` is valid and `_guard` holds `queue_lock_`.
+        // SAFETY: `_guard` holds `queue_lock_`, serializing access to `power_state` and
+        // `power_level_control`.
         let status = unsafe {
-            cpp_scheduler_power_state_update_active_power_level(
-                sched_mut,
-                power_level,
-                &mut active_rate,
-            )
-        };
-        // SAFETY: `_guard` holds `queue_lock_`, serializing access to `power_level_control`.
-        let (processing_rate, updated_processing_rate) = unsafe {
-            let state = self.state.get();
-            if status == zx_types::ZX_OK {
-                (*state).power_level_control.updated_processing_rate = active_rate;
-                (*state).power_level_control.has_pending_power_coefficient_update = true;
+            let tail = self.tail_ptr();
+            match (*tail).power_state.update_active_power_level(power_level) {
+                Ok(()) => {
+                    let state = self.state.get();
+                    (*state).power_level_control.updated_processing_rate =
+                        (*tail).power_state.active_processing_rate();
+                    (*state).power_level_control.has_pending_power_coefficient_update = true;
+                    zx_types::ZX_OK
+                }
+                Err(status) => status.into_raw(),
             }
-            (
-                Self::round_1000((*state).power_level_control.processing_rate) as u32,
-                Self::round_1000((*state).power_level_control.updated_processing_rate) as u32,
-            )
         };
+        // SAFETY: `_guard` still holds `queue_lock_`, which guards `power_level_control`.
+        let power_level_control = unsafe { &(*self.state.get()).power_level_control };
         ktrace_rs::end_scope!(
             trace,
-            "processing_rate" => processing_rate,
-            "updated_processing_rate" => updated_processing_rate,
+            "processing_rate" => Self::round_1000(power_level_control.processing_rate) as u32,
+            "updated_processing_rate" =>
+                Self::round_1000(power_level_control.updated_processing_rate) as u32,
         );
 
         status
@@ -5567,7 +5578,7 @@ impl Scheduler {
         }
 
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        let norm_deadline = unsafe { cpp_scheduler_get_normalized_utilization(self) };
+        let norm_deadline = unsafe { self.normalized_utilization() };
         // SAFETY: `queue_lock_` is held by the caller.
         unsafe {
             let fair_demand = self.fair_demand();
@@ -5658,12 +5669,12 @@ impl Scheduler {
     /// already held by the current CPU (`TA_EXCL(queue_lock_)`).
     pub unsafe fn request_power_level_for_testing(&self, power_level: u8) -> bool {
         let _irqd = crate::arch_rs::InterruptDisableGuard::new();
-        let sched_mut = self as *const Scheduler as *mut Scheduler;
+        let sched_mut = core::ptr::from_ref(self).cast_mut();
         // SAFETY: `sched_mut` is valid, interrupts are disabled by `_irqd`, and
         // `queue_lock_` is not already held.
         let need_reschedule = unsafe {
             let _guard = QueueLockGuard::acquire(sched_mut);
-            cpp_scheduler_power_state_is_valid_active_power_level(self, power_level)
+            (*self.tail_ptr()).power_state.is_valid_active_power_level(power_level)
                 && self.pend_power_level_request(power_level)
         };
         if need_reschedule {
@@ -5678,23 +5689,23 @@ impl Scheduler {
     /// # Safety
     ///
     /// The caller must ensure `_token` was obtained from locking `self.queue_lock()`, and that no
-    /// mutable access to `self`'s `power_state_` (e.g., via C++ FFI) occurs for the lifetime `'a`.
+    /// mutable access to `self`'s `power_state` (e.g., via C++ FFI) occurs for the lifetime `'a`.
     #[inline]
     unsafe fn power_state<'a>(
         &'a self,
         _token: &'a ksync::LockToken<'_, SchedulerQueueLockClass>,
     ) -> &'a PowerState {
-        // SAFETY: `self` is a valid, aligned `Scheduler`, `cpp_scheduler_get_power_state` returns
-        // a valid, aligned pointer to its initialized `power_state_` member, and the caller
-        // guarantees `_token` comes from `self.queue_lock()` with no mutable access during `'a`.
-        unsafe { &*cpp_scheduler_get_power_state(self) }
+        // SAFETY: `tail_ptr` points to `self`'s initialized `RustSchedulerTail`, whose
+        // `power_state` is guarded by `queue_lock_`; the caller guarantees `_token` comes from
+        // `self.queue_lock()` with no mutable access during `'a`.
+        unsafe { &(*self.tail_ptr()).power_state }
     }
 
     /// Returns the current active power level, if any.
     pub fn get_active_power_level(&self) -> Option<u8> {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
         // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
-        // `power_state_` occurs while the shared reference is live.
+        // `power_state` occurs while the shared reference is live.
         unsafe { self.power_state(guard.token()) }.active_power_level()
     }
 
@@ -5702,7 +5713,7 @@ impl Scheduler {
     pub fn get_power_domain_set_for_testing(&self) -> PowerDomainSet {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
         // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
-        // `power_state_` occurs while the shared reference is live.
+        // `power_state` occurs while the shared reference is live.
         unsafe { self.power_state(guard.token()) }.power_domain_set().clone()
     }
 
@@ -5710,7 +5721,7 @@ impl Scheduler {
     pub fn power_state_snapshot(&self) -> SchedulerPowerStateSnapshot {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
         // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
-        // `power_state_` occurs while `power_state` is live.
+        // `power_state` occurs while `power_state` is live.
         let power_state = unsafe { self.power_state(guard.token()) };
         // SAFETY: `guard` holds `self.queue_lock_`, which protects `self.state`.
         let (active_power_coefficient_nw, idle_power_nw) = unsafe {
@@ -5749,7 +5760,7 @@ impl Scheduler {
             // disabled by `_irqd`, and `queue_lock_` is acquired before forming
             // `&Scheduler` on `sched_ptr`.
             unsafe {
-                let sched_ptr = cpp_scheduler_get(entry.logical_cpu_number);
+                let sched_ptr = scheduler_get(entry.logical_cpu_number);
                 let _guard = QueueLockGuard::acquire(sched_ptr);
                 let scheduler = &*sched_ptr;
 
@@ -5781,7 +5792,7 @@ impl Scheduler {
             let cpu = i as CpuNum;
             // SAFETY: `i < info.len() <= processor_count`, so `cpu` is a valid CPU
             // with an initialized `Scheduler`, and `queue_lock_` is not held.
-            let sched_ptr = unsafe { cpp_scheduler_get(cpu) };
+            let sched_ptr = unsafe { scheduler_get(cpu) };
             // SAFETY: `sched_ptr` is valid and `queue_lock_` is not already held.
             let _guard = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
             entry.logical_cpu_number = cpu;
@@ -5809,7 +5820,7 @@ impl Scheduler {
             let cpu = i as CpuNum;
             // SAFETY: `i < info.len() <= processor_count`, so `cpu` is a valid CPU
             // with an initialized `Scheduler`, and `queue_lock_` is not held.
-            let sched_ptr = unsafe { cpp_scheduler_get(cpu) };
+            let sched_ptr = unsafe { scheduler_get(cpu) };
             // SAFETY: `sched_ptr` is valid and `queue_lock_` is not already held.
             let _guard = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
             entry.logical_cpu_number = cpu;
@@ -5843,7 +5854,7 @@ impl Scheduler {
                 // are disabled by `_irqd`, and `_guard` acquires `queue_lock_` before
                 // forming `&Scheduler` on `sched_ptr`.
                 unsafe {
-                    let sched_ptr = cpp_scheduler_get(entry.logical_cpu_number);
+                    let sched_ptr = scheduler_get(entry.logical_cpu_number);
                     let _guard = QueueLockGuard::acquire(sched_ptr);
                     let scheduler = &*sched_ptr;
 
@@ -5867,7 +5878,7 @@ impl Scheduler {
                         && !is_domain_handled
                     {
                         cpus_to_evaluate_updates |= cpu_mask;
-                        let domain_cpu_mask = cpp_scheduler_power_state_domain_cpus(scheduler);
+                        let domain_cpu_mask = scheduler.power_domain_cpus();
                         cpus_for_handled_domains |= domain_cpu_mask;
                     }
                 }
@@ -5881,7 +5892,7 @@ impl Scheduler {
             // SAFETY: `cpu` is a valid CPU number, interrupts are disabled, and
             // `_guard` acquires `queue_lock_` before forming `&Scheduler`.
             unsafe {
-                let sched_ptr = cpp_scheduler_get(cpu);
+                let sched_ptr = scheduler_get(cpu);
                 let _guard = QueueLockGuard::acquire(sched_ptr);
                 let scheduler = &*sched_ptr;
                 scheduler.reevaluate_current_power_level();
@@ -5906,7 +5917,7 @@ impl Scheduler {
             let cpu = i as CpuNum;
             // SAFETY: `i < limits.len() <= processor_count`, so `cpu` is a valid CPU
             // with an initialized `Scheduler`, and `queue_lock_` is not held.
-            let sched_ptr = unsafe { cpp_scheduler_get(cpu) };
+            let sched_ptr = unsafe { scheduler_get(cpu) };
             // SAFETY: `sched_ptr` is valid and `queue_lock_` is not already held.
             let _guard = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
 
@@ -5930,19 +5941,12 @@ impl Scheduler {
     unsafe fn update_total_deadline_utilization(&self, delta: SchedUtilization) {
         // Avoid unnecessary trace counter and atomic variable updates.
         if delta.raw_value() != 0 {
-            // SAFETY: FFI call to C++ power state to update the normalized utilization.
-            // The queue lock is held by the caller as verified by the safety contract.
-            let utilization = unsafe {
-                cpp_scheduler_power_level_control_update_normalized_utilization(
-                    self as *const Scheduler as *mut Scheduler,
-                    delta,
-                )
-            };
-            debug_assert!(utilization.raw_value() >= 0);
             // SAFETY: The queue lock is held by the caller, allowing safe mutable access to the
             // state.
             unsafe {
                 let state = self.state.get();
+                let utilization = (*self.tail_ptr()).power_state.update_utilization(delta);
+                debug_assert!(utilization.raw_value() >= 0);
                 (*state).exported_deadline_utilization.store(utilization.raw_value());
                 let clamped = (*state).power_level_control.clamp_demand(utilization);
                 (*state).exported_clamped_deadline_utilization.store(clamped.raw_value());
@@ -5962,15 +5966,15 @@ impl Scheduler {
     /// this method to guarantee consistent access to the power level control properties.
     unsafe fn update_processing_rate(&self, boot_ticks: zx_types::zx_instant_boot_ticks_t) -> bool {
         let state = self.state.get();
-        // SAFETY: The caller holds `queue_lock_`, synchronizing access to `power_level_control`
-        // and exported processing rate state.
+        // SAFETY: The caller holds `queue_lock_`, synchronizing access to `power_level_control`,
+        // `power_state`, and exported processing rate state.
         unsafe {
             let rate_changed = (*state).power_level_control.processing_rate
                 != (*state).power_level_control.updated_processing_rate;
             if (*state).power_level_control.is_processing_rate_update_pending() {
                 core::hint::cold_path();
                 (*state).power_level_control.has_pending_power_coefficient_update = false;
-                let power_state = &*cpp_scheduler_get_power_state(self);
+                let power_state = &(*self.tail_ptr()).power_state;
                 (*state).power_level_control.active_power_coefficient_nw =
                     power_state.active_power_coefficient_nw();
                 (*state).power_level_control.idle_power_nw = power_state.idle_power_nw();
@@ -6111,9 +6115,7 @@ impl Scheduler {
                 self.assert_in_run_queue(root);
                 core::cmp::min(
                     active_thread_weight,
-                    (*cpp_thread_get_scheduler_state(core::ptr::from_ref(root).cast_mut()))
-                        .subtree_invariants
-                        .min_weight,
+                    (*Thread::scheduler_state_raw(root)).subtree_invariants.min_weight,
                 )
             }
         };
@@ -6187,10 +6189,9 @@ impl Scheduler {
             let deadline_queue = self.deadline_queue();
 
             for queue in [critical_queue, deadline_queue] {
-                if let Some(front_ref) = (*queue).front() {
-                    let front = core::ptr::from_ref(front_ref).cast_mut();
+                if let Some(front) = (*queue).front() {
                     self.assert_in_run_queue(front);
-                    let state_ptr = cpp_thread_get_scheduler_state(front);
+                    let state_ptr = Thread::scheduler_state_raw(front);
                     if (*state_ptr).start_time <= eligible_time {
                         return true;
                     }
@@ -6215,9 +6216,8 @@ impl Scheduler {
             };
 
             let variable_eligible_time = self.monotonic_to_variable(eligible_time);
-            let front = core::ptr::from_ref(front_ref).cast_mut();
-            self.assert_in_run_queue(front);
-            let state_ptr = cpp_thread_get_scheduler_state(front);
+            self.assert_in_run_queue(front_ref);
+            let state_ptr = Thread::scheduler_state_raw(front_ref);
             (*state_ptr).start_time <= variable_eligible_time
         }
     }
@@ -6234,7 +6234,7 @@ impl Scheduler {
         // rather than forming `&SchedulerState` because `dirty_flags` may be written
         // under `thread`'s lock alone.
         unsafe {
-            let state = cpp_thread_get_scheduler_state(thread.cast_mut());
+            let state = Thread::scheduler_state_raw(thread);
             (*state).effective_profile.critical
         }
     }
@@ -6259,8 +6259,7 @@ impl Scheduler {
             let critical_thread =
                 self.find_earliest_eligible_thread(&*critical_queue, eligible_time, accept_all);
 
-            let is_oversubscribed =
-                cpp_scheduler_get_normalized_utilization(self) > K_CPU_UTILIZATION_LIMIT;
+            let is_oversubscribed = self.normalized_utilization() > K_CPU_UTILIZATION_LIMIT;
 
             let eligible_thread = if is_oversubscribed && !critical_thread.is_null() {
                 critical_thread
@@ -6289,11 +6288,11 @@ impl Scheduler {
                 eligible_thread,
             );
             debug_assert_eq!(
-                (*cpp_thread_get_queue_state(eligible_thread)).disposition(),
+                (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
                 QueueDisposition::Associated
             );
 
-            let state_ptr = cpp_thread_get_scheduler_state(eligible_thread);
+            let state_ptr = Thread::scheduler_state_raw(eligible_thread);
             let start_time = (*state_ptr).start_time;
             let finish_time = (*state_ptr).finish_time;
             if finish_time <= eligible_time {
@@ -6330,11 +6329,10 @@ impl Scheduler {
 
             // `earliest_thread`'s scheduler variables may be accessed here: `queue_lock_`
             // is held and the thread is in a run queue protected by the same lock.
-            let earliest_thread = (*fair_queue)
-                .front()
-                .map_or(core::ptr::null_mut(), |t| core::ptr::from_ref(t).cast_mut());
+            let earliest_thread: *const Thread =
+                (*fair_queue).front().map_or(core::ptr::null(), core::ptr::from_ref);
             debug_assert!(!earliest_thread.is_null());
-            let earliest_state_ptr = cpp_thread_get_scheduler_state(earliest_thread);
+            let earliest_state_ptr = Thread::scheduler_state_raw(earliest_thread);
 
             // If there are no eligible fair threads, snap the variable timeline to the
             // earliest start time.
@@ -6373,11 +6371,11 @@ impl Scheduler {
                 eligible_thread,
             );
             debug_assert_eq!(
-                (*cpp_thread_get_queue_state(eligible_thread)).disposition(),
+                (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
                 QueueDisposition::Associated
             );
 
-            let state_ptr = cpp_thread_get_scheduler_state(eligible_thread);
+            let state_ptr = Thread::scheduler_state_raw(eligible_thread);
             let var_start_time = (*state_ptr).start_time;
             let var_finish_time = (*state_ptr).finish_time;
             let mono_start_time_ns = self.variable_to_monotonic(var_start_time);
@@ -6430,7 +6428,7 @@ impl Scheduler {
             if !eligible_thread.is_null() {
                 // `eligible_thread`'s scheduler variables may be accessed here: `queue_lock_` is held
                 // and the thread is in a run queue protected by the same lock.
-                let state_ptr = cpp_thread_get_scheduler_state(eligible_thread);
+                let state_ptr = Thread::scheduler_state_raw(eligible_thread);
                 if (*state_ptr).finish_time < variable_finish_time {
                     return eligible_thread;
                 }
@@ -6466,11 +6464,11 @@ impl Scheduler {
                     eligible_thread,
                 );
                 debug_assert_eq!(
-                    (*cpp_thread_get_queue_state(eligible_thread)).disposition(),
+                    (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
                     QueueDisposition::Associated
                 );
 
-                let state_ptr = cpp_thread_get_scheduler_state(eligible_thread);
+                let state_ptr = Thread::scheduler_state_raw(eligible_thread);
                 let mono_start_time_ns = self.variable_to_monotonic((*state_ptr).start_time);
                 let mono_finish_time_ns = self.variable_to_monotonic((*state_ptr).finish_time);
 
@@ -6519,7 +6517,7 @@ impl Scheduler {
                     eligible_thread,
                 );
                 debug_assert_eq!(
-                    (*cpp_thread_get_queue_state(eligible_thread)).disposition(),
+                    (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
                     QueueDisposition::Associated
                 );
                 DequeueResult::from_thread(eligible_thread)
@@ -6546,7 +6544,7 @@ impl Scheduler {
         // `insert_raw` (whose WAVLTree observer hooks borrow `thread`'s `SchedulerState`)
         // and `trace_thread_queue_event`.
         unsafe {
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            let state_ptr = Thread::scheduler_state_raw(thread);
 
             debug_assert_eq!((*state_ptr).state, ThreadState::Ready);
             debug_assert!(!Thread::is_idle_ptr(thread));
@@ -6633,8 +6631,8 @@ impl Scheduler {
         // exclusively. We use `state_ptr` rather than holding `&mut SchedulerState` across
         // `erase_raw` (whose WAVLTree observer hooks borrow `thread`'s `SchedulerState`).
         unsafe {
-            debug_assert!((*cpp_thread_get_queue_state(thread)).in_queue());
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            debug_assert!((*Thread::scheduler_queue_state_raw(thread)).in_queue());
+            let state_ptr = Thread::scheduler_state_raw(thread);
             let is_fair = (*state_ptr).effective_profile.is_fair();
             let is_critical = (*state_ptr).effective_profile.critical;
 
@@ -6749,7 +6747,7 @@ impl Scheduler {
                 return EvaluateResult::selected(DequeueResult::from_thread(idle_power_thread));
             }
 
-            let state_ptr = cpp_thread_get_scheduler_state(current_thread);
+            let state_ptr = Thread::scheduler_state_raw(current_thread);
             let is_idle = Thread::is_idle_ptr(current_thread);
             let is_runnable = (*state_ptr).state == ThreadState::Ready;
             let is_deadline = (*state_ptr).effective_profile.is_deadline();
@@ -6882,7 +6880,7 @@ impl Scheduler {
         let trace = local_ktrace_begin_scope!(DETAILED, "calculate_timeslice");
         // SAFETY: `thread` is valid and its lock is held at least shared, so its
         // `SchedulerState` is valid for shared access.
-        let state = unsafe { &*cpp_thread_get_scheduler_state(thread.cast_mut()) };
+        let state = unsafe { &*Thread::scheduler_state_raw(thread) };
         let ep = &state.effective_profile;
         debug_assert!(ep.is_fair());
 
@@ -6922,7 +6920,7 @@ impl Scheduler {
                 // SAFETY: `front` is in `queue` and `queue_lock_` is held, so its
                 // `SchedulerState` is valid for shared access (see the locking note on
                 // `SchedulerState`).
-                unsafe { (*cpp_thread_get_scheduler_state(front.as_raw())).start_time }
+                unsafe { (*Thread::scheduler_state_raw(front)).start_time }
             })
         };
 
@@ -6994,7 +6992,7 @@ impl Scheduler {
 
         // SAFETY: `self` is valid and `queue_lock_` is held, which guards the power
         // level control state.
-        let normalized_utilization = unsafe { cpp_scheduler_get_normalized_utilization(self) };
+        let normalized_utilization = unsafe { self.normalized_utilization() };
         let is_oversubscribed = normalized_utilization > K_CPU_UTILIZATION_LIMIT;
 
         let eligible_thread = if is_oversubscribed && !critical_thread.is_null() {
@@ -7015,10 +7013,9 @@ impl Scheduler {
             // because `queue_lock_` is held and the eligible thread is in a run queue
             // protected by the same lock, so the fields read below cannot be
             // concurrently written (see the locking note on `SchedulerState`).
-            let eligible_state = unsafe { &*cpp_thread_get_scheduler_state(eligible_thread) };
+            let eligible_state = unsafe { &*Thread::scheduler_state_raw(eligible_thread) };
             // SAFETY: `reference_thread` is valid and its lock is held at least shared.
-            let ref_state =
-                unsafe { &*cpp_thread_get_scheduler_state(reference_thread.cast_mut()) };
+            let ref_state = unsafe { &*Thread::scheduler_state_raw(reference_thread) };
 
             let eligible_is_critical = eligible_state.effective_profile.critical;
             let reference_is_critical = ref_state.effective_profile.critical;
@@ -7101,8 +7098,9 @@ impl Scheduler {
         }
         // SAFETY: Both threads are in this scheduler's run queues, so their
         // `SchedulerState` is valid for shared access under `queue_lock_`.
-        let primary_state = unsafe { &*cpp_thread_get_scheduler_state(primary) };
-        let secondary_state = unsafe { &*cpp_thread_get_scheduler_state(secondary) };
+        let (primary_state, secondary_state) = unsafe {
+            (&*Thread::scheduler_state_raw(primary), &*Thread::scheduler_state_raw(secondary))
+        };
         if primary_state.finish_time <= secondary_state.finish_time { primary } else { secondary }
     }
 
@@ -7124,8 +7122,10 @@ impl Scheduler {
         if !thread.is_null() {
             // SAFETY: `thread` is in one of this scheduler's run queues, which
             // `queue_lock_` guards, so its `SchedulerState` is valid for shared access.
-            unsafe { self.assert_in_scheduler(thread) };
-            let state = unsafe { &*cpp_thread_get_scheduler_state(thread) };
+            let state = unsafe {
+                self.assert_in_scheduler(thread);
+                &*Thread::scheduler_state_raw(thread)
+            };
             core::cmp::min(completion_time, state.start_time)
         } else {
             completion_time
@@ -7144,7 +7144,7 @@ impl Scheduler {
     unsafe fn next_thread_timeslice(&self, thread: *mut Thread, now: SchedTime) -> SchedTime {
         let trace = local_ktrace_begin_scope!(DETAILED, "next_timeslice");
         // SAFETY: `thread` is valid.
-        let state_ptr = unsafe { cpp_thread_get_scheduler_state(thread) };
+        let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
         // SAFETY: `thread`'s lock is held exclusively, so its effective profile is stable.
         let is_fair = unsafe { (*state_ptr).effective_profile.is_fair() };
 
@@ -7276,7 +7276,7 @@ impl Scheduler {
         }
 
         // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe { cpp_scheduler_get_power_domain_set_count(self) } <= 1 {
+        if unsafe { (*self.tail_ptr()).power_state.power_domain_set().count() } <= 1 {
             return false;
         }
 
@@ -7323,7 +7323,7 @@ impl Scheduler {
             // SAFETY: `cpu` is a valid CPU number from the active mask, and the `exported_*`
             // fields are atomic shadow values safe for lock-free cross-CPU reads.
             let (candidate_rate, candidate_max_rate, candidate_demand) = unsafe {
-                let candidate_state = (*cpp_scheduler_get(cpu)).state.get();
+                let candidate_state = (*scheduler_get(cpu)).state.get();
                 (
                     SchedProcessingRate::from_raw(
                         (*candidate_state).exported_processing_rate.load(),
@@ -7397,7 +7397,7 @@ impl Scheduler {
         unsafe { self.remove(now, thread, INVALID_CPU) };
         // SAFETY: `thread` is valid and its lock is held exclusively by the caller.
         unsafe {
-            (*cpp_thread_get_scheduler_state(thread)).curr_cpu = INVALID_CPU;
+            (*Thread::scheduler_state_raw(thread)).curr_cpu = INVALID_CPU;
         }
     }
 
@@ -7543,8 +7543,8 @@ impl Scheduler {
         // `queue_lock_` is held.
         let (current_state, current_queue_state, curr_is_idle, current_cpu) = unsafe {
             (
-                cpp_thread_get_scheduler_state(current_thread),
-                cpp_thread_get_queue_state(current_thread),
+                Thread::scheduler_state_raw(current_thread),
+                Thread::scheduler_queue_state_raw(current_thread),
                 Thread::is_idle_ptr(current_thread),
                 self.this_cpu(),
             )
@@ -7936,7 +7936,7 @@ impl Scheduler {
         // or across helper calls. (The accessor is a constant offset from `next_thread`,
         // so it is computed unconditionally and folds into addressing modes.)
         // SAFETY: `next_thread` is valid.
-        let next_state = unsafe { cpp_thread_get_scheduler_state(next_thread) };
+        let next_state = unsafe { Thread::scheduler_state_raw(next_thread) };
         // Reuse the idle flag latched for `current_thread` when the same thread was
         // selected; otherwise read `next_thread`'s flags once.
         let next_is_idle = if next_thread == current_thread {
@@ -7954,7 +7954,7 @@ impl Scheduler {
         // with this CPU and scheduler.
         // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
         unsafe {
-            let next_queue_state = cpp_thread_get_queue_state(next_thread);
+            let next_queue_state = Thread::scheduler_queue_state_raw(next_thread);
             if (*next_queue_state).disposition() == QueueDisposition::Stolen {
                 debug_assert_eq!((*next_state).state, ThreadState::Ready);
                 debug_assert_ne!((*next_state).curr_cpu, current_cpu);
@@ -8038,9 +8038,9 @@ impl Scheduler {
 // exclusively while holding the owning `Scheduler`'s `queue_lock_`. While a
 // `Thread` is enqueued in a `RunQueue` (`QueueDisposition::Enqueued`), the
 // scheduler's `queue_lock_` synchronizes access to:
-//   - `Thread::scheduler_queue_state_.run_queue_node` (`cpp_thread_get_queue_node`)
+//   - `Thread::scheduler_queue_state_.run_queue_node` (`Thread::scheduler_queue_state_raw`)
 //   - `Thread::scheduler_state_.start_time`, `finish_time`, `subtree_invariants`,
-//     and `effective_profile` (`cpp_thread_get_scheduler_state`)
+//     and `effective_profile` (`Thread::scheduler_state_raw`)
 // Any PI or affinity operation that mutates these fields on an enqueued thread
 // must first acquire `queue_lock_` and remove the thread from the `RunQueue`
 // before modifying them. Therefore, no concurrent mutation of these fields can
@@ -8055,8 +8055,9 @@ impl WavlTreeContainable<Thread> for Thread {
     type Rank = bool;
     fn get_node(&self) -> &WavlTreeNode<Thread, Self::Rank> {
         // SAFETY: `self` is a valid `Thread` in or being inserted into a `RunQueue`
-        // under `queue_lock_`, which exclusively guards `run_queue_node`.
-        unsafe { &*cpp_thread_get_queue_node(core::ptr::from_ref(self).cast_mut()) }
+        // under `queue_lock_`, which exclusively guards `run_queue_node`; only that field place
+        // is projected from the raw `SchedulerQueueState` pointer.
+        unsafe { &(*Thread::scheduler_queue_state_raw(self)).run_queue_node }
     }
 }
 
@@ -8069,7 +8070,7 @@ impl WavlTreeKeyable<(SchedTime, usize)> for Thread {
         // Project through the raw pointer so no `&SchedulerState` is formed while thread-locked
         // fields may be mutated concurrently under `self.lock()`.
         unsafe {
-            let state = cpp_thread_get_scheduler_state(core::ptr::from_ref(self).cast_mut());
+            let state = Thread::scheduler_state_raw(self);
             ((*state).start_time, state.addr())
         }
     }
@@ -8091,7 +8092,7 @@ impl WavlTreeAugmentedInvariantObserverTraits for SubtreeInvariantTraits {
         // thread-locked fields (such as the dirty flags) may be mutated concurrently under
         // `node.lock()`.
         unsafe {
-            let state = cpp_thread_get_scheduler_state(core::ptr::from_ref(node).cast_mut());
+            let state = Thread::scheduler_state_raw(node);
             let min_weight = EffectiveProfile::weight_or_raw(
                 &raw const (*state).effective_profile,
                 SchedWeight::max(),
@@ -8106,7 +8107,7 @@ impl WavlTreeAugmentedInvariantObserverTraits for SubtreeInvariantTraits {
         // into) the RunQueue. Project through the raw pointer so no `&SchedulerState` is formed
         // while thread-locked fields may be mutated concurrently under `node.lock()`.
         unsafe {
-            let state = cpp_thread_get_scheduler_state(core::ptr::from_ref(node).cast_mut());
+            let state = Thread::scheduler_state_raw(node);
             (*state).subtree_invariants
         }
     }
@@ -8125,7 +8126,7 @@ impl WavlTreeAugmentedInvariantObserverTraits for SubtreeInvariantTraits {
         // through the raw pointer so no `&mut SchedulerState` is formed while thread-locked
         // fields may be mutated concurrently under `node.lock()`.
         unsafe {
-            let state = cpp_thread_get_scheduler_state(core::ptr::from_ref(node).cast_mut());
+            let state = Thread::scheduler_state_raw(node);
             (*state).subtree_invariants = val;
         }
     }
@@ -8208,7 +8209,7 @@ pub unsafe fn find_earliest_eligible_thread(
     }
     // SAFETY: `front_cursor` is valid and `queue_lock_` is held, so its `Thread`
     // and `SchedulerState` are valid for shared access.
-    let front_state = unsafe { &*cpp_thread_get_scheduler_state(front_cursor.as_raw_ptr()) };
+    let front_state = unsafe { &*Thread::scheduler_state_raw(front_cursor.as_raw_ptr()) };
     if front_state.start_time > eligible_time {
         return core::ptr::null_mut();
     }
@@ -8225,14 +8226,14 @@ pub unsafe fn find_earliest_eligible_thread(
     while let Some(curr_node) = node {
         let thread_ptr = curr_node.as_raw_ptr();
         // SAFETY: `curr_node` is a valid cursor in `run_queue` under `queue_lock_`.
-        let node_state = unsafe { &*cpp_thread_get_scheduler_state(thread_ptr) };
+        let node_state = unsafe { &*Thread::scheduler_state_raw(thread_ptr) };
 
         if node_state.start_time <= eligible_time {
             let path_needs_update = match path {
                 None => true,
                 Some(p) => {
                     // SAFETY: `p` is a valid cursor in `run_queue` under `queue_lock_`.
-                    let p_state = unsafe { &*cpp_thread_get_scheduler_state(p.as_raw_ptr()) };
+                    let p_state = unsafe { &*Thread::scheduler_state_raw(p.as_raw_ptr()) };
                     p_state.finish_time > node_state.finish_time
                 }
             };
@@ -8243,12 +8244,12 @@ pub unsafe fn find_earliest_eligible_thread(
             let left = Some(curr_node.left()).filter(|c| c.is_valid());
             if let Some(l) = left {
                 // SAFETY: `l` is a valid cursor in `run_queue` under `queue_lock_`.
-                let l_state = unsafe { &*cpp_thread_get_scheduler_state(l.as_raw_ptr()) };
+                let l_state = unsafe { &*Thread::scheduler_state_raw(l.as_raw_ptr()) };
                 let subtree_needs_update = match subtree {
                     None => true,
                     Some(s) => {
                         // SAFETY: `s` is a valid cursor in `run_queue` under `queue_lock_`.
-                        let s_state = unsafe { &*cpp_thread_get_scheduler_state(s.as_raw_ptr()) };
+                        let s_state = unsafe { &*Thread::scheduler_state_raw(s.as_raw_ptr()) };
                         s_state.subtree_invariants.min_finish_time
                             > l_state.subtree_invariants.min_finish_time
                     }
@@ -8275,12 +8276,12 @@ pub unsafe fn find_earliest_eligible_thread(
     };
 
     // SAFETY: `s` is a valid cursor in `run_queue` under `queue_lock_`.
-    let s_state = unsafe { &*cpp_thread_get_scheduler_state(s.as_raw_ptr()) };
+    let s_state = unsafe { &*Thread::scheduler_state_raw(s.as_raw_ptr()) };
     let subtree_min_finish_time = s_state.subtree_invariants.min_finish_time;
 
     if let Some(p) = path {
         // SAFETY: `p` is a valid cursor in `run_queue` under `queue_lock_`.
-        let p_state = unsafe { &*cpp_thread_get_scheduler_state(p.as_raw_ptr()) };
+        let p_state = unsafe { &*Thread::scheduler_state_raw(p.as_raw_ptr()) };
         let p_ptr = p.as_raw_ptr();
         if subtree_min_finish_time >= p_state.finish_time && predicate(p_ptr) {
             return p_ptr;
@@ -8293,7 +8294,7 @@ pub unsafe fn find_earliest_eligible_thread(
     while let Some(curr_node) = node {
         let curr_ptr = curr_node.as_raw_ptr();
         // SAFETY: `curr_node` is a valid cursor in `run_queue` under `queue_lock_`.
-        let curr_state = unsafe { &*cpp_thread_get_scheduler_state(curr_ptr) };
+        let curr_state = unsafe { &*Thread::scheduler_state_raw(curr_ptr) };
 
         if subtree_min_finish_time == curr_state.finish_time && predicate(curr_ptr) {
             return curr_ptr;
@@ -8304,7 +8305,7 @@ pub unsafe fn find_earliest_eligible_thread(
             None => false,
             Some(l) => {
                 // SAFETY: `l` is a valid cursor in `run_queue` under `queue_lock_`.
-                let l_state = unsafe { &*cpp_thread_get_scheduler_state(l.as_raw_ptr()) };
+                let l_state = unsafe { &*Thread::scheduler_state_raw(l.as_raw_ptr()) };
                 curr_state.subtree_invariants.min_finish_time
                     == l_state.subtree_invariants.min_finish_time
             }
@@ -8658,6 +8659,10 @@ impl PiNodeState for WaitQueueInheritedSchedulerState {
 }
 
 // RAII lock helper
+//
+// TODO(https://fxbug.dev/537458631): The C++ shim acquires the underlying
+// spinlock directly, bypassing lockdep validation. Route through `Guard` once
+// cross-language inlining allows it.
 struct QueueLockGuard {
     // Safety invariant: `scheduler` points to a valid `Scheduler` whose
     // `queue_lock_` is held by the current CPU for the lifetime of this guard.
@@ -8799,17 +8804,22 @@ unsafe fn owq_inherited_state(owq: &OwnedWaitQueue) -> NonNull<WaitQueueInherite
 /// - `thread` must point to a valid, initialized `Thread` whose lock is held
 ///   exclusively by an active `ChainLockTransaction`
 ///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-/// - Preemption/interrupts must be disabled (`preempt_disabled_token`), and
-///   no scheduler `queue_lock_` may be held (`TA_EXCL(queue_lock_)`).
+/// - Preemption and interrupts must be disabled (`preempt_disabled_token`; `QueueLockGuard`
+///   requires interrupts disabled), and no scheduler `queue_lock_` may be held
+///   (`TA_EXCL(queue_lock_)`).
 /// - If `thread` is blocked in a wait queue, that wait queue's lock must also
 ///   be held in the active `ChainLockTransaction`.
+/// - No other `ChainLockProof` or guard for `thread`, or for the wait queue it is blocked in, may
+///   be used to access the state its lock protects during the call (one may be live, as long as
+///   nothing obtained through it is used until the call returns, and no reference obtained
+///   through it may be held across the call).
 unsafe fn pi_common_thread<F>(thread: *mut Thread, update_dynamic_params: F)
 where
     F: FnOnce(&mut SchedulerState, &EffectiveProfile, &EffectiveProfile, PiTargetContext),
 {
     let _trace = local_ktrace_begin_scope!(COMMON, "Pi::Common(Thread)");
     // SAFETY: `thread` is valid and its lock is held by the caller.
-    let state_ptr = unsafe { cpp_thread_get_scheduler_state(thread) };
+    let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
     // SAFETY: `thread`'s lock is held exclusively by the caller.
     let (curr_cpu, thread_state) = unsafe { ((*state_ptr).curr_cpu, (*state_ptr).state) };
     if curr_cpu != INVALID_CPU {
@@ -8822,7 +8832,7 @@ where
         );
         // SAFETY: `curr_cpu` is a valid CPU number, interrupts are disabled, and
         // `queue_lock_` is not already held.
-        let scheduler = unsafe { cpp_scheduler_get(curr_cpu) };
+        let scheduler = unsafe { scheduler_get(curr_cpu) };
         let _guard = unsafe { QueueLockGuard::acquire(scheduler) };
         // SAFETY: `scheduler`'s `queue_lock_` and `thread`'s lock are held.
         unsafe {
@@ -8842,9 +8852,9 @@ where
         // operations are permitted on the thread and its associated scheduler
         // bookkeeping.
         // SAFETY: `thread` is valid and both `thread`'s lock and `queue_lock_` are held.
-        let disposition = unsafe { cpp_thread_get_disposition(thread) };
+        let disposition = unsafe { thread_disposition(thread) };
         debug_assert!(
-            disposition != QueueDisposition::Unassociated as i32,
+            disposition != QueueDisposition::Unassociated,
             "Found unassociated thread {} with tid {} in state {}, curr_cpu is: {curr_cpu}",
             // SAFETY: `thread` is valid per the caller's contract.
             unsafe { thread_name(thread) },
@@ -8854,7 +8864,7 @@ where
         );
 
         if thread_state == ThreadState::Ready {
-            if disposition == QueueDisposition::Enqueued as i32 {
+            if disposition == QueueDisposition::Enqueued {
                 // SAFETY: `thread` is enqueued in `scheduler` and both locks are held.
                 unsafe { (*scheduler).erase_from_queue(thread) };
             } else {
@@ -8867,7 +8877,7 @@ where
                 // SAFETY: `scheduler` is valid and initialized.
                 "target cpu" => unsafe { (*scheduler).this_cpu() },
             );
-            debug_assert!(disposition == QueueDisposition::Associated as i32);
+            debug_assert!(disposition == QueueDisposition::Associated);
 
             // Update the time slice before updating other bookkeeping.
             // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
@@ -8920,8 +8930,7 @@ where
 
         // Update the scheduler bookkeeping, if necessary.
         let mut bandwidth_demand_changed = false;
-        if disposition == QueueDisposition::Associated as i32
-            || disposition == QueueDisposition::Enqueued as i32
+        if disposition == QueueDisposition::Associated || disposition == QueueDisposition::Enqueued
         {
             let mut weight_delta = SchedWeight::from_raw(0);
             let mut utilization_delta = SchedUtilization::from_raw(0);
@@ -8995,8 +9004,7 @@ where
         );
         // SAFETY: `scheduler`'s `queue_lock_` is held.
         debug_assert!(
-            unsafe { cpp_scheduler_get_normalized_utilization(scheduler) }
-                >= SchedUtilization::from_raw(0)
+            unsafe { (*scheduler).normalized_utilization() } >= SchedUtilization::from_raw(0)
         );
 
         let ctx = PiTargetContext {
@@ -9004,7 +9012,7 @@ where
             // SAFETY: `scheduler`'s `queue_lock_` is held.
             fair_period: unsafe { (*scheduler).fair_period() },
             in_transition: thread_state == ThreadState::Ready
-                && disposition != QueueDisposition::Enqueued as i32,
+                && disposition != QueueDisposition::Enqueued,
         };
         // SAFETY: Both `thread`'s lock and `scheduler`'s `queue_lock_` are held, and
         // no other reference to `*state_ptr` is active during `update_dynamic_params`.
@@ -9028,7 +9036,7 @@ where
         }
 
         if thread_state == ThreadState::Ready {
-            if disposition == QueueDisposition::Enqueued as i32 {
+            if disposition == QueueDisposition::Enqueued {
                 // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
                 unsafe { (*scheduler).queue_thread(thread, Placement::Adjustment, now.mono_time) };
             }
@@ -9069,7 +9077,7 @@ where
 
         // Check that target is left in the same disposition.
         // SAFETY: `thread` is valid and both `thread`'s lock and `queue_lock_` are held.
-        debug_assert!(disposition == unsafe { cpp_thread_get_disposition(thread) });
+        debug_assert!(disposition == unsafe { thread_disposition(thread) });
 
         // Reschedule to reflect the updated state.
         // SAFETY: `scheduler`'s `queue_lock_` and `thread`'s lock are held.
@@ -9083,14 +9091,21 @@ where
         // SAFETY: `thread` is valid and its lock is held by the caller.
         let old_ep = unsafe { (*state_ptr).effective_profile };
         // SAFETY: `thread` is valid and its lock is held by the caller.
-        let wq = unsafe { cpp_thread_get_blocking_wait_queue(thread) };
+        let wq = unsafe { thread_blocking_wait_queue(thread) };
         if !wq.is_null() {
             // SAFETY: `wq` is non-null, an active `ChainLockTransaction` is held by
-            // caller contract, and `wq`'s lock is held in that transaction.
+            // caller contract, and `wq`'s lock is held in that transaction, as is `thread`'s
+            // lock, and no other proof or guard for either is used during this call (caller's
+            // contract); the temporary proofs do not escape.
+            // `wq` is the queue `thread` is blocked in, as
+            // `update_blocked_thread_effective_profile` requires.
             unsafe {
                 let token = ChainLockTransaction::assert_active();
-                (*cpp_wait_queue_get_lock(wq)).assert_acquired(&token);
-                cpp_wait_queue_update_blocked_thread_effective_profile(wq, thread);
+                let wq: &WaitQueueBase = &*wq;
+                wq.get_lock().assert_acquired(&token);
+                let mut wq_proof = ChainLockProof::assume_held_unchecked(wq);
+                let mut t_proof = ChainLockProof::assume_held_unchecked(&*thread);
+                wq_proof.update_blocked_thread_effective_profile(&mut t_proof);
             }
         } else {
             // SAFETY: `thread`'s lock is held exclusively by the caller.
@@ -9638,18 +9653,18 @@ fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
     }
 }
 
-/// Called when a thread (`_upstream`) in a graph whose target is a different
+/// Called when a thread (`upstream`) in a graph whose target is a different
 /// `Thread` (`target`) changes its base profile in order to update the target's
 /// new effective profile, position in container, and dynamic scheduling
 /// parameters.
 ///
 /// # Safety
-/// - `_upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
+/// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
 /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
 unsafe fn pi_upstream_thread_base_profile_changed_thread(
-    _upstream: *const Thread,
+    upstream: *const Thread,
     target: *mut Thread,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: base profile changed");
@@ -9662,14 +9677,14 @@ unsafe fn pi_upstream_thread_base_profile_changed_thread(
     //    scheduler assigned to it.
     // 3) Handle any updates to the target's dynamic scheduling parameters (e.g.,
     //    start time, finish time, time slice remaining).
-    debug_assert!(!core::ptr::eq(_upstream, target));
-    // SAFETY: `_upstream` and `target` are distinct, valid, and locked by the caller with no
+    debug_assert!(!core::ptr::eq(upstream, target));
+    // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
     // conflicting `SchedulerState` borrows.
     unsafe {
-        (*cpp_thread_get_scheduler_state(target))
+        (*Thread::scheduler_state_raw(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*cpp_thread_get_scheduler_state(_upstream.cast_mut()))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9687,7 +9702,7 @@ unsafe fn pi_upstream_thread_base_profile_changed_thread(
     }
 }
 
-/// Called when a thread (`_upstream`) in a graph whose target is an
+/// Called when a thread (`upstream`) in a graph whose target is an
 /// `OwnedWaitQueue` (`target`) changes its base profile in order to update the
 /// target's new effective profile, position in container, and dynamic
 /// scheduling parameters.
@@ -9696,20 +9711,20 @@ unsafe fn pi_upstream_thread_base_profile_changed_thread(
 /// Panics if `target`'s `inherited_scheduler_state_storage` is `None`.
 ///
 /// # Safety
-/// - `_upstream` must point to a valid, initialized `Thread`, and both `_upstream` and `target`
+/// - `upstream` must point to a valid, initialized `Thread`, and both `upstream` and `target`
 ///   must have their locks held by an active `ChainLockTransaction` with preemption disabled.
-/// - No conflicting `ChainLockProof` or live borrow of `_upstream`'s `SchedulerState` or `target`'s
+/// - No conflicting `ChainLockProof` or live borrow of `upstream`'s `SchedulerState` or `target`'s
 ///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
 ///   may exist across the call.
 unsafe fn pi_upstream_thread_base_profile_changed_owq(
-    _upstream: *const Thread,
+    upstream: *const Thread,
     target: &OwnedWaitQueue,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: base profile changed");
-    // SAFETY: `_upstream` is valid and locked by the caller with no conflicting `SchedulerState`
+    // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
     // borrow.
     unsafe {
-        (*cpp_thread_get_scheduler_state(_upstream.cast_mut()))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9743,10 +9758,10 @@ unsafe fn pi_join_thread_thread(upstream: *const Thread, target: *mut Thread) {
     // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
     // conflicting `SchedulerState` borrows.
     unsafe {
-        (*cpp_thread_get_scheduler_state(target))
+        (*Thread::scheduler_state_raw(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*cpp_thread_get_scheduler_state(upstream.cast_mut()))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9756,7 +9771,7 @@ unsafe fn pi_join_thread_thread(upstream: *const Thread, target: *mut Thread) {
     // distinct threads).
     unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_state = &*cpp_thread_get_scheduler_state(upstream.cast_mut());
+            let upstream_state = &*Thread::scheduler_state_raw(upstream);
             join_node_to_pi_graph_impl(
                 upstream_state,
                 target_state,
@@ -9784,7 +9799,7 @@ unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
     // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
     // borrow.
     unsafe {
-        (*cpp_thread_get_scheduler_state(upstream.cast_mut()))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9795,7 +9810,7 @@ unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
-                let upstream_state = &*cpp_thread_get_scheduler_state(upstream.cast_mut());
+                let upstream_state = &*Thread::scheduler_state_raw(upstream);
                 join_node_to_pi_graph_impl(
                     upstream_state,
                     target_iss,
@@ -9826,7 +9841,7 @@ unsafe fn pi_join_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
     // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
     // borrow.
     unsafe {
-        (*cpp_thread_get_scheduler_state(target))
+        (*Thread::scheduler_state_raw(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
     }
@@ -9896,10 +9911,10 @@ unsafe fn pi_split_thread_thread(upstream: *mut Thread, target: *mut Thread) {
     // SAFETY: `upstream` and `target` are distinct, valid, and locked by the caller with no
     // conflicting `SchedulerState` borrows.
     unsafe {
-        (*cpp_thread_get_scheduler_state(target))
+        (*Thread::scheduler_state_raw(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
-        (*cpp_thread_get_scheduler_state(upstream))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9909,7 +9924,7 @@ unsafe fn pi_split_thread_thread(upstream: *mut Thread, target: *mut Thread) {
     // distinct threads).
     unsafe {
         pi_common_thread(target, |target_state, target_old_ep, target_new_ep, ctx| {
-            let upstream_state = &mut *cpp_thread_get_scheduler_state(upstream);
+            let upstream_state = &mut *Thread::scheduler_state_raw(upstream);
             split_node_from_pi_graph_impl(
                 upstream_state,
                 target_state,
@@ -9941,7 +9956,7 @@ unsafe fn pi_split_thread_owq(
     // SAFETY: `upstream` is valid and locked by the caller with no conflicting `SchedulerState`
     // borrow.
     unsafe {
-        (*cpp_thread_get_scheduler_state(upstream))
+        (*Thread::scheduler_state_raw(upstream))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
@@ -9952,7 +9967,7 @@ unsafe fn pi_split_thread_owq(
         pi_common_owq(
             target,
             |target_iss, target_old_ep, target_new_ep| {
-                let upstream_state = &mut *cpp_thread_get_scheduler_state(upstream);
+                let upstream_state = &mut *Thread::scheduler_state_raw(upstream);
                 split_node_from_pi_graph_impl(
                     upstream_state,
                     target_iss,
@@ -9983,7 +9998,7 @@ unsafe fn pi_split_owq_thread(upstream: &OwnedWaitQueue, target: *mut Thread) {
     // SAFETY: `target` is valid and locked by the caller with no conflicting `SchedulerState`
     // borrow.
     unsafe {
-        (*cpp_thread_get_scheduler_state(target))
+        (*Thread::scheduler_state_raw(target))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY);
     }
@@ -10044,12 +10059,31 @@ unsafe fn pi_split_owq_owq(
     }
 }
 
+/// Sample the current monotonic time and boot ticks out of line so `Scheduler::reschedule_common`
+/// keeps a direct call boundary matching main's register/stack pressure.
+#[inline(never)]
+fn sample_mono_time_and_boot_ticks() -> SchedMonoTimeAndBootTicks {
+    let mut now_ticks =
+        SchedMonoTimeAndBootTicks { mono_time: SchedTime::from_raw(0), boot_ticks: 0 };
+    // SAFETY: `now_ticks` is a valid mutable stack variable.
+    unsafe { cpp_current_mono_time_and_boot_ticks(&mut now_ticks) };
+    now_ticks
+}
+
+/// Sample the current monotonic time out of line for `Scheduler::reschedule_common`.
+#[inline(never)]
+fn sample_mono_time() -> SchedTime {
+    SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0)
+}
+
 /// Reset this CPU's preemption timer to fire at `deadline`.
 ///
 /// `now` is the time that was latched when the CPU entered the scheduler.
 ///
 /// # Safety
 /// Must be called with interrupts disabled.
+// Keep out of line so timer/platform programming does not expand `reschedule_common`'s frame.
+#[inline(never)]
 unsafe fn preempt_reset(now: zx_types::zx_instant_mono_t, deadline: zx_types::zx_instant_mono_t) {
     let _trace = local_ktrace_begin_scope!(
         DETAILED,
@@ -10189,7 +10223,7 @@ impl Scheduler {
     ) -> SchedTime {
         let next_thread = result.next_thread;
         // SAFETY: `next_thread` is valid.
-        let next_state_ptr = unsafe { cpp_thread_get_scheduler_state(next_thread) };
+        let next_state_ptr = unsafe { Thread::scheduler_state_raw(next_thread) };
         let next_is_idle = result.next_is_idle;
         let timeslice_expired = result.timeslice_expired;
         // Each path below must set the preemption time.
@@ -10348,7 +10382,7 @@ impl Scheduler {
         debug_assert!(crate::arch_rs::ints_disabled());
         // SAFETY: Interrupts are disabled, so `curr_cpu_num()` is stable and its
         // `Scheduler` is initialized.
-        let scheduler = unsafe { cpp_scheduler_get(crate::arch_rs::curr_cpu_num()) };
+        let scheduler = unsafe { scheduler_get(crate::arch_rs::curr_cpu_num()) };
         // SAFETY: Interrupts are disabled and `scheduler` is the current CPU's
         // initialized `Scheduler`. `previous_thread` is only accessed on the local
         // CPU with interrupts disabled, so a relaxed load + store suffices without
@@ -10436,8 +10470,8 @@ impl Scheduler {
             // Because of this, it should be OK for us to directly access the aspaces
             // during the context switch, without needing to either check the thread's
             // state, or add any references to the VmAspace object.
-            let current_aspace = cpp_thread_get_aspace(current_thread);
-            let next_aspace = cpp_thread_get_aspace(next_thread);
+            let current_aspace = super::thread::active_aspace(current_thread);
+            let next_aspace = super::thread::active_aspace(next_thread);
             if current_aspace != next_aspace {
                 cpp_vmm_context_switch(current_aspace, next_aspace);
             }
@@ -10550,8 +10584,7 @@ impl Scheduler {
 
         // No spinlocks should be held as we come into a reschedule operation. Only
         // the current thread's lock should be held.
-        // SAFETY: Querying per-CPU spinlock count with interrupts disabled.
-        debug_assert_eq!(unsafe { cpp_arch_num_spinlocks_held() }, 0);
+        debug_assert_eq!(crate::arch_rs::ops::num_spinlocks_held(), 0);
         debug_assert!(!crate::arch_rs::blocking_disallowed());
 
         // SAFETY: The caller guarantees an active `ChainLockTransaction` on the
@@ -10592,12 +10625,7 @@ impl Scheduler {
         // Sample the current time after acquiring the queue lock to avoid large skews
         // between accounting based on now and trace events that should occur
         // approximately now.
-        let mut now_ticks =
-            SchedMonoTimeAndBootTicks { mono_time: SchedTime::from_raw(0), boot_ticks: 0 };
-        // SAFETY: `now_ticks` is a valid mutable stack variable.
-        unsafe {
-            cpp_current_mono_time_and_boot_ticks(&mut now_ticks);
-        }
+        let now_ticks = sample_mono_time_and_boot_ticks();
         let now = now_ticks.mono_time;
         let boot_ticks = now_ticks.boot_ticks;
 
@@ -10650,7 +10678,7 @@ impl Scheduler {
             // SAFETY: `queue_lock_` is held.
             unsafe {
                 self.update_cpu_stats_segment(
-                    SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0),
+                    sample_mono_time(),
                     Self::to_cpu_stats_segment_type(curr_is_idle),
                     previous_processing_rate,
                 );
@@ -10679,17 +10707,15 @@ impl Scheduler {
             // SAFETY: Both `current_thread` and `next_thread` are locked, and
             // `queue_lock_` is held prior to `cpp_scheduler_unlock_queue`.
             unsafe {
-                let curr_rem_ts =
-                    (*cpp_thread_get_scheduler_state(current_thread)).remaining_time_slice_ns();
-                let next_rem_ts =
-                    (*cpp_thread_get_scheduler_state(next_thread)).remaining_time_slice_ns();
                 local_ktrace_instant!(
                     DETAILED,
                     "switch_threads",
                     "total threads" => self.runnable_task_count(),
                     "total weight" => self.weight_total().raw_value(),
-                    "current thread time slice" => curr_rem_ts,
-                    "next thread time slice" => next_rem_ts,
+                    "current thread time slice" =>
+                        (*Thread::scheduler_state_raw(current_thread)).remaining_time_slice_ns(),
+                    "next thread time slice" =>
+                        (*Thread::scheduler_state_raw(next_thread)).remaining_time_slice_ns(),
                 );
                 self.trace_thread_queue_event(
                     ktrace_rs::resolve_string!("tqe_astart"),
@@ -10879,7 +10905,8 @@ impl RescheduleTargets {
 ///   currently in any scheduler `RunQueue` or `SaveStateList`, and no Rust
 ///   references exist to `thread`, its `SchedulerState`, or its
 ///   `SchedulerQueueState`.
-/// - `thread`'s lock is held exclusively (`TA_REQ(thread.get_lock())`).
+/// - `thread`'s lock is held exclusively (`TA_REQ(thread.get_lock())`), and no `ChainLockProof`
+///   or guard for `thread` is used to access the state its lock protects during the call.
 /// - Interrupts are disabled, no scheduler's `queue_lock_` is held
 ///   (`TA_EXCL(queue_lock_)`), and the current CPU has a valid current
 ///   `Thread` and initialized per-CPU `Scheduler`s.
@@ -10894,21 +10921,22 @@ pub unsafe fn unblock_common(
     // SAFETY: `thread` is valid and its lock is held by the caller.
     unsafe { Thread::assert_canary_ptr(thread) };
     // SAFETY: `thread` is valid.
-    let state_ptr = unsafe { cpp_thread_get_scheduler_state(thread) };
+    let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
 
     let mut target_cpu;
     let mut cpus_to_reschedule = 0;
     let mut skip_migration_save = false;
     loop {
         // TODO(rudymathu): This target_cpu should be stashed in the thread prior to
-        // adding it to the save_state_list_, as that would allow us to bypass CPU
+        // adding it to the save_state_list, as that would allow us to bypass CPU
         // selection when processing the list so long as the CPU is still online.
         // SAFETY: `thread` is valid, not enqueued, and locked without aliasing
         // references, interrupts are disabled, no `queue_lock_` is held, and the
         // current CPU's scheduler is initialized.
         target_cpu = unsafe { Scheduler::find_target_cpu(thread, unblock_type) };
         // SAFETY: `thread` is valid and its lock is held, guarding `last_cpu` and the
-        // migration function and pending flags.
+        // migration function and pending flags, and no proof or guard for `thread` is used during
+        // this call (caller's contract).
         let (last_cpu, needs_migration) = unsafe {
             let last_cpu = (*state_ptr).last_cpu;
             let needs_migration = !skip_migration_save
@@ -10930,7 +10958,7 @@ pub unsafe fn unblock_common(
         // `find_target_cpu` or from a valid `last_cpu != INVALID_CPU`), interrupts
         // are disabled, and no `queue_lock_` is currently held.
         let (target, _target_queue_guard) = unsafe {
-            let target = cpp_scheduler_get(target_cpu);
+            let target = scheduler_get(target_cpu);
             (target, QueueLockGuard::acquire(target))
         };
 
@@ -10941,7 +10969,7 @@ pub unsafe fn unblock_common(
             core::hint::cold_path();
             if needs_migration {
                 // If `last_cpu` is currently deactivating in
-                // `migrate_unpinned_threads`, queue onto its `save_state_list_` so
+                // `migrate_unpinned_threads`, queue onto its `save_state_list` so
                 // `migrate_unpinned_threads` runs `MigrateStage::Save` on `last_cpu`
                 // and forwards `thread` to an active CPU without spinning on
                 // `thread`'s lock here. Otherwise `last_cpu` is already offline and
@@ -10969,17 +10997,21 @@ pub unsafe fn unblock_common(
             // allowing `send_pending_power_level_request` to temporarily drop and
             // re-acquire `target`'s `queue_lock_`). Either `target` is active,
             // `needs_migration` is true while `target` is deactivating (so
-            // `migrate_unpinned_threads` will drain `save_state_list_`), or `thread`
+            // `migrate_unpinned_threads` will drain `save_state_list`), or `thread`
             // is hard-pinned exclusively to `target_cpu` while offline (in which case
             // `needs_migration` is false and `Scheduler::insert` queues it until
-            // `target_cpu` returns online).
+            // `target_cpu` returns online). For `push_front_raw`, `thread` is non-null and cannot
+            // be destroyed while it is in `save_state_list` (invariant 3 of
+            // `RustSchedulerTail::save_state_list`).
             unsafe {
                 sched_trace_wakeup(thread, target_cpu);
-                cpp_thread_set_ready(thread);
+                (*state_ptr).state = ThreadState::Ready;
                 Thread::update_runtime_stats_ptr(thread, (*state_ptr).state);
                 if needs_migration {
                     core::hint::cold_path();
-                    cpp_scheduler_save_state_list_push_front(target, thread);
+                    (*(*target).tail_ptr())
+                        .save_state_list
+                        .push_front_raw(core::ptr::NonNull::new_unchecked(thread));
                 } else {
                     (*state_ptr).curr_cpu = target_cpu;
                     (*target).assert_in_scheduler(thread);
@@ -11324,7 +11356,7 @@ impl ThreadDemand {
     /// caller, and interrupts must be disabled.
     unsafe fn get(woken_thread: *const Thread, unblock_type: UnblockType) -> Self {
         // SAFETY: `woken_thread` is valid and its lock is held by the caller.
-        let woken_state = unsafe { &*cpp_thread_get_scheduler_state(woken_thread.cast_mut()) };
+        let woken_state = unsafe { &*Thread::scheduler_state_raw(woken_thread) };
         let woken_thread_finish_time = woken_state.finish_time;
         // SAFETY: `woken_thread` is valid.
         let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
@@ -11355,7 +11387,7 @@ impl ThreadDemand {
         };
         // SAFETY: `affinity_cpu` is a valid CPU number and `cluster` is immutable after init.
         let woken_thread_last_cluster =
-            unsafe { (*(*cpp_scheduler_get(affinity_cpu)).state.get()).cluster };
+            unsafe { (*(*scheduler_get(affinity_cpu)).state.get()).cluster };
         // A reservation of the woken thread's demand on its last CPU, if `Scheduler::remove`
         // made one when it blocked (a thread that left its CPU ready has none). `remove`
         // reserves whenever reservations are enabled, so the reservation is latched on that
@@ -11398,7 +11430,7 @@ impl ThreadDemand {
                 // is an atomic shadow value safe for lock-free cross-CPU reads.
                 let last_cpu_max_rate = unsafe {
                     SchedProcessingRate::from_raw(
-                        (*(*cpp_scheduler_get(woken_state.last_cpu)).state.get())
+                        (*(*scheduler_get(woken_state.last_cpu)).state.get())
                             .exported_max_processing_rate
                             .load(),
                     )
@@ -11455,7 +11487,7 @@ impl ThreadDemand {
         // synchronous unblock type.
         let current_thread = super::thread::current_get();
         // SAFETY: The current CPU's scheduler is initialized.
-        let scheduler = unsafe { cpp_scheduler_get(crate::arch_rs::curr_cpu_num()) };
+        let scheduler = unsafe { scheduler_get(crate::arch_rs::curr_cpu_num()) };
 
         // Briefly acquire the queue lock for the current scheduler, where the
         // current thread is running, to allow read-only access to the relevant
@@ -11473,7 +11505,7 @@ impl ThreadDemand {
         ) = unsafe {
             let _guard = QueueLockGuard::acquire(scheduler);
             (*scheduler).assert_in_scheduler(current_thread);
-            let current_state_ptr = cpp_thread_get_scheduler_state(current_thread);
+            let current_state_ptr = Thread::scheduler_state_raw(current_thread);
             let current_ep_ptr = &raw const (*current_state_ptr).effective_profile;
             debug_assert_eq!((*current_state_ptr).curr_cpu, (*scheduler).this_cpu());
 
@@ -11930,7 +11962,7 @@ impl CandidatePlacement {
         power_level_control_enabled: bool,
     ) -> Self {
         // SAFETY: `cpu_num` is a valid CPU number.
-        let scheduler = unsafe { cpp_scheduler_get(cpu_num) };
+        let scheduler = unsafe { scheduler_get(cpu_num) };
         let sched_state = unsafe { (*scheduler).state.get() };
         // SAFETY: `cluster` is immutable after init, and `exported_*` fields are
         // `RelaxedAtomicI64` safe for concurrent cross-CPU reads without `scheduler`'s lock.
@@ -11986,9 +12018,9 @@ impl CandidatePlacement {
         // TODO(eieio): Account for deeper idle states when making task placement
         // decisions.
         // SAFETY: `local_scheduler` is valid and its `queue_lock_` is held by the caller.
-        let power_domain_count =
-            unsafe { cpp_scheduler_get_power_domain_set_count(local_scheduler) };
-        if power_domain_count > 1 {
+        let power_domain_set =
+            unsafe { (*(*local_scheduler).tail_ptr()).power_state.power_domain_set() };
+        if power_domain_set.count() > 1 {
             // Compute the power delta if there is a change in the required processing
             // rate. The addition of deadline / constant bandwidth demand will always
             // increase the required processing rate, but fair / variable bandwidth
@@ -11998,10 +12030,8 @@ impl CandidatePlacement {
             if required_processing_rate_delta != SchedProcessingRate::from_raw(0) {
                 // The current power cost for each individual processor in the power
                 // domain, including this candidate placement.
-                // SAFETY: `local_scheduler` is valid with `queue_lock_` held, and `cpu_num` is valid.
-                let current_power_cost = unsafe {
-                    cpp_scheduler_lookup_power_cost(local_scheduler, cpu_num, cpu_processing_rate)
-                };
+                let current_power_cost =
+                    lookup_power_cost(power_domain_set, cpu_num, cpu_processing_rate);
 
                 // If the task fits on the candidate without changing the processing rate,
                 // estimate the power delta based only on the new demand. Otherwise, if the
@@ -12014,18 +12044,10 @@ impl CandidatePlacement {
                         FastFixed::<i64, 0>::from(required_processing_rate_delta * power_cost)
                             .raw_value() as u64;
                 } else {
-                    // SAFETY: `local_scheduler` is valid with `queue_lock_` held, and `cpu_num` is valid.
-                    let domain_utilization = unsafe {
-                        cpp_scheduler_lookup_total_normalized_utilization(local_scheduler, cpu_num)
-                    };
-                    // SAFETY: `local_scheduler` is valid with `queue_lock_` held, and `cpu_num` is valid.
-                    let new_power_cost = unsafe {
-                        cpp_scheduler_lookup_power_cost(
-                            local_scheduler,
-                            cpu_num,
-                            new_required_processing_rate,
-                        )
-                    };
+                    let domain_utilization =
+                        power_domain_set.lookup_total_normalized_utilization(cpu_num);
+                    let new_power_cost =
+                        lookup_power_cost(power_domain_set, cpu_num, new_required_processing_rate);
 
                     let new_power_cost = FastFixed::<i64, 0>::from_raw(new_power_cost as i64);
                     let current_power_cost =
@@ -12352,19 +12374,19 @@ unsafe fn sched_trace_context_switch(
         ktrace_rs::context_switch!(
             "kernel:sched",
             current_cpu,
-            sched_user_thread_state((*cpp_thread_get_scheduler_state(current_thread)).state),
+            sched_user_thread_state((*Thread::scheduler_state_raw(current_thread)).state),
             Thread::tid_ptr(current_thread),
             Thread::tid_ptr(next_thread),
             "outgoing_weight" => if Thread::is_idle_ptr(current_thread) {
                 IDLE_WEIGHT
             } else {
-                (*cpp_thread_get_scheduler_state(current_thread))
+                (*Thread::scheduler_state_raw(current_thread))
                     .get_weight_or_packed_deadline_params()
             },
             "incoming_weight" => if Thread::is_idle_ptr(next_thread) {
                 IDLE_WEIGHT
             } else {
-                (*cpp_thread_get_scheduler_state(next_thread))
+                (*Thread::scheduler_state_raw(next_thread))
                     .get_weight_or_packed_deadline_params()
             },
         );
@@ -12391,7 +12413,7 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*cpp_thread_get_scheduler_state(thread))
+                    (*Thread::scheduler_state_raw(thread))
                         .get_weight_or_packed_deadline_params()
                 },
                 "waker" => ktrace_rs::Koid(Thread::tid_ptr(current_thread)),
@@ -12404,7 +12426,7 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*cpp_thread_get_scheduler_state(thread))
+                    (*Thread::scheduler_state_raw(thread))
                         .get_weight_or_packed_deadline_params()
                 },
             );
@@ -12469,9 +12491,9 @@ impl Scheduler {
     /// so that the scheduler looked up here is still the current CPU's when the
     /// queue lock is acquired.
     pub unsafe fn set_curr_cpu_active(is_active: bool) {
-        // SAFETY: The current CPU's scheduler is initialized, so `cpp_scheduler_get`
+        // SAFETY: The current CPU's scheduler is initialized, so `scheduler_get`
         // returns a valid pointer.
-        let scheduler = unsafe { cpp_scheduler_get(crate::arch_rs::curr_cpu_num()) };
+        let scheduler = unsafe { scheduler_get(crate::arch_rs::curr_cpu_num()) };
         // SAFETY: `scheduler` is valid and `queue_lock_` is not already held.
         let _guard = unsafe { QueueLockIrqSaveGuard::acquire(scheduler) };
         // SAFETY: `scheduler` is valid and `_guard` holds its `queue_lock_`.
@@ -12607,7 +12629,7 @@ impl Scheduler {
         let processor_count = PerCpu::processor_count();
         // SAFETY: `thread` is valid and its lock is held by the caller.
         let (available_mask, hard_affinity, soft_affinity) = unsafe {
-            let thread_state = &*cpp_thread_get_scheduler_state(thread);
+            let thread_state = &*Thread::scheduler_state_raw(thread);
             (
                 thread_state.get_target_cpu_mask(active_mask, processor_count),
                 thread_state.hard_affinity,
@@ -12648,7 +12670,7 @@ impl Scheduler {
         // allocate power domain data structures only during early init, removing
         // the need for locking or snapshotting.
         // SAFETY: `current_cpu` is a valid CPU number.
-        let scheduler = unsafe { cpp_scheduler_get(current_cpu) };
+        let scheduler = unsafe { scheduler_get(current_cpu) };
         // SAFETY: `scheduler` is valid, interrupts are disabled, and its `queue_lock_`
         // is not already held.
         let guard = unsafe { QueueLockGuard::acquire(scheduler) };
@@ -12749,7 +12771,7 @@ impl Scheduler {
         for entry in search_set.const_iterator() {
             if entry.cpu != current_cpu && (active_cpu_mask & cpu_num_to_mask(entry.cpu)) != 0 {
                 // SAFETY: `entry.cpu` is a valid CPU number.
-                let scheduler = unsafe { cpp_scheduler_get(entry.cpu) };
+                let scheduler = unsafe { scheduler_get(entry.cpu) };
 
                 // SAFETY: `cluster` is immutable after init.
                 let same_cluster = unsafe { (*self.state.get()).cluster } == entry.cluster;
@@ -12817,7 +12839,7 @@ impl Scheduler {
                     // reference because `thread`'s lock is not held.
                     let effective_cpu_mask = unsafe {
                         SchedulerState::get_effective_cpu_mask_raw(
-                            cpp_thread_get_scheduler_state(thread),
+                            Thread::scheduler_state_raw(thread),
                             active_cpu_mask,
                         )
                     };
@@ -12845,10 +12867,7 @@ impl Scheduler {
                             // SAFETY: `earliest_thread` is enqueued in `scheduler`, whose
                             // `queue_lock_` is held. Project `start_time` via raw pointer.
                             let earliest_start = unsafe {
-                                (*cpp_thread_get_scheduler_state(
-                                    core::ptr::from_ref(earliest_thread).cast_mut(),
-                                ))
-                                .start_time
+                                (*Thread::scheduler_state_raw(earliest_thread)).start_time
                             };
                             if eligible_time < earliest_start {
                                 COUNTER_FAIR_TIMELINE_SNAP_COUNT.add(1);
@@ -12883,13 +12902,13 @@ impl Scheduler {
                         debug_assert!(check_affinity(thread));
                         debug_assert!(!Thread::has_migrate_fn_ptr(thread));
                         debug_assert_eq!(
-                            (*cpp_thread_get_queue_state(thread)).disposition(),
+                            (*Thread::scheduler_queue_state_raw(thread)).disposition(),
                             QueueDisposition::Enqueued
                         );
                         pin_run_queue(run_queue).erase_raw(thread);
                         (*scheduler).remove(now, thread, current_cpu);
                         debug_assert_eq!(
-                            (*cpp_thread_get_queue_state(thread)).disposition(),
+                            (*Thread::scheduler_queue_state_raw(thread)).disposition(),
                             QueueDisposition::Stolen
                         );
                         (*scheduler).trace_thread_queue_event(
@@ -12902,7 +12921,7 @@ impl Scheduler {
                         // SAFETY: `thread` was just stolen under `scheduler`'s `queue_lock_`.
                         // Project `start_time` and `finish_time` via raw pointer.
                         let (start_time, finish_time) = unsafe {
-                            let state_ptr = cpp_thread_get_scheduler_state(thread);
+                            let state_ptr = Thread::scheduler_state_raw(thread);
                             ((*state_ptr).start_time, (*state_ptr).finish_time)
                         };
                         // SAFETY: `scheduler`'s `queue_lock_` is held by `_guard`.
@@ -12930,7 +12949,7 @@ impl Scheduler {
                     // We use `EffectiveProfile::deadline_raw` to avoid forming `&EffectiveProfile`
                     // without `thread`'s lock.
                     let is_scheduleable = unsafe {
-                        let state_ptr = cpp_thread_get_scheduler_state(thread);
+                        let state_ptr = Thread::scheduler_state_raw(thread);
                         let ep_ptr = &raw const (*state_ptr).effective_profile;
                         EffectiveProfile::deadline_raw(ep_ptr).utilization <= processing_rate
                     };
@@ -12985,7 +13004,7 @@ impl Scheduler {
                         SchedProcessingRate::from_raw(
                             (*(*scheduler).state.get()).exported_max_processing_rate.load(),
                         ),
-                        cpp_scheduler_get_normalized_utilization(scheduler),
+                        (*scheduler).normalized_utilization(),
                         (*scheduler).fair_demand(),
                         (*scheduler).weight_total(),
                     )
@@ -12998,7 +13017,7 @@ impl Scheduler {
                     // less this thread's own estimate, whether or not variable demand placement
                     // uses that estimate for the thread's own demand.
                     let (thread_demand, thread_weight, source_other_fair_util) = unsafe {
-                        let state_ptr = cpp_thread_get_scheduler_state(thread);
+                        let state_ptr = Thread::scheduler_state_raw(thread);
                         let thread_estimate = ThreadDemand::variable_utilization(
                             (*state_ptr).expected_runtime_ns,
                             true,
@@ -13158,18 +13177,18 @@ impl Scheduler {
             // without `&mut` aliases, interrupts remain disabled, no `queue_lock_` is
             // held, and per-CPU `Scheduler`s are initialized. `find_target_cpu`
             // returns an initialized CPU index `< PerCpu::processor_count()`, so
-            // `cpp_scheduler_get(target_cpu)` yields a valid initialized `Scheduler`
+            // `scheduler_get(target_cpu)` yields a valid initialized `Scheduler`
             // whose `queue_lock_` is held by `_target_queue_guard` while `target` is
             // borrowed and `hard_affinity` is read under `thread`'s lock.
             unsafe {
                 let target_cpu = Self::find_target_cpu(thread, UnblockType::Normal);
-                let target_ptr = cpp_scheduler_get(target_cpu);
+                let target_ptr = scheduler_get(target_cpu);
                 let _target_queue_guard = QueueLockGuard::acquire(target_ptr);
                 let target = &*target_ptr;
                 let is_active = target.is_scheduler_active_locked();
                 let is_pinned_to_target = !is_active && {
                     core::hint::cold_path();
-                    (*cpp_thread_get_scheduler_state(thread)).hard_affinity
+                    (*Thread::scheduler_state_raw(thread)).hard_affinity
                         == cpu_num_to_mask(target_cpu)
                 };
                 if is_active || is_pinned_to_target {
@@ -13200,42 +13219,42 @@ impl Scheduler {
         debug_assert!(crate::arch_rs::ints_disabled());
 
         // Move the `save_state_list` to a local, stack allocated list. This allows us to relinquish
-        // the `queue_lock` for the rest of the method. The lock, emptiness check, and move are
-        // combined into a single FFI call so that the common empty case costs one call.
-        let mut local_save_state_list = core::mem::MaybeUninit::<SaveStateList>::uninit();
-        let local_save_state_list_ptr = local_save_state_list.as_mut_ptr();
-
+        // the `queue_lock` for the rest of the method.
+        //
+        // This runs on every reschedule. `cpp_scheduler_lock_queue` and
+        // `cpp_scheduler_unlock_queue` are inlined across the language boundary, so the common
+        // empty case is one call to `rust_monitored_spinlock_acquire`, a load and test of the list
+        // head, and one call to `rust_monitored_spinlock_release`. Like every `QueueLockGuard`
+        // acquisition, it takes the raw `MonitoredSpinLock`, which lockdep does not validate.
+        // TODO(https://fxbug.dev/537458631)
         // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock_` is not
-        // held. `cpp_scheduler_take_save_state_list` acquires `queue_lock_` and, if it
-        // returns true, has initialized `local_save_state_list_ptr`.
-        let taken = unsafe {
-            cpp_scheduler_take_save_state_list(
-                self as *const Scheduler as *mut Scheduler,
-                local_save_state_list_ptr,
-            )
+        // held. `_guard` holds `queue_lock_` while checking and moving `save_state_list`.
+        let local_save_state_list = unsafe {
+            let sched_ptr = core::ptr::from_ref(self).cast_mut();
+            let _guard = QueueLockGuard::acquire(sched_ptr);
+            let tail = self.tail_ptr();
+            if (*tail).save_state_list.is_empty() {
+                return;
+            }
+            core::mem::take(&mut (*tail).save_state_list)
         };
-        if !taken {
-            return;
-        }
 
-        // SAFETY: `local_save_state_list_ptr` was initialized by
-        // `cpp_scheduler_take_save_state_list`, and the caller's requirements are
+        // SAFETY: `local_save_state_list` is non-empty, and the caller's requirements are
         // forwarded.
-        unsafe { Self::process_save_state_list_slow(local_save_state_list_ptr) };
+        unsafe { Self::process_save_state_list_slow(local_save_state_list) };
     }
 
     /// Slow path of `process_save_state_list`: migrates every thread in the
-    /// (non-empty) list `local_save_state_list_ptr` and destroys the list.
+    /// (non-empty) list `local_save_state_list` and destroys the list.
     ///
     /// Kept out of line and cold so that the migration loop's stack usage and
     /// spills stay off the hot reschedule path.
     ///
     /// # Safety
-    /// Same as `process_save_state_list`, and `local_save_state_list_ptr` must
-    /// point to an initialized `Thread::SaveStateList`.
+    /// Same as `process_save_state_list`.
     #[cold]
     #[inline(never)]
-    unsafe fn process_save_state_list_slow(local_save_state_list_ptr: *mut SaveStateList) {
+    unsafe fn process_save_state_list_slow(mut local_save_state_list: SaveStateList) {
         // SAFETY: The caller guarantees an active `ChainLockTransaction` on the
         // current CPU.
         let token = unsafe { ChainLockTransaction::assert_active() };
@@ -13244,13 +13263,8 @@ impl Scheduler {
 
         let current_cpu = crate::arch_rs::curr_cpu_num();
         let mut cpus_to_reschedule_mask: CpuMask = 0;
-        loop {
-            // SAFETY: `local_save_state_list_ptr` is initialized per the caller's
-            // contract.
-            let to_migrate = unsafe { cpp_save_state_list_pop(local_save_state_list_ptr) };
-            if to_migrate.is_null() {
-                break;
-            }
+        while let Some(to_migrate) = local_save_state_list.pop_front() {
+            let to_migrate = to_migrate.as_ptr();
 
             // Acquire the thread's lock without backing off using an explicit retry
             // loop because the current thread's lock is held and ChainLock::Acquire
@@ -13314,8 +13328,8 @@ impl Scheduler {
             super::mp::reschedule(cpus_to_reschedule_mask, 0);
         }
 
-        // SAFETY: The list is initialized and now empty; this ends its lifetime.
-        unsafe { cpp_save_state_list_destroy(local_save_state_list_ptr) };
+        // The list is now empty; this ends its lifetime.
+        drop(local_save_state_list);
     }
 
     /// Migrates any threads that can run on other CPUs off of the current CPU.
@@ -13330,7 +13344,7 @@ impl Scheduler {
         // are disabled, and no `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()`
         // is held.
         unsafe {
-            let sched = cpp_scheduler_get(crate::arch_rs::curr_cpu_num());
+            let sched = scheduler_get(crate::arch_rs::curr_cpu_num());
             Self::migrate_unpinned_threads(sched);
         }
     }
@@ -13356,8 +13370,8 @@ impl Scheduler {
         // Flag this scheduler as deactivating and inactive under `queue_lock_` so any
         // thread whose `last_cpu` is `current_cpu` that unblocks (or updates its CPU
         // affinity) with an unexecuted migration function during deactivation queues
-        // onto `this`'s `save_state_list_` without spinning on `thread_lock`, and has
-        // its `Save` stage run on `current_cpu` before `save_state_list_` is drained
+        // onto `this`'s `save_state_list` without spinning on `thread_lock`, and has
+        // its `Save` stage run on `current_cpu` before `save_state_list` is drained
         // and `cpu_deactivating` is cleared below.
 
         // SAFETY: `this` is the current CPU's initialized `Scheduler`, interrupts
@@ -13383,7 +13397,7 @@ impl Scheduler {
             // Call all migrate functions for non-running threads last run on the
             // current CPU (both blocked threads and any pinned READY threads that
             // will remain queued on this CPU while offline). Unpinned READY threads
-            // and any threads pushed onto `save_state_list_` while `cpu_deactivating`
+            // and any threads pushed onto `save_state_list` while `cpu_deactivating`
             // is true will also have their Save stage invoked (idempotently via
             // `migrate_pending_`) as they are moved off this scheduler below.
             Thread::call_migrate_fn_for_cpu(current_cpu);
@@ -13396,7 +13410,7 @@ impl Scheduler {
         // thread out of `Enqueued` before dropping `queue_lock_` prevents a
         // concurrent `Scheduler::set_cpu_affinity` on another CPU from racing to
         // dequeue, run, or exit the thread while `queue_lock_` is released.
-        // `save_state_list_` is drained afterward in the same critical section
+        // `save_state_list` is drained afterward in the same critical section
         // that clears `cpu_deactivating`.
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
 
@@ -13407,7 +13421,7 @@ impl Scheduler {
             debug_assert!(!thread.is_null());
 
             // SAFETY: `thread` was just dequeued into `QueueDisposition::Stolen` (or
-            // popped from `local_save_state_list_ptr`) and cannot be scheduled or exit
+            // popped from `local_save_state_list`) and cannot be scheduled or exit
             // before `target.insert` below, so `thread` remains valid.
             let thread_lock = unsafe { &*thread_get_lock(thread) };
             single_chain_lock_guard!(
@@ -13442,7 +13456,7 @@ impl Scheduler {
             // another CPU if a previous migration is already pending).
             // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
             unsafe {
-                if (*cpp_thread_get_scheduler_state(thread)).last_cpu == current_cpu {
+                if (*Thread::scheduler_state_raw(thread)).last_cpu == current_cpu {
                     Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
                 }
             }
@@ -13490,7 +13504,7 @@ impl Scheduler {
 
                         // Leave threads hard-pinned exclusively to `current_cpu` queued
                         // here until `current_cpu` returns online; migrate all others.
-                        if (*cpp_thread_get_scheduler_state(consider)).hard_affinity
+                        if (*Thread::scheduler_state_raw(consider)).hard_affinity
                             != current_cpu_mask
                         {
                             found = consider;
@@ -13502,19 +13516,19 @@ impl Scheduler {
                     }
 
                     debug_assert_eq!(
-                        (*cpp_thread_get_queue_state(found)).disposition(),
+                        (*Thread::scheduler_queue_state_raw(found)).disposition(),
                         QueueDisposition::Enqueued
                     );
                     pin_run_queue(run_queue).erase_raw(found);
                     (*this).remove(dequeue_now, found, current_cpu);
                     debug_assert_eq!(
-                        (*cpp_thread_get_queue_state(found)).disposition(),
+                        (*Thread::scheduler_queue_state_raw(found)).disposition(),
                         QueueDisposition::Stolen
                     );
                     (*this).trace_thread_queue_event(trace_tag, found);
 
                     if is_fair {
-                        let state_ptr = cpp_thread_get_scheduler_state(found);
+                        let state_ptr = Thread::scheduler_state_raw(found);
                         let mono_start = (*this).variable_to_monotonic((*state_ptr).start_time);
                         let mono_finish = (*this).variable_to_monotonic((*state_ptr).finish_time);
                         Some(DequeueResult {
@@ -13555,39 +13569,26 @@ impl Scheduler {
             cpus_to_reschedule_mask |= cpu_num_to_mask(target_cpu);
         }
 
-        let mut local_save_state_list = core::mem::MaybeUninit::<SaveStateList>::uninit();
-        let local_save_state_list_ptr = local_save_state_list.as_mut_ptr();
         // SAFETY: `this` is valid, interrupts are disabled, and `queue_lock_` is not
         // currently held. Under `_queue_guard`, clearing `cpu_deactivating` while
-        // moving any non-empty `save_state_list_` into `local_save_state_list_ptr`
-        // guarantees that no subsequent `unblock_common` or `set_cpu_affinity` can
-        // push onto `this`'s `save_state_list_` while `this` remains inactive.
-        let has_save_state = unsafe {
+        // taking `save_state_list` into `local_save_state_list` guarantees that no
+        // subsequent `unblock_common` or `set_cpu_affinity` can push onto `this`'s
+        // `save_state_list` while `this` remains inactive.
+        let mut local_save_state_list = unsafe {
             let _queue_guard = QueueLockGuard::acquire(this);
             let state = (*this).state.get();
             debug_assert!((*state).cpu_deactivating.load(core::sync::atomic::Ordering::Relaxed));
             (*state).cpu_deactivating.store(false, core::sync::atomic::Ordering::Relaxed);
-            let non_empty = !cpp_scheduler_save_state_list_is_empty(this);
-            if non_empty {
-                cpp_scheduler_save_state_list_move(this, local_save_state_list_ptr);
-            }
-            non_empty
+            core::mem::take(&mut (*(*this).tail_ptr()).save_state_list)
         };
 
-        if has_save_state {
-            loop {
-                // SAFETY: `local_save_state_list_ptr` was initialized by
-                // `cpp_scheduler_save_state_list_move` when `has_save_state` was set.
-                let thread = unsafe { cpp_save_state_list_pop(local_save_state_list_ptr) };
-                if thread.is_null() {
-                    break;
-                }
-                let target_cpu = finish_migrating_thread(DequeueResult::from_thread(thread), true);
-                cpus_to_reschedule_mask |= cpu_num_to_mask(target_cpu);
-            }
-            // SAFETY: `local_save_state_list_ptr` was initialized and is now empty.
-            unsafe { cpp_save_state_list_destroy(local_save_state_list_ptr) };
+        while let Some(thread) = local_save_state_list.pop_front() {
+            let target_cpu =
+                finish_migrating_thread(DequeueResult::from_thread(thread.as_ptr()), true);
+            cpus_to_reschedule_mask |= cpu_num_to_mask(target_cpu);
         }
+        // The list is now empty; this ends its lifetime.
+        drop(local_save_state_list);
 
         drop(_trace);
         if cpus_to_reschedule_mask != 0 {
@@ -13621,7 +13622,7 @@ impl Scheduler {
         // SAFETY: `thread` is a valid initialized `Thread` per caller contract.
         let thread_lock = unsafe { thread_get_lock(thread) };
         // SAFETY: `thread` is a valid initialized `Thread` per caller contract.
-        let state_ptr = unsafe { cpp_thread_get_scheduler_state(thread) };
+        let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
 
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
@@ -13646,7 +13647,7 @@ impl Scheduler {
 
                 // The thread was woken with a migration function pending while the
                 // CPU it was headed for was deactivating: `unblock_common` set it
-                // READY and pushed it on that CPU's `save_state_list_` without
+                // READY and pushed it on that CPU's `save_state_list` without
                 // assigning a current CPU, and it stays there until that CPU's next
                 // reschedule processes the list and places it through
                 // `find_active_scheduler_for_thread`, which reads the affinity masks
@@ -13684,11 +13685,11 @@ impl Scheduler {
                         // SAFETY: `curr_cpu` is a valid CPU number, interrupts are disabled by
                         // `IRQ_SAVE_OPTION`, and `queue_lock_` is not already held.
                         let (scheduler_ptr, _queue_guard, scheduler, disposition, stolen_by) = unsafe {
-                            let scheduler_ptr = cpp_scheduler_get(curr_cpu);
+                            let scheduler_ptr = scheduler_get(curr_cpu);
                             let queue_guard = QueueLockGuard::acquire(scheduler_ptr);
                             let scheduler = &*scheduler_ptr;
                             scheduler.assert_in_scheduler(thread);
-                            let queue_state = &*cpp_thread_get_queue_state(thread);
+                            let queue_state = &*Thread::scheduler_queue_state_raw(thread);
                             (
                                 scheduler_ptr,
                                 queue_guard,
@@ -13761,7 +13762,11 @@ impl Scheduler {
                                     // deactivating, add it to that scheduler's save state list and
                                     // reschedule if active to process the list.
                                     // SAFETY: `thread_lock` and `scheduler`'s `queue_lock_` are
-                                    // held.
+                                    // held; this function holds `thread`'s lock through the raw
+                                    // `thread_lock` only, so no proof or guard for it exists. For
+                                    // `push_front_raw`, `thread` is non-null and cannot be
+                                    // destroyed while it is in `save_state_list` (invariant 3 of
+                                    // `RustSchedulerTail::save_state_list`).
                                     unsafe {
                                         if Thread::has_migrate_fn_ptr(thread)
                                             && {
@@ -13774,10 +13779,11 @@ impl Scheduler {
                                         {
                                             let is_active = scheduler.is_scheduler_active_locked();
                                             if is_active || scheduler.is_cpu_deactivating_locked() {
-                                                cpp_scheduler_save_state_list_push_front(
-                                                    scheduler_ptr,
-                                                    thread,
-                                                );
+                                                (*(*scheduler_ptr).tail_ptr())
+                                                    .save_state_list
+                                                    .push_front_raw(
+                                                        core::ptr::NonNull::new_unchecked(thread),
+                                                    );
                                                 if is_active {
                                                     cpus_to_reschedule_mask |= thread_cpu_mask;
                                                 }
@@ -13843,11 +13849,13 @@ impl Scheduler {
                 // TODO(eieio): Why do we need to synchronize the affinity mask with the
                 // wait queue?
                 if thread_state == ThreadState::Blocked {
-                    // SAFETY: `thread` is in `ThreadState::Blocked` and `thread_lock` is held.
+                    // SAFETY: `thread` is in `ThreadState::Blocked` and `thread_lock` is held; this
+                    // function holds `thread`'s lock through the raw `thread_lock` only, so no
+                    // proof or guard for it exists.
                     let wq_lock = unsafe {
-                        let wq = cpp_thread_get_blocking_wait_queue(thread);
+                        let wq = thread_blocking_wait_queue(thread);
                         debug_assert!(!wq.is_null());
-                        cpp_wait_queue_get_lock(wq)
+                        wait_queue_get_lock(wq)
                     };
 
                     // SAFETY: `wq_lock` is valid and `token` is active and unfinalized.
@@ -13920,17 +13928,20 @@ pub enum PreemptType {
 /// 4) Reschedule if needed/permitted.
 ///
 /// # Safety
-/// - `thread` must point to a valid initialized `Thread` whose lock is held by
-///   an active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`,
-///   `TA_REL(thread->get_lock())`).
-/// - Interrupts must be disabled.
+/// - `thread` must point to a valid, initialized, non-idle `Thread` that is not in any scheduler
+///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
+///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
+/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
+///   (`TA_EXCL(queue_lock_)`).
 unsafe fn unblock_raw(thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
     let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-    // SAFETY: `thread` is a valid `Thread` pointer and its lock is held by the caller.
+    // SAFETY: `thread` is a valid `Thread` pointer and its lock is held by the caller, with no
+    // proof or guard for it live (caller's contract).
     let targets = unsafe { unblock_common(thread, now, UnblockType::Normal) };
     // SAFETY: `thread` is a valid pointer to `Thread`.
     let lock = unsafe { thread_get_lock(thread) };
@@ -13966,7 +13977,8 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
         // SAFETY: `thread` is valid and its lock is held in `token`.
         let lock = unsafe { thread_get_lock(thread) };
         unsafe { (*lock).assert_acquired(&token) };
-        // SAFETY: `thread` is valid and its lock is held.
+        // SAFETY: `thread` is valid and its lock is held, with no proof or guard for it live
+        // (caller's contract).
         let targets = unsafe { unblock_common(thread, now, UnblockType::Normal) };
         reschedule_mask |= targets.mask();
         // SAFETY: `lock` is valid and held in `token`.
@@ -14011,17 +14023,20 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
 /// multiple reschedules may be necessary in steps 3 and 4.
 ///
 /// # Safety
-/// - `thread` must point to a valid initialized `Thread` whose lock is held by
-///   an active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`,
-///   `TA_REL(thread->get_lock())`).
-/// - Interrupts must be disabled.
+/// - `thread` must point to a valid, initialized, non-idle `Thread` that is not in any scheduler
+///   `RunQueue` or `SaveStateList`, whose lock is held by an active, finalized
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`, `TA_REL(thread->get_lock())`),
+///   with no `ChainLockProof` or guard for it live, since this call releases that lock.
+/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
+///   (`TA_EXCL(queue_lock_)`).
 unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_sync");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
     let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-    // SAFETY: `thread` is valid and locked by the caller.
+    // SAFETY: `thread` is valid and locked by the caller, with no proof or guard for it live
+    // (caller's contract).
     let targets = unsafe { unblock_common(thread, now, UnblockType::Synchronous) };
     // SAFETY: `thread` is valid.
     let lock = unsafe { thread_get_lock(thread) };
@@ -14057,13 +14072,13 @@ pub unsafe fn unblock_idle(thread: *mut Thread) {
     // SAFETY: `thread` is valid.
     debug_assert!(unsafe { Thread::is_idle_ptr(thread) });
     // SAFETY: `thread` is valid and its lock is held by the caller.
-    let state_ptr = unsafe { cpp_thread_get_scheduler_state(thread) };
+    let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
     // SAFETY: `thread`'s lock is held.
     let hard_affinity = unsafe { (*state_ptr).hard_affinity };
     debug_assert!(hard_affinity.count_ones() == 1);
     let target_cpu = hard_affinity.trailing_zeros() as CpuNum;
     // SAFETY: `target_cpu` is a valid CPU number from `hard_affinity`.
-    let target_scheduler = unsafe { cpp_scheduler_get(target_cpu) };
+    let target_scheduler = unsafe { scheduler_get(target_cpu) };
 
     // SAFETY: `target_scheduler` is valid, interrupts are disabled, and
     // `queue_lock_` is not already held.
@@ -14071,10 +14086,10 @@ pub unsafe fn unblock_idle(thread: *mut Thread) {
     // SAFETY: `thread` is valid and both `thread`'s lock and `target_scheduler`'s
     // `queue_lock_` are held.
     unsafe {
-        cpp_thread_set_ready(thread);
+        (*state_ptr).state = ThreadState::Ready;
         (*state_ptr).curr_cpu = target_cpu;
         (*target_scheduler).assert_in_scheduler(thread);
-        let queue_state = &mut *cpp_thread_get_queue_state(thread);
+        let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
         queue_state.on_insert();
     }
 }
@@ -14102,13 +14117,13 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
         // SAFETY: `current_thread` is valid and its lock is held by the caller, with no
         // conflicting reference or proof live; `state` is scoped to this block so no reference
         // remains live across `reschedule_common`.
-        let state = unsafe { &mut *cpp_thread_get_scheduler_state(current_thread) };
+        let state = unsafe { &mut *Thread::scheduler_state_raw(current_thread) };
         if state.effective_profile.is_fair() {
             // Update the virtual timeline in preparation for snapping the thread's
             // effective finish time to the current virtual time.
             let current_cpu = crate::arch_rs::curr_cpu_num();
             // SAFETY: `current_cpu` is a valid CPU number.
-            let sched = unsafe { cpp_scheduler_get(current_cpu) };
+            let sched = unsafe { scheduler_get(current_cpu) };
 
             // If the thread is running in an eligible activation, expire the time slice
             // to push it into the next activation, potentially allowing other eligible
@@ -14186,8 +14201,7 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
     // If any spinlocks are held, we can't immediately reschedule. Instead, send
     // this CPU a reschedule IPI that will fire once the last spinlock has been
     // released and interrupts have been re-enabled.
-    // SAFETY: Querying per-CPU spinlock count with interrupts disabled.
-    if unsafe { cpp_arch_num_spinlocks_held() } > 0 {
+    if crate::arch_rs::ops::num_spinlocks_held() > 0 {
         // SAFETY: `current_thread` is valid.
         unsafe {
             (*Thread::preemption_state_ptr(current_thread))
@@ -14199,14 +14213,14 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
 
     {
         // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*cpp_thread_get_scheduler_state(current_thread) };
+        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
         debug_assert!(state.curr_cpu == current_cpu);
         debug_assert!(state.last_cpu == state.curr_cpu);
         debug_assert_eq!(state.state, ThreadState::Running);
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
-    let sched = unsafe { cpp_scheduler_get(current_cpu) };
+    let sched = unsafe { scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
@@ -14247,8 +14261,7 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     // If any spinlocks are held, we can't immediately reschedule. Instead, send
     // this CPU a reschedule IPI that will fire once the last spinlock has been
     // released and interrupts have been re-enabled.
-    // SAFETY: Querying per-CPU spinlock count with interrupts disabled.
-    if unsafe { cpp_arch_num_spinlocks_held() } > 0 {
+    if crate::arch_rs::ops::num_spinlocks_held() > 0 {
         ps.preempts_pending_add(cpu_num_to_mask(current_cpu));
         super::mp::reschedule_self();
         return;
@@ -14256,13 +14269,13 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
 
     {
         // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*cpp_thread_get_scheduler_state(current_thread) };
+        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
         debug_assert!(state.curr_cpu == current_cpu);
         debug_assert!(state.last_cpu == state.curr_cpu);
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
-    let sched = unsafe { cpp_scheduler_get(current_cpu) };
+    let sched = unsafe { scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
@@ -14313,7 +14326,7 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     let mut trace = local_ktrace_begin_scope!(COMMON, "sched_resched_internal");
     let current_cpu = crate::arch_rs::curr_cpu_num();
     // SAFETY: `current_cpu` is a valid CPU number.
-    let sched = unsafe { cpp_scheduler_get(current_cpu) };
+    let sched = unsafe { scheduler_get(current_cpu) };
     // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s lock
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
@@ -14328,9 +14341,12 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
 /// Unblocks `thread`, releasing its lock and rescheduling as needed.
 ///
 /// # Safety
-/// `thread` must point to a valid, initialized `Thread` whose lock is held by an
-/// active `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`); the lock
-/// is released on return (`TA_REL(thread->get_lock())`).
+/// - `thread` must point to a valid, initialized, non-idle `Thread` whose lock is held by an
+///   active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`), with no
+///   `ChainLockProof` or guard for it live; the lock is released on return
+///   (`TA_REL(thread->get_lock())`).
+/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
+///   (`TA_EXCL(queue_lock_)`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_unblock(thread: *mut Thread) {
     // SAFETY: Forwarded from the caller.
@@ -14385,7 +14401,7 @@ impl Scheduler {
         // the caller has exclusive access to `thread` before the thread is visible
         // elsewhere. Initializing in place avoids a stack temporary of the whole state.
         unsafe {
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            let state_ptr = Thread::scheduler_state_raw(thread);
             state_ptr.write(SchedulerState::new(*profile));
             (*state_ptr).expected_runtime_ns = expected_runtime_ns;
         }
@@ -14417,7 +14433,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid and `initialize_thread` initialized its
         // `SchedulerState` above under `thread`'s lock, which is still held.
         let (weight, expected_runtime_ns) = unsafe {
-            let state_ptr = cpp_thread_get_scheduler_state(thread);
+            let state_ptr = Thread::scheduler_state_raw(thread);
             (*state_ptr).state = ThreadState::Running;
             (*state_ptr).curr_cpu = current_cpu;
             (*state_ptr).last_cpu = current_cpu;
@@ -14430,13 +14446,13 @@ impl Scheduler {
         // SAFETY: `current_cpu` is valid, interrupts are disabled, `queue_lock_` is
         // not already held, and `thread`'s lock is held exclusively.
         unsafe {
-            let scheduler_ptr = cpp_scheduler_get(current_cpu);
+            let scheduler_ptr = scheduler_get(current_cpu);
             let _queue_guard = QueueLockGuard::acquire(scheduler_ptr);
             let scheduler = &*scheduler_ptr;
 
             scheduler.assert_in_scheduler(thread);
 
-            let queue_state = &mut *cpp_thread_get_queue_state(thread);
+            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
             queue_state.on_insert();
             scheduler.set_active_thread(thread);
 
@@ -14478,7 +14494,7 @@ impl Scheduler {
         let current_cpu = crate::arch_rs::curr_cpu_num();
         // SAFETY: `current_cpu` and `thread` are valid, and `thread`'s lock is held.
         let (scheduler_ptr, state_ptr) =
-            unsafe { (cpp_scheduler_get(current_cpu), cpp_thread_get_scheduler_state(thread)) };
+            unsafe { (scheduler_get(current_cpu), Thread::scheduler_state_raw(thread)) };
 
         // Since this is becoming an idle thread, it must have been one of the CPU's
         // first threads. It should already be bound to this core with hard affinity.
@@ -14499,7 +14515,7 @@ impl Scheduler {
             let scheduler = &*scheduler_ptr;
 
             scheduler.assert_in_scheduler(thread);
-            let queue_state = &mut *cpp_thread_get_queue_state(thread);
+            let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
 
             let state = &mut *state_ptr;
             // We are becoming the idle thread. We should currently be running with a
@@ -14578,10 +14594,10 @@ impl Scheduler {
     unsafe fn project_cpu_stats(cpu_num: CpuNum, out_stats: *mut CpuStats) {
         debug_assert!((cpu_num as usize) < PerCpu::processor_count());
 
-        // SAFETY: `cpu_num` is a valid CPU number, so `cpp_scheduler_get` and
-        // `cpp_get_cpu_stats` return valid pointers.
+        // SAFETY: `cpu_num` is a valid CPU number, so `scheduler_get` and
+        // `cpu_stats_get` return valid pointers.
         let (scheduler, percpu_stats_ptr) =
-            unsafe { (cpp_scheduler_get(cpu_num), cpp_get_cpu_stats(cpu_num)) };
+            unsafe { (scheduler_get(cpu_num), cpu_stats_get(cpu_num)) };
 
         // SAFETY: `scheduler` is valid and `queue_lock_` is not already held.
         let _guard = unsafe { QueueLockIrqSaveGuard::acquire(scheduler) };
@@ -14688,16 +14704,15 @@ impl Scheduler {
             if !(*state).fair_run_queue.is_empty() {
                 let root = (*state).fair_run_queue.root_cursor().as_raw_ptr();
                 self.assert_in_scheduler(root);
-                let root_state = cpp_thread_get_scheduler_state(root);
+                let root_state = Thread::scheduler_state_raw(root);
                 min_weight = core::cmp::min(
                     (*state).active_thread_weight,
                     (*root_state).subtree_invariants.min_weight,
                 );
 
-                let front =
-                    core::ptr::from_ref((*state).fair_run_queue.front().unwrap()).cast_mut();
+                let front: &Thread = (*state).fair_run_queue.front().unwrap();
                 self.assert_in_scheduler(front);
-                let front_state = cpp_thread_get_scheduler_state(front);
+                let front_state = Thread::scheduler_state_raw(front);
                 variable_eligible_time = (*front_state).start_time;
             }
             let monotonic_eligible_time = self.variable_to_monotonic(variable_eligible_time);
@@ -14707,7 +14722,7 @@ impl Scheduler {
             } else {
                 SchedUtilization::from_raw(0)
             };
-            let norm_deadline_util = cpp_scheduler_get_normalized_utilization(self);
+            let norm_deadline_util = self.normalized_utilization();
             (
                 variable_now,
                 min_weight,
@@ -14776,7 +14791,7 @@ impl Scheduler {
             expected_runtime_ns,
             effective_period,
         ) = unsafe {
-            let state = cpp_thread_get_scheduler_state(thread.cast_mut());
+            let state = Thread::scheduler_state_raw(thread);
             let ep = &raw const (*state).effective_profile;
             let raw_start_time = (*state).start_time;
             let raw_finish_time = (*state).finish_time;
@@ -14833,7 +14848,7 @@ impl Scheduler {
             // SAFETY: `thread` is a valid deadline thread associated with this scheduler
             // and `queue_lock_` is held.
             let (deadline, is_critical) = unsafe {
-                let state = cpp_thread_get_scheduler_state(thread.cast_mut());
+                let state = Thread::scheduler_state_raw(thread);
                 let ep = &raw const (*state).effective_profile;
                 (EffectiveProfile::deadline_raw(ep), self.is_critical_deadline_thread(thread))
             };
@@ -15043,7 +15058,7 @@ pub unsafe fn block(
     // held chain lock, and the `&mut ChainLockProof` borrow ensuring no conflicting
     // `ChainLockProof` or `KCell` borrow is live across the call.
     unsafe {
-        let sched = cpp_scheduler_get(crate::arch_rs::curr_cpu_num());
+        let sched = scheduler_get(crate::arch_rs::curr_cpu_num());
         (*sched).reschedule_common(
             current_thread_ptr,
             trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
@@ -15070,13 +15085,14 @@ pub unsafe fn block(
 ///   alive.
 /// - Interrupts are disabled, and either local preemption is disabled (`!preempt_is_enabled()`) or
 ///   `thread`'s lock is the sole `ChainLock` held by the active transaction.
+/// - No scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 #[inline(always)]
 pub unsafe fn unblock(thread: ThreadPtr, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
     // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
     // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
-    // transaction with no conflicting reference, guard, or proof live, and interrupts are
-    // disabled.
+    // transaction with no conflicting reference, guard, or proof live, interrupts are disabled,
+    // and no `queue_lock_` is held.
     unsafe {
         unblock_raw(thread.as_raw());
     }
@@ -15094,8 +15110,8 @@ pub unsafe fn unblock_synchronous(thread: ThreadPtr, clt_token: &ChainLockTransa
     assert_transaction_active(clt_token);
     // SAFETY: Forwarded from the caller: `thread` points to a live, non-idle `Thread` that is
     // ready to be placed into a scheduler run queue, its lock is held by the active, finalized
-    // transaction with no conflicting reference, guard, or proof live, and interrupts are
-    // disabled.
+    // transaction with no conflicting reference, guard, or proof live, interrupts are disabled,
+    // and no `queue_lock_` is held.
     unsafe {
         unblock_synchronous_raw(thread.as_raw());
     }
@@ -15112,9 +15128,10 @@ pub unsafe fn unblock_synchronous(thread: ThreadPtr, clt_token: &ChainLockTransa
 /// - Every [`Thread`] in `list` is a non-idle blocked thread that has been dequeued from its wait
 ///   queue, has its lock held in the active transaction (marked as needing release via
 ///   `mark_released` / `assert_acquired`), and is ready to be placed into a scheduler run queue
-///   (passing ownership of releasing each thread's lock to the scheduler).
+///   (passing ownership of releasing each thread's lock to the scheduler), with no
+///   `ChainLockProof` or guard for it live.
 /// - The active transaction is finalized.
-/// - Interrupts are disabled.
+/// - Interrupts are disabled, and no scheduler's `queue_lock_` is held (`TA_EXCL(queue_lock_)`).
 #[inline]
 pub unsafe fn unblock_list(
     list: Pin<&mut ThreadUnblockList>,
@@ -15188,7 +15205,13 @@ unsafe impl PiNode for OwnedWaitQueue {
 ///
 /// The caller must ensure that `thread`'s lock, and every lock in the PI chain downstream of
 /// `thread`, is held by the active transaction, that no scheduler `queue_lock_` is held, that
-/// preemption is disabled, and that `thread`'s base profile has just been changed and marked dirty.
+/// preemption and interrupts are disabled, and that `thread`'s base profile has just been changed
+/// and marked dirty.
+///
+/// No other `ChainLockProof` or guard for any node of that chain (including the wait queue a
+/// thread in it is blocked in) may be used to access the state its lock protects during the call;
+/// one may be live, as long as nothing obtained through it is used until the call returns, and no
+/// reference obtained through it may be held across the call.
 #[inline]
 pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLockTransactionToken) {
     assert_transaction_active(clt_token);
@@ -15197,9 +15220,10 @@ pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLock
     // something downstream of this thread, we need to start by dealing with
     // updating this thread's static and dynamic scheduling parameters first.
     // SAFETY: The caller guarantees `thread`'s PI chain is locked, no scheduler `queue_lock_` is
-    // held, and `thread`'s base profile is marked dirty.
+    // held, preemption and interrupts are disabled, `thread`'s base profile is marked dirty, and no
+    // other proof or guard for a node of the chain is used during the call.
     unsafe {
-        (*cpp_thread_get_scheduler_state(thread))
+        (*Thread::scheduler_state_raw(thread))
             .effective_profile
             .assert_dirty_state(EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
         pi_common_thread(thread, |target_state, target_old_ep, target_new_ep, ctx| {
@@ -15216,6 +15240,11 @@ pub unsafe fn thread_base_profile_changed(thread: &Thread, clt_token: &ChainLock
 /// Called when a thread in a graph whose target is either an [`OwnedWaitQueue`] or a different
 /// [`Thread`] changes its base profile in order to update the target's new effective profile,
 /// position in container, and dynamic scheduling parameters.
+///
+/// A thread whose own base profile changes is handled by [`thread_base_profile_changed`] instead.
+/// The scheduling penalty rules for a base profile change may differ between a thread's
+/// effective profile changing because of its own base profile and because of the base profile of
+/// a thread upstream of it in a PI graph, so the two cases are kept separate.
 ///
 /// # Panics
 ///

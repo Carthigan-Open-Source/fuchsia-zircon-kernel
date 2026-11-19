@@ -797,7 +797,8 @@ impl BrwLockEnablePi for enable_pi::No {
                 Ordering::AcqRel,
             );
             // SAFETY: Every thread in `unblock_list` was locked and dequeued by `lock_for_wake`,
-            // and the active transaction is finalized.
+            // the active transaction is finalized, and no proof or guard for any of them is live
+            // (`first_wake_proof` above is scoped).
             unsafe { scheduler::unblock_list(unblock_list.as_mut(), token) };
             Some(ResourceOwnership::Reader)
         } else {

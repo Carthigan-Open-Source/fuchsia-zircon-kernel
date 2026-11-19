@@ -1065,6 +1065,20 @@ pub unsafe fn arch_get_restricted_flag() -> bool {
     unsafe { x86_read_gs_offset32::<PERCPU_IN_RESTRICTED_MODE>() != 0 }
 }
 
+/// Returns the number of spinlocks held on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn num_spinlocks_held() -> u32 {
+    // SAFETY: The calling CPU's `x86_percpu` must already be installed in `%gs.base`, so this must
+    // not be called from the early-boot code that runs before `IA32_GS_BASE` is written
+    // (`post_handoff_bootstrap` on the boot CPU, `secondary_entry` on the others).
+    // `PERCPU_NUM_SPINLOCKS_OFFSET` is the 4-byte aligned offset of its `num_spinlocks` field
+    // (statically asserted above).
+    unsafe { x86_read_gs_offset32::<PERCPU_NUM_SPINLOCKS_OFFSET>() }
+}
+
 /// Forcibly stops all other CPUs except the current one and the BSP (which is cpu 0).
 ///
 /// # Safety

@@ -675,11 +675,6 @@ struct Thread : public ChainLockable {
     DEBUG_ASSERT(this == Thread::Current::Get());
   }
 
-  // Returns the lock that protects the thread's internal state, particularly with respect to
-  // scheduling.
-  fbl::NullLock& get_scheduler_variable_lock() const TA_RET_CAP(scheduler_variable_lock_) {
-    return scheduler_variable_lock_;
-  }
   static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
 
   // Get the associated ThreadDispatcher.
@@ -924,13 +919,9 @@ struct Thread : public ChainLockable {
   // Thread API.
 
   thread_state state() const TA_REQ_SHARED(get_lock()) { return scheduler_state_.state(); }
-  SchedulerQueueState::Disposition disposition() const TA_REQ(get_scheduler_variable_lock()) {
-    return scheduler_queue_state().disposition();
-  }
 
-  // The scheduler can set threads to be running, or to be ready to run.
+  // The scheduler can set threads to be running.
   void set_running() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_RUNNING); }
-  void set_ready() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_READY); }
   // While wait queues can set threads to be blocked.
   void set_blocked() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_BLOCKED); }
   void set_blocked_read_lock() TA_REQ(get_lock()) {
@@ -966,16 +957,8 @@ struct Thread : public ChainLockable {
   const SchedulerState& scheduler_state() const TA_REQ_SHARED(get_lock()) {
     return scheduler_state_;
   }
-
-  SchedulerQueueState& scheduler_queue_state() TA_REQ(scheduler_variable_lock_) {
-    return scheduler_queue_state_;
-  }
-  const SchedulerQueueState& scheduler_queue_state() const TA_REQ(scheduler_variable_lock_) {
-    return scheduler_queue_state_;
-  }
 #ifdef UNITTESTS_ENABLED
   void* rust_ktrace_override() const { return rust_ktrace_override_; }
-  void set_rust_ktrace_override(void* ktrace) { rust_ktrace_override_ = ktrace; }
 #endif
 
   WaitQueueCollection::ThreadState& wait_queue_state() TA_REQ(get_lock()) {
@@ -1151,7 +1134,8 @@ struct Thread : public ChainLockable {
   RelaxedAtomic<VmAspace*> aspace_{nullptr};
 
 #ifdef UNITTESTS_ENABLED
-  void* rust_ktrace_override_{nullptr};
+  // Accessed with relaxed atomics from Rust (Thread::rust_ktrace_override).
+  RelaxedAtomic<void*> rust_ktrace_override_{nullptr};
 #endif
 
   // Saved by SignalPolicyException() to store the type of policy error, and

@@ -1077,7 +1077,12 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
         unsafe { exception_die(frame, "recursion in interrupt handler\n") };
     }
     let mut state = IntHandlerSavedState::default();
-    int_handler_start(&mut state);
+    // SAFETY: Interrupts are disabled and `%gs:current_thread` is a valid `Thread` (caller's
+    // contract), and `int_handler_finish` is called below with the same `state` on the current
+    // thread. The paths in `handle_exception_types` that enable interrupts, re-enable preemption,
+    // and may block (user exception dispatch and page faults) disable preemption, set
+    // blocking-disallowed, and disable interrupts again before returning.
+    unsafe { int_handler_start(&mut state) };
     // Did we come from user or kernel space?
     // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
     let from_user = unsafe { is_from_user(frame) };
@@ -1093,7 +1098,11 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
         unsafe { handle_exception_types(frame, entry_vector) };
     }
 
-    let do_preempt = int_handler_finish(&mut state);
+    // SAFETY: Pairs with the `int_handler_start` above on the current thread, which may now be on
+    // another CPU if the handler was preempted or blocked; any path that enabled interrupts
+    // restored the preempt disable count, blocking-disallowed, and disabled interrupts (see
+    // above), so interrupts are disabled, and no `PreemptDisabledToken` outlives the handler.
+    let do_preempt = unsafe { int_handler_finish(&mut state) };
     if do_preempt {
         core::hint::cold_path();
         thread::preempt();

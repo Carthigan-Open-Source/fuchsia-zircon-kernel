@@ -1670,9 +1670,10 @@ pub struct Thread {
     /// See the comments near active_aspace() for more details.
     aspace: AtomicPtr<VmAspace>,
 
-    // Guard: the owning thread (set and cleared around a ktrace test).
+    // Guard: the owning thread (set and cleared around a ktrace test). Atomic because interrupt
+    // handlers on the owning thread's CPU read it while the thread may be updating it.
     #[cfg(ktest)]
-    rust_ktrace_override: UnsafeCell<*mut c_void>,
+    rust_ktrace_override: AtomicPtr<c_void>,
 
     /// Saved by SignalPolicyException() to store the type of policy error, and
     /// passed to exception dispatch in ProcessPendingSignals().
@@ -2209,7 +2210,7 @@ impl Thread {
             },
             aspace: AtomicPtr::new(ptr::null_mut()),
             #[cfg(ktest)]
-            rust_ktrace_override: UnsafeCell::new(ptr::null_mut()),
+            rust_ktrace_override: AtomicPtr::new(ptr::null_mut()),
             extra_policy_exception_code: KCell::new(0),
             extra_policy_exception_data: KCell::new(0),
             can_own_wait_queues: KCell::new(true),
@@ -2418,6 +2419,45 @@ impl Thread {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `lock` field place without forming a reference to the whole `Thread`.
         unsafe { &raw const (*this).lock }
+    }
+
+    /// Raw place of the [`scheduler::SchedulerState`] embedded in `this`, without forming a
+    /// `&Thread` (`Thread::scheduler_state()`).
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`]. The result is a projection only: which of
+    /// the fields behind it the caller may read or write is governed by the split locking rules
+    /// described on `scheduler_state` (the thread's lock, or the owning scheduler's
+    /// `queue_lock_`).
+    #[inline]
+    pub unsafe fn scheduler_state_raw(this: *const Self) -> *mut scheduler::SchedulerState {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `scheduler_state` field place without forming a reference to the whole `Thread`.
+        let storage = unsafe { &raw const (*this).scheduler_state };
+        // SAFETY: `storage` is the live `Thread`'s `scheduler_state` field (see above); `get` only
+        // yields the pointer to its interior.
+        unsafe { (*storage).get().cast::<scheduler::SchedulerState>() }
+    }
+
+    /// Raw place of the [`scheduler::SchedulerQueueState`] embedded in `this`, without forming a
+    /// `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`]. The queue state is guarded by the owning
+    /// scheduler's `queue_lock_` (and, for its disposition, also by the thread's lock), which the
+    /// caller must hold when dereferencing the result.
+    #[inline]
+    pub unsafe fn scheduler_queue_state_raw(
+        this: *const Self,
+    ) -> *mut scheduler::SchedulerQueueState {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // `scheduler_queue_state` field place without forming a reference to the whole `Thread`.
+        let storage = unsafe { &raw const (*this).scheduler_queue_state };
+        // SAFETY: `storage` is the live `Thread`'s `scheduler_queue_state` field (see above);
+        // `get` only yields the pointer to its interior.
+        unsafe { (*storage).get().cast::<scheduler::SchedulerQueueState>() }
     }
 
     /// Asserts that `self`'s canary magic value is valid.
@@ -2977,14 +3017,19 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// The caller must hold this thread's lock for the lifetime of the returned reference, or
-    /// otherwise exclude concurrent mutation of `scheduler_state` (e.g. the WAVL tree hooks of a
-    /// wait queue, which run under that queue's lock on threads blocked in it).
+    /// The caller must either hold this thread's lock for the lifetime of the returned reference,
+    /// or, if this thread is blocked in a wait queue, hold that queue's lock for the lifetime of
+    /// the reference (as the WAVL tree hooks of a wait queue do), use the reference only with the
+    /// `effective_profile_*` accessors, and not let it reach code that uses any other accessor (see
+    /// [`SchedulerState`]'s safety invariant).
     #[inline]
     pub(super) unsafe fn scheduler_state_unchecked(&self) -> &SchedulerState {
         // SAFETY: `scheduler_state` is the storage of the thread's `SchedulerState`, which is
-        // live for as long as `self` is, and `SchedulerState` is a zero-sized facade over it. The
-        // caller excludes concurrent mutation.
+        // live for as long as `self` is. `SchedulerState` is a `#[repr(transparent)]`
+        // `Opaque<scheduler::SchedulerState>` with the same size as that storage (asserted above),
+        // so the reference stays in bounds and covers every field. The caller holds one of the
+        // locks that `SchedulerState`'s safety invariant requires and restricts its use
+        // accordingly.
         unsafe { &*self.scheduler_state.get().cast::<SchedulerState>() }
     }
 
@@ -9663,6 +9708,54 @@ pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
     }
 }
 
+/// Returns the current thread's ktrace test override (`Thread::rust_ktrace_override()`), or null
+/// if there is none.
+///
+/// # Safety
+///
+/// The calling CPU must have a valid current [`Thread`] (`current_get()` is not guaranteed to be
+/// null before one is installed).
+#[cfg(ktest)]
+#[inline(always)]
+pub unsafe fn current_rust_ktrace_override() -> *mut c_void {
+    // Uses `cpp_thread_current_get` and `AtomicPtr::from_ptr` instead of `current_get()` and
+    // `(*ptr).load()` so that builds with debug assertions emit no alignment check at each
+    // tracepoint that inlines this read.
+    //
+    // SAFETY: `cpp_thread_current_get` only requires the per-CPU state it reads (for example,
+    // x86 `%gs.base`) to be set up, which a valid current `Thread` implies. The caller guarantees
+    // that it returns the live current `Thread` (so `current_get`'s alignment assertion is not
+    // needed), and `&raw const` projects the `rust_ktrace_override` field place without forming
+    // a reference to the whole `Thread`.
+    let ktrace_override = unsafe { &raw const (*cpp_thread_current_get()).rust_ktrace_override };
+    // SAFETY: `ktrace_override` is the live current `Thread`'s field (see above), which is a
+    // properly aligned `AtomicPtr<c_void>`, and `AtomicPtr<c_void>` has the layout of
+    // `*mut c_void`. Every access to this field (Rust `AtomicPtr`, C++ `RelaxedAtomic<void*>`) is
+    // a pointer-sized atomic.
+    unsafe { AtomicPtr::from_ptr(ktrace_override.cast_mut().cast::<*mut c_void>()) }
+        .load(Ordering::Relaxed)
+}
+
+/// Sets the current thread's ktrace test override.
+///
+/// # Safety
+///
+/// - The calling CPU must have a valid current [`Thread`].
+/// - `ktrace_ptr` must be null or point to a live `KTrace` instance that stays live until it is
+///   replaced or cleared on the current thread: `KTrace` dereferences the installed pointer
+///   whenever thread-local overrides are active.
+#[cfg(ktest)]
+#[inline]
+pub unsafe fn current_set_rust_ktrace_override(ktrace_ptr: *mut c_void) {
+    // SAFETY: The caller guarantees that `current_get()` is the live current `Thread`, and
+    // `&raw const` projects the `rust_ktrace_override` field place without forming a reference
+    // to the whole `Thread`.
+    let ktrace_override = unsafe { &raw const (*current_get()).rust_ktrace_override };
+    // SAFETY: `ktrace_override` is the live current `Thread`'s field (see above), and the caller
+    // guarantees the lifetime of `ktrace_ptr`.
+    unsafe { (*ktrace_override).store(ktrace_ptr, Ordering::Relaxed) };
+}
+
 /// Returns `true` if the current thread has been signaled.
 #[inline(always)]
 pub fn current_is_signaled() -> bool {
@@ -13801,9 +13894,13 @@ mod preempt_disable_tests {
 
             // Simulate an interrupt handler invocation.
             let mut state = IntHandlerSavedState::default();
-            int_handler_start(&mut state);
+            // SAFETY: The test runs on a valid current thread with interrupts disabled by
+            // `_int_state`, and `int_handler_finish` is called below with the same `state`.
+            unsafe { int_handler_start(&mut state) };
             expect_eq!(preemption_state.preempt_disable_count(), 1);
-            let do_preempt = int_handler_finish(&mut state);
+            // SAFETY: Pairs with the `int_handler_start` above, interrupts are still disabled,
+            // and no `PreemptDisabledToken` exists in this test.
+            let do_preempt = unsafe { int_handler_finish(&mut state) };
 
             expect_false!(do_preempt);
             expect_ne!(preemption_state.preempts_pending(), 0);

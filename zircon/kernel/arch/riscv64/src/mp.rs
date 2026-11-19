@@ -190,9 +190,12 @@ pub fn percpu_dec_num_spinlocks() {
 }
 
 /// Returns the number of spinlocks held on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn num_spinlocks_held() -> u32 {
-    // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
+    // SAFETY: Single-instruction read of num_spinlocks from s11 percpu struct.
     unsafe { read_percpu_u32::<NUM_SPINLOCKS_OFFSET>() }
 }
 

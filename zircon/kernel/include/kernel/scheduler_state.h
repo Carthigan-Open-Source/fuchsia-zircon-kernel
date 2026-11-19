@@ -862,10 +862,10 @@ class SchedulerState {
 //  thread, updating the wrong scheduler's bookkeeping, or rescheduling the
 //  wrong CPU.
 //
-// SchedulerQueueState::Disposition is an enumeration of the valid combinations
-// of a thread's scheduler queue states that may be used in conjunction with the
-// thread state (i.e. Thread::state()) to determine how the thread and the
-// associated scheduler can be updated.
+// The disposition (the Rust QueueDisposition in kernel/scheduler.rs) is an
+// enumeration of the valid combinations of a thread's scheduler queue states that
+// may be used in conjunction with the thread state (i.e. Thread::state()) to
+// determine how the thread and the associated scheduler can be updated.
 //
 // The following state combinations may be observed by operations that start at
 // a thread and hold both the thread's lock and the queue lock:
@@ -964,89 +964,20 @@ class SchedulerQueueState {
   SchedulerQueueState(SchedulerQueueState&&) = delete;
   SchedulerQueueState& operator=(SchedulerQueueState&&) = delete;
 
-  // The disposition is a concise representation of the valid combinations of
-  // states of the members of this class. It is used in conjunction with the
-  // thread state to determine which operations are valid on a thread and its
-  // associated scheduler, if any.
-  enum class Disposition : uint8_t {
-    // Corresponds to active=false, in_queue=false, stolen_by=INVALID_CPU.
-    Unassociated,
-
-    // Corresponds to active=true, in_queue=false, stolen_by=INVALID_CPU.
-    Associated,
-
-    // Corresponds to active=true, in_queue=true, stolen_by=INVALID_CPU.
-    Enqueued,
-
-    // Corresponds to active=false, in_queue=false, stolen_by=<CPU num>.
-    Stolen,
-  };
-
-  // Sets the thread state to active (i.e. associated with a specific CPU's
-  // scheduler and bookkeeping).
-  //
-  // Returns true if the thread was not previously active.
-  bool OnInsert() {
-    const bool was_active = active_;
-    active_ = true;
-    stolen_by_ = INVALID_CPU;
-    return !was_active;
-  }
-
-  // Sets the thread state to inactive (i.e. not associated with a CPU's
-  // scheduler or bookkeeping). If the thread is being stolen from another CPU's
-  // run queue, stolen_by must be the CPU id of the stealing CPU, otherwise it
-  // must be INVALID_CPU.
-  //
-  // Returns true if the task was previously active.
-  bool OnRemove(cpu_num_t stolen_by) {
-    const bool was_active = active_;
-    active_ = false;
-    stolen_by_ = stolen_by;
-    return was_active;
-  }
-
-  // Returns the run queue node.
-  fbl::WAVLTreeNodeState<Thread*>& run_queue_node() { return run_queue_node_; }
-  const fbl::WAVLTreeNodeState<Thread*>& run_queue_node() const { return run_queue_node_; }
-
-  // Returns true if the thread is currently enqueued in a run queue.
-  bool in_queue() const { return run_queue_node_.InContainer(); }
-
-  // Returns the CPU id of the CPU currently stealing the thread.
-  cpu_num_t stolen_by() const { return stolen_by_; }
-
-  // Returns true if the thread is currently associated with a scheduler.
-  bool active() const { return active_; }
-
-  // Returns the disposition of this scheduler queue state. Asserts on invalid
-  // combinations.
-  Disposition disposition() const {
-    if (active_) {
-      DEBUG_ASSERT(stolen_by_ == INVALID_CPU);
-      if (in_queue()) {
-        return Disposition::Enqueued;
-      }
-      return Disposition::Associated;
-    }
-    DEBUG_ASSERT(!in_queue());
-    if (stolen_by_ == INVALID_CPU) {
-      return Disposition::Unassociated;
-    }
-    return Disposition::Stolen;
-  }
-
  private:
+  // Storage for the Rust SchedulerQueueState in kernel/scheduler.rs, which reads and
+  // writes these fields; C++ only reserves and initializes them.
+
   // The WAVLTree node for enqueuing the thread in a run queue.
   fbl::WAVLTreeNodeState<Thread*> run_queue_node_;
 
   // The id of the CPU currently in the process of stealing the thread, or
   // INVALID_CPU if the thread is not being stolen.
-  cpu_num_t stolen_by_{INVALID_CPU};
+  [[maybe_unused]] cpu_num_t stolen_by_{INVALID_CPU};
 
   // Flag indicating whether this thread is associated with a specific CPU's
   // scheduler and bookkeeping.
-  bool active_{false};
+  [[maybe_unused]] bool active_{false};
   static void AssertLayout() {
     static_assert(sizeof(SchedulerQueueState) == 40);
     static_assert(alignof(SchedulerQueueState) == 8);
@@ -1075,12 +1006,5 @@ inline void SchedulerState::EffectiveProfile::MarkBaseProfileChanged() {
 inline void SchedulerState::EffectiveProfile::MarkInheritedProfileChanged() {
   dirty_tracker_.MarkInheritedProfileChanged();
 }
-
-extern "C" {
-cpu_num_t cpp_scheduler_state_curr_cpu(const SchedulerState* state);
-cpu_num_t cpp_scheduler_state_last_cpu(const SchedulerState* state);
-cpu_mask_t cpp_scheduler_state_hard_affinity(const SchedulerState* state);
-zx_instant_mono_t cpp_scheduler_state_finish_time(const SchedulerState* state);
-}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_

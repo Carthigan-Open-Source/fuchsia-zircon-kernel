@@ -205,7 +205,6 @@ pub unsafe extern "C" fn rust_riscv64_print_frame(
 unsafe extern "C" {
     // Defined in exceptions.S and already `extern "C"`; no shim needed.
     fn riscv64_syscall_dispatcher(frame: *mut Iframe) -> SyscallResult;
-    fn cpp_cpu_stats_inc_page_faults();
 }
 
 /// Records the faulting register state for the crashlog.
@@ -432,8 +431,7 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
 
     debug_assert!(super::mp::num_spinlocks_held() == 0);
     super::arch::arch_enable_ints();
-    // SAFETY: takes no arguments; bumps this CPU's page-fault counter.
-    unsafe { cpp_cpu_stats_inc_page_faults() };
+    crate::kernel::stats::inc_page_faults();
     // SAFETY: The current CPU has a running `Thread` (with an attached user `VmAspace` for user
     // addresses), interrupts are enabled, blocking is permitted, and no spinlocks, lockdep-tracked
     // locks, conflicting VM locks, or active `ChainLockTransaction` are held.
@@ -665,7 +663,9 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
 
     if cause < 0 {
         let mut state = IntHandlerSavedState::default();
-        int_handler_start(&mut state);
+        // SAFETY: This is an interrupt trap, handled on the current thread with interrupts
+        // disabled, and `int_handler_finish` is called below with the same `state`.
+        unsafe { int_handler_start(&mut state) };
 
         match cause & i64::MAX {
             RISCV64_INTERRUPT_SSWI => {
@@ -689,7 +689,9 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
             _ => unsafe { fatal_exception(cause, 0, frame) },
         }
 
-        do_preempt = int_handler_finish(&mut state);
+        // SAFETY: Pairs with the `int_handler_start` above; interrupts are still disabled, and no
+        // `PreemptDisabledToken` outlives the handler.
+        do_preempt = unsafe { int_handler_finish(&mut state) };
     } else {
         // SAFETY: reading `stval` has no side effects; it holds the faulting
         // address or instruction for the trap being handled.

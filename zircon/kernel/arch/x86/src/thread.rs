@@ -603,7 +603,10 @@ unsafe fn debug_restore_state(thread: *const Thread) {
 ///   addresses and validated `debug_state` (when `track_debug_state` is true), and `newthread`'s
 ///   `arch.sp` points to a valid [`X86ContextSwitchFrame`] on its kernel stack (with a valid
 ///   `arch.unsafe_sp` when safe-stack is enabled).
+#[inline(never)]
 pub unsafe fn context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
+    // Out of line to keep `Scheduler::reschedule_common` (which reaches it via
+    // `Scheduler::context_switch`) compact.
     // set the tss SP0 value to point at the top of our stack
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and
     // `newthread` is a valid, locked `Thread`.

@@ -7,9 +7,6 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 
 #include <debug.h>
-#include <lib/fit/function.h>
-#include <lib/fxt/interned_string.h>
-#include <lib/fxt/string_ref.h>
 #include <lib/power-management/bandwidth-reservation-cache.h>
 #include <lib/power-management/energy-model.h>
 #include <lib/power-management/power-level-controller.h>
@@ -24,17 +21,11 @@
 #include <zircon/syscalls/scheduler.h>
 #include <zircon/types.h>
 
-#include <fbl/intrusive_pointer_traits.h>
-#include <fbl/intrusive_wavl_tree.h>
-#include <fbl/wavl_tree_augmented_invariant_observer.h>
 #include <ffl/fixed.h>
-#include <kernel/dpc.h>
 #include <kernel/ffi.h>
-#include <kernel/mp.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
 #include <kernel/thread.h>
-#include <kernel/wait.h>
 #include <ktl/algorithm.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
@@ -42,16 +33,12 @@
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 
-// Forward declarations.
-struct cpu_stats;
-
 struct RunQueueIterator {
   Thread* current;
 };
 static_assert(sizeof(RunQueueIterator) == 8 && alignof(RunQueueIterator) == 8);
 
 extern "C" {
-void* cpp_thread_get_queue_node(Thread* t);
 void rust_kernel_run_queue_insert(void* rq, Thread* thread);
 Thread* rust_kernel_run_queue_erase(void* rq, Thread* thread);
 Thread* rust_kernel_run_queue_find_earliest_eligible_thread(const void* rq, SchedTime eligible_time,
@@ -90,57 +77,14 @@ class Scheduler;
 
 extern "C" {
 
-Scheduler* cpp_scheduler_get(cpu_num_t cpu);
-void cpp_scheduler_save_state_list_push_front(Scheduler* sched, Thread* thread);
-
-cpu_stats* cpp_get_cpu_stats(cpu_num_t cpu_num);
-
 void cpp_scheduler_lock_queue(Scheduler* sched);
 void cpp_scheduler_unlock_queue(Scheduler* sched);
 uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
 void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-int32_t cpp_thread_get_disposition(const Thread* thread);
-SchedulerState* cpp_thread_get_scheduler_state(Thread* t);
 
-bool cpp_scheduler_power_level_control_is_enabled(const Scheduler* sched);
-bool cpp_scheduler_power_state_scheduler_control_enabled(const Scheduler* sched);
-bool cpp_scheduler_power_state_is_serving(const Scheduler* sched);
-bool cpp_scheduler_power_state_is_valid_active_power_level(const Scheduler* sched,
-                                                           uint8_t power_level);
-cpu_mask_t cpp_scheduler_power_state_domain_cpus(const Scheduler* sched);
-SchedProcessingRate cpp_scheduler_power_state_target_processing_rate(const Scheduler* sched);
-SchedProcessingRate cpp_scheduler_power_state_preceding_target_processing_rate(
-    const Scheduler* sched);
-bool cpp_scheduler_power_state_has_preceding_target_power_level(const Scheduler* sched);
-bool cpp_scheduler_power_state_find_active_power_level_for_rate(const Scheduler* sched,
-                                                                SchedProcessingRate rate,
-                                                                uint8_t* out_level);
-bool cpp_scheduler_power_state_request_transition(
-    Scheduler* sched, cpu_num_t cpu, uint8_t power_level,
-    power_management::PowerLevelUpdateRequest* out_req);
 cpu_mask_t cpp_scheduler_power_state_post_update_request(
     Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
-zx_status_t cpp_scheduler_power_state_update_active_power_level(
-    Scheduler* sched, uint8_t power_level, SchedProcessingRate* out_active_rate);
-SchedulerQueueState* cpp_thread_get_queue_state(Thread* thread);
-SchedUtilization cpp_scheduler_power_level_control_update_normalized_utilization(
-    Scheduler* sched, SchedUtilization delta);
-uint32_t cpp_scheduler_power_level_control_domain_id(const Scheduler* sched);
-SchedUtilization cpp_scheduler_power_level_control_total_normalized_utilization(
-    const Scheduler* sched);
-size_t cpp_scheduler_get_power_domain_set_count(const Scheduler* sched);
-uint64_t cpp_scheduler_lookup_power_cost(const Scheduler* sched, cpu_num_t cpu,
-                                         SchedProcessingRate rate);
-SchedUtilization cpp_scheduler_lookup_total_normalized_utilization(const Scheduler* sched,
-                                                                   cpu_num_t cpu);
-VmAspace* cpp_thread_get_aspace(Thread* thread);
 void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace);
-
-WaitQueueBase* cpp_thread_get_blocking_wait_queue(const Thread* thread);
-void cpp_wait_queue_update_blocked_thread_effective_profile(WaitQueueBase* wq, Thread* thread);
-const ChainLock* cpp_wait_queue_get_lock(const WaitQueueBase* wq);
-SchedUtilization cpp_scheduler_get_normalized_utilization(const Scheduler* sched);
-void cpp_thread_set_ready(Thread* thread);
 
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);
@@ -157,15 +101,6 @@ void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
 void rust_kernel_scheduler_state_recompute_effective_profile(SchedulerState* state);
 int32_t rust_kernel_effective_profile_get_weight_or_packed_deadline_params(
     SchedulerState::EffectiveProfile* ep);
-
-bool cpp_scheduler_save_state_list_is_empty(Scheduler* sched);
-void cpp_scheduler_save_state_list_move(Scheduler* sched,
-                                        ffi::Uninitialized<Thread::SaveStateList>* holder);
-bool cpp_scheduler_take_save_state_list(Scheduler* sched,
-                                        ffi::Uninitialized<Thread::SaveStateList>* holder);
-Thread* cpp_save_state_list_pop(Thread::SaveStateList* holder);
-void cpp_save_state_list_destroy(Thread::SaveStateList* holder);
-const power_management::PowerState* cpp_scheduler_get_power_state(const Scheduler* scheduler);
 }
 // Implements fair and deadline scheduling algorithms and manages the associated
 // per-CPU state.
@@ -224,9 +159,6 @@ class Scheduler {
     return rust_state_.reciprocal_fair_period;
   }
   SchedWeight weight_total() const TA_REQ(queue_lock_) { return rust_state_.weight_total; }
-  SchedUtilization normalized_utilization() const TA_REQ(queue_lock_) {
-    return power_state_.normalized_utilization();
-  }
 
   // Returns the lock-free value of the estimated deadline utilization for the
   // CPU this scheduler is associated with.
@@ -365,11 +297,13 @@ class Scheduler {
   // Sets the power domain set for this scheduler instance, returning the previous set.
   PowerDomainSet ExchangePowerDomainSet(PowerDomainSet domain_set) TA_EXCL(queue_lock_) {
     Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    PowerDomainSet previous = power_state_.UpdatePowerDomainSet(ktl::move(domain_set), this_cpu());
-    const SchedProcessingRate active_rate = power_state_.active_processing_rate();
-    const bool has_domain = static_cast<bool>(power_state_.domain());
+    PowerDomainSet previous =
+        rust_tail_.power_state.UpdatePowerDomainSet(ktl::move(domain_set), this_cpu());
+    const SchedProcessingRate active_rate = rust_tail_.power_state.active_processing_rate();
+    const bool has_domain = static_cast<bool>(rust_tail_.power_state.domain());
     const SchedProcessingRate max_rate =
-        has_domain ? power_state_.domain()->model().max_processing_rate() : SchedProcessingRate{0};
+        has_domain ? rust_tail_.power_state.domain()->model().max_processing_rate()
+                   : SchedProcessingRate{0};
     rust_scheduler_on_power_domain_set_updated(this, active_rate, max_rate, has_domain);
     return previous;
   }
@@ -392,7 +326,7 @@ class Scheduler {
   // Returns the current active power level, if any.
   ktl::optional<uint8_t> GetActivePowerLevel() const TA_EXCL(queue_lock_) {
     Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return power_state_.active_power_level();
+    return rust_tail_.power_state.active_power_level();
   }
 
   // Sends a power level request through this scheduler's power level controller for testing. This
@@ -405,9 +339,9 @@ class Scheduler {
   }
 
   // Returns the current power domain for this scheduler instance.
-  fbl::RefPtr<PowerDomain> GetPowerDomainForTesting() TA_EXCL(queue_lock_) {
+  fbl::RefPtr<PowerDomain> GetPowerDomainForTesting() const TA_EXCL(queue_lock_) {
     Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return power_state_.domain();
+    return rust_tail_.power_state.domain();
   }
 
   // Returns the steady-state idle power in nanowatts latched by the last reschedule on this CPU.
@@ -422,7 +356,6 @@ class Scheduler {
 
  private:
   friend struct Thread;
-  friend void* ::cpp_thread_get_queue_node(Thread* t);
 
   // EffectiveProfile and BaseProfile are both inner classes of SchedulerState which
   // are also frequently used by the methods in Scheduler.  Make a couple of handy
@@ -430,8 +363,6 @@ class Scheduler {
   // SchedulerState::(Effective|Base)Profile in all of the Scheduler methods.
   using EffectiveProfile = SchedulerState::EffectiveProfile;
   using BaseProfile = SchedulerState::BaseProfile;
-
-  using Disposition = SchedulerQueueState::Disposition;
 
   static void AssertLayout() TA_NO_THREAD_SAFETY_ANALYSIS {
     static_assert(kMinimumFairCapacity.raw_value() == 1'000'000);
@@ -443,12 +374,14 @@ class Scheduler {
     static_assert(sizeof(Affine) == 24);
     static_assert(alignof(Affine) == 8);
     static_assert(ktl::is_standard_layout_v<RustSchedulerState>);
+    static_assert(ktl::is_standard_layout_v<RustSchedulerTail>);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
     static_assert(offsetof(Scheduler, rust_state_) == 0);
     // Rust's Scheduler::QUEUE_LOCK_OFFSET (scheduler.rs) and percpu::AssertLayout
     // rely on queue_lock_ being the first field after rust_state_.
     static_assert(offsetof(Scheduler, queue_lock_) == sizeof(RustSchedulerState));
+    static_assert(offsetof(Scheduler, rust_tail_) == sizeof(Scheduler) - sizeof(RustSchedulerTail));
 #pragma clang diagnostic pop
     static_assert(sizeof(PowerLevelControlState) == 112);
     static_assert(alignof(PowerLevelControlState) == 8);
@@ -503,6 +436,12 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerState, power_level_control) == 520);
     static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 632);
     static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 736);
+
+    static_assert(sizeof(Thread::SaveStateList) == 8);
+    static_assert(sizeof(RustSchedulerTail) == 64);
+    static_assert(alignof(RustSchedulerTail) == 8);
+    static_assert(offsetof(RustSchedulerTail, save_state_list) == 0);
+    static_assert(offsetof(RustSchedulerTail, power_state) == 8);
   }
 
  public:
@@ -510,15 +449,6 @@ class Scheduler {
     SchedTime mono_time;
     zx_instant_boot_ticks_t boot_ticks;
   };
-
-  static WaitQueueBase* GetBlockingWaitQueue(const Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return thread->wait_queue_state().blocking_wait_queue_;
-  }
-
-  static void UpdateBlockedThreadEffectiveProfile(WaitQueueBase* wq,
-                                                  Thread* thread) TA_NO_THREAD_SAFETY_ANALYSIS {
-    wq->UpdateBlockedThreadEffectiveProfile(*thread);
-  }
 
   // Returns the current monotonic time / boot ticks using coherent samples of
   // the respective timelines.
@@ -538,54 +468,13 @@ class Scheduler {
   static Scheduler* Get(cpu_num_t cpu);
 
  private:
-  friend Scheduler* cpp_scheduler_get(cpu_num_t cpu);
-
   friend void cpp_scheduler_lock_queue(Scheduler* sched);
   friend void cpp_scheduler_unlock_queue(Scheduler* sched);
   friend uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
   friend void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-  friend SchedUtilization cpp_scheduler_power_level_control_update_normalized_utilization(
-      Scheduler* sched, SchedUtilization delta);
-  friend uint32_t cpp_scheduler_power_level_control_domain_id(const Scheduler* sched);
-  friend SchedUtilization cpp_scheduler_power_level_control_total_normalized_utilization(
-      const Scheduler* sched);
-  friend bool cpp_scheduler_power_level_control_is_enabled(const Scheduler* sched);
-  friend bool cpp_scheduler_power_state_scheduler_control_enabled(const Scheduler* sched);
-  friend bool cpp_scheduler_power_state_is_serving(const Scheduler* sched);
-  friend bool cpp_scheduler_power_state_is_valid_active_power_level(const Scheduler* sched,
-                                                                    uint8_t power_level);
-  friend cpu_mask_t cpp_scheduler_power_state_domain_cpus(const Scheduler* sched);
-  friend SchedProcessingRate cpp_scheduler_power_state_target_processing_rate(
-      const Scheduler* sched);
-  friend SchedProcessingRate cpp_scheduler_power_state_preceding_target_processing_rate(
-      const Scheduler* sched);
-  friend bool cpp_scheduler_power_state_has_preceding_target_power_level(const Scheduler* sched);
-  friend bool cpp_scheduler_power_state_find_active_power_level_for_rate(const Scheduler* sched,
-                                                                         SchedProcessingRate rate,
-                                                                         uint8_t* out_level);
-  friend bool cpp_scheduler_power_state_request_transition(
-      Scheduler* sched, cpu_num_t cpu, uint8_t power_level,
-      power_management::PowerLevelUpdateRequest* out_req);
   friend cpu_mask_t cpp_scheduler_power_state_post_update_request(
       Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
-  friend zx_status_t cpp_scheduler_power_state_update_active_power_level(
-      Scheduler* sched, uint8_t power_level, SchedProcessingRate* out_active_rate);
-  friend size_t cpp_scheduler_get_power_domain_set_count(const Scheduler* sched);
-  friend uint64_t cpp_scheduler_lookup_power_cost(const Scheduler* sched, cpu_num_t cpu,
-                                                  SchedProcessingRate rate);
-  friend SchedUtilization cpp_scheduler_lookup_total_normalized_utilization(const Scheduler* sched,
-                                                                            cpu_num_t cpu);
-  friend void cpp_scheduler_save_state_list_push_front(Scheduler* sched, Thread* thread);
-  friend void cpp_scheduler_save_state_list_move(Scheduler* sched,
-                                                 ffi::Uninitialized<Thread::SaveStateList>* holder);
-  friend bool cpp_scheduler_save_state_list_is_empty(Scheduler* sched);
-  friend bool cpp_scheduler_take_save_state_list(Scheduler* sched,
-                                                 ffi::Uninitialized<Thread::SaveStateList>* holder);
-  friend const power_management::PowerState* cpp_scheduler_get_power_state(
-      const Scheduler* scheduler);
 
-  // Traits type to adapt the WAVLTree to Thread with node state in the
-  // scheduler_state member.
  public:
   class RunQueue {
    public:
@@ -670,6 +559,24 @@ class Scheduler {
     ktl::array<RelaxedAtomic<zx_koid_t>, kMaxBandwidthReservations> exported_reservation_tids{};
   };
 
+  struct RustSchedulerTail {
+    // The list of threads that need to run the Save stage of their migrate functions.
+    //
+    // There are several invariants that must be maintained when interacting with this
+    // list:
+    // 1. Other CPUs can put threads into this save_state_list, but only this Scheduler (and thus
+    //    this CPU) can remove threads from it. Removal is currently handled in
+    //    Scheduler::process_save_state_list.
+    // 2. Interrupts must be disabled while removing threads from this list, effectively ensuring
+    //    that only one call to Scheduler::process_save_state_list can be made at a time on a given
+    //    CPU.
+    // 3. Threads cannot be destroyed until they are removed from this list. This is guaranteed
+    //    today by the fact that dead threads clean themselves up when they are scheduled, which is
+    //    not possible if the thread is in this list.
+    Thread::SaveStateList save_state_list;
+    power_management::PowerState power_state{};
+  };
+
  private:
   TA_GUARDED(queue_lock_) RustSchedulerState rust_state_;
 
@@ -699,22 +606,11 @@ class Scheduler {
   mutable DECLARE_SPINLOCK_WITH_TYPE(Scheduler, MonitoredSpinLock) queue_lock_
       TA_ACQ_AFTER(Thread::get_list_lock());
 
-  // The list of threads that need to run the Save stage of their migrate functions.
-  //
-  // There are several invariants that must be maintained when interacting with this
-  // list:
-  // 1. Other CPUs can put threads into this save_state_list_, but only this Scheduler (and thus
-  //    this CPU) can remove threads from it. Removal is currently handled in ProcessSaveStateList.
-  // 2. Interrupts must be disabled while removing threads from this list, effectively ensuring
-  //    that only one call to ProcessSaveStateList can be made at a time on a given CPU.
-  // 3. Threads cannot be destroyed until they are removed from this list. This is guaranteed
-  //    today by the fact that dead threads clean themselves up when they are scheduled, which is
-  //    not possible if the thread is in this list.
-  TA_GUARDED(queue_lock_)
-  Thread::SaveStateList save_state_list_;
-
-  TA_GUARDED(queue_lock_)
-  power_management::PowerState power_state_;
+  // RustSchedulerTail stays after queue_lock_ rather than in RustSchedulerState: folding it into
+  // RustSchedulerState would move queue_lock_ 64 bytes later in percpu, toward
+  // percpu::active_cl_transaction and chain_lock_conflict_id, which this CPU writes on every
+  // chain-lock transaction while other CPUs take queue_lock_ (see percpu::AssertLayout).
+  TA_GUARDED(queue_lock_) RustSchedulerTail rust_tail_;
 };
 
 extern "C" {

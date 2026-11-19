@@ -39,11 +39,4 @@ FFI_ALWAYS_INLINE const void* cpp_scheduler_get_queue_lock(const Scheduler* sche
   return &scheduler->queue_lock_cap();
 }
 
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const power_management::PowerState* cpp_scheduler_get_power_state(
-    const Scheduler* scheduler) TA_NO_THREAD_SAFETY_ANALYSIS {
-  DEBUG_ASSERT(scheduler != nullptr);
-  return &scheduler->power_state_;
-}
-
 }  // extern "C"

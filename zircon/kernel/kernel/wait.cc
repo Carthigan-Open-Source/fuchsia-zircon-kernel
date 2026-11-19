@@ -141,7 +141,3 @@ void WaitQueue::MoveThread(WaitQueue* source, WaitQueue* dest, Thread* t) {
  * queue.
  */
 WaitQueueBase::~WaitQueueBase() { rust_wait_queue_base_destroy(this); }
-
-void WaitQueueBase::UpdateBlockedThreadEffectiveProfile(Thread& t) {
-  rust_wait_queue_base_update_blocked_thread_effective_profile(this, &t);
-}

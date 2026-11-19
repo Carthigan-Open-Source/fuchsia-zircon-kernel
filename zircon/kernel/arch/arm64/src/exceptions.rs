@@ -974,7 +974,9 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
     }
 
     let mut state = IntHandlerSavedState::default();
-    int_handler_start(&mut state);
+    // SAFETY: This is the IRQ handler, running on the current thread with interrupts disabled,
+    // and `int_handler_finish` is called below with the same `state`.
+    unsafe { int_handler_start(&mut state) };
 
     EXCEPTIONS_IRQ.add(1);
     // SAFETY: The caller guarantees `iframe`, which the interrupt controller only passes to the
@@ -983,7 +985,9 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
     // IRQs.
     unsafe { platform_irq(iframe) };
 
-    let do_preempt = int_handler_finish(&mut state);
+    // SAFETY: Pairs with the `int_handler_start` above; interrupts are still disabled, and no
+    // `PreemptDisabledToken` outlives the handler.
+    let do_preempt = unsafe { int_handler_finish(&mut state) };
 
     // preempt the thread if the interrupt has signaled it
     if do_preempt {

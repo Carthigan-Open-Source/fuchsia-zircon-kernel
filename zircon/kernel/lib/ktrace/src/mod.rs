@@ -95,12 +95,6 @@ static ACTIVE_KTRACE: AtomicPtr<KTrace> = AtomicPtr::new(ptr::null_mut());
 #[cfg(ktest)]
 static ACTIVE_THREAD_LOCAL_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "C" {
-    #[cfg(ktest)]
-    fn cpp_ktrace_get_thread_local_override() -> *mut ffi::c_void;
-    #[cfg(ktest)]
-    fn cpp_ktrace_set_thread_local_override(ktrace_ptr: *mut ffi::c_void);
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
     Thread = 0,
@@ -811,9 +805,15 @@ impl KTrace {
             return None;
         }
         core::hint::cold_path();
-        // SAFETY: `cpp_ktrace_get_thread_local_override` has no preconditions; it returns null if
-        // there is no current thread or no override.
-        NonNull::new(unsafe { cpp_ktrace_get_thread_local_override() }.cast::<Self>())
+        // SAFETY: `ACTIVE_THREAD_LOCAL_OVERRIDES` is only non-zero while a kernel unit test has an
+        // override installed. Overrides are set and cleared from thread context within a single
+        // sequential ktrace test, during which no CPU is brought online, so every CPU that
+        // reaches this point has a valid current `Thread`.
+        let ptr = unsafe { crate::kernel::thread::current_rust_ktrace_override() }.cast::<Self>();
+        // Pairs with the `compiler_fence(Release)` in `rust_ktrace_set_thread_local_override`:
+        // keeps reads of `*ptr` after the load of the pointer.
+        core::sync::atomic::compiler_fence(Ordering::Acquire);
+        NonNull::new(ptr)
     }
 
     #[cfg(ktest)]
@@ -1312,39 +1312,59 @@ pub unsafe extern "C" fn rust_ktrace_set_active(ktrace_ptr: *mut ffi::c_void) {
 ///
 /// # Safety
 ///
-/// The caller must ensure this is called in kernel thread context (`Thread::Current::Get()` is
-/// non-null). If `ktrace_ptr` is non-null, it must point to a valid `KTrace` instance returned by
-/// `rust_ktrace_init` that remains live until cleared on the same thread by passing a null
-/// `ktrace_ptr`.
+/// The caller must ensure that:
+/// - This is called in kernel thread context (`Thread::Current::Get()` is non-null).
+/// - If `ktrace_ptr` is non-null, it points to a valid `KTrace` instance returned by
+///   `rust_ktrace_init` that remains live until cleared on the same thread by passing a null
+///   `ktrace_ptr`.
+/// - While any override is installed (`ACTIVE_THREAD_LOCAL_OVERRIDES > 0`), no CPU without a
+///   valid current `Thread` (for example, one being brought online) reaches a tracepoint:
+///   `KTrace::thread_local_override` then reads the current thread's override without a null
+///   check.
 #[cfg(ktest)]
 // SAFETY: `rust_ktrace_set_thread_local_override` is a unique symbol matched only by the C++ test
 // declaration in `zircon/kernel/lib/ktrace/tests/ktrace-tests.cc` with an identical signature.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_ktrace_set_thread_local_override(ktrace_ptr: *mut ffi::c_void) {
-    // SAFETY: `cpp_ktrace_get_thread_local_override` has no preconditions.
-    let prev = unsafe { cpp_ktrace_get_thread_local_override() };
+    use crate::kernel::thread::{current_rust_ktrace_override, current_set_rust_ktrace_override};
+    // SAFETY: The caller guarantees thread context, so the calling CPU has a valid current
+    // `Thread`.
+    let prev = unsafe { current_rust_ktrace_override() };
     match (prev.is_null(), ktrace_ptr.is_null()) {
         (true, false) => {
-            // SAFETY: By this function's `# Safety` contract, the caller is in thread context and
-            // `ktrace_ptr` points to a valid `KTrace` instance that stays live until cleared.
-            unsafe { cpp_ktrace_set_thread_local_override(ktrace_ptr) };
+            // Keep the caller's initialization of `*ktrace_ptr` from being moved past the store
+            // that publishes it to same-CPU interrupts. Interrupts on this CPU observe its stores
+            // in program order, so only the compiler needs to be constrained.
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            // No fence is needed between the store and the increment: if the increment becomes
+            // visible to a same-CPU interrupt before the pointer, the interrupt reads a null
+            // override and uses the global instance.
+            //
+            // SAFETY: As above, and the caller guarantees that `ktrace_ptr` stays live until it is
+            // cleared on this thread.
+            unsafe { current_set_rust_ktrace_override(ktrace_ptr) };
             ACTIVE_THREAD_LOCAL_OVERRIDES.fetch_add(1, Ordering::Relaxed);
         }
         (false, true) => {
             // Clear the thread-local pointer before decrementing the active counter so an
             // interrupt on this thread cannot observe a stale pointer while the counter transitions
-            // to zero.
+            // to zero. Interrupts on this CPU observe its stores in program order, so only the
+            // compiler needs to be kept from reordering them.
             //
-            // SAFETY: Clearing the current thread's override pointer to null is always valid in
-            // thread context.
-            unsafe { cpp_ktrace_set_thread_local_override(ptr::null_mut()) };
+            // SAFETY: As above; clearing installs no pointer.
+            unsafe { current_set_rust_ktrace_override(ptr::null_mut()) };
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
             ACTIVE_THREAD_LOCAL_OVERRIDES.fetch_sub(1, Ordering::Relaxed);
         }
         _ => {
-            // SAFETY: By this function's `# Safety` contract, the caller is in thread context and
-            // `ktrace_ptr` is either null or a valid `KTrace` instance that stays live until
-            // cleared.
-            unsafe { cpp_ktrace_set_thread_local_override(ktrace_ptr) };
+            // As in the install case, keep the initialization of a new `*ktrace_ptr` before the
+            // store that publishes it, and keep the caller's teardown of a replaced `*prev` after
+            // the store that unpublishes it.
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            // SAFETY: As above, and the caller guarantees that `ktrace_ptr` is null or stays live
+            // until it is cleared on this thread.
+            unsafe { current_set_rust_ktrace_override(ktrace_ptr) };
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
         }
     }
 }

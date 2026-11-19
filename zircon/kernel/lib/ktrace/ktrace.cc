@@ -21,7 +21,6 @@
 #include <arch/user_copy.h>
 #include <fbl/alloc_checker.h>
 #include <hypervisor/ktrace.h>
-#include <kernel/ffi.h>
 #include <kernel/koid.h>
 #include <kernel/mp.h>
 #include <kernel/thread.h>
@@ -42,24 +41,6 @@ void rust_ktrace_clear_cpu_buffers(void* ktrace_ptr);
 void rust_ktrace_free(void* ktrace_ptr);
 void rust_ktrace_set_active(void* ktrace_ptr);
 void rust_ktrace_report_live_processes();
-
-#ifdef UNITTESTS_ENABLED
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void* cpp_ktrace_get_thread_local_override() {
-  Thread* current = Thread::Current::Get();
-  if (likely(current != nullptr)) {
-    return current->rust_ktrace_override();
-  }
-  return nullptr;
-}
-
-void cpp_ktrace_set_thread_local_override(void* ktrace_ptr) {
-  Thread* current = Thread::Current::Get();
-  if (current) {
-    current->set_rust_ktrace_override(ktrace_ptr);
-  }
-}
-#endif
 }
 
 namespace {
