@@ -36,6 +36,11 @@ pub const PAGE_ENTRY_BIT: u64 = 0x2;
 /// Bit `10`: Access Flag (`AF`). Must be set to `1` when hardware access flag updates are disabled.
 pub const PAGE_ENTRY_ACCESS_FLAG_BIT: u64 = 1 << 10;
 
+/// Bit `11`: not global (`nG`). A TLB entry made from a global (`nG == 0`) leaf descriptor is not
+/// tagged with an ASID: any context with the same VMID may use it, and an invalidation by ASID
+/// is not required to remove it. Every leaf this driver writes belongs to one device address
+/// space, so it must be set.
+pub const PAGE_ENTRY_NOT_GLOBAL_BIT: u64 = 1 << 11;
 /// Returns `true` if `addr` is a 4 KiB-aligned 48-bit physical/IOVA address.
 #[inline]
 pub const fn is_valid_addr(addr: u64) -> bool {
@@ -164,6 +169,7 @@ pub fn make_page_entry(addr: u64, perms: u32) -> u64 {
         | VALID_ENTRY_BIT
         | PAGE_ENTRY_BIT
         | PAGE_ENTRY_ACCESS_FLAG_BIT
+        | PAGE_ENTRY_NOT_GLOBAL_BIT
         | get_page_entry_perms(perms)
 }
 

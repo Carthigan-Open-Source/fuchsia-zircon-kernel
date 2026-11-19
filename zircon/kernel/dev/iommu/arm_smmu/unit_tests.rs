@@ -415,6 +415,8 @@ pub fn test_vmsav8_64_descriptors() -> bool {
         // Access Flag (bit 10) must always be 1, and Dirty Bit Modifier (bit 51) must be 0.
         check!((entry & PAGE_ENTRY_ACCESS_FLAG_BIT) != 0);
         check_eq!(entry & DBM_BIT, 0);
+        // Not global (bit 11) must always be 1: the mapping belongs to one address space.
+        check_eq!(entry & (1 << 11), 1 << 11);
         check_eq!(entry & PERM_BITS_MASK, get_page_entry_perms(perms));
         check_eq!(get_page_entry_perms(perms), PERM_LUT[perms as usize]);
 
