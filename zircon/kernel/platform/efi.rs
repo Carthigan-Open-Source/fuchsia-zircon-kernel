@@ -5,8 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 use super::efi_ffi::{cpp_phys_handoff_efi_memory_attributes, cpp_phys_handoff_memory};
-use crate::kernel::thread;
+use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::types::PAddr;
+use crate::kernel::{scheduler, thread};
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE,
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
@@ -340,7 +341,7 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
 /// guard is dropped, the previous address space will be restored.
 ///
 /// Returns a guard for which [`EfiServicesActivation::valid`] is `false` if no EFI services are
-/// available.
+/// available or the calling CPU's scheduler is not active.
 ///
 /// WARNING: Callers accessing EFI runtime services while this guard is active must be tagged with
 /// `#[sanitize(address = "off")]` (the Rust equivalent of `NO_ASAN`) to avoid crashes when running
@@ -363,15 +364,21 @@ pub unsafe fn try_activate_efi_services() -> EfiServicesActivation {
         return EfiServicesActivation::default();
     }
     debug_assert!(EFI_SYSTEM_TABLE_SET.load(Ordering::Relaxed));
+    let has_current_thread = {
+        let _irqd = InterruptDisableGuard::new();
+        scheduler::peek_is_active(curr_cpu_num())
+    };
+    if !has_current_thread {
+        return EfiServicesActivation::default();
+    }
 
     // Switch into the address space where EFI services have been mapped.
-    // SAFETY: The reference is immediately converted to a pointer and stored; the caller keeps
-    // that aspace valid until the guard restores it.
-    let old_aspace = unsafe { thread::current_active_aspace() }.map(NonNull::from);
-    // SAFETY: `efi_aspace` is published once into `EFI_ASPACE` at the end of `init_efi_services`
-    // (and loaded with `Acquire` above), is never destroyed, and the caller restores the previous
-    // aspace through the guard.
-    unsafe { vmm::set_active_aspace(Some(&*efi_aspace)) };
+    // SAFETY: The calling CPU has a valid, initialized current thread, as its scheduler is active.
+    let old_aspace = unsafe { thread::current_active_aspace_ptr() };
+    // SAFETY: The calling CPU has a valid, initialized current thread. `efi_aspace` is published
+    // once into `EFI_ASPACE` at the end of `init_efi_services` (and loaded with `Acquire` above),
+    // is never destroyed, and the caller restores the previous aspace through the guard.
+    unsafe { vmm::set_active_aspace(NonNull::new(efi_aspace)) };
 
     // Return the services.
     let sys = ptr::with_exposed_provenance::<EfiSystemTable>(
@@ -381,8 +388,9 @@ pub unsafe fn try_activate_efi_services() -> EfiServicesActivation {
     // aspace that is now active, and this function is `#[sanitize(address = "off")]`.
     let runtime_services = unsafe { (*sys).RuntimeServices };
     let Some(services) = NonNull::new(runtime_services) else {
-        // SAFETY: `old_aspace` was the thread's active aspace above, and the caller keeps it valid.
-        unsafe { vmm::set_active_aspace(old_aspace.map(|p| p.as_ref())) };
+        // SAFETY: The calling CPU has a valid, initialized current thread, `old_aspace` was its
+        // active aspace above, and the caller keeps it valid.
+        unsafe { vmm::set_active_aspace(old_aspace) };
         return EfiServicesActivation::default();
     };
     EfiServicesActivation { previous_aspace: Some(old_aspace), services: Some(services) }
@@ -419,9 +427,10 @@ impl EfiServicesActivation {
         };
 
         // Restore the previous address space.
-        // SAFETY: `previous_aspace` was the thread's active aspace when this guard was created,
-        // and the caller of `try_activate_efi_services` keeps it valid until the guard is reset.
-        unsafe { vmm::set_active_aspace(previous_aspace.map(|p| p.as_ref())) };
+        // SAFETY: The calling CPU's current thread is the valid, initialized thread that created
+        // this guard (which is not `Send`), `previous_aspace` was its active aspace then, and the
+        // caller of `try_activate_efi_services` keeps it valid until the guard is reset.
+        unsafe { vmm::set_active_aspace(previous_aspace) };
     }
 
     /// Get pointer to EFI services.

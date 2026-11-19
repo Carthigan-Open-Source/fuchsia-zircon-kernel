@@ -7,20 +7,16 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 
-#include <lib/btree.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
 #include <zircon/types.h>
 
-#include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/intrusive_wavl_tree.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <kernel/ffi.h>
 #include <ktl/utility.h>
-#include <vm/vm_address_region_observer.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_constants.h>
 #include <vm/vm_cow_pages.h>
@@ -77,18 +73,12 @@ class VmAddressRegionOrMapping;
 class VmAddressRegion;
 class VmMapping;
 
-extern "C" {
-void* cpp_vm_address_region_or_mapping_state(VmAddressRegionOrMapping* region_or_mapping);
-void* cpp_vm_address_region_state(VmAddressRegion* vmar);
-void* cpp_vm_mapping_state(VmMapping* mapping);
-}
-
 class MultiPageRequest;
 
 // A VmAddressRegion represents a contiguous region of the virtual address
 // space.  It is partitioned by non-overlapping children of the following types:
 // 1) child VmAddressRegion
-// 2) child VmMapping (leafs that map VmObjects into the address space)
+// 2) child VmMapping (leaves that map VmObjects into the address space)
 // 3) gaps (logical, not actually objects).
 //
 // VmAddressRegionOrMapping represents a tagged union of the two types.
@@ -99,7 +89,7 @@ class MultiPageRequest;
 // DEAD, then the VmAddressRegion is invalid and has no meaning.
 //
 // All VmAddressRegion and VmMapping state is protected by the aspace lock.
-class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping> {
+class alignas(8) VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping> {
  public:
   void AddRef() const;
   bool Release() const;
@@ -124,38 +114,19 @@ class VmAddressRegionOrMapping : public fbl::Recyclable<VmAddressRegionOrMapping
 
   // Expose our backing lock for annotation purposes.
   Lock<CriticalMutex>* lock() const TA_RET_CAP(aspace()->lock()) { return aspace()->lock(); }
-  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(aspace()->lock()) {
-    return aspace()->lock_ref();
-  }
-  Lock<CriticalMutex>* region_lock() const TA_RET_CAP(aspace()->region_lock()) {
-    return aspace()->region_lock();
-  }
-  Lock<CriticalMutex>& region_lock_ref() const TA_RET_CAP(aspace()->region_lock()) {
-    return aspace()->region_lock_ref();
-  }
-
- private:
-  friend class fbl::Recyclable<VmAddressRegionOrMapping>;
-  friend void* ::cpp_vm_address_region_or_mapping_state(VmAddressRegionOrMapping*);
-  void fbl_recycle();
 
  protected:
-  // destructor, should only be invoked from fbl_recycle
-  ~VmAddressRegionOrMapping();
-  friend fbl::RefPtr<VmAddressRegionOrMapping>;
+  VmAddressRegionOrMapping() = delete;
+  ~VmAddressRegionOrMapping() = delete;
 
-  VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags, VmAspace* aspace,
-                           VmAddressRegion* parent, bool is_mapping);
+ private:
+  DISALLOW_COPY_ASSIGN_AND_MOVE(VmAddressRegionOrMapping);
 
-  OpaqueStorage<kVmAddressRegionOrMappingStateSize, kVmAddressRegionOrMappingStateAlign>
-      opaque_storage_;
+  friend class fbl::Recyclable<VmAddressRegionOrMapping>;
+  void fbl_recycle();
 };
 
 extern "C" {
-void rust_vm_address_region_or_mapping_state_init(void* storage, vaddr_t base, size_t size,
-                                                  uint32_t flags, VmAspace* aspace,
-                                                  VmAddressRegion* parent, bool is_mapping);
-void rust_vm_address_region_or_mapping_destruct(VmAddressRegionOrMapping* region_or_mapping);
 void rust_vm_address_region_or_mapping_recycle(VmAddressRegionOrMapping* region_or_mapping);
 zx_status_t rust_vm_address_region_or_mapping_destroy(VmAddressRegionOrMapping* region_or_mapping);
 vaddr_t rust_vm_address_region_or_mapping_base(const VmAddressRegionOrMapping* region_or_mapping);
@@ -173,15 +144,6 @@ fbl::RefCounted<VmAddressRegionOrMapping>* rust_vm_address_region_or_mapping_ref
     const VmAddressRegionOrMapping* region_or_mapping);
 }
 
-inline VmAddressRegionOrMapping::VmAddressRegionOrMapping(vaddr_t base, size_t size, uint32_t flags,
-                                                          VmAspace* aspace, VmAddressRegion* parent,
-                                                          bool is_mapping) {
-  rust_vm_address_region_or_mapping_state_init(&opaque_storage_, base, size, flags, aspace, parent,
-                                               is_mapping);
-}
-inline VmAddressRegionOrMapping::~VmAddressRegionOrMapping() {
-  rust_vm_address_region_or_mapping_destruct(this);
-}
 inline void VmAddressRegionOrMapping::fbl_recycle() {
   rust_vm_address_region_or_mapping_recycle(this);
 }
@@ -211,19 +173,6 @@ inline bool VmAddressRegionOrMapping::is_mapping() const {
   return rust_vm_address_region_or_mapping_is_mapping(this);
 }
 
-using VmAddressRegionSubregions =
-    btree::BTree<vaddr_t, fbl::RefPtr<VmAddressRegionOrMapping>, VmAddressRegionObserver>;
-
-using VmMappingProtectionRanges = btree::BTree<vaddr_t, arch_mmu_flags_t>;
-
-extern "C" {
-void cpp_vm_address_region_destruct(VmAddressRegion* vmar);
-VmAddressRegionSubregions* cpp_vm_address_region_subregions(VmAddressRegion* vmar);
-VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges(VmMapping* mapping);
-const VmMappingProtectionRanges* cpp_vm_mapping_rest_protection_ranges_const(
-    const VmMapping* mapping);
-}
-
 // A representation of a contiguous range of virtual address space
 class VmAddressRegion final : public VmAddressRegionOrMapping,
                               public fbl::Recyclable<VmAddressRegion> {
@@ -237,7 +186,7 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
     // This will never be null
     fbl::RefPtr<VmMapping> mapping;
     // Represents the virtual address of |mapping| at the time of creation, which is equivalent to
-    // |mapping->base_locking()|.
+    // |mapping->base()|.
     vaddr_t base;
   };
   zx::result<MapResult> CreateVmMapping(size_t mapping_offset, size_t size, uint8_t align_pow2,
@@ -267,33 +216,17 @@ class VmAddressRegion final : public VmAddressRegionOrMapping,
   using AttributionCounts = VmObject::AttributionCounts;
   AttributionCounts GetAttributedMemory() const;
 
- protected:
-  friend lazy_init::Access;
-
-  // Should be considered private and Create...() should be used instead.
-  VmAddressRegion(vaddr_t base, size_t size, uint32_t vmar_flags, VmAspace* aspace,
-                  VmAddressRegion* parent, const char* name, size_t name_len);
-
-  ~VmAddressRegion();
-  friend void ::cpp_vm_address_region_destruct(VmAddressRegion*);
-  friend void* ::cpp_vm_address_region_state(VmAddressRegion*);
-  friend VmAddressRegionSubregions* ::cpp_vm_address_region_subregions(VmAddressRegion*);
-
  private:
-  friend class fbl::Recyclable<VmAddressRegion>;
-  void fbl_recycle();
+  VmAddressRegion() = delete;
+  ~VmAddressRegion() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmAddressRegion);
 
-  OpaqueStorage<kVmAddressRegionStateSize, kVmAddressRegionStateAlign> opaque_storage_;
-
-  // list of memory regions, indexed by base address.
-  VmAddressRegionSubregions subregions_ TA_GUARDED(lock()) TA_GUARDED(region_lock());
+  friend class fbl::Recyclable<VmAddressRegion>;
+  void fbl_recycle();
 };
 
 extern "C" {
-void rust_vm_address_region_state_init(void* storage, const char* name, size_t name_len);
-void rust_vm_address_region_destruct(void* storage);
 bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
 zx_status_t rust_vm_address_region_reserve_space(VmAddressRegion* vmar, const char* name,
                                                  vaddr_t base, size_t size,
@@ -317,13 +250,6 @@ void rust_vm_address_region_get_attributed_memory(const VmAddressRegion* vmar,
                                                   VmObject::AttributionCounts* out_counts);
 }
 
-inline VmAddressRegion::VmAddressRegion(vaddr_t base, size_t size, uint32_t vmar_flags,
-                                        VmAspace* aspace, VmAddressRegion* parent, const char* name,
-                                        size_t name_len)
-    : VmAddressRegionOrMapping(base, size, vmar_flags, aspace, parent, false) {
-  rust_vm_address_region_state_init(&opaque_storage_, name, name_len);
-}
-inline VmAddressRegion::~VmAddressRegion() { rust_vm_address_region_destruct(&opaque_storage_); }
 inline void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
 inline zx_status_t VmAddressRegion::CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2,
                                                   uint32_t vmar_flags, const char* name,
@@ -370,15 +296,9 @@ inline zx_status_t VmAddressRegion::ReserveSpace(const char* name, vaddr_t base,
 }
 inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_has_parent(this); }
 
-extern "C" {
-void cpp_vm_mapping_destruct(VmMapping* mapping);
-}
-
 // A representation of the mapping of a VMO into the address space
 class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<VmMapping> {
  public:
-  enum class Mergeable : bool { YES = true, NO = false };
-
   // Accessors for VMO-mapping state
   // These can be read under either lock (both locks being held for writing).
   arch_mmu_flags_t arch_mmu_flags_locked(vaddr_t offset) const TA_REQ(lock());
@@ -399,10 +319,10 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   using AttributionCounts = VmObject::AttributionCounts;
   AttributionCounts GetAttributedMemory() const;
 
-  // Unlocked convenience wrapper of UnmapLocked for testing.
+  // Unlocked convenience wrapper of `VmMapping::unmap_locked` for testing.
   zx_status_t DebugUnmap(vaddr_t base, size_t size) TA_EXCL(lock());
 
-  // Unlocked convenience wrapper of ProtectLocked for testing.
+  // Unlocked convenience wrapper of `VmMapping::protect_locked` for testing.
   zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_EXCL(lock());
 
@@ -412,13 +332,13 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
                                                    size_t additional_pages,
                                                    MultiPageRequest* page_request) TA_REQ(lock());
 
-  // Apis intended for use by VmObject
+  // APIs intended for use by VmObject
 
   // |assert_object_lock| exists to satisfy clang capability analysis since there are circumstances
   // when the object lock is actually being held, but it was not acquired by dereferencing the
   // object. In this scenario we need to explain to the analysis that the lock held is actually the
   // same as the object lock, and even though we otherwise have no intention of using the object,
-  // the only way to do this is to notionally dereferencing it to compare the lock.
+  // the only way to do this is to notionally dereference it to compare the lock.
   // Since this is asserting that the lock is held, and not just returning a reference to the lock,
   // this method is logically correct since the object pointer itself is only modified if the
   // object lock is held.
@@ -434,7 +354,7 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
 
   // Unmap any pages that map the passed in vmo range from the arch aspace.
   // May not intersect with this range.
-  // If |only_has_zero_pages| is true then the caller is asserting that it knows that any mappings
+  // If |options| has OnlyHasZeroPages then the caller is asserting that it knows that any mappings
   // in the region will only be for the shared zero page.
   void AspaceUnmapLockedObject(uint64_t offset, uint64_t len, UnmapOptions options) const
       TA_REQ(object_locked()->lock());
@@ -461,59 +381,19 @@ class VmMapping final : public VmAddressRegionOrMapping, public fbl::Recyclable<
   // This is defined and exposed here for the purposes of unittests.
   static constexpr uint64_t kPageFaultMaxOptimisticPages = kVmMappingPageFaultMaxOptimisticPages;
 
- protected:
-  ~VmMapping();
-  friend void ::cpp_vm_mapping_destruct(VmMapping*);
-  friend void* ::cpp_vm_mapping_state(VmMapping*);
-  friend VmMappingProtectionRanges* ::cpp_vm_mapping_rest_protection_ranges(VmMapping*);
-  friend const VmMappingProtectionRanges* ::cpp_vm_mapping_rest_protection_ranges_const(
-      const VmMapping*);
-
  private:
-  friend class fbl::Recyclable<VmMapping>;
-  friend lazy_init::Access;
-  void fbl_recycle();
+  VmMapping() = delete;
+  ~VmMapping() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmMapping);
 
-  OpaqueStorage<kVmMappingStateSize, kVmMappingStateAlign> opaque_storage_;
+  friend class fbl::Recyclable<VmMapping>;
+  void fbl_recycle();
 
   const fbl::RefPtr<VmObject>& object_locked() const TA_REQ(lock());
-
-  // private constructors, use VmAddressRegion::Create...() instead
-  VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
-            uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-            arch_mmu_flags_t arch_mmu_flags, Mergeable mergeable);
-  VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
-            uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-            arch_mmu_flags_t first_mmu_flags, btree::BTree<vaddr_t, arch_mmu_flags_t>&& ranges,
-            Mergeable mergeable);
-
-  // The protection flags of this mapping are tracked as a series of contiguous
-  // virtual address ranges. Since the base address of the mapping is known (`base()`),
-  // we only need to store the flags for the first range, and then the start address
-  // and flags for any subsequent ranges where the protections change.
-  //
-  // The first region's flags are the MMU flags for the interval starting
-  // exactly at `base()`. If `protection_ranges_` is empty, these flags apply to the
-  // entire mapping: [base(), base() + size()).
-  //
-  // `protection_ranges_` is a B-Tree that records any transitions in protection.
-  // Each entry consists of a `vaddr_t` key and an `arch_mmu_flags_t` value.
-  // A node (addr, flags) means that the range starting at `addr` has the protections
-  // `flags`, up until the address of the next node in the tree, or `base() + size()`
-  // if it is the last node.
-  //
-  // This can be read with either lock held, but requires both locks to write it.
-  btree::BTree<vaddr_t, arch_mmu_flags_t> rest_protection_ranges_ TA_GUARDED(lock())
-      TA_GUARDED(object_locked()->lock());
 };
 
 extern "C" {
-void rust_vm_mapping_state_init(void* storage, VmObject* vmo, uint64_t vmo_offset,
-                                arch_mmu_flags_t first_mmu_flags, bool private_clone,
-                                VmMapping::Mergeable mergeable);
-void rust_vm_mapping_destruct(VmMapping* mapping);
 const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
 arch_mmu_flags_t rust_vm_mapping_arch_mmu_flags_locked(const VmMapping* mapping, vaddr_t offset);
@@ -538,21 +418,6 @@ void rust_vm_mapping_get_attributed_memory(const VmMapping* mapping,
                                            VmObject::AttributionCounts* out_counts);
 }
 
-inline VmMapping::VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
-                            uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-                            arch_mmu_flags_t first_mmu_flags,
-                            btree::BTree<vaddr_t, arch_mmu_flags_t>&& ranges, Mergeable mergeable)
-    : VmAddressRegionOrMapping(base, size, vmar_flags, parent.aspace().get(), &parent, true),
-      rest_protection_ranges_(ktl::move(ranges)) {
-  rust_vm_mapping_state_init(&opaque_storage_, fbl::ExportToRawPtr(&vmo), vmo_offset,
-                             first_mmu_flags, private_clone, mergeable);
-}
-inline VmMapping::VmMapping(VmAddressRegion& parent, bool private_clone, vaddr_t base, size_t size,
-                            uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset,
-                            arch_mmu_flags_t arch_mmu_flags, Mergeable mergeable)
-    : VmMapping(parent, private_clone, base, size, vmar_flags, ktl::move(vmo), vmo_offset,
-                arch_mmu_flags, btree::BTree<vaddr_t, arch_mmu_flags_t>(), mergeable) {}
-inline VmMapping::~VmMapping() { rust_vm_mapping_destruct(this); }
 inline void VmMapping::fbl_recycle() { rust_vm_mapping_recycle(this); }
 inline VmMapping::AttributionCounts VmMapping::GetAttributedMemory() const {
   AttributionCounts counts;

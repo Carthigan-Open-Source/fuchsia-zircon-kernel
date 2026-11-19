@@ -4,17 +4,19 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::vm::vm_aspace::VmAspace;
+use core::ptr::NonNull;
 use vmm_bindings as bindings;
+
+use crate::vm::vm_aspace::VmAspace;
 
 /// set the current user aspace as active on the current thread.
 /// [`None`] is a valid argument, which unmaps the current user address space
 ///
 /// # Safety
 ///
-/// `aspace` remains valid while active and the previous active aspace is restored before `aspace`
-/// is destroyed.
-pub unsafe fn set_active_aspace(aspace: Option<&VmAspace>) {
+/// The calling CPU has a valid, initialized current thread. `aspace` remains valid while active
+/// and the previous active aspace is restored before `aspace` is destroyed.
+pub unsafe fn set_active_aspace(aspace: Option<NonNull<VmAspace>>) {
     let aspace_ptr = aspace.map_or(core::ptr::null_mut(), VmAspace::as_ffi_ptr);
     // SAFETY: Caller attests to the preconditions.
     unsafe { bindings::cpp_vmm_set_active_aspace(aspace_ptr) };
@@ -76,11 +78,7 @@ mod console {
         /// kernel address space if not yet set.
         fn get_or_init(&self) -> RefPtr<VmAspace> {
             ksync::lock!(let mut guard = self.lock_lock());
-            guard
-                .as_mut()
-                .aspace_mut()
-                .get_or_insert_with(|| RefPtr::from_ref(VmAspace::kernel_aspace()))
-                .clone()
+            guard.as_mut().aspace_mut().get_or_insert_with(VmAspace::kernel_aspace_ref).clone()
         }
 
         /// Replaces the stored test address space with `val` and returns the previous value so it
@@ -112,15 +110,16 @@ mod console {
     ///
     /// # Safety
     ///
-    /// If `addr` is non-zero and aligned to `VmAspace`, it must be the address of a live
-    /// `VmAspace` that remains valid for the duration of the call.
+    /// If `addr` is non-zero and aligned to `VmAspace`, it must be the exposed address of a
+    /// `VmAspace` to which at least one reference is held for the duration of the call.
     unsafe fn aspace_from_addr(addr: u64) -> Option<RefPtr<VmAspace>> {
         let raw_ptr = core::ptr::with_exposed_provenance::<VmAspace>(addr as usize);
         if raw_ptr.is_null() || !raw_ptr.is_aligned() {
             None
         } else {
-            // SAFETY: Caller guarantees `raw_ptr` points to a valid `VmAspace`.
-            Some(unsafe { RefPtr::from_ref(&*raw_ptr) })
+            // SAFETY: Caller guarantees `raw_ptr` points to a `VmAspace` to which at least one
+            // reference is held for the duration of the call.
+            Some(unsafe { VmAspace::clone_from_ptr(raw_ptr) })
         }
     }
 
@@ -132,7 +131,8 @@ mod console {
     ///   initialized `CmdArgs` entries for the duration of the call.
     /// - For subcommands that take raw addresses (`alloc_physical`, `free_aspace`,
     ///   `set_test_aspace`), the caller-supplied address arguments must refer to valid physical
-    ///   ranges or live `VmAspace` instances respectively.
+    ///   ranges or live `VmAspace` instances respectively, the latter as printed by
+    ///   `create_aspace` or `create_test_aspace`.
     /// - For `alloc_physical`, uncached-device is an appropriate cache policy for all mappings of
     ///   the physical range, and creating a read-write kernel mapping of it is sound.
     /// - For `free_region`, the address is in a mapping of the root VMAR whose whole VMO range is
@@ -243,14 +243,14 @@ mod console {
         } else if subcmd == "create_aspace" {
             let aspace = VmAspace::create(Type::User, b"test");
             kprintln!(
-                "VmAspace::Create aspace {:p}",
-                aspace.as_ref().map_or(core::ptr::null(), RefPtr::as_ptr)
+                "VmAspace::Create aspace {:#x}",
+                aspace.as_ref().map_or(0, |aspace| RefPtr::as_ptr(aspace).expose_provenance())
             );
         } else if subcmd == "create_test_aspace" {
             let aspace = VmAspace::create(Type::User, b"test");
             kprintln!(
-                "VmAspace::Create aspace {:p}",
-                aspace.as_ref().map_or(core::ptr::null(), RefPtr::as_ptr)
+                "VmAspace::Create aspace {:#x}",
+                aspace.as_ref().map_or(0, |aspace| RefPtr::as_ptr(aspace).expose_provenance())
             );
             let Some(aspace) = aspace else {
                 return Status::NO_MEMORY.into_raw();
@@ -277,10 +277,10 @@ mod console {
             let old_test_aspace = TestAspaceStatic::get().clear_if_eq(&aspace);
             drop(old_test_aspace);
 
-            // SAFETY: The current thread's active aspace remains valid while attached to the
-            // current thread during this pointer comparison.
-            let is_active = unsafe { thread::current_active_aspace() }
-                .is_some_and(|a| core::ptr::eq(a, RefPtr::as_ptr(&aspace)));
+            // SAFETY: Console commands run on a kernel thread, so the calling CPU has a valid,
+            // initialized current thread.
+            let is_active = unsafe { thread::current_active_aspace_ptr() }
+                .is_some_and(|a| core::ptr::eq(a.as_ptr(), RefPtr::as_ptr(&aspace)));
             if is_active {
                 // SAFETY: Detaching the active user address space before destroying it.
                 unsafe { thread::current_clear_aspace() };

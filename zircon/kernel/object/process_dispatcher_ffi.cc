@@ -106,8 +106,7 @@ FFI_ALWAYS_INLINE void* cpp_shareable_process_state_futex_context(
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const VmAspace* cpp_shareable_process_state_aspace(
-    const ShareableProcessState* state) {
+FFI_ALWAYS_INLINE VmAspace* cpp_shareable_process_state_aspace(const ShareableProcessState* state) {
   return state->aspace();
 }
 

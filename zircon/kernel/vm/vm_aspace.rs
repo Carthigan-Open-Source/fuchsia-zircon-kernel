@@ -15,7 +15,8 @@ use super::name::{name_or_unnamed, name_to_c_buf};
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
 use super::vm_address_region::{
-    VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, VmEnumerator, flag as vmar_flag,
+    OwnedVmAddressRegionOrMapping, RegionOrMappingCommon, VmAddressRegion, VmAspaceGuard,
+    VmEnumerator, allocate_exposed, flag as vmar_flag, free_exposed,
 };
 use super::vm_mapping::VmMapping;
 use super::vm_object::VmObject;
@@ -40,22 +41,21 @@ use boot_options::BootOptions;
 use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_void};
 use core::hint;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
 use debug::ltracef;
 use fbl::{
     Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
-    RefPtr,
+    Recyclable, RefCounted, RefPtr, UninitRecyclable,
 };
+use kalloc::AllocError;
 use kprint::kprintln;
 use ksync::{KCell, KMutex, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
-use pin_init::{PinInit, pin_init, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use vm_aspace_bindings as bindings;
-use vm_constants_rs as constants;
-use zr::{Opaque, pin_init_ffi};
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
@@ -195,15 +195,6 @@ pub struct VmUsage {
     pub scaled_shared_bytes: FractionalBytes,
 }
 
-/// The magic of a `VmAspace`.
-type VmAspaceCanary = Canary<{ fbl::magic(b"VMAS") }>;
-
-::zr::static_assert_size_and_align!(
-    VmAspaceCanary,
-    constants::kVmAspaceCanarySize,
-    constants::kVmAspaceCanaryAlign,
-);
-
 /// Represents the ASLR configuration for a [`VmAspace`]. This is grouped in a struct so it can be
 /// conveniently grouped together as it is const over the lifetime of a [`VmAspace`].
 #[repr(C)]
@@ -215,9 +206,30 @@ struct AslrConfig {
     seed: [u8; Prng::MIN_ENTROPY],
 }
 
+/// A virtual address space. Its regions and mappings descend from its root VMAR, and its arch
+/// aspace holds the translations for them.
+///
+/// `repr(C)`, here and on the embedded types, because `VmAspace` is used in `extern "C"`
+/// signatures, and C++ uses the reference count at offset 0.
 #[ksync::guarded]
+#[pin_data(PinnedDrop)]
 #[repr(C)]
-struct VmAspaceState {
+pub struct VmAspace {
+    ref_count: RefCounted,
+    canary: Canary<{ fbl::magic(b"VMAS") }>,
+    #[guarded_by(lock)]
+    vdso_code_mapping: Option<RefPtr<VmMapping>>,
+
+    /// The root VMAR of the address space, from which every other VMAR and mapping descends. It is
+    /// `None` until the aspace is initialized, it stays `None` for a unified aspace, and
+    /// [`VmAspace::destroy`] sets it back to `None`. It may only be read or changed with `lock`
+    /// held.
+    ///
+    /// It is always `None` by the time the aspace is dropped: the root VMAR holds a reference back
+    /// to the aspace, so the aspace cannot lose its last reference while this is still set.
+    #[guarded_by(lock)]
+    root_vmar: Option<RefPtr<VmAddressRegion>>,
+
     /// Primary lock that is used by all objects (VMARs and mappings) in the aspace hierarchy, and
     /// serializes most modifications. Holding this lock is not sufficient to perform allocations or
     /// deallocations (i.e. access the `subregions` field in VMARs and transition objects to/from
@@ -275,22 +287,6 @@ struct VmAspaceState {
     /// that it can be safely read outside the lock, however writes should occur inside the lock.
     high_priority_count: AtomicI64,
 
-    /// The root VMAR of the address space, from which every other VMAR and mapping descends. It is
-    /// `None` until the aspace is initialized, it stays `None` for a unified aspace, and
-    /// [`VmAspace::destroy`] sets it back to `None`. It may only be read or changed with `lock`
-    /// held.
-    ///
-    /// It is always `None` by the time the aspace is dropped: the root VMAR holds a reference back
-    /// to the aspace, so the aspace cannot lose its last reference while this is still set.
-    ///
-    /// # Safety
-    ///
-    /// The kernel aspace never replaces or releases its root VMAR. That region lives in the static
-    /// `KERNEL_ROOT_VMAR`, and `kernel_root_vmar_init` adopted it on the promise that its last
-    /// reference is never dropped, since dropping it would recycle static storage.
-    #[guarded_by(lock)]
-    root_vmar: Option<RefPtr<VmAddressRegion>>,
-
     #[pin]
     list_node: DoublyLinkedListNode<VmAspace>,
 
@@ -315,104 +311,104 @@ struct VmAspaceState {
     /// # Safety
     ///
     /// By the time the last reference to the aspace is dropped, the aspace is not active on any CPU
-    /// and no unified aspace built from it is still live. An aspace is only active on a CPU while
-    /// it is assigned to a thread running there. [`VmAspace::attach_to_thread`] requires a
-    /// reference to be held elsewhere for as long as the aspace is assigned, and
-    /// `vmm::set_active_aspace` requires the previous aspace to be restored before the aspace is
-    /// destroyed, which happens before its last reference is dropped (see `aspace_destroyed`).
-    /// [`VmAspace::create_unified`] requires the aspaces a unified aspace is built from to outlive
-    /// it, and the kernel aspace never loses its last reference.
+    /// and no unified aspace built from it is still live, as `new` requires of its caller. An
+    /// aspace is only active on a CPU while it is assigned to a thread running there.
+    /// [`VmAspace::attach_to_thread`] requires a reference to be held elsewhere for as long as the
+    /// aspace is assigned, and `vmm::set_active_aspace` requires the previous aspace to be restored
+    /// before the aspace is destroyed, which happens before its last reference is dropped (see
+    /// `aspace_destroyed`). [`VmAspace::create_unified`] requires the aspaces a unified aspace is
+    /// built from to outlive it, and the kernel aspace never loses its last reference.
     #[pin]
     arch_aspace: ArchVmAspace,
-
-    #[guarded_by(lock)]
-    vdso_code_mapping: Option<RefPtr<VmMapping>>,
 }
 
-::zr::static_assert_size_and_align!(
-    VmAspaceState,
-    bindings::kVmAspaceStateSize,
-    bindings::kVmAspaceStateAlign,
-);
-zr::static_assert!(size_of::<VmAspaceMutex>() == bindings::kVmAspaceStateLockSize);
-zr::static_assert!(align_of::<VmAspaceMutex>() == bindings::kVmAspaceStateLockAlign);
-zr::static_assert!(size_of::<VmAspaceRegionMutex>() == bindings::kVmAspaceStateLockSize);
-zr::static_assert!(align_of::<VmAspaceRegionMutex>() == bindings::kVmAspaceStateLockAlign);
-zr::static_assert!(offset_of!(VmAspaceState, lock) == bindings::kVmAspaceStateLockOffset);
-zr::static_assert!(
-    offset_of!(VmAspaceState, region_lock) == bindings::kVmAspaceStateRegionLockOffset
-);
-zr::static_assert!(offset_of!(VmAspaceState, aslr_prng) == bindings::kVmAspaceStateAslrPrngOffset);
-zr::static_assert!(
-    offset_of!(VmAspaceState, arch_aspace) == bindings::kVmAspaceStateArchAspaceOffset
-);
-zr::static_assert!(
-    offset_of!(VmAspaceState, vdso_code_mapping) == bindings::kVmAspaceStateRustTailOffset
-);
+zr::static_assert!(size_of::<VmAspaceMutex>() == bindings::kVmAspaceLockSize);
+zr::static_assert!(align_of::<VmAspaceMutex>() == bindings::kVmAspaceLockAlign);
+zr::static_assert!(offset_of!(VmAspace, ref_count) == 0);
+zr::static_assert!(size_of::<RefCounted>() == bindings::kVmAspaceRefCountedSize);
+zr::static_assert!(align_of::<RefCounted>() == bindings::kVmAspaceRefCountedAlign);
 
-impl VmAspaceState {
-    /// # Safety
-    ///
-    /// `base`, `size` and `type_` define a valid address space configuration, and the
-    /// `ArchVmAspace` lifecycle is upheld (`init*` before use, `destroy` before drop).
-    unsafe fn new(base: usize, size: usize, type_: Type, name: &[u8]) -> impl PinInit<Self> {
-        let arch_flags = arch_aspace_flags_from_type(type_);
-        pin_init!(Self {
-            aslr_prng <- Prng::new(&[]),
-            // SAFETY: `base`, `size` and the flags of `type_` define a valid address space
-            // configuration, and the `ArchVmAspace` lifecycle is upheld.
-            arch_aspace <- unsafe { ArchVmAspace::new(base, size, arch_flags) },
-            lock <- KMutex::init(),
-            region_lock <- KMutex::init(),
-            base,
-            size,
-            aslr_config: VmAspace::create_aslr_config(type_),
-            type_,
-            name: name_to_c_buf(name),
-            aspace_destroyed: KCell::new(false),
-            pt_harvest_since_active: KCell::new(Cell::new(0)),
-            high_priority_count: AtomicI64::new(0),
-            last_fault: KCell::new(None),
-            root_vmar: KCell::new(None),
-            list_node: DoublyLinkedListNode::new(),
-            vdso_code_mapping: KCell::new(None),
-        })
-    }
-}
-
-#[repr(transparent)]
-pub struct VmAspace {
-    raw: Opaque<bindings::VmAspace>,
-}
-
-impl fbl::HasRefCount for VmAspace {
+impl HasRefCount for VmAspace {
     #[inline]
-    fn ref_count(&self) -> &fbl::RefCounted {
-        // SAFETY: `cpp_vm_aspace_get_ref_counted` returns a valid pointer to the C++
-        // `fbl::RefCounted` subobject of `VmAspace`.
-        unsafe {
-            &*(bindings::cpp_vm_aspace_get_ref_counted(self.as_ffi_ptr()).cast::<fbl::RefCounted>())
-        }
+    fn ref_count(&self) -> &RefCounted {
+        &self.ref_count
     }
 }
 
-// SAFETY: `VmAspace` represents a C++ `fbl::RefCounted` object allocated by `cpp_vm_aspace_new`,
-// and `recycle` deletes it through `cpp_vm_aspace_free` once its last reference is gone. The
-// comment in `recycle` shows why the destructor's requirements hold at that point.
-unsafe impl fbl::Recyclable for VmAspace {
+// SAFETY: `allocate` is not overridden. `allocate_uninit` allocates with `allocate_exposed`,
+// `recycle_uninit` frees with `kalloc::Box` through the pointer `allocate_uninit` returned, and
+// `recycle` frees with `free_exposed`, so through any pointer to the aspace, whatever its
+// provenance. Every aspace but the kernel aspace is constructed in place by `RefPtr::pin_init` in
+// storage that `allocate_uninit` returned. A reference is only added while another is held, so the
+// count reaches zero, and `recycle` runs, once per allocation. The aspace list also points to the
+// aspace without holding a reference. `recycle` erases it from the list under the list lock before
+// freeing it, and walkers use the aspaces they reach only while holding that lock, so none uses it
+// once it is freed. The kernel aspace lives in the static `KERNEL_ASPACE`, and the reference that
+// `kernel_aspace_init_pre_heap` adopted for it is never released, so it is never recycled.
+unsafe impl Recyclable for VmAspace {
     #[cold]
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        // SAFETY: By the `recycle` contract, `ptr` points to a fully initialized `VmAspace` with
-        // no other references, which is not used afterwards. `cpp_vm_aspace_free` deletes it, and
-        // its destructor calls `rust_vm_aspace_destruct`. Being fully initialized, its canary and
-        // state are initialized, and since its last reference is gone, the invariants on the
-        // `aspace_destroyed` and `arch_aspace` fields of `VmAspaceState` give the rest of that
-        // function's contract: the aspace was destroyed, is not active on any CPU, and no unified
-        // aspace built from it is still live.
-        unsafe {
-            bindings::cpp_vm_aspace_free(ptr.as_ptr().cast());
+        {
+            // SAFETY: By the `recycle` contract, `ptr` points to a valid, fully initialized
+            // `VmAspace`. Other CPUs walking the aspace list may hold shared references to it until
+            // it is erased from the list, which this shared reference does not conflict with.
+            let aspace = unsafe { ptr.as_ref() };
+            aspace.canary.assert();
+            ltracef!("{:p} '{}'\n", aspace, zr::from_utf8_lossy(aspace.name_ptr().to_bytes()));
+
+            // pop it out of the global aspace list
+            aspace.aspaces_list_erase();
         }
+
+        // SAFETY: `ptr` points to an initialized `VmAspace`, which is in storage that
+        // `allocate_exposed` returned, has no references left and is not used afterwards. It is no
+        // longer in the aspace list, so no other CPU can reach it.
+        unsafe { free_exposed(ptr) }
+    }
+}
+
+// SAFETY: As for `Recyclable` above.
+unsafe impl UninitRecyclable for VmAspace {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
+        allocate_exposed()
+    }
+
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
+        // afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for VmAspace {
+    #[inline]
+    fn drop(mut self: Pin<&mut Self>) {
+        debug_assert!(!self.get_node().in_container());
+
+        // we have to have already been destroyed before freeing
+        let this = self.as_mut().project();
+        debug_assert!(*this.aspace_destroyed.get_inner_mut());
+        debug_assert!(this.vdso_code_mapping.get_inner_mut().is_none());
+        debug_assert!(this.root_vmar.get_inner_mut().is_none());
+
+        // destroy the arch portion of the aspace
+        // TODO(teisenbe): Move this to `destroy()`. Currently can't move since
+        // `ProcessDispatcher` calls `destroy()` from the context of a thread in the
+        // aspace and `harvest_all_user_accessed_bits` assumes the `arch_aspace` is valid if
+        // the aspace is in the global list.
+        // SAFETY: `self` is exclusively borrowed, and by the `AspaceList` invariant it is not in
+        // the aspace list while it is dropped, so no other method of its arch aspace runs
+        // concurrently with `destroy`, and none runs after it, as `self` is not used afterwards.
+        // `self` was constructed by `new`, whose `# Safety` contract requires that when it is
+        // dropped its arch aspace has no mappings left unless it is unified. By the invariant on
+        // the `arch_aspace` field, it is not active on any CPU and no unified address space built
+        // from it is live.
+        let status = unsafe { self.arch_aspace().destroy() };
+        debug_assert!(status.is_ok());
+
+        debug_assert!(!self.is_high_memory_priority());
     }
 }
 
@@ -428,7 +424,7 @@ struct AspaceListTag;
 impl DoublyLinkedListContainable<VmAspace, AspaceListTag> for VmAspace {
     #[inline]
     fn get_node(&self) -> &DoublyLinkedListNode<VmAspace> {
-        &self.state().list_node
+        &self.list_node
     }
 }
 
@@ -439,7 +435,8 @@ struct AspaceList {
     /// # Safety
     ///
     /// Every element points to a pinned `VmAspace` with an initialized arch aspace, which is erased
-    /// from the list before its arch aspace is destroyed or it is freed.
+    /// from the list before its arch aspace is destroyed or it is freed: it is owned by `RefPtr`s,
+    /// whose `recycle` erases it before dropping it, or is never dropped.
     #[pin]
     #[guarded_by(lock)]
     list: DoublyLinkedList<NonNull<VmAspace>, AspaceListTag>,
@@ -483,6 +480,8 @@ init::lk_init_hook!(vm_aspace_list_init, initialize_aspaces_list, init::LK_INIT_
 /// Initialized by `kernel_aspace_init_pre_heap` in `vm_init_preheap` before
 /// `VmAspace::kernel_aspace` is called.
 static KERNEL_ASPACE: LazyInit<VmAspace, NoCheck> = LazyInit::uninit();
+
+pub(super) static KERNEL_ROOT_VMAR: LazyInit<VmAddressRegion, NoCheck> = LazyInit::uninit();
 
 /// Returns true if the base + size is valid for the given `type_`.
 fn is_valid_for_type(base: usize, size: usize, type_: Type) -> bool {
@@ -535,27 +534,25 @@ impl VmAspace {
     /// # Safety
     ///
     /// The caller must ensure that, by the time the last reference to the returned address space
-    /// is dropped, which runs [`Self::destruct`], [`Self::destroy`] has been called on it, it is
-    /// not active on any CPU, and no unified address space built from it is still live.
+    /// is released, [`Self::destroy`] has been called on it, it is not active on any CPU, its arch
+    /// aspace has no mappings left unless it is unified, and no unified address space built from
+    /// it is still live.
     ///
     /// `base`, `size` and `type_` define a valid address space configuration, and the caller
     /// upholds the `ArchVmAspace` lifecycle of the returned address space: its arch aspace is
-    /// initialized by one `init*` call before any other use. Dropping the last reference destroys
-    /// the arch aspace.
+    /// initialized by one `init*` call before any other use.
     #[inline]
     unsafe fn new_ref(base: usize, size: usize, type_: Type, name: &[u8]) -> Option<RefPtr<Self>> {
-        // SAFETY: `name` points to `name.len()` bytes that are valid for reads, and `base`, `size`
-        // and `type_` define a valid address space configuration.
-        let aspace = unsafe {
-            bindings::cpp_vm_aspace_new(base, size, type_ as u8, name.as_ptr().cast(), name.len())
-        };
-        if aspace.is_null() {
+        // SAFETY: `base`, `size` and `type_` define a valid address space configuration, and the
+        // caller upholds the lifecycle of the arch aspace. The address space is only dropped by
+        // `recycle`, once its last reference is released.
+        let init = unsafe { Self::new(base, size, type_, name) };
+        let Ok(aspace) = RefPtr::pin_init(init) else {
             hint::cold_path();
             return None;
-        }
-        // SAFETY: `cpp_vm_aspace_new` returned a freshly constructed `VmAspace` allocated with
-        // `new`, which has not been adopted and is freed by `recycle`.
-        Some(unsafe { RefPtr::adopt_raw(aspace.cast()) })
+        };
+        aspace.trace_new();
+        Some(aspace)
     }
 
     /// Constructs an address space in place.
@@ -564,41 +561,76 @@ impl VmAspace {
     ///
     /// `base`, `size` and `type_` define a valid address space configuration, and the caller
     /// upholds the `ArchVmAspace` lifecycle of the constructed address space: its arch aspace is
-    /// initialized by one `init*` call before any other use, and destroyed before it is dropped.
+    /// initialized by one `init*` call before any other use, and when the address space is
+    /// dropped, it is not active on any CPU, its arch aspace has no mappings left unless it is
+    /// unified, and no unified address space built from it is live.
     #[inline]
     unsafe fn new(base: usize, size: usize, type_: Type, name: &[u8]) -> impl PinInit<Self> {
-        let name_len = name.len();
-        let name = name.as_ptr().cast::<c_char>();
-        // SAFETY: `cpp_vm_aspace_construct` constructs the `VmAspace` in place in the slot. `name`
-        // points to `name_len` bytes that the returned initializer borrows, so they stay valid
-        // until the initializer has run.
-        pin_init_ffi!(bindings::cpp_vm_aspace_construct, base, size, type_ as u8, name, name_len)
-    }
-
-    pub(super) fn as_ffi_ptr(&self) -> *mut bindings::VmAspace {
-        self.raw.get()
+        let arch_flags = arch_aspace_flags_from_type(type_);
+        pin_init!(Self {
+            ref_count: RefCounted::new(),
+            canary: Canary::new(),
+            vdso_code_mapping: KCell::new(None),
+            root_vmar: KCell::new(None),
+            lock <- KMutex::init(),
+            last_fault: KCell::new(None),
+            name: name_to_c_buf(name),
+            type_,
+            aspace_destroyed: KCell::new(false),
+            pt_harvest_since_active: KCell::new(Cell::new(0)),
+            aslr_config: Self::create_aslr_config(*type_),
+            base,
+            size,
+            high_priority_count: AtomicI64::new(0),
+            list_node: DoublyLinkedListNode::new(),
+            region_lock <- KMutex::init(),
+            aslr_prng <- Prng::new(&[]),
+            // SAFETY: `base`, `size` and the flags of `type_` define a valid address space
+            // configuration. The caller initializes the arch aspace with `init*` before any other
+            // use and drops the address space only once its mappings are gone, and `PinnedDrop`
+            // calls `destroy` before the arch aspace is dropped.
+            arch_aspace <- unsafe { ArchVmAspace::new(*base, *size, arch_flags) },
+        })
     }
 
     #[inline]
-    fn state(&self) -> &VmAspaceState {
-        // SAFETY: `self` points to a live `VmAspace`, whose state is initialized and not mutably
-        // borrowed.
-        unsafe { &*bindings::cpp_vm_aspace_state(self.as_ffi_ptr()).cast() }
+    fn trace_new(&self) {
+        ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
     }
 
     #[inline]
-    fn canary(&self) -> &VmAspaceCanary {
-        // SAFETY: `self` points to a live `VmAspace`, whose canary is initialized and not mutably
-        // borrowed.
-        unsafe { &*bindings::cpp_vm_aspace_canary(self.as_ffi_ptr()).cast() }
+    pub(super) fn as_ffi_ptr(this: NonNull<Self>) -> *mut bindings::VmAspace {
+        this.as_ptr().cast()
     }
 
+    /// Returns a pointer to the address space `this` refers to.
+    #[inline]
+    pub fn as_non_null(this: &RefPtr<Self>) -> NonNull<Self> {
+        // SAFETY: The pointer a `RefPtr` holds is non-null.
+        unsafe { NonNull::new_unchecked(RefPtr::as_ptr(this).cast_mut()) }
+    }
+
+    /// # Safety
+    ///
+    /// `this` points to a `VmAspace` to which at least one reference is held for the duration of
+    /// the call.
+    #[inline]
+    pub unsafe fn clone_from_ptr(this: *const Self) -> RefPtr<Self> {
+        // SAFETY: `this` points to a `VmAspace` to which a reference is held.
+        RefPtr::add_ref(unsafe { this.as_ref_unchecked() });
+        // SAFETY: `this` points to a `VmAspace`, and the reference just added is owned by the
+        // result.
+        unsafe { RefPtr::from_raw(this) }
+    }
+
+    #[inline]
     pub fn lock(&self) -> &VmAspaceMutex {
-        &self.state().lock
+        &self.lock
     }
 
+    #[inline]
     pub fn region_lock(&self) -> &VmAspaceRegionMutex {
-        &self.state().region_lock
+        &self.region_lock
     }
 
     /// Creates an address space of the type specified in `type_` with name `name`.
@@ -642,10 +674,11 @@ impl VmAspace {
         // initializes the arch aspace before any other use. If `init` fails, `destroy` is called
         // below before `aspace` is dropped. Otherwise `init` gives it a root VMAR, which holds a
         // reference to it until `destroy` releases it, so it is destroyed before its last reference
-        // is released. A thread is only assigned the aspace while a reference to it is held
-        // elsewhere (`attach_to_thread`), so it is not active on any CPU once its last reference is
-        // released, and the `create_unified` contract keeps it alive while a unified aspace built
-        // from it is live.
+        // is released. When its last reference is released, no VMAR or mapping of it is left, as
+        // each holds a reference to it, so every mapping was unmapped when it was destroyed. A
+        // thread is only assigned the aspace while a reference to it is held elsewhere
+        // (`attach_to_thread`), so it is not active on any CPU, and the `create_unified` contract
+        // keeps it alive while a unified aspace built from it is live.
         let aspace = unsafe { Self::new_ref(base, size, type_, name) }?;
 
         // initialize the arch specific component to our address space
@@ -654,7 +687,7 @@ impl VmAspace {
         // `is_valid_for_type` accepted its non-empty, page-aligned range for `type_` and rejects
         // every kernel range, so it is not a kernel aspace, and the `assert!` above verified that
         // any shared or restricted aspace is a user aspace.
-        if unsafe { aspace.init(share_opt) }.is_err() {
+        if unsafe { Self::init(&aspace, share_opt) }.is_err() {
             hint::cold_path();
             let status = aspace.destroy();
             debug_assert!(status.is_ok());
@@ -663,8 +696,8 @@ impl VmAspace {
 
         // add it to the global list
         // SAFETY: `aspace` is pinned in its `RefPtr`, and was just constructed, so it is not in the
-        // aspace list. Its arch aspace was initialized above, and `destruct` erases it from the
-        // list before destroying its arch aspace or freeing it.
+        // aspace list. `init` initialized its arch aspace, and it is owned by `RefPtr`s, whose
+        // `recycle` erases it from the list before dropping it, which destroys the arch aspace.
         unsafe { aspace.aspaces_list_push_back() };
 
         // return a ref pointer to the aspace
@@ -711,10 +744,11 @@ impl VmAspace {
         // `init_unified` below initializes the arch aspace before any other use. If `init_unified`
         // fails, `destroy` is called below before `aspace` is dropped, and otherwise this
         // function's `# Safety` contract requires the caller to destroy it before its last
-        // reference is dropped. A thread is only assigned the aspace while a reference to it is
-        // held elsewhere (`attach_to_thread`), so it is not active on any CPU once its last
-        // reference is released. No unified aspace is built from it, as `create_unified` requires
-        // aspaces created with `ShareOpt::Shared` and `ShareOpt::Restricted`.
+        // reference is dropped. A unified aspace may keep mappings when it is dropped. A thread is
+        // only assigned the aspace while a reference to it is held elsewhere (`attach_to_thread`),
+        // so it is not active on any CPU once its last reference is released. No unified aspace is
+        // built from it, as `create_unified` requires aspaces created with `ShareOpt::Shared` and
+        // `ShareOpt::Restricted`.
         let aspace = unsafe { Self::new_ref(0, 0, type_, name) }?;
 
         // Initialize the arch specific component to our address space.
@@ -738,8 +772,9 @@ impl VmAspace {
 
         // Add it to the global list.
         // SAFETY: `aspace` is pinned in its `RefPtr`, and was just constructed, so it is not in the
-        // aspace list. Its arch aspace was initialized above, and `destruct` erases it from the
-        // list before destroying its arch aspace or freeing it.
+        // aspace list. `init_unified` initialized its arch aspace, and it is owned by `RefPtr`s,
+        // whose `recycle` erases it from the list before dropping it, which destroys the arch
+        // aspace.
         unsafe { aspace.aspaces_list_push_back() };
 
         Some(aspace)
@@ -761,29 +796,37 @@ impl VmAspace {
         // SAFETY: `KERNEL_ASPACE` is initialized at most once, during single-threaded early boot
         // before any other use.
         let Ok(()) = unsafe { Pin::static_ref(&KERNEL_ASPACE).init_pin(init) };
-        let kernel_aspace = Self::kernel_aspace();
 
-        // SAFETY: `kernel_aspace` was just constructed and has not been adopted, and nothing else
-        // accesses it.
-        unsafe { kernel_aspace.ref_count().adopt() };
+        // SAFETY: `KERNEL_ASPACE` is initialized, has not been adopted and nothing else accesses
+        // it. The reference is held in `ManuallyDrop` and never released, so the kernel aspace is
+        // never recycled.
+        let kernel_aspace = ManuallyDrop::new(unsafe { RefPtr::adopt_raw(KERNEL_ASPACE.as_ptr()) });
+        kernel_aspace.trace_new();
 
-        // SAFETY: `kernel_aspace` is the kernel aspace and this is its only root region. The
-        // kernel aspace is never destroyed, so it never releases the region.
-        let root_vmar = unsafe { kernel_root_vmar_init(kernel_aspace) };
+        // SAFETY: `kernel_aspace` is the kernel aspace, and this is its only root region. The
+        // region is initialized in the static `KERNEL_ROOT_VMAR`, whose last reference is never
+        // released: the reference adopted below is held in `ManuallyDrop` and never released.
+        let init = unsafe { VmAddressRegion::new_kernel_root(&kernel_aspace) };
+        // SAFETY: `KERNEL_ROOT_VMAR` is initialized at most once, before any other use.
+        let Ok(()) = unsafe { Pin::static_ref(&KERNEL_ROOT_VMAR).init_pin(init) };
+        // SAFETY: `KERNEL_ROOT_VMAR` is initialized and has not been adopted. The reference is held
+        // in `ManuallyDrop` and never released, so the region is never recycled.
+        let root_vmar = ManuallyDrop::new(unsafe { RefPtr::adopt_raw(KERNEL_ROOT_VMAR.as_ptr()) });
+        root_vmar.trace_new();
         {
-            ksync::lock!(let mut guard = kernel_aspace.state().lock_lock());
-            *guard.as_mut().root_vmar_mut() = Some(root_vmar);
+            ksync::lock!(let mut guard = kernel_aspace.lock_lock());
+            *guard.as_mut().root_vmar_mut() = Some(RefPtr::clone(&root_vmar));
         }
 
         // SAFETY: `kernel_aspace` was just constructed and has not been initialized, nothing else
         // accesses it, it is the only kernel aspace, and early architecture MMU initialization
         // has completed.
-        let status = unsafe { kernel_aspace.init(ShareOpt::None) };
+        let status = unsafe { Self::init(&kernel_aspace, ShareOpt::None) };
         assert!(status.is_ok());
 
-        // SAFETY: `kernel_aspace` is in static storage, so pinned, and was just constructed, so it
-        // is not in the aspace list. Its arch aspace was initialized above, and the kernel aspace
-        // is never destroyed or freed.
+        // SAFETY: `kernel_aspace` is in static storage, so pinned and never dropped, and its arch
+        // aspace is never destroyed. It was just constructed, so it is not in the aspace list, and
+        // `init` initialized its arch aspace.
         unsafe { kernel_aspace.aspaces_list_push_front() };
     }
 
@@ -791,14 +834,14 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// `self` was just constructed, has not been initialized and is not accessed by other threads
-    /// during the call. Early architecture MMU initialization has completed, and if `self` is a
+    /// `this` was just constructed, has not been initialized and is not accessed by other threads
+    /// during the call. Early architecture MMU initialization has completed, and if `this` is a
     /// kernel aspace, no other kernel aspace is initialized. If `share_opt` is not
-    /// `ShareOpt::None`, `self` is a user aspace with a non-empty, page-aligned user range.
-    unsafe fn init(&self, share_opt: ShareOpt) -> Result<(), Status> {
-        self.canary().assert();
+    /// `ShareOpt::None`, `this` is a user aspace with a non-empty, page-aligned user range.
+    unsafe fn init(this: &RefPtr<Self>, share_opt: ShareOpt) -> Result<(), Status> {
+        this.canary.assert();
 
-        ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
+        ltracef!("{:p} '{}'\n", &**this, zr::from_utf8_lossy(this.name_ptr().to_bytes()));
 
         // initialize the architecturally specific part
         // SAFETY: The arch aspace was just constructed, has not been initialized and is not
@@ -807,29 +850,27 @@ impl VmAspace {
         // aspace is a user aspace with a non-empty, page-aligned user range.
         let status = unsafe {
             match share_opt {
-                ShareOpt::Shared => self.arch_aspace().init_shared(),
-                ShareOpt::Restricted => self.arch_aspace().init_restricted(),
-                ShareOpt::None => self.arch_aspace().init(),
+                ShareOpt::Shared => this.arch_aspace().init_shared(),
+                ShareOpt::Restricted => this.arch_aspace().init_restricted(),
+                ShareOpt::None => this.arch_aspace().init(),
             }
         };
         status?;
 
-        self.initialize_aslr();
+        this.initialize_aslr();
 
-        ksync::lock!(let mut region_guard = self.region_lock().lock());
-        ksync::lock!(let mut guard = self.lock().lock());
+        ksync::lock!(let mut region_guard = this.region_lock().lock());
+        ksync::lock!(let mut guard = this.lock_lock());
         let region_token = region_guard.token_mut();
-        let token = guard.token_mut();
 
-        if self.root_vmar_locked(token).is_none() {
+        if guard.root_vmar().is_none() {
             let root_vmar = VmAddressRegion::create_root_locked(
-                self,
+                this,
                 region_token,
-                token,
+                guard.as_mut().token_mut(),
                 vmar_flag::CAN_MAP_SPECIFIC,
             )?;
-            // SAFETY: The aspace lock is held.
-            *unsafe { self.state().root_vmar.get_mut(token) } = Some(root_vmar);
+            *guard.as_mut().root_vmar_mut() = Some(root_vmar);
             return Ok(());
         }
         hint::cold_path();
@@ -837,8 +878,8 @@ impl VmAspace {
     }
 
     fn initialize_aslr(&self) {
-        let seed: &[u8; Prng::MIN_ENTROPY] = &self.state().aslr_config.seed;
-        self.state().aslr_prng.add_entropy(seed);
+        let seed: &[u8; Prng::MIN_ENTROPY] = &self.aslr_config.seed;
+        self.aslr_prng.add_entropy(seed);
     }
 
     fn create_aslr_config(type_: Type) -> AslrConfig {
@@ -876,10 +917,10 @@ impl VmAspace {
     ///
     /// Panics if called on the kernel address space.
     pub fn destroy(&self) -> Result<(), Status> {
-        self.canary().assert();
+        self.canary.assert();
         ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
-        // `KERNEL_ASPACE` holds a `RefPtr` adopted from static `KERNEL_ROOT_VMAR` storage that
-        // must never be released.
+        // The root VMAR of `KERNEL_ASPACE` is the static `KERNEL_ROOT_VMAR`, which must never be
+        // destroyed.
         assert!(!ptr::eq(self, KERNEL_ASPACE.as_ptr()));
 
         ksync::lock!(let mut region_guard = self.region_lock().lock());
@@ -890,7 +931,7 @@ impl VmAspace {
         // Don't let a vDSO mapping prevent destroying a VMAR
         // when the whole process is being destroyed.
         // SAFETY: The aspace lock is held.
-        drop(unsafe { self.state().vdso_code_mapping.get_mut(token) }.take());
+        drop(unsafe { self.vdso_code_mapping.get_mut(token) }.take());
 
         // tear down and free all of the regions in our address space
         if let Some(root_vmar) = self.root_vmar_locked(token).cloned() {
@@ -903,10 +944,10 @@ impl VmAspace {
             }
         }
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().aspace_destroyed.get_mut(token) } = true;
+        *unsafe { self.aspace_destroyed.get_mut(token) } = true;
 
         // SAFETY: The aspace lock is held.
-        drop(unsafe { self.state().root_vmar.get_mut(token) }.take());
+        drop(unsafe { self.root_vmar.get_mut(token) }.take());
 
         // Now that we've removed all mappings we can put the arch aspace into a sort of read-only
         // mode.
@@ -918,104 +959,27 @@ impl VmAspace {
         Ok(())
     }
 
-    /// Runs the destructor of the address space.
-    ///
-    /// # Safety
-    ///
-    /// `this` points to a `VmAspace` with no references left, whose canary and state are
-    /// initialized and not used afterwards. The address space was destroyed via
-    /// [`destroy`](Self::destroy), is not active on any CPU, and no unified address space built
-    /// from it is still live; once the last reference is dropped, the invariants on the
-    /// `aspace_destroyed` and `arch_aspace` fields of `VmAspaceState` guarantee these three.
-    unsafe fn destruct(this: NonNull<Self>) {
-        {
-            // SAFETY: `this` points to a live `VmAspace`.
-            let aspace = unsafe { this.as_ref() };
-            aspace.canary().assert();
-            ltracef!("{:p} '{}'\n", aspace, zr::from_utf8_lossy(aspace.name_ptr().to_bytes()));
-
-            // pop it out of the global aspace list
-            aspace.aspaces_list_erase();
-        }
-
-        // SAFETY: `this` points to a live `VmAspace`.
-        let state_ptr = unsafe { Self::state_ptr(this) };
-        // we have to have already been destroyed before freeing
-        // SAFETY: `state_ptr` points to the live `VmAspaceState`, and no reference to it or to
-        // these fields is live during each check.
-        unsafe {
-            debug_assert!(*(*state_ptr).aspace_destroyed.get_inner_mut());
-            debug_assert!((*state_ptr).vdso_code_mapping.get_inner_mut().is_none());
-            debug_assert!((*state_ptr).root_vmar.get_inner_mut().is_none());
-        }
-
-        // SAFETY: `this` points to a live `VmAspace`.
-        let aspace = unsafe { this.as_ref() };
-
-        // destroy the arch portion of the aspace
-        // TODO(teisenbe): Move this to `destroy()`. Currently can't move since
-        // `ProcessDispatcher` calls `destroy()` from the context of a thread in the
-        // aspace and `harvest_all_user_accessed_bits` assumes the `arch_aspace` is valid if
-        // the aspace is in the global list.
-        // SAFETY: By the `# Safety` contract, the aspace is not active on any CPU, it was
-        // destroyed, which removed its mappings, and no unified aspace that depends on it is live.
-        // It has no references left and is not in the aspace list, so nothing else uses its arch
-        // aspace, which is not used afterwards.
-        let status = unsafe { aspace.arch_aspace().destroy() };
-        debug_assert!(status.is_ok());
-
-        debug_assert!(!aspace.is_high_memory_priority());
-
-        // SAFETY: `state_ptr` points to the live `VmAspaceState`, and no other reference to it is
-        // live. The state is initialized and not used afterwards.
-        unsafe { ptr::drop_in_place(state_ptr) };
-        // SAFETY: `this` is live, and its canary is initialized and not used afterwards.
-        unsafe { ptr::drop_in_place(Self::canary_ptr(this)) };
-    }
-
-    /// # Safety
-    ///
-    /// `this` points to a live `VmAspace`.
-    #[inline]
-    unsafe fn state_ptr(this: NonNull<Self>) -> *mut VmAspaceState {
-        // SAFETY: `this` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_state(this.as_ptr().cast()).cast() }
-    }
-
-    /// # Safety
-    ///
-    /// `this` points to a live `VmAspace`.
-    #[inline]
-    unsafe fn canary_ptr(this: NonNull<Self>) -> *mut VmAspaceCanary {
-        // SAFETY: `this` points to a live `VmAspace`.
-        unsafe { bindings::cpp_vm_aspace_canary(this.as_ptr().cast()).cast() }
-    }
-
     pub fn base(&self) -> usize {
-        self.state().base
+        self.base
     }
 
     pub fn size(&self) -> usize {
-        self.state().size
+        self.size
     }
 
     pub fn name_ptr(&self) -> &CStr {
         // SAFETY: `name` holds a NUL within its bounds.
-        unsafe { CStr::from_ptr(self.name_raw()) }
-    }
-
-    fn name_raw(&self) -> *const c_char {
-        self.state().name.as_ptr().cast()
+        unsafe { CStr::from_ptr(self.name.as_ptr().cast()) }
     }
 
     /// Returns a reference to the architecturally specific part of the address space
     /// (`ArchVmAspace`). This is internally locked and does not need to be guarded by the lock.
     pub fn arch_aspace(&self) -> &ArchVmAspace {
-        &self.state().arch_aspace
+        &self.arch_aspace
     }
 
     pub fn is_user(&self) -> bool {
-        self.state().type_ == Type::User
+        self.type_ == Type::User
     }
 
     /// Returns whether this aspace is a guest physical address space.
@@ -1023,7 +987,7 @@ impl VmAspace {
     /// TODO(https://fxbug.dev/42054461): Rationalize usage of `is_user` and `is_guest_physical`.
     #[inline]
     pub(crate) fn is_guest_physical(&self) -> bool {
-        self.state().type_ == Type::GuestPhysical
+        self.type_ == Type::GuestPhysical
     }
 
     #[inline]
@@ -1045,7 +1009,7 @@ impl VmAspace {
         token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> Option<&'a VmMapping> {
         // SAFETY: The aspace lock is held.
-        let last_fault = *unsafe { self.state().last_fault.get(token) };
+        let last_fault = *unsafe { self.last_fault.get(token) };
         // SAFETY: The aspace lock is held for `'a`, so by the `last_fault` invariant `last_fault`
         // points to an `Alive` `VmMapping` in the VMAR tree that stays allocated for `'a`.
         // `VmMapping` is only accessed through shared references.
@@ -1054,17 +1018,15 @@ impl VmAspace {
 
     pub(super) fn clear_last_fault_locked(&self, token: &mut LockToken<'_, VmAspaceLockClass>) {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().last_fault.get_mut(token) } = None;
+        *unsafe { self.last_fault.get_mut(token) } = None;
     }
 
-    pub(super) fn vdso_code_mapping_locked(
-        &self,
-        token: &LockToken<'_, VmAspaceLockClass>,
-    ) -> *const VmMapping {
+    pub(super) fn vdso_code_mapping_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
+    ) -> Option<&'a VmMapping> {
         // SAFETY: The aspace lock is held.
-        unsafe { self.state().vdso_code_mapping.get(token) }
-            .as_ref()
-            .map_or(ptr::null(), RefPtr::as_ptr)
+        unsafe { self.vdso_code_mapping.get(token) }.as_deref()
     }
 
     pub(super) fn set_vdso_code_mapping_locked(
@@ -1073,7 +1035,7 @@ impl VmAspace {
         mapping: RefPtr<VmMapping>,
     ) {
         // SAFETY: The aspace lock is held.
-        let vdso_code_mapping = unsafe { self.state().vdso_code_mapping.get_mut(token) };
+        let vdso_code_mapping = unsafe { self.vdso_code_mapping.get_mut(token) };
         debug_assert!(vdso_code_mapping.is_none());
         *vdso_code_mapping = Some(mapping);
     }
@@ -1085,11 +1047,7 @@ impl VmAspace {
         base: VAddr,
         size: usize,
     ) -> bool {
-        let vdso_code_mapping = self.vdso_code_mapping_locked(token);
-        if !vdso_code_mapping.is_null() {
-            // SAFETY: `vdso_code_mapping` is non-null and kept alive by `self` while the aspace
-            // lock (`token`) is held.
-            let vdso_code_mapping = unsafe { &*vdso_code_mapping };
+        if let Some(vdso_code_mapping) = self.vdso_code_mapping_locked(token) {
             return range_check::intersects_offset_len(
                 vdso_code_mapping.base().0 as u64,
                 vdso_code_mapping.size() as u64,
@@ -1102,26 +1060,26 @@ impl VmAspace {
     }
 
     pub fn is_aslr_enabled(&self) -> bool {
-        self.state().aslr_config.enabled
+        self.aslr_config.enabled
     }
 
     /// Expose the PRNG for ASLR to `VmAddressRegion`.
     #[inline]
     pub(crate) fn aslr_prng(&self) -> &Prng {
         debug_assert!(self.is_aslr_enabled());
-        &self.state().aslr_prng
+        &self.aslr_prng
     }
 
     /// Providing entropy bits for ASLR.
     #[inline]
     pub(crate) fn aslr_entropy_bits(&self, compact: bool) -> u8 {
-        let aslr_config = &self.state().aslr_config;
+        let aslr_config = &self.aslr_config;
         if compact { aslr_config.compact_entropy_bits } else { aslr_config.entropy_bits }
     }
 
     /// Returns true if this address space has been destroyed.
     pub fn is_destroyed(&self) -> bool {
-        ksync::lock!(let guard = self.state().lock_lock());
+        ksync::lock!(let guard = self.lock_lock());
         *guard.aspace_destroyed()
     }
 
@@ -1131,6 +1089,12 @@ impl VmAspace {
         // SAFETY: `KERNEL_ASPACE` is initialized during early boot in `vm_init_preheap` before any
         // caller invokes `kernel_aspace`.
         unsafe { KERNEL_ASPACE.get_unchecked() }
+    }
+
+    /// Returns a new reference to the singleton kernel address space. May only be called after
+    /// `vm_init_preheap`.
+    pub fn kernel_aspace_ref() -> RefPtr<VmAspace> {
+        RefPtr::from_ref(Self::kernel_aspace())
     }
 
     /// Gets the root VMAR (briefly acquires the aspace lock).
@@ -1148,18 +1112,19 @@ impl VmAspace {
         token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> Option<&'a RefPtr<VmAddressRegion>> {
         // SAFETY: The aspace lock is held.
-        unsafe { self.state().root_vmar.get(token) }.as_ref()
+        unsafe { self.root_vmar.get(token) }.as_ref()
     }
 
     /// Sets the per-thread address space pointer to this address space.
     ///
     /// # Safety
     ///
-    /// `thread` points to a live `Thread` that has not started running, no chain lock transaction
-    /// is active on this CPU, and while this aspace is assigned to the thread, it is statically
-    /// allocated or a reference to it is held elsewhere.
-    pub unsafe fn attach_to_thread(&self, thread: ThreadPtr) {
-        self.canary().assert();
+    /// `this` points to a live `VmAspace`. `thread` points to a live `Thread` that has not started
+    /// running, no chain lock transaction is active on this CPU, and while this aspace is assigned
+    /// to the thread, it is statically allocated or a reference to it is held elsewhere.
+    pub unsafe fn attach_to_thread(this: NonNull<Self>, thread: ThreadPtr) {
+        // SAFETY: `this` points to a live `VmAspace`.
+        unsafe { this.as_ref() }.canary.assert();
         let t = thread.as_raw();
 
         // Attach to thread is the one place where a different thread is allowed to
@@ -1182,7 +1147,7 @@ impl VmAspace {
         // SAFETY: The thread has not started running. Until this aspace is replaced, or the thread
         // is destroyed or has context-switched for the last time, it is statically allocated or a
         // reference to it is held elsewhere.
-        unsafe { proof.switch_aspace(self) };
+        unsafe { proof.switch_aspace(this) };
     }
 
     /// Dumps information about this address space to the kernel console.
@@ -1199,22 +1164,22 @@ impl VmAspace {
         token: &LockToken<'_, VmAspaceLockClass>,
         verbose: bool,
     ) {
-        self.canary().assert();
+        self.canary.assert();
         kprintln!(
             "as {:p} [{:#x} {:#x}] sz {:#x} typ {:u} ref {:d} '{:cs}' destroyed {:d}",
             self,
             self.base(),
             self.base().wrapping_add(self.size()).wrapping_sub(1),
             self.size(),
-            self.state().type_ as u32,
+            self.type_ as u32,
             self.ref_count().ref_count_debug(),
-            self.name_raw(),
+            self.name_ptr(),
             // SAFETY: The aspace lock is held.
-            *unsafe { self.state().aspace_destroyed.get(token) } as i32
+            *unsafe { self.aspace_destroyed.get(token) } as i32
         );
 
         // SAFETY: The aspace lock is held.
-        if verbose && let Some(root_vmar) = unsafe { self.state().root_vmar.get(token) }.as_ref() {
+        if verbose && let Some(root_vmar) = unsafe { self.root_vmar.get(token) }.as_ref() {
             root_vmar.dump_locked(region_token, token, 1, verbose);
         }
     }
@@ -1353,13 +1318,14 @@ impl VmAspace {
         // that guards the field. That lock is an exclusive mutex, so while `token` is borrowed
         // only this thread holds it, and the returned `Cell`, which lives no longer than that
         // borrow, is accessed by no other thread.
-        unsafe { self.state().pt_harvest_since_active.get(token) }
+        unsafe { self.pt_harvest_since_active.get(token) }
     }
 
     /// # Safety
     ///
     /// `self` is pinned, not in the aspace list and has an initialized arch aspace, and is erased
-    /// from the list before its arch aspace is destroyed or it is freed.
+    /// from the list before its arch aspace is destroyed or it is freed: it is owned by `RefPtr`s,
+    /// whose `recycle` erases it before dropping it, or is never dropped.
     unsafe fn aspaces_list_push_back(&self) {
         ksync::lock!(let mut guard = AspaceList::get().lock_lock());
         // SAFETY: `self` is not in any list, as its node is only used for the aspace list. It is
@@ -1371,7 +1337,8 @@ impl VmAspace {
     /// # Safety
     ///
     /// `self` is pinned, not in the aspace list and has an initialized arch aspace, and is erased
-    /// from the list before its arch aspace is destroyed or it is freed.
+    /// from the list before its arch aspace is destroyed or it is freed: it is owned by `RefPtr`s,
+    /// whose `recycle` erases it before dropping it, or is never dropped.
     unsafe fn aspaces_list_push_front(&self) {
         ksync::lock!(let mut guard = AspaceList::get().lock_lock());
         // SAFETY: `self` is not in any list, as its node is only used for the aspace list. It is
@@ -1525,7 +1492,7 @@ impl VmAspace {
         // caller is not holding any locks.
         lockdep::assert_no_locks_held();
 
-        self.canary().assert();
+        self.canary.assert();
         debug_assert!((flags & pf_flag::ACCESS) == 0);
         if self.is_guest_physical() {
             flags &= !pf_flag::USER;
@@ -1538,7 +1505,7 @@ impl VmAspace {
                 ksync::lock!(let mut guard = self.lock().lock());
                 let token = guard.token();
                 // SAFETY: The aspace lock is held.
-                debug_assert!(!*unsafe { self.state().aspace_destroyed.get(token) });
+                debug_assert!(!*unsafe { self.aspace_destroyed.get(token) });
                 // First check if we're faulting on the same mapping as last time to short-circuit
                 // the vmar walk.
                 let last_fault = match self.last_fault_locked(token) {
@@ -1559,7 +1526,7 @@ impl VmAspace {
                             .find_mapping_locked(guard.token(), VAddr(va))
                             .map(NonNull::from);
                         // SAFETY: The aspace lock is held.
-                        *unsafe { self.state().last_fault.get_mut(guard.as_mut().token_mut()) } =
+                        *unsafe { self.last_fault.get_mut(guard.as_mut().token_mut()) } =
                             found_mapping;
                         let token = guard.token();
                         self.last_fault_locked(token).map(|mapping| (mapping, token))
@@ -1654,7 +1621,7 @@ impl VmAspace {
         mut vmm_flags: u32,
         mut arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
-        self.canary().assert();
+        self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} vmm_flags 0x{:x} \
              arch_mmu_flags 0x{:x}\n",
@@ -1727,7 +1694,7 @@ impl VmAspace {
         vmm_flags: u32,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
-        self.canary().assert();
+        self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} vmm_flags 0x{:x} \
              arch_mmu_flags 0x{:x}\n",
@@ -1788,7 +1755,7 @@ impl VmAspace {
             return Err(Status::NOT_FOUND);
         };
 
-        let Some(mapping) = r.as_vm_mapping_ptr() else {
+        let Some(mapping) = r.into_vm_mapping() else {
             return Err(Status::BAD_STATE);
         };
         // Cache the VMO information for this mapping so that we can unpin. We must destroy the
@@ -1805,19 +1772,17 @@ impl VmAspace {
     /// VMAR in the tree that includes `va`.
     ///
     /// Returns `None` if the aspace has been destroyed or is not yet initialized.
-    pub fn find_region(&self, va: usize) -> Option<RefPtr<VmAddressRegionOrMapping>> {
+    pub fn find_region(&self, va: usize) -> Option<OwnedVmAddressRegionOrMapping> {
         let mut vmar = self.root_vmar()?;
         loop {
             let Some(next) = vmar.find_region(VAddr(va)) else {
-                return Some(VmAddressRegion::into_region_or_mapping(vmar));
+                return Some(vmar.into());
             };
 
-            if next.is_mapping() {
-                return Some(next);
-            }
-
-            vmar = VmAddressRegionOrMapping::into_vm_address_region(next)
-                .expect("region is not a vmar");
+            vmar = match next.into_region_or_mapping() {
+                Ok(region) => region,
+                Err(mapping) => return Some(mapping.into()),
+            };
         }
     }
 
@@ -1871,7 +1836,7 @@ impl VmAspace {
         vmm_flags: u32,
         arch_mmu_flags: ArchMmuFlags,
     ) -> Result<usize, Status> {
-        self.canary().assert();
+        self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} vmm_flags \
              {:#x} arch_mmu_flags {:#x}\n",
@@ -1949,13 +1914,13 @@ impl VmAspace {
 
     /// Returns the vDSO base address for this address space.
     pub fn vdso_base_address(&self) -> usize {
-        ksync::lock!(let guard = self.state().lock_lock());
+        ksync::lock!(let guard = self.lock_lock());
         guard.vdso_code_mapping().as_ref().map_or(0, |m| VDso::base_address(m, guard.token()))
     }
 
     /// Returns the vDSO code address for this address space.
     pub fn vdso_code_address(&self) -> usize {
-        ksync::lock!(let guard = self.state().lock_lock());
+        ksync::lock!(let guard = self.lock_lock());
         guard.vdso_code_mapping().as_ref().map_or(0, |m| m.base().0)
     }
 
@@ -1973,7 +1938,7 @@ impl VmAspace {
     pub fn is_high_memory_priority(&self) -> bool {
         // Relaxed ordering is sufficient because this counter is only used as a standalone
         // heuristic and does not synchronize access to any other state.
-        let val = self.state().high_priority_count.load(Ordering::Relaxed);
+        let val = self.high_priority_count.load(Ordering::Relaxed);
         debug_assert!(val >= 0);
         val != 0
     }
@@ -1989,13 +1954,13 @@ impl VmAspace {
         delta: i64,
     ) {
         // SAFETY: The aspace lock is held.
-        debug_assert!(!*unsafe { self.state().aspace_destroyed.get(token) });
+        debug_assert!(!*unsafe { self.aspace_destroyed.get(token) });
         self.change_high_priority_count(delta);
     }
 
     #[inline(never)]
     fn change_high_priority_count(&self, delta: i64) {
-        let old = self.state().high_priority_count.fetch_add(delta, Ordering::SeqCst);
+        let old = self.high_priority_count.fetch_add(delta, Ordering::SeqCst);
         if old == 0 {
             VM_ASPACE_HIGH_PRIORITY.add(1);
         } else if delta + old == 0 {
@@ -2006,7 +1971,7 @@ impl VmAspace {
 
     /// Finds the memory mapping for `vaddr` in this address space.
     pub fn find_mapping(&self, vaddr: usize) -> Option<RefPtr<VmMapping>> {
-        VmAddressRegionOrMapping::into_vm_mapping(self.find_region(vaddr)?)
+        self.find_region(vaddr)?.into_vm_mapping()
     }
 }
 
@@ -2060,51 +2025,6 @@ impl VmEnumerator for VmCounter {
     }
 }
 
-static KERNEL_ROOT_VMAR: LazyInit<VmAddressRegion, NoCheck> = LazyInit::uninit();
-
-/// # Safety
-///
-/// `kernel_aspace` is the kernel aspace. Must be called at most once, before any other use of
-/// the kernel root region. The last reference to the returned region must never be released.
-unsafe fn kernel_root_vmar_init(kernel_aspace: &VmAspace) -> RefPtr<VmAddressRegion> {
-    // SAFETY: `kernel_aspace` is the kernel aspace, and this is its only root region.
-    let init = unsafe { VmAddressRegion::new_kernel_root(kernel_aspace) };
-    // SAFETY: `KERNEL_ROOT_VMAR` is initialized at most once, before any other use.
-    let Ok(()) = unsafe { Pin::static_ref(&KERNEL_ROOT_VMAR).init_pin(init) };
-    // SAFETY: `KERNEL_ROOT_VMAR` is initialized and has not been adopted, and its last reference
-    // is never released, so it is never recycled.
-    unsafe { RefPtr::adopt_raw(KERNEL_ROOT_VMAR.as_ptr()) }
-}
-
-/// # Safety
-///
-/// `canary_storage` is uninitialized, and `storage` points to valid, aligned, uninitialized storage
-/// for a `VmAspaceState`. `storage` is not moved, reused or deallocated until it is dropped by
-/// `rust_vm_aspace_destruct`. `base`, `size` and `type_` define a valid
-/// address space configuration, and the `ArchVmAspace` lifecycle is upheld. `name` points to
-/// `name_len` bytes that are valid for reads and not modified during the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_state_init(
-    canary_storage: &mut MaybeUninit<VmAspaceCanary>,
-    storage: *mut MaybeUninit<VmAspaceState>,
-    base: usize,
-    size: usize,
-    type_: Type,
-    name: *const c_char,
-    name_len: usize,
-) {
-    canary_storage.write(VmAspaceCanary::new());
-    // SAFETY: `name` points to `name_len` bytes that are valid for reads and not modified during
-    // the call.
-    let name = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), name_len) };
-    // SAFETY: `base`, `size` and `type_` define a valid address space configuration, and the
-    // `ArchVmAspace` lifecycle is upheld.
-    let init = unsafe { VmAspaceState::new(base, size, type_, name) };
-    // SAFETY: `storage` points to valid, aligned, uninitialized storage for a `VmAspaceState`
-    // that is not moved, reused or deallocated until it is dropped by `rust_vm_aspace_destruct`.
-    let Ok(()) = unsafe { init.__pinned_init(storage.cast::<VmAspaceState>()) };
-}
-
 /// # Safety
 ///
 /// `name` is null or points to a NUL-terminated string that is not modified during the call.
@@ -2138,15 +2058,15 @@ unsafe extern "C" fn rust_vm_aspace_create_with_opts(
 
 /// # Safety
 ///
-/// `this` points to a `VmAspace` with no references left, whose canary and state are initialized
-/// and not used afterwards. The address space was destroyed via `destroy`, is not active on any
-/// CPU, and no unified address space built from it is still live; once the last reference is
-/// dropped, the invariants on the `aspace_destroyed` and `arch_aspace` fields of `VmAspaceState`
-/// guarantee these three.
+/// `this` points to a `VmAspace` other than the kernel aspace whose last reference was released:
+/// it is in storage returned by `allocate_exposed`, has no references left and is not used
+/// afterwards. As `VmAspace::new` requires, its arch aspace has no mappings left unless it is
+/// unified, and by the invariant on its `arch_aspace` field, it is not active on any CPU and no
+/// unified address space built from it is live.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_aspace_destruct(this: NonNull<VmAspace>) {
-    // SAFETY: The caller upholds the requirements of `destruct`.
-    unsafe { VmAspace::destruct(this) }
+unsafe extern "C" fn rust_vm_aspace_recycle(this: NonNull<VmAspace>) {
+    // SAFETY: The caller upholds the requirements of `recycle`.
+    unsafe { VmAspace::recycle(this) }
 }
 
 #[unsafe(no_mangle)]
@@ -2160,13 +2080,18 @@ extern "C" fn rust_vm_aspace_kernel_aspace() -> *mut VmAspace {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_name(this: &VmAspace) -> *const c_char {
-    this.name_raw()
+extern "C" fn rust_vm_aspace_is_user(this: &VmAspace) -> bool {
+    this.is_user()
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_is_user(this: &VmAspace) -> bool {
-    this.is_user()
+extern "C" fn rust_vm_aspace_arch_aspace(this: &VmAspace) -> &ArchVmAspace {
+    this.arch_aspace()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_aspace_lock(this: &VmAspace) -> &VmAspaceMutex {
+    this.lock()
 }
 
 #[unsafe(no_mangle)]
@@ -2183,8 +2108,8 @@ extern "C" fn rust_vm_aspace_is_destroyed(this: &VmAspace) -> bool {
 extern "C" fn rust_vm_aspace_find_region(
     this: &VmAspace,
     va: usize,
-) -> Option<RefPtr<VmAddressRegionOrMapping>> {
-    this.find_region(va)
+) -> Option<NonNull<RegionOrMappingCommon>> {
+    this.find_region(va).map(OwnedVmAddressRegionOrMapping::into_raw)
 }
 
 /// # Safety

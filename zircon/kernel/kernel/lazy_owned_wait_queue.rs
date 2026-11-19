@@ -43,7 +43,10 @@ pub unsafe trait OwqPoolAccess {
 /// Occupies no storage.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
-pub struct GlobalOwqPoolAccess;
+pub struct GlobalOwqPoolAccess {
+    /// `improper_ctypes` rejects a fieldless struct.
+    _ffi: PhantomData<()>,
+}
 
 // SAFETY: `pool` always returns the global pool, which is never destroyed.
 unsafe impl OwqPoolAccess for GlobalOwqPoolAccess {
@@ -121,7 +124,7 @@ impl LazyOwnedWaitQueue {
     /// Creates an empty `LazyOwnedWaitQueue` that borrows from the global pool.
     pub const fn new() -> Self {
         Self {
-            pool_access: GlobalOwqPoolAccess,
+            pool_access: GlobalOwqPoolAccess { _ffi: PhantomData },
             ptr: AtomicPtr::new(ptr::null_mut()),
             _pin: PhantomData,
         }

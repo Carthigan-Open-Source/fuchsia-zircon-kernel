@@ -247,7 +247,7 @@ pub fn sys_process_read_memory(
         )
     })?;
 
-    let aspace = process.aspace_at(vaddr).ok_or(Status::BAD_STATE)?;
+    let aspace = process.aspace_at(vaddr);
 
     let vm_mapping = aspace.find_mapping(vaddr).ok_or(Status::NOT_FOUND)?;
 
@@ -299,7 +299,7 @@ pub fn sys_process_write_memory(
         )
     })?;
 
-    let aspace = process.aspace_at(vaddr).ok_or(Status::BAD_STATE)?;
+    let aspace = process.aspace_at(vaddr);
 
     let vm_mapping = aspace.find_mapping(vaddr).ok_or(Status::NOT_FOUND)?;
 

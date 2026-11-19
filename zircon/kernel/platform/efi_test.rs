@@ -33,8 +33,8 @@ mod tests {
         // This test aims to prevent EFI support from being silently dropped.
 
         // Grab our current aspace.
-        // SAFETY: The reference is only compared by address below, after the guard restores it.
-        let old_aspace = unsafe { thread::current_active_aspace() };
+        // SAFETY: The calling CPU has a valid, initialized current thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
 
         // Attempt to fetch EFI services.
         // SAFETY: `services` is scoped to this stack frame (strictly LIFO), the thread's previous
@@ -51,11 +51,8 @@ mod tests {
             unsafe { services.reset() };
 
             // Make sure it actually did.
-            // SAFETY: The reference is only compared by address.
-            expect_eq!(
-                old_aspace.map_or(ptr::null(), ptr::from_ref),
-                unsafe { thread::current_active_aspace() }.map_or(ptr::null(), ptr::from_ref)
-            );
+            // SAFETY: The calling CPU has a valid, initialized current thread.
+            expect_true!(old_aspace == unsafe { thread::current_active_aspace_ptr() });
         } else {
             kprint!("Unknown if EFI is expected to be supported on platform. Skipping test.\n");
         }

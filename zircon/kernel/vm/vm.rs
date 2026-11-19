@@ -21,6 +21,7 @@ use boot_options::BootOptions;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::hint;
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use debug::ltrace_entry;
 use fbl::RefPtr;
@@ -81,7 +82,7 @@ unsafe impl Sync for TemporaryHandoffVmar {}
 static TEMPORARY_HANDOFF_VMAR: TemporaryHandoffVmar = TemporaryHandoffVmar(UnsafeCell::new(None));
 
 /// Declare storage for the kernel's heap VMAR. Maybe unused if virtual heap is disabled.
-static KERNEL_HEAP_VMAR: LazyInit<VmAddressRegion, NoCheck> = LazyInit::uninit();
+pub(super) static KERNEL_HEAP_VMAR: LazyInit<VmAddressRegion, NoCheck> = LazyInit::uninit();
 
 /// Whether the virtual heap is enabled. Initialized once during single-threaded `vm_init_preheap`.
 static USING_VIRTUAL_HEAP: LazyInit<bool, NoCheck> = LazyInit::uninit();
@@ -276,10 +277,7 @@ pub(crate) unsafe fn vm_init_preheap() {
 
     let root_vmar = VmAspace::kernel_aspace().root_vmar().expect("kernel root VMAR initialized");
 
-    // Hold the vmar in a temporary refptr until we can activate it. Activating it will cause the
-    // address space to acquire a refptr allowing us to then safely drop our ref without triggering
-    // the object to get destroyed.
-    let vmar: RefPtr<VmAddressRegion>;
+    let vmar: ManuallyDrop<RefPtr<VmAddressRegion>>;
 
     // SAFETY: The caller guarantees `gPhysHandoff` is valid throughout `vm_init_preheap`.
     let heap_vmar = unsafe { PhysHandoff::get() }.heap_vmar();
@@ -292,20 +290,26 @@ pub(crate) unsafe fn vm_init_preheap() {
         let heap_bytes = heap_vmar.size;
         // The heap has nothing to initialize later and we can create this from the beginning with
         // only read and write and no execute.
-        let init = VmAddressRegion::new_child(
-            &root_vmar,
-            kernel_heap_base,
-            heap_bytes,
-            vmar_flag::CAN_MAP_SPECIFIC | vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
-            b"kernel heap",
-        );
+        // SAFETY: The region is initialized in the static `KERNEL_HEAP_VMAR`, whose last
+        // reference is never released: the reference adopted below is held in `ManuallyDrop` and
+        // never released.
+        let init = unsafe {
+            VmAddressRegion::new_child(
+                &root_vmar,
+                kernel_heap_base,
+                heap_bytes,
+                vmar_flag::CAN_MAP_SPECIFIC | vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
+                b"kernel heap",
+            )
+        };
         // SAFETY: `KERNEL_HEAP_VMAR` is initialized at most once during single-threaded early boot
         // before any access.
         let Ok(()) = unsafe { Pin::static_ref(&KERNEL_HEAP_VMAR).init_pin(init) };
-        // SAFETY: `KERNEL_HEAP_VMAR` was just initialized and has not been adopted yet. Activating
-        // it below acquires a permanent reference in `root_vmar` (asserted before `vmar` drops),
-        // ensuring `VmAddressRegion::recycle` is never invoked on static storage.
-        vmar = unsafe { RefPtr::adopt_raw(KERNEL_HEAP_VMAR.as_ptr()) };
+        // SAFETY: `KERNEL_HEAP_VMAR` was just initialized and has not been adopted yet. The
+        // reference is held in `ManuallyDrop` and never released, so `VmAddressRegion::recycle` is
+        // never invoked on static storage.
+        vmar = ManuallyDrop::new(unsafe { RefPtr::adopt_raw(KERNEL_HEAP_VMAR.as_ptr()) });
+        vmar.trace_new();
         {
             ksync::lock!(let mut region_guard = vmar.region_lock().lock());
             ksync::lock!(let mut guard = vmar.lock().lock());

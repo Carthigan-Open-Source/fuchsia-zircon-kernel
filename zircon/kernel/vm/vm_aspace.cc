@@ -5,23 +5,11 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_aspace.h"
 
-#include <trace.h>
 #include <zircon/types.h>
 
 #include <vm/vm_address_region.h>
 
-#include "vm_priv.h"
-
 #include <ktl/enforce.h>
-
-#define LOCAL_TRACE VM_GLOBAL_TRACE(0)
-
-__NO_INLINE VmAspace::VmAspace(vaddr_t base, size_t size, Type type, const char* name,
-                               size_t name_len) {
-  rust_vm_aspace_state_init(&canary_storage_, &opaque_storage_, base, size, type, name, name_len);
-
-  LTRACEF("%p '%s'\n", this, this->name());
-}
 
 fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type, const char* name,
                                        ShareOpt share_opt) {
@@ -31,8 +19,6 @@ fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type, con
 fbl::RefPtr<VmAspace> VmAspace::Create(Type type, const char* name) {
   return fbl::ImportFromRawPtr(rust_vm_aspace_create(type, name));
 }
-
-VmAspace::~VmAspace() { rust_vm_aspace_destruct(this); }
 
 fbl::RefPtr<VmAddressRegion> VmAspace::RootVmar() {
   return fbl::ImportFromRawPtr(rust_vm_aspace_root_vmar(this));

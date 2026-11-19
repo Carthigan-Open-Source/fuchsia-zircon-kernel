@@ -150,8 +150,7 @@ fn map(
     debug_assert!(map.vmar.is_none());
 
     // get a handle to the root vmar
-    let vmar =
-        VmAspace::kernel_aspace().root_vmar().and_then(|root| root.as_vm_address_region()).unwrap();
+    let vmar = VmAspace::kernel_aspace().root_vmar().unwrap();
 
     // create a vmar with enough padding for a page before and after the stack
     let kstack_vmar = vmar.create_sub_vmar(

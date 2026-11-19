@@ -6,12 +6,11 @@
 
 use core::marker::PhantomData;
 use core::{hint, mem, ptr};
-use fbl::RefPtr;
 use ksync::LockToken;
 
 use super::vm_address_region::region_list::{self, Cursor};
 use super::vm_address_region::{
-    LifeCycleState, RegionOrMapping, VmAddressRegion, VmAddressRegionOrMapping,
+    LifeCycleState, OwnedVmAddressRegionOrMapping, VmAddressRegion, VmAddressRegionOrMapping,
 };
 use super::vm_aspace::VmAspaceLockClass;
 use super::vm_mapping::VmMapping;
@@ -31,17 +30,17 @@ pub(crate) trait VmAddressRegionEnumeratorType {
 pub(crate) struct VmarsAndMappings;
 
 impl VmAddressRegionEnumeratorType for VmarsAndMappings {
-    type Item<'b> = &'b VmAddressRegionOrMapping;
+    type Item<'b> = VmAddressRegionOrMapping<'b>;
     const YIELDS_VMARS: bool = true;
 
     #[inline]
     fn from_mapping(mapping: &VmMapping) -> Self::Item<'_> {
-        mapping
+        VmAddressRegionOrMapping::Mapping(mapping)
     }
 
     #[inline]
     fn from_vmar(vmar: &VmAddressRegion) -> Option<Self::Item<'_>> {
-        Some(vmar)
+        Some(VmAddressRegionOrMapping::Region(vmar))
     }
 }
 
@@ -71,7 +70,7 @@ enum PauseState {
     /// Paused before `region_or_mapping`, which ends at `next_offset`.
     Paused {
         next_offset: usize,
-        region_or_mapping: RefPtr<VmAddressRegionOrMapping>,
+        region_or_mapping: OwnedVmAddressRegionOrMapping,
     },
     /// Paused with nothing left to enumerate.
     PausedAtEnd,
@@ -207,11 +206,10 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
             }
 
             itr.next();
-            let downcast = curr.downcast();
             debug_assert!(curr.state_locked(token) == LifeCycleState::Alive);
 
-            match downcast {
-                RegionOrMapping::Mapping(mapping) => {
+            match curr {
+                VmAddressRegionOrMapping::Mapping(mapping) => {
                     // If the mapping is entirely before `min_addr`, do not run `on_mapping`.
                     // This can happen when a vmar contains `min_addr` but has mappings entirely
                     // below it. (Base addresses above `max_addr` are strictly handled by the
@@ -226,7 +224,7 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
                         ret = Some((T::from_mapping(mapping), self.depth));
                     }
                 }
-                RegionOrMapping::Region(vmar) => {
+                VmAddressRegionOrMapping::Region(vmar) => {
                     // Yield the vmar if its base is greater than or equal to our min. As we only
                     // yield vmars if requested, and a condition of it being requested is that
                     // iteration not be happening part way into a VMAR, we can simply validate
@@ -255,7 +253,9 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
                 // the end of a sub-VMAR range, we ascend and continue iteration.
                 // SAFETY: `curr`'s parent is the VMAR whose region list `itr` points into, which is
                 // live while the aspace lock is held and no region list is modified.
-                let mut up = unsafe { &*curr.parent_locked(token) }.parent_locked(token);
+                let curr_parent = unsafe { curr.parent_ref_locked(token) };
+                // SAFETY: `curr` has a parent, as above.
+                let mut up = unsafe { curr_parent.unwrap_unchecked() }.parent_locked(token);
                 self.depth -= 1;
                 loop {
                     // SAFETY: `up` is the VMAR `self.depth - START_DEPTH` levels below `self.vmar`
@@ -264,7 +264,7 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
                     // `self.depth`, which is above `START_DEPTH`. So `up` is `self.vmar` or a VMAR
                     // in its tree, which is live because the aspace lock is held and no region
                     // list is modified.
-                    let up_vmar = unsafe { &*up };
+                    let up_vmar = unsafe { up.unwrap_unchecked().as_ref() };
                     let next_itr = region_list::upper_bound_locked(up_vmar, token, curr.base());
                     if next_itr.is_valid() {
                         self.itr = Some(Self::unbind_cursor(next_itr));
@@ -306,7 +306,7 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
             // after it.
             PauseState::Paused {
                 next_offset: next.base().0.wrapping_add(next.size()),
-                region_or_mapping: RefPtr::from_ref(next),
+                region_or_mapping: next.to_owned(),
             }
         } else {
             PauseState::PausedAtEnd
@@ -335,14 +335,17 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
                     self.depth = START_DEPTH;
                     region_list::include_or_higher(self.vmar, token, VAddr(self.min_addr))
                 } else {
-                    let parent = region_or_mapping.parent_locked(token);
-                    assert!(!parent.is_null());
+                    let parent = region_or_mapping
+                        .parent_locked(token)
+                        .expect("live child must have parent");
                     // SAFETY: `parent` is the parent of the live `region_or_mapping`, and the
                     // aspace lock is held.
-                    let parent = unsafe { &*parent };
+                    let parent = unsafe { parent.as_ref() };
                     let itr =
                         region_list::include_or_higher(parent, token, region_or_mapping.base());
-                    debug_assert!(itr.get().is_some_and(|r| ptr::eq(r, &*region_or_mapping)));
+                    debug_assert!(
+                        itr.get().is_some_and(|r| ptr::eq(r.common(), &*region_or_mapping))
+                    );
                     itr
                 };
                 self.itr = Some(Self::unbind_cursor(itr));

@@ -76,7 +76,7 @@ pub unsafe fn restricted_leave<T>(
 
     let up = ProcessDispatcher::get_current();
     // SAFETY: The process normal aspace remains valid for the current thread.
-    unsafe { vmm::set_active_aspace(Some(up.normal_aspace())) };
+    unsafe { vmm::set_active_aspace(Some(up.normal_aspace_ptr())) };
 
     ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => reason);
 
@@ -188,7 +188,7 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
     let up = ProcessDispatcher::get_current();
     // This check can be removed once the restricted mode tests can and do run with a restricted
     // aspace.
-    if let Some(restricted_aspace) = up.restricted_aspace() {
+    if let Some(restricted_aspace) = up.restricted_aspace_ptr() {
         // SAFETY: The restricted aspace remains valid while active.
         unsafe { vmm::set_active_aspace(Some(restricted_aspace)) };
     }
@@ -266,7 +266,7 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
 
     let up = ProcessDispatcher::get_current();
     // SAFETY: The process normal aspace remains valid for the current thread.
-    unsafe { vmm::set_active_aspace(Some(up.normal_aspace())) };
+    unsafe { vmm::set_active_aspace(Some(up.normal_aspace_ptr())) };
 
     let mut reason = zx_types::ZX_RESTRICTED_REASON_EXCEPTION;
     if let Some(report_ptr) = exception_report_ptr {

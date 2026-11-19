@@ -4550,13 +4550,13 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// a reference to it is held elsewhere (normally by this thread's process): other threads take
     /// new references to it through [`Self::get_aspace_ref_locked`].
     #[inline]
-    pub unsafe fn switch_aspace(&mut self, aspace: &VmAspace) -> Option<NonNull<VmAspace>> {
+    pub unsafe fn switch_aspace(&mut self, aspace: NonNull<VmAspace>) -> Option<NonNull<VmAspace>> {
         debug_assert!(self.state() == ThreadStateKind::Initial);
         // `Relaxed` is enough: other threads read `aspace` only while holding the thread lock,
         // which `self` proves is held, and this thread reads it only after it starts running, which
         // takes that lock again.
         let old_aspace = self.owner().aspace.load(Ordering::Relaxed);
-        self.owner().aspace.store(ptr::from_ref(aspace).cast_mut(), Ordering::Relaxed);
+        self.owner().aspace.store(aspace.as_ptr(), Ordering::Relaxed);
         NonNull::new(old_aspace)
     }
 
@@ -4804,14 +4804,8 @@ impl<'p> ChainLockProof<'p, Thread> {
         // SAFETY: Per rule #1 for `aspace` in `Thread::get_aspace_ref`, holding `self.owner()`'s
         // lock while `self.state() != ThreadStateKind::Death` guarantees that `cur_aspace` points
         // to a live, ref-counted `VmAspace` (`VmAspace: Recyclable`, kept alive by the thread's
-        // process or static storage) for the duration of `RefPtr::add_ref` incrementing its
-        // reference count. Constructing the `RefPtr` via `from_raw(cur_aspace)` rather than
-        // `from_ref` preserves `cur_aspace`'s mutable provenance for FFI callers
-        // (`rust_thread_get_aspace_ref_locked`).
-        Some(unsafe {
-            fbl::RefPtr::add_ref(&*cur_aspace);
-            fbl::RefPtr::from_raw(cur_aspace)
-        })
+        // process or static storage) for the duration of this call.
+        Some(unsafe { VmAspace::clone_from_ptr(cur_aspace) })
     }
 
     /// Returns a reference to this thread's [`ThreadState`].
@@ -8602,21 +8596,20 @@ unsafe fn current_fault(
     let user_thread = t_ref.user_thread.load(Ordering::Relaxed);
     // SAFETY: `t` is the running current thread on this CPU, and only the current thread mutates
     // its own `restricted_state` and `in_restricted` flag.
-    let containing_aspace: *const VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) }
-    {
-        t_ref.aspace.load(Ordering::Relaxed).cast_const()
+    let containing_aspace: &VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) } {
+        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast_const();
+        debug_assert!(!aspace.is_null(), "fault on pure kernel thread with no aspace");
+        // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on
+        // `Thread::get_aspace_ref`), `aspace` is non-null and kept alive by the thread's process
+        // (or the caller that attached a test address space via `current_switch_aspace`) for the
+        // duration of this fault call.
+        unsafe { aspace.as_ref_unchecked() }
     } else {
         // SAFETY: `user_thread` is non-null and holds a strong `RefPtr<ThreadDispatcher>` owned by
         // the running current thread `t` for the duration of this call.
         let user_thread = unsafe { &*user_thread };
-        user_thread.process().aspace_at(va).map_or(core::ptr::null(), core::ptr::from_ref)
+        user_thread.process().aspace_at(va)
     };
-    debug_assert!(!containing_aspace.is_null(), "fault on pure kernel thread with no aspace");
-    // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on `Thread::get_aspace_ref`),
-    // `containing_aspace` is non-null and kept alive by the thread's process (or the caller that
-    // attached a test address space via `current_switch_aspace`) for the duration of this fault
-    // call.
-    let containing_aspace = unsafe { &*containing_aspace };
 
     // Call the appropriate fault function on the containing address space.
     resolve_fault(containing_aspace)
@@ -9567,9 +9560,18 @@ pub unsafe fn current_restricted_state() -> *mut RestrictedState {
 ///   `'a`.
 #[inline]
 pub unsafe fn current_active_aspace<'a>() -> Option<&'a VmAspace> {
-    // SAFETY: Caller guarantees `current_get()` is a valid current thread and that the returned
+    // SAFETY: Caller guarantees the calling CPU has a valid current thread and that the returned
     // address space reference remains valid for `'a`.
-    unsafe { active_aspace(current_get()).as_ref() }
+    unsafe { current_active_aspace_ptr().map(|aspace| aspace.as_ref()) }
+}
+
+/// # Safety
+///
+/// The calling CPU must have a valid, initialized current [`Thread`].
+#[inline]
+pub unsafe fn current_active_aspace_ptr() -> Option<NonNull<VmAspace>> {
+    // SAFETY: Caller guarantees `current_get()` is a valid current thread.
+    NonNull::new(unsafe { active_aspace(current_get()) })
 }
 
 /// Switches the current thread's address space pointer without performing a hardware context
@@ -9581,8 +9583,8 @@ pub unsafe fn current_active_aspace<'a>() -> Option<&'a VmAspace> {
 /// `aspace` remains valid while attached to the current thread and that any replaced address space
 /// remains valid until any hardware MMU switch or reschedule away from it completes.
 #[inline]
-pub unsafe fn current_switch_aspace(aspace: &VmAspace) -> *mut VmAspace {
-    let ptr = core::ptr::from_ref(aspace).cast_mut();
+pub unsafe fn current_switch_aspace(aspace: &fbl::RefPtr<VmAspace>) -> *mut VmAspace {
+    let ptr = fbl::RefPtr::as_ptr(aspace).cast_mut();
     // SAFETY: Caller guarantees a valid current `Thread` and that `aspace` remains valid while
     // attached to it.
     unsafe { current_switch_aspace_raw(ptr) }
@@ -13469,18 +13471,18 @@ mod tests {
     /// Verifies native `current_switch_aspace` and `current_clear_aspace` round-trip.
     #[test]
     fn current_switch_and_clear_aspace_test() {
-        let kernel_aspace = crate::vm::vm_aspace::VmAspace::kernel_aspace();
-        let kernel_aspace_ptr = core::ptr::from_ref(kernel_aspace).cast_mut();
+        let kernel_aspace = crate::vm::vm_aspace::VmAspace::kernel_aspace_ref();
+        let kernel_aspace_ptr = fbl::RefPtr::as_ptr(&kernel_aspace).cast_mut();
 
         // Keep interrupts disabled across the temporary aspace swap so no IRQ or reschedule can
         // observe the test's transient `aspace` state. Restore `orig` before re-enabling
         // interrupts and running `expect_*!` assertions (which may log/allocate).
         let (orig, after_set, cleared, after_clear, after_restore) = {
             let _irqd = crate::arch_rs::InterruptDisableGuard::new();
-            // SAFETY: The current thread is live, `kernel_aspace` is `'static` (valid even if
-            // observed cross-CPU), interrupts are disabled so no reschedule or MMU switch occurs,
-            // and we restore `orig` before re-enabling interrupts.
-            let orig = unsafe { super::current_switch_aspace(kernel_aspace) };
+            // SAFETY: The current thread is live, the kernel aspace is never released (valid even
+            // if observed cross-CPU), interrupts are disabled so no reschedule or MMU switch
+            // occurs, and we restore `orig` before re-enabling interrupts.
+            let orig = unsafe { super::current_switch_aspace(&kernel_aspace) };
             // SAFETY: The current thread is live and interrupts are disabled.
             let after_set = unsafe { super::active_aspace(current_get()) };
             // SAFETY: The current thread is live and interrupts are disabled.

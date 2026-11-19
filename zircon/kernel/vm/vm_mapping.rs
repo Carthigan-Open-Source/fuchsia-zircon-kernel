@@ -16,8 +16,9 @@ use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
 use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
 use super::vm_address_region::{
-    LifeCycleState, MemoryPriority, VmAddressRegion, VmAddressRegionOrMapping, VmAspaceGuard, flag,
-    region_list,
+    LifeCycleState, MemoryPriority, RegionOrMappingCommon, VmAddressRegion,
+    VmAddressRegionOrMapping, VmAspaceGuard, allocate_exposed, flag, free_exposed,
+    pin_init_manually_drop, region_list,
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
@@ -34,7 +35,7 @@ use core::cell::{Cell, UnsafeCell};
 use core::cmp::{max, min};
 use core::hint;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -44,7 +45,7 @@ use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable}
 use kalloc::AllocError;
 use ksync::{KCell, LockToken};
 use libarch::store_memory_barrier;
-use pin_init::{PinInit, pin_data, pin_init_from_closure, stack_pin_init, stack_try_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};
 use vm_address_region_bindings as bindings;
 use vm_constants_rs as constants;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
@@ -64,12 +65,6 @@ pub enum Mergeable {
     No = 0,
     Yes = 1,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<Mergeable>() == core::mem::size_of::<bindings::VmMapping_Mergeable>()
-);
-zr::static_assert!(Mergeable::No as u8 == bindings::VmMapping_Mergeable::NO as u8);
-zr::static_assert!(Mergeable::Yes as u8 == bindings::VmMapping_Mergeable::YES as u8);
 
 /// The MMU flags of a protection region and where it ends.
 #[derive(Debug, Clone, Copy)]
@@ -120,13 +115,82 @@ enum ActivateInsertRegions {
 
 /// A representation of the mapping of a VMO into the address space
 #[pin_data(PinnedDrop)]
-#[repr(transparent)]
+#[repr(C)]
 pub struct VmMapping {
+    common: RegionOrMappingCommon,
+    canary: ManuallyDrop<Canary<{ fbl::magic(b"VMAP") }>>,
+    /// Whether this mapping may be merged with other adjacent mappings. A mergeable mapping is just
+    /// a region that can be represented by any `VmMapping` object, not specifically this one.
+    mergeable: KCell<Mergeable, VmAspaceLockClass>,
+    /// TODO(https://fxbug.dev/42106188): Tracks whether this mapping has been transitioned into a
+    /// private clone to allow for writes to safely be done without modifying a VMO that the mapping
+    /// does not have permission to.
+    private_clone: bool,
+    /// Tracks whether the `object` has been reset (i.e. is `None`) or not. `object` is always
+    /// `Some` at construction and only ever performs a single transition, which is to `None`, prior
+    /// to destruction. The reset of `object`, and hence the modification of this value, happens
+    /// under both the aspace lock and the `object` lock. See `page_fault` for usage of this.
+    object_reset: AtomicBool,
+    /// The protection flags of this mapping are tracked as a series of contiguous
+    /// virtual address ranges. Since the base address of the mapping is known (`base`),
+    /// we only need to store the flags for the first range, and then the start address
+    /// and flags for any subsequent ranges where the protections change.
+    ///
+    /// `first_region_arch_mmu_flags` holds the MMU flags for the interval starting
+    /// exactly at `base`. If the protection ranges are empty, these flags apply to the
+    /// entire mapping: `[base, base + size)`.
+    ///
+    /// This can be read with either lock held, but requires both locks to write it.
+    first_region_arch_mmu_flags: UnsafeCell<ArchMmuFlags>,
+    /// pointer and region of the object we are mapping.
+    /// The `object` cannot be immutable, as it gets reset, but logically it is a constant value
+    /// from construction until it gets reset, and then it stays `None` until the mapping is
+    /// destructed.
+    object: ManuallyDrop<UnsafeCell<Option<RefPtr<VmObject>>>>,
+    object_offset: u64,
+    /// Pointer to a `CurrentlyFaulting` object if the mapping is presently handling a page fault.
+    /// This is protected specifically by the `object` lock so that `aspace_unmap_locked_object` can
+    /// inspect it.
+    currently_faulting: KCell<Option<NonNull<CurrentlyFaulting<'static>>>, VmObjectLockClass>,
+    /// This can be read with either lock held, but requires both locks to write it.
     #[pin]
-    raw: Opaque<bindings::VmMapping>,
+    rest_protection_ranges: ManuallyDrop<ProtectionRanges>,
 }
 
-unsafe_pinned_drop_ffi!(VmMapping, bindings::cpp_vm_mapping_destruct);
+zr::static_assert!(offset_of!(VmMapping, common) == 0);
+
+#[pinned_drop]
+impl PinnedDrop for VmMapping {
+    #[inline]
+    fn drop(self: Pin<&mut Self>) {
+        // `canary`, `object` and `rest_protection_ranges` are `ManuallyDrop` and dropped here,
+        // before the compiler drops `common`, so that `common` and its `RefPtr<VmAspace>` are
+        // dropped last, as C++ destroys a derived class before its base.
+        let this = self.project();
+        // SAFETY: `canary` was initialized by `new`, this is its only drop as `PinnedDrop::drop`
+        // runs once, and it is not used after this.
+        unsafe { ManuallyDrop::drop(this.canary) };
+        ltracef!(
+            "{:p} aspace {:p} base {:#x} size {:#x}\n",
+            this.common,
+            &**this.common.aspace(),
+            this.common.base().0,
+            this.common.size()
+        );
+        if this.common.is_dead_mut() {
+            VM_MAPPINGS_STATE_DEAD.add(-1);
+        }
+        // SAFETY: `object` was initialized by `new`, this is its only drop as `PinnedDrop::drop`
+        // runs once, and it is not used after this.
+        unsafe { ManuallyDrop::drop(this.object) };
+        // SAFETY: The result is only used to drop `rest_protection_ranges` in place, which does not
+        // move it.
+        let rest_protection_ranges = unsafe { Pin::get_unchecked_mut(this.rest_protection_ranges) };
+        // SAFETY: `rest_protection_ranges` was initialized by `new`, this is its only drop as
+        // `PinnedDrop::drop` runs once, and it is not used after this.
+        unsafe { ManuallyDrop::drop(rest_protection_ranges) };
+    }
+}
 
 /// A B-Tree that records any transitions in protection. Each entry consists of a `usize` key and
 /// an `ArchMmuFlags` value. A node (addr, flags) means that the range starting at `addr` has the
@@ -138,6 +202,9 @@ struct ProtectionRanges {
     #[pin]
     raw: Opaque<bindings::VmMappingProtectionRanges>,
 }
+
+zr::static_assert!(size_of::<ProtectionRanges>() == constants::kVmMappingProtectionRangesSize);
+zr::static_assert!(align_of::<ProtectionRanges>() == constants::kVmMappingProtectionRangesAlign);
 
 unsafe_pinned_drop_ffi!(ProtectionRanges, bindings::cpp_vm_mapping_protection_ranges_destroy);
 
@@ -540,90 +607,25 @@ impl<'a> ProtectionRangesCursorMut<'a> {
     }
 }
 
-#[repr(C)]
-pub struct VmMappingState {
-    canary: Canary<{ fbl::magic(b"VMAP") }>,
-    /// Whether this mapping may be merged with other adjacent mappings. A mergeable mapping is just
-    /// a region that can be represented by any `VmMapping` object, not specifically this one.
-    mergeable: KCell<Mergeable, VmAspaceLockClass>,
-    /// TODO(https://fxbug.dev/42106188): Tracks whether this mapping has been transitioned into a
-    /// private clone to allow for writes to safely be done without modifying a VMO that the mapping
-    /// does not have permission to.
-    private_clone: bool,
-    /// Tracks whether the `object` has been reset (i.e. is `None`) or not. `object` is always
-    /// `Some` at construction and only ever performs a single transition, which is to `None`, prior
-    /// to destruction. The reset of `object`, and hence the modification of this value, happens
-    /// under both the aspace lock and the `object` lock. See `page_fault` for usage of this.
-    object_reset: AtomicBool,
-    /// The protection flags of this mapping are tracked as a series of contiguous
-    /// virtual address ranges. Since the base address of the mapping is known (`base`),
-    /// we only need to store the flags for the first range, and then the start address
-    /// and flags for any subsequent ranges where the protections change.
-    ///
-    /// `first_region_arch_mmu_flags` holds the MMU flags for the interval starting
-    /// exactly at `base`. If the protection ranges are empty, these flags apply to the
-    /// entire mapping: `[base, base + size)`.
-    ///
-    /// This can be read with either lock held, but requires both locks to write it.
-    first_region_arch_mmu_flags: UnsafeCell<ArchMmuFlags>,
-    /// pointer and region of the object we are mapping.
-    /// The `object` cannot be immutable, as it gets reset, but logically it is a constant value
-    /// from construction until it gets reset, and then it stays `None` until the mapping is
-    /// destructed.
-    object: UnsafeCell<Option<RefPtr<VmObject>>>,
-    object_offset: u64,
-    /// Pointer to a `CurrentlyFaulting` object if the mapping is presently handling a page fault.
-    /// This is protected specifically by the `object` lock so that `aspace_unmap_locked_object` can
-    /// inspect it.
-    currently_faulting: KCell<Option<NonNull<CurrentlyFaulting<'static>>>, VmObjectLockClass>,
-}
-
-::zr::static_assert_size_and_align!(
-    VmMappingState,
-    constants::kVmMappingStateSize,
-    constants::kVmMappingStateAlign,
-);
-
-impl VmMappingState {
-    fn new(
-        object: Option<RefPtr<VmObject>>,
-        object_offset: u64,
-        first_region_arch_mmu_flags: ArchMmuFlags,
-        private_clone: bool,
-        mergeable: Mergeable,
-    ) -> Self {
-        Self {
-            canary: Canary::new(),
-            mergeable: KCell::new(mergeable),
-            private_clone,
-            object_reset: AtomicBool::new(false),
-            first_region_arch_mmu_flags: UnsafeCell::new(first_region_arch_mmu_flags),
-            object: UnsafeCell::new(object),
-            object_offset,
-            currently_faulting: KCell::new(None),
-        }
-    }
-}
-
-// SAFETY: `allocate_uninit` allocates with `kalloc::Box`, and `recycle` and `recycle_uninit` free
-// with `kalloc::Box`.
+// SAFETY: `allocate_uninit` allocates with `allocate_exposed`, `recycle_uninit` frees with
+// `kalloc::Box` through the pointer `allocate_uninit` returned, and `recycle` frees with
+// `free_exposed`, so through any pointer to the mapping, whatever its provenance. Every `VmMapping`
+// is constructed in place by `RefPtr::pin_init` in storage that `allocate_uninit` returned.
 unsafe impl Recyclable for VmMapping {
     // Cold and out of line, so the destructor is not inlined into every `RefPtr` drop.
     #[cold]
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        // SAFETY: `ptr` was allocated as a `kalloc::Box`, has no references left and is not used
-        // afterwards.
-        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+        // SAFETY: `ptr` points to an initialized `VmMapping`, which is in storage that
+        // `allocate_exposed` returned, has no references left and is not used afterwards.
+        unsafe { free_exposed(ptr) }
     }
 }
 
 // SAFETY: As for `Recyclable` above.
 unsafe impl UninitRecyclable for VmMapping {
     fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
-        let ptr = kalloc::Box::into_raw(kalloc::Box::try_new_uninit()?);
-        // SAFETY: `Box::into_raw` returns a non-null pointer.
-        Ok(unsafe { NonNull::new_unchecked(ptr) })
+        allocate_exposed()
     }
 
     unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
@@ -641,12 +643,11 @@ impl HasRefCount for VmMapping {
 }
 
 impl Deref for VmMapping {
-    type Target = VmAddressRegionOrMapping;
+    type Target = RegionOrMappingCommon;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `VmAddressRegionOrMapping` is the first base of `VmMapping`.
-        unsafe { &*core::ptr::from_ref(self).cast() }
+        &self.common
     }
 }
 
@@ -668,7 +669,7 @@ impl VmMapping {
 
     /// private constructor, use `VmAddressRegion::create...()` instead
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
+    fn new(
         parent: &VmAddressRegion,
         private_clone: bool,
         base: usize,
@@ -679,29 +680,31 @@ impl VmMapping {
         arch_mmu_flags: ArchMmuFlags,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
-        let init = move |slot: *mut Self| {
-            // SAFETY: `slot` is valid, uninitialized storage for a `VmMapping` that is not moved
-            // until it is dropped.
-            unsafe {
-                bindings::cpp_vm_mapping_construct(
-                    slot.cast(),
-                    parent.as_ffi_ptr(),
-                    private_clone,
+        pin_init!(Self {
+            // SAFETY: The result is stored as the `common` field of this `VmMapping`, and
+            // `is_mapping` is `true`.
+            common: unsafe {
+                RegionOrMappingCommon::new(
                     base,
                     size,
                     vmar_flags,
-                    RefPtr::into_raw(vmo).cast_mut().cast(),
-                    vmo_offset,
-                    arch_mmu_flags,
-                    mergeable == Mergeable::Yes,
+                    parent.aspace(),
+                    Some(NonNull::from(parent)),
+                    true,
                 )
-            };
-            // SAFETY: `slot` was initialized above.
-            unsafe { &*slot }.trace_new(vmo_offset);
-            Ok(())
-        };
-        // SAFETY: `init` initializes every field of `slot` and never fails.
-        unsafe { pin_init_from_closure(init) }
+            },
+            canary: ManuallyDrop::new(Canary::new()),
+            mergeable: KCell::new(mergeable),
+            private_clone,
+            object_reset: AtomicBool::new(false),
+            first_region_arch_mmu_flags: UnsafeCell::new(arch_mmu_flags),
+            object: ManuallyDrop::new(UnsafeCell::new(Some(vmo))),
+            object_offset: vmo_offset,
+            currently_faulting: KCell::new(None),
+            // SAFETY: `PinnedDrop::drop` drops `rest_protection_ranges` in place, and no later
+            // initializer fails.
+            rest_protection_ranges <- unsafe { pin_init_manually_drop(ProtectionRanges::new()) },
+        })
     }
 
     /// private constructor, use `VmAddressRegion::create...()` instead
@@ -718,30 +721,25 @@ impl VmMapping {
         ranges: Pin<&mut ProtectionRanges>,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
-        let init = move |slot: *mut Self| {
-            // SAFETY: `slot` is valid, uninitialized storage for a `VmMapping` that is not moved
-            // until it is dropped.
-            unsafe {
-                bindings::cpp_vm_mapping_construct_with_ranges(
-                    slot.cast(),
-                    parent.as_ffi_ptr(),
-                    private_clone,
-                    base,
-                    size,
-                    vmar_flags,
-                    RefPtr::into_raw(vmo).cast_mut().cast(),
-                    vmo_offset,
-                    first_mmu_flags,
-                    ranges.as_ffi_ptr(),
-                    mergeable == Mergeable::Yes,
-                )
-            };
-            // SAFETY: `slot` was initialized above.
-            unsafe { &*slot }.trace_new(vmo_offset);
+        Self::new(
+            parent,
+            private_clone,
+            base,
+            size,
+            vmar_flags,
+            vmo,
+            vmo_offset,
+            first_mmu_flags,
+            mergeable,
+        )
+        .pin_chain(move |this| {
+            // SAFETY: `rest_protection_ranges` is structurally pinned inside its `ManuallyDrop`.
+            let rest_protection_ranges =
+                unsafe { this.project().rest_protection_ranges.map_unchecked_mut(|r| &mut **r) };
+            ProtectionRangesMut::new(rest_protection_ranges)
+                .move_from(&mut ProtectionRangesMut::new(ranges));
             Ok(())
-        };
-        // SAFETY: `init` initializes every field of `slot` and never fails.
-        unsafe { pin_init_from_closure(init) }
+        })
     }
 
     fn trace_new(&self, vmo_offset: u64) {
@@ -754,15 +752,6 @@ impl VmMapping {
             self.size(),
             vmo_offset
         );
-    }
-
-    fn as_ffi_ptr(&self) -> *mut bindings::VmMapping {
-        self.raw.get()
-    }
-
-    fn state(&self) -> &VmMappingState {
-        // SAFETY: `self` points to a live `VmMapping`.
-        unsafe { &*bindings::cpp_vm_mapping_state(self.as_ffi_ptr()).cast() }
     }
 
     /// Marks this mapping as being a candidate for merging, and will immediately attempt to merge
@@ -783,10 +772,11 @@ impl VmMapping {
         // Skip marking any vdso segments mergeable. Although there is currently only one vdso
         // segment and so it would never actually get merged, marking it mergeable is technically
         // incorrect.
-        if ptr::eq(
-            mapping.aspace().vdso_code_mapping_locked(guard.token()),
-            RefPtr::as_ptr(&mapping),
-        ) {
+        if mapping
+            .aspace()
+            .vdso_code_mapping_locked(guard.token())
+            .is_some_and(|m| ptr::eq(m, RefPtr::as_ptr(&mapping)))
+        {
             hint::cold_path();
             return;
         }
@@ -800,7 +790,7 @@ impl VmMapping {
 
     /// Returns the offset into the underlying VMO for this mapping.
     pub fn object_offset(&self) -> u64 {
-        self.state().object_offset
+        self.object_offset
     }
 
     fn first_region_arch_mmu_flags_locked(
@@ -808,7 +798,7 @@ impl VmMapping {
         _aspace_token: &LockToken<'_, VmAspaceLockClass>,
     ) -> ArchMmuFlags {
         // SAFETY: The aspace lock is held.
-        unsafe { *self.state().first_region_arch_mmu_flags.get() }
+        unsafe { *self.first_region_arch_mmu_flags.get() }
     }
 
     fn first_region_arch_mmu_flags_locked_object(
@@ -816,7 +806,7 @@ impl VmMapping {
         _object_token: &LockToken<'_, VmObjectLockClass>,
     ) -> ArchMmuFlags {
         // SAFETY: The object lock is held.
-        unsafe { *self.state().first_region_arch_mmu_flags.get() }
+        unsafe { *self.first_region_arch_mmu_flags.get() }
     }
 
     fn set_first_region_arch_mmu_flags_locked(
@@ -827,13 +817,13 @@ impl VmMapping {
     ) {
         // SAFETY: Both guarding locks are held.
         unsafe {
-            *self.state().first_region_arch_mmu_flags.get() = flags;
+            *self.first_region_arch_mmu_flags.get() = flags;
         }
     }
 
     fn mergeable_locked(&self, token: &LockToken<'_, VmAspaceLockClass>) -> Mergeable {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().mergeable.get(token) }
+        *unsafe { self.mergeable.get(token) }
     }
 
     fn set_mergeable_locked(
@@ -842,7 +832,7 @@ impl VmMapping {
         mergeable: Mergeable,
     ) {
         // SAFETY: The aspace lock is held.
-        *unsafe { self.state().mergeable.get_mut(token) } = mergeable;
+        *unsafe { self.mergeable.get_mut(token) } = mergeable;
     }
 
     #[inline]
@@ -850,13 +840,7 @@ impl VmMapping {
         &'a self,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> &'a ProtectionRanges {
-        // SAFETY: `self` is live, and the returned pointer points to a live `ProtectionRanges` that
-        // outlives `'a` and is not mutated during `'a`.
-        unsafe {
-            ProtectionRanges::from_raw_ref(bindings::cpp_vm_mapping_rest_protection_ranges_const(
-                self.as_ffi_ptr(),
-            ))
-        }
+        &self.rest_protection_ranges
     }
 
     #[inline]
@@ -864,13 +848,7 @@ impl VmMapping {
         &'a self,
         _token: &'a LockToken<'_, VmObjectLockClass>,
     ) -> &'a ProtectionRanges {
-        // SAFETY: `self` is live, and the returned pointer points to a live `ProtectionRanges` that
-        // outlives `'a` and is not mutated during `'a`.
-        unsafe {
-            ProtectionRanges::from_raw_ref(bindings::cpp_vm_mapping_rest_protection_ranges_const(
-                self.as_ffi_ptr(),
-            ))
-        }
+        &self.rest_protection_ranges
     }
 
     #[inline]
@@ -879,13 +857,9 @@ impl VmMapping {
         _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
     ) -> ProtectionRangesMut<'a> {
-        // SAFETY: `self` is live, and the returned pointer points to a live `ProtectionRanges` that
-        // outlives `'a` and that nothing else accesses during `'a`.
-        unsafe {
-            ProtectionRangesMut::from_raw(bindings::cpp_vm_mapping_rest_protection_ranges(
-                self.as_ffi_ptr(),
-            ))
-        }
+        // SAFETY: `self.rest_protection_ranges` is live for `'a`, and nothing else accesses it
+        // during `'a`.
+        unsafe { ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()) }
     }
 
     /// # Safety
@@ -898,21 +872,11 @@ impl VmMapping {
         _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
     ) -> (ProtectionRangesMut<'a>, &'a ProtectionRanges) {
-        // SAFETY: `self` is live, and the returned pointer points to a live `ProtectionRanges` that
-        // outlives `'a` and that nothing else accesses during `'a`.
-        let ranges = unsafe {
-            ProtectionRangesMut::from_raw(bindings::cpp_vm_mapping_rest_protection_ranges(
-                self.as_ffi_ptr(),
-            ))
-        };
-        // SAFETY: `other` is live, and the returned pointer points to a live `ProtectionRanges`
-        // that outlives `'a` and is not mutated during `'a`.
-        let other_ranges = unsafe {
-            ProtectionRanges::from_raw_ref(bindings::cpp_vm_mapping_rest_protection_ranges_const(
-                other.as_ffi_ptr(),
-            ))
-        };
-        (ranges, other_ranges)
+        // SAFETY: `self.rest_protection_ranges` is live for `'a`, and nothing else accesses it
+        // during `'a`.
+        let ranges =
+            unsafe { ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()) };
+        (ranges, &other.rest_protection_ranges)
     }
 
     /// Returns mutable handles to the protection ranges of both `self` and `other` under a single
@@ -928,16 +892,12 @@ impl VmMapping {
         _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
     ) -> (ProtectionRangesMut<'a>, ProtectionRangesMut<'a>) {
-        // SAFETY: `self` and `other` are live and distinct, and the returned pointers point to live
-        // `ProtectionRanges` that outlive `'a` and that nothing else accesses during `'a`.
+        // SAFETY: `self` and `other` are distinct, their protection ranges are live for `'a`, and
+        // nothing else accesses them during `'a`.
         unsafe {
             (
-                ProtectionRangesMut::from_raw(bindings::cpp_vm_mapping_rest_protection_ranges(
-                    self.as_ffi_ptr(),
-                )),
-                ProtectionRangesMut::from_raw(bindings::cpp_vm_mapping_rest_protection_ranges(
-                    other.as_ffi_ptr(),
-                )),
+                ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()),
+                ProtectionRangesMut::from_raw(other.rest_protection_ranges.as_ffi_ptr()),
             )
         }
     }
@@ -947,7 +907,7 @@ impl VmMapping {
         _token: &'a LockToken<'_, VmAspaceLockClass>,
     ) -> &'a Option<RefPtr<VmObject>> {
         // SAFETY: The aspace lock is held.
-        unsafe { &*self.state().object.get() }
+        unsafe { &*self.object.get() }
     }
 
     #[inline]
@@ -955,18 +915,32 @@ impl VmMapping {
         self.object_locked(token).as_ref().unwrap().lock_ref().raw_mutex().is_held()
     }
 
-    fn reset_object_locked(
+    /// Detaches from the object, clears the parent and transitions to `LifeCycleState::Dead`.
+    ///
+    /// # Safety
+    ///
+    /// `self` is not in the subregions of its parent, and `object_token` is for the object lock of
+    /// its `object`.
+    unsafe fn mark_dead_locked(
         &self,
-        _aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         _object_token: &mut LockToken<'_, VmObjectLockClass>,
     ) {
+        // detach from any object we have mapped. Note that we are holding the `aspace.lock()`
+        // so we will not race with other threads calling `vmo()`
         // SAFETY: Both the aspace lock and the object lock are held.
-        unsafe { *self.state().object.get() = None };
-        self.state().object_reset.store(true, Ordering::Relaxed);
+        unsafe { *self.object.get() = None };
+        self.object_reset.store(true, Ordering::Relaxed);
+
+        // mark ourself as dead
+        // SAFETY: `self` is not in the subregions of its parent, its `object` is `None`, and the
+        // object lock of the object it had is held.
+        unsafe { self.common.mark_dead_locked(region_token, aspace_token) };
     }
 
     fn object_reset(&self) -> bool {
-        self.state().object_reset.load(Ordering::Relaxed)
+        self.object_reset.load(Ordering::Relaxed)
     }
 
     fn currently_faulting<'s>(
@@ -974,7 +948,7 @@ impl VmMapping {
         token: &LockToken<'_, VmObjectLockClass>,
     ) -> Option<NonNull<CurrentlyFaulting<'s>>> {
         // SAFETY: The object lock is held.
-        let faulting = *unsafe { self.state().currently_faulting.get(token) };
+        let faulting = *unsafe { self.currently_faulting.get(token) };
         faulting.map(NonNull::cast::<CurrentlyFaulting<'s>>)
     }
 
@@ -989,7 +963,7 @@ impl VmMapping {
         faulting: Option<NonNull<CurrentlyFaulting<'_>>>,
     ) {
         // SAFETY: The object lock is held.
-        *unsafe { self.state().currently_faulting.get_mut(token) } =
+        *unsafe { self.currently_faulting.get_mut(token) } =
             faulting.map(NonNull::cast::<CurrentlyFaulting<'static>>);
     }
 
@@ -1012,7 +986,7 @@ impl VmMapping {
         &self,
         guard: Pin<&mut VmAspaceGuard<'_>>,
     ) -> AttributionCounts {
-        self.state().canary.assert();
+        self.canary.assert();
 
         if !self.is_alive_locked(guard.token()) {
             return AttributionCounts::default();
@@ -1031,7 +1005,7 @@ impl VmMapping {
     }
 
     pub fn get_attributed_memory(&self) -> AttributionCounts {
-        self.state().canary.assert();
+        self.canary.assert();
 
         ksync::lock!(let mut guard = self.lock().lock());
         self.get_attributed_memory_locked(guard.as_mut())
@@ -1040,7 +1014,7 @@ impl VmMapping {
     /// Convenience wrapper for `vmo().decommit_range()` with the necessary
     /// offset modification and locking.
     pub fn decommit_range(&self, offset: usize, len: usize) -> Result<(), Status> {
-        self.state().canary.assert();
+        self.canary.assert();
         ltracef!(
             "{:p} [{:#x}+{:#x}], offset {:#x}, len {:#x}\n",
             self as *const _,
@@ -1129,7 +1103,7 @@ impl VmMapping {
         len: u64,
         options: UnmapOptions,
     ) {
-        self.state().canary.assert();
+        self.canary.assert();
 
         // NOTE: must be acquired with the vmo lock held, but doesn't need to take
         // the address space lock, since it will not manipulate its location in the
@@ -1145,7 +1119,7 @@ impl VmMapping {
         // and will not be modified. Therefore it's correct to read it here for the purposes of an
         // assert, but cannot be expressed nicely with regular annotations.
         // SAFETY: The object lock is held.
-        debug_assert!(unsafe { (*self.state().object.get()).is_some() });
+        debug_assert!(unsafe { (*self.object.get()).is_some() });
 
         // In the case of unmapping known instances of the zero page check if this range intersects
         // with an in progress fault. If it does we can skip the unmap with the knowledge that the
@@ -1230,7 +1204,7 @@ impl VmMapping {
             len
         );
 
-        self.state().canary.assert();
+        self.canary.assert();
 
         // NOTE: must be acquired with the vmo lock held, but doesn't need to take
         // the address space lock, since it will not manipulate its location in the
@@ -1246,7 +1220,7 @@ impl VmMapping {
         // and will not be modified. Therefore it's correct to read it here for the purposes of an
         // assert, but cannot be expressed nicely with regular annotations.
         // SAFETY: The object lock is held.
-        debug_assert!(unsafe { (*self.state().object.get()).is_some() });
+        debug_assert!(unsafe { (*self.object.get()).is_some() });
 
         // If this doesn't support writing then nothing to be done, as we know we have no write
         // mappings.
@@ -1320,7 +1294,7 @@ impl VmMapping {
             len
         );
 
-        self.state().canary.assert();
+        self.canary.assert();
 
         // NOTE: must be acquired with the vmo lock held, but doesn't need to take
         // the address space lock, since it will not manipulate its location in the
@@ -1959,6 +1933,34 @@ impl VmMapping {
     }
 
     #[expect(clippy::too_many_arguments)]
+    pub(super) fn create(
+        parent: &VmAddressRegion,
+        private_clone: bool,
+        base: usize,
+        size: usize,
+        vmar_flags: u32,
+        vmo: RefPtr<VmObject>,
+        vmo_offset: u64,
+        arch_mmu_flags: ArchMmuFlags,
+        mergeable: Mergeable,
+    ) -> Option<RefPtr<VmMapping>> {
+        let init = Self::new(
+            parent,
+            private_clone,
+            base,
+            size,
+            vmar_flags,
+            vmo,
+            vmo_offset,
+            arch_mmu_flags,
+            mergeable,
+        );
+        let mapping = RefPtr::pin_init(init).ok()?;
+        mapping.trace_new(vmo_offset);
+        Some(mapping)
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn create_with_ranges(
         parent: &VmAddressRegion,
         private_clone: bool,
@@ -1983,7 +1985,9 @@ impl VmMapping {
             ranges,
             mergeable,
         );
-        RefPtr::pin_init(init).ok()
+        let mapping = RefPtr::pin_init(init).ok()?;
+        mapping.trace_new(vmo_offset);
+        Some(mapping)
     }
 
     /// Unmap a subset of the region of memory in the containing address space,
@@ -2004,19 +2008,19 @@ impl VmMapping {
         size: usize,
     ) -> Result<(), Status> {
         // `this` keeps us alive in case we drop the last reference when removing from our parent.
-        this.state().canary.assert();
+        this.canary.assert();
         debug_assert!(size != 0 && kernel_page::is_aligned(size) && kernel_page::is_aligned(base));
         debug_assert!(base >= this.base().0 && base - this.base().0 < this.size());
         debug_assert!(this.size() - (base - this.base().0) >= size);
-        debug_assert!(!this.parent_locked(aspace_token).is_null());
+        debug_assert!(this.parent_locked(aspace_token).is_some());
 
         if this.state_locked(aspace_token) != LifeCycleState::Alive {
             hint::cold_path();
             return Err(Status::BAD_STATE);
         }
 
-        // SAFETY: The parent points to a live `VmAddressRegion`.
-        let parent = unsafe { &*this.parent_locked(aspace_token) };
+        // SAFETY: An `Alive` mapping has a parent, which is a live `VmAddressRegion`.
+        let parent = unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
         debug_assert!(parent.lock_is_held());
         debug_assert!(parent.region_lock_is_held());
 
@@ -2036,7 +2040,7 @@ impl VmMapping {
             stack_pin_init!(let left_prot_ranges = ProtectionRanges::new());
             left = Self::create_with_ranges(
                 parent,
-                this.state().private_clone,
+                this.private_clone,
                 this.base().0,
                 base - this.base().0,
                 this.flags(),
@@ -2074,7 +2078,7 @@ impl VmMapping {
             let vmo = this.object_locked(aspace_token).clone().expect("object must be set");
             right = Self::create_with_ranges(
                 parent,
-                this.state().private_clone,
+                this.private_clone,
                 this.base().0 + offset,
                 this.size() - offset,
                 this.flags(),
@@ -2118,7 +2122,14 @@ impl VmMapping {
         if let Some(right) = &right {
             // SAFETY: `right` is kept alive by its `RefPtr` for the duration of the call, and no
             // child of `parent` has the same base as `right`.
-            unsafe { region_list::insert_region(parent, region_token, aspace_token, right)? };
+            unsafe {
+                region_list::insert_region(
+                    parent,
+                    region_token,
+                    aspace_token,
+                    right.as_region_or_mapping(),
+                )?
+            };
             if let Err(status) = object.add_mapping_locked(object_token, right) {
                 hint::cold_path();
                 // SAFETY: `right` is a child of `parent` and is kept alive by another reference.
@@ -2143,7 +2154,15 @@ impl VmMapping {
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference,
             // `left` is kept alive by its `RefPtr`, and `left` has the same base as `this` and does
             // not overlap with any other child of `parent`.
-            unsafe { region_list::replace_region(parent, region_token, aspace_token, this, left) };
+            unsafe {
+                region_list::replace_region(
+                    parent,
+                    region_token,
+                    aspace_token,
+                    this,
+                    left.as_region_or_mapping(),
+                )
+            };
         } else {
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning reference.
             unsafe { region_list::remove_region(parent, region_token, aspace_token, this) };
@@ -2229,14 +2248,18 @@ impl VmMapping {
 
         // Now finish destroying this mapping. We already updated the subregion list in the
         // parent.
-        let status = Self::destroy_locked_object(
-            this,
-            region_token,
-            aspace_token,
-            object_token,
-            DestroyUnmap::No,
-            DestroyRemoveFromParent::No,
-        );
+        // SAFETY: `this` is `Alive` and no longer in the subregions of its parent, and
+        // `object_token` is for the object lock of its `object`.
+        let status = unsafe {
+            Self::destroy_locked_object(
+                this,
+                region_token,
+                aspace_token,
+                object_token,
+                DestroyUnmap::No,
+                DestroyRemoveFromParent::No,
+            )
+        };
         assert!(status.is_ok());
 
         // Install the new mappings.
@@ -2246,7 +2269,11 @@ impl VmMapping {
                 debug_assert!(mapping.object_lock_is_held(aspace_token));
                 debug_assert!(mapping.region_lock_is_held());
                 // We already updated the parent region list and object mapping list.
-                mapping.activate_no_insert_locked(region_token, aspace_token, object_token);
+                // SAFETY: `mapping` is in `LifeCycleState::NotReady` and in the subregions of its
+                // parent, which is a live `VmAddressRegion`.
+                unsafe {
+                    mapping.activate_no_insert_locked(region_token, aspace_token, object_token)
+                };
             }
         };
         finish_mapping(&left);
@@ -2263,7 +2290,7 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `this` and `right_candidate` must have the same parent.
+    /// `this` and `right_candidate` must be children of the same parent.
     unsafe fn try_merge_right_neighbor_locked(
         this: &RefPtr<Self>,
         right_candidate: &RefPtr<Self>,
@@ -2301,7 +2328,7 @@ impl VmMapping {
         {
             return None;
         }
-        debug_assert!(this.state().private_clone == right_candidate.state().private_clone);
+        debug_assert!(this.private_clone == right_candidate.private_clone);
         // Aspace and VMO ranges need to be contiguous. Validate that the right candidate is
         // actually to the right in addition to checking that base+size lines up for single
         // scenario where `base() + size()` can overflow and becomes zero.
@@ -2346,15 +2373,15 @@ impl VmMapping {
             return None;
         }
 
-        // SAFETY: The parent points to a live `VmAddressRegion`.
-        let parent = unsafe { &*this.parent_locked(aspace_token) };
+        // SAFETY: `this` is a child of its parent, which is a live `VmAddressRegion`.
+        let parent = unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
         // SAFETY: An `Alive` mapping always has a backing `object`.
         let vmo = unsafe { this.object_locked(aspace_token).clone().unwrap_unchecked() };
         let object = RefPtr::as_ptr(&vmo);
         stack_pin_init!(let prot_ranges = ProtectionRanges::new());
         let Some(new_mapping) = Self::create_with_ranges(
             parent,
-            this.state().private_clone,
+            this.private_clone,
             this.base().0,
             this.size() + right_candidate.size(),
             this.flags(),
@@ -2424,14 +2451,18 @@ impl VmMapping {
 
             debug_assert!(right_candidate.region_lock_is_held());
             // First destroy the right hand mapping, and remove it from the parent.
-            let status = Self::destroy_locked_object(
-                right_candidate,
-                region_token,
-                aspace_token,
-                object_token,
-                DestroyUnmap::No,
-                DestroyRemoveFromParent::Yes,
-            );
+            // SAFETY: `right_candidate` is a child of `parent`, so `Alive`, and `object_token` is
+            // for the object lock of its `object`, which is the `object` of `this`.
+            let status = unsafe {
+                Self::destroy_locked_object(
+                    right_candidate,
+                    region_token,
+                    aspace_token,
+                    object_token,
+                    DestroyUnmap::No,
+                    DestroyRemoveFromParent::Yes,
+                )
+            };
             assert!(status.is_ok());
             debug_assert!(parent.lock_is_held());
             debug_assert!(parent.region_lock_is_held());
@@ -2444,19 +2475,33 @@ impl VmMapping {
             // `new_mapping` is kept alive by its `RefPtr`, and `new_mapping` has the same base as
             // `this` and does not overlap with any other child of `parent`.
             unsafe {
-                region_list::replace_region(parent, region_token, aspace_token, this, &new_mapping)
+                region_list::replace_region(
+                    parent,
+                    region_token,
+                    aspace_token,
+                    this,
+                    new_mapping.as_region_or_mapping(),
+                )
             };
-            let status = Self::destroy_locked_object(
-                this,
-                region_token,
-                aspace_token,
-                object_token,
-                DestroyUnmap::No,
-                DestroyRemoveFromParent::No,
-            );
+            // SAFETY: `this` is `Alive` and no longer in the subregions of `parent`, and
+            // `object_token` is for the object lock of its `object`.
+            let status = unsafe {
+                Self::destroy_locked_object(
+                    this,
+                    region_token,
+                    aspace_token,
+                    object_token,
+                    DestroyUnmap::No,
+                    DestroyRemoveFromParent::No,
+                )
+            };
             assert!(status.is_ok());
             debug_assert!(new_mapping.region_lock_is_held());
-            new_mapping.activate_no_insert_locked(region_token, aspace_token, object_token);
+            // SAFETY: `new_mapping` is in `LifeCycleState::NotReady` and in the subregions of its
+            // parent, `parent`, which is a live `VmAddressRegion`.
+            unsafe {
+                new_mapping.activate_no_insert_locked(region_token, aspace_token, object_token)
+            };
         }
 
         new_mapping.set_memory_priority_locked::<false>(aspace_token, old_priority);
@@ -2474,7 +2519,7 @@ impl VmMapping {
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
     ) {
-        this.state().canary.assert();
+        this.canary.assert();
 
         // Check that this mapping is mergeable and is currently in the correct lifecycle state.
         if this.mergeable_locked(aspace_token) == Mergeable::No
@@ -2484,14 +2529,14 @@ impl VmMapping {
             return;
         }
         // As a `VmMapping` if we are alive we by definition have a parent.
-        debug_assert!(!this.parent_locked(aspace_token).is_null());
+        debug_assert!(this.parent_locked(aspace_token).is_some());
 
         // We expect there to be a `RefPtr` to us held beyond the one for the wavl tree ensuring
         // that we cannot trigger our own destructor should we remove ourselves from the hierarchy.
         debug_assert!(this.ref_count().ref_count_debug() > 1);
 
-        // SAFETY: The parent points to a live `VmAddressRegion`.
-        let parent = unsafe { &*this.parent_locked(aspace_token) };
+        // SAFETY: An `Alive` mapping has a parent, which is a live `VmAddressRegion`.
+        let parent = unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
         debug_assert!(parent.lock_is_held());
         debug_assert!(parent.region_lock_is_held());
 
@@ -2536,7 +2581,7 @@ impl VmMapping {
         depth: u32,
         verbose: bool,
     ) {
-        self.state().canary.assert();
+        self.canary.assert();
         for _ in 0..depth {
             kprint::kprint!("  ");
         }
@@ -2589,21 +2634,24 @@ impl VmMapping {
 
     /// # Safety
     ///
-    /// No child of the parent has the same base as `self`, and `self` is kept alive by another
-    /// owning reference for the duration of the call.
+    /// `self` must be in `LifeCycleState::NotReady` with a live parent `VmAddressRegion`, no child
+    /// of the parent has the same base as `self`, and `self` is kept alive by another owning
+    /// reference for the duration of the call.
     pub(super) unsafe fn activate(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
     ) -> Result<(), Status> {
-        let object: *const VmObject =
-            self.object_locked(aspace_token).as_deref().expect("object must be set");
+        let object = NonNull::from_ref(
+            self.object_locked(aspace_token).as_deref().expect("object must be set"),
+        );
         // SAFETY: `object` is kept alive by the object reference of `self`, which `activate_locked`
         // does not reset.
-        let object = unsafe { &*object };
+        let object = unsafe { object.as_ref() };
         ksync::lock!(let mut guard = object.lock_ref().lock());
-        // SAFETY: No child of the parent has the same base as `self`, and `self` is kept alive by
-        // another owning reference for the duration of the call.
+        // SAFETY: `self` is in `LifeCycleState::NotReady` with a live parent, no child of the
+        // parent has the same base as `self`, and `self` is kept alive by another owning reference
+        // for the duration of the call.
         unsafe {
             self.activate_locked(
                 region_token,
@@ -2621,8 +2669,10 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// If `insert_region` is `Yes`, no child of the parent has the same base as `self`, and `self`
-    /// is kept alive by another owning reference for the duration of the call.
+    /// `self` must be in `LifeCycleState::NotReady` with a live parent `VmAddressRegion`. If
+    /// `insert_region` is `Yes`, no child of the parent has the same base as `self`, and `self` is
+    /// kept alive by another owning reference for the duration of the call. If `insert_region` is
+    /// `No`, `self` is already in the subregions of its parent.
     unsafe fn activate_locked(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -2632,10 +2682,10 @@ impl VmMapping {
     ) -> Result<(), Status> {
         debug_assert!(self.state_locked(aspace_token) == LifeCycleState::NotReady);
         let parent_ptr = self.parent_locked(aspace_token);
-        debug_assert!(!parent_ptr.is_null());
+        debug_assert!(parent_ptr.is_some());
 
-        // SAFETY: `parent_ptr` is valid for reads.
-        let parent = unsafe { &*parent_ptr };
+        // SAFETY: `self` has a parent, and `parent_ptr` is valid for reads.
+        let parent = unsafe { parent_ptr.unwrap_unchecked().as_ref() };
         debug_assert!(parent.lock_is_held());
         debug_assert!(parent.region_lock_is_held());
         // If inserting into the regions attempt that first before modifying any state, as it can
@@ -2643,10 +2693,18 @@ impl VmMapping {
         if insert_region == ActivateInsertRegions::Yes {
             // SAFETY: `self` is kept alive by another owning reference for the duration of the
             // call, and no child of `parent` has the same base as `self`.
-            unsafe { region_list::insert_region(parent, region_token, aspace_token, self)? };
+            unsafe {
+                region_list::insert_region(
+                    parent,
+                    region_token,
+                    aspace_token,
+                    self.as_region_or_mapping(),
+                )?
+            };
 
             let object = self.object_locked(aspace_token).as_ref().unwrap();
             if let Err(status) = object.add_mapping_locked(object_token, self) {
+                hint::cold_path();
                 // SAFETY: `self` is a child of `parent` and is kept alive by another owning
                 // reference for the duration of the call.
                 unsafe { region_list::remove_region(parent, region_token, aspace_token, self) };
@@ -2654,7 +2712,9 @@ impl VmMapping {
             }
         }
 
-        self.set_state_locked(region_token, aspace_token, LifeCycleState::Alive);
+        // SAFETY: `self` is in `LifeCycleState::NotReady` and in the subregions of its live
+        // parent, and its `object` is `Some`.
+        unsafe { self.set_alive_locked(region_token, aspace_token, object_token) };
 
         // Now that we have added a mapping to the VMO it's cache policy becomes fixed, and we can
         // read it and augment our `arch_mmu_flags`.
@@ -2688,14 +2748,20 @@ impl VmMapping {
 
     /// Wrapper for `activate_locked` that does not insert into the parent region, and
     /// therefore cannot fail.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be in `LifeCycleState::NotReady` and already in the subregions of its parent,
+    /// which is a live `VmAddressRegion`.
     #[inline]
-    fn activate_no_insert_locked(
+    unsafe fn activate_no_insert_locked(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         object_token: &mut LockToken<'_, VmObjectLockClass>,
     ) {
-        // SAFETY: `insert_region` is `No`.
+        // SAFETY: `self` is in `LifeCycleState::NotReady` and already in the subregions of its
+        // parent, which is a live `VmAddressRegion`, and `insert_region` is `No`.
         let status = unsafe {
             self.activate_locked(
                 region_token,
@@ -2712,18 +2778,25 @@ impl VmMapping {
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
     ) -> Result<(), Status> {
-        this.state().canary.assert();
+        this.canary.assert();
+        if this.state_locked(aspace_token) != LifeCycleState::Alive {
+            hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
         // Keep a `RefPtr` to the `object` so we know our lock remains valid.
         let object = this.object_locked(aspace_token).clone().expect("object must be set");
         ksync::lock!(let mut guard = object.lock_ref().lock());
-        Self::destroy_locked_object(
-            &this,
-            region_token,
-            aspace_token,
-            guard.as_mut().token_mut(),
-            DestroyUnmap::Yes,
-            DestroyRemoveFromParent::Yes,
-        )
+        // SAFETY: `this` is `Alive`, and `object_token` is for the object lock of its `object`.
+        unsafe {
+            Self::destroy_locked_object(
+                &this,
+                region_token,
+                aspace_token,
+                guard.as_mut().token_mut(),
+                DestroyUnmap::Yes,
+                DestroyRemoveFromParent::Yes,
+            )
+        }
     }
 
     /// Internal fully locked version of `destroy`. Has controls to both skip the arch aspace
@@ -2731,7 +2804,12 @@ impl VmMapping {
     /// the fine grained control needed when splitting, merging and replacing mappings.
     /// If `unmap` is `No` then this method is defined to never fail. `remove_region` does not
     /// impact success or failure of the operation.
-    fn destroy_locked_object(
+    ///
+    /// # Safety
+    ///
+    /// `this` must be `Alive`, and `object_token` is for the object lock of its `object`. If
+    /// `remove_region` is `No`, `this` is no longer in the subregions of its parent.
+    unsafe fn destroy_locked_object(
         this: &RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -2755,7 +2833,8 @@ impl VmMapping {
         // TODO(mcgrathr): Turn this into a policy-driven process-fatal case
         // at some point.  teisenbe@ wants to eventually make `zx_vmar_destroy`
         // never fail.
-        if core::ptr::eq(this.aspace().vdso_code_mapping_locked(aspace_token), this) {
+        if this.aspace().vdso_code_mapping_locked(aspace_token).is_some_and(|m| ptr::eq(m, this)) {
+            hint::cold_path();
             return Err(Status::ACCESS_DENIED);
         }
 
@@ -2780,10 +2859,11 @@ impl VmMapping {
         object.remove_mapping_locked(object_token, this);
 
         // Detach the region from the parent.
-        let parent_ptr = this.parent_locked(aspace_token);
-        if !parent_ptr.is_null() && remove_region == DestroyRemoveFromParent::Yes {
+        if let Some(parent_ptr) = this.parent_locked(aspace_token)
+            && remove_region == DestroyRemoveFromParent::Yes
+        {
             // SAFETY: `parent_ptr` is valid for reads.
-            let parent = unsafe { &*parent_ptr };
+            let parent = unsafe { parent_ptr.as_ref() };
             debug_assert!(parent.lock_is_held());
             debug_assert!(parent.region_lock_is_held());
             // SAFETY: `this` is a child of `parent` and is kept alive by another owning
@@ -2791,27 +2871,11 @@ impl VmMapping {
             unsafe { region_list::remove_region(parent, region_token, aspace_token, this) };
         }
 
-        // detach from any object we have mapped. Note that we are holding the `aspace.lock()`
-        // so we will not race with other threads calling `vmo()`
-        this.reset_object_locked(aspace_token, object_token);
-
-        // mark ourself as dead
-        this.set_parent_locked(aspace_token, core::ptr::null_mut());
-        this.set_state_locked(region_token, aspace_token, LifeCycleState::Dead);
+        // SAFETY: `this` is no longer in the subregions of its parent, and `object_token` is for
+        // the object lock of its `object`.
+        unsafe { this.mark_dead_locked(region_token, aspace_token, object_token) };
         VM_MAPPINGS_STATE_DEAD.add(1);
         Ok(())
-    }
-
-    fn destruct(&self) {
-        self.state().canary.assert();
-        ltracef!(
-            "{:p} aspace {:p} base {:#x} size {:#x}\n",
-            self as *const _,
-            &**self.aspace(),
-            self.base().0,
-            self.size()
-        );
-        VM_MAPPINGS_STATE_DEAD.add(-1);
     }
 
     /// If `MemoryPriority::High`, then disable dynamic reclamation within this region. If
@@ -2967,7 +3031,7 @@ impl VmMapping {
         ksync::lock!(let aspace_guard = self.lock().lock());
         // SAFETY: `aspace_guard` is never released.
         let token = unsafe { aspace_guard.token_unchecked() };
-        self.state().canary.assert();
+        self.canary.assert();
 
         let len = kernel_page::round_up(len);
         if len == 0 {
@@ -3323,7 +3387,7 @@ impl VmMapping {
             "user_id" => object.user_id(),
             "va" => ArgValue::Pointer(va.0),
         );
-        self.state().canary.assert();
+        self.canary.assert();
 
         debug_assert!(kernel_page::is_aligned(va.0));
 
@@ -3774,7 +3838,7 @@ impl VmMapping {
     /// either to the current mapping, or to a new mapping if one was created. If a new mapping was
     /// created then this mapping is no longer valid.
     pub fn force_writable(this: RefPtr<Self>) -> Result<RefPtr<VmMapping>, Status> {
-        this.state().canary.assert();
+        this.canary.assert();
         // The caller's `RefPtr` keeps us alive in case we drop the last one when removing from our
         // parent.
         let res = {
@@ -3788,19 +3852,20 @@ impl VmMapping {
                     return Err(Status::BAD_STATE);
                 }
                 debug_assert!(this.object_locked(aspace_token).is_some());
-                debug_assert!(!this.parent_locked(aspace_token).is_null());
+                debug_assert!(this.parent_locked(aspace_token).is_some());
 
                 // Never allow writes to the vdso.
-                if ptr::eq(
-                    this.aspace().vdso_code_mapping_locked(aspace_token),
-                    RefPtr::as_ptr(&this),
-                ) {
+                if this
+                    .aspace()
+                    .vdso_code_mapping_locked(aspace_token)
+                    .is_some_and(|m| ptr::eq(m, RefPtr::as_ptr(&this)))
+                {
                     hint::cold_path();
                     return Err(Status::ACCESS_DENIED);
                 }
                 // If we have already re-directed to a private clone then there is no need to do so
                 // again.
-                if this.state().private_clone {
+                if this.private_clone {
                     return Ok(None);
                 }
                 // If the mapping is already possible to write to (even if disabled by current
@@ -3857,8 +3922,9 @@ impl VmMapping {
                         cursor.next();
                     }
 
-                    // SAFETY: The parent points to a live `VmAddressRegion`.
-                    let parent = unsafe { &*this.parent_locked(aspace_token) };
+                    // SAFETY: An `Alive` mapping has a parent, which is a live `VmAddressRegion`.
+                    let parent =
+                        unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
                     // We created the clone starting at our object offset in the old object, so that
                     // makes the equivalent start offset be 0 in the clone.
                     writable = Self::create_with_ranges(
@@ -3882,13 +3948,14 @@ impl VmMapping {
                     let priority = this.memory_priority_locked(aspace_token);
                     writable.set_memory_priority_locked::<true>(aspace_token, priority);
 
-                    let writable_object = writable
-                        .object_locked(aspace_token)
-                        .as_ref()
-                        .map(RefPtr::as_ptr)
-                        .expect("object must be set");
+                    let writable_object = NonNull::from_ref(
+                        writable
+                            .object_locked(aspace_token)
+                            .as_deref()
+                            .expect("object must be set"),
+                    );
                     // SAFETY: `writable_object` points to a live `VmObject`.
-                    let writable_object = unsafe { &*writable_object };
+                    let writable_object = unsafe { writable_object.as_ref() };
                     ksync::lock!(let mut object_guard = writable_object.lock_ref().lock());
                     let object_token = object_guard.as_mut().token_mut();
                     if let Err(status) = writable_object.add_mapping_locked(object_token, &writable)
@@ -3912,10 +3979,14 @@ impl VmMapping {
                             region_token,
                             aspace_token,
                             &this,
-                            &writable,
+                            writable.as_region_or_mapping(),
                         )
                     };
-                    writable.activate_no_insert_locked(region_token, aspace_token, object_token);
+                    // SAFETY: `writable` is in `LifeCycleState::NotReady` and in the subregions of
+                    // its parent, `parent`, which is a live `VmAddressRegion`.
+                    unsafe {
+                        writable.activate_no_insert_locked(region_token, aspace_token, object_token)
+                    };
                 }
                 // Now acquire the original object lock and destroy ourself.
                 {
@@ -3923,14 +3994,18 @@ impl VmMapping {
                     let object =
                         this.object_locked(aspace_token).clone().expect("object must be set");
                     ksync::lock!(let mut object_guard = object.lock_ref().lock());
-                    let status = Self::destroy_locked_object(
-                        &this,
-                        region_token,
-                        aspace_token,
-                        object_guard.as_mut().token_mut(),
-                        DestroyUnmap::Yes,
-                        DestroyRemoveFromParent::No,
-                    );
+                    // SAFETY: `this` is `Alive` and no longer in the subregions of its parent, and
+                    // `object_guard` is for the object lock of its `object`.
+                    let status = unsafe {
+                        Self::destroy_locked_object(
+                            &this,
+                            region_token,
+                            aspace_token,
+                            object_guard.as_mut().token_mut(),
+                            DestroyUnmap::Yes,
+                            DestroyRemoveFromParent::No,
+                        )
+                    };
                     assert!(status.is_ok());
                 }
                 Ok(Some(writable))
@@ -3999,6 +4074,7 @@ unsafe impl PageFaultObject for VmObjectPhysical {
 /// Creating this object creates a contract where the caller will either update the mapping for this
 /// location and call `mapping_updated`, or this object will automatically unmap the location if
 /// necessary.
+#[repr(C)]
 struct CurrentlyFaulting<'a> {
     /// Reference back to the original mapping.
     mapping: &'a VmMapping,
@@ -4310,50 +4386,13 @@ impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
     }
 }
 
-/// # Safety
-///
-/// `vmo` is null or an owned reference to a live `VmObject`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_state_init(
-    storage: &mut MaybeUninit<VmMappingState>,
-    vmo: *mut VmObject,
-    vmo_offset: u64,
-    first_mmu_flags: ArchMmuFlags,
-    private_clone: bool,
-    mergeable: Mergeable,
-) {
-    // SAFETY: `vmo` is null or an owned reference to a live `VmObject`.
-    let object = unsafe { RefPtr::try_from_raw(vmo) };
-    storage.write(VmMappingState::new(
-        object,
-        vmo_offset,
-        first_mmu_flags,
-        private_clone,
-        mergeable,
-    ));
-}
-
-/// # Safety
-///
-/// `this` is being destroyed and its state is not used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_destruct(this: &VmMapping) {
-    this.destruct();
-    // SAFETY: The state is initialized and is not used afterwards.
-    unsafe {
-        core::ptr::drop_in_place(
-            bindings::cpp_vm_mapping_state(this.as_ffi_ptr()).cast::<VmMappingState>(),
-        )
-    };
-}
-
 zr::static_assert!(
     core::mem::size_of::<Option<RefPtr<VmObject>>>() == core::mem::size_of::<*const VmObject>()
 );
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_object(this: &VmMapping) -> *const Option<RefPtr<VmObject>> {
-    this.state().object.get()
+    this.object.get()
 }
 
 #[unsafe(no_mangle)]
@@ -4540,9 +4579,11 @@ pub extern "C" fn rust_vm_mapping_mark_mergeable(mapping: RefPtr<VmMapping>) {
 
 /// # Safety
 ///
-/// `this` is the last reference to a mapping allocated with `kalloc::Box`.
+/// `this` points to an initialized mapping in storage returned by `allocate_exposed` to which no
+/// reference remains, and is not used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_mapping_recycle(this: NonNull<VmMapping>) {
-    // SAFETY: `this` is the last reference to a mapping allocated with `kalloc::Box`.
+    // SAFETY: `this` points to an initialized mapping in storage returned by `allocate_exposed` to
+    // which no reference remains, and is not used afterwards.
     unsafe { VmMapping::recycle(this) }
 }

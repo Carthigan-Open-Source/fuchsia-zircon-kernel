@@ -45,6 +45,7 @@ mod vmo_rs {
         make_uncommitted_pager_vmo, supply_pager_vmo_pages, test_region, test_region_user,
         verify_continuous_attribution_bytes,
     };
+    use core::cell::Cell;
     use core::ffi::c_void;
     use core::mem::MaybeUninit;
     use core::num::NonZeroI64;
@@ -5002,15 +5003,16 @@ mod vmo_rs {
         let aspace =
             unwrap_some!(VmAspace::create(Type::User, b"test aspace"), "VmAspace::Create pointer");
 
-        // SAFETY: Active aspace reference is not invalidated during test.
-        let old_aspace = unsafe { thread::current_active_aspace() };
-        let _cleanup_aspace = zr::defer(|| {
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
+        let destroy_ok = Cell::new(false);
+        let mut cleanup_aspace = zr::defer(|| {
             // SAFETY: It is sound to restore the previous address space.
             unsafe { vmm::set_active_aspace(old_aspace) };
-            assert!(aspace.destroy().is_ok());
+            destroy_ok.set(aspace.destroy().is_ok());
         });
         // SAFETY: `aspace` remains valid while active.
-        unsafe { vmm::set_active_aspace(Some(&aspace)) };
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&aspace))) };
 
         let mapping_result = unwrap_ok!(
             aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
@@ -5031,6 +5033,8 @@ mod vmo_rs {
         expect_true!(fill_and_test_user(uptr, alloc_size));
 
         // cleanup_aspace destroys the whole space now.
+        cleanup_aspace.call();
+        expect_true!(destroy_ok.get());
     }
 
     /// Tests creating and destroying clones of VMOs with compressed pages.
@@ -5497,15 +5501,16 @@ mod vmo_rs {
         // Create a test user aspace to map the vmo.
         let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
 
-        // SAFETY: Active aspace reference is not invalidated during test.
-        let old_aspace = unsafe { thread::current_active_aspace() };
-        let _cleanup_aspace = zr::defer(|| {
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
+        let destroy_ok = Cell::new(false);
+        let mut cleanup_aspace = zr::defer(|| {
             // SAFETY: It is sound to restore the previous address space.
             unsafe { vmm::set_active_aspace(old_aspace) };
-            assert!(aspace.destroy().is_ok());
+            destroy_ok.set(aspace.destroy().is_ok());
         });
         // SAFETY: `aspace` remains valid while active.
-        unsafe { vmm::set_active_aspace(Some(&aspace)) };
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&aspace))) };
 
         // Map the vmo.
         let map_size = 3 * PAGE_SIZE;
@@ -5615,6 +5620,9 @@ mod vmo_rs {
         // The unmapped pages should still be intact after the Write() above.
         let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize - map_size_usize]));
         expect_true!(fill_init[..size_usize - map_size_usize] == *buf_init);
+
+        cleanup_aspace.call();
+        expect_true!(destroy_ok.get());
     }
 
     /// Tests looking up compressed pages with different fault flags.

@@ -125,7 +125,7 @@ unsafe extern "C" {
     /// `cpp_shareable_process_state_initialize` has returned `true`.
     pub(super) fn cpp_shareable_process_state_aspace(
         state: *const ShareableProcessState,
-    ) -> *const VmAspace;
+    ) -> *mut VmAspace;
 }
 
 // Exported FFI functions for C++ callers:

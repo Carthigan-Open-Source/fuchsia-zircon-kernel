@@ -7,41 +7,40 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_FFI_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_FFI_H_
 
+#include <lib/btree.h>
+#include <stddef.h>
+#include <sys/types.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
+#include <vm/arch_vm_aspace.h>
 #include <vm/vm_address_region.h>
+#include <vm/vm_address_region_observer.h>
+#include <vm/vm_constants.h>
 
+using VmAddressRegionSubregions =
+    btree::BTree<vaddr_t, fbl::RefPtr<VmAddressRegionOrMapping>, VmAddressRegionObserver>;
+static_assert(sizeof(VmAddressRegionSubregions) == kVmAddressRegionSubregionsSize);
+static_assert(alignof(VmAddressRegionSubregions) == kVmAddressRegionSubregionsAlign);
 using VmAddressRegionSubregionsCursor = VmAddressRegionSubregions::const_iterator;
 static_assert(sizeof(VmAddressRegionSubregionsCursor) == kVmAddressRegionSubregionsCursorSize);
 static_assert(alignof(VmAddressRegionSubregionsCursor) == kVmAddressRegionSubregionsCursorAlign);
 using VmAddressRegionObserverState = VmAddressRegionObserver::State;
 
+using VmMappingProtectionRanges = btree::BTree<vaddr_t, arch_mmu_flags_t>;
+static_assert(sizeof(VmMappingProtectionRanges) == kVmMappingProtectionRangesSize);
+static_assert(alignof(VmMappingProtectionRanges) == kVmMappingProtectionRangesAlign);
 using VmMappingProtectionRangesCursor = VmMappingProtectionRanges::const_iterator;
 static_assert(sizeof(VmMappingProtectionRangesCursor) == kVmMappingProtectionRangesCursorSize);
 static_assert(alignof(VmMappingProtectionRangesCursor) == kVmMappingProtectionRangesCursorAlign);
 
 __BEGIN_CDECLS
 
-void cpp_vm_address_region_construct(ffi::Uninitialized<VmAddressRegion>* slot, vaddr_t base,
-                                     size_t size, uint32_t vmar_flags, VmAspace* aspace,
-                                     VmAddressRegion* parent, const char* name, size_t name_len);
-void cpp_vm_address_region_destruct(VmAddressRegion* vmar);
-void* cpp_vm_address_region_state(VmAddressRegion* vmar);
-void* cpp_vm_address_region_or_mapping_state(VmAddressRegionOrMapping* region_or_mapping);
-bool cpp_vm_address_region_or_mapping_lock_is_held(
-    const VmAddressRegionOrMapping* region_or_mapping);
-bool cpp_vm_address_region_or_mapping_region_lock_is_held(
-    const VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegion* cpp_vm_address_region_or_mapping_as_vm_address_region(
-    VmAddressRegionOrMapping* region_or_mapping);
-VmMapping* cpp_vm_address_region_or_mapping_as_vm_mapping(
-    VmAddressRegionOrMapping* region_or_mapping);
-VmAddressRegionOrMapping* cpp_vm_address_region_as_vm_address_region_or_mapping(
-    VmAddressRegion* vmar);
-VmAddressRegionOrMapping* cpp_vm_mapping_as_vm_address_region_or_mapping(VmMapping* mapping);
-
+void cpp_vm_address_region_subregions_construct(
+    ffi::Uninitialized<VmAddressRegionSubregions>* subregions);
+void cpp_vm_address_region_subregions_destroy(VmAddressRegionSubregions* subregions);
 bool cpp_vm_address_region_subregions_is_empty(const VmAddressRegionSubregions* subregions);
 void cpp_vm_address_region_subregions_begin(
     const VmAddressRegionSubregions* subregions,
@@ -86,17 +85,6 @@ bool cpp_vm_address_region_observer_state_max_gap(const VmAddressRegionObserverS
                                                   ffi::Uninitialized<size_t>* out_max_gap);
 vaddr_t cpp_vm_address_region_observer_state_max_addr(const VmAddressRegionObserverState* state);
 
-void cpp_vm_mapping_construct(ffi::Uninitialized<VmMapping>* slot, VmAddressRegion* parent,
-                              bool private_clone, vaddr_t base, size_t size, uint32_t vmar_flags,
-                              VmObject* vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-                              bool mergeable);
-void cpp_vm_mapping_construct_with_ranges(ffi::Uninitialized<VmMapping>* slot,
-                                          VmAddressRegion* parent, bool private_clone, vaddr_t base,
-                                          size_t size, uint32_t vmar_flags, VmObject* vmo,
-                                          uint64_t vmo_offset, arch_mmu_flags_t first_mmu_flags,
-                                          VmMappingProtectionRanges* ranges, bool mergeable);
-void cpp_vm_mapping_destruct(VmMapping* mapping);
-void* cpp_vm_mapping_state(VmMapping* mapping);
 void cpp_vm_mapping_protection_ranges_construct(
     ffi::Uninitialized<VmMappingProtectionRanges>* ranges);
 void cpp_vm_mapping_protection_ranges_destroy(VmMappingProtectionRanges* ranges);

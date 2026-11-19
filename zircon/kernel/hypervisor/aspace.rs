@@ -166,7 +166,7 @@ impl GuestPhysicalAspace {
         // Walk from the root down through any child VMARs for this range so we can do an unmap.
         let mut vmar = self.root_vmar();
         while let Some(next) = vmar.find_region(VAddr(guest_paddr)) {
-            let Some(next_vmar) = next.as_vm_address_region() else {
+            let Some(next_vmar) = next.into_vm_address_region() else {
                 break;
             };
             vmar = next_vmar;
@@ -288,14 +288,10 @@ impl GuestPhysicalAspace {
         token: &LockToken<'_, VmAspaceLockClass>,
         guest_paddr: zx_gpaddr_t,
     ) -> Option<RefPtr<VmMapping>> {
-        let mut region = self.physical_aspace().root_vmar_locked(token)?.clone();
-        while let Some(next) = region.find_region_locked(token, VAddr(guest_paddr)) {
-            if let Some(mapping) = next.as_vm_mapping() {
-                return Some(mapping);
-            }
-            region = next.as_vm_address_region()?;
-        }
-        None
+        self.physical_aspace()
+            .root_vmar_locked(token)?
+            .find_mapping_locked(token, VAddr(guest_paddr))
+            .map(RefPtr::from_ref)
     }
 }
 

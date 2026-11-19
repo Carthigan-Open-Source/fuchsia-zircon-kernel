@@ -28,7 +28,6 @@ source_set("vm") {
     "scanner.cc",
     "vm_address_region_ffi.cc",
     "vm_aspace.cc",
-    "vm_aspace_ffi.cc",
     "vm_cow_pages.cc",
     "vm_cow_pages_ffi.cc",
     "vm_mapping_ffi.cc",
@@ -83,9 +82,6 @@ library_headers("headers") {
     # <vm/vm_object.h> has #include <lib/user_copy/user_ptr.h>.
     "//zircon/kernel/lib/user_copy:headers",
 
-    # <vm/vm_aspace.h> has #include <lib/crypto/prng.h>
-    "//zircon/kernel/lib/crypto:headers",
-
     # Many headers naturally have #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
 
@@ -114,19 +110,15 @@ kernel_bindgen_crate("vm-constants-rs") {
   notice_year = 2026
   var_allowlist = [
     "kVmObjectPhysicalState.*",
-    "kVmAddressRegionOrMappingState.*",
     "kRefCountedAdoptionValidator",
-    "kVmAddressRegionState.*",
-    "kVmMappingState.*",
-    "kVmAspaceCanary.*",
     "kVmMappingPageFaultMaxOptimisticPages",
     "kVmCowPagesState.*",
     "kPhysicalPageProviderState.*",
     "kMultiPageRequest.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
-    "kVmMappingProtectionRangesCursor.*",
-    "kVmAddressRegionSubregionsCursor.*",
+    "kVmMappingProtectionRanges.*",
+    "kVmAddressRegionSubregions.*",
   ]
 
   expect_lints = [ "non_upper_case_globals" ]
@@ -405,12 +397,15 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
 
 kernel_bindgen_crate("vm-aspace-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/vm_aspace_ffi.h" ]
+  headers = [ "include/vm/vm_aspace.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
   notice_year = 2026
-  var_allowlist = [ "kVmAspaceState.*" ]
+  var_allowlist = [
+    "kVmAspaceLock.*",
+    "kVmAspaceRefCounted.*",
+  ]
   type_allowlist = [
     "VmAspace_ShareOpt",
     "VmAspace_Type",
@@ -418,14 +413,6 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   ]
   opaque_types = [ "VmAspace" ]
   function_blocklist = [ "VmAspace_.*" ]
-  function_allowlist = [
-    "cpp_vm_aspace_canary",
-    "cpp_vm_aspace_construct",
-    "cpp_vm_aspace_free",
-    "cpp_vm_aspace_get_ref_counted",
-    "cpp_vm_aspace_new",
-    "cpp_vm_aspace_state",
-  ]
 
   additional_bindgen_flags = [
     "--no-recursive-allowlist",
@@ -433,13 +420,7 @@ kernel_bindgen_crate("vm-aspace-bindings") {
     "--newtype-enum=VmAspace_Type",
   ]
 
-  deps = [ "//sdk/rust/zx-types" ]
-
-  raw_lines = [
-    "#![no_std]",
-
-    "use zx_types::zx_vaddr_t as vaddr_t;",
-  ]
+  raw_lines = [ "#![no_std]" ]
   expect_lints = [
     "non_camel_case_types",
     "non_upper_case_globals",
@@ -483,36 +464,24 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VMAR_CAN_RWX_FLAGS",
   ]
   function_allowlist = [
-    "cpp_vm_address_region_as_vm_address_region_or_mapping",
-    "cpp_vm_address_region_construct",
-    "cpp_vm_address_region_destruct",
     "cpp_vm_address_region_observer_state_max_addr",
     "cpp_vm_address_region_observer_state_max_gap",
     "cpp_vm_address_region_observer_state_min_addr",
-    "cpp_vm_address_region_or_mapping_state",
-    "cpp_vm_address_region_or_mapping_lock_is_held",
-    "cpp_vm_address_region_or_mapping_region_lock_is_held",
-    "cpp_vm_address_region_or_mapping_as_vm_address_region",
-    "cpp_vm_address_region_or_mapping_as_vm_mapping",
-    "cpp_vm_address_region_state",
-    "cpp_vm_address_region_subregions",
     "cpp_vm_address_region_subregions_begin",
     "cpp_vm_address_region_subregions_calculate_utilization_slow",
+    "cpp_vm_address_region_subregions_construct",
     "cpp_vm_address_region_subregions_cursor_eq",
     "cpp_vm_address_region_subregions_cursor_get",
     "cpp_vm_address_region_subregions_cursor_is_valid",
     "cpp_vm_address_region_subregions_cursor_next",
     "cpp_vm_address_region_subregions_cursor_prev",
+    "cpp_vm_address_region_subregions_destroy",
     "cpp_vm_address_region_subregions_erase",
     "cpp_vm_address_region_subregions_find",
     "cpp_vm_address_region_subregions_insert",
     "cpp_vm_address_region_subregions_is_empty",
     "cpp_vm_address_region_subregions_update",
     "cpp_vm_address_region_subregions_upper_bound",
-    "cpp_vm_mapping_as_vm_address_region_or_mapping",
-    "cpp_vm_mapping_construct",
-    "cpp_vm_mapping_construct_with_ranges",
-    "cpp_vm_mapping_destruct",
     "cpp_vm_mapping_protection_ranges_begin",
     "cpp_vm_mapping_protection_ranges_clear",
     "cpp_vm_mapping_protection_ranges_construct",
@@ -531,68 +500,43 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "cpp_vm_mapping_protection_ranges_move_assign",
     "cpp_vm_mapping_protection_ranges_update",
     "cpp_vm_mapping_protection_ranges_upper_bound",
-    "cpp_vm_mapping_rest_protection_ranges",
-    "cpp_vm_mapping_rest_protection_ranges_const",
-    "cpp_vm_mapping_state",
   ]
   type_allowlist = [
-    "Mergeable",
-    "UnmapOptions",
-    "VmAddressRegion",
     "VmAddressRegionObserverState",
     "VmAddressRegionOpChildren",
     "VmAddressRegionOrMapping",
     "VmAddressRegionSubregions",
     "VmAddressRegionSubregionsCursor",
-    "VmMapping",
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
+    "VmMapping_UnmapOptions",
     "arch_mmu_flags_t",
   ]
   type_blocklist = [
-    "VmAspace",
-    "VmAddressRegion_AttributionCounts",
-    "VmAddressRegion_MapResult",
-    "VmMapping_AttributionCounts",
-    "VmObject",
-    "fbl_RefPtr",
     "vaddr_t",
     "zx_status_t",
   ]
   opaque_types = [
-    "VmAddressRegion",
     "VmAddressRegionObserverState",
     "VmAddressRegionOrMapping",
     "VmAddressRegionSubregions",
     "VmAddressRegionSubregionsCursor",
-    "VmMapping",
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
   ]
   rustified_enum = [
     "VmAddressRegionOpChildren",
-    "VmMapping_Mergeable",
     "VmMapping_UnmapOptions",
   ]
-  function_blocklist = [
-    "VmAddressRegion_.*",
-    "VmAddressRegionOrMapping_.*",
-    "VmMapping_.*",
-  ]
+  function_blocklist = [ "VmAddressRegionOrMapping_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
-  deps = [
-    ":vm-object-bindings",
-    "//sdk/rust/zx-types",
-  ]
+  deps = [ "//sdk/rust/zx-types" ]
 
   edition = "2024"
   raw_lines = [
     "#![no_std]",
-    "pub use vm_object_bindings::VmObject;",
     "pub use zx_types::{zx_status_t, zx_vaddr_t as vaddr_t};",
-    "pub type fbl_RefPtr = core::ffi::c_void;",
-    "pub type VmAspace = core::ffi::c_void;",
   ]
   expect_lints = [ "non_camel_case_types" ]
 }

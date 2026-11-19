@@ -97,8 +97,7 @@ class ShareableProcessState : public fbl::RefCounted<ShareableProcessState> {
 
   FutexContext& futex_context() { return futex_context_; }
 
-  VmAspace* aspace() { return aspace_.get(); }
-  const VmAspace* aspace() const { return aspace_.get(); }
+  VmAspace* aspace() const { return aspace_.get(); }
 
  private:
   // The layout of the fields below is intended to eliminating padding.
@@ -125,7 +124,7 @@ bool cpp_shareable_process_state_initialize(ShareableProcessState* state, vaddr_
 uint64_t cpp_shareable_process_state_share_count(const ShareableProcessState* state);
 const HandleTable* cpp_shareable_process_state_handle_table(const ShareableProcessState* state);
 void* cpp_shareable_process_state_futex_context(const ShareableProcessState* state);
-const VmAspace* cpp_shareable_process_state_aspace(const ShareableProcessState* state);
+VmAspace* cpp_shareable_process_state_aspace(const ShareableProcessState* state);
 }
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_SHAREABLE_PROCESS_STATE_H_

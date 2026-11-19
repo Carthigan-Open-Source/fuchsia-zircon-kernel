@@ -215,7 +215,7 @@ fn run_testcase_in_thread(testcase: &'static TestSuiteRegistration, repeat: usiz
     // SAFETY: `thread` points to a live `Thread` that has not started running, no chain lock
     // transaction is active on this CPU, and a reference to `aspace` is held elsewhere while it
     // is assigned to the thread.
-    unsafe { aspace.attach_to_thread(thread) };
+    unsafe { VmAspace::attach_to_thread(VmAspace::as_non_null(&aspace), thread) };
     unsafe { thread.resume() };
 
     match unsafe { thread.join(InstantMono::INFINITE) } {

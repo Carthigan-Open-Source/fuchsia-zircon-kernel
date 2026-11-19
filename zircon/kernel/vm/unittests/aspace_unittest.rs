@@ -35,7 +35,8 @@ mod aspace_rs {
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm::vaddr_to_paddr;
     use crate::vm::vm_address_region::{
-        self as vmar, MemoryPriority, VmAddressRegion, VmAddressRegionOpChildren,
+        self as vmar, MemoryPriority, OwnedVmAddressRegionOrMapping, VmAddressRegion,
+        VmAddressRegionOpChildren,
     };
     use crate::vm::vm_address_region_enumerator::{
         MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
@@ -120,10 +121,10 @@ mod aspace_rs {
         let aspace =
             unwrap_some!(VmAspace::create(Type::User, b"test aspace"), "VmAspace::Create pointer");
 
-        // SAFETY: Active aspace reference is not invalidated during test.
-        let old_aspace = unsafe { thread::current_active_aspace() };
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
         // SAFETY: `aspace` remains valid while active.
-        unsafe { vmm::set_active_aspace(Some(&aspace)) };
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&aspace))) };
 
         // allocate region 0
         let ptr0 = unwrap_ok!(
@@ -609,7 +610,7 @@ mod aspace_rs {
         // SAFETY: `thread` points to a live `Thread` that has not started running, no chain lock
         // transaction is active on this CPU, and a reference to `aspace` is held elsewhere while it
         // is assigned to the thread.
-        unsafe { aspace.attach_to_thread(thread) };
+        unsafe { VmAspace::attach_to_thread(VmAspace::as_non_null(&aspace), thread) };
         // SAFETY: `thread` is valid and not yet joined.
         unsafe { thread.resume() };
 
@@ -810,10 +811,10 @@ mod aspace_rs {
         // rely on the process dispatcher to look up if the faulting address lies in the shared
         // aspace or the restricted aspace, and use one of those to resolve the fault instead.
         // We cannot exercise that behavior from within a kernel unit test.
-        // SAFETY: Active aspace reference is not invalidated during test.
-        let old_aspace = unsafe { thread::current_active_aspace() };
+        // SAFETY: Running on an initialized thread.
+        let old_aspace = unsafe { thread::current_active_aspace_ptr() };
         // SAFETY: `unified_aspace` remains valid while active.
-        unsafe { vmm::set_active_aspace(Some(&unified_aspace)) };
+        unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&unified_aspace))) };
         let _reset_old_aspace = zr::defer(|| {
             // SAFETY: `old_aspace` remains valid while active.
             unsafe { vmm::set_active_aspace(old_aspace) };
@@ -1892,7 +1893,7 @@ mod aspace_rs {
 
         // Query the vmar, should have a single mapping of the combined size.
         let region = unwrap_some!(vmar.find_region(VAddr(vmar.base().0 + PAGE_SIZE_USIZE)));
-        let map = unwrap_some!(region.as_vm_mapping());
+        let map = unwrap_some!(region.into_vm_mapping());
         expect_eq!(PAGE_SIZE_USIZE * 2, map.size());
 
         // Now destroy the mapping and check the VMO loses priority.
@@ -2119,17 +2120,17 @@ mod aspace_rs {
 
     // Helper class for writing tests against the pausable VmAddressRegionEnumerator
     trait EnumeratorItem {
-        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping;
+        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon;
     }
 
-    impl EnumeratorItem for &vmar::VmAddressRegionOrMapping {
-        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping {
+    impl EnumeratorItem for vmar::VmAddressRegionOrMapping<'_> {
+        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon {
             self
         }
     }
 
     impl EnumeratorItem for &VmMapping {
-        fn region_or_mapping(&self) -> &vmar::VmAddressRegionOrMapping {
+        fn region_or_mapping(&self) -> &vmar::RegionOrMappingCommon {
             self
         }
     }
@@ -2170,8 +2171,9 @@ mod aspace_rs {
                 // See if there's a child VMAR that we should be making this in instead of our test
                 // root.
                 let mut vmar = test_vmar.clone();
-                while let Some(next) =
-                    vmar.find_region(vaddr).and_then(|r| r.as_vm_address_region())
+                while let Some(next) = vmar
+                    .find_region(vaddr)
+                    .and_then(OwnedVmAddressRegionOrMapping::into_vm_address_region)
                 {
                     vmar = next;
                 }
@@ -2277,7 +2279,7 @@ mod aspace_rs {
                 let Some(next) = cur_vmar.find_region(vaddr) else {
                     return res;
                 };
-                vmar = next.as_vm_address_region();
+                vmar = next.into_vm_address_region();
             }
             Err(Status::NOT_FOUND)
         }
@@ -2963,13 +2965,12 @@ mod aspace_rs {
     impl TestRegionList {
         fn new() -> Self {
             let aspace = VmAspace::create(Type::User, b"test aspace").expect("aspace creation");
-            let regions = RefPtr::pin_init(VmAddressRegion::new_root(
-                &aspace,
-                aspace.base(),
-                aspace.size(),
-                0,
-            ))
-            .expect("region list allocation");
+            // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
+            // `allocate_uninit` returned.
+            let init =
+                unsafe { VmAddressRegion::new_root(&aspace, aspace.base(), aspace.size(), 0) };
+            let regions = RefPtr::pin_init(init).expect("region list allocation");
+            regions.trace_new();
             Self { aspace, regions }
         }
 
@@ -2979,27 +2980,34 @@ mod aspace_rs {
             token: &mut LockToken<'_, VmAspaceLockClass>,
             base: usize,
             size: usize,
-        ) {
-            let test_region = RefPtr::pin_init(VmAddressRegion::new_child(
-                &self.regions,
-                base,
-                size,
-                0,
-                b"test region",
-            ))
-            .expect("test region allocation");
-            assert!(vmar::region_list::is_range_available(
+        ) -> bool {
+            // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
+            // `allocate_uninit` returned.
+            let init =
+                unsafe { VmAddressRegion::new_child(&self.regions, base, size, 0, b"test region") };
+            let Ok(test_region) = RefPtr::pin_init(init) else {
+                return false;
+            };
+            test_region.trace_new();
+            if !vmar::region_list::is_range_available(
                 &self.regions,
                 region_token,
                 VAddr(base),
                 size,
-            ));
+            ) {
+                return false;
+            }
             // SAFETY: `test_region` is kept alive by `test_region`, and no child of `self.regions`
             // overlaps `[base, base + size)`.
             unsafe {
-                vmar::region_list::insert_region(&self.regions, region_token, token, &test_region)
+                vmar::region_list::insert_region(
+                    &self.regions,
+                    region_token,
+                    token,
+                    test_region.as_region_or_mapping(),
+                )
             }
-            .expect("region insertion");
+            .is_ok()
         }
 
         fn remove_region(
@@ -3012,7 +3020,7 @@ mod aspace_rs {
             else {
                 return false;
             };
-            let region = RefPtr::from_ref(region);
+            let region = region.to_owned();
             // SAFETY: `region` is a child of `self.regions` and is kept alive by `region`.
             unsafe {
                 vmar::region_list::remove_region(&self.regions, region_token, token, &region)
@@ -3053,20 +3061,20 @@ mod aspace_rs {
         let alloc_spot = unwrap_some!(result.ok());
         expect_eq!(base, alloc_spot.0);
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             alloc_spot.0,
             alloc_size,
-        );
+        ));
 
         // Manually insert a sub region at [+0x2000, 0x3000].
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x2000,
             alloc_size,
-        );
+        ));
 
         // Try to allocate 2 pages, since the gap is too small, we would allocate at
         // [0x3000, 0x5000].
@@ -3083,12 +3091,12 @@ mod aspace_rs {
         );
         let alloc_spot = unwrap_some!(result.ok());
         expect_eq!(base + 0x3000, alloc_spot.0);
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             alloc_spot.0,
             alloc_size,
-        );
+        ));
 
         expect_true!(test_list.remove_region(
             region_guard.as_mut().token_mut(),
@@ -3110,12 +3118,12 @@ mod aspace_rs {
         );
         let alloc_spot = unwrap_some!(result.ok());
         expect_eq!(base + 0x1000, alloc_spot.0);
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             alloc_spot.0,
             alloc_size,
-        );
+        ));
 
         // Now we have filled all the gaps, next region should start at 0x5000.
         let alloc_size = 0x1000;
@@ -3131,12 +3139,12 @@ mod aspace_rs {
         );
         let alloc_spot = unwrap_some!(result.ok());
         expect_eq!(base + 0x5000, alloc_spot.0);
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             alloc_spot.0,
             alloc_size,
-        );
+        ));
 
         // Test for possible overflow cases. We try to allocate all the rest of the spaces. The
         // last region should be from [0x6000, base + size - 1], we should be able to find this
@@ -3168,12 +3176,12 @@ mod aspace_rs {
         // Set the align to be 0x1000.
         let align_pow2 = 12;
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base,
             size - 0x1000,
-        );
+        ));
 
         let alloc_size = 0x2000;
         // There is only a 1 page gap, and we are asking for two pages, so no candidate spot should
@@ -3204,12 +3212,12 @@ mod aspace_rs {
         let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base));
         expect_true!(region.is_none());
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x1000,
             0x1000,
-        );
+        ));
 
         let region = vmar::region_list::find_region(regions, guard.token(), VAddr(base + 1));
         expect_true!(region.is_none());
@@ -3229,12 +3237,12 @@ mod aspace_rs {
         ksync::lock!(let mut guard = regions.lock().lock());
         let base: usize = 0xFFFF000000000000;
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x1000,
             0x1000,
-        );
+        ));
 
         let itr = vmar::region_list::include_or_higher(regions, guard.token(), VAddr(base + 1));
         let region = unwrap_some!(itr.get());
@@ -3261,12 +3269,12 @@ mod aspace_rs {
         ksync::lock!(let mut guard = regions.lock().lock());
         let base: usize = 0xFFFF000000000000;
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x1000,
             0x1000,
-        );
+        ));
 
         let itr =
             vmar::region_list::upper_bound_locked(regions, guard.token(), VAddr(base + 0xFFF));
@@ -3288,18 +3296,18 @@ mod aspace_rs {
         ksync::lock!(let mut guard = regions.lock().lock());
         let base: usize = 0xFFFF000000000000;
 
-        test_list.insert_region(
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x1000,
             0x1000,
-        );
-        test_list.insert_region(
+        ));
+        assert_true!(test_list.insert_region(
             region_guard.as_mut().token_mut(),
             guard.as_mut().token_mut(),
             base + 0x3000,
             0x1000,
-        );
+        ));
 
         let available = |base: usize, size: usize| {
             vmar::region_list::is_range_available(regions, region_guard.token(), VAddr(base), size)

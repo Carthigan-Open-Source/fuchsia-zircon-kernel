@@ -44,12 +44,8 @@ constexpr size_t kVmObjectPhysicalStateOffset = 152;
 constexpr size_t kVmObjectPhysicalStateOffset = 136;
 #endif
 
-// Size and alignment for VmAddressRegionOrMapping state stored in C++ OpaqueStorage.
-constexpr size_t kVmAddressRegionOrMappingStateSize = 48;
-constexpr size_t kVmAddressRegionOrMappingStateAlign = 8;
-
 // Whether fbl::RefCounted starts at its pre-adopt sentinel and validates adoption. The Rust
-// fbl::RefCounted in VmAddressRegionOrMapping's state must make the same choice.
+// fbl::RefCounted in RegionOrMappingCommon and in VmAspace must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
 // Size and alignment for VmCowPages state stored in C++ OpaqueStorage.
@@ -68,26 +64,17 @@ constexpr size_t kVmCowPagesStateSize = 104;
 #endif  // WITH_LOCK_DEP
 constexpr size_t kVmCowPagesStateAlign = 8;
 
-// Size and alignment for VmAddressRegion state stored in C++ OpaqueStorage.
-constexpr size_t kVmAddressRegionStateSize = 36;
-constexpr size_t kVmAddressRegionStateAlign = 4;
-
-// Size and alignment for VmMapping state stored in C++ OpaqueStorage.
-constexpr size_t kVmMappingStateSize = 32;
-constexpr size_t kVmMappingStateAlign = 8;
-
-// Size of the Rust-defined fields of VmAspaceState between its two locks; see vm_aspace.h for the
-// full layout.
-constexpr size_t kVmAspaceStateRustHeadSize = 128;
-
-// Size and alignment for the VmAspace canary, stored in C++ OpaqueStorage apart from the state so
-// that it fills the hole after the reference count.
-constexpr size_t kVmAspaceCanarySize = 4;
-constexpr size_t kVmAspaceCanaryAlign = 4;
+// Size and alignment for VmAddressRegionSubregions stored in Rust.
+constexpr size_t kVmAddressRegionSubregionsSize = 8;
+constexpr size_t kVmAddressRegionSubregionsAlign = 8;
 
 // Size and alignment for VmAddressRegionSubregionsCursor stored in Rust.
 constexpr size_t kVmAddressRegionSubregionsCursorSize = 16;
 constexpr size_t kVmAddressRegionSubregionsCursorAlign = 8;
+
+// Size and alignment for VmMappingProtectionRanges stored in Rust.
+constexpr size_t kVmMappingProtectionRangesSize = 8;
+constexpr size_t kVmMappingProtectionRangesAlign = 8;
 
 // Size and alignment for VmMappingProtectionRangesCursor stored in Rust.
 constexpr size_t kVmMappingProtectionRangesCursorSize = 16;

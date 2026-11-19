@@ -296,9 +296,21 @@ impl ShareableProcessState {
     /// `self.initialize(...)` must have previously returned `true`.
     #[inline]
     unsafe fn aspace(&self) -> &VmAspace {
+        // SAFETY: The caller guarantees that `initialize` returned `true`, and `self` holds a
+        // reference to its address space for the lifetime of `self`.
+        unsafe { self.aspace_ptr().as_ref() }
+    }
+
+    /// # Safety
+    ///
+    /// `self.initialize(...)` must have previously returned `true`.
+    #[inline]
+    unsafe fn aspace_ptr(&self) -> NonNull<VmAspace> {
         // SAFETY: `self` is a valid `ShareableProcessState` whose `aspace_` was populated by
         // `initialize` (guaranteed by the caller) and remains non-null for the lifetime of `self`.
-        unsafe { &*cpp_shareable_process_state_aspace(self.as_ffi()) }
+        let aspace = unsafe { cpp_shareable_process_state_aspace(self.as_ffi()) };
+        // SAFETY: `aspace` is non-null, as `initialize` returned `true` (caller's guarantee).
+        unsafe { NonNull::new_unchecked(aspace) }
     }
 }
 
@@ -950,25 +962,25 @@ impl ProcessDispatcher {
 
     /// Returns the process's address space containing `va` if such an aspace exists, otherwise
     /// it returns the normal aspace of the process.
-    pub fn aspace_at(&self, va: zx_vaddr_t) -> Option<&VmAspace> {
+    pub fn aspace_at(&self, va: zx_vaddr_t) -> &VmAspace {
         let Some(restricted_aspace) = self.restricted_aspace() else {
             // If there is no restricted aspace associated with the process, shortcut and return
             // the normal aspace. This ensures a valid VmAspace pointer is returned.
             // SAFETY: `create` and `create_shared` never publish a `ProcessDispatcher` unless
             // `shareable_state.initialize(...)` returned `true`.
-            return Some(unsafe { self.shareable_state().aspace() });
+            return unsafe { self.shareable_state().aspace() };
         };
 
         let begin = restricted_aspace.base();
         let end = begin + restricted_aspace.size();
 
         if va >= begin && va < end {
-            return Some(restricted_aspace);
+            return restricted_aspace;
         }
 
         // SAFETY: `create` and `create_shared` never publish a `ProcessDispatcher` unless
         // `shareable_state.initialize(...)` returned `true`.
-        Some(unsafe { self.shareable_state().aspace() })
+        unsafe { self.shareable_state().aspace() }
     }
 
     /// Returns an identifier that can be used to associate hardware trace
@@ -1829,19 +1841,33 @@ impl ProcessDispatcher {
     /// The restricted address space spans the bottom half of the process' total address space,
     /// and is private to the process. Threads executing in restricted mode are restricted to this
     /// address space.
+    #[inline]
     pub fn restricted_aspace(&self) -> Option<&VmAspace> {
+        self.restricted_aspace_ref().map(|aspace| &**aspace)
+    }
+
+    /// Returns a pointer to the restricted address space for a process, or `None` if it does not
+    /// have a restricted address space.
+    #[inline]
+    pub fn restricted_aspace_ptr(&self) -> Option<NonNull<VmAspace>> {
+        self.restricted_aspace_ref().map(VmAspace::as_non_null)
+    }
+
+    #[inline]
+    fn restricted_aspace_ref(&self) -> Option<&RefPtr<VmAspace>> {
         // SAFETY: `restricted_aspace` is written only by `initialize_shared()`, which runs under
         // `lock` before the dispatcher is published, and is logically const afterwards, so this
         // lock-free read cannot race with a write.
-        unsafe { self.state().restricted_aspace.get_unchecked() }.map(|aspace| &**aspace)
+        unsafe { self.state().restricted_aspace.get_unchecked() }
     }
 
     /// Returns the unified address space of a shared process, or `None` if it has none.
-    fn unified_aspace(&self) -> Option<&VmAspace> {
+    #[inline]
+    fn unified_aspace(&self) -> Option<&RefPtr<VmAspace>> {
         // SAFETY: `unified_aspace` is written only by `initialize_shared()`, which runs under
         // `lock` before the dispatcher is published, and is logically const afterwards, so this
         // lock-free read cannot race with a write.
-        unsafe { self.state().unified_aspace.get_unchecked() }.map(|aspace| &**aspace)
+        unsafe { self.state().unified_aspace.get_unchecked() }
     }
 
     /// Returns the normal address space for this process.
@@ -1862,13 +1888,21 @@ impl ProcessDispatcher {
     ///
     /// TODO(https://fxbug.dev/42083004): Update this comment once all architectures support unified
     /// aspaces.
+    #[inline]
     pub fn normal_aspace(&self) -> &VmAspace {
+        // SAFETY: This process holds a reference to its normal address space for its lifetime.
+        unsafe { self.normal_aspace_ptr().as_ref() }
+    }
+
+    /// Returns a pointer to the normal address space for this process.
+    #[inline]
+    pub fn normal_aspace_ptr(&self) -> NonNull<VmAspace> {
         if let Some(unified_aspace) = self.unified_aspace() {
-            return unified_aspace;
+            return VmAspace::as_non_null(unified_aspace);
         }
         // SAFETY: Every caller in `create`, `create_shared`, and post-publication methods on
         // `ProcessDispatcher` runs only after `shareable_state.initialize(...)` returned `true`.
-        unsafe { self.shareable_state().aspace() }
+        unsafe { self.shareable_state().aspace_ptr() }
     }
 
     /// Attaches the normal address space of this process to `core_thread`.
@@ -1882,7 +1916,7 @@ impl ProcessDispatcher {
         // SAFETY: `core_thread` points to a live `Thread` that has not started running, no chain
         // lock transaction is active on this CPU, and while the normal address space is assigned
         // to the thread, this process holds a reference to it.
-        unsafe { self.normal_aspace().attach_to_thread(core_thread) };
+        unsafe { VmAspace::attach_to_thread(self.normal_aspace_ptr(), core_thread) };
     }
 
     /// Removes a handle from this process's handle table and returns the owned handle if found.
@@ -2122,10 +2156,7 @@ mod tests {
         expect_false!(disp.is_current());
         expect_false!(disp.critical_to_root_job());
         expect_true!(disp.restricted_aspace().is_none());
-        expect_true!(core::ptr::eq(
-            disp.aspace_at(PRIVATE_ASPACE_BASE).unwrap(),
-            disp.normal_aspace()
-        ));
+        expect_true!(core::ptr::eq(disp.aspace_at(PRIVATE_ASPACE_BASE), disp.normal_aspace()));
         expect_eq!(disp.vdso_code_address(), 0);
 
         let runtime = disp.get_runtime_stats();
@@ -2276,9 +2307,9 @@ mod tests {
 
         let restricted = child_disp.restricted_aspace().expect("restricted aspace");
         expect_eq!(restricted.base(), PRIVATE_ASPACE_BASE);
-        expect_true!(core::ptr::eq(child_disp.aspace_at(PRIVATE_ASPACE_BASE).unwrap(), restricted));
+        expect_true!(core::ptr::eq(child_disp.aspace_at(PRIVATE_ASPACE_BASE), restricted));
         expect_true!(core::ptr::eq(
-            child_disp.aspace_at(SHARED_ASPACE_BASE).unwrap(),
+            child_disp.aspace_at(SHARED_ASPACE_BASE),
             shared_disp.normal_aspace()
         ));
         expect_eq!(restricted_vmar.dispatcher().vmar().base().0, PRIVATE_ASPACE_BASE);
