@@ -805,7 +805,8 @@ the interrupt before dropping the lock.
 
 Then, if there was an associated BTI instance, it will obtain the BTI instance's
 lock and dispatch the interrupt to it.  Once dispatch is complete and the BTI
-lock dropped, the IRQ handler will grab the `irq_lock` one last time and record
+lock dropped, the IRQ handler drops its local BTI reference while the interrupt
+is still marked as in flight, then grabs the `irq_lock` one last time to record
 the interrupt as being no longer in flight before dropping the lock and being
 done.
 
@@ -842,9 +843,13 @@ As noted earlier, if a BTI's lock must be held while also holding the owning
 SMMU's `irq_lock`, the BTI's lock must be acquired first.  Currently, this only
 needs to happen while:
 
-1) Enabling a context bank interrupt during initialization.
-2) Unregistering a context bank interrupt during shutdown.
-3) Re-enabling interrupt after handling a context bank fault.
+1) Associating a new BTI with its context bank interrupt, and enabling it.
+2) Re-enabling the interrupt when a BTI is released from its fault state (without
+   holding the SMMU's main `lock`; a release of a BTI which is not in its fault
+   state leaves the interrupt, and any fault the bank has recorded, alone).
+
+(Removing the association during shutdown is done under the SMMU's main lock and
+the `irq_lock`, without the BTI's lock.)
 
 Special care is taken during the shutdown sequence to ensure that there is no
 interrupt in flight after the BTI reference held by the IRQ registration has

@@ -39,7 +39,7 @@ use crate::arm_smmu::v2::registers::gr0::{
 };
 use crate::arm_smmu::v2::registers::gr1::{Cbar, Cbfrsynra};
 use crate::arm_smmu::v2::registers::s1cbr::{Far, Fsr, Fsynr0, Sctlr};
-use crate::arm_smmu::v2::smmu_bti::SmmuBti;
+use crate::arm_smmu::v2::smmu_bti::{SmmuBti, SmmuBtiLockGuard};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{
     Bitmask128, BtiMode, SmmuParams, SmrValue, arm_cbar_type_to_string, arm_s2cr_type_to_string,
@@ -1733,17 +1733,20 @@ impl Smmu {
         // walking our table, and then call `unregister_int_handler` with the lock held, it will
         // attempt to hold `pdev_lock` and we will have set up the potential for deadlock.
         //
-        // So, we drop `irq_lock` while we unregister. Why is this ok? There are only two types of
-        // places that we hold `irq_lock` in this code: during dispatch, where we hold only
-        // `irq_lock`, and when creating/destroying associations between context interrupts and
-        // `SmmuBti`s, or when re-enabling a context bank interrupt after a fault. In each of
-        // these situations, we also hold the top-level `lock` mutex.
+        // So, we drop `irq_lock` while we unregister. Why is this ok? We hold `irq_lock` only:
+        // 1) During interrupt dispatch, where we hold only `irq_lock` and do not mutate our
+        //    interrupt tables.
+        // 2) When associating or disassociating a context interrupt and an `SmmuBti`, where we
+        //    also hold the top-level `lock` mutex.
+        // 3) When re-enabling a context bank interrupt (`reenable_context_bank_irq_locked`),
+        //    where we hold `bti.lock` -> `irq_lock` without `lock`, and return early whenever
+        //    `vec.bti` is `None`.
         //
-        // The IRQ handler is not going to mutate our interrupt tables, so it is fine if there is
-        // an IRQ in flight for us to drop `irq_lock` here and un-register the interrupt. Doing so
-        // synchronizes with the interrupt dispatch, meaning it is safe to re-lock and modify the
-        // table after we have un-registered. For all BTI-related operations, holding the main
-        // `lock` during `unregister_interrupts` is what protects us.
+        // Dropping `irq_lock` around `unregister_int_handler` synchronizes with any in-flight
+        // interrupt dispatch before we re-lock and mutate the table. And `unregister_interrupts`
+        // runs either before the `Smmu` is published (`init` error cleanup, when no BTI has been
+        // handed out) or during teardown under `lock` after every BTI has already been shut down
+        // (so every `vec.bti` is `None` and re-enable returns early).
         //
         // TODO(johngro): consider modeling this more formally using a token and a two-lock
         // AssertHeld pattern. Gaining exclusive access to the token requires holding both `lock`
@@ -1778,7 +1781,7 @@ impl Smmu {
         // interrupt. A value of zero means that we have processed everything and
         // are finished.
         let gr0_base = self.gr0_base();
-        let mut gfsr = Gfsr::read_from(&gr0_base);
+        let gfsr = Gfsr::read_from(&gr0_base);
         if gfsr.reg_value() == 0 {
             return;
         }
@@ -1837,15 +1840,12 @@ impl Smmu {
         );
 
         // Zero all of the fault-detail registers, then ack the fault(s) in the status
-        // register (GFSR) by writing back the values we read from it at the start of
-        // processing. See section 9.6.15 which says "A value of 1 written to any
-        // non-reserved bit clears that bit".
+        // register (GFSR) by writing back the defined W1C bits we read at the start of
+        // processing (`Gfsr::CLEAR_ALL` leaves reserved UNK/SBZP bits zero; section 9.6.15).
         Gfar::from_value(0).write_to(&gr0_base);
         Gfsynr0::from_value(0).write_to(&gr0_base);
-        // Temporary porting note: the C++ `HandleGlobalIrq` wrote `Gfsynr0` twice instead of
-        // clearing `Gfsynr1`; preserved for 1:1 parity here and fixed in a follow-up commit.
-        Gfsynr0::from_value(0).write_to(&gr0_base);
-        gfsr.write_to(&gr0_base);
+        Gfsynr1::from_value(0).write_to(&gr0_base);
+        Gfsr::from_value(gfsr.reg_value() & Gfsr::CLEAR_ALL).write_to(&gr0_base);
     }
 
     fn handle_context_irq(&self, cb_ndx: u32) {
@@ -1862,24 +1862,40 @@ impl Smmu {
             let target = vec.bti.clone();
             let _ = SmmuEnv::mask_interrupt(irq_num);
             if target.is_some() {
+                // `reenable_context_bank_irq_locked` does not return early on `vec.in_flight`, so
+                // a quarantine release on another CPU can unmask `irq_num` once we release
+                // `bti.lock` below and before we clear `in_flight`. `in_flight` can remain a
+                // plain `bool` (avoiding re-entrant IRQ-time BTI destruction) because the GIC
+                // interrupt controller drivers only EOI after this handler returns, preventing
+                // the same SPI from being redelivered while we are still running.
+                debug_assert!(!vec.in_flight);
                 vec.in_flight = true;
                 vec.enabled = false;
             }
             (target, irq_num)
         };
 
-        if let Some(ref bti) = target {
+        let had_target = target.is_some();
+        if let Some(bti) = target {
             // Enter our target's lock, print our fault details, then inform our BTI of
             // the fault so it can go into lockdown mode and (someday) raise a signal on
             // the kernel object indicating that there was a fault.
             //
             // The only way to restore functionality at this point is for the driver to
             // take control of its hardware, and release the quarantine state on the BTI.
-            ksync::lock!(let mut bti_guard = bti.lock_lock());
-            let name_buf = *bti_guard.name();
-            let bti_name = SmmuBti::name_display(&name_buf);
-            self.print_common_context_irq_fault_details(cb_ndx, Some(bti_name));
-            bti.handle_fault_locked(&mut bti_guard);
+            {
+                ksync::lock!(let mut bti_guard = bti.lock_lock());
+                let name_buf = *bti_guard.name();
+                let bti_name = SmmuBti::name_display(&name_buf);
+                self.print_common_context_irq_fault_details(cb_ndx, Some(bti_name));
+                bti.handle_fault_locked(&mut bti_guard);
+            }
+            // Give up our reference while `in_flight` is still set. A BTI being shut down waits
+            // for `in_flight` to clear, holding references of its own until it has. Once the
+            // flag is clear the shutdown can run to completion on another CPU, and a reference
+            // still held here could then be the last one: the BTI would be destroyed, and its
+            // memory freed, at interrupt time.
+            drop(bti);
         } else {
             // This is very strange, but it is technically possible to receive a CB
             // interrupt with no target if we happen to be shutting down our target
@@ -1900,7 +1916,7 @@ impl Smmu {
         // Clear our `in_flight` flag if we set it above. It is only set when a target BTI was
         // found; a context IRQ can arrive with no BTI registered, and then there is nothing to
         // clear.
-        if target.is_some() {
+        if had_target {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             let vec = &mut irq_guard.as_mut().context_irqs_mut()[cb_ndx as usize];
             debug_assert!(vec.in_flight);
@@ -1920,7 +1936,7 @@ impl Smmu {
 
         // Next attempt to log the relevant details of the fault, even if there is no
         // user-mode BTI associated with this context bank.
-        let mut fsr = Fsr::read_from(&cb_base);
+        let fsr = Fsr::read_from(&cb_base);
         let far = Far::read_from(&cb_base);
         let fsynr0 = Fsynr0::read_from(&cb_base);
         let cbfrsynra = Cbfrsynra::read_at(&gr1_base, cb_ndx);
@@ -2000,13 +2016,13 @@ impl Smmu {
         // Clear any of the fault bookkeeping so we are ready to receive a new context
         // fault when we are able to.
         //
-        // Then ack the fault(s) in the status register (FSR) by writing back the
-        // values we read from it at the start of processing. See section 16.5.9
-        // which says "A value of 1 written to any non-reserved bit clears that bit".
+        // Then ack the fault(s) in the status register (FSR) by writing back the defined
+        // W1C fault bits we read at the start of processing (`Fsr::CLEAR_ALL` leaves
+        // read-only `SS`/`Format` and reserved UNK/SBZP bits zero; section 16.5.9).
         Cbfrsynra::from_value(0).write_at(&gr1_base, cb_ndx);
         Far::from_value(0).write_to(&cb_base);
         Fsynr0::from_value(0).write_to(&cb_base);
-        fsr.write_to(&cb_base);
+        Fsr::from_value(fsr.reg_value() & Fsr::CLEAR_ALL).write_to(&cb_base);
     }
 
     fn lockdown(&self, guard: &SmmuLockGuard<'_>) {
@@ -2184,12 +2200,9 @@ impl Smmu {
         {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             if idx >= irq_guard.context_irqs().len() {
-                // Temporary porting note: the C++ `ShutdownContextBankIrq` and
-                // `ReenableContextBankIrq` had their "re-enable" / "disable" warning messages
-                // swapped; preserved for 1:1 parity here and fixed in a follow-up commit.
                 dprintf!(
                     INFO,
-                    "{} : WARNING - Failed to re-enable context IRQ with BTI, invalid index ({} \
+                    "{} : WARNING - Failed to disable context IRQ with BTI, invalid index ({} \
                      >= {})\n",
                     self.name(),
                     cb_ndx,
@@ -2217,23 +2230,28 @@ impl Smmu {
         }
     }
 
-    /// Re-enables the context bank fault interrupt for `bti`.
-    pub(crate) fn reenable_context_bank_irq(&self, bti: &SmmuBti) {
-        ksync::lock!(let _guard = self.lock_lock());
-        ksync::lock!(let bti_guard = bti.lock_lock());
+    /// Re-enables the context bank fault interrupt of `bti` under `bti`'s lock, discarding any
+    /// faults recorded while `bti` was in its fault state.
+    pub(crate) fn reenable_context_bank_irq_locked(
+        &self,
+        bti: &SmmuBti,
+        bti_guard: &Pin<&mut SmmuBtiLockGuard<'_>>,
+    ) {
         // `bti.lock` already disabled interrupts via `IrqSavePolicy`, so acquire `irq_lock`
         // with `SmmuNoIrqSavePolicy`.
         ksync::lock!(let mut irq_guard = self.lock_irq_lock_policy::<SmmuNoIrqSavePolicy>());
 
-        let cb_ndx = SmmuBti::cb_ndx_locked(&bti_guard);
+        let cb_ndx = SmmuBti::cb_ndx_locked(bti_guard);
+        if cb_ndx == u32::MAX {
+            // The BTI has no context bank: it is being shut down, or was adopted without one.
+            // Nothing to re-enable, and nothing wrong.
+            return;
+        }
         let idx = cb_ndx as usize;
         if idx >= irq_guard.context_irqs().len() {
-            // Temporary porting note: the C++ `ShutdownContextBankIrq` and
-            // `ReenableContextBankIrq` had their "re-enable" / "disable" warning messages swapped;
-            // preserved for 1:1 parity here and fixed in a follow-up commit.
             dprintf!(
                 INFO,
-                "{} : WARNING - Failed to disable context IRQ with BTI, invalid index ({} \
+                "{} : WARNING - Failed to re-enable context IRQ with BTI, invalid index ({} \
                  >= {})\n",
                 self.name(),
                 cb_ndx,
@@ -2242,8 +2260,28 @@ impl Smmu {
             return;
         }
 
+        // `vec.enabled` is not consulted: a leaked PMT rewrites a passthru context bank with
+        // `SCTLR.CFIE` clear without going through the interrupt handler, leaving `vec.enabled`
+        // set while the bank's enable bit is off. Our caller only reaches us when transitioning
+        // `bti` out of `BtiMode::Fault` under the same hold of `bti.lock`.
+        //
+        // `vec.in_flight` is only consulted when `SCTLR.CFIE` is still set:
+        // - Once `handle_context_irq` has cleared `SCTLR.CFIE`, put `bti` into `Fault` mode, and
+        //   released `bti.lock`, `vec.in_flight` remains set briefly until the handler clears it
+        //   under `irq_lock`; a release in that tail must still re-arm the interrupt.
+        // - Conversely, if an enforced-mode BTI entered `Fault` mode via a leaked PMT (`CFIE`
+        //   still set) while a context IRQ on another CPU masked the vector (`in_flight` set) and
+        //   is spinning for `bti.lock`, `FSR` belongs to that waiting handler; leaving it intact
+        //   and masked lets the handler report and quarantine that fault cleanly once we drop
+        //   `bti.lock`.
+        //
+        // `vec.bti` is consulted: `shutdown_context_bank_irq` clears `vec.bti` under `Smmu::lock`
+        // and `irq_lock` before `SmmuBti::shutdown` takes `bti.lock` to return `cb_ndx` to the
+        // pool, so `vec.bti` is either `None` (shutdown is underway and the interrupt must stay
+        // disabled) or points to `bti`.
         let vec = &mut irq_guard.as_mut().context_irqs_mut()[idx];
-        if !vec.registered || vec.enabled || vec.in_flight {
+        debug_assert!(vec.bti.as_deref().is_none_or(|v| core::ptr::eq(v, bti)));
+        if !vec.registered || vec.bti.is_none() {
             return;
         }
 
@@ -2252,6 +2290,16 @@ impl Smmu {
         }
 
         let cb_base = self.get_cb_base(cb_ndx);
+        if vec.in_flight && Sctlr::read_from(&cb_base).cfie() != 0 {
+            return;
+        }
+
+        // Discard whatever faults were recorded while the BTI was in its fault state: the
+        // device may have carried on issuing transactions, each of which sets `FSR` again, and
+        // the interrupt is asserted for as long as `FSR` is non-zero. Without this, the
+        // interrupt would fire the moment it is enabled and put the BTI straight back into the
+        // fault state it was just released from. (`FSR` fault bits are write-one-to-clear.)
+        Fsr::from_value(Fsr::CLEAR_ALL).write_to(&cb_base);
         Sctlr::read_from(&cb_base).set_cfie(1).write_to(&cb_base);
         let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
         vec.enabled = true;

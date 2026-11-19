@@ -599,44 +599,44 @@ impl SmmuBti {
 
     /// Releases all quarantined PMTs on this BTI and restores operational mode if faulted.
     pub fn release_quarantine(&self) {
-        let smmu = {
-            ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
-            ksync::lock!(let mut guard = self.lock_lock());
+        ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
+        ksync::lock!(let mut guard = self.lock_lock());
 
-            let smmu = guard.smmu().as_ref().expect("active BTI must have SMMU").clone();
-            let op_mode = smmu.op_mode();
-            // The mode we will want to return to depends on the mode our SMMU is operating in.
-            let target_mode = match op_mode {
-                ArmSmmuMode::Passthru => BtiMode::Bypass,
-                ArmSmmuMode::Enforced => BtiMode::Translation,
-                ArmSmmuMode::Disabled => {
-                    panic!("release_quarantine called when SMMU is Disabled");
-                }
-            };
-
-            // No one should be calling `release_quarantine` on us unless we are in one of
-            // the 3 operational states: Fault, Bypass, or Translation.
-            let mode = *guard.mode();
-            debug_assert!(
-                mode == BtiMode::Fault || mode == BtiMode::Bypass || mode == BtiMode::Translation
-            );
-
-            // `release_quarantine` should be idempotent. If we are already operating in
-            // Bypass or Translation, there is nothing to do.
-            if mode == BtiMode::Fault {
-                // Reset our "quarantine" bookkeeping.
-                *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
-                *pmt_guard.as_mut().quarantined_page_count_mut() = 0;
-
-                let res = self.set_mode_locked(&mut guard, target_mode);
-                debug_assert!(res.is_ok());
+        let smmu = guard.smmu().as_ref().expect("active BTI must have SMMU").clone();
+        let op_mode = smmu.op_mode();
+        // The mode we will want to return to depends on the mode our SMMU is operating in.
+        let target_mode = match op_mode {
+            ArmSmmuMode::Passthru => BtiMode::Bypass,
+            ArmSmmuMode::Enforced => BtiMode::Translation,
+            ArmSmmuMode::Disabled => {
+                panic!("release_quarantine called when SMMU is Disabled");
             }
-
-            smmu
         };
 
-        // Re-enable our context bank interrupt if needed.
-        smmu.reenable_context_bank_irq(self);
+        // No one should be calling `release_quarantine` on us unless we are in one of
+        // the 3 operational states: Fault, Bypass, or Translation.
+        let mode = *guard.mode();
+        debug_assert!(
+            mode == BtiMode::Fault || mode == BtiMode::Bypass || mode == BtiMode::Translation
+        );
+
+        // `release_quarantine` should be idempotent. If we are already operating in
+        // Bypass or Translation, there is nothing to do: in particular nothing to do to
+        // our context bank's fault interrupt, or to whatever fault the bank has recorded
+        // that the interrupt handler has not yet serviced under our lock.
+        if mode == BtiMode::Fault {
+            // Reset our "quarantine" bookkeeping.
+            *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
+            *pmt_guard.as_mut().quarantined_page_count_mut() = 0;
+
+            let res = self.set_mode_locked(&mut guard, target_mode);
+            debug_assert!(res.is_ok());
+
+            // Re-enable our context bank's fault interrupt, discarding what the bank
+            // recorded while we were in our fault state, under the same hold of our lock
+            // as the change of mode.
+            smmu.reenable_context_bank_irq_locked(self, &guard);
+        }
     }
 
     /// Handles the owning `BusTransactionInitiatorDispatcher` reaching zero handles.

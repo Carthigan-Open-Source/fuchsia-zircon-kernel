@@ -1243,6 +1243,13 @@ pub mod gr0 {
         }
     }
 
+    impl Gfsr {
+        /// Mask of all defined write-1-to-clear fault bits in `SMMU_sGFSR` (`MULTI` bit 31 and
+        /// `UUT..ICF` bits `[8:0]`, leaving reserved `UNK/SBZP` bits `[30:9]` zero; IHI 0062D.c
+        /// section 9.6.15).
+        pub const CLEAR_ALL: u32 = 0x8000_01ff;
+    }
+
     define_smmu_reg! {
         /// Global Fault Status Restore Register (`SMMU_sGFSRRESTORE`, offset `0x4c`).
         pub struct GfsrRestore(u32) @ 0x4c => {
@@ -2161,6 +2168,13 @@ pub mod s1cbr {
             30:30 => ss, set_ss ["SS"]: u32;
             31:31 => multi, set_multi ["MULTI"]: u32;
         }
+    }
+
+    impl Fsr {
+        /// Mask of all defined write-1-to-clear fault bits in `SMMU_CBn_FSR` (`MULTI` bit 31 and
+        /// `UUT..TF` bits `[8:1]`, leaving read-only `SS`/`Format` and reserved `UNK/SBZP` bits
+        /// zero; IHI 0062D.c section 16.5.9).
+        pub const CLEAR_ALL: u32 = 0x8000_01fe;
     }
 
     define_smmu_reg! {
