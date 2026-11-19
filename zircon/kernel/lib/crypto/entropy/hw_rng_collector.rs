@@ -43,7 +43,7 @@ impl HwRngCollector {
     pub fn get_instance() -> Result<&'static HwRngCollector, Status> {
         // Check for a registered hardware RNG on every call. Platform HW RNG drivers
         // may register after the first caller (e.g. EarlyBootSeed on ARM64, where the
-        // drivers are registered later in DriverHandoffLate), so an early call must
+        // drivers are registered later in `driver_handoff_late`), so an early call must
         // not latch the collector as unavailable for later reseeds.
         if !hw_rng_is_registered() {
             return Err(Status::NOT_SUPPORTED);

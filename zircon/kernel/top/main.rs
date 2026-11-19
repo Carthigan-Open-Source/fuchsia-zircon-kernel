@@ -187,7 +187,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
     // At this point the physmap (set up in start.S) is available and all static
     // constructors (if needed) have been run.
 
-    // SAFETY: Ordered single-CPU primary initialization prior to `DriverHandoffEarly` and serial
+    // SAFETY: Ordered single-CPU primary initialization prior to `driver_handoff_early` and serial
     // bringup; interrupts are disabled and `PhysHandoff::as_ptr()` is valid.
     unsafe {
         lk_primary_cpu_init_level(LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_ARCH_EARLY - 1);
@@ -198,7 +198,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         lk_primary_cpu_init_level(LK_INIT_LEVEL_ARCH_EARLY, LK_INIT_LEVEL_PLATFORM_EARLY - 1);
 
         platform_early_init();
-        crate::dev_init::DriverHandoffEarly(PhysHandoff::get());
+        crate::dev_init::driver_handoff_early(PhysHandoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_PLATFORM_EARLY, LK_INIT_LEVEL_ARCH_PREVM - 1);
     }
 
@@ -241,7 +241,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
 
         // Give handoff drivers an opportunity to use the VM to map memory.
         dprintf!(SPEW, "initializing handoff drivers post-vm\n");
-        crate::dev_init::DriverHandoffPostVm(PhysHandoff::get());
+        crate::dev_init::driver_handoff_post_vm(PhysHandoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_INTC, LK_INIT_LEVEL_TOPOLOGY - 1);
 
         // Initialize the lockup detector, after the platform timer has been
@@ -324,7 +324,7 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 
         dprintf!(SPEW, "initializing platform\n");
         platform_init();
-        crate::dev_init::DriverHandoffLate(PhysHandoff::get());
+        crate::dev_init::driver_handoff_late(PhysHandoff::get());
         lk_primary_cpu_init_level(LK_INIT_LEVEL_PLATFORM, LK_INIT_LEVEL_ARCH_LATE - 1);
     }
 

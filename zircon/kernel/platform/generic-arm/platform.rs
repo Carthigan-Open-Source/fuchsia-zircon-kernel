@@ -283,7 +283,7 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
         unsafe { lockup_percpu_shutdown() };
         let _ = platform_suspend_timer_curr_cpu();
         // SAFETY: CPU suspend is enabled only by `platform_init`, which runs after
-        // `DriverHandoffPostVm`, where the interrupt controller driver registers its ops.
+        // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops.
         let _ = unsafe { suspend_interrupts_curr_cpu() };
     }
 
@@ -431,7 +431,7 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     unsafe { lockup_percpu_shutdown() };
     let _ = platform_suspend_timer_curr_cpu();
     // SAFETY: System suspend is enabled only by `platform_init`, which runs after
-    // `DriverHandoffPostVm`, where the interrupt controller driver registers its ops.
+    // `driver_handoff_post_vm`, where the interrupt controller driver registers its ops.
     let _ = unsafe { suspend_interrupts_curr_cpu() };
 
     ltracef!(

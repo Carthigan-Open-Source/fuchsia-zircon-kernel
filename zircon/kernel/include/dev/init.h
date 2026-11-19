@@ -9,31 +9,14 @@
 
 #include <zircon/compiler.h>
 
-// Forward-declared; fully declared in <phys/handoff/handoff.h>
-struct PhysHandoff;
-
 // Forward-declared; fully declared in <phys/handoff/arch-handoff.h>.
 struct ArchPhysHandoff;
 
 __BEGIN_CDECLS
 
-// These routines initialize the kernel's drivers, as a function of the
-// configurations described in the physboot hand-off, at two stages:
-// * "early" refers to immediately after early platform initialization, before
-//   the VM and heap are set up;
-// * "post vm" refers to immediately after the main virtual memory system is
-//   initialized, so drivers can use the VM to map physical memory.
-// * "late" refers to immediately after the main platform initialization, once
-//   the VM, the heap, threading, and general kernel facilities are available.
+// Platform-specific driver handoff initialization stages.
 //
-// Defined in //zircon/kernel/dev/init.rs.
-void DriverHandoffEarly(const PhysHandoff& handoff);
-void DriverHandoffPostVm(const PhysHandoff& handoff);
-void DriverHandoffLate(const PhysHandoff& handoff);
-
-// Platform-specific subroutines of the above functions, respectively.
-//
-// Defined in //zircon/kernel/platform/*/dev-init.cc.
+// Defined in //zircon/kernel/platform/generic-arm/dev-init.cc.
 void PlatformDriverHandoffEarly(const ArchPhysHandoff& arch_handoff);
 void PlatformDriverHandoffPostVm(const ArchPhysHandoff& arch_handoff);
 void PlatformDriverHandoffLate(const ArchPhysHandoff& arch_handoff);

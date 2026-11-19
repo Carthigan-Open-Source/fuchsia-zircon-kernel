@@ -414,7 +414,7 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut mask: cpu_mask_t, ip
     }
 
     // SAFETY: `interrupt_send_ipi` requires the interrupt ops to be registered. The interrupt
-    // controller driver registers them in `DriverHandoffPostVm`, before any secondary CPU starts.
+    // controller driver registers them in `driver_handoff_post_vm`, before any secondary CPU starts.
     // Until then, as for an early panic, the call reaches the default ops, whose `send_ipi` only
     // returns an error.
     let _ = unsafe { crate::pdev_interrupt::interrupt_send_ipi(mask, ipi) };
@@ -452,7 +452,7 @@ pub(super) unsafe fn arm64_init_percpu_early() {
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_mp_init_percpu() {
     // SAFETY: `interrupt_init_percpu` requires the interrupt ops to be registered. The interrupt
-    // controller driver registers them in `DriverHandoffPostVm`, before `arch_init` and before any
+    // controller driver registers them in `driver_handoff_post_vm`, before `arch_init` and before any
     // secondary CPU starts.
     unsafe { crate::pdev_interrupt::interrupt_init_percpu() };
 }

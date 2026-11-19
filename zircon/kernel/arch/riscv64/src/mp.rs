@@ -17,8 +17,6 @@ type hart_id_t = u32;
 
 unsafe extern "C" {
     pub static mut riscv64_num_cpus: u32;
-    fn cpp_interrupt_send_ipi(cpu_mask: cpu_mask_t, ipi: MpIpi) -> Result<(), Status>;
-    fn cpp_interrupt_init_percpu();
 }
 
 /// Per-CPU structure aligned on the architectural cache line boundary (64 bytes).
@@ -301,8 +299,11 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t
 
     // Try the pdev based interrupt method first (e.g. AIA / PLIC), otherwise fall
     // back to SBI below.
-    // SAFETY: FFI call to C++ interrupt setup. Bounds/masking handled inside C++.
-    if unsafe { cpp_interrupt_send_ipi(cpu_mask, ipi) }.is_ok() {
+    // SAFETY: `pdev_interrupt` initializes `ACTIVE_DRIVER` to `DEFAULT_DRIVER` (whose
+    // `send_ipi` returns `Err(Status::NOT_SUPPORTED)`), and any PLIC registration occurs once
+    // on the boot CPU in `driver_handoff_post_vm` before secondary CPUs start, so no write
+    // races with `get_driver()`.
+    if unsafe { crate::pdev_interrupt::interrupt_send_ipi(cpu_mask, ipi) }.is_ok() {
         return;
     }
 
@@ -391,8 +392,11 @@ pub extern "C" fn riscv64_software_exception() {
 /// Initialize per-CPU interrupts.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_mp_init_percpu() {
-    // SAFETY: takes no arguments; initializes the calling CPU's interrupt controller state.
-    unsafe { cpp_interrupt_init_percpu() };
+    // SAFETY: `pdev_interrupt` initializes `ACTIVE_DRIVER` to `DEFAULT_DRIVER` (whose
+    // `init_percpu` is a no-op), and any PLIC registration occurs once on the boot CPU in
+    // `driver_handoff_post_vm` before `arch_init` and before secondary CPUs start, so no write
+    // races with `get_driver()`.
+    unsafe { crate::pdev_interrupt::interrupt_init_percpu() };
 }
 
 /// Flush CPU state and halt execution on CPU unplug.

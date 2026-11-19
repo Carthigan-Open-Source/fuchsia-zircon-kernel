@@ -19,7 +19,6 @@
 #include <arch/ops.h>
 #include <arch/riscv64.h>
 #include <arch/riscv64/mmu.h>
-#include <dev/interrupt.h>
 #include <hwreg/array.h>
 #include <kernel/thread.h>
 #include <ktl/type_traits.h>

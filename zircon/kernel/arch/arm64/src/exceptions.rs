@@ -978,8 +978,9 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
 
     EXCEPTIONS_IRQ.add(1);
     // SAFETY: The caller guarantees `iframe`, which the interrupt controller only passes to the
-    // handler it dispatches. The GIC drivers register the interrupt ops from DriverHandoffPostVm
-    // in lk_main, before Thread::Current::BecomeIdle first unmasks IRQs.
+    // handler it dispatches. The GIC drivers register the interrupt ops from
+    // `driver_handoff_post_vm` in `lk_main`, before `Thread::Current::BecomeIdle` first unmasks
+    // IRQs.
     unsafe { platform_irq(iframe) };
 
     let do_preempt = int_handler_finish(&mut state);
