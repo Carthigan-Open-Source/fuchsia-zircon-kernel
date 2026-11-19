@@ -12,11 +12,18 @@ kernel_rust_mod("iommu_rs") {
     "bti.rs",
     "escaped_name.rs",
     "mod.rs",
+    "stub.rs",
   ]
   deps = [
+    "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
+    "//src/lib/ksync",
     "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
     "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/system/ulib/fbl/rust:fbl",
   ]
 }
 

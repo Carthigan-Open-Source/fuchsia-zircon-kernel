@@ -7,23 +7,10 @@
 //! Common constants, permission flags, and operating mode enumerations for ARM SMMU drivers.
 
 #[cfg(is_kernel)]
-pub use crate::object::{
-    IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, QueryAddressResult,
+pub use crate::iommu::{
+    ALL_PERM_FLAGS, BtiPageLeakReason, INVALID_PADDR, IOMMU_FLAG_PERM_EXECUTE,
+    IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, QueryAddressResult, RequireContiguousMapping,
 };
-
-/// Bitmask of all valid IOMMU permission flags.
-pub const ALL_PERM_FLAGS: u32 =
-    IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE | IOMMU_FLAG_PERM_EXECUTE;
-
-/// The sentinel value used to indicate that a physical address is invalid.
-///
-/// IOMMUs, just like CPU MMUs, work in memory units of pages which are at least
-/// 4KB in length and 4KB aligned. Page sizes can go up from there (16KB, 64KB,
-/// etc) but are always "page aligned" implying that a valid page address always
-/// has the lowest N bits cleared. This address is all 1s, meaning that it will
-/// never be a valid physical page address for any system unless the page size
-/// was a single byte (which just does not happen).
-pub const INVALID_PADDR: u64 = u64::MAX;
 
 /// We currently assume and only support 4k pages.
 pub const PAGE_SHIFT: u32 = 12;
@@ -55,20 +42,6 @@ pub const fn round_up_page_size(val: u64) -> u64 {
     val.wrapping_add(PAGE_MASK) & !PAGE_MASK
 }
 
-/// A strongly typed enum-style-bool which determines whether a request for a PMT
-/// mapping needs to be contiguous in device virtual address space.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequireContiguousMapping {
-    /// The mapping does not need to be contiguous in device virtual address space.
-    No = 0,
-    /// The mapping must be contiguous in device virtual address space.
-    Yes = 1,
-}
-
-zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
-zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
-
 /// Operating mode for an ARM SMMU instance (`kernel.arm-smmu-mode`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,9 +60,6 @@ pub use zx_types::{ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO};
 
 #[cfg(is_kernel)]
 pub use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
-
-#[cfg(is_kernel)]
-pub use crate::iommu::BtiPageLeakReason;
 
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);

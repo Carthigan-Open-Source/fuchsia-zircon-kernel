@@ -2283,7 +2283,7 @@ pub fn test_registers_and_bitfields() -> bool {
     check!(has_valid_field);
 
     // Exercise `dump_reg` formatting for both 32-bit (`Cr0`) and 64-bit (`Ttbr0_64Bit`) registers.
-    super::v2::smmu::dump_reg(
+    super::v2::console::dump_reg(
         "GR0.CR0",
         cr0_mod.reg_value() as u64,
         4,
@@ -2292,7 +2292,7 @@ pub fn test_registers_and_bitfields() -> bool {
         &mmio,
         1,
     );
-    super::v2::smmu::dump_reg(
+    super::v2::console::dump_reg(
         "CB0.TTBR0",
         ttbr0_pa.reg_value(),
         8,
