@@ -12,11 +12,11 @@
 
 use core::mem::align_of;
 #[cfg(is_kernel)]
-use regio::{MmioBank, MmioPtr};
-use regio::{Offset, RwSafe};
+use regio::{MmioBank, MmioPtr, Ro};
+use regio::{Offset, RwUnsafe};
 
 /// Default size in bytes of an SMMUv2 MMIO register bank (64 KiB, the maximum SMMUv2 page size).
-pub const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
+pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 
 /// MMIO register bank handle for an SMMUv2 register page (`GR0`, `GR1`, or `CBn`).
 ///
@@ -29,9 +29,26 @@ pub const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// # Invariants
 /// Either `base == 0 && size == 0` (the null/disabled handle), or `[base, base + size)` is a
 /// valid, 8-byte-aligned mapped SMMU MMIO region (or a valid host test MMIO region / buffer with
-/// exposed provenance) that remains valid for volatile 32-bit and 64-bit register reads and writes.
+/// exposed provenance) that remains valid for volatile 32-bit and 64-bit register reads and writes,
+/// **and** the constructor caller attests that all register writes issued through this handle (and
+/// any sub-banks derived from it) uphold SMMU hardware/DMA invariants so that no write causes
+/// undefined behavior.
+///
+/// # Safety Design Note (Capability-Token Trust Boundary vs. Per-Write `unsafe fn`)
+/// SMMU register writes use `regio::RwUnsafe` because misconfiguring DMA/translation registers can
+/// violate Rust's memory model. We intentionally place the `unsafe` trust boundary at
+/// [`SmmuMmio::new`] / [`SmmuMmio::with_size`] - treating `SmmuMmio` as a capability token whose
+/// holder is trusted to uphold SMMU register invariants - rather than marking `write32`, `write64`,
+/// `write_to`, and `write_at` as `unsafe fn` at every register write site.
+///
+/// **Tradeoff / Alternative**: Per-write `unsafe fn` (as in `arm_gicv3.rs` for `RwUnsafe`
+/// registers) is the stricter Rust safety boundary because it requires each individual write site
+/// to justify its register value locally instead of relying on handle-level trust. That stricter
+/// alternative can be adopted in the future by marking `write32`, `write64`, `write_to`, and
+/// `write_at` `unsafe fn` and moving the write-soundness precondition from `SmmuMmio` construction
+/// onto each call site.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SmmuMmio {
+pub(in crate::arm_smmu) struct SmmuMmio {
     base: usize,
     size: usize,
 }
@@ -39,7 +56,7 @@ pub struct SmmuMmio {
 impl SmmuMmio {
     /// Returns a null (uninitialized/disabled) [`SmmuMmio`] handle (`base == 0`).
     #[inline]
-    pub const fn null() -> Self {
+    pub(in crate::arm_smmu) const fn null() -> Self {
         Self { base: 0, size: 0 }
     }
 
@@ -47,11 +64,15 @@ impl SmmuMmio {
     /// (or `0` bytes if `base == 0`).
     ///
     /// # Safety
-    /// If `base != 0`, `[base, base + SMMU_MMIO_DEFAULT_BANK_SIZE)` must be a valid,
-    /// 8-byte-aligned mapped MMIO region (or valid host test MMIO region / buffer with exposed
-    /// provenance) for as long as the returned handle or any sub-bank derived from it is used.
+    /// If `base != 0`:
+    /// - `[base, base + SMMU_MMIO_DEFAULT_BANK_SIZE)` must be a valid, 8-byte-aligned mapped MMIO
+    ///   region (or valid host test MMIO region / buffer with exposed provenance) for as long as
+    ///   the returned handle or any sub-bank derived from it is used.
+    /// - The caller must ensure that all register writes performed through the returned handle (or
+    ///   any sub-bank derived from it) uphold SMMU hardware/DMA invariants and cannot cause
+    ///   undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
     #[inline]
-    pub const unsafe fn new(base: usize) -> Self {
+    pub(in crate::arm_smmu) const unsafe fn new(base: usize) -> Self {
         assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
         let size = if base == 0 { 0 } else { SMMU_MMIO_DEFAULT_BANK_SIZE };
         Self { base, size }
@@ -61,11 +82,15 @@ impl SmmuMmio {
     /// if `base == 0`).
     ///
     /// # Safety
-    /// If `base != 0`, `[base, base + size)` must be a valid, 8-byte-aligned mapped MMIO region
-    /// (or valid host test MMIO region / buffer with exposed provenance) for as long as the
-    /// returned handle or any sub-bank derived from it is used.
+    /// If `base != 0`:
+    /// - `[base, base + size)` must be a valid, 8-byte-aligned mapped MMIO region (or valid host
+    ///   test MMIO region / buffer with exposed provenance) for as long as the returned handle or
+    ///   any sub-bank derived from it is used.
+    /// - The caller must ensure that all register writes performed through the returned handle (or
+    ///   any sub-bank derived from it) uphold SMMU hardware/DMA invariants and cannot cause
+    ///   undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
     #[inline]
-    pub const unsafe fn with_size(base: usize, size: usize) -> Self {
+    pub(in crate::arm_smmu) const unsafe fn with_size(base: usize, size: usize) -> Self {
         assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
         let size = if base == 0 { 0 } else { size };
         Self { base, size }
@@ -77,7 +102,7 @@ impl SmmuMmio {
     /// Panics if `self` is non-null and `[offset, offset + size)` exceeds `self.size` or is not
     /// 8-byte aligned.
     #[inline]
-    pub const fn sub_bank(self, offset: usize, size: usize) -> Self {
+    pub(in crate::arm_smmu) const fn sub_bank(self, offset: usize, size: usize) -> Self {
         if self.base == 0 {
             Self::null()
         } else {
@@ -93,25 +118,25 @@ impl SmmuMmio {
 
     /// Returns the virtual base address of this MMIO register bank (`0` if null).
     #[inline]
-    pub const fn base(&self) -> usize {
+    pub(in crate::arm_smmu) const fn base(&self) -> usize {
         self.base
     }
 
     /// Returns the size in bytes of this MMIO register bank.
     #[inline]
-    pub const fn size(&self) -> usize {
+    pub(in crate::arm_smmu) const fn size(&self) -> usize {
         self.size
     }
 
     /// Returns `true` if this MMIO handle is null (`base == 0`).
     #[inline]
-    pub const fn is_null(&self) -> bool {
+    pub(in crate::arm_smmu) const fn is_null(&self) -> bool {
         self.base == 0
     }
 
     /// Reads a 32-bit register at `offset` within this MMIO bank.
     #[inline]
-    pub fn read32(&self, offset: Offset<u32, RwSafe>) -> u32 {
+    pub(in crate::arm_smmu) fn read32(&self, offset: Offset<u32, RwUnsafe>) -> u32 {
         assert!(
             self.base != 0 && self.base.is_multiple_of(align_of::<u32>()),
             "MMIO read32 on null or unaligned SmmuMmio"
@@ -119,34 +144,37 @@ impl SmmuMmio {
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
-            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, and
-            // `MmioBank::at` verifies alignment and bounds of `offset`.
+            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, `Ro`
+            // carries no `SafeWrite` claim, and `MmioBank::at` verifies alignment and bounds of
+            // `offset`.
             unsafe {
-                let ptr = MmioPtr::<u32, RwSafe>::new(
-                    core::ptr::with_exposed_provenance_mut::<u32>(self.base),
-                );
+                let ptr =
+                    MmioPtr::<u32, Ro>::new(core::ptr::with_exposed_provenance::<u32>(self.base));
                 let bank = MmioBank::new(ptr, self.size);
-                bank.at(offset).read()
+                bank.at(Offset::<u32, Ro>::new(offset.value)).read()
             }
         }
     }
 
     /// Writes a 32-bit register value `val` at `offset` within this MMIO bank.
     #[inline]
-    pub fn write32(&self, offset: Offset<u32, RwSafe>, val: u32) {
+    pub(in crate::arm_smmu) fn write32(&self, offset: Offset<u32, RwUnsafe>, val: u32) {
         assert!(
             self.base != 0 && self.base.is_multiple_of(align_of::<u32>()),
             "MMIO write32 on null or unaligned SmmuMmio"
         );
         #[cfg(is_kernel)]
         {
-            // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
-            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, and
-            // `MmioBank::at` verifies alignment and bounds of `offset`.
+            // SAFETY: By `SmmuMmio`'s type invariant (established at `SmmuMmio::{new, with_size}`)
+            // and the assertion above, `self.base` is a non-null, aligned pointer to a mapped SMMU
+            // MMIO region of `self.size` bytes, `MmioPtr::<u32, RwUnsafe>` does not claim
+            // `SafeWrite`, `MmioBank::at` verifies alignment and bounds of `offset`, and the
+            // constructor's `# Safety` contract guarantees that writes issued through this handle
+            // uphold SMMU hardware/DMA invariants and will not cause undefined behavior.
             unsafe {
-                let ptr = MmioPtr::<u32, RwSafe>::new(
-                    core::ptr::with_exposed_provenance_mut::<u32>(self.base),
-                );
+                let ptr = MmioPtr::<u32, RwUnsafe>::new(core::ptr::with_exposed_provenance_mut::<
+                    u32,
+                >(self.base));
                 let bank = MmioBank::new(ptr, self.size);
                 bank.at(offset).write(val);
             }
@@ -155,7 +183,7 @@ impl SmmuMmio {
 
     /// Reads a 64-bit register at `offset` within this MMIO bank.
     #[inline]
-    pub fn read64(&self, offset: Offset<u64, RwSafe>) -> u64 {
+    pub(in crate::arm_smmu) fn read64(&self, offset: Offset<u64, RwUnsafe>) -> u64 {
         assert!(
             self.base != 0 && self.base.is_multiple_of(align_of::<u64>()),
             "MMIO read64 on null or unaligned SmmuMmio"
@@ -163,34 +191,37 @@ impl SmmuMmio {
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
-            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, and
-            // `MmioBank::at` verifies alignment and bounds of `offset`.
+            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, `Ro`
+            // carries no `SafeWrite` claim, and `MmioBank::at` verifies alignment and bounds of
+            // `offset`.
             unsafe {
-                let ptr = MmioPtr::<u64, RwSafe>::new(
-                    core::ptr::with_exposed_provenance_mut::<u64>(self.base),
-                );
+                let ptr =
+                    MmioPtr::<u64, Ro>::new(core::ptr::with_exposed_provenance::<u64>(self.base));
                 let bank = MmioBank::new(ptr, self.size);
-                bank.at(offset).read()
+                bank.at(Offset::<u64, Ro>::new(offset.value)).read()
             }
         }
     }
 
     /// Writes a 64-bit register value `val` at `offset` within this MMIO bank.
     #[inline]
-    pub fn write64(&self, offset: Offset<u64, RwSafe>, val: u64) {
+    pub(in crate::arm_smmu) fn write64(&self, offset: Offset<u64, RwUnsafe>, val: u64) {
         assert!(
             self.base != 0 && self.base.is_multiple_of(align_of::<u64>()),
             "MMIO write64 on null or unaligned SmmuMmio"
         );
         #[cfg(is_kernel)]
         {
-            // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
-            // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, and
-            // `MmioBank::at` verifies alignment and bounds of `offset`.
+            // SAFETY: By `SmmuMmio`'s type invariant (established at `SmmuMmio::{new, with_size}`)
+            // and the assertion above, `self.base` is a non-null, aligned pointer to a mapped SMMU
+            // MMIO region of `self.size` bytes, `MmioPtr::<u64, RwUnsafe>` does not claim
+            // `SafeWrite`, `MmioBank::at` verifies alignment and bounds of `offset`, and the
+            // constructor's `# Safety` contract guarantees that writes issued through this handle
+            // uphold SMMU hardware/DMA invariants and will not cause undefined behavior.
             unsafe {
-                let ptr = MmioPtr::<u64, RwSafe>::new(
-                    core::ptr::with_exposed_provenance_mut::<u64>(self.base),
-                );
+                let ptr = MmioPtr::<u64, RwUnsafe>::new(core::ptr::with_exposed_provenance_mut::<
+                    u64,
+                >(self.base));
                 let bank = MmioBank::new(ptr, self.size);
                 bank.at(offset).write(val);
             }
@@ -199,7 +230,7 @@ impl SmmuMmio {
 }
 
 /// Trait implemented by underlying register integer widths (`u32` and `u64`) for [`SmmuMmio`] I/O.
-pub trait SmmuRegValue: Copy {
+pub(in crate::arm_smmu) trait SmmuRegValue: Copy {
     /// Reads a raw register value at byte `offset` from `mmio`.
     fn read_mmio(mmio: &SmmuMmio, offset: u32) -> Self;
 
@@ -667,13 +698,13 @@ impl TcrIps {
 /// - `#[repr(transparent)] pub struct Cr2(u32);` implementing `Clone`, `Copy`, `Debug`, `Default`,
 ///   `PartialEq`, `Eq`, `From<u32>`, and `From<Cr2> for u32`.
 /// - `pub const OFFSET: u32 = 0x008;` and
-///   `pub const REGIO_OFFSET: Offset<Self, RwSafe> = Offset::new(0x008);`
+///   `pub const REGIO_OFFSET: Offset<Self, RwUnsafe> = Offset::new(0x008);`
 /// - `pub const RSVDZ_MASK: u32 = (1 << 30) | (0x7ff << 16);`
 /// - `pub const FIELDS: &'static [FieldDesc] = &[ ... ];`
 /// - `pub const fn from_value(val: u32) -> Self` and `pub const fn reg_value(&self) -> u32`
-/// - `pub fn read_from(mmio: &SmmuMmio) -> Self` and
-///   `pub fn write_to(&mut self, mmio: &SmmuMmio) -> &mut Self` (clearing `RSVDZ_MASK` before
-///   writing to `mmio`).
+/// - `pub(in crate::arm_smmu) fn read_from(mmio: &SmmuMmio) -> Self` and
+///   `pub(in crate::arm_smmu) fn write_to(&mut self, mmio: &SmmuMmio) -> &mut Self` (clearing
+///   `RSVDZ_MASK` before writing to `mmio`).
 /// - `pub const fn exsmrgenable(&self) -> u32`,
 ///   `pub fn set_exsmrgenable(&mut self, val: u32) -> &mut Self`, etc.
 ///
@@ -690,9 +721,9 @@ impl TcrIps {
 ///
 /// This expands to:
 /// - `pub const fn offset(ndx: u32) -> u32 { 0xc00 + (ndx << 2) }` and
-///   `pub const fn regio_offset(ndx: u32) -> Offset<Self, RwSafe>`
-/// - `pub fn read_at(mmio: &SmmuMmio, ndx: u32) -> Self` and
-///   `pub fn write_at(&mut self, mmio: &SmmuMmio, ndx: u32) -> &mut Self`
+///   `pub const fn regio_offset(ndx: u32) -> Offset<Self, RwUnsafe>`
+/// - `pub(in crate::arm_smmu) fn read_at(mmio: &SmmuMmio, ndx: u32) -> Self` and
+///   `pub(in crate::arm_smmu) fn write_at(&mut self, mmio: &SmmuMmio, ndx: u32) -> &mut Self`
 /// - `pub const fn s2cr_type(&self) -> S2crType` and
 ///   `pub fn set_s2cr_type(&mut self, val: S2crType) -> &mut Self`.
 macro_rules! define_smmu_reg {
@@ -740,7 +771,7 @@ macro_rules! define_smmu_reg {
 
             /// Computes the typed [`Offset`] of element `ndx` within its MMIO bank.
             #[inline]
-            pub const fn regio_offset(ndx: u32) -> Offset<Self, RwSafe> {
+            pub const fn regio_offset(ndx: u32) -> Offset<Self, RwUnsafe> {
                 Offset::new(Self::offset(ndx) as usize)
             }
 
@@ -786,14 +817,14 @@ macro_rules! define_smmu_reg {
 
             /// Reads element `ndx` of this register array from `mmio`.
             #[inline]
-            pub fn read_at(mmio: &SmmuMmio, ndx: u32) -> Self {
+            pub(in crate::arm_smmu) fn read_at(mmio: &SmmuMmio, ndx: u32) -> Self {
                 Self(<$val_ty as SmmuRegValue>::read_mmio(mmio, Self::offset(ndx)))
             }
 
             /// Clears any [`Self::RSVDZ_MASK`] bits and writes element `ndx` of this register
             /// array to `mmio`.
             #[inline]
-            pub fn write_at(&mut self, mmio: &SmmuMmio, ndx: u32) -> &mut Self {
+            pub(in crate::arm_smmu) fn write_at(&mut self, mmio: &SmmuMmio, ndx: u32) -> &mut Self {
                 let masked = self.0 & !Self::RSVDZ_MASK;
                 <$val_ty as SmmuRegValue>::write_mmio(mmio, Self::offset(ndx), masked);
                 self
@@ -849,7 +880,7 @@ macro_rules! define_smmu_reg {
             pub const OFFSET: u32 = $offset;
 
             /// Typed [`Offset`] of this register within its MMIO bank.
-            pub const REGIO_OFFSET: Offset<Self, RwSafe> = Offset::new(Self::OFFSET as usize);
+            pub const REGIO_OFFSET: Offset<Self, RwUnsafe> = Offset::new(Self::OFFSET as usize);
 
             /// Bitmask of reserved-as-zero (`[rsvdz]`) bit positions that are automatically
             /// cleared before writing this register to MMIO.
@@ -899,14 +930,14 @@ macro_rules! define_smmu_reg {
 
             /// Reads this register from `mmio` at [`Self::OFFSET`].
             #[inline]
-            pub fn read_from(mmio: &SmmuMmio) -> Self {
+            pub(in crate::arm_smmu) fn read_from(mmio: &SmmuMmio) -> Self {
                 Self(<$val_ty as SmmuRegValue>::read_mmio(mmio, Self::OFFSET))
             }
 
             /// Clears any [`Self::RSVDZ_MASK`] bits and writes this register to `mmio` at
             /// [`Self::OFFSET`].
             #[inline]
-            pub fn write_to(&mut self, mmio: &SmmuMmio) -> &mut Self {
+            pub(in crate::arm_smmu) fn write_to(&mut self, mmio: &SmmuMmio) -> &mut Self {
                 let masked = self.0 & !Self::RSVDZ_MASK;
                 <$val_ty as SmmuRegValue>::write_mmio(mmio, Self::OFFSET, masked);
                 self
@@ -2340,7 +2371,6 @@ pub mod s1cbr {
 
 /// Stage 2 Translation Context Bank (`SMMU_CBn_BASE`) register definitions.
 pub mod s2cbr {
-    pub use super::s1cbr::{Actlr, Far, Fsr, FsrRestore, Fsynr1, Resume, Tlbstatus, Tlbsync};
     use super::*;
 
     define_smmu_reg! {

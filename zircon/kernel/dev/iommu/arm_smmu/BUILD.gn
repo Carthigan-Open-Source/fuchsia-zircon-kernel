@@ -9,6 +9,7 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 kernel_rust_mod("arm_smmu_rs") {
   sources = [
+    "arm_smmu_ffi.rs",
     "common/constants.rs",
     "common/device_aspace.rs",
     "common/env.rs",

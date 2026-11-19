@@ -18,10 +18,11 @@ use zx_status::Status;
 
 use crate::arm_smmu::common::{
     ALL_PERM_FLAGS, Allocation, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
-    DeviceAspace, EscapedName, PAGE_SIZE, PinnedVmoSource, RequireContiguousMapping, SmmuEnv,
-    SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock, TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
+    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, PAGE_SIZE, PinnedVmoSource,
+    RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock,
+    TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
 };
-use crate::arm_smmu::v2::context_bank::{ContextBank, DEFAULT_TTBR0_ADDR_SPACE_SZ};
+use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
 use crate::arm_smmu::v2::smmu::{Smmu, SmmuLockGuard};
 use crate::arm_smmu::v2::smmu_pmt::{SmmuPmt, SmmuPmtState};
@@ -197,7 +198,7 @@ impl SmmuBti {
 
     /// Returns `true` if this BTI is currently linked in `smmu.bti_list`.
     #[inline]
-    pub fn in_container(&self) -> bool {
+    pub(crate) fn in_container(&self) -> bool {
         self.list_node.in_container()
     }
 
@@ -434,17 +435,6 @@ impl SmmuBti {
         // write-without-read requests (`(perms & PERM_READ) == 0 && (perms & PERM_WRITE) != 0`)
         // would return `Err(Status::INVALID_ARGS)`.
 
-        // If there has been a request for a contiguous mapping, then check to see if
-        // our pinned VMO is (in fact) contiguous before attempting to obtain our
-        // lock. Once we are holding our lock, we can safely check to see if we are
-        // operating in Bypass mode, where we will need to fail the operation if the
-        // user desires a contiguous mapping, but the pinned VMO is not contiguous.
-        let contiguous_vmo_status = if req_contig == RequireContiguousMapping::No {
-            Ok(())
-        } else {
-            pinned_vmo.lookup_contiguous(vmo_offset, vmo_size).map(|_| ())
-        };
-
         // Hold our spinlock while we check to make sure we are in a state where
         // mapping is possible. IOW - we should be in either Bypass or Translation
         // mode. If we are in something like fault mode, adopted mode, or shutdown mode,
@@ -452,30 +442,26 @@ impl SmmuBti {
         // worth it to make a quick check to be sure that there is a chance that this
         // request can succeed before going further.
         //
-        // After that, speculatively allocate an `SmmuPmt` object with our spinlock
-        // dropped (we can't hold a spinlock and touch the heap).
-        //
-        // After this, however, we need to re-enter our lock and re-validate our mode.
-        // It is possible that while we were off fetching memory from the heap, we
-        // took a context interrupt and entered the fault state. In a situation like
-        // this, we need to deny the map request as we are required to do when a BTI
-        // is faulted.
+        // After that, we drop `self.lock` (a spinlock, under which the heap cannot be
+        // used) while performing VMO contiguity checks (when needed in `Bypass` mode),
+        // page-table updates, and `SmmuPmt` heap allocation, and then re-enter
+        // `self.lock` to re-validate our mode in case a context fault raced with us.
         let observed_mode = {
             ksync::lock!(let guard = self.lock_lock());
             let mode = *guard.mode();
             if mode != BtiMode::Bypass && mode != BtiMode::Translation {
                 return Err(Status::BAD_STATE);
             }
-
-            // If we are not in translation mode, and the user both wants a contiguous
-            // mapping but the underlying pinned VMO is not contiguous (computed in
-            // `contiguous_vmo_status`, above) then we need to bail out here.
-            if mode != BtiMode::Translation {
-                contiguous_vmo_status?;
-            }
-
             mode
         };
+
+        // In `Bypass` mode, a `RequireContiguousMapping::Yes` request can only succeed if
+        // the underlying pinned VMO range is physically contiguous. Skip this walk in
+        // `Translation` mode, where the SMMU maps arbitrary physical pages contiguously in
+        // IOVA space.
+        if observed_mode != BtiMode::Translation && req_contig == RequireContiguousMapping::Yes {
+            pinned_vmo.lookup_contiguous(vmo_offset, vmo_size)?;
+        }
 
         // Perform our mapping if we are in translation mode. Then, create our
         // PMT, giving it ownership of any new mapping we just created.
@@ -1103,7 +1089,8 @@ impl SmmuBti {
                 let smmu_name = guard.smmu().as_ref().expect("checked above").name();
                 dprintf!(
                     INFO,
-                    "{}: WARNING - Context fault received, but BTI has no associated context bank.\n",
+                    "{}: WARNING - Context fault received, but BTI has no associated context \
+                     bank.\n",
                     smmu_name
                 );
             }
@@ -1115,7 +1102,8 @@ impl SmmuBti {
             if let Err(err) = res {
                 dprintf!(
                     INFO,
-                    "{}: WARNING - Failed to place BTI controlling StreamID(s) [{}] into fault mode (err {}).\n",
+                    "{}: WARNING - Failed to place BTI controlling StreamID(s) [{}] into fault \
+                     mode (err {}).\n",
                     smmu_name,
                     sid_str,
                     err.into_raw()
@@ -1196,7 +1184,7 @@ impl SmmuBti {
         core::str::from_utf8(&buffer[..pos]).unwrap_or("")
     }
 
-    /// Handles explicit `SmmuPmt::unpin` (`ReleasePinnedMemory`) of a child PMT.
+    /// Handles explicit `SmmuPmt::unpin` of a child PMT.
     ///
     /// # Safety
     ///
@@ -1255,8 +1243,7 @@ impl SmmuBti {
         released_vmo.reset();
     }
 
-    /// Handles `SmmuPmt::on_zero_handles` (`OnDispatcherZeroHandles`) when a PMT's dispatcher
-    /// reaches zero user handles.
+    /// Handles `SmmuPmt::on_zero_handles` when a PMT's dispatcher reaches zero user handles.
     ///
     /// # Safety
     ///

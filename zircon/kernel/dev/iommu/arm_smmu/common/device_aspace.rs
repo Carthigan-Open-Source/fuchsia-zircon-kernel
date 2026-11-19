@@ -458,9 +458,9 @@ impl DeviceAspace {
 
     /// Returns the physical address of the root (`L0`) translation table page.
     ///
-    /// Must not be called after [`DeviceAspace::free_translation_tables`]: as in the C++
-    /// `GetRootPaddr()`, it is a (debug-asserted) error to ask for the root table of an address
-    /// space which no longer has one. Release builds return `0` in that case.
+    /// Must not be called after [`DeviceAspace::free_translation_tables`]: it is a (debug-asserted)
+    /// error to ask for the root table of an address space which no longer has one. Release builds
+    /// return `0` in that case.
     #[inline]
     pub fn root_tt_paddr(&self) -> u64 {
         debug_assert!(self.root_tt_page.is_some());

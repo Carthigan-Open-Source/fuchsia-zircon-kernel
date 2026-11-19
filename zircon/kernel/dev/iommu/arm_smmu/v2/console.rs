@@ -164,7 +164,7 @@ fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32
 }
 
 /// Formats and prints a register and its bitfields to the kernel console.
-pub(crate) fn dump_reg(
+pub(in crate::arm_smmu) fn dump_reg(
     tag: &str,
     raw_val: u64,
     byte_width: usize,
@@ -250,7 +250,7 @@ pub(crate) fn dump_reg(
 
 impl Smmu {
     /// Dumps raw register information for this SMMU (`smmu dumpregs`).
-    pub fn cmd_dump_regs(&self) {
+    pub(crate) fn cmd_dump_regs(&self) {
         ksync::lock!(let guard = self.lock_lock());
 
         let gr0_base = self.gr0_base();

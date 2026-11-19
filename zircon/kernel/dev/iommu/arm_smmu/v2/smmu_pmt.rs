@@ -19,13 +19,13 @@ use crate::arm_smmu::common::{
     Allocation, INVALID_PADDR, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource, QueryAddressResult,
     SmmuPinnedVmo, is_page_rounded, round_up_page_size,
 };
-use crate::arm_smmu::v2::BtiMode;
 use crate::arm_smmu::v2::smmu_bti::{SmmuBti, SmmuBtiPmtLockClass, SmmuBtiPmtLockGuard};
+use crate::arm_smmu::v2::utils::BtiMode;
 
 /// Lifecycle state of an [`SmmuPmt`] instance.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmmuPmtState {
+pub(crate) enum SmmuPmtState {
     /// PMT has been created, but not successfully mapped and added to its owner BTI.
     Initial = 0,
     /// PMT has been created, mapped (or is in the process of mapping), and added to its owner BTI.
@@ -217,7 +217,7 @@ impl SmmuPmt {
         // that the entire region is contiguous (following the pattern in the `Bti::pin` syscall
         // handling for `ZX_BTI_CONTIGUOUS` requests), or they might be iterating a scatter-gather
         // list a page at a time, and they are simply passing the remaining length of their query
-        // (`PinnedMemoryTokenDispatcher::EncodeAddrs`).
+        // (`PinnedMemoryTokenDispatcher`).
         //
         // Unfortunately, `SmmuPinnedVmo::lookup_contiguous` is only going to return to us a single
         // page address if the full region from `[offset, offset + size)` is contiguous. Otherwise
@@ -282,7 +282,7 @@ impl SmmuPmt {
 
     /// Returns `true` if this PMT is currently linked in `owner.active_pmt_list`.
     #[inline]
-    pub fn in_container(&self) -> bool {
+    pub(crate) fn in_container(&self) -> bool {
         self.list_node.in_container()
     }
 
@@ -296,17 +296,6 @@ impl SmmuPmt {
     #[inline]
     pub(crate) fn pages(&self, _token: &LockToken<'_, SmmuBtiPmtLockClass>) -> u64 {
         self.size >> PAGE_SHIFT
-    }
-
-    /// Returns the current [`SmmuPmtState`] while holding `owner.pmt_lock`.
-    ///
-    /// # Safety
-    ///
-    /// `token` must be of the owning BTI's `pmt_lock`.
-    #[inline]
-    pub(crate) unsafe fn state(&self, token: &LockToken<'_, SmmuBtiPmtLockClass>) -> SmmuPmtState {
-        // SAFETY: The caller promises that `token` is of `self.owner.pmt_lock`.
-        *unsafe { self.guard_pmt_lock(token) }.state()
     }
 }
 

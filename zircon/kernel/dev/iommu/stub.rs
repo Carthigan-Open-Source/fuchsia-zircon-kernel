@@ -34,12 +34,12 @@ pub struct StubIommu {}
 
 impl StubIommu {
     /// Creates a new [`StubIommu`] instance.
-    pub fn create() -> Result<RefPtr<Self>, Status> {
+    pub(super) fn create() -> Result<RefPtr<Self>, Status> {
         pin_make_ref_counted!(Self {}).map_err(|_| Status::NO_MEMORY)
     }
 
     /// Creates a new [`StubBti`] bound to this [`StubIommu`].
-    pub fn create_bti(&self, bti_id: u64) -> Result<RefPtr<StubBti>, Status> {
+    pub(super) fn create_bti(&self, bti_id: u64) -> Result<RefPtr<StubBti>, Status> {
         StubBti::create(RefPtr::from_ref(self), bti_id)
     }
 }
@@ -122,7 +122,7 @@ pub struct StubBti {
     list_node: DoublyLinkedListNode<StubBti>,
     bti_id: u64,
     iommu: RefPtr<StubIommu>,
-    // `collection_lock` is always acquired before `GlobalOrphanLock` (`TA_ACQ_BEFORE`).
+    // `collection_lock` is always acquired before `GlobalOrphanLock`.
     #[mutex]
     collection_lock: KMutex<TrackedSpinlock>,
     // A cached copy of our orphaned status protected by the collection lock instead of the global
@@ -165,7 +165,7 @@ unsafe impl Sync for StubBti {}
 
 impl StubBti {
     /// Creates a new [`StubBti`] associated with `iommu` and `bti_id`.
-    pub fn create(iommu: RefPtr<StubIommu>, bti_id: u64) -> Result<RefPtr<Self>, Status> {
+    pub(super) fn create(iommu: RefPtr<StubIommu>, bti_id: u64) -> Result<RefPtr<Self>, Status> {
         pin_make_ref_counted!(Self {
             list_node: DoublyLinkedListNode::new(),
             bti_id,
@@ -183,18 +183,18 @@ impl StubBti {
 
     /// Returns the 64-bit hardware BTI ID of this instance.
     #[inline]
-    pub const fn bti_id(&self) -> u64 {
+    pub(super) const fn bti_id(&self) -> u64 {
         self.bti_id
     }
 
     /// Copies the BTI's debug name into `out_name`.
-    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+    pub(super) fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
         ksync::lock!(let guard = self.lock_name_lock());
         *out_name = *guard.name();
     }
 
     /// Sets the BTI's debug name from `name`.
-    pub fn set_name(&self, name: &[u8]) {
+    pub(super) fn set_name(&self, name: &[u8]) {
         ksync::lock!(let mut guard = self.lock_name_lock());
         let mut buf = [0u8; ZX_MAX_NAME_LEN];
         let nul_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
@@ -204,7 +204,7 @@ impl StubBti {
     }
 
     /// Maps `pinned_vmo` into this [`StubBti`] and returns a new [`StubPmt`].
-    pub fn map(
+    pub(super) fn map(
         &self,
         pinned_vmo: PinnedVmObject,
         perms: u32,
@@ -229,8 +229,6 @@ impl StubBti {
         // If the user requires a continuous mapping, then our pinned VMO has to be contiguous as we
         // have no MMU to perform HW translation for us.
         if req_contig == RequireContiguousMapping::Yes {
-            // TODO(johngro): This should be a const reference, but LookupContiguous is not flagged
-            // as const. Fix this.
             vmo.lookup_contiguous(vmo_offset, vmo_size)?;
         }
 
@@ -239,14 +237,16 @@ impl StubBti {
         // to `Active` in the process.
         {
             ksync::lock!(let mut guard = self.lock_collection_lock());
-            self.add_to_active_list(&mut guard, &pmt);
+            // SAFETY: `guard` holds `self.collection_lock`, and `pmt` was just created above with
+            // `self` as its owner in `StubPmtState::Initial` and has not been linked into any list.
+            unsafe { self.add_to_active_list(&mut guard, &pmt) };
         }
 
         Ok(pmt)
     }
 
     /// Releases all quarantined PMTs on this BTI, returning their pinned memory to the system.
-    pub fn release_quarantine(&self) {
+    pub(super) fn release_quarantine(&self) {
         pin_init::stack_pin_init!(
             let was_quarantined_list =
                 DoublyLinkedList::<RefPtr<StubPmt>, DefaultObjectTag, TrackingSize>::new()
@@ -296,7 +296,7 @@ impl StubBti {
     }
 
     /// Invoked when the owning `BusTransactionInitiatorDispatcher` reaches zero handles.
-    pub fn on_dispatcher_zero_handles(&self) {
+    pub(super) fn on_dispatcher_zero_handles(&self) {
         let mut quarantined_pmt_count: usize = 0;
         let mut quarantined_page_count: u64 = 0;
 
@@ -350,24 +350,24 @@ impl StubBti {
 
     /// Returns the minimum contiguity guaranteed by this BTI.
     #[inline]
-    pub const fn minimum_contiguity(&self) -> u64 {
+    pub(super) const fn minimum_contiguity(&self) -> u64 {
         page::SIZE as u64
     }
 
     /// Returns the virtual address space size managed by this BTI.
     #[inline]
-    pub const fn aspace_size(&self) -> u64 {
+    pub(super) const fn aspace_size(&self) -> u64 {
         u64::MAX
     }
 
     /// Returns the total number of active and quarantined PMTs on this BTI.
-    pub fn pmo_count(&self) -> u64 {
+    pub(super) fn pmo_count(&self) -> u64 {
         ksync::lock!(let guard = self.lock_collection_lock());
         (guard.active_pmts().len() + guard.quarantined_pmts().len()) as u64
     }
 
     /// Returns the number of quarantined PMTs on this BTI.
-    pub fn quarantine_count(&self) -> usize {
+    pub(super) fn quarantine_count(&self) -> usize {
         ksync::lock!(let guard = self.lock_collection_lock());
         guard.quarantined_pmts().len()
     }
@@ -376,7 +376,7 @@ impl StubBti {
     /// PMT, or a HW translation fault. The BTI will refuse new pin operations until the driver
     /// takes control of its hardware, and calls `release_quarantine` on the BTI to indicate that
     /// the fault has been handled.
-    pub fn in_fault_state(&self) -> bool {
+    pub(super) fn in_fault_state(&self) -> bool {
         ksync::lock!(let guard = self.lock_collection_lock());
         !guard.quarantined_pmts().is_empty()
     }
@@ -423,7 +423,14 @@ impl StubBti {
         drop(removed_bti);
     }
 
-    fn add_to_active_list(
+    /// Links a newly created [`StubPmt`] into `self.active_pmts` and transitions it to
+    /// [`StubPmtState::Active`].
+    ///
+    /// # Safety
+    ///
+    /// `guard` must hold `self.collection_lock`, and `pmt` must have `self` as its `owner`, be in
+    /// [`StubPmtState::Initial`], and not yet be linked in any list.
+    unsafe fn add_to_active_list(
         &self,
         guard: &mut Pin<&mut StubBtiCollectionLockGuard<'_>>,
         pmt: &RefPtr<StubPmt>,
@@ -435,7 +442,7 @@ impl StubBti {
         // dispatcher stays alive on the stack during the call.
         debug_assert!(!*guard.is_orphaned());
         debug_assert!(!pmt.in_container());
-        // SAFETY: `map`, the only caller, created `pmt` with `self` as its owner, and `guard` holds
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
         // `self.collection_lock`.
         debug_assert_eq!(
             *unsafe { pmt.guard_collection_lock(guard.token()) }.state(),
@@ -443,33 +450,42 @@ impl StubBti {
         );
 
         guard.as_mut().active_pmts_mut().push_back(pmt.clone());
-        // SAFETY: `map`, the only caller, created `pmt` with `self` as its owner, and `guard` holds
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
         // `self.collection_lock`.
         *unsafe { pmt.guard_collection_lock_mut(guard.as_mut().token_mut()) }.state_mut() =
             StubPmtState::Active;
     }
 
-    // Note: It is assumed that something at a higher level (e.g. at the Dispatcher level) is
-    // holding a reference to our stub PMT, and the caller drops the returned `RefPtr`s outside of
-    // `collection_lock` so we never return heap memory while holding a spinlock.
-    fn remove_from_active_list(
+    /// Removes an active [`StubPmt`] from `self.active_pmts` and transitions it to
+    /// [`StubPmtState::Released`].
+    ///
+    /// Note: Something at a higher level (e.g. at the Dispatcher level) holds a reference to `pmt`,
+    /// and the caller drops the returned `RefPtr`s outside of `collection_lock` so heap memory is
+    /// never freed while holding a spinlock.
+    ///
+    /// # Safety
+    ///
+    /// `guard` must hold `self.collection_lock`, and `pmt` must have `self` as its `owner` and be
+    /// in [`StubPmtState::Active`] (and therefore linked in `self.active_pmts`).
+    unsafe fn remove_from_active_list(
         &self,
         guard: &mut Pin<&mut StubBtiCollectionLockGuard<'_>>,
         pmt: &StubPmt,
     ) -> (Option<RefPtr<StubPmt>>, Option<RefPtr<StubBti>>) {
         debug_assert!(pmt.in_container());
-        // SAFETY: Both callers are a `StubPmt` passing itself as `pmt` to its owner, `self`, with
-        // `guard` holding `self.collection_lock`.
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
+        // `self.collection_lock`.
         debug_assert_eq!(
             *unsafe { pmt.guard_collection_lock(guard.token()) }.state(),
             StubPmtState::Active
         );
 
-        // SAFETY: `pmt` was verified to be in `active_pmts` above.
+        // SAFETY: By caller precondition `pmt` is owned by `self` and in `StubPmtState::Active`,
+        // and every `Active` PMT owned by `self` is linked in `self.active_pmts`.
         let removed_pmt = unsafe { guard.as_mut().active_pmts_mut().erase(pmt) };
         debug_assert!(removed_pmt.is_some());
-        // SAFETY: Both callers are a `StubPmt` passing itself as `pmt` to its owner, `self`, with
-        // `guard` holding `self.collection_lock`.
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
+        // `self.collection_lock`.
         *unsafe { pmt.guard_collection_lock_mut(guard.as_mut().token_mut()) }.state_mut() =
             StubPmtState::Released;
 
@@ -484,8 +500,10 @@ impl StubBti {
         {
             ksync::lock!(let mut orphan_guard = GlobalOrphanLock::lock());
             let orphan_list = ORPHAN_LIST.get_mut(orphan_guard.as_mut().token_mut());
-            debug_assert!(self.list_node.in_container());
-            // SAFETY: `self` was verified to be in `ORPHAN_LIST` above.
+            assert!(self.list_node.in_container());
+            // SAFETY: `GlobalOrphanLock` is held and `assert!(self.list_node.in_container())`
+            // verified that `self` is linked in `ORPHAN_LIST`, the sole list using
+            // `StubBti::list_node`.
             removed_bti = unsafe { orphan_list.erase(self) };
 
             // Note: we deliberately do not clear the `is_orphaned` flag here. A BTI can only become
@@ -504,25 +522,33 @@ impl StubBti {
         (removed_pmt, removed_bti)
     }
 
-    fn quarantine_from_active_list(
+    /// Moves an active [`StubPmt`] from `self.active_pmts` to `self.quarantined_pmts` and
+    /// transitions it to [`StubPmtState::Quarantined`].
+    ///
+    /// # Safety
+    ///
+    /// `guard` must hold `self.collection_lock`, and `pmt` must have `self` as its `owner` and be
+    /// in [`StubPmtState::Active`] (and therefore linked in `self.active_pmts`).
+    unsafe fn quarantine_from_active_list(
         &self,
         guard: &mut Pin<&mut StubBtiCollectionLockGuard<'_>>,
         pmt: &StubPmt,
     ) {
         debug_assert!(pmt.in_container());
-        // SAFETY: Both callers are a `StubPmt` passing itself as `pmt` to its owner, `self`, with
-        // `guard` holding `self.collection_lock`.
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
+        // `self.collection_lock`.
         debug_assert_eq!(
             *unsafe { pmt.guard_collection_lock(guard.token()) }.state(),
             StubPmtState::Active
         );
 
         *guard.as_mut().quarantined_pages_mut() += pmt.pages();
-        // SAFETY: Both callers are a `StubPmt` passing itself as `pmt` to its owner, `self`, with
-        // `guard` holding `self.collection_lock`.
+        // SAFETY: By caller precondition `pmt` has `self` as its owner, and `guard` holds
+        // `self.collection_lock`.
         *unsafe { pmt.guard_collection_lock_mut(guard.as_mut().token_mut()) }.state_mut() =
             StubPmtState::Quarantined;
-        // SAFETY: `pmt` was verified to be in `active_pmts` above.
+        // SAFETY: By caller precondition `pmt` is owned by `self` and in `StubPmtState::Active`,
+        // and every `Active` PMT owned by `self` is linked in `self.active_pmts`.
         let pmt_ref = unsafe { guard.as_mut().active_pmts_mut().erase(pmt) }
             .expect("active PMT must be in active_pmts");
         guard.as_mut().quarantined_pmts_mut().push_back(pmt_ref);
@@ -732,14 +758,14 @@ impl StubPmt {
     /// Returns the size in bytes of the pinned VMO region (cached at creation; remains valid after
     /// release).
     #[inline]
-    pub const fn size(&self) -> u64 {
+    pub(super) const fn size(&self) -> u64 {
         self.size
     }
 
     /// Returns the number of pinned pages in this PMT (cached at creation; remains valid after
     /// release).
     #[inline]
-    pub const fn pages(&self) -> u64 {
+    pub(super) const fn pages(&self) -> u64 {
         self.size / (page::SIZE as u64)
     }
 
@@ -750,7 +776,7 @@ impl StubPmt {
     }
 
     /// Queries the physical address and contiguous size for `query_offset` and `query_size`.
-    pub fn query_address(
+    pub(super) fn query_address(
         &self,
         query_offset: u64,
         query_size: usize,
@@ -822,7 +848,7 @@ impl StubPmt {
     }
 
     /// Explicitly unpins and releases the memory held by this PMT.
-    pub fn release_pinned_memory(&self) {
+    pub(super) fn release_pinned_memory(&self) {
         let mut removed_from_active: Option<RefPtr<StubPmt>> = None;
         let mut removed_bti_from_orphans: Option<RefPtr<StubBti>> = None;
 
@@ -853,8 +879,11 @@ impl StubPmt {
                 // It should be safe to remove ourselves from our BTI's active collection and drop
                 // the reference it held. We are currently being kept alive by the reference held by
                 // our PMT dispatcher.
+                //
+                // SAFETY: `guard` holds `self.owner.collection_lock`, `self.owner` owns `self`,
+                // and `state == StubPmtState::Active` was verified above.
                 let (removed_pmt, removed_bti) =
-                    self.owner.remove_from_active_list(&mut guard, self);
+                    unsafe { self.owner.remove_from_active_list(&mut guard, self) };
                 removed_from_active = removed_pmt;
                 removed_bti_from_orphans = removed_bti;
                 taken_vmo
@@ -917,7 +946,7 @@ impl StubPmt {
     }
 
     /// Invoked when the last user handle to the `PinnedMemoryTokenDispatcher` is closed.
-    pub fn on_dispatcher_zero_handles(&self) {
+    pub(super) fn on_dispatcher_zero_handles(&self) {
         // Our dispatcher has hit zero handles, which means user-mode is finished with us. If we are
         // still active (and have not been explicitly released), then we need to add ourselves to
         // our owner's quarantine list.
@@ -949,7 +978,10 @@ impl StubPmt {
 
                 // Move ourselves from our owner's active list to its quarantine list, then record
                 // the quarantine statistics for the quarantine warning(s) we are about to generate.
-                self.owner.quarantine_from_active_list(&mut guard, self);
+                //
+                // SAFETY: `guard` holds `self.owner.collection_lock`, `self.owner` owns `self`,
+                // and `state == StubPmtState::Active` was verified above.
+                unsafe { self.owner.quarantine_from_active_list(&mut guard, self) };
                 quarantined_pmt_count = guard.quarantined_pmts().len();
                 quarantined_page_count = *guard.quarantined_pages();
             } else {

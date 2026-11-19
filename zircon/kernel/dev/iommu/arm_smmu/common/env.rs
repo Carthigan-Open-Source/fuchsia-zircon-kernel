@@ -318,7 +318,7 @@ impl SmmuEnv {
     pub fn periph_paddr_to_vaddr(paddr: u64) -> usize {
         #[cfg(is_kernel)]
         {
-            crate::arch_rs::periph_paddr_to_vaddr(crate::kernel::types::PAddr(paddr as usize))
+            crate::arch_rs::periph_paddr_to_vaddr(crate::kernel::types::PAddr::from(paddr))
                 .map_or(0, |v| v.0)
         }
     }
@@ -546,6 +546,7 @@ zr::static_assert!(core::mem::align_of::<SmmuPinnedVmo>() == 8);
 
 impl SmmuPinnedVmo {
     /// Creates an empty (unpinned) `SmmuPinnedVmo`.
+    #[must_use]
     #[inline]
     pub const fn empty() -> Self {
         #[cfg(is_kernel)]
@@ -556,6 +557,7 @@ impl SmmuPinnedVmo {
 
     /// Wraps a kernel [`crate::vm::pinned_vm_object::PinnedVmObject`] directly.
     #[cfg(is_kernel)]
+    #[must_use]
     #[inline]
     pub const fn from_kernel_pinned_vmo(
         pinned_vmo: crate::vm::pinned_vm_object::PinnedVmObject,
@@ -564,6 +566,7 @@ impl SmmuPinnedVmo {
     }
 
     /// Returns `true` if this `SmmuPinnedVmo` holds a non-null `VmObject`.
+    #[must_use]
     #[inline]
     pub fn has_vmo(&self) -> bool {
         #[cfg(is_kernel)]
@@ -582,6 +585,7 @@ impl SmmuPinnedVmo {
     }
 
     /// Takes ownership of the underlying `PinnedVmObject`, leaving `self` empty.
+    #[must_use]
     #[inline]
     pub fn take(&mut self) -> Self {
         core::mem::take(self)

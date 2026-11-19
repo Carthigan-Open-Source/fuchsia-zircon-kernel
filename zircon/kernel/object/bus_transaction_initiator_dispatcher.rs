@@ -182,6 +182,9 @@ impl BusTransactionInitiatorDispatcher {
     /// be immediately destroyed, and the underlying physical memory may be reallocated.
     pub fn release_quarantine(&self) {
         self.state().canary.assert();
+        // `self.state().lock` (`TrackedCriticalMutex`, disables preemption) is held across the
+        // driver call to serialize against `on_zero_handles`; lock ordering is strictly
+        // `dispatcher -> driver`, and any hardware sync inside is bounded by driver timeouts.
         ksync::lock!(let guard = self.state().lock_lock());
         // If all handles have already closed (`on_zero_handles` won the race),
         // ignore this late call: the driver BTI has already handled zero-handles
@@ -194,6 +197,8 @@ impl BusTransactionInitiatorDispatcher {
     /// Called when the handle count drops to zero.
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
+        // Held across `on_dispatcher_zero_handles` under the same `dispatcher -> driver` lock
+        // order as `release_quarantine` and `pin`.
         ksync::lock!(let mut guard = self.state().lock_lock());
         debug_assert!(!*guard.fields().zero_handles);
         // Prevent new pinning or quarantine releases from happening. The

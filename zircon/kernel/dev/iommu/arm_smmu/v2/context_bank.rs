@@ -67,9 +67,9 @@ use kalloc::AllocError;
 use zx_status::Status;
 
 use crate::arm_smmu::common::{
-    ArmSmmuMode, DeviceAspace, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, SmmuEnv, TlbInvalidator,
+    ArmSmmuMode, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, PAGE_MASK,
+    PAGE_SHIFT, PAGE_SIZE, SmmuEnv, TlbInvalidator,
 };
-pub use crate::arm_smmu::common::{DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ};
 use crate::arm_smmu::v2::registers::gr1::{Cba2r, Cba2rVa64, Cbar, CbarS1TS2Bypass, CbarType};
 use crate::arm_smmu::v2::registers::s1cbr::{
     Sctlr, Tcr, Tcr32Bit, Tcr64Bit, TcrExt32Bit, TcrTg0, TcrTg1, Tlbiasid, TlbivaAArch64,
@@ -124,7 +124,7 @@ pub struct TtbrInfo {
 
 /// [`TlbInvalidator`] adapter that forwards page/region invalidations from [`DeviceAspace`] to a
 /// [`ContextBank`].
-pub struct ContextBankInvalidator<'a>(pub &'a ContextBank);
+pub(crate) struct ContextBankInvalidator<'a>(&'a ContextBank);
 
 impl TlbInvalidator for ContextBankInvalidator<'_> {
     #[inline]
@@ -215,57 +215,57 @@ impl ContextBank {
 
     /// Returns the hardware index (`0..num_cbs`) of this Context Bank.
     #[inline]
-    pub const fn cb_ndx(&self) -> u32 {
+    pub(crate) const fn cb_ndx(&self) -> u32 {
         self.cb_ndx
     }
 
     /// Returns the current [`BtiMode`] of this Context Bank.
     #[inline]
-    pub const fn mode(&self) -> BtiMode {
+    pub(crate) const fn mode(&self) -> BtiMode {
         self.mode
     }
 
     /// Returns the current [`AddrMode`] of this Context Bank.
     #[inline]
-    pub const fn addr_mode(&self) -> AddrMode {
+    pub(crate) const fn addr_mode(&self) -> AddrMode {
         self.addr_mode
     }
 
     /// Returns the `GR1` MMIO bank handle associated with this Context Bank.
     #[inline]
-    pub const fn gr1_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) const fn gr1_base(&self) -> SmmuMmio {
         self.gr1_base
     }
 
     /// Returns the per-Context-Bank (`SMMU_CBn_BASE`) MMIO bank handle.
     #[inline]
-    pub const fn cb_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) const fn cb_base(&self) -> SmmuMmio {
         self.cb_base
     }
 
     /// Returns the two [`TtbrInfo`] descriptors (`TTBR0` and `TTBR1`) for this Context Bank.
     #[inline]
-    pub const fn ttbrs(&self) -> &[TtbrInfo; 2] {
+    pub(crate) const fn ttbrs(&self) -> &[TtbrInfo; 2] {
         &self.ttbrs
     }
 
     /// Returns `true` if this Context Bank is currently linked into an intrusive doubly-linked
     /// list.
     #[inline]
-    pub fn in_container(&self) -> bool {
+    pub(crate) fn in_container(&self) -> bool {
         self.list_node.in_container()
     }
 
     /// Computes the unique 16-bit ASID assigned to hardware context bank `cb_ndx`.
     #[inline]
-    pub fn asid_for_cb_ndx(cb_ndx: u32) -> u16 {
+    pub(crate) fn asid_for_cb_ndx(cb_ndx: u32) -> u16 {
         debug_assert!(cb_ndx <= 0xFF);
         (cb_ndx as u16) | Self::UPPER_ASID_BITS
     }
 
     /// Returns the unique 16-bit ASID assigned to this Context Bank.
     #[inline]
-    pub fn asid(&self) -> u16 {
+    pub(crate) fn asid(&self) -> u16 {
         Self::asid_for_cb_ndx(self.cb_ndx)
     }
 
@@ -412,7 +412,7 @@ impl ContextBank {
 
     /// Validates `cb_ndx`, allocates a [`UniquePtr<ContextBank>`], and disables its hardware
     /// registers.
-    pub fn create_and_lockdown<S: SmmuController>(
+    pub(in crate::arm_smmu) fn create_and_lockdown<S: SmmuController>(
         smmu: &S,
         cb_ndx: u32,
     ) -> Result<UniquePtr<Self>, Status> {
@@ -424,7 +424,7 @@ impl ContextBank {
 
     /// Validates `cb_ndx`, allocates a [`UniquePtr<ContextBank>`], and adopts its pre-existing
     /// hardware register state.
-    pub fn create_and_adopt<S: SmmuController>(
+    pub(in crate::arm_smmu) fn create_and_adopt<S: SmmuController>(
         smmu: &S,
         cb_ndx: u32,
     ) -> Result<UniquePtr<Self>, Status> {
@@ -489,7 +489,7 @@ impl ContextBank {
 
     /// Returns the effective address space size in bytes for this Context Bank's current mode.
     #[inline]
-    pub fn aspace_size(&self) -> u64 {
+    pub(crate) fn aspace_size(&self) -> u64 {
         self.aspace_size_for_mode(self.mode)
     }
 
@@ -634,7 +634,8 @@ impl ContextBank {
                 if self.ttbrs[0].enabled || self.ttbrs[1].enabled {
                     dprintf!(
                         INFO,
-                        "WARNING - Bad addressing mode ({}) when decoding TTBR regions for context bank {}\n",
+                        "WARNING - Bad addressing mode ({}) when decoding TTBR regions for context \
+                         bank {}\n",
                         self.addr_mode as u32,
                         self.cb_ndx
                     );
@@ -663,7 +664,7 @@ impl ContextBank {
     /// by `SmmuBti::context_bank` (`#[guarded_by(lock)]`) or exclusively held during `Smmu::init`
     /// before BTI publication, so obtaining `&mut self` requires holding the owning lock (passing
     /// only `smmu_name` for diagnostic logging).
-    pub fn set_mode(&mut self, smmu_name: &str, target_mode: BtiMode) {
+    pub(crate) fn set_mode(&mut self, smmu_name: &str, target_mode: BtiMode) {
         // Upper levels should ensure that we never call this method for:
         //
         // 1) Adopted context banks.
@@ -882,7 +883,8 @@ impl ContextBank {
             .set_m(1) // - MMU Enabled
             //.set_e(0)     // - Translation tables are expected to use little endian.
             //.set_uci(0)   // - Cache maintenance operations from EL0 are disabled.
-            .set_hupcf(1) // - Process all transactions independently, even with a pending fault IRQ.
+            // - Process all transactions independently, even with a pending fault IRQ.
+            .set_hupcf(1)
             //.set_cfie(0)  // - Disabled context fault interrupts by default.
             //.set_cfcfg(0) // - Terminate transactions when a fault occurs.
             //.set_cfre(0)  // - Do not return an ABORT during a fault. Just RAZ/WI instead.
@@ -915,7 +917,7 @@ impl ContextBank {
 
     /// Static helper that validates `cb_ndx` is available in `smmu` and disables its hardware
     /// registers.
-    pub fn disable_at<S: SmmuController>(smmu: &S, cb_ndx: u32) {
+    pub(in crate::arm_smmu) fn disable_at<S: SmmuController>(smmu: &S, cb_ndx: u32) {
         debug_assert!(cb_ndx < smmu.num_cbs());
         debug_assert!(smmu.available_cbs().test_bit(cb_ndx));
         Self::disable_regs(smmu.gr1_base(), smmu.get_cb_base(cb_ndx), cb_ndx);
@@ -983,7 +985,8 @@ impl ContextBank {
         let assert_ttbrs_disabled = |cb_ndx: u32, ttbr0_disabled: bool, ttbr1_disabled: bool| {
             assert!(
                 smmu.op_mode() == ArmSmmuMode::Disabled || (ttbr0_disabled && ttbr1_disabled),
-                "{} ERROR: SMMU driver is not disabled (mode {}), but adopted Context Bank #{} has {}{}{} enabled!",
+                "{} ERROR: SMMU driver is not disabled (mode {}), but adopted Context Bank #{} \
+                 has {}{}{} enabled!",
                 smmu.name(),
                 arm_smmu_mode_to_string(smmu.op_mode()),
                 cb_ndx,
@@ -1024,7 +1027,8 @@ impl ContextBank {
                     AddrMode::Mode32Bit | AddrMode::Invalid => {
                         dprintf!(
                             INFO,
-                            "{} : WARNING - bad addressing mode ({}) in adopted stage-2 only context bank ({})\n",
+                            "{} : WARNING - bad addressing mode ({}) in adopted stage-2 only \
+                             context bank ({})\n",
                             smmu.name(),
                             self.addr_mode as u32,
                             self.cb_ndx
@@ -1099,7 +1103,8 @@ impl ContextBank {
                     AddrMode::Invalid => {
                         dprintf!(
                             INFO,
-                            "{} : WARNING - bad addressing mode ({}) in adopted stage-1 context bank ({})\n",
+                            "{} : WARNING - bad addressing mode ({}) in adopted stage-1 context \
+                             bank ({})\n",
                             smmu.name(),
                             self.addr_mode as u32,
                             self.cb_ndx
@@ -1112,14 +1117,16 @@ impl ContextBank {
                 if ttbr.enabled {
                     dprintf!(
                         INFO,
-                        "{} : WARNING - Translation enabled and TTBR{} valid in adopted context bank ({}).\n",
+                        "{} : WARNING - Translation enabled and TTBR{} valid in adopted context \
+                         bank ({}).\n",
                         smmu.name(),
                         i,
                         self.cb_ndx
                     );
                     dprintf!(
                         INFO,
-                        "{} : WARNING - Make sure that PTE pages starting at TTBR{} paddr 0x{:x} are reserved.\n",
+                        "{} : WARNING - Make sure that PTE pages starting at TTBR{} paddr 0x{:x} \
+                         are reserved.\n",
                         smmu.name(),
                         i,
                         ttbr.ttbr_paddr

@@ -8,9 +8,10 @@
 
 #[cfg(is_kernel)]
 pub use crate::iommu::{
-    ALL_PERM_FLAGS, BtiPageLeakReason, INVALID_PADDR, IOMMU_FLAG_PERM_EXECUTE,
-    IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, QueryAddressResult, RequireContiguousMapping,
+    ALL_PERM_FLAGS, BtiPageLeakReason, INVALID_PADDR, QueryAddressResult, RequireContiguousMapping,
 };
+#[cfg(all(is_kernel, ktest))]
+pub use crate::iommu::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
 
 /// We currently assume and only support 4k pages.
 pub const PAGE_SHIFT: u32 = 12;
@@ -31,12 +32,14 @@ pub const DEFAULT_TCR_T0SZ: u32 = 16;
 pub const DEFAULT_TTBR0_ADDR_SPACE_SZ: u64 = 1u64 << (64 - DEFAULT_TCR_T0SZ);
 
 /// Returns `true` if `val` is an exact multiple of [`PAGE_SIZE`].
+#[must_use]
 #[inline]
 pub const fn is_page_rounded(val: u64) -> bool {
     (val & PAGE_MASK) == 0
 }
 
 /// Rounds `val` up to the next multiple of [`PAGE_SIZE`] (wrapping on overflow).
+#[must_use]
 #[inline]
 pub const fn round_up_page_size(val: u64) -> u64 {
     val.wrapping_add(PAGE_MASK) & !PAGE_MASK

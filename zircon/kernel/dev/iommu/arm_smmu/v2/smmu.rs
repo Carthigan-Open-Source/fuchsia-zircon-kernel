@@ -379,9 +379,9 @@ pub(crate) struct SmmuInitState {
     pub(crate) num_cbs: AtomicU32,
     pub(crate) num_smrgs: u32,
     /// Virtual address bases of the Global 0, Global 1, and Context Bank 0 register spaces.
-    pub(crate) gr0_base: SmmuMmio,
-    pub(crate) gr1_base: SmmuMmio,
-    pub(crate) cb0_base: SmmuMmio,
+    pub(in crate::arm_smmu) gr0_base: SmmuMmio,
+    pub(in crate::arm_smmu) gr1_base: SmmuMmio,
+    pub(in crate::arm_smmu) cb0_base: SmmuMmio,
 }
 
 /// An implementation of an `Iommu` based on the ARM SMMUv2 specification:
@@ -622,13 +622,13 @@ impl Smmu {
 
     /// Returns the valid Stream ID mask (`(mask << 16) | id`) for this SMMU instance.
     #[inline]
-    pub fn valid_stream_id_mask(&self) -> u32 {
+    pub(crate) fn valid_stream_id_mask(&self) -> u32 {
         self.init_state().valid_stream_id_mask
     }
 
     /// Returns the size in bytes of each register page (`4096` or `65536`).
     #[inline]
-    pub fn reg_page_size(&self) -> usize {
+    pub(crate) fn reg_page_size(&self) -> usize {
         if self.init_state().idr1.pagesize() != 0 { 1usize << 16 } else { 1usize << 12 }
     }
 
@@ -643,19 +643,19 @@ impl Smmu {
     /// `2^(NUMPAGENDXB + 1)` or `2**(NUMPAGENDXB + 1)` could be used as an acceptable substitute.
     /// Section 8.1.1 uses a proper superscript notation, and is more correct/clear.
     #[inline]
-    pub fn reg_page_cnt(&self) -> usize {
+    pub(crate) fn reg_page_cnt(&self) -> usize {
         1usize << (self.init_state().idr1.numpagendxb() + 1)
     }
 
     /// Returns the effective number of Stream Match Register Groups managed by this SMMU.
     #[inline]
-    pub fn num_smrgs(&self) -> u32 {
+    pub(crate) fn num_smrgs(&self) -> u32 {
         self.init_state().num_smrgs
     }
 
     /// Returns the effective number of Context Banks managed by this SMMU.
     #[inline]
-    pub fn num_cbs(&self) -> u32 {
+    pub(crate) fn num_cbs(&self) -> u32 {
         // `Relaxed` suffices: `num_cbs` is only written during `init()` before `self` is published
         // under `SmmuInstanceLock` (and before any context IRQ is unmasked), so lock release/acquire
         // already orders all post-init reads; `AtomicU32` only avoids `&mut SmmuInitState` after
@@ -665,25 +665,25 @@ impl Smmu {
 
     /// Returns the `GR0` MMIO bank handle.
     #[inline]
-    pub fn gr0_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) fn gr0_base(&self) -> SmmuMmio {
         self.init_state().gr0_base
     }
 
     /// Returns the `GR1` MMIO bank handle.
     #[inline]
-    pub fn gr1_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) fn gr1_base(&self) -> SmmuMmio {
         self.init_state().gr1_base
     }
 
     /// Returns the `CB0` MMIO bank handle.
     #[inline]
-    pub fn cb0_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) fn cb0_base(&self) -> SmmuMmio {
         self.init_state().cb0_base
     }
 
     /// Returns the MMIO bank handle for Context Bank `ndx`.
     #[inline]
-    pub fn get_cb_base(&self, ndx: u32) -> SmmuMmio {
+    pub(in crate::arm_smmu) fn get_cb_base(&self, ndx: u32) -> SmmuMmio {
         debug_assert!(ndx < self.num_cbs());
         let page_sz = self.reg_page_size();
         self.cb0_base().sub_bank(page_sz * (ndx as usize), page_sz)
@@ -691,7 +691,10 @@ impl Smmu {
 
     /// Builds an [`SmmuParams`] view implementing `SmmuController` while holding `guard`.
     #[inline]
-    pub(crate) fn controller_params<'a>(&'a self, guard: &'a SmmuLockGuard<'_>) -> SmmuParams<'a> {
+    pub(in crate::arm_smmu) fn controller_params<'a>(
+        &'a self,
+        guard: &'a SmmuLockGuard<'_>,
+    ) -> SmmuParams<'a> {
         SmmuParams {
             name: self.name(),
             op_mode: self.op_mode(),
@@ -707,7 +710,7 @@ impl Smmu {
     }
 
     /// Returns the [`IrqDef`] for context bank `ndx`, if within bounds.
-    pub fn get_context_irq(&self, ndx: u32) -> Option<IrqDef> {
+    pub(crate) fn get_context_irq(&self, ndx: u32) -> Option<IrqDef> {
         ksync::lock!(let guard = self.lock_irq_lock());
         let idx = ndx as usize;
         if idx < guard.context_irqs().len() {
@@ -900,6 +903,15 @@ impl Smmu {
 
     /// Creates a new [`SmmuBti`] for `bus_txn_id`.
     pub fn create_bti(&self, bus_txn_id: u64) -> Result<RefPtr<SmmuBti>, Status> {
+        // If our SMMU driver is set to disabled, no one should be attempting to
+        // allocate any BTIs here. They should be using StubIommus instead. Check
+        // upfront before acquiring `self.lock` or touching hardware registers.
+        let bti_mode = match self.op_mode() {
+            ArmSmmuMode::Passthru => BtiMode::Bypass,
+            ArmSmmuMode::Enforced => BtiMode::Translation,
+            ArmSmmuMode::Disabled => return Err(Status::BAD_STATE),
+        };
+
         // Start by making sure the mask/id being passed to us is supported.
         let stream_ids = SmrValue::from_bti_id(bus_txn_id, self.valid_stream_id_mask())?;
 
@@ -938,20 +950,6 @@ impl Smmu {
         // Almost there. Now we just need to construct a BTI, and activate it
         // according to our current SMMU mode of operation (either passthru, or
         // enforced).
-        //
-        // If our SMMU driver is set to disabled, no one should be attempting to
-        // allocate any BTIs here. They should be using StubIommus instead.
-        debug_assert!(
-            self.op_mode() == ArmSmmuMode::Passthru || self.op_mode() == ArmSmmuMode::Enforced,
-            "SMMU must be passthru or enforced when creating a BTI ({})",
-            self.op_mode() as u32
-        );
-        let bti_mode = if self.op_mode() == ArmSmmuMode::Passthru {
-            BtiMode::Bypass
-        } else {
-            BtiMode::Translation
-        };
-
         let bti = SmmuBti::create(self, &mut guard, smrg, Some(cb), bti_mode)?;
 
         // Victory! Add ourselves to the list of active BTIs, and return a reference
@@ -983,7 +981,8 @@ impl Smmu {
         if reg_vaddr == 0 {
             return Err(Status::NO_RESOURCES);
         }
-        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`.
+        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`, and
+        // `Smmu` only issues read-only ID register probes through this initial `gr0_base`.
         let gr0_base = unsafe { SmmuMmio::new(reg_vaddr) };
 
         // Read and cache our ID registers. Check the version number to be sure we
@@ -1038,8 +1037,10 @@ impl Smmu {
         // Section 8.1 for the details of the register address space.
         let page_size = self.reg_page_size();
         let reg_size = page_size * self.reg_page_cnt();
-        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`, and
-        // `[reg_vaddr, reg_vaddr + 2 * reg_size)` is the SMMUv2 global and context register space.
+        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`,
+        // `[reg_vaddr, reg_vaddr + 2 * reg_size)` is the SMMUv2 global and context register space,
+        // and `Smmu` retains exclusive ownership of these handles to uphold SMMU/DMA register
+        // invariants across all writes.
         let (gr0_base, gr1_base, cb0_base) = unsafe {
             (
                 SmmuMmio::with_size(reg_vaddr, page_size),
@@ -1057,7 +1058,8 @@ impl Smmu {
         if op_mode == ArmSmmuMode::Enforced && idr0.s1ts() == 0 {
             dprintf!(
                 INFO,
-                "WARNING - {} does not support Stage 1 Translation, but fully enforced operation was requested.  Downgrading to passthru mode.\n",
+                "WARNING - {} does not support Stage 1 Translation, but fully enforced operation \
+                 was requested.  Downgrading to passthru mode.\n",
                 self.name()
             );
             op_mode = ArmSmmuMode::Passthru;
@@ -1110,7 +1112,8 @@ impl Smmu {
         if idr0.numirpt() != 1 {
             dprintf!(
                 INFO,
-                "ERROR - {} SMMU does not have a dedicated interrupt per context bank. (IDR0 {:#010x})\n",
+                "ERROR - {} SMMU does not have a dedicated interrupt per context bank. \
+                 (IDR0 {:#010x})\n",
                 self.name(),
                 idr0.reg_value()
             );
@@ -1172,8 +1175,6 @@ impl Smmu {
             );
             return Err(Status::INVALID_ARGS);
         }
-        debug_assert!((config.irq_cnt as usize) <= config.irqs.len());
-        debug_assert!(config.global_irq_cnt <= config.irq_cnt);
         let all_irqs = &config.irqs[..config.irq_cnt as usize];
         let global_irqs = &all_irqs[..config.global_irq_cnt as usize];
         let context_irqs = &all_irqs[config.global_irq_cnt as usize..];
@@ -1276,7 +1277,8 @@ impl Smmu {
                         Ok(()) => {
                             dprintf!(
                                 INFO,
-                                "{} : Locked SMRG {} (MASK {:#06x}, ID {:#06x}) which intersects early-init stream ID (MASK {:#06x}, ID {:#06x})\n",
+                                "{} : Locked SMRG {} (MASK {:#06x}, ID {:#06x}) which intersects \
+                                 early-init stream ID (MASK {:#06x}, ID {:#06x})\n",
                                 self.name(),
                                 i,
                                 smr.mask(),
@@ -1288,7 +1290,8 @@ impl Smmu {
                         Err(status) => {
                             dprintf!(
                                 INFO,
-                                "{} : ERROR - Failed to lock SMRG {} (MASK {:#06x}, ID {:#06x}) (err = {})\n",
+                                "{} : ERROR - Failed to lock SMRG {} (MASK {:#06x}, ID {:#06x}) \
+                                 (err = {})\n",
                                 self.name(),
                                 i,
                                 smr.mask(),
@@ -1449,14 +1452,19 @@ impl Smmu {
         let cookies = V::cookies(self);
         ksync::lock!(let mut irq_guard = self.lock_irq_lock());
         let len = V::slice(&irq_guard).len();
+        // SAFETY: `cookies` was sized to `len` in `allocate_*_irqs`, `self` has not been published
+        // yet, and no interrupt handler for `V` has been registered yet, so we have exclusive
+        // access to `*cookies.get()` before entering the registration loop. Extracting `base_ptr`
+        // via `as_mut_ptr()` once upfront preserves mutable provenance without creating any
+        // reference once handlers begin registering.
+        let base_ptr = unsafe { (&mut *cookies.get()).as_mut_ptr() };
 
         for i in 0..len {
             // Validate, configure, and mask the interrupt with `irq_lock` held (interrupts off),
             // dropping `irq_lock` only around `register_int_handler` below.
             let def = V::slice(&irq_guard)[i].irq_def();
-            // SAFETY: `cookies` is immutable after `allocate_*_irqs`, which sized it to match the
-            // corresponding `*_irqs` slice.
-            let v_ptr = unsafe { (&raw const (&*cookies.get())[i]) }.cast_mut().cast::<c_void>();
+            // SAFETY: `i < len` matches the `cookies` allocation length from `allocate_*_irqs`.
+            let v_ptr = unsafe { base_ptr.add(i).cast::<c_void>() };
 
             if !def.valid() {
                 dprintf!(
@@ -1550,7 +1558,8 @@ impl Smmu {
                     irq_guard.as_mut().call_unlocked(|| SmmuEnv::unregister_int_handler(def.num))
                 {
                     panic!(
-                        "{} : Failed to unregister {} IRQ num {:#04x} (flags {:#04x}, err {}) during shutdown.",
+                        "{} : Failed to unregister {} IRQ num {:#04x} (flags {:#04x}, err {}) \
+                         during shutdown.",
                         self.name(),
                         V::KIND,
                         def.num,
@@ -1641,7 +1650,8 @@ impl Smmu {
         if gfsr.multi() != 0 {
             dprintf!(
                 INFO,
-                "{} : FAULT - At least one global fault occurred while an existing fault was pending.  Details of subsequent faults have been lost.\n",
+                "{} : FAULT - At least one global fault occurred while an existing fault was \
+                 pending.  Details of subsequent faults have been lost.\n",
                 self.name()
             );
         }
@@ -2004,7 +2014,8 @@ impl Smmu {
         if idx >= irq_guard.context_irqs().len() {
             dprintf!(
                 INFO,
-                "{} : WARNING - Failed to associate context IRQ with BTI, invalid index ({} >= {})\n",
+                "{} : WARNING - Failed to associate context IRQ with BTI, invalid index ({} \
+                 >= {})\n",
                 self.name(),
                 cb_ndx,
                 irq_guard.context_irqs().len()
@@ -2035,7 +2046,8 @@ impl Smmu {
                 // swapped; preserved for 1:1 parity here and fixed in a follow-up commit.
                 dprintf!(
                     INFO,
-                    "{} : WARNING - Failed to re-enable context IRQ with BTI, invalid index ({} >= {})\n",
+                    "{} : WARNING - Failed to re-enable context IRQ with BTI, invalid index ({} \
+                     >= {})\n",
                     self.name(),
                     cb_ndx,
                     irq_guard.context_irqs().len()
@@ -2078,7 +2090,8 @@ impl Smmu {
             // preserved for 1:1 parity here and fixed in a follow-up commit.
             dprintf!(
                 INFO,
-                "{} : WARNING - Failed to disable context IRQ with BTI, invalid index ({} >= {})\n",
+                "{} : WARNING - Failed to disable context IRQ with BTI, invalid index ({} \
+                 >= {})\n",
                 self.name(),
                 cb_ndx,
                 irq_guard.context_irqs().len()

@@ -335,9 +335,9 @@ impl SmrValue {
 
     /// Constructs an [`SmrValue`] from a raw `(MASK << 16) | ID` register value and `valid_mask`.
     ///
-    /// Only bits outside of `valid_mask` are cleared. In particular, as in the C++ `SmrValue`, any
-    /// bits of `ID` which are also set in `MASK` are preserved exactly as given, so [`Self::value`]
-    /// round-trips the `bti_id` passed by a user or the contents of an adopted `SMR` register.
+    /// Only bits outside of `valid_mask` are cleared. In particular, any bits of `ID` which are
+    /// also set in `MASK` are preserved exactly as given, so [`Self::value`] round-trips the
+    /// `bti_id` passed by a user or the contents of an adopted `SMR` register.
     /// Such bits are ignored by the hardware when matching (and by [`Self::intersects`] and
     /// [`Self::contains`]); the only place they need to be cleared is when enumerating the
     /// matched Stream IDs, which [`SmrValueIter`] takes care of.
@@ -441,8 +441,8 @@ pub const fn smr_intersects(smr1: u32, smr2: u32) -> bool {
     // "don't-care" bits defined by the SMR mask). All of the bits set to 1 in `fixed_bits` should
     // be the bits which are zero in *both* of the SMRs' "mask" fields.
     //
-    // As in C++, this works on the full 16-bit halves of the raw values, without first clamping
-    // them to the 15-bit `ID` and `MASK` fields the way `SmrValue` does.
+    // This operates on the full 16-bit halves of the raw values, without first clamping them to
+    // the 15-bit `ID` and `MASK` fields the way `SmrValue` does.
     let fixed_bits = (!smr1 >> 16) & (!smr2 >> 16);
 
     // If the "value" fields of each SMR masked by the `fixed_bits` we just computed match, then
@@ -490,8 +490,7 @@ impl Iterator for SmrValueIter {
         // The fixed bits come from `owner.first_stream_id()` rather than `owner.id()`: an
         // `SmrValue` keeps its `ID` field exactly as given, which may have bits set that `MASK`
         // wildcards. Those must be cleared here, both so that every wildcard combination is
-        // produced and so that the wrap-around test below terminates the iteration. (The C++
-        // iterator did the same with `value_ & ~mask_`.)
+        // produced and so that the wrap-around test below terminates the iteration.
         let m = self.owner.mask() as u32;
         let first = self.owner.first_stream_id();
         let next_val = ((((self.current as u32) | !m).wrapping_add(1)) & m) | (first as u32);
@@ -537,7 +536,7 @@ impl IntoIterator for &SmrValue {
 /// `Smmu::controller_params(&guard)`, which statically requires holding `SmmuLockGuard`, while
 /// standalone unit tests can construct [`SmmuParams`] directly over a fake MMIO buffer without
 /// instantiating a full `Smmu`.
-pub trait SmmuController {
+pub(in crate::arm_smmu) trait SmmuController {
     /// Returns the diagnostic name of the SMMU instance (e.g. `"SMMU@0x04e54000"`).
     fn name(&self) -> &str;
 
@@ -569,7 +568,7 @@ pub trait SmmuController {
 /// Lightweight value bundle implementing [`SmmuController`] for both locked production `Smmu`
 /// calls (via `Smmu::controller_params(&guard)`) and standalone host/kernel unit tests.
 #[derive(Clone, Copy, Debug)]
-pub struct SmmuParams<'a> {
+pub(in crate::arm_smmu) struct SmmuParams<'a> {
     /// Diagnostic name of the SMMU instance.
     pub name: &'a str,
     /// Operating mode of the SMMU instance.

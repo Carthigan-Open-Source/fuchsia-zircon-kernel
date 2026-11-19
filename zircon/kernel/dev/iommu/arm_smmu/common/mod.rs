@@ -7,37 +7,40 @@
 //! Shared Stage-1 VMSAv8-64 translation table, page cache, device address space,
 //! mode-string parser, and environment abstractions used by both SMMUv2 and SMMUv3.
 
-pub mod constants;
-pub mod device_aspace;
-pub mod env;
-pub mod page_cache;
-pub mod smmu_mode;
-pub mod translation_table;
-pub mod vmsav8_64;
+pub(crate) mod constants;
+pub(crate) mod device_aspace;
+pub(crate) mod env;
+pub(crate) mod page_cache;
+pub(crate) mod smmu_mode;
+pub(crate) mod translation_table;
+pub(crate) mod vmsav8_64;
 
 #[cfg(is_kernel)]
-pub use crate::iommu::EscapedName;
-pub use constants::{
+pub(crate) use crate::iommu::EscapedName;
+pub(crate) use constants::{
     ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ,
-    INVALID_PADDR, IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE,
-    InterruptPolarity, InterruptTriggerMode, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PAGE_SIZE_USIZE,
+    INVALID_PADDR, InterruptPolarity, InterruptTriggerMode, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
     QueryAddressResult, RequireContiguousMapping, ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO,
     is_page_rounded, round_up_page_size,
 };
-pub use device_aspace::{Allocation, DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, TlbInvalidator};
-pub use env::{
-    DRIVER_OOPS_BANNER, PinnedVmoSource, SmmuEnv, SmmuNoIrqSavePolicy, SmmuPage, SmmuPinnedVmo,
-    SmmuRawMutex, SmmuRawSpinLock,
+#[cfg(any(ktest, not(is_kernel)))]
+pub(crate) use constants::{
+    IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
 };
-pub use page_cache::PageCache;
-pub use smmu_mode::{
-    get_smmu_mode, get_smmu_mode_bytes, validate_smmu_mode_bytes, validate_smmu_mode_string,
+pub(crate) use device_aspace::{
+    Allocation, DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, TlbInvalidator,
 };
 #[cfg(any(ktest, not(is_kernel)))]
-pub use smmu_mode::{get_smmu_mode_cstr, validate_smmu_mode_cstr};
-pub use vmsav8_64::{
-    ENTRIES_PER_PAGE, PAGE_ENTRY_ACCESS_FLAG_BIT, PAGE_ENTRY_BIT, PAGE_ENTRY_DBM_BIT, PERM_LUT,
-    TABLE_ENTRY_BIT, VALID_ADDR_MASK, VALID_ENTRY_BIT, decode_page_entry_perms,
-    get_page_entry_perms, get_table_entry_paddr, is_block_entry, is_table_entry, is_valid_addr,
-    is_valid_entry, make_page_entry, make_perms, make_table_entry, write_pte,
+pub(crate) use env::SmmuPage;
+pub(crate) use env::{
+    DRIVER_OOPS_BANNER, PinnedVmoSource, SmmuEnv, SmmuNoIrqSavePolicy, SmmuPinnedVmo, SmmuRawMutex,
+    SmmuRawSpinLock,
+};
+#[cfg(any(ktest, not(is_kernel)))]
+pub(crate) use page_cache::PageCache;
+pub(crate) use smmu_mode::warn_on_invalid_boot_options;
+#[cfg(any(ktest, not(is_kernel)))]
+pub(crate) use smmu_mode::{
+    get_smmu_mode, get_smmu_mode_bytes, get_smmu_mode_cstr, validate_smmu_mode_cstr,
+    validate_smmu_mode_string,
 };

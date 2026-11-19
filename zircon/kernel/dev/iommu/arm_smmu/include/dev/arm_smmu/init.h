@@ -17,7 +17,7 @@ static_assert(alignof(zbi_dcfg_arm_smmu_irq_t) == 4);
 static_assert(sizeof(zbi_dcfg_arm_smmu_driver_t) == 1120);
 static_assert(alignof(zbi_dcfg_arm_smmu_driver_t) == 8);
 
-// Entry point of the Rust ARM SMMU driver (//zircon/kernel/dev/iommu/arm_smmu/mod.rs)
+// Entry point of the Rust ARM SMMU driver (//zircon/kernel/dev/iommu/arm_smmu/arm_smmu_ffi.rs)
 // which platform initialization calls.
 extern "C" {
 

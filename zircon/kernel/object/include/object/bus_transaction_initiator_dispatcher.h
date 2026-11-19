@@ -37,7 +37,6 @@ zx_status_t rust_bus_transaction_initiator_dispatcher_get_name(
 
 class BusTransactionInitiatorDispatcher final : public Dispatcher {
  public:
-  explicit BusTransactionInitiatorDispatcher(const void* bti);
   ~BusTransactionInitiatorDispatcher() final;
   zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_BTI; }
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
@@ -64,6 +63,13 @@ class BusTransactionInitiatorDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend zx_status_t cpp_bus_transaction_initiator_dispatcher_create(
+      const void* bti,
+      ffi::Uninitialized<KernelHandle<BusTransactionInitiatorDispatcher>>* handle_out);
+
+  explicit BusTransactionInitiatorDispatcher(const void* bti);
+  DISALLOW_COPY_ASSIGN_AND_MOVE(BusTransactionInitiatorDispatcher);
+
   OpaqueStorage<kBusTransactionInitiatorDispatcherStateSize,
                 kBusTransactionInitiatorDispatcherStateAlign>
       opaque_storage_;

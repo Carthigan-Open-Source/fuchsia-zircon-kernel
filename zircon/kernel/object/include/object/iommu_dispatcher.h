@@ -28,7 +28,6 @@ Lock<CriticalMutex>* rust_iommu_dispatcher_state_get_lock(const void* state);
 
 class IommuDispatcher final : public Dispatcher {
  public:
-  explicit IommuDispatcher(const void* iommu);
   ~IommuDispatcher() final;
 
   zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_IOMMU; }
@@ -46,6 +45,12 @@ class IommuDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend zx_status_t cpp_iommu_dispatcher_create(
+      const void* iommu, ffi::Uninitialized<KernelHandle<IommuDispatcher>>* handle_out);
+
+  explicit IommuDispatcher(const void* iommu);
+  DISALLOW_COPY_ASSIGN_AND_MOVE(IommuDispatcher);
+
   OpaqueStorage<kIommuDispatcherStateSize, kIommuDispatcherStateAlign> opaque_storage_;
 };
 

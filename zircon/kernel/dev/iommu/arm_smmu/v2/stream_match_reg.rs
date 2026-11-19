@@ -93,7 +93,7 @@ impl StreamMatchRegGroup {
 
     /// Returns the `GR0` MMIO bank handle associated with this group.
     #[inline]
-    pub const fn gr0_base(&self) -> SmmuMmio {
+    pub(in crate::arm_smmu) const fn gr0_base(&self) -> SmmuMmio {
         self.gr0_base
     }
 
@@ -120,7 +120,7 @@ impl StreamMatchRegGroup {
 
     /// Static helper that validates `smrg_ndx` is available in `smmu` and disables its hardware
     /// registers.
-    pub fn disable_at<S: SmmuController>(smmu: &S, smrg_ndx: u32) {
+    pub(in crate::arm_smmu) fn disable_at<S: SmmuController>(smmu: &S, smrg_ndx: u32) {
         debug_assert!(smrg_ndx < smmu.num_smrgs());
         debug_assert!(smmu.available_smrgs().test_bit(smrg_ndx));
         Self::disable_regs(smmu.gr0_base(), smrg_ndx);
@@ -213,7 +213,7 @@ impl StreamMatchRegGroup {
 
     /// Validates `smrg_ndx`, allocates a [`UniquePtr<StreamMatchRegGroup>`], and disables its
     /// hardware registers (`SMRn` and `S2CRn`).
-    pub fn create_and_lockdown<S: SmmuController>(
+    pub(in crate::arm_smmu) fn create_and_lockdown<S: SmmuController>(
         smmu: &S,
         smrg_ndx: u32,
         stream_ids: SmrValue,
@@ -228,7 +228,7 @@ impl StreamMatchRegGroup {
 
     /// Validates `smrg_ndx`, allocates a [`UniquePtr<StreamMatchRegGroup>`], and adopts its
     /// pre-existing hardware register state.
-    pub fn create_and_adopt<S: SmmuController>(
+    pub(in crate::arm_smmu) fn create_and_adopt<S: SmmuController>(
         smmu: &S,
         smrg_ndx: u32,
         stream_ids: SmrValue,

@@ -28,11 +28,9 @@
 
 use core::ffi::c_char;
 use core::fmt::Write as _;
-use core::pin::Pin;
 use core::sync::atomic::Ordering;
 
 use debug::dprintf;
-use pin_init::PinInit;
 use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_status::Status;
 
@@ -64,8 +62,7 @@ use super::v2::{
 
 type RegionAllocator = region_alloc::RegionAllocator<super::common::SmmuRawMutex>;
 
-// Lightweight boolean assertion macros shared by both the host FFI test runner (`cross_test_ffi`)
-// and the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
+// Lightweight boolean assertion macros for the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
 macro_rules! check {
     ($cond:expr) => {
         if !($cond) {
@@ -274,6 +271,11 @@ pub fn test_smmu_mode_whitespace() -> bool {
     check_eq!(get_smmu_mode(mode_str, Some(0x5678)), Some(ArmSmmuMode::Enforced));
     check_eq!(get_smmu_mode(mode_str, Some(0x0001)), Some(ArmSmmuMode::Passthru));
 
+    check_eq!(
+        get_smmu_mode(" \t disabled \t , \t 0x1234 \t = \t passthru \t ", Some(0x1234)),
+        Some(ArmSmmuMode::Passthru)
+    );
+
     // Whitespace-only string is invalid (equivalent to empty).
     check!(!validate_smmu_mode_string("   \t\n\r  "));
     check_eq!(get_smmu_mode("   \t\n\r  ", None), None);
@@ -438,10 +440,10 @@ pub fn test_vmsav8_64_descriptors() -> bool {
     // SAFETY: `vaddr` is the physmap virtual address of `page`, which is exclusively owned here.
     let table = unsafe { table_slice(vaddr) };
     write_pte(&table[0], table_desc, 0);
-    check_eq!(table[0].load(Ordering::Acquire), table_desc);
+    check_eq!(table[0].load(Ordering::Relaxed), table_desc);
     let leaf_desc = make_page_entry(page_pa, IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE);
     write_pte(&table[511], leaf_desc, 3);
-    check_eq!(table[511].load(Ordering::Acquire), leaf_desc);
+    check_eq!(table[511].load(Ordering::Relaxed), leaf_desc);
     write_pte(&table[0], 0, 0);
     write_pte(&table[511], 0, 3);
     // SAFETY: `vaddr` is the physmap address of `page`, which is owned by this test.
@@ -673,16 +675,18 @@ pub fn test_bitmask128() -> bool {
 // 5. `PageCache` Unit Tests
 // ============================================================================
 
-/// Helper returning a mutable byte slice over a 4 KiB page in the kernel/mock physmap.
+/// Returns `true` if the 4 KiB page at `paddr` in the kernel/mock physmap is completely
+/// zero-filled.
 ///
 /// # Safety
 ///
-/// `paddr` must be the physical address of an allocated 4 KiB page exclusively accessed by the
-/// caller for lifetime `'a`.
-unsafe fn page_bytes_mut<'a>(paddr: u64) -> &'a mut [u8; PAGE_SIZE_USIZE] {
+/// `paddr` must be the physical address of an allocated 4 KiB page with no concurrent mutable
+/// access during the call.
+unsafe fn is_page_zeroed(paddr: u64) -> bool {
     let vaddr = SmmuEnv::paddr_to_physmap(paddr);
-    // SAFETY: Caller guarantees `paddr` is an allocated page with exclusive mutable access.
-    unsafe { &mut *core::ptr::with_exposed_provenance_mut::<[u8; PAGE_SIZE_USIZE]>(vaddr) }
+    // SAFETY: Caller guarantees `paddr` is an allocated page valid for shared read access.
+    let bytes = unsafe { &*core::ptr::with_exposed_provenance::<[u8; PAGE_SIZE_USIZE]>(vaddr) };
+    bytes.iter().all(|&b| b == 0)
 }
 
 /// Recursively frees all valid translation table pages reachable from `table_page` back into
@@ -804,8 +808,7 @@ pub fn test_page_cache_add_and_get() -> bool {
         // Newly allocated pages from `PageCache::get_page` must be completely zero-filled and
         // cleaned to PoC DRAM.
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
-        let bytes = unsafe { page_bytes_mut(page.paddr()) };
-        check!(bytes.iter().all(|&b| b == 0));
+        check!(unsafe { is_page_zeroed(page.paddr()) });
 
         *slot = Some(page);
     }
@@ -828,8 +831,7 @@ pub fn test_page_cache_add_and_get() -> bool {
         check_eq!(cache.cache_entries(), (3 - i) as u32);
 
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
-        let bytes = unsafe { page_bytes_mut(page.paddr()) };
-        check!(bytes.iter().all(|&b| b == 0));
+        check!(unsafe { is_page_zeroed(page.paddr()) });
     }
 
     // Return and trim to 0 before dropping `cache`.
@@ -958,20 +960,8 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
 
     let aspace_start: u64 = 0x1000;
     let aspace_len: u64 = (1u64 << 39) - aspace_start;
-    // `RegionAllocator` requires pinned in-place initialization (`PinInit`), and `kalloc::Box` does
-    // not provide a standalone `Box::pin_init` constructor, so we allocate uninitialized heap
-    // storage via `try_new_uninit` and run `__pinned_init` directly in place.
-    let mut avail_regions_uninit = match kalloc::Box::<RegionAllocator>::try_new_uninit() {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let init = RegionAllocator::init();
-    // SAFETY: `avail_regions_uninit` is a freshly allocated heap box whose address remains stable
-    // inside `Pin<kalloc::Box<RegionAllocator>>` for the lifetime of this test.
-    let avail_regions = unsafe {
-        let Ok(()) = init.__pinned_init(avail_regions_uninit.as_mut_ptr());
-        Pin::new_unchecked(avail_regions_uninit.assume_init())
-    };
+    pin_init::stack_pin_init!(let avail_regions = RegionAllocator::init());
+    let avail_regions = avail_regions.as_ref();
     check!(
         avail_regions
             .add_region(RegionSpan { base: aspace_start, size: aspace_len }, AllowOverlap::No)
@@ -999,7 +989,8 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
     // from `page_cache`.
     unsafe {
         check!(helper.initialize_for_map(straddle_va, root_page, &mut page_cache).is_ok());
-        // `initialize_for_map` allocates L1[0], L2[511], and L3 (3 intermediate pages + 1 root = 4).
+        // `initialize_for_map` allocates L1[0], L2[511], and L3 (3 intermediate pages + 1 root =
+        // 4).
         check_eq!(page_cache.in_flight_pages(), 4);
         check!(!helper.current_page_entry_valid());
 
@@ -1517,23 +1508,23 @@ pub fn test_device_aspace_map_straddling_table_levels() -> bool {
 
 /// Tests `DeviceAspace::map` failure injection and rollback.
 ///
-/// Part 1 maps 2 pages straddling the 512 GiB `L0[0] -> L0[1]` boundary (`(1 << 39) - PAGE_SIZE`),
-/// where the first page resides in the last slot of `L0[0]`'s L1/L2/L3 table chain and the second
-/// page resides in the first slot of `L0[1]`'s L1/L2/L3 table chain. The full mapping requires 6
-/// new intermediate table allocations:
+/// Part 1 maps 6 pages straddling the 512 GiB `L0[0] -> L0[1]` boundary (`(1 << 39) - 5 *
+/// PAGE_SIZE`), where the first 5 pages reside in the last 5 slots of `L0[0]`'s L1/L2/L3 table
+/// chain and the 6th page resides in the first slot of `L0[1]`'s L1/L2/L3 table chain. The full
+/// mapping requires 6 new intermediate table allocations:
 /// 1. `L0[0]`'s L1 table (during `initialize_for_map` for page 0)
 /// 2. `L0[0]`'s L2 table (during `initialize_for_map` for page 0)
 /// 3. `L0[0]`'s L3 table (during `initialize_for_map` for page 0)
-/// 4. `L0[1]`'s L1 table (during `advance` from page 0 to page 1)
-/// 5. `L0[1]`'s L2 table (during `advance` from page 0 to page 1)
-/// 6. `L0[1]`'s L3 table (during `advance` from page 0 to page 1)
+/// 4. `L0[1]`'s L1 table (during `advance` from page 4 to page 5)
+/// 5. `L0[1]`'s L2 table (during `advance` from page 4 to page 5)
+/// 6. `L0[1]`'s L3 table (during `advance` from page 4 to page 5)
 ///
-/// By setting the allocation limit to `limit` in `0..=5`, we inject an allocation failure at each
+/// By setting the allocation budget to `limit` in `0..=5`, we inject an allocation failure at each
 /// of those 6 table allocations in turn and verify that `map` fails with `ZX_ERR_NO_MEMORY`,
 /// invalidates the TLB, and rolls back all partially-allocated tables and regions.
 ///
 /// Part 2 maps `vmo1` at `0x1000` and then injects failure across `limit` in `0..=2` while mapping
-/// `vmo` across the 1 GiB `L1[0] -> L1[1]` boundary, verifying that rollback preserves `vmo1`'s
+/// `vmo2` across the 1 GiB `L1[0] -> L1[1]` boundary, verifying that rollback preserves `vmo1`'s
 /// shared L0/L1/L2 tables.
 pub fn test_device_aspace_map_failure_injection() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] DeviceAspaceMapFailureInjection\n");
@@ -1546,9 +1537,9 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
     let mut aspace = TestAspace(aspace);
     check!(verify_allocated_regions(&aspace, &[]));
 
-    let segments = [(0x0070_0000, PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
+    let segments = [(0x0070_0000, 5 * PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
     let vmo = MockPinnedVmo::new(&segments);
-    let straddle_vaddr: u64 = (1u64 << 39) - PAGE_SIZE;
+    let straddle_vaddr: u64 = (1u64 << 39) - 5 * PAGE_SIZE;
     let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
     let mut inval = RecordingInvalidator::default();
 
@@ -1561,7 +1552,7 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
         // Since it failed, it should have unmapped and invalidated.
         check_eq!(inval.count, 1);
         check_eq!(inval.last_base, straddle_vaddr);
-        check_eq!(inval.last_size, 2 * PAGE_SIZE);
+        check_eq!(inval.last_size, 6 * PAGE_SIZE);
 
         // Confirm that nothing remained allocated in the RegionAllocator and the page tables
         // were properly cleaned up.
@@ -1582,6 +1573,8 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
         [ExpectedRegion { vaddr: 0x1000, paddr: 0x0090_0000, len: PAGE_SIZE, perms }];
     check!(verify_allocated_regions(&aspace, &expected_vmo1));
 
+    let vmo2_segs = [(0x0070_0000, PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
+    let vmo2 = MockPinnedVmo::new(&vmo2_segs);
     let straddle_l1 = (1u64 << 30) - PAGE_SIZE;
     // Because `vmo1` at `0x1000` already allocated the L1 table under `L0[0]` and the L2 table
     // under `L1[0]`, `straddle_l1` needs 1 new page (`L3` under `L2[511]`) for page 0 and 2 new
@@ -1590,7 +1583,7 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
     for limit in 0..=2u32 {
         inval = RecordingInvalidator::default();
         aspace.set_test_alloc_budget(Some(limit));
-        let res2 = aspace.map(&vmo, perms, &mut inval, Some(straddle_l1));
+        let res2 = aspace.map(&vmo2, perms, &mut inval, Some(straddle_l1));
         aspace.set_test_alloc_budget(None);
         check_eq!(res2.err(), Some(Status::NO_MEMORY));
         check_eq!(inval.count, 1);
@@ -1855,8 +1848,9 @@ pub fn test_stream_match_reg_group() -> bool {
     let Ok(mut fake_gr0) = fbl::Array::<u64>::try_new(512) else {
         return false;
     };
-    // SAFETY: `fake_gr0` is a 4096-byte heap buffer that outlives `gr0_base`.
-    let gr0_base = unsafe { SmmuMmio::with_size(fake_gr0.as_mut_ptr().addr(), 4096) };
+    // SAFETY: `fake_gr0` is a 4096-byte heap buffer with exposed provenance that outlives
+    // `gr0_base`, and writes to this RAM-backed test buffer cannot cause DMA or hardware UB.
+    let gr0_base = unsafe { SmmuMmio::with_size(fake_gr0.as_mut_ptr().expose_provenance(), 4096) };
     let mut avail_smrgs = Bitmask128::new();
     avail_smrgs.set_lowest_n_bits(4);
     avail_smrgs.clear_bit(2); // Mark SMRG #2 unavailable (`ALREADY_BOUND`).
@@ -2020,9 +2014,10 @@ pub fn test_context_bank() -> bool {
     let Ok(mut fake_regs) = fbl::Array::<u64>::try_new(512 * 6) else {
         return false;
     };
-    let base_vaddr = fake_regs.as_mut_ptr().addr();
-    // SAFETY: `fake_regs` is a 6 * 4096-byte heap buffer that outlives `gr0_base`, `gr1_base`,
-    // and `cb0_base`.
+    let base_vaddr = fake_regs.as_mut_ptr().expose_provenance();
+    // SAFETY: `fake_regs` is a 6 * 4096-byte heap buffer with exposed provenance that outlives
+    // `gr0_base`, `gr1_base`, and `cb0_base`, and writes to this RAM-backed test buffer cannot
+    // cause DMA or hardware UB.
     let (gr0_base, gr1_base, cb0_base) = unsafe {
         (
             SmmuMmio::with_size(base_vaddr, 4096),
@@ -2227,8 +2222,9 @@ pub fn test_registers_and_bitfields() -> bool {
     let Ok(mut fake_mmio) = fbl::Array::<u64>::try_new(512) else {
         return false;
     };
-    // SAFETY: `fake_mmio` is a 4096-byte heap buffer that outlives `mmio`.
-    let mmio = unsafe { SmmuMmio::with_size(fake_mmio.as_mut_ptr().addr(), 4096) };
+    // SAFETY: `fake_mmio` is a 4096-byte heap buffer with exposed provenance that outlives `mmio`,
+    // and writes to this RAM-backed test buffer cannot cause DMA or hardware UB.
+    let mmio = unsafe { SmmuMmio::with_size(fake_mmio.as_mut_ptr().expose_provenance(), 4096) };
 
     // 1. 32-bit fixed-offset register (`gr0::Cr0`) round-trip and `RSVDZ_MASK` stripping on write.
     let mut cr0 = gr0::Cr0::from_value(u32::MAX);
