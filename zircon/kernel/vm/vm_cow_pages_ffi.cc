@@ -6,7 +6,6 @@
 
 #include "vm/vm_cow_pages_ffi.h"
 
-#include <assert.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
@@ -93,75 +92,12 @@ FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_cow_children(
   VmCowPages::RangeChangeUpdateCowChildren(VmCowPages::LockedPtr(cow), VmCowRange(offset, len), op);
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_lookup_cursor_destroy(
-    VmCowPagesLookupCursorResult* cursor) {
-  ktl::destroy_at(cursor);
-}
-
-FFI_ALWAYS_INLINE VmCowPages::LookupCursor* cpp_vm_cow_pages_lookup_cursor_result_value(
-    VmCowPagesLookupCursorResult* cursor) {
-  DEBUG_ASSERT(cursor->result.is_ok());
-  if (!cursor->result.is_ok()) {
-    __builtin_unreachable();
-  }
-  return &*cursor->result;
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_lookup_cursor_lock_is_held(
-    const VmCowPagesLookupCursorResult* cursor) {
-  DEBUG_ASSERT(cursor->result.is_ok());
-  if (!cursor->result.is_ok()) {
-    __builtin_unreachable();
-  }
-  return cursor->result->lock_ref().lock().IsHeld();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_lookup_cursor_disable_mark_accessed(
-    VmCowPages::LookupCursor* cursor) {
-  cursor->DisableMarkAccessed();
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_lookup_cursor_require_owned_page(
-    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_request_pages,
-    VmCowPages::DeferredOps* deferred, MultiPageRequest* page_request, vm_page_t** out_page,
-    bool* out_writable) TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto result = cursor->RequireOwnedPage(will_write, max_request_pages, *deferred, page_request);
-  if (unlikely(result.is_error())) {
-    return result.error_value();
-  }
-  *out_page = result->page;
-  *out_writable = result->writable;
-  return ZX_OK;
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_lookup_cursor_require_page(
-    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_request_pages,
-    VmCowPages::DeferredOps* deferred, MultiPageRequest* page_request, vm_page_t** out_page,
-    bool* out_writable) TA_NO_THREAD_SAFETY_ANALYSIS {
-  __UNINITIALIZED auto result =
-      cursor->RequirePage(will_write, max_request_pages, *deferred, page_request);
-  if (unlikely(result.is_error())) {
-    return result.error_value();
-  }
-  *out_page = result->page;
-  *out_writable = result->writable;
-  return ZX_OK;
-}
-
-FFI_ALWAYS_INLINE vm_page_t* cpp_vm_cow_pages_lookup_cursor_maybe_page(
-    VmCowPages::LookupCursor* cursor, bool will_write) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cursor->MaybePage(will_write);
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lookup_cursor_skip_missing_pages(
-    VmCowPages::LookupCursor* cursor) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cursor->SkipMissingPages();
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_vm_cow_pages_lookup_cursor_if_exist_pages(
-    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_pages,
-    paddr_t* paddrs) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cursor->IfExistPages(will_write, max_pages, paddrs);
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_locked(
+    VmCowPages* cow, vm_page_t* before_page, uint64_t offset, bool with_loaned,
+    vm_page_t** after_page, void* deferred,
+    AnonymousPageRequest* page_request) TA_NO_THREAD_SAFETY_ANALYSIS {
+  return cow->ReplacePageLocked(before_page, offset, with_loaned, after_page,
+                                *static_cast<VmCowPages::DeferredOps*>(deferred), page_request);
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_zero_pages_locked(

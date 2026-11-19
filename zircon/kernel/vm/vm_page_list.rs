@@ -1204,16 +1204,19 @@ impl<'a> VmPageListCursor<'a> {
     /// # Safety
     ///
     /// `cursor` must be an initialized iterator that points at a node of a `VmPageList`. The
-    /// lifetime `'a` is chosen by the caller, and for as long as the returned cursor is used:
+    /// lifetime `'a` is chosen by the caller, and for as long as the returned cursor, or a pointer
+    /// returned by its `current_ptr()`, is used:
     ///
     /// * The list must remain valid, and no node may be inserted into or removed from it: the
-    ///   cursor holds a B-tree iterator, which either operation makes stale.
+    ///   cursor holds a B-tree iterator, which either operation makes stale, and a pointer into a
+    ///   removed node dangles.
     /// * Nothing else may write to a node while a reference returned by `current()` is live or
-    ///   while `for_every_contiguous()` or `VmPageList::for_every_page_in_cursor_range()` reads
-    ///   it (they hold a shared reference to the whole node), and nothing else may access a slot
-    ///   while a `current_ref()` to it is live.
+    ///   while `for_every_contiguous()` or `VmPageList::for_every_page_in_cursor_range()` reads it
+    ///   (they hold a shared reference to the whole node). A write through a pointer returned by
+    ///   `current_ptr()` is such a write.
     ///
-    /// A `VmPageList` that is mutably borrowed for `'a` satisfies all of these.
+    /// A `VmPageList` that is mutably borrowed for `'a` satisfies all of these, for a pointer
+    /// returned by `current_ptr()` as long as it is not used after `'a`.
     #[inline]
     unsafe fn new(cursor: Opaque<bindings::VmPageListBtreeCursor>, index: usize) -> Self {
         debug_assert!(index < VmPageListNode::PAGE_FAN_OUT);
@@ -1237,20 +1240,27 @@ impl<'a> VmPageListCursor<'a> {
         Some(node.lookup(self.index))
     }
 
-    /// See `current`. Returns a `VmPageOrMarkerRef` that allows for limited mutation of the slot.
+    /// See `current`. Returns a raw pointer to the slot, derived from the slot's node without
+    /// creating a reference to the node (see `VmPageListNode::slot_ptr`), for callers that hold
+    /// on to the slot across later lookups in the same node.
+    ///
+    /// The pointer is valid for as long as the conditions that this cursor was constructed under
+    /// hold (see `new`): until a node is inserted into or removed from the list, or the list is no
+    /// longer valid, for example because the lock that guards it has been released.
     #[inline]
-    pub fn current_ref(&mut self) -> Option<VmPageOrMarkerRef<'_>> {
+    pub fn current_ptr(&self) -> Option<NonNull<VmPageOrMarker>> {
         if !self.valid() {
             return None;
         }
         let entry = self.get();
         // SAFETY: the cursor is valid, so `entry.node` is non-null and points at a live node, and
-        // `self.index < PAGE_FAN_OUT`.
-        let slot = unsafe { VmPageListNode::slot_ptr(entry.node.cast(), self.index) };
-        // SAFETY: `slot` points into a live node that outlives the borrow of `self`. Only this one
-        // slot is borrowed mutably, not the whole node, and per the contract the cursor was
-        // constructed under nothing else accesses the slot while that borrow is live.
-        Some(VmPageOrMarkerRef::new(unsafe { slot.as_mut_unchecked() }))
+        // `self.index` is less than `PAGE_FAN_OUT`, so the slot pointer is in bounds and non-null.
+        Some(unsafe {
+            NonNull::new_unchecked(VmPageListNode::slot_ptr(
+                entry.node.cast::<VmPageListNode>(),
+                self.index,
+            ))
+        })
     }
 
     /// Move the cursor to the next entry. The next entry can then be retrieved by calling

@@ -110,8 +110,6 @@ extern "C" {
 // Rust PageSource methods exposed to C++. See page_source.rs.
 zx_status_t rust_page_source_create(PageProvider* page_provider, PageSource** out);
 void rust_page_source_recycle(PageSource* src);
-zx_status_t rust_page_source_get_pages(PageSource* src, uint64_t offset, uint64_t len,
-                                       PageRequest* req, VmoDebugInfo vmo_debug_info);
 void rust_page_source_on_pages_supplied(PageSource* src, uint64_t offset, uint64_t len);
 void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
                                       zx_status_t error_status);
@@ -135,7 +133,6 @@ void rust_multi_page_request_init(MultiPageRequest* req, bool early_wake);
 void rust_multi_page_request_destroy(MultiPageRequest* req);
 zx_status_t rust_multi_page_request_wait(MultiPageRequest* req, bool suspendable);
 AnonymousPageRequest* rust_multi_page_request_get_anonymous(MultiPageRequest* req);
-PageRequest* rust_multi_page_request_get_read_request(MultiPageRequest* req);
 LazyPageRequest* rust_multi_page_request_get_lazy_dirty_request(MultiPageRequest* req);
 void rust_multi_page_request_made_dirty_request(MultiPageRequest* req);
 void rust_multi_page_request_cancel_requests(MultiPageRequest* req);
@@ -238,16 +235,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
       return zx::error(status);
     }
     return zx::ok(fbl::ImportFromRawPtr(ptr));
-  }
-
-  // Sends a request to the backing source to provide the requested page at |offset|.
-  //
-  // Returns ZX_ERR_NOT_FOUND if the request cannot be fulfilled.
-  // Returns ZX_ERR_SHOULD_WAIT if the request will be asynchronously fulfilled and the caller
-  // should wait on |req|.
-  zx_status_t GetPages(uint64_t offset, uint64_t len, PageRequest* req,
-                       VmoDebugInfo vmo_debug_info) {
-    return rust_page_source_get_pages(this, offset, len, req, vmo_debug_info);
   }
 
   // Updates the request tracking metadata to account for pages [offset, offset + len) having
@@ -389,10 +376,6 @@ class MultiPageRequest {
   // Retrieve the anonymous page request. The caller may or may not arm the AnonymousPageRequest, if
   // it does the anonymous request becomes considered active and no other request may be retrieved.
   AnonymousPageRequest* GetAnonymous() { return rust_multi_page_request_get_anonymous(this); }
-
-  // Retrieve and commit to initializing the page request for read. After calling this it is assumed
-  // that the page request will be made waitable and no other request may be retrieved.
-  PageRequest* GetReadRequest() { return rust_multi_page_request_get_read_request(this); }
 
   // Retrieve a lazy accessor to page request. If a dirty request is generated the caller must
   // then call MadeDirtyRequest so that this helper knows that the page request is active and

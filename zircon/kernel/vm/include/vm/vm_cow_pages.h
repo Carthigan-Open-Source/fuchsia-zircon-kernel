@@ -154,6 +154,11 @@ extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
 extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
+// |deferred| is a VmCowPages::DeferredOps*, which cannot be named before VmCowPages is defined.
+extern "C" zx_status_t cpp_vm_cow_pages_replace_page_locked(VmCowPages* cow, vm_page_t* before_page,
+                                                            uint64_t offset, bool with_loaned,
+                                                            vm_page_t** after_page, void* deferred,
+                                                            AnonymousPageRequest* page_request);
 extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
@@ -849,6 +854,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                                   uint64_t len,
                                                                   VmObject::RangeChangeOp op);
+  friend zx_status_t(::cpp_vm_cow_pages_replace_page_locked)(VmCowPages* cow,
+                                                             vm_page_t* before_page,
+                                                             uint64_t offset, bool with_loaned,
+                                                             vm_page_t** after_page, void* deferred,
+                                                             AnonymousPageRequest* page_request);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -1072,9 +1082,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   zx_status_t ReplaceReferenceWithPageLocked(VmPageOrMarkerRef page_or_mark, uint64_t offset,
                                              AnonymousPageRequest* page_request) TA_REQ(lock());
 
-  zx_status_t AllocateCopyPage(paddr_t parent_paddr, VmPageDoublyLinkedList* alloc_list,
-                               AnonymousPageRequest* request, vm_page_t** clone);
-
   // Helper for allocating and initializing a loaned page.
   template <typename F>
   zx::result<vm_page_t*> AllocLoanedPage(F allocated);
@@ -1213,38 +1220,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // ignored, and if there is content then this will still return what would be used to re-populate
   // that slot.
   PageLookup FindInitialPageContentLocked(uint64_t offset) TA_REQ(lock());
-
-  // Helper function that 'forks' a page into |offset| of the current node, which must be a visible
-  // node. If this function successfully inserts the page, it returns ZX_OK and populates
-  // |out_page|. |page_request| must be provided and if ZX_ERR_SHOULD_WAIT is returned then this
-  // indicates a transient allocation failure that should be resolved by waiting on the page_request
-  // and retrying.
-  //
-  // The source page that is being forked has already been calculated - it is |page|, which
-  // is currently in |page_owner| at offset |owner_offset|. |page_owner| must be a hidden node.
-  //
-  // This function is responsible for ensuring that COW clones never result in worse memory
-  // consumption than simply creating a new VMO and memcpying the content. If |page| is not shared
-  // at all, then this function assumes it is only accessible to this node. In that case |page| is
-  // removed from |page_owner| and migrated into this node. Forking the page in that case would just
-  // make |page| inaccessible, leaving |page| committed for no benefit.
-  //
-  // To handle memory allocation failure, this function allocates a slot in this node for the page
-  // before modifying the source page or page list in |page_owner|. If that allocation fails, then
-  // these are not altered.
-  //
-  // |page| must not be the zero-page, as there is no need to do the complex page fork logic to
-  // reduce memory consumption in that case.
-  zx_status_t CloneCowPageLocked(uint64_t offset, VmPageDoublyLinkedList* alloc_list,
-                                 VmCowPages* page_owner, vm_page_t* page, uint64_t owner_offset,
-                                 DeferredOps& deferred, AnonymousPageRequest* page_request,
-                                 vm_page_t** out_page) TA_REQ(lock()) TA_REQ(page_owner->lock());
-
-  zx_status_t ForkMarkerLocked(uint64_t offset, VmPageDoublyLinkedList* alloc_list,
-                               VmCowPages* marker_owner, VmPageOrMarkerRef marker,
-                               uint64_t owner_offset, DeferredOps& deferred,
-                               AnonymousPageRequest* page_request, vm_page_t** out_page)
-      TA_REQ(lock()) TA_REQ(marker_owner->lock());
 
   // Helper function for reducing the share count of content in a hidden node, and freeing it if it
   // is no longer referenced.
@@ -1619,12 +1594,13 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 // The VMO lock *must* be held contiguously from the call to GetLookupCursorLocked over the entire
 // usage of this object. Callers can assume that for any vm_page_t* that is returned that the lock
 // of the owner of that page is held up until the next operation performed on the cursor.
+//
+// The cursor state and implementation live in Rust (vm_cow_pages.rs); this is a thin wrapper over
+// Rust-owned storage for the callers that are still C++, and only has the methods they use. As the
+// Rust cursor is address sensitive this cannot be copied or moved, and is constructed in place.
 class VmCowPages::LookupCursor {
  public:
-  ~LookupCursor() {
-    InvalidateCursor();
-    DEBUG_ASSERT(!alloc_list_);
-  }
+  ~LookupCursor();
 
   // Convenience struct holding the return result of the Require* methods.
   struct RequireResult {
@@ -1651,37 +1627,10 @@ class VmCowPages::LookupCursor {
                                              DeferredOps& deferred, MultiPageRequest* page_request)
       TA_REQ(lock());
 
-  // Returned page will only be read from. This can return zero pages or pages from a parent VMO.
-  // A DeferredOps is required to be passed in, even though a Read does not ever directly generate
-  // any deferred actions, to enforce the requirement that all operations on a pager backed VMO are
-  // serialized with the paged_vmo_lock. Having to present a DeferredOps here is a simple way to
-  // ensure this lock is held.
-  zx::result<RequireResult> RequireReadPage(uint64_t max_request_pages, DeferredOps& deferred,
-                                            MultiPageRequest* page_request) TA_REQ(lock());
-
   // Returned page will be readable or writable based on the |will_write| flag.
   zx::result<RequireResult> RequirePage(bool will_write, uint64_t max_request_pages,
                                         DeferredOps& deferred, MultiPageRequest* page_request)
-      TA_REQ(lock()) {
-    // Being writable implies owning the page, so forward to the correct operation.
-    if (will_write) {
-      return RequireOwnedPage(true, max_request_pages, deferred, page_request);
-    }
-    return RequireReadPage(max_request_pages, deferred, page_request);
-  }
-
-  // The IfExistPages methods is intended to be cheaper than the Require* methods and to allow for
-  // performing actions if pages already exist, without performing allocations. As a result this
-  // may fail to return pages in scenarios that Require* methods would, and in general are allowed
-  // to always fail for any reason.
-  // These methods cannot generate page requests and will not perform allocations or otherwise
-  // mutate the VMO contents and will not update the access time of the pages.
-
-  // Walks up to |max_pages| from the current offset, filling in |paddrs| as long as there are
-  // actual pages and, if |will_write| is true, that they can be written to. The return value is
-  // the number of contiguous pages found and filled into |paddrs|, and the cursor is incremented
-  // by that many pages.
-  uint64_t IfExistPages(bool will_write, uint64_t max_pages, paddr_t* paddrs) TA_REQ(lock());
+      TA_REQ(lock());
 
   // Checks the current slot for a page and returns it. This does not return zero pages and, due to
   // the lack of taking a page request, will not perform copy-on-write allocations or dirty
@@ -1689,268 +1638,79 @@ class VmCowPages::LookupCursor {
   // The internal cursor is always incremented regardless of the return value.
   vm_page_t* MaybePage(bool will_write) TA_REQ(lock());
 
-  // Has similar properties of |MaybePage|, except it returns how many times in a row |MaybePage|
-  // would have returned a nullptr. Regardless of the return value of this method, it is not
-  // guaranteed that the next call to |MaybePage| will not be a nullptr. The cursor is incremented
-  // by the number of pages returned.
-  uint64_t SkipMissingPages() TA_REQ(lock());
-
   // Provides a list of pages that can be used to service any allocations. This is useful if you
   // know you will be looking up multiple absent pages and want to avoid repeatedly hitting the pmm
   // for single pages.
   // If a list is provided then ClearAllocList must be called prior to the cursor being destroyed.
-  void GiveAllocList(VmPageDoublyLinkedList* alloc_list) {
-    DEBUG_ASSERT(alloc_list);
-    alloc_list_ = alloc_list;
-  }
+  void GiveAllocList(VmPageDoublyLinkedList* alloc_list);
 
   // Clears any remaining allocation list. This does not free any remaining pages, and it is the
   // callers responsibility to check the list and free any pages.
-  void ClearAllocList() {
-    DEBUG_ASSERT(alloc_list_);
-    alloc_list_ = nullptr;
-  }
+  void ClearAllocList();
 
   // Disables placing newly allocated zero pages in the zero fork list.
-  void DisableZeroFork() { zero_fork_ = false; }
+  void DisableZeroFork();
 
   // Indicates that any existing pages that are returned should not be considered accessed and have
   // their accessed times updated.
-  void DisableMarkAccessed() { mark_accessed_ = false; }
+  void DisableMarkAccessed();
 
   // Exposed for lock assertions.
-  Lock<CriticalMutex>* lock() const TA_RET_CAP(target_->lock_ref()) { return target_->lock(); }
-  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(target_->lock_ref()) {
-    return target_->lock_ref();
+  Lock<CriticalMutex>* lock() const TA_RET_CAP(target()->lock_ref()) { return target()->lock(); }
+  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(target()->lock_ref()) {
+    return target()->lock_ref();
   }
 
-  LookupCursor(LookupCursor& other) = delete;
-  LookupCursor(LookupCursor&& other) = default;
+  LookupCursor(const LookupCursor&) = delete;
+  LookupCursor(LookupCursor&&) = delete;
+  LookupCursor& operator=(const LookupCursor&) = delete;
+  LookupCursor& operator=(LookupCursor&&) = delete;
 
-  LookupCursor(VmCowPages* target, VmCowRange range)
-      : target_(target),
-        offset_(range.offset),
-        end_offset_(range.end()),
-        target_directly_backed_by_user_pager_(target->page_source_type() ==
-                                              PageSourceType::UserPager),
-        zero_fork_(!target_directly_backed_by_user_pager_ && target->can_decommit_zero_pages()) {}
+  // The lock of |target| must be held from construction until the cursor is destroyed.
+  LookupCursor(VmCowPages* target, VmCowRange range);
 
  private:
-  // Note: Some of these methods are marked __ALWAYS_INLINE as doing so has a dramatic performance
-  // improvement, and is worth the increase in code size. Due to gcc limitations to mark them
-  // __ALWAYS_INLINE they need to be declared here in the header.
-
-  // Increments the cursor to the next offset. Doing so may invalidate the cursor and requiring
-  // recalculating.
-  __ALWAYS_INLINE void IncrementCursor() TA_REQ(lock()) {
-    offset_ += kPageSize;
-    if (offset_ == owner_info_.visible_end) {
-      // Have reached either the end of the valid iteration range, or the end of the visible portion
-      // of the owner. In the latter case we invalidate the cursor as we need to walk up the
-      // hierarchy again to find the next owner that applies to this slot.
-      // In the case where we have reached the end of the range, i.e. offset_ is also equal to
-      // end_offset_, there is nothing we need to do, but to ensure that an error is generated if
-      // the user incorrectly attempts to get another page we also invalidate the owner.
-      InvalidateCursor();
-    } else {
-      // Increment the owner offset and step the page list cursor to the next slot.
-      owner_info_.owner_offset += kPageSize;
-      owner_info_.cursor.step();
-      owner_cursor_ = owner_info_.cursor.current_ref();
-
-      // When iterating, it's possible that we need to find a new owner even before we hit the
-      // visible_end. This happens since even if we have no content at our cursor, we might have a
-      // parent with content, and the visible_end is tracking the range visible in us from the
-      // target and does not imply we have all the content.
-      // Consider a simple hierarchy where the root has a page in slot 1, [.P.], then its child has
-      // a page in slot 0 [P...] and then its child, the target, has no pages [...] A cursor on this
-      // range will initially find the owner as this middle object, and a visible length of 3 pages.
-      // However, when we step the cursor we clearly need to then walk up to our parent to get the
-      // page. In this case we would ideally walk up to the parent, if there is one, and check for
-      // content, or if no parent keep returning empty slots. Unfortunately once the cursor returns
-      // a nullptr we cannot know where the next content might be. To make things simpler we just
-      // invalidate owner if we hit this case and re-walk from the bottom again.
-      // Whether or not a parent might have content is a combination of
-      //  1. There must be a parent and the offset within the parent limit
-      //  2. Either the slot is empty, meaning we see the parent, and the node does not use parent
-      //     content markers. Or there is a parent content marker.
-      auto can_see_parent = [&]() TA_REQ(lock()) -> bool {
-        if (!owner_info_.owner.locked_or(target_).parent_locked()) {
-          return false;
-        }
-        if (owner_info_.owner_offset >=
-            owner_info_.owner.locked_or(target_).parent_limit_locked()) {
-          return false;
-        }
-        if (owner_info_.owner.locked_or(target_).node_has_parent_content_markers()) {
-          return owner_cursor_->IsParentContent();
-        }
-        return owner_cursor_->IsEmpty();
-      };
-      if (!owner_cursor_ || can_see_parent()) {
-        InvalidateCursor();
-      }
-    }
-  }
-
-  // Increments the current offset by the given delta, but invalidates the cursor itself requiring
-  // it to be recalculated next time EstablishCursor is called.
-  void IncrementOffsetAndInvalidateCursor(uint64_t delta);
+  // The methods below are the subset of the cursor internals that VmCowPages (a friend) still uses
+  // from C++.
 
   // Returns whether the cursor is currently valid or needs to be re-calculated.
-  bool IsCursorValid() const { return is_valid_; }
+  bool IsCursorValid() const;
 
   // Calculates the current cursor, finding the correct owner, owner offset etc. There is always an
   // owner and this process can never fail.
   void EstablishCursor() TA_REQ(lock());
 
-  // Returns true if target_ is the owner.
-  bool TargetIsOwner() const { return !owner_info_.owner; }
-
-  // Invalidates the owner, so that the next page will have to perform the lookup again, walking up
-  // the hierarchy if needed.
-  void InvalidateCursor() {
-    // Mark the cursor as invalid, but do not drop the owner lock. This ensures that the up until
-    // the next page lookup is performed the lock for the owner of the page most recently returned
-    // remains held.
-    is_valid_ = false;
-  }
+  // Returns true if the target is the owner.
+  bool TargetIsOwner() const;
 
   // Helpers for querying the state of the cursor.
-  bool CursorIsPage() const { return owner_cursor_ && owner_cursor_->IsPage(); }
-  bool CursorIsMarker() const { return owner_cursor_ && owner_cursor_->IsMarker(); }
-  bool CursorIsEmpty() const { return !owner_cursor_ || owner_cursor_->IsEmpty(); }
-  bool CursorIsParentContent() const { return owner_cursor_ && owner_cursor_->IsParentContent(); }
-  bool CursorIsReference() const { return owner_cursor_ && owner_cursor_->IsReference(); }
-  // Checks if the cursor is exactly at a sentinel, and not generally inside an interval.
-  bool CursorIsIntervalZero() const { return owner_cursor_ && owner_cursor_->IsIntervalZero(); }
+  bool CursorIsPage() const;
+  bool CursorIsReference() const;
 
-  // Checks if the cursor, as determined by the current offset and not the literal
-  // owner_info_.cursor, is in a zero interval.
-  bool CursorIsInIntervalZero() const TA_REQ(lock()) {
-    return CursorIsIntervalZero() ||
-           owner_info_.owner.locked_or(target_).page_list_locked().IsOffsetInZeroInterval(
-               owner_info_.owner_offset);
-  }
-
-  // The cursor can be considered to have content of zero if either it points at a zero marker, or
-  // the cursor itself is empty and content is initially zero. Content is initially zero if either
-  // there isn't a page source, or the offset is in a zero interval.
-  // If a page source is not a user pager then we could consider it to be zero, except we
-  // would not necessarily be able to fork that zero page to create an owned/writable page. In
-  // practice this case only exists for contiguous VMOs, and the way they are used makes optimizing
-  // to return the zero page in the case of reads not beneficial.
-  bool CursorIsContentZero() const TA_REQ(lock());
-
-  // A usable page is either just any page, if not writing, or if writing, a page that is owned by
-  // the target and doesn't need any dirty transitions. i.e., a page that is ready to use right now.
-  bool CursorIsUsablePage(bool writing) {
-    return CursorIsPage() && (!writing || (TargetIsOwner() && !TargetDirtyTracked()));
-  }
-
-  // Determines whether the zero content at the current cursor should be supplied as dirty or not.
-  // This is only allowed to be called if CursorIsContentZero is true.
-  bool TargetZeroContentSupplyDirty(bool writing) const TA_REQ(lock());
-
-  // Returns whether the target is tracking the dirtying of content with dirty pages and dirty
-  // transitions.
-  bool TargetDirtyTracked() const { return target_directly_backed_by_user_pager_; }
-
-  // Turns the supplied page into a result. Does not increment the cursor. |in_target| specifies
-  // whether the page is known to be in target_ or in some parent object.
-  RequireResult PageAsResultNoIncrement(vm_page_t* page, bool in_target);
-
-  // Turns the current cursor, which must be a page, into a result and handles any access time
-  // updating. Increments the cursor.
-  __ALWAYS_INLINE RequireResult CursorAsResult() TA_REQ(lock()) {
-    if (mark_accessed_) {
-      Pmm::Node().GetPageQueues()->MarkAccessed(owner_cursor_->Page());
-    }
-    // Inform PageAsResult whether the owner is the target_, but otherwise let it calculate the
-    // actual writability of the page.
-    RequireResult result = PageAsResultNoIncrement(owner_cursor_->Page(), TargetIsOwner());
-    IncrementCursor();
-    return result;
-  }
-
-  // Allocates a new page for the target that is a copy of the provided |source| page. On success
-  // page is inserted into target at the current offset_ and the cursor is incremented.
-  zx::result<RequireResult> TargetAllocateCopyPageAsResult(vm_page_t* source,
-                                                           DirtyState dirty_state,
-                                                           VmCowPages::DeferredOps& deferred,
-                                                           AnonymousPageRequest* page_request)
-      TA_REQ(lock());
-
-  // Attempts to turn the current cursor, which must be a reference, into a page.
-  zx_status_t CursorReferenceToPage(AnonymousPageRequest* page_request) TA_REQ(lock());
-
-  // Helpers for generating read or dirty requests for the given maximal range.
-  zx_status_t ReadRequest(uint64_t max_request_pages, PageRequest* page_request) TA_REQ(lock());
-  zx_status_t DirtyRequest(uint64_t max_request_pages, LazyPageRequest* page_request)
-      TA_REQ(lock());
-
-  // Target always exists. This is provided in the constructor and will always be non-null.
-  VmCowPages* const target_;
-
-  // The current offset_ in target_. This will always be <= end_offset_ and is only allowed to
-  // increase. The validity of this range is checked prior to construction by GetLookupCursor
-  uint64_t offset_ = 0;
-
-  // The offset_ in target_ at which the cursor ceases being valid. The end_offset_ itself will
-  // never be used as a valid offset_. VMOs are designed such that the end of a VMO+1 will not
-  // overflow.
-  const uint64_t end_offset_;
-
-  // Captures information about the cursor owner. The different fields can be interpreted as
-  // follows.
+  // Narrow accessors for ZeroPagesNoDirectPageSourceLocked, which needs to act on the owner of the
+  // content the cursor found.
   //
-  // owner_info_.cursor:
-  // Cursor in the page list of the current owner_info_.owner or target_, depending on who owns the
-  // page. Is only valid if is_valid_ is true. This is used to efficiently pull contiguous pages in
-  // the owner and the current() value of it is cached in owner_cursor_.
-  //
-  // owner_info_.owner:
-  // Represents the current owner of owner_cursor_/owner_info_.cursor. Can be non-null while
-  // owner_info_.cursor is null to indicate a lack of content, although in this case the
-  // owner can also be assumed to be the root. If owner_info_.owner is null while is_valid_ is true,
-  // target_ is the owner of the cursor.
-  //
-  // owner_info_.owner_offset:
-  // The offset_ normalized to the current owner. This is equal to offset_ when TargetIsOwner().
-  //
-  // owner_info_.visible_end:
-  // Tracks the offset in target_ at which the current owner_info_.cursor becomes invalid. This
-  // range essentially means that no VMO between target_ and owner_info_.owner had any content, and
-  // so the cursor in owner is free to walk contiguous pages up to this point. This does not mean
-  // that there is no content in the parent_ of the owner, and so even if owner_info_.visible_end is
-  // not reached, if an empty slot is found the parent_ must then be checked. See IncrementCursor
-  // for more details.
-  PageLookup owner_info_;
+  // The owner that the cursor has locked, or null if the target is the owner. Only valid until the
+  // next operation on the cursor.
+  VmCowPages* owner() const;
+  // The slot in the owner's page list that the cursor is at, or null if there is none. Only valid
+  // until the next operation on the cursor or modification of the owner's page list.
+  const VmPageOrMarker* owner_cursor() const;
+  // The offset of the cursor normalized to the owner.
+  uint64_t owner_offset() const;
 
-  // This is a cache of owner_info_.cursor.current()
-  VmPageOrMarkerRef owner_cursor_;
-
-  // Value of target_->page_source_type() == PageSourceType::UserPager cached on
-  // creation as there is spare padding space to store it here, and needed to retrieve this value to
-  // initialize zero_fork_ anyway.
-  const bool target_directly_backed_by_user_pager_;
-
-  // Tracks whether zero forks should be tracked and placed in the corresponding page queue. This is
-  // initialized to true if it's legal to place pages in the zero fork queue, which requires that
-  // target_ not be pager backed.
-  bool zero_fork_ = false;
-
-  // Whether existing pages should be have their access time updated when they are returned.
-  bool mark_accessed_ = true;
-
-  // Whether the cursor is valid. The owner_info_ can only be used if is_valid_ is true, otherwise
-  // it needs to be computed with EstablishCursor().
-  bool is_valid_ = false;
-
-  // Optional allocation list that will be used for any page allocations.
-  VmPageDoublyLinkedList* alloc_list_ = nullptr;
+  // The target the cursor was constructed with.
+  VmCowPages* target() const;
 
   friend VmCowPages;
+
+  // Storage for the Rust LookupCursor, whose size depends on whether its LockedPtr carries lockdep
+  // state.
+#if defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 2
+  [[maybe_unused]] OpaqueStorage<160, 8> storage_;
+#else
+  [[maybe_unused]] OpaqueStorage<112, 8> storage_;
+#endif
 };
 
 class ScopedPageFreedList {
@@ -2129,6 +1889,20 @@ class PriorityChanger {
   ktl::optional<VmCowPages::DeferredOps> root_deferred_;
 };
 
+// What the Rust LookupCursor Require* methods return to the C++ LookupCursor: a
+// zx::result<RequireResult> flattened so that it is returned in two registers. |page| and
+// |writable| are only meaningful if |status| is ZX_OK.
+//
+// |page| is a uintptr_t and not a vm_page_t*: on x86-64 Clang lowers a {pointer, integer} struct to
+// `{ ptr, i64 }` and rustc lowers the Rust mirror to `{ i64, i64 }`, and the mismatch stops
+// cross-language inlining of the rust_vm_cow_pages_lookup_cursor_require_* trampolines.
+// TODO(https://fxbug.dev/537458631): Make this a vm_page_t* once cross-language inlining works.
+struct VmCowPagesLookupCursorRequireResult {
+  uintptr_t page;
+  zx_status_t status;
+  bool writable;
+};
+
 extern "C" {
 void rust_vm_cow_pages_state_init(void* storage, uint32_t pmm_alloc_flags, uint32_t options,
                                   uint64_t size, PageSource* page_source, uint64_t lock_order);
@@ -2204,9 +1978,6 @@ zx_status_t rust_vm_cow_pages_alloc_uninitialized_page(VmCowPages* cow, vm_page_
                                                        AnonymousPageRequest* page_request);
 zx_status_t rust_vm_cow_pages_alloc_page(VmCowPages* cow, vm_page_t** page,
                                          AnonymousPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_allocate_copy_page(VmCowPages* cow, paddr_t parent_paddr,
-                                                 VmPageDoublyLinkedList* alloc_list,
-                                                 AnonymousPageRequest* request, vm_page_t** clone);
 void rust_vm_cow_pages_initialize_vm_page(vm_page_t* page);
 zx_status_t rust_vm_cow_pages_make_page_from_reference(VmCowPages* cow,
                                                        VmPageOrMarkerRef page_or_mark,
@@ -2244,6 +2015,40 @@ void rust_vm_cow_pages_complete_add_page_locked(VmCowPages* cow, void* transacti
                                                 VmCowPages::DeferredOps* deferred,
                                                 VmPageOrMarker* out_old);
 void rust_vm_cow_pages_cancel_add_page_locked(VmCowPages* cow, void* transaction);
+// The range is passed as two scalars and not as a VmCowRange because Clang and rustc lower a
+// by-value VmCowRange to different LLVM types on x86-64, stopping cross-language inlining.
+// TODO(https://fxbug.dev/537458631): Pass a VmCowRange once cross-language inlining works.
+void rust_vm_cow_pages_lookup_cursor_init(VmCowPages::LookupCursor* cursor, VmCowPages* target,
+                                          uint64_t offset, uint64_t len);
+void rust_vm_cow_pages_lookup_cursor_destroy(VmCowPages::LookupCursor* cursor);
+__PURE VmCowPages* rust_vm_cow_pages_lookup_cursor_target(const VmCowPages::LookupCursor* cursor);
+VmCowPagesLookupCursorRequireResult rust_vm_cow_pages_lookup_cursor_require_owned_page(
+    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_request_pages,
+    VmCowPages::DeferredOps* deferred, MultiPageRequest* page_request);
+VmCowPagesLookupCursorRequireResult rust_vm_cow_pages_lookup_cursor_require_page(
+    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_request_pages,
+    VmCowPages::DeferredOps* deferred, MultiPageRequest* page_request);
+vm_page_t* rust_vm_cow_pages_lookup_cursor_maybe_page(VmCowPages::LookupCursor* cursor,
+                                                      bool will_write);
+void rust_vm_cow_pages_lookup_cursor_give_alloc_list(VmCowPages::LookupCursor* cursor,
+                                                     VmPageDoublyLinkedList* alloc_list);
+void rust_vm_cow_pages_lookup_cursor_clear_alloc_list(VmCowPages::LookupCursor* cursor);
+void rust_vm_cow_pages_lookup_cursor_disable_zero_fork(VmCowPages::LookupCursor* cursor);
+void rust_vm_cow_pages_lookup_cursor_disable_mark_accessed(VmCowPages::LookupCursor* cursor);
+void rust_vm_cow_pages_lookup_cursor_establish_cursor(VmCowPages::LookupCursor* cursor);
+__PURE uint8_t
+rust_vm_cow_pages_lookup_cursor_is_cursor_valid(const VmCowPages::LookupCursor* cursor);
+__PURE uint8_t
+rust_vm_cow_pages_lookup_cursor_target_is_owner(const VmCowPages::LookupCursor* cursor);
+__PURE uint8_t
+rust_vm_cow_pages_lookup_cursor_cursor_is_page(const VmCowPages::LookupCursor* cursor);
+__PURE uint8_t
+rust_vm_cow_pages_lookup_cursor_cursor_is_reference(const VmCowPages::LookupCursor* cursor);
+__PURE VmCowPages* rust_vm_cow_pages_lookup_cursor_owner(const VmCowPages::LookupCursor* cursor);
+__PURE const VmPageOrMarker* rust_vm_cow_pages_lookup_cursor_owner_cursor(
+    const VmCowPages::LookupCursor* cursor);
+__PURE uint64_t
+rust_vm_cow_pages_lookup_cursor_owner_offset(const VmCowPages::LookupCursor* cursor);
 zx_status_t rust_vm_cow_pages_add_new_page_locked(VmCowPages* cow, uint64_t offset, vm_page_t* page,
                                                   VmCowPages::CanOverwriteSlot overwrite,
                                                   VmPageOrMarker* released_page, bool zero,
@@ -2477,11 +2282,6 @@ inline zx_status_t VmCowPages::AllocUninitializedPage(vm_page_t** page,
 inline zx_status_t VmCowPages::AllocPage(vm_page_t** page, AnonymousPageRequest* page_request) {
   return rust_vm_cow_pages_alloc_page(this, page, page_request);
 }
-inline zx_status_t VmCowPages::AllocateCopyPage(paddr_t parent_paddr,
-                                                VmPageDoublyLinkedList* alloc_list,
-                                                AnonymousPageRequest* request, vm_page_t** clone) {
-  return rust_vm_cow_pages_allocate_copy_page(this, parent_paddr, alloc_list, request, clone);
-}
 inline zx_status_t VmCowPages::MakePageFromReference(VmPageOrMarkerRef page_or_mark,
                                                      AnonymousPageRequest* page_request) {
   return rust_vm_cow_pages_make_page_from_reference(this, page_or_mark, page_request);
@@ -2519,6 +2319,76 @@ inline VmCowPages::AddPageTransaction::AddPageTransaction(AddPageTransaction&& o
 }
 inline VmCowPages::AddPageTransaction::~AddPageTransaction() {
   rust_vm_cow_pages_add_page_transaction_destroy(this);
+}
+inline VmCowPages::LookupCursor::LookupCursor(VmCowPages* target, VmCowRange range) {
+  rust_vm_cow_pages_lookup_cursor_init(this, target, range.offset, range.len);
+}
+inline VmCowPages::LookupCursor::~LookupCursor() { rust_vm_cow_pages_lookup_cursor_destroy(this); }
+inline zx::result<VmCowPages::LookupCursor::RequireResult>
+VmCowPages::LookupCursor::RequireOwnedPage(bool will_write, uint64_t max_request_pages,
+                                           DeferredOps& deferred, MultiPageRequest* page_request) {
+  DEBUG_ASSERT(page_request);
+  const VmCowPagesLookupCursorRequireResult result =
+      rust_vm_cow_pages_lookup_cursor_require_owned_page(this, will_write, max_request_pages,
+                                                         &deferred, page_request);
+  if (result.status != ZX_OK) {
+    return zx::error(result.status);
+  }
+  return zx::ok(RequireResult{reinterpret_cast<vm_page_t*>(result.page), result.writable});
+}
+inline zx::result<VmCowPages::LookupCursor::RequireResult> VmCowPages::LookupCursor::RequirePage(
+    bool will_write, uint64_t max_request_pages, DeferredOps& deferred,
+    MultiPageRequest* page_request) {
+  DEBUG_ASSERT(page_request);
+  const VmCowPagesLookupCursorRequireResult result = rust_vm_cow_pages_lookup_cursor_require_page(
+      this, will_write, max_request_pages, &deferred, page_request);
+  if (result.status != ZX_OK) {
+    return zx::error(result.status);
+  }
+  return zx::ok(RequireResult{reinterpret_cast<vm_page_t*>(result.page), result.writable});
+}
+inline vm_page_t* VmCowPages::LookupCursor::MaybePage(bool will_write) {
+  return rust_vm_cow_pages_lookup_cursor_maybe_page(this, will_write);
+}
+inline void VmCowPages::LookupCursor::GiveAllocList(VmPageDoublyLinkedList* alloc_list) {
+  DEBUG_ASSERT(alloc_list);
+  rust_vm_cow_pages_lookup_cursor_give_alloc_list(this, alloc_list);
+}
+inline void VmCowPages::LookupCursor::ClearAllocList() {
+  rust_vm_cow_pages_lookup_cursor_clear_alloc_list(this);
+}
+inline void VmCowPages::LookupCursor::DisableZeroFork() {
+  rust_vm_cow_pages_lookup_cursor_disable_zero_fork(this);
+}
+inline void VmCowPages::LookupCursor::DisableMarkAccessed() {
+  rust_vm_cow_pages_lookup_cursor_disable_mark_accessed(this);
+}
+inline bool VmCowPages::LookupCursor::IsCursorValid() const {
+  return rust_vm_cow_pages_lookup_cursor_is_cursor_valid(this) != 0;
+}
+inline void VmCowPages::LookupCursor::EstablishCursor() {
+  rust_vm_cow_pages_lookup_cursor_establish_cursor(this);
+}
+inline bool VmCowPages::LookupCursor::TargetIsOwner() const {
+  return rust_vm_cow_pages_lookup_cursor_target_is_owner(this) != 0;
+}
+inline bool VmCowPages::LookupCursor::CursorIsPage() const {
+  return rust_vm_cow_pages_lookup_cursor_cursor_is_page(this) != 0;
+}
+inline bool VmCowPages::LookupCursor::CursorIsReference() const {
+  return rust_vm_cow_pages_lookup_cursor_cursor_is_reference(this) != 0;
+}
+inline VmCowPages* VmCowPages::LookupCursor::owner() const {
+  return rust_vm_cow_pages_lookup_cursor_owner(this);
+}
+inline const VmPageOrMarker* VmCowPages::LookupCursor::owner_cursor() const {
+  return rust_vm_cow_pages_lookup_cursor_owner_cursor(this);
+}
+inline uint64_t VmCowPages::LookupCursor::owner_offset() const {
+  return rust_vm_cow_pages_lookup_cursor_owner_offset(this);
+}
+inline VmCowPages* VmCowPages::LookupCursor::target() const {
+  return rust_vm_cow_pages_lookup_cursor_target(this);
 }
 inline zx::result<VmCowPages::AddPageTransaction> VmCowPages::BeginAddPageWithSlotLocked(
     uint64_t offset, VmPageOrMarkerRef slot, CanOverwriteSlot overwrite) {

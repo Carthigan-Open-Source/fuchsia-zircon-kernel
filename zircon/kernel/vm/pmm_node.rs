@@ -2747,17 +2747,6 @@ unsafe extern "C" fn rust_pmm_node_index_to_page(
     unsafe { node.index_to_page(index) }.as_ffi()
 }
 
-/// FFI wrapper for [`PmmNode::index_to_paddr`]; see `PmmNode::IndexToPaddr()`.
-///
-/// # Safety
-///
-/// `index` must be a non-zero value previously returned by [`rust_pmm_node_page_to_index`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_index_to_paddr(node: &PmmNode, index: u32) -> zx_paddr_t {
-    // SAFETY: The caller guarantees `index` is a non-zero value returned by `page_to_index`.
-    unsafe { node.index_to_paddr(index) }.0
-}
-
 /// FFI wrapper for [`PmmNode::page_queues`]; see `PmmNode::GetPageQueues()`.
 #[unsafe(no_mangle)]
 extern "C" fn rust_pmm_node_get_page_queues(node: &PmmNode) -> *mut PageQueues {

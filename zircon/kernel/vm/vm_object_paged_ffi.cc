@@ -8,10 +8,7 @@
 
 #include <zircon/types.h>
 
-#include <new>
-
 #include <kernel/ffi.h>
-#include <ktl/memory.h>
 
 #include "vm/vm_object_paged.h"
 
@@ -126,17 +123,15 @@ FFI_ALWAYS_INLINE bool cpp_vm_object_paged_user_stream_size_locked(
   return false;
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_get_lookup_cursor_locked(
-    ffi::Uninitialized<VmCowPagesLookupCursorResult>* out, VmObjectPaged* vmo, uint64_t offset,
-    uint64_t max_len) TA_NO_THREAD_SAFETY_ANALYSIS {
-  // Not out->Initialize(), which would move the result from a temporary on the stack.
-  auto* cursor = new (out->GetAddressUnchecked())
-      VmCowPagesLookupCursorResult{vmo->GetLookupCursorLocked(offset, max_len)};
-  zx_status_t status = cursor->result.status_value();
-  if (unlikely(status != ZX_OK)) {
-    ktl::destroy_at(cursor);
+FFI_ALWAYS_INLINE bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
+                                                         uint64_t len,
+                                                         ffi::Uninitialized<VmCowRange>* out) {
+  auto cow_range = vmo->GetCowRange(offset, len);
+  if (cow_range.has_value()) {
+    out->Initialize(cow_range.value());
+    return true;
   }
-  return status;
+  return false;
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_range_change_update_locked(

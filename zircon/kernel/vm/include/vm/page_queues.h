@@ -18,7 +18,6 @@ class PageQueues;
 
 extern "C" {
 void rust_page_queues_move_to_reclaim_dont_need(PageQueues* queues, vm_page_t* page);
-void rust_page_queues_move_anonymous_to_anonymous_zero_fork(PageQueues* queues, vm_page_t* page);
 
 void rust_page_queues_compress_failed(PageQueues* queues, vm_page_t* page);
 
@@ -63,14 +62,6 @@ class PageQueues {
   // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
   FFI_ALWAYS_INLINE void MoveToReclaimDontNeed(vm_page_t* page) {
     rust_page_queues_move_to_reclaim_dont_need(this, page);
-  }
-
-  // If a page is presently in the anonymous (or reclaim queue, depending if anonymous pages are
-  // reclaimable) moves it to the appropriate anonymous zero fork queue (exact queue depends on
-  // whether zero forks are reclaimable or not). If the page is not in the anonymous queue then it
-  // is not modified.
-  FFI_ALWAYS_INLINE void MoveAnonymousToAnonymousZeroFork(vm_page_t* page) {
-    rust_page_queues_move_anonymous_to_anonymous_zero_fork(this, page);
   }
 
   // Indicates that page has failed a compression attempted, and moves it to a separate queue to

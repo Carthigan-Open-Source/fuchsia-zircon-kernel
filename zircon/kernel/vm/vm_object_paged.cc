@@ -1935,7 +1935,8 @@ zx_status_t VmObjectPaged::GetPage(uint64_t offset, uint pf_flags, MultiPageRequ
   __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_pages_.get());
   Guard<CriticalMutex> guard{lock()};
   const bool write = pf_flags & VMM_PF_FLAG_WRITE;
-  zx::result<VmCowPages::LookupCursor> cursor = GetLookupCursorLocked(offset, kPageSize);
+  __UNINITIALIZED zx::result<VmCowPages::LookupCursor> cursor =
+      GetLookupCursorLocked(offset, kPageSize);
   if (cursor.is_error()) {
     return cursor.error_value();
   }

@@ -958,7 +958,7 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_create_from_wired_pages",
     "cpp_vm_object_paged_debug_get_cow_pages",
     "cpp_vm_object_paged_debug_get_page",
-    "cpp_vm_object_paged_get_lookup_cursor_locked",
+    "cpp_vm_object_paged_get_cow_range",
     "cpp_vm_object_paged_reset_pager_vmo_stats",
   ]
   type_allowlist = [
@@ -1151,15 +1151,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
     "cpp_vm_cow_pages_range_change_update_cow_children",
-    "cpp_vm_cow_pages_lookup_cursor_destroy",
-    "cpp_vm_cow_pages_lookup_cursor_result_value",
-    "cpp_vm_cow_pages_lookup_cursor_lock_is_held",
-    "cpp_vm_cow_pages_lookup_cursor_disable_mark_accessed",
-    "cpp_vm_cow_pages_lookup_cursor_require_owned_page",
-    "cpp_vm_cow_pages_lookup_cursor_require_page",
-    "cpp_vm_cow_pages_lookup_cursor_maybe_page",
-    "cpp_vm_cow_pages_lookup_cursor_skip_missing_pages",
-    "cpp_vm_cow_pages_lookup_cursor_if_exist_pages",
+    "cpp_vm_cow_pages_replace_page_locked",
     "cpp_vm_cow_pages_zero_pages_locked",
     "cpp_vm_cow_pages_supply_pages_locked",
     "cpp_vm_cow_pages_upgrade_from_raw",
@@ -1184,7 +1176,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_DeferredOps",
     "VmCowPages_LifeCycle",
     "VmCowPages_LookupCursor",
-    "VmCowPagesLookupCursorResult",
+    "VmCowPagesLookupCursorRequireResult",
     "VmCowPagesOptions",
     "VmCowRange",
     "VmCowReclaimFailure",
@@ -1228,7 +1220,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_AddPageTransaction",
     "VmCowPages_DeferredOps",
     "VmCowPages_LookupCursor",
-    "VmCowPagesLookupCursorResult",
   ]
   rustified_enum = [
     "PageSourceType",

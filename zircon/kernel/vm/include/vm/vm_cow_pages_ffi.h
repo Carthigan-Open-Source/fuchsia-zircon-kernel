@@ -27,13 +27,6 @@ static_assert(alignof(VmCowRange) == 8);
 static_assert(offsetof(VmCowRange, offset) == 0);
 static_assert(offsetof(VmCowRange, len) == 8);
 
-// Holds the result of VmObjectPaged::GetLookupCursorLocked, so that Rust can keep it and use the
-// cursor in it in place, as C++ callers do, instead of moving the cursor out of it. A struct and
-// not an alias, so that bindgen gives the Rust type the size and alignment of the result.
-struct VmCowPagesLookupCursorResult {
-  zx::result<VmCowPages::LookupCursor> result;
-};
-
 zx_status_t cpp_vm_cow_pages_replace_page_with_loaned(VmCowPages* cow, vm_page_t* before_page,
                                                       uint64_t offset);
 zx_status_t cpp_vm_cow_pages_replace_page(VmCowPages* cow, vm_page_t* before_page, uint64_t offset,
@@ -57,26 +50,11 @@ zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t 
                                                  uint64_t range_len, bool range_is_zero);
 void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                        uint64_t len, VmObject::RangeChangeOp op);
-void cpp_vm_cow_pages_lookup_cursor_destroy(VmCowPagesLookupCursorResult* cursor);
-VmCowPages::LookupCursor* cpp_vm_cow_pages_lookup_cursor_result_value(
-    VmCowPagesLookupCursorResult* cursor);
-bool cpp_vm_cow_pages_lookup_cursor_lock_is_held(const VmCowPagesLookupCursorResult* cursor);
-void cpp_vm_cow_pages_lookup_cursor_disable_mark_accessed(VmCowPages::LookupCursor* cursor);
-zx_status_t cpp_vm_cow_pages_lookup_cursor_require_owned_page(
-    VmCowPages::LookupCursor* cursor, bool will_write, uint64_t max_request_pages,
-    VmCowPages::DeferredOps* deferred, MultiPageRequest* page_request, vm_page_t** out_page,
-    bool* out_writable);
-zx_status_t cpp_vm_cow_pages_lookup_cursor_require_page(VmCowPages::LookupCursor* cursor,
-                                                        bool will_write, uint64_t max_request_pages,
-                                                        VmCowPages::DeferredOps* deferred,
-                                                        MultiPageRequest* page_request,
-                                                        vm_page_t** out_page, bool* out_writable);
-vm_page_t* cpp_vm_cow_pages_lookup_cursor_maybe_page(VmCowPages::LookupCursor* cursor,
-                                                     bool will_write);
-uint64_t cpp_vm_cow_pages_lookup_cursor_skip_missing_pages(VmCowPages::LookupCursor* cursor);
-uint64_t cpp_vm_cow_pages_lookup_cursor_if_exist_pages(VmCowPages::LookupCursor* cursor,
-                                                       bool will_write, uint64_t max_pages,
-                                                       paddr_t* paddrs);
+// |deferred| is a VmCowPages::DeferredOps* (see the declaration in vm_cow_pages.h).
+zx_status_t cpp_vm_cow_pages_replace_page_locked(VmCowPages* cow, vm_page_t* before_page,
+                                                 uint64_t offset, bool with_loaned,
+                                                 vm_page_t** after_page, void* deferred,
+                                                 AnonymousPageRequest* page_request);
 zx_status_t cpp_vm_cow_pages_zero_pages_locked(VmCowPages* cow, VmCowRange range, bool dirty_track,
                                                VmCowPages::DeferredOps* deferred,
                                                MultiPageRequest* page_request,

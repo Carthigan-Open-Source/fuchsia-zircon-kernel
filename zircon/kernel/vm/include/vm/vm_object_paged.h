@@ -21,6 +21,7 @@
 #include <fbl/macros.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
+#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <kernel/range_check.h>
 #include <vm/page_source.h>
@@ -33,6 +34,9 @@
 
 class VmObjectPaged;
 extern "C" const VmCowPages* cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
+extern "C" bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
+                                                  uint64_t len,
+                                                  ffi::Uninitialized<VmCowRange>* out);
 
 // the main VM object type, based on a copy-on-write set of pages.
 class VmObjectPaged final : public VmObject, public VmDeferredDeleter<VmObjectPaged> {
@@ -427,6 +431,9 @@ class VmObjectPaged final : public VmObject, public VmDeferredDeleter<VmObjectPa
   ~VmObjectPaged() override;
   friend fbl::RefPtr<VmObjectPaged>;
   friend const VmCowPages* ::cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
+  friend bool ::cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
+                                                  uint64_t len,
+                                                  ffi::Uninitialized<VmCowRange>* out);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
 

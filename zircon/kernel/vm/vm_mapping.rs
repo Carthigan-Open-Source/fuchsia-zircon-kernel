@@ -3090,7 +3090,10 @@ impl VmMapping {
 
                     let writing = (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0;
                     // SAFETY: `object_token` is for the lock of `paged`. `vmo_offset` and `len`
-                    // are page-aligned, and `len` is non-zero.
+                    // are page-aligned, and `len` is non-zero. Not established here: that the cow
+                    // pages of `paged` are alive and not hidden, and the conditions for the cursor
+                    // to acquire the locks of their ancestors.
+                    // `VmCowPages::get_lookup_cursor_locked` only `debug_assert!`s the first.
                     let cursor = unsafe {
                         paged.get_lookup_cursor_locked(object_token, vmo_offset, len as u64)
                     };
@@ -3129,8 +3132,8 @@ impl VmMapping {
                         } else {
                             // Not committing so get a page if one exists. This increments the
                             // cursor, returning `None` if no page.
-                            // SAFETY: The range of `cursor` has a page left.
-                            let page = unsafe { cursor.as_mut().maybe_page(writing) };
+                            // The range of `cursor` has a page left.
+                            let page = cursor.as_mut().maybe_page(writing);
                             // This page was not present and if we are in a run of absent pages we
                             // would like to efficiently skip them, instead of querying each virtual
                             // address individually. Due to the assumptions of the cursor, we cannot
@@ -3140,8 +3143,8 @@ impl VmMapping {
                                 // Increment `off` for the any pages we skip and let the original
                                 // page from `maybe_page` get incremented on the way around the loop
                                 // before the range gets checked.
-                                // SAFETY: The range of `cursor` has a page left.
-                                off += unsafe { cursor.as_mut().skip_missing_pages() } as usize
+                                // The range of `cursor` has a page left.
+                                off += cursor.as_mut().skip_missing_pages() as usize
                                     * kernel_page::SIZE;
                             }
                             page
@@ -3619,7 +3622,10 @@ impl VmMapping {
                 // fault in or grab existing pages.
                 let cursor_size = (num_fault_pages * kernel_page::SIZE) as u64;
                 // SAFETY: `token` is for the lock of `paged`. `vmo_offset` and `cursor_size` are
-                // page-aligned, and `cursor_size` is non-zero.
+                // page-aligned, and `cursor_size` is non-zero. Not established here: that the cow
+                // pages of `paged` are alive and not hidden, and the conditions for the cursor to
+                // acquire the locks of their ancestors. `VmCowPages::get_lookup_cursor_locked`
+                // only `debug_assert!`s the first.
                 let cursor =
                     unsafe { paged.get_lookup_cursor_locked(token, vmo_offset, cursor_size) };
                 stack_try_pin_init!(let cursor = cursor);
@@ -3710,10 +3716,9 @@ impl VmMapping {
                         let slots = coalescer.next_page_slots();
                         // SAFETY: `extra_pages` is at most the length of `slots`.
                         let slots = unsafe { slots.get_unchecked_mut(..extra_pages) };
-                        // SAFETY: `slots` is non-empty, and its length is at most the number of
-                        // pages left in the range of `cursor`.
-                        let num_extra_pages =
-                            unsafe { cursor.as_mut().if_exist_pages(writable, slots) }.len();
+                        // `slots` is non-empty, and its length is at most the number of pages left
+                        // in the range of `cursor`.
+                        let num_extra_pages = cursor.as_mut().if_exist_pages(writable, slots).len();
                         // SAFETY: `num_extra_pages` is at most the number of slots after the
                         // current count, and those slots are initialized with physical addresses
                         // that are valid to map at the virtual addresses that follow the current

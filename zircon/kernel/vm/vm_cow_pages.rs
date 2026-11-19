@@ -5,18 +5,19 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
+use super::arch_vm_aspace::ARCH_MMU_FLAG_CACHED;
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_queues::PageQueues;
 use super::page_source::{
-    LazyPageRequest, MultiPageRequest, PageSource, PagedVmoMutexClass, VmoDebugInfo,
+    LazyPageRequest, MultiPageRequest, PageRequest, PageSource, PagedVmoMutexClass, VmoDebugInfo,
 };
 use super::page_state::VmPageState;
 use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_ptr};
 use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
-use super::vm::vm_get_zero_page_paddr;
+use super::vm::{vm_get_zero_page, vm_get_zero_page_paddr};
 pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
@@ -1049,11 +1050,15 @@ impl OwnedHierarchyWalk for ConstEntry {
 /// `find_initial_page_content_locked`, which acquire the owner's lock.
 #[pin_data]
 struct PageLookup<'a> {
-    // Safety invariant: `cursor` may point into the page list of the node whose lock `owner`
-    // holds, or, when `owner` is empty, of the node the lookup was started from, whose lock the
-    // caller holds for `'a`. It is only valid while that lock is held, so `cursor` must not be
-    // used after `owner` has released its lock or moved on to another node, and must not be moved
-    // out of the `PageLookup` to outlive `owner`.
+    // Safety invariant: `cursor` may point into the page list of the node whose lock `owner` holds,
+    // or, when `owner` is empty, of the node the lookup was started from, whose lock the caller
+    // holds for `'a`. It is only valid while that lock is held, so `cursor` must not be used after
+    // `owner` has released its lock or moved on to another node, and must not be moved out of the
+    // `PageLookup` to outlive `owner`. For as long as `cursor`, or a pointer returned by its
+    // `current_ptr()`, is used, the conditions of `VmPageListCursor::new` must hold for that page
+    // list: no node may be inserted into or removed from it, and nothing may write to a node while
+    // `current()`, `for_every_contiguous()`, or `VmPageList::for_every_page_in_cursor_range()`
+    // holds a reference into it.
     cursor: VmPageListCursor<'a>,
     #[pin]
     owner: LockedPtr<'a>,
@@ -1277,18 +1282,109 @@ impl PinnedDrop for DeferredOps<'_> {
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct LookupCursor<'a> {
+    /// Target always exists. This is provided in the constructor and will always be non-null.
+    target: &'a VmCowPages,
+
+    /// The current offset in `target`. This will always be <= `end_offset` and is only allowed to
+    /// increase. The validity of this range is checked prior to construction by
+    /// `get_lookup_cursor_locked`.
+    offset: u64,
+
+    /// The offset in `target` at which the cursor ceases being valid. The `end_offset` itself will
+    /// never be used as a valid offset. VMOs are designed such that the end of a VMO+1 will not
+    /// overflow.
+    end_offset: u64,
+
+    /// Captures information about the cursor owner. The different fields can be interpreted as
+    /// follows.
+    ///
+    /// `owner_info.cursor`:
+    /// Cursor in the page list of the current `owner_info.owner` or `target`, depending on who
+    /// owns the page. Is only valid if `is_valid` is true. This is used to efficiently pull
+    /// contiguous pages in the owner and the `current_ptr()` value of it is cached in
+    /// `owner_cursor`.
+    ///
+    /// `owner_info.owner`:
+    /// Represents the current owner of `owner_cursor`/`owner_info.cursor`. Can hold a lock while
+    /// `owner_info.cursor` is invalid to indicate a lack of content, although in this case the
+    /// owner can also be assumed to be the root. If `owner_info.owner` is empty while `is_valid`
+    /// is true, `target` is the owner of the cursor.
+    ///
+    /// `owner_info.owner_offset`:
+    /// The `offset` normalized to the current owner. This is equal to `offset` when
+    /// `target_is_owner()`.
+    ///
+    /// `owner_info.visible_end`:
+    /// Tracks the offset in `target` at which the current `owner_info.cursor` becomes invalid.
+    /// This range essentially means that no VMO between `target` and `owner_info.owner` had any
+    /// content, and so the cursor in owner is free to walk contiguous pages up to this point. This
+    /// does not mean that there is no content in the parent of the owner, and so even if
+    /// `owner_info.visible_end` is not reached, if an empty slot is found the parent must then be
+    /// checked. See `increment_cursor` for more details.
     #[pin]
-    opaque: Opaque<bindings::VmCowPagesLookupCursorResult>,
+    owner_info: PageLookup<'a>,
+
+    /// This is a cache of `owner_info.cursor.current_ptr()`.
+    // Safety invariant: `owner_cursor` is `Some` only while `is_valid` is true, and then points to
+    // the slot at `owner_info.owner_offset` in the page list of the owner (`owner_info.owner`, or
+    // `target` if that is empty), which stays live and is only modified through this cursor until
+    // the cursor is invalidated: the owner's lock is held (by `owner_info.owner`, or for `target`
+    // as proven by `token`), and nothing else modifies the page lists of `target` or of the owner
+    // while the cursor is in use. The exception is a cursor that, per the contract of `new`, may
+    // only be dropped because something else has modified them: its pointer may dangle, and is
+    // never dereferenced. The pointer is derived from the slot's node without creating a reference
+    // to the node, and no reference into the slot outlives the method that creates it.
+    owner_cursor: Option<NonNull<VmPageOrMarker>>,
+
+    /// Value of `target.page_source_type() == PageSourceType::UserPager` cached on creation as
+    /// there is spare padding space to store it here, and needed to retrieve this value to
+    /// initialize `zero_fork` anyway.
+    target_directly_backed_by_user_pager: bool,
+
+    /// Tracks whether zero forks should be tracked and placed in the corresponding page queue.
+    /// This is initialized to true if it's legal to place pages in the zero fork queue, which
+    /// requires that `target` not be pager backed.
+    zero_fork: bool,
+
+    /// Whether existing pages should be have their access time updated when they are returned.
+    mark_accessed: bool,
+
+    /// Whether the cursor is valid. The `owner_info` can only be used if `is_valid` is true,
+    /// otherwise it needs to be computed with `establish_cursor()`.
+    is_valid: bool,
+
+    /// Optional allocation list that will be used for any page allocations.
+    // Safety invariant: when `Some`, points to a live list that only this cursor accesses, that is
+    // never moved again until it is dropped, and whose pages are `ALLOC`-state pages owned by
+    // whoever gave the list (the contract of `give_alloc_list`).
+    alloc_list: Option<NonNull<VmPageDoublyLinkedList>>,
+
+    /// Proof that the lock of `target` is held, which it is for `'a`: the token the cursor was
+    /// created with is exclusively borrowed for `'a`.
     token: LockToken<'a, VmCowPagesLockClass>,
-    phantom: PhantomData<(&'a VmCowPages, &'a mut LockToken<'a, VmCowPagesLockClass>)>,
+    phantom: PhantomData<&'a mut LockToken<'a, VmCowPagesLockClass>>,
 }
 
-zr::static_assert!(core::mem::offset_of!(LookupCursor<'static>, opaque) == 0);
+::zr::static_assert!(
+    core::mem::size_of::<LookupCursor<'_>>()
+        == core::mem::size_of::<bindings::VmCowPages_LookupCursor>()
+);
+::zr::static_assert!(
+    core::mem::align_of::<LookupCursor<'_>>()
+        == core::mem::align_of::<bindings::VmCowPages_LookupCursor>()
+);
 
-// SAFETY: `LookupCursor` is `#[repr(C)]` with `opaque` at offset 0, and `opaque` is initialized
-// whenever a `LookupCursor` exists, so passing its address to
-// `cpp_vm_cow_pages_lookup_cursor_destroy` destroys the cursor in place.
-unsafe_pinned_drop_ffi!(LookupCursor<'_>, bindings::cpp_vm_cow_pages_lookup_cursor_destroy);
+#[pin_init::pinned_drop]
+impl PinnedDrop for LookupCursor<'_> {
+    #[inline]
+    fn drop(self: Pin<&mut Self>) {
+        // This impl exists only for the debug assertion below: any list given to `give_alloc_list`
+        // must have been cleared with `clear_alloc_list` before the cursor is dropped. Dropping
+        // the fields releases any owner lock held by `owner_info`; dropping a cursor never
+        // dereferences `owner_cursor`.
+        debug_assert!(self.alloc_list.is_none());
+    }
+}
 
 /// Convenience struct holding the return result of the `require_*` methods.
 #[derive(Debug, Copy, Clone)]
@@ -1298,39 +1394,46 @@ pub struct RequireResult {
 }
 
 impl<'a> LookupCursor<'a> {
+    /// Creates a cursor over `range` of `target`. `range` must be page aligned, must not be empty
+    /// and must be within `target`. Before it constructs a cursor,
+    /// `VmCowPages::get_lookup_cursor_locked` checks that `range` is within `target`, and
+    /// `debug_assert!`s that it is page aligned and not empty.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure `init` initializes the `VmCowPagesLookupCursorResult` it is passed
-    /// with a cursor when it returns `Ok`, and leaves it uninitialized when it returns `Err`. The
-    /// caller must also ensure `_token` is for the lock of the `VmCowPages` that the cursor
-    /// targets, and that `VmCowPages` outlives `'a`.
+    /// * The lock of `target` must be held for `'a`.
+    /// * While the cursor is used, that is from its first use until its last use other than being
+    ///   dropped, nothing other than the cursor may change the page lists, parent links, parent
+    ///   limits or sizes of `target` or of the owner the cursor has locked. Once something else has
+    ///   changed one of them, the cursor may only be dropped.
+    /// * `target` must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * A method of the cursor may acquire the lock of each ancestor of `target` in turn (see
+    ///   `establish_cursor_slow`), so whenever one is called the conditions of
+    ///   [`LockedPtr::acquire_raw`] must hold for those acquisitions: the thread is in a blockable
+    ///   context with no spinlocks held and no active `ChainLockTransaction`, the caller holds the
+    ///   lock of none of those ancestors, and (under lockdep) every `VmCowPages` lock the caller
+    ///   holds has a lock order below that of each of them.
     #[inline]
-    pub(super) unsafe fn new(
-        _token: &'a mut LockToken<'_, VmCowPagesLockClass>,
-        init: impl FnOnce(*mut bindings::VmCowPagesLookupCursorResult) -> Result<(), Status>,
-    ) -> impl PinInit<Self, Status> {
-        let init = move |slot: *mut Self| {
-            // SAFETY: `slot` is non-null, aligned, and points to an allocation for `Self`.
-            let opaque = unsafe { (&raw mut (*slot).opaque).cast() };
-            if let Err(err) = init(opaque) {
-                core::hint::cold_path();
-                return Err(err);
-            }
-            // SAFETY: `slot` is valid for writes. The lock is held for `'a`, because `_token`, the
-            // caller's token for it, is borrowed exclusively for `'a`.
-            unsafe { (&raw mut (*slot).token).write(LockToken::new()) };
-            Ok(())
-        };
-        // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
-        // it returns `Err`.
-        unsafe { pin_init_from_closure(init) }
-    }
-
-    #[inline]
-    fn as_raw(self: Pin<&mut Self>) -> *mut bindings::VmCowPages_LookupCursor {
-        let result = self.project().opaque.get();
-        // SAFETY: `result` is a live `zx::result` that holds a cursor.
-        unsafe { bindings::cpp_vm_cow_pages_lookup_cursor_result_value(result) }
+    unsafe fn new(target: &'a VmCowPages, range: VmCowRange) -> impl PinInit<Self> {
+        debug_assert!(target.lock_is_held());
+        let target_directly_backed_by_user_pager =
+            target.page_source_type() == PageSourceType::UserPager;
+        let zero_fork = !target_directly_backed_by_user_pager && target.can_decommit_zero_pages();
+        pin_init!(Self {
+            target,
+            offset: range.offset,
+            end_offset: range.end(),
+            owner_info <- PageLookup::empty(0, 0),
+            owner_cursor: None,
+            target_directly_backed_by_user_pager,
+            zero_fork,
+            mark_accessed: true,
+            is_valid: false,
+            alloc_list: None,
+            // SAFETY: Per `# Safety` the lock of `target` is held for `'a`.
+            token: unsafe { LockToken::new() },
+            phantom: PhantomData,
+        })
     }
 
     /// Attempts to lookup the next offset in the VMO and return an allocated and owned page in
@@ -1349,43 +1452,317 @@ impl<'a> LookupCursor<'a> {
     /// Unless newly allocated, the returned page has its access time updated unless disabled via
     /// [`disable_mark_accessed`](Self::disable_mark_accessed).
     ///
+    /// `max_request_pages` must be non-zero and at most the number of pages left in the range of
+    /// the cursor, and `page_request` must not hold an active request.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure `deferred` was made for the VMO this cursor was made for,
-    /// `max_request_pages` is non-zero and at most the number of pages left in the range of the
-    /// cursor, and `page_request` does not hold an active request.
-    #[inline]
+    /// The caller must ensure `deferred` was made for the VMO this cursor was made for.
     pub unsafe fn require_owned_page(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         will_write: bool,
         max_request_pages: u64,
-        deferred: Pin<&mut DeferredOps<'_>>,
+        mut deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Pin<&MultiPageRequest>,
     ) -> Result<RequireResult, Status> {
-        let mut page = ptr::null_mut();
-        let mut writable = false;
-        // SAFETY: `self.as_raw()`, `deferred`, and `page_request` point to live pinned objects,
-        // `deferred` was made for the VMO of the cursor, `max_request_pages` is non-zero and at
-        // most the number of pages left in the range of the cursor, `page_request` does not hold
-        // an active request, `page` and `writable` are valid for writes, and the VMO lock is held.
-        let status = unsafe {
-            bindings::cpp_vm_cow_pages_lookup_cursor_require_owned_page(
-                self.as_raw(),
-                will_write,
-                max_request_pages,
-                deferred.as_raw(),
-                page_request.as_raw(),
-                &mut page,
-                &mut writable,
-            )
-        };
-        if let Err(err) = Status::ok(status) {
-            core::hint::cold_path();
-            return Err(err);
+        // Make sure the cursor is valid.
+        self.as_mut().establish_cursor();
+
+        // Convert any references to pages.
+        if self.cursor_is_reference() {
+            // Decompress in place.
+            // SAFETY: The reference is only used by the call below, which does not otherwise
+            // access `page_request`.
+            let anonymous = unsafe { page_request.get_anonymous() };
+            // SAFETY: `cursor_is_reference` returned true.
+            unsafe { self.as_mut().cursor_reference_to_page(anonymous) }?;
         }
-        // SAFETY: `page` is non-null and points to a valid `vm_page_t`.
-        let page = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-        Ok(RequireResult { page, writable })
+
+        // If page exists in the target, i.e. the owner is the target, then we handle this case
+        // separately as it's the only scenario where we might be dirtying an existing committed
+        // page.
+        if self.target_is_owner() && self.cursor_is_page() {
+            // If we're writing to a root VMO backed by a user pager, we might need to mark pages
+            // Dirty so that they can be written back later. This is the only path that can result
+            // in a write to such a page; if the page was not present, we would have already blocked
+            // on a read request the first time, and ended up here when unblocked, at which point
+            // the page would be present.
+            if will_write && self.target_directly_backed_by_user_pager {
+                // SAFETY: `cursor_is_page` returned true.
+                let mut page = unsafe { self.cursor_page() };
+                // If this page was loaned, it should be replaced with a non-loaned page, so that we
+                // can make progress with marking pages dirty. `prepare_for_write_locked` terminates
+                // its page walk when it encounters a loaned page; loaned pages are reclaimed by
+                // evicting them and we cannot evict dirty pages.
+                // SAFETY: `page` is in the page list of `target`, whose lock is held.
+                if unsafe { page.is_loaned() } {
+                    debug_assert!({
+                        // SAFETY: `page` is in the page list of `target`, whose lock is held.
+                        unsafe { VmCowPages::is_page_clean(page) }
+                    });
+                    let this = self.as_mut().project();
+                    let target: &VmCowPages = this.target;
+                    // SAFETY: The reference is only used by the call below, which does not
+                    // otherwise access `page_request`.
+                    let anonymous = unsafe { page_request.get_anonymous() };
+                    // SAFETY: `page` is the page at `offset` in `target`, whose lock `this.token`
+                    // proves is held, no reference into `target`'s page list is live
+                    // (`owner_cursor` is a raw pointer and `replace_page_locked` updates the slot
+                    // at `offset` in place without otherwise modifying the page list), and per
+                    // `# Safety` `deferred` was made for `target`.
+                    let res_page = unsafe {
+                        target.replace_page_locked(
+                            this.token,
+                            page,
+                            *this.offset,
+                            /*with_loaned=*/ false,
+                            deferred.as_mut(),
+                            Some(anonymous),
+                        )
+                    }?;
+                    // Cursor should remain valid and have been replaced with the page.
+                    debug_assert!(self.cursor_is_page());
+                    debug_assert!({
+                        // SAFETY: `cursor_is_page` was asserted above.
+                        unsafe { self.cursor_page() == res_page }
+                    });
+                    debug_assert!({
+                        // SAFETY: `res_page` is in the page list of `target`, whose lock is held.
+                        unsafe { !res_page.is_loaned() }
+                    });
+                    page = res_page;
+                }
+                // If the page is not already dirty, then generate a dirty request. The dirty
+                // request code can handle the page already being dirty, this is just a short
+                // circuit optimization.
+                // SAFETY: `page` is in the page list of `target`, whose lock is held.
+                if !unsafe { VmCowPages::is_page_dirty(page) }
+                    && let Err(status) =
+                        self.dirty_request(max_request_pages, page_request.get_lazy_dirty_request())
+                {
+                    if status == Status::SHOULD_WAIT {
+                        page_request.made_dirty_request();
+                    }
+                    return Err(status);
+                }
+            }
+            // Return the page.
+            // SAFETY: `cursor_is_page` returned true above, and neither replacing the page nor a
+            // dirty request takes the page out of the slot.
+            return Ok(unsafe { self.cursor_as_result() });
+        }
+
+        // Should there be page, but it not be owned by the target, then we are performing copy on
+        // write into the target. As the target cannot have a page source do not need to worry about
+        // writes or dirtying.
+        if self.cursor_is_page() {
+            debug_assert!(!self.target_is_owner());
+            // SAFETY: `cursor_is_page` returned true.
+            let page = unsafe { self.cursor_page() };
+            // Although we are not returning the page, the act of forking counts as an access, and
+            // this is an access regardless of whether the final returned page should be considered
+            // accessed, so ignore the `mark_accessed` check here.
+            // SAFETY: `page` is in the page list of the owner, whose lock this cursor holds.
+            unsafe { pmm_page_queues().mark_accessed(page) };
+            if !self.owner_info.owner.locked_or(self.target, &self.token).0.is_hidden() {
+                // Directly copying the page from the owner into the target.
+                // SAFETY: The reference is only used by the call below, which does not otherwise
+                // access `page_request`.
+                let anonymous = unsafe { page_request.get_anonymous() };
+                // SAFETY: The cursor is valid, `page` is the page in its current slot, and per
+                // `# Safety` `deferred` was made for `target`.
+                return unsafe {
+                    self.target_allocate_copy_page_as_result(
+                        page,
+                        DirtyState::Untracked,
+                        deferred,
+                        anonymous,
+                    )
+                };
+            }
+            let this = self.as_mut().project();
+            let target: &VmCowPages = this.target;
+            let owner_info = this.owner_info.project();
+            let owner_offset = *owner_info.owner_offset;
+            let (page_owner, owner_token) = owner_info.owner.locked_mut();
+            // SAFETY: `this.alloc_list` is the `alloc_list` field of this cursor.
+            let alloc_list = unsafe { Self::alloc_list_pin(this.alloc_list) };
+            // SAFETY: The reference is only used by the call below, which does not otherwise
+            // access `page_request`.
+            let anonymous = unsafe { page_request.get_anonymous() };
+            // SAFETY: `page` is the page in the slot at `owner_offset` of `page_owner`, whose lock
+            // `owner_token` proves is held. `page_owner` is not `target`, which is not the owner
+            // here: that case returned above. After a successful return the cursor is invalidated
+            // below, so that no reference or cursor into the page list of `page_owner` is used
+            // again. The allocation list satisfies the contract of `give_alloc_list`, and per
+            // `# Safety` `deferred` was made for `target`. `page_owner` is a hidden node: the
+            // branch for an owner that is not hidden returned above.
+            let res_page = unsafe {
+                target.clone_cow_page_locked(
+                    this.token,
+                    *this.offset,
+                    alloc_list,
+                    page_owner,
+                    owner_token,
+                    page,
+                    owner_offset,
+                    deferred,
+                    anonymous,
+                )
+            }?;
+            // Cloning the cow page may have impacted our cursor due to a page being moved so
+            // invalidate the cursor to perform a fresh lookup on the next page requested.
+            self.increment_offset_and_invalidate_cursor(::page::SIZE as u64);
+            // This page as just allocated so no need to worry about update access times, can just
+            // return.
+            return Ok(RequireResult { page: res_page, writable: true });
+        }
+
+        // Zero content is the most complicated cases where, even if reading, dirty requests might
+        // need to be performed and the resulting committed pages may / may not be dirty.
+        if self.cursor_is_content_zero() {
+            // If the page source is a PagerProxy, and is configured to trap dirty
+            // transitions, we first need to generate a DIRTY request *before* the zero page
+            // can be forked and marked dirty. If dirty transitions are not trapped, we will
+            // fall through to allocate the page and then mark it dirty below.
+            //
+            // Note that the check for `should_trap_dirty_transitions()` is an optimization here.
+            // `prepare_for_write_locked()` would do the right thing depending on
+            // `should_trap_dirty_transitions()`, however we choose to avoid the extra work only to
+            // have it be a no-op if dirty transitions should not be trapped.
+            let target_page_dirty = self.target_zero_content_supply_dirty(will_write);
+            if target_page_dirty
+                && self.target.page_source().is_some_and(|ps| ps.should_trap_dirty_transitions())
+            {
+                let status =
+                    self.dirty_request(max_request_pages, page_request.get_lazy_dirty_request());
+                // Since we know we have a page source that traps, and page sources will never
+                // succeed synchronously, our dirty request must have 'failed'.
+                debug_assert!(status.is_err());
+                let Err(status) = status else {
+                    core::hint::cold_path();
+                    panic!("dirty request of a trapping page source succeeded synchronously");
+                };
+                if status == Status::SHOULD_WAIT {
+                    page_request.made_dirty_request();
+                }
+                return Err(status);
+            }
+
+            // If there is a marker in a hidden node not owned by the target and we will write, fork
+            // the marker.
+            if let Some(marker) = self.owner_cursor
+                && self.cursor_is_marker()
+                && !self.target_is_owner()
+                && will_write
+                && self.owner_info.owner.locked_or(self.target, &self.token).0.is_hidden()
+            {
+                let this = self.as_mut().project();
+                let target: &VmCowPages = this.target;
+                let owner_info = this.owner_info.project();
+                let owner_offset = *owner_info.owner_offset;
+                let (marker_owner, owner_token) = owner_info.owner.locked_mut();
+                // SAFETY: `this.alloc_list` is the `alloc_list` field of this cursor.
+                let alloc_list = unsafe { Self::alloc_list_pin(this.alloc_list) };
+
+                // SAFETY: The reference is only used by the call below, which does not otherwise
+                // access `page_request`.
+                let anonymous = unsafe { page_request.get_anonymous() };
+                // SAFETY: `marker` is `owner_cursor`, which per the safety invariant on that field
+                // is the slot at `owner_offset` of `marker_owner`, whose lock `owner_token` proves
+                // is held, and it holds a marker as `cursor_is_marker` returned true; no reference
+                // to the slot is live. `marker_owner` is not `target`, which is not the owner
+                // (checked above). After a successful return the cursor is invalidated below, so
+                // that no reference or cursor into the page list of `marker_owner` is used again.
+                // The allocation list satisfies the contract of `give_alloc_list`, and per
+                // `# Safety` `deferred` was made for `target`.
+                let res_page = unsafe {
+                    target.fork_marker_locked(
+                        this.token,
+                        *this.offset,
+                        alloc_list,
+                        marker_owner,
+                        owner_token,
+                        marker,
+                        owner_offset,
+                        deferred,
+                        anonymous,
+                    )
+                }?;
+
+                self.increment_offset_and_invalidate_cursor(::page::SIZE as u64);
+                // This page as just allocated so no need to worry about update access times, can
+                // just return.
+                return Ok(RequireResult { page: res_page, writable: true });
+            }
+
+            // Allocate the page and mark it dirty or clean as previously determined.
+            // SAFETY: The reference is only used by the call below, which does not otherwise
+            // access `page_request`.
+            let anonymous = unsafe { page_request.get_anonymous() };
+            // SAFETY: The cursor is valid, the source is the zero page, and per `# Safety`
+            // `deferred` was made for `target`.
+            return unsafe {
+                self.target_allocate_copy_page_as_result(
+                    vm_get_zero_page(),
+                    if target_page_dirty { DirtyState::Dirty } else { DirtyState::Clean },
+                    deferred,
+                    anonymous,
+                )
+            };
+        }
+        debug_assert!(self.cursor_is_empty());
+
+        // Generate a read request to populate the content in the owner. Even if this is a write, we
+        // still populate content first, then perform any dirty transitions / requests.
+        Err(self.read_request(max_request_pages, page_request.get_read_request()))
+    }
+
+    /// Attempts to lookup the next offset in the VMO and return a page that will only be read
+    /// from. This can return zero pages or pages from a parent VMO.
+    /// A `DeferredOps` is required to be passed in, even though a read does not ever directly
+    /// generate any deferred actions, to enforce the requirement that all operations on a pager
+    /// backed VMO are serialized with the `paged_vmo_lock`. Having to present a `DeferredOps` here
+    /// is a simple way to ensure this lock is held.
+    ///
+    /// Cursor advancement, `page_request`, and access-time behavior match
+    /// [`require_owned_page`](Self::require_owned_page).
+    ///
+    /// `max_request_pages` must be non-zero and at most the number of pages left in the range of
+    /// the cursor, and `page_request` must not hold an active request.
+    pub fn require_read_page(
+        mut self: Pin<&mut Self>,
+        max_request_pages: u64,
+        _deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: Pin<&MultiPageRequest>,
+    ) -> Result<RequireResult, Status> {
+        // Make sure the cursor is valid.
+        self.as_mut().establish_cursor();
+
+        // If there's a page or reference, return it.
+        if self.cursor_is_page() || self.cursor_is_reference() {
+            if self.cursor_is_reference() {
+                // SAFETY: The reference is only used by the call below, which does not
+                // otherwise access `page_request`.
+                let anonymous = unsafe { page_request.get_anonymous() };
+                // SAFETY: `cursor_is_reference` returned true.
+                unsafe { self.as_mut().cursor_reference_to_page(anonymous) }?;
+                debug_assert!(self.cursor_is_page());
+            }
+            // SAFETY: Either `cursor_is_page` returned true, or the reference in the slot was just
+            // replaced with a page.
+            return Ok(unsafe { self.cursor_as_result() });
+        }
+
+        // Check for zero page options.
+        if self.cursor_is_content_zero() {
+            self.increment_cursor();
+            return Ok(RequireResult { page: vm_get_zero_page(), writable: false });
+        }
+
+        // No available content, need to fetch it from the page source. `read_request` performs all
+        // the requisite asserts to ensure we are not doing this mistakenly.
+        Err(self.read_request(max_request_pages, page_request.get_read_request()))
     }
 
     /// Attempts to lookup the next offset in the VMO and return a page that is readable or
@@ -1394,11 +1771,12 @@ impl<'a> LookupCursor<'a> {
     /// Cursor advancement, `page_request`, and access-time behavior match
     /// [`require_owned_page`](Self::require_owned_page).
     ///
+    /// `max_request_pages` must be non-zero and at most the number of pages left in the range of
+    /// the cursor, and `page_request` must not hold an active request.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure `deferred` was made for the VMO this cursor was made for,
-    /// `max_request_pages` is non-zero and at most the number of pages left in the range of the
-    /// cursor, and `page_request` does not hold an active request.
+    /// The caller must ensure `deferred` was made for the VMO this cursor was made for.
     #[inline]
     pub unsafe fn require_page(
         self: Pin<&mut Self>,
@@ -1407,30 +1785,15 @@ impl<'a> LookupCursor<'a> {
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Pin<&MultiPageRequest>,
     ) -> Result<RequireResult, Status> {
-        let mut page = ptr::null_mut();
-        let mut writable = false;
-        // SAFETY: `self.as_raw()`, `deferred`, and `page_request` point to live pinned objects,
-        // `deferred` was made for the VMO of the cursor, `max_request_pages` is non-zero and at
-        // most the number of pages left in the range of the cursor, `page_request` does not hold
-        // an active request, `page` and `writable` are valid for writes, and the VMO lock is held.
-        let status = unsafe {
-            bindings::cpp_vm_cow_pages_lookup_cursor_require_page(
-                self.as_raw(),
-                will_write,
-                max_request_pages,
-                deferred.as_raw(),
-                page_request.as_raw(),
-                &mut page,
-                &mut writable,
-            )
-        };
-        if let Err(err) = Status::ok(status) {
-            core::hint::cold_path();
-            return Err(err);
+        // Being writable implies owning the page, so forward to the correct operation.
+        if will_write {
+            // SAFETY: The caller upholds the contract of `require_owned_page`, which is the same
+            // as this function's.
+            return unsafe {
+                self.require_owned_page(true, max_request_pages, deferred, page_request)
+            };
         }
-        // SAFETY: `page` is non-null and points to a valid `vm_page_t`.
-        let page = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-        Ok(RequireResult { page, writable })
+        self.require_read_page(max_request_pages, deferred, page_request)
     }
 
     /// The `if_exist_pages` method is intended to be cheaper than the `require_*` methods and to
@@ -1445,35 +1808,69 @@ impl<'a> LookupCursor<'a> {
     /// return value is the slice of contiguous pages found and filled into `paddrs`, and the
     /// cursor is incremented by that many pages.
     ///
-    /// # Safety
-    ///
-    /// The caller must ensure `paddrs.len()` is at most the number of pages left in the range of
-    /// the cursor.
-    #[inline]
-    pub unsafe fn if_exist_pages<'p>(
-        self: Pin<&mut Self>,
+    /// `paddrs.len()` must be at most the number of pages left in the range of the cursor.
+    pub fn if_exist_pages<'p>(
+        mut self: Pin<&mut Self>,
         will_write: bool,
         paddrs: &'p mut [MaybeUninit<PAddr>],
     ) -> &'p mut [PAddr] {
         if paddrs.is_empty() {
             return &mut [];
         }
-        // SAFETY: `self.as_raw()` is a live `LookupCursor`, the VMO lock is held, `paddrs` is
-        // non-empty and at most the number of pages left in the range of the cursor, and `paddrs`
-        // is valid for writing `paddrs.len()` entries.
-        let found = unsafe {
-            bindings::cpp_vm_cow_pages_lookup_cursor_if_exist_pages(
-                self.as_raw(),
-                will_write,
-                paddrs.len() as u64,
-                paddrs.as_mut_ptr().cast::<zx_paddr_t>(),
-            )
-        } as usize;
-        debug_assert!(found <= paddrs.len());
-        // SAFETY: `IfExistPages` initialized the first `found` entries of `paddrs`, `PAddr` has the
-        // same layout as `MaybeUninit<PAddr>`, `paddrs` is a valid slice so its pointer is non-null
-        // and aligned even when `found == 0`, and the result exclusively borrows `paddrs` for `'p`.
-        unsafe { core::slice::from_raw_parts_mut(paddrs.as_mut_ptr().cast::<PAddr>(), found) }
+        let mut max_pages = paddrs.len() as u64;
+        // Ensure that the requested range is valid.
+        debug_assert!(self.offset + (::page::SIZE as u64) * max_pages <= self.end_offset);
+
+        self.as_mut().establish_cursor();
+
+        // We only return actual pages that are ready to use right now without any dirty transitions
+        // or copy-on-write or needing to mark them accessed.
+        if !self.cursor_is_usable_page(will_write) || self.mark_accessed {
+            return &mut [];
+        }
+
+        // Trim max pages to the visible length of the current owner. This only has an effect when
+        // `target` is not the owner as otherwise the `visible_end` is the same as `end_offset` and
+        // we already validated that we are within that range.
+        if !self.target_is_owner() {
+            max_pages = cmp::min(
+                max_pages,
+                (self.owner_info.visible_end - self.offset) / (::page::SIZE as u64),
+            );
+        }
+        debug_assert!(max_pages > 0);
+
+        // The entries of `paddrs` that may be filled. Taking this sub-slice cannot panic:
+        // `max_pages` starts as `paddrs.len()` and is only ever reduced, so it is at most
+        // `paddrs.len()` and converts back to `usize` without loss.
+        let mut out = paddrs[..max_pages as usize].iter_mut();
+
+        // Take up to the max_pages as long as they exist contiguously.
+        let mut pages: u64 = 0;
+        let _ = self.as_mut().project().owner_info.project().cursor.for_every_contiguous(|page| {
+            // An entry is left whenever this is called, unless `max_pages` is 0: the iteration
+            // stops in the call that fills the last entry.
+            if page.is_page()
+                && let Some(entry) = out.next()
+            {
+                entry.write(page.page_as_paddr());
+                pages += 1;
+                return if out.len() == 0 { Status::STOP } else { Status::NEXT };
+            }
+            Status::STOP
+        });
+        // Update the cursor to reflect the number of pages we found and are returning.
+        // We could check if cursor is still valid, but it's more efficient to just invalidate it
+        // and let any potential next page request recalculate it.
+        self.increment_offset_and_invalidate_cursor(pages * (::page::SIZE as u64));
+        // SAFETY: The loop above initialized the first `pages` entries of `paddrs`: `pages` counts
+        // the entries it took from `out`, which yields the entries of a sub-slice of `paddrs` in
+        // order from the first, each once, and it wrote every entry it took. `PAddr` has the same
+        // layout as `MaybeUninit<PAddr>`, `paddrs` is a valid slice so its pointer is non-null and
+        // aligned even when `pages == 0`, and the result exclusively borrows `paddrs` for `'p`.
+        unsafe {
+            core::slice::from_raw_parts_mut(paddrs.as_mut_ptr().cast::<PAddr>(), pages as usize)
+        }
     }
 
     /// Checks the current slot for a page and returns it. This does not return zero pages and, due
@@ -1481,18 +1878,29 @@ impl<'a> LookupCursor<'a> {
     /// transitions. In these cases it will return `None` even though there is content.
     /// The internal cursor is always incremented regardless of the return value.
     ///
-    /// # Safety
-    ///
-    /// The caller must ensure the range of the cursor has a page left.
-    #[inline]
-    pub unsafe fn maybe_page(self: Pin<&mut Self>, will_write: bool) -> Option<VmPagePtr> {
-        // SAFETY: `self.as_raw()` is a live `LookupCursor`, its range has a page left, and the VMO
-        // lock is held.
-        let page = unsafe {
-            bindings::cpp_vm_cow_pages_lookup_cursor_maybe_page(self.as_raw(), will_write)
+    /// The range of the cursor must have a page left.
+    pub fn maybe_page(mut self: Pin<&mut Self>, will_write: bool) -> Option<VmPagePtr> {
+        self.as_mut().establish_cursor();
+
+        // If the page is immediately usable, i.e. no dirty transitions etc needed, then we can
+        // provide it. Otherwise just increment the cursor and return `None`.
+        let page = if self.cursor_is_usable_page(will_write) {
+            // SAFETY: `cursor_is_usable_page` returned true, which implies `cursor_is_page`.
+            Some(unsafe { self.cursor_page() })
+        } else {
+            None
         };
-        // SAFETY: `page` is either null or points to a valid `vm_page_t`.
-        unsafe { VmPagePtr::from_ffi(page) }
+
+        if let Some(page) = page
+            && self.mark_accessed
+        {
+            // SAFETY: `page` is in the page list of the owner, whose lock this cursor holds.
+            unsafe { pmm_page_queues().mark_accessed(page) };
+        }
+
+        self.increment_cursor();
+
+        page
     }
 
     /// Has similar properties of `maybe_page`, except it returns how many times in a row
@@ -1500,33 +1908,101 @@ impl<'a> LookupCursor<'a> {
     /// is not guaranteed that the next call to `maybe_page` will not be `None`. The cursor is
     /// incremented by the number of pages returned.
     ///
+    /// The range of the cursor must have a page left.
+    pub fn skip_missing_pages(mut self: Pin<&mut Self>) -> u64 {
+        self.as_mut().establish_cursor();
+
+        // Check if the cursor is truly empty
+        if !self.cursor_is_empty() || self.cursor_is_in_interval_zero() {
+            return 0;
+        }
+
+        let mut possibly_empty = self.owner_info.visible_end - self.offset;
+        // Limit possibly_empty by the first page visible in the owner which, since our cursor is
+        // empty, would also be the root vmo.
+        if possibly_empty > (::page::SIZE as u64) {
+            let owner_offset = self.owner_info.owner_offset;
+            let (owner, owner_token) = self.owner_info.owner.locked_or(self.target, &self.token);
+            let _ = owner.page_list_locked(owner_token).for_every_page_in_range(
+                owner_offset,
+                owner_offset + possibly_empty,
+                |p, offset| {
+                    // Content should have been empty initially, so should not find anything at the
+                    // start offset.
+                    debug_assert!(offset > owner_offset);
+                    // If this is an interval sentinel, it can only be a start or slot, since we
+                    // know we started in a true gap outside of an interval.
+                    debug_assert!(
+                        !p.is_interval() || p.is_interval_slot() || p.is_interval_start()
+                    );
+                    let new_size = offset - owner_offset;
+                    // Due to the limited range of the operation, the only way this callback ever
+                    // fires is if the range is actually getting trimmed.
+                    debug_assert!(new_size < possibly_empty);
+                    possibly_empty = new_size;
+                    Status::STOP
+                },
+            );
+        }
+        // The cursor was empty, so we should have ended up with at least one page.
+        debug_assert!(possibly_empty >= (::page::SIZE as u64));
+        debug_assert!(::page::is_page_rounded(possibly_empty as usize));
+        debug_assert!(possibly_empty + self.offset <= self.end_offset);
+        self.increment_offset_and_invalidate_cursor(possibly_empty);
+        possibly_empty / (::page::SIZE as u64)
+    }
+
+    /// Provides a list of pages that can be used to service any allocations. This is useful if you
+    /// know you will be looking up multiple absent pages and want to avoid repeatedly hitting the
+    /// pmm for single pages.
+    /// If a list is provided then `clear_alloc_list` must be called prior to the cursor being
+    /// destroyed.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure the range of the cursor has a page left.
+    /// Until `clear_alloc_list` is called, `alloc_list` must point to a live list that nothing
+    /// other than this cursor accesses, and every page in it must be a valid `VmPage` in the
+    /// `ALLOC` state that the caller conceptually owns. The list must never be moved again until it
+    /// is dropped, before or after `clear_alloc_list` is called.
     #[inline]
-    pub unsafe fn skip_missing_pages(self: Pin<&mut Self>) -> u64 {
-        // SAFETY: `self.as_raw()` is a live `LookupCursor`, its range has a page left, and the VMO
-        // lock is held.
-        unsafe { bindings::cpp_vm_cow_pages_lookup_cursor_skip_missing_pages(self.as_raw()) }
+    pub unsafe fn give_alloc_list(
+        self: Pin<&mut Self>,
+        alloc_list: NonNull<VmPageDoublyLinkedList>,
+    ) {
+        *self.project().alloc_list = Some(alloc_list);
+    }
+
+    /// Clears any remaining allocation list. This does not free any remaining pages, and it is the
+    /// caller's responsibility to check the list and free any pages.
+    #[inline]
+    pub fn clear_alloc_list(self: Pin<&mut Self>) {
+        let this = self.project();
+        debug_assert!(this.alloc_list.is_some());
+        *this.alloc_list = None;
+    }
+
+    /// Disables placing newly allocated zero pages in the zero fork list.
+    #[inline]
+    pub fn disable_zero_fork(self: Pin<&mut Self>) {
+        *self.project().zero_fork = false;
     }
 
     /// Indicates that any existing pages that are returned should not be considered accessed and
     /// have their accessed times updated.
     #[inline]
     pub fn disable_mark_accessed(self: Pin<&mut Self>) {
-        // SAFETY: `self.as_raw()` is a live `LookupCursor`.
-        unsafe { bindings::cpp_vm_cow_pages_lookup_cursor_disable_mark_accessed(self.as_raw()) }
+        *self.project().mark_accessed = false;
     }
 
     /// Exposed for lock assertions.
     #[inline]
     pub fn lock_is_held(&self) -> bool {
-        // SAFETY: `self.opaque` is a live `zx::result` that holds a cursor.
-        unsafe {
-            bindings::cpp_vm_cow_pages_lookup_cursor_lock_is_held(self.opaque.get().cast_const())
-        }
+        self.target.lock_is_held()
     }
 
+    /// Returns the token of the cursor for the lock of its target, for operating on the target
+    /// while the cursor is live.
+    ///
     /// # Safety
     ///
     /// The caller must ensure nothing done with the returned token changes the page lists, parent
@@ -1537,6 +2013,687 @@ impl<'a> LookupCursor<'a> {
         self: Pin<&mut Self>,
     ) -> &mut LockToken<'a, VmCowPagesLockClass> {
         self.project().token
+    }
+
+    // Note: Some of these methods are marked `#[inline(always)]` as doing so has a dramatic
+    // performance improvement, and is worth the increase in code size.
+
+    /// Increments the cursor to the next offset. Doing so may invalidate the cursor and requiring
+    /// recalculating.
+    #[inline(always)]
+    fn increment_cursor(mut self: Pin<&mut Self>) {
+        let this = self.as_mut().project();
+        *this.offset += ::page::SIZE as u64;
+        if *this.offset == this.owner_info.visible_end {
+            // Have reached either the end of the valid iteration range, or the end of the visible
+            // portion of the owner. In the latter case we invalidate the cursor as we need to walk
+            // up the hierarchy again to find the next owner that applies to this slot.
+            // In the case where we have reached the end of the range, i.e. `offset` is also equal
+            // to `end_offset`, there is nothing we need to do, but to ensure that an error is
+            // generated if the user incorrectly attempts to get another page we also invalidate the
+            // owner.
+            self.invalidate_cursor();
+        } else {
+            // Increment the owner offset and step the page list cursor to the next slot.
+            let owner_info = this.owner_info.project();
+            *owner_info.owner_offset += ::page::SIZE as u64;
+            owner_info.cursor.step();
+            *this.owner_cursor = owner_info.cursor.current_ptr();
+
+            // When iterating, it's possible that we need to find a new owner even before we hit the
+            // `visible_end`. This happens since even if we have no content at our cursor, we might
+            // have a parent with content, and the `visible_end` is tracking the range visible in us
+            // from the target and does not imply we have all the content.
+            // Consider a simple hierarchy where the root has a page in slot 1, [.P.], then its
+            // child has a page in slot 0 [P...] and then its child, the target, has no pages [...]
+            // A cursor on this range will initially find the owner as this middle object, and a
+            // visible length of 3 pages. However, when we step the cursor we clearly need to then
+            // walk up to our parent to get the page. In this case we would ideally walk up to the
+            // parent, if there is one, and check for content, or if no parent keep returning empty
+            // slots. Unfortunately once the cursor returns `None` we cannot know where the next
+            // content might be. To make things simpler we just invalidate owner if we hit this case
+            // and re-walk from the bottom again.
+            // Whether or not a parent might have content is a combination of
+            //  1. There must be a parent and the offset within the parent limit
+            //  2. Either the slot is empty, meaning we see the parent, and the node does not use
+            //     parent content markers. Or there is a parent content marker.
+            let can_see_parent = |owner_cursor: &VmPageOrMarker| -> bool {
+                let (owner, owner_token) =
+                    self.owner_info.owner.locked_or(self.target, &self.token);
+                if !owner.has_parent_locked(owner_token) {
+                    return false;
+                }
+                if self.owner_info.owner_offset >= owner.parent_limit_locked(owner_token) {
+                    return false;
+                }
+                if owner.node_has_parent_content_markers() {
+                    return owner_cursor.is_parent_content();
+                }
+                owner_cursor.is_empty()
+            };
+            if self.owner_cursor().is_none_or(can_see_parent) {
+                self.invalidate_cursor();
+            }
+        }
+    }
+
+    /// Increments the current offset by the given delta, but invalidates the cursor itself
+    /// requiring it to be recalculated next time `establish_cursor` is called.
+    fn increment_offset_and_invalidate_cursor(mut self: Pin<&mut Self>, delta: u64) {
+        *self.as_mut().project().offset += delta;
+        self.invalidate_cursor();
+    }
+
+    /// Returns whether the cursor is currently valid or needs to be re-calculated.
+    #[inline]
+    fn is_cursor_valid(&self) -> bool {
+        self.is_valid
+    }
+
+    /// Calculates the current cursor, finding the correct owner, owner offset etc. There is always
+    /// an owner and this process can never fail.
+    #[inline]
+    fn establish_cursor(self: Pin<&mut Self>) {
+        // Check if the cursor needs recalculating.
+        if !self.is_cursor_valid() {
+            self.establish_cursor_slow();
+        }
+    }
+
+    /// Recalculates the cursor by looking up the owner of the current offset. `establish_cursor`
+    /// calls this only when the cursor is not valid. It is out of line so that the check in
+    /// `establish_cursor` can be inlined into every caller.
+    #[inline(never)]
+    fn establish_cursor_slow(self: Pin<&mut Self>) {
+        let mut this = self.project();
+        let target: &'a VmCowPages = this.target;
+        // Release any lock held from any previous cursor. As per the comment on
+        // `invalidate_cursor`, the lock is dropped here to ensure that up until the next page is
+        // required, the caller can assume the lock of the owning VMO is held.
+        this.owner_info.as_mut().project().owner.release();
+
+        // Ensure still in the valid range.
+        debug_assert!(*this.offset < *this.end_offset);
+
+        // SAFETY: `this.token` proves the lock of `target` is held, and it stays held for `'a` (see
+        // the `token` field), which outlives this cursor and so `owner_info`. For the second
+        // clause: this cursor never calls `current()` or
+        // `VmPageList::for_every_page_in_cursor_range()` on `owner_info.cursor`, and calls its
+        // `for_every_contiguous()` only in `if_exist_pages`, with a closure that does not write to
+        // the page list. While `owner_info.cursor` is positioned at a node, every path of this
+        // cursor that inserts a node into or removes one from the page list it points into
+        // invalidates this cursor before `owner_info.cursor` or `owner_cursor` is used again, and
+        // this function then replaces both. That includes a `begin_add_page_locked` that fails:
+        // `target_allocate_copy_page_as_result` invalidates this cursor before returning the error.
+        // Per the contract of `new` nothing else changes that page list while the cursor is used.
+        // For the third clause: the owner lock was released above, so the search starts from
+        // `target`, and the conditions for acquiring the locks of its ancestors are the last clause
+        // of the contract of `new`.
+        unsafe {
+            target.find_page_content_into_locked(
+                this.token,
+                this.owner_info.as_mut(),
+                *this.offset,
+                *this.end_offset - *this.offset,
+            );
+        }
+        *this.owner_cursor = this.owner_info.cursor.current_ptr();
+        *this.is_valid = true;
+    }
+
+    /// Returns true if `target` is the owner.
+    #[inline]
+    fn target_is_owner(&self) -> bool {
+        self.owner_info.owner.is_none()
+    }
+
+    /// Invalidates the owner, so that the next page will have to perform the lookup again, walking
+    /// up the hierarchy if needed.
+    #[inline]
+    fn invalidate_cursor(self: Pin<&mut Self>) {
+        let this = self.project();
+        // Mark the cursor as invalid, but do not drop the owner lock. This ensures that the up
+        // until the next page lookup is performed the lock for the owner of the page most recently
+        // returned remains held.
+        *this.is_valid = false;
+        // The slot may only be reached through `owner_cursor` while the cursor is valid.
+        *this.owner_cursor = None;
+    }
+
+    /// Returns the slot that `owner_cursor` points to, if any.
+    #[inline]
+    fn owner_cursor(&self) -> Option<&VmPageOrMarker> {
+        // SAFETY: Per the safety invariant on `owner_cursor` it points to a live slot of the
+        // owner's page list, whose lock is held: this cursor is being used, so it is not one that
+        // may only be dropped. No `&mut` to the slot is live: those are only created by methods
+        // that borrow the cursor exclusively.
+        self.owner_cursor.map(|slot| unsafe { slot.as_ref() })
+    }
+
+    /// Returns the page in the slot that `owner_cursor` points to.
+    ///
+    /// # Safety
+    ///
+    /// `self.cursor_is_page()` must be true.
+    #[inline]
+    unsafe fn cursor_page(&self) -> VmPagePtr {
+        // SAFETY: Per `# Safety` `cursor_is_page()` is true, so `owner_cursor` is `Some`.
+        unsafe { self.owner_cursor().unwrap_unchecked() }.page()
+    }
+
+    /// Returns the list given to `give_alloc_list`, if any, for use by a page allocation.
+    ///
+    /// # Safety
+    ///
+    /// `alloc_list` must be the `alloc_list` field of a `LookupCursor`.
+    #[inline]
+    unsafe fn alloc_list_pin(
+        alloc_list: &mut Option<NonNull<VmPageDoublyLinkedList>>,
+    ) -> Option<Pin<&mut VmPageDoublyLinkedList>> {
+        // SAFETY: Two operations, `as_mut()` and `Pin::new_unchecked`. Per `# Safety` and the
+        // safety invariant on that field (the contract of `give_alloc_list`) the list is live and
+        // only accessed by the cursor, which `alloc_list` is exclusively borrowed from, so the
+        // reference is valid and unique. The list is only ever popped from through the returned
+        // reference, and per the same invariant it is never moved again until it is dropped, so
+        // pinning it is sound; it stays owned, and is eventually dropped in place, by whoever gave
+        // it.
+        alloc_list.as_mut().map(|list| unsafe { Pin::new_unchecked(list.as_mut()) })
+    }
+
+    /// Helpers for querying the state of the cursor.
+    #[inline]
+    fn cursor_is_page(&self) -> bool {
+        self.owner_cursor().is_some_and(|slot| slot.is_page())
+    }
+    #[inline]
+    fn cursor_is_marker(&self) -> bool {
+        self.owner_cursor().is_some_and(|slot| slot.is_marker())
+    }
+    #[inline]
+    fn cursor_is_empty(&self) -> bool {
+        self.owner_cursor().is_none_or(|slot| slot.is_empty())
+    }
+    #[inline]
+    fn cursor_is_parent_content(&self) -> bool {
+        self.owner_cursor().is_some_and(|slot| slot.is_parent_content())
+    }
+    #[inline]
+    fn cursor_is_reference(&self) -> bool {
+        self.owner_cursor().is_some_and(|slot| slot.is_reference())
+    }
+    /// Checks if the cursor is exactly at a sentinel, and not generally inside an interval.
+    #[inline]
+    fn cursor_is_interval_zero(&self) -> bool {
+        self.owner_cursor().is_some_and(|slot| slot.is_interval_zero())
+    }
+
+    /// Checks if the cursor, as determined by the current offset and not the literal
+    /// `owner_info.cursor`, is in a zero interval.
+    #[inline]
+    fn cursor_is_in_interval_zero(&self) -> bool {
+        self.cursor_is_interval_zero() || {
+            let (owner, owner_token) = self.owner_info.owner.locked_or(self.target, &self.token);
+            owner
+                .page_list_locked(owner_token)
+                .is_offset_in_zero_interval(self.owner_info.owner_offset)
+        }
+    }
+
+    /// The cursor can be considered to have content of zero if either it points at a zero marker,
+    /// or the cursor itself is empty and content is initially zero. Content is initially zero if
+    /// either there isn't a page source, or the offset is in a zero interval.
+    /// If a page source is not a user pager then we could consider it to be zero, except we
+    /// would not necessarily be able to fork that zero page to create an owned/writable page. In
+    /// practice this case only exists for contiguous VMOs, and the way they are used makes
+    /// optimizing to return the zero page in the case of reads not beneficial.
+    fn cursor_is_content_zero(&self) -> bool {
+        // Markers are always zero.
+        if self.cursor_is_marker() {
+            return true;
+        }
+
+        if self.owner_info.owner.locked_or(self.target, &self.token).0.page_source().is_some() {
+            // With a page source emptiness implies needing to request content, however we can have
+            // zero intervals which do start as zero content.
+            return self.cursor_is_in_interval_zero();
+        }
+        // Without a page source emptiness is filled with zeros and intervals are only permitted if
+        // there is a page source.
+        // We consider parent content to be empty since a parent content marker can be spurious, and
+        // the only time the cursor would actually point to the parent content marker is if there is
+        // no content to be found in the parent.
+        self.cursor_is_empty() || self.cursor_is_parent_content()
+    }
+
+    /// A usable page is either just any page, if not writing, or if writing, a page that is owned
+    /// by the target and doesn't need any dirty transitions. i.e., a page that is ready to use
+    /// right now.
+    #[inline]
+    fn cursor_is_usable_page(&self, writing: bool) -> bool {
+        self.cursor_is_page()
+            && (!writing || (self.target_is_owner() && !self.target_dirty_tracked()))
+    }
+
+    /// Determines whether the zero content at the current cursor should be supplied as dirty or
+    /// not. This is only allowed to be called if `cursor_is_content_zero` is true.
+    fn target_zero_content_supply_dirty(&self, writing: bool) -> bool {
+        if !self.target_dirty_tracked() {
+            return false;
+        }
+        if writing {
+            return true;
+        }
+        // Markers start clean
+        if self.cursor_is_marker() {
+            return false;
+        }
+        // The only way this offset can have been zero content and reach here, is if we are in an
+        // interval. If this slot were empty then, since we are dirty tracked and hence must have a
+        // page source, we would not consider this zero.
+        debug_assert!(self.cursor_is_in_interval_zero());
+        // Zero intervals are considered implicitly dirty and allocating them, even for reading,
+        // causes them to be supplied as new dirty pages.
+        true
+    }
+
+    /// Returns whether the target is tracking the dirtying of content with dirty pages and dirty
+    /// transitions.
+    #[inline]
+    fn target_dirty_tracked(&self) -> bool {
+        self.target_directly_backed_by_user_pager
+    }
+
+    /// Turns the supplied page into a result. Does not increment the cursor. `in_target` specifies
+    /// whether the page is known to be in `target` or in some parent object.
+    ///
+    /// # Safety
+    ///
+    /// If `in_target` is true, `page` must be a page in the `OBJECT` state that is in the page list
+    /// of `target`.
+    #[inline]
+    unsafe fn page_as_result_no_increment(
+        &self,
+        page: VmPagePtr,
+        in_target: bool,
+    ) -> RequireResult {
+        // The page is writable if it's present in the target (non owned pages are never writable)
+        // and it does not need a dirty transition. A page doesn't need a dirty transition if the
+        // target isn't a user pager, or if the page is just already dirty.
+        RequireResult {
+            page,
+            writable: in_target
+                && (!self.target_directly_backed_by_user_pager || {
+                    // SAFETY: `in_target` is true, so per `# Safety` `page` is an `OBJECT`-state
+                    // page of `target`, whose lock `token` proves is held.
+                    unsafe { VmCowPages::is_page_dirty(page) }
+                }),
+        }
+    }
+
+    /// Turns the current cursor, which must be a page, into a result and handles any access time
+    /// updating. Increments the cursor.
+    ///
+    /// # Safety
+    ///
+    /// `self.cursor_is_page()` must be true.
+    #[inline(always)]
+    unsafe fn cursor_as_result(self: Pin<&mut Self>) -> RequireResult {
+        // SAFETY: Per `# Safety` `cursor_is_page()` is true.
+        let page = unsafe { self.cursor_page() };
+        if self.mark_accessed {
+            // SAFETY: `page` is in the page list of the owner, whose lock this cursor holds.
+            unsafe { pmm_page_queues().mark_accessed(page) };
+        }
+        // Inform `page_as_result_no_increment` whether the owner is the `target`, but otherwise let
+        // it calculate the actual writability of the page.
+        // SAFETY: `page` is in the page list of the owner, which is `target` if
+        // `target_is_owner()`.
+        let result = unsafe { self.page_as_result_no_increment(page, self.target_is_owner()) };
+        self.increment_cursor();
+        result
+    }
+
+    /// Allocates a new page for the target that is a copy of the provided `source` page. On
+    /// success page is inserted into target at the current `offset` and the cursor is incremented.
+    /// If beginning the insertion fails the cursor is invalidated and `offset` is unchanged.
+    ///
+    /// # Safety
+    ///
+    /// * The cursor must be valid (established and not invalidated since).
+    /// * `source` must be the zero page, or the page in the slot the cursor is currently at.
+    /// * `deferred` must have been made for `target`.
+    unsafe fn target_allocate_copy_page_as_result(
+        mut self: Pin<&mut Self>,
+        source: VmPagePtr,
+        dirty_state: DirtyState,
+        mut deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: &mut AnonymousPageRequest,
+    ) -> Result<RequireResult, Status> {
+        let target: &'a VmCowPages = self.target;
+        let offset = self.offset;
+        // SAFETY: Per `# Safety` `source` is the zero page or a page in the page list of the
+        // owner, whose lock this cursor holds, so it is a live page.
+        let source_paddr = unsafe { source.paddr() };
+        // SAFETY: The argument is the `alloc_list` field of this cursor.
+        let alloc_list = unsafe { Self::alloc_list_pin(self.as_mut().project().alloc_list) };
+        // SAFETY: The allocation list, if any, satisfies the contract of `give_alloc_list`.
+        // `source_paddr` is the zero page, or a page that stays in the owner's page list, and so
+        // allocated and in the physmap, while this cursor holds the owner's lock.
+        let out_page =
+            unsafe { target.allocate_copy_page(source_paddr, alloc_list, Some(page_request)) }?;
+        // The forked page was just allocated, and so cannot be a loaned page.
+        debug_assert!({
+            // SAFETY: `out_page` was just allocated and is owned by this function.
+            unsafe { !out_page.is_loaned() }
+        });
+
+        // We could be allocating a page to replace a zero page marker in a pager-backed VMO. If so
+        // then set its dirty state to what was requested, `complete_add_page_locked` below will
+        // then insert the page into the appropriate page queue.
+        if self.target_directly_backed_by_user_pager {
+            // The only page we can be forking here is the zero page.
+            debug_assert!(source == vm_get_zero_page());
+            // The object directly owns the page.
+            debug_assert!(self.target_is_owner());
+
+            // SAFETY: `allocate_copy_page` returned `out_page` in the `OBJECT` state, and it is
+            // about to be added to `target` at `offset`.
+            unsafe {
+                target.update_dirty_state_locked(
+                    &self.token,
+                    out_page,
+                    offset,
+                    dirty_state,
+                    /*is_pending_add=*/ true,
+                );
+            }
+        }
+
+        // For efficiently we would like to use the slot we already have in our cursor if possible,
+        // however that can only be done if all of the following hold:
+        //  * `target_is_owner()` - If not true then we do not even have a cursor (and hence slot)
+        //    for where the insertion is happening.
+        //  * `owner_cursor`, the cached `owner_info.cursor.current_ptr()`, is `Some` - Must be an
+        //    actual node and slot already allocated, it is either empty or a marker type.
+        //  * `page_source_type() != PageSourceType::UserPager` - May have intervals, which are
+        //    zeroes that we could be overwriting here, but the slot itself we have found could be
+        //    empty and the interval may need splitting. For simplicity we do not attempt to check
+        //    for and handle interval splitting, and just skip reusing our slot in this case.
+        let reuse_slot = if self.target_is_owner()
+            && self.owner_info.owner.locked_or(target, &self.token).0.page_source_type()
+                != PageSourceType::UserPager
+        {
+            self.owner_cursor
+        } else {
+            None
+        };
+        let can_reuse_slot = reuse_slot.is_some();
+        let page_transaction = if let Some(slot) = reuse_slot {
+            // SAFETY: `slot` is `owner_cursor`, so per the safety invariant on that field it is the
+            // live slot at `owner_info.owner_offset` in the page list of the owner. `target` is the
+            // owner, so that is the slot at `offset` in the page list of `target`. `target` is not
+            // backed by a user pager, so has no intervals. Nothing touches the slot until the
+            // transaction is completed below.
+            unsafe {
+                target.begin_add_page_with_slot_locked(
+                    self.as_mut().project().token,
+                    offset,
+                    slot,
+                    CanOverwriteSlot::ZeroMarkerOrInterval,
+                )
+            }
+        } else {
+            target.begin_add_page_locked(
+                self.as_mut().project().token,
+                offset,
+                CanOverwriteSlot::ZeroMarkerOrInterval,
+            )
+        };
+        let mut page_transaction = match page_transaction {
+            Ok(page_transaction) => page_transaction,
+            Err(status) => {
+                core::hint::cold_path();
+                // SAFETY: The contract of `rollback_allocated_page` is that of `free_page`:
+                // `out_page` was allocated for `target` above, is still owned by this function, and
+                // is in no page queue or list.
+                unsafe { target.rollback_allocated_page(out_page) };
+                // A failed `begin_add_page_locked` can have changed the nodes of the page list of
+                // `target`, which the cursor may point into, so do not keep the cursor.
+                self.as_mut().invalidate_cursor();
+                return Err(status);
+            }
+        };
+
+        // Skip range change updates in the case where we're forking the singleton zero page so that
+        // can we use a more optimal unmap request ourselves.
+        // SAFETY: `page_transaction` was begun on `target` just above with no page list operation
+        // since, `out_page` is an `OBJECT`-state page owned by this function that is in no page
+        // queue, and per `# Safety` `deferred` was made for `target`.
+        let old = unsafe {
+            target.complete_add_page_locked(
+                self.as_mut().project().token,
+                &mut page_transaction,
+                VmPageOrMarker::from_page(out_page),
+                if source == vm_get_zero_page() { None } else { Some(deferred.as_mut()) },
+            )
+        };
+        debug_assert!(!old.is_page_or_ref());
+        if source == vm_get_zero_page() {
+            target.range_change_update_locked(
+                &self.token,
+                VmCowRange::new(offset, ::page::SIZE as u64),
+                RangeChangeOp::UnmapZeroPage,
+                Some(deferred.as_mut()),
+            );
+        }
+
+        // If asked to explicitly mark zero forks, and this is actually fork of the zero page, move
+        // to the correct queue. Discardable pages are not considered zero forks as they are always
+        // in the reclaimable page queues.
+        if self.zero_fork && source == vm_get_zero_page() && !target.is_discardable() {
+            // SAFETY: `out_page` was just added to `target`, which placed it in the page queues.
+            unsafe { pmm_page_queues().move_anonymous_to_anonymous_zero_fork(out_page) };
+        }
+
+        // This is the only path where we can allocate a new page without being a clone (clones are
+        // always cached). So we check here if we are not fully cached and if so perform a
+        // clean/invalidate to flush our zeroes. After doing this we will not touch the page via the
+        // physmap and so we can pretend there isn't an aliased mapping.
+        // There are three potential states that may exist
+        //  * VMO is cached, paged_ref might be null, we might have children -> no cache op needed
+        //  * VMO is uncached, paged_ref is not null, we have no children -> cache op needed
+        //  * VMO is uncached, paged_ref is null, we have no children -> cache op not needed /
+        //                                                                state cannot happen
+        // In the uncached case we know we have no children, since it is by definition not valid to
+        // have copy-on-write children of uncached pages. The third case cannot happen, but even if
+        // it could with no children and no paged_ref the pages cannot actually be referenced so any
+        // cache operation is pointless.
+        // The paged_ref could be null if the VmObjectPaged has been destroyed.
+        if let Some(paged) = target.get_paged_backlink_locked(&self.token)
+            && paged.get_mapping_cache_policy_locked(&self.token) != ARCH_MMU_FLAG_CACHED
+        {
+            core::hint::cold_path();
+            // SAFETY: Two operations. `out_page.paddr()`: `out_page` was just added to `target`,
+            // whose lock `self.token` proves is held, so it is a live page that is safe to inspect.
+            // `arch_clean_invalidate_cache_range`: `vaddr` is the physmap address of that page, so
+            // `[vaddr, vaddr + page::SIZE)` is a valid mapped range that does not wrap.
+            unsafe {
+                let vaddr = paddr_to_physmap(out_page.paddr());
+                arch_clean_invalidate_cache_range(vaddr.0, ::page::SIZE);
+            }
+        }
+
+        // Need to increment the cursor, but we have also potentially modified the page lists in the
+        // process of inserting the page.
+        if self.target_is_owner() {
+            // In the case of `target_is_owner()` we may have to create a node and need to establish
+            // a cursor. However, if we were able to reuse the slot and insert directly into the
+            // cursor, then we know that we already had a node and that the cursor remains valid as
+            // the page list was not otherwise modified.
+            if !can_reuse_slot {
+                self.as_mut().increment_offset_and_invalidate_cursor(::page::SIZE as u64);
+            } else {
+                // Cursor should have been updated to the new page
+                debug_assert!(self.cursor_is_page());
+                debug_assert!({
+                    // SAFETY: `cursor_is_page` was asserted above.
+                    unsafe { self.cursor_page() == out_page }
+                });
+                self.as_mut().increment_cursor();
+            }
+        } else {
+            // If `!target_is_owner()` then the owner's page list will not have been modified, so
+            // safe to just increment.
+            self.as_mut().increment_cursor();
+        }
+
+        // Return the page. We know it's in the target, since we just put it there, but let
+        // `page_as_result_no_increment` determine if that means it is actually writable or not.
+        // SAFETY: `out_page` is an `OBJECT`-state page that was just added to `target`.
+        Ok(unsafe { self.page_as_result_no_increment(out_page, true) })
+    }
+
+    /// Attempts to turn the current cursor, which must be a reference, into a page.
+    ///
+    /// # Safety
+    ///
+    /// `self.cursor_is_reference()` must be true.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, the slot that the cursor is at holds a page: `self.cursor_is_page()` is true.
+    unsafe fn cursor_reference_to_page(
+        self: Pin<&mut Self>,
+        page_request: &mut AnonymousPageRequest,
+    ) -> Result<(), Status> {
+        debug_assert!(self.cursor_is_reference());
+
+        let (owner, owner_token) = self.owner_info.owner.locked_or(self.target, &self.token);
+        // SAFETY: Per `# Safety` `cursor_is_reference()` is true, so `owner_cursor` is `Some`.
+        let mut slot = unsafe { self.owner_cursor.unwrap_unchecked() };
+        // SAFETY: Per the safety invariant on `owner_cursor`, `slot` points to a live slot of the
+        // owner's page list (this cursor is being used, so it is not one that may only be dropped),
+        // and no other reference to the slot is live as this method borrows the cursor exclusively.
+        let mut page_or_mark = VmPageOrMarkerRef::new(unsafe { slot.as_mut() });
+        // SAFETY: `page_or_mark` is the slot at `owner_info.owner_offset` in the page list of
+        // `owner`, whose lock `owner_token` proves is held, and per `# Safety` it holds a
+        // reference, which a page list slot only does for a live reference of the compressor.
+        unsafe {
+            owner.replace_reference_with_page_locked(
+                owner_token,
+                &mut page_or_mark,
+                self.owner_info.owner_offset,
+                Some(page_request),
+            )
+        }
+    }
+
+    /// Helper for generating a read request for the given maximal range.
+    fn read_request(&self, max_request_pages: u64, page_request: Pin<&PageRequest>) -> Status {
+        let (owner, owner_token) = self.owner_info.owner.locked_or(self.target, &self.token);
+        // The owner must have a page_source to be doing a read request.
+        let page_source = owner.page_source().expect("read_request requires a page source");
+        // The cursor should be explicitly empty as read requests are only for complete content
+        // absence.
+        debug_assert!(self.cursor_is_empty());
+        debug_assert!(!self.cursor_is_in_interval_zero());
+        // The total range requested should not be beyond the cursors valid range.
+        debug_assert!(self.offset + (::page::SIZE as u64) * max_request_pages <= self.end_offset);
+        debug_assert!(max_request_pages > 0);
+
+        let mut vmo_debug_info = VmoDebugInfo { vmo_id: 0, vmo_name: [0; _] };
+        // The page owner has a page source so it cannot be a hidden node, but the VmObjectPaged
+        // could have been destroyed. We could be looking up a page via a lookup in a child after
+        // the parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
+        // handle any failures requesting the pages.
+        if let Some(paged) = owner.get_paged_backlink_locked(owner_token) {
+            vmo_debug_info.vmo_id = paged.user_id();
+            // Write the name in place, rather than into a second buffer that is then copied.
+            paged.get_name_locked(
+                zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
+                owner_token,
+            );
+        }
+
+        // Try and batch more pages up to `max_request_pages`.
+        let mut request_size = max_request_pages * (::page::SIZE as u64);
+        if !self.target_is_owner() {
+            debug_assert!(self.owner_info.visible_end > self.offset);
+            // Limit the request by the number of pages that are actually visible from the `target`
+            // to owner.
+            request_size = cmp::min(request_size, self.owner_info.visible_end - self.offset);
+        }
+        // Limit `request_size` to the first page visible in the page owner to avoid requesting
+        // pages that are already present. If there is one page present in an otherwise long run of
+        // absent pages then it might be preferable to have one big page request, but for now only
+        // request absent pages. If already requesting a single page then can avoid the page list
+        // operation.
+        let owner_offset = self.owner_info.owner_offset;
+        if request_size > (::page::SIZE as u64) {
+            let _ = owner.page_list_locked(owner_token).for_every_page_in_range(
+                owner_offset,
+                owner_offset + request_size,
+                |p, offset| {
+                    debug_assert!(!p.is_parent_content());
+                    // Content should have been empty initially, so should not find anything at the
+                    // start offset.
+                    debug_assert!(offset > owner_offset);
+                    // If this is an interval sentinel, it can only be a start or slot, since we
+                    // know we started in a true gap outside of an interval.
+                    debug_assert!(
+                        !p.is_interval() || p.is_interval_slot() || p.is_interval_start()
+                    );
+                    let new_size = offset - owner_offset;
+                    // Due to the limited range of the operation, the only way this callback ever
+                    // fires is if the range is actually getting trimmed.
+                    debug_assert!(new_size < request_size);
+                    request_size = new_size;
+                    Status::STOP
+                },
+            );
+        }
+        debug_assert!(request_size >= (::page::SIZE as u64));
+
+        let status =
+            page_source.get_pages(owner_offset, request_size, page_request, vmo_debug_info);
+        // Pager page sources will never synchronously return a page.
+        debug_assert!(status.is_err());
+        let Err(status) = status else {
+            core::hint::cold_path();
+            panic!("page source synchronously returned a page");
+        };
+        status
+    }
+
+    /// Helper for generating a dirty request for the given maximal range.
+    fn dirty_request(
+        &self,
+        max_request_pages: u64,
+        page_request: Pin<&LazyPageRequest>,
+    ) -> Result<(), Status> {
+        // Dirty requests, unlike read requests, happen directly against the target, and not the
+        // owner. This is because to make something dirty you must own it. Simply checking for
+        // `target_is_owner()` is insufficient, since the cursor may have been made invalid
+        // (clearing the owner) just prior to generating this dirty request, and we do not otherwise
+        // need the cursor here.
+        // So we also validate that we have no parent, and that we have a page source.
+        debug_assert!(self.target_is_owner());
+        debug_assert!(!self.target.has_parent_locked(&self.token));
+        debug_assert!(self.target.page_source().is_some());
+        debug_assert!(max_request_pages > 0);
+        debug_assert!(self.offset + (::page::SIZE as u64) * max_request_pages <= self.end_offset);
+
+        // As we know `target` is the owner there is no need to trim the requested range to any kind
+        // of visible range, so just attempt to dirty the entire range.
+        let dirty_len = self.target.prepare_for_write_locked(
+            &self.token,
+            VmCowRange::new(self.offset, (::page::SIZE as u64) * max_request_pages),
+            page_request,
+        )?;
+        // If success is claimed then it must be the case that at least one page was dirtied,
+        // allowing us to make progress.
+        debug_assert!(dirty_len != 0 && dirty_len <= max_request_pages * (::page::SIZE as u64));
+        Ok(())
     }
 }
 
@@ -2595,6 +3752,55 @@ impl VmCowPages {
             .map(|()| unsafe { VmPagePtr::from_ffi(out_page).expect("page pointer is non-null") })
     }
 
+    /// If page is still at offset, replace it with a different page. If `with_loaned` is true,
+    /// replace with a loaned page. If `with_loaned` is false, replace with a non-loaned page and a
+    /// `page_request` is required to be provided.
+    ///
+    /// # Safety
+    ///
+    /// * `before_page` must be a valid `VmPage`, and no reference into the page list of `self` may
+    ///   be live.
+    /// * `deferred` must have been constructed for `self`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, the returned page is a valid `VmPage` in the `OBJECT` state that has replaced
+    /// `before_page` in the slot at `offset`; the page list is not otherwise modified.
+    unsafe fn replace_page_locked(
+        &self,
+        _token: &mut LockToken<'_, VmCowPagesLockClass>,
+        before_page: VmPagePtr,
+        offset: u64,
+        with_loaned: bool,
+        deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        let mut after_page = ptr::null_mut();
+        let page_request_ptr = match page_request {
+            Some(page_request) => page_request.as_raw(),
+            None => ptr::null_mut(),
+        };
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` whose lock `_token` proves is held, per
+        // `# Safety` `before_page` is a valid page and `deferred` is the live `DeferredOps` of
+        // `self`, `after_page` is valid for writing a page pointer, and `page_request_ptr` is null
+        // or points to a live `AnonymousPageRequest`.
+        let status = unsafe {
+            bindings::cpp_vm_cow_pages_replace_page_locked(
+                self.as_raw(),
+                before_page.as_ffi(),
+                offset,
+                with_loaned,
+                &raw mut after_page,
+                deferred.as_raw().cast(),
+                page_request_ptr,
+            )
+        };
+        Status::ok(status)?;
+        // SAFETY: `ReplacePageLocked` returned `ZX_OK`, so it stored the replacement page, which
+        // is a valid page, in `after_page`.
+        Ok(unsafe { VmPagePtr::from_ffi_unchecked(after_page) })
+    }
+
     /// Returns whether this `VmCowPages`'s lock is held by the current thread.
     ///
     /// Intended for `debug_assert!`s that both document and check a caller's obligation to hold
@@ -3390,6 +4596,264 @@ impl VmCowPages {
         }
     }
 
+    /// Helper function that 'forks' a page into `offset` of the current node, which must be a
+    /// visible node. If this function successfully inserts the page, it returns the page.
+    /// If `Err(Status::SHOULD_WAIT)` is returned then this indicates a transient allocation
+    /// failure that should be resolved by waiting on the `page_request` and retrying.
+    ///
+    /// The source page that is being forked has already been calculated - it is `page`, which
+    /// is currently in `page_owner` at offset `owner_offset`.
+    ///
+    /// This function is responsible for ensuring that COW clones never result in worse memory
+    /// consumption than simply creating a new VMO and memcpying the content. If `page` is not
+    /// shared at all, then this function assumes it is only accessible to this node. In that case
+    /// `page` is removed from `page_owner` and migrated into this node. Forking the page in that
+    /// case would just make `page` inaccessible, leaving `page` committed for no benefit.
+    ///
+    /// To handle memory allocation failure, this function allocates a slot in this node for the
+    /// page before modifying the source page or page list in `page_owner`. If that allocation
+    /// fails, then these are not altered.
+    ///
+    /// `page` must not be the zero-page, as there is no need to do the complex page fork logic to
+    /// reduce memory consumption in that case.
+    ///
+    /// # Safety
+    ///
+    /// * `page` must be the page in the slot at `owner_offset` of the page list of `page_owner`,
+    ///   whose lock `owner_token` proves is held, and no reference or cursor into that page list
+    ///   may be used after this returns successfully (the page may have been removed from it).
+    /// * `page_owner` must not be `self`.
+    /// * `page_owner` must be a hidden node: `page` is copied from it, or moved from it into
+    ///   `self`, without being unmapped.
+    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
+    ///   conceptually owns.
+    /// * `deferred` must have been constructed for `self`.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn clone_cow_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
+        page_owner: &VmCowPages,
+        owner_token: &mut LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        owner_offset: u64,
+        deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: &mut AnonymousPageRequest,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert!(self.lock_is_held());
+        debug_assert!(page_owner.lock_is_held());
+        debug_assert!(page != vm_get_zero_page());
+        debug_assert!(self.has_parent_locked(token));
+        // We only clone pages from hidden to visible nodes.
+        debug_assert!(page_owner.is_hidden());
+        debug_assert!(!self.is_hidden());
+        // We don't want to handle intervals here. They should only be present when this node is
+        // backed by a user pager, and such nodes don't have parents so cannot be the target of a
+        // forked page.
+        debug_assert!(self.page_source_type() == PageSourceType::Anonymous);
+
+        // Ensure this node is ready to accept a newly-allocated page. If a subsequent step fails
+        // (such as allocating the page itself), cancelling the `page_transaction` will handle any
+        // rollback logic.
+        //
+        // By the time this function returns, the transaction will be either completed or canceled.
+        let mut page_transaction =
+            self.begin_add_page_locked(token, offset, CanOverwriteSlot::EmptyOrParent)?;
+
+        let out_page;
+        // If the page is shared we must fork it, otherwise we can migrate it.
+        // SAFETY: Per `# Safety` `page` is in the page list of `page_owner`, so it is in the
+        // `OBJECT` state, and `owner_token` proves the lock guarding its share count is held.
+        let share_count = unsafe { page.get_share_count() };
+        if share_count > 0 {
+            // Create a fork of the page. This may fail due to inability to allocate a new page.
+            // The page is not writable so there is no need to unmap or protect it before reading it
+            // for the fork.
+            // SAFETY: Per `# Safety` `page` is a live page.
+            let page_paddr = unsafe { page.paddr() };
+            // SAFETY: Per `# Safety` the pages of `alloc_list` are `ALLOC`-state pages owned by
+            // the caller, and `page_paddr` is a page of the hidden node `page_owner`, which is not
+            // writable and stays in that node's page list, and so allocated and in the physmap,
+            // while `owner_token` is borrowed.
+            let forked_page = match unsafe {
+                self.allocate_copy_page(page_paddr, alloc_list, Some(page_request))
+            } {
+                Ok(forked_page) => forked_page,
+                Err(status) => {
+                    core::hint::cold_path();
+                    // SAFETY: `page_transaction` was begun on `self` above under the lock
+                    // `token` proves is held, is still active, and no page list operation on
+                    // `self` has been performed since.
+                    unsafe { self.cancel_add_page_locked(token, &mut page_transaction) };
+                    return Err(status);
+                }
+            };
+
+            // The page is now shared one less time.
+            // SAFETY: As for `get_share_count` above; `owner_token` is exclusively borrowed, so
+            // nothing else accesses the share count.
+            unsafe { page.set_share_count(share_count - 1) };
+
+            out_page = forked_page;
+        } else {
+            // Remove the page from the owner.
+            let mut removed =
+                page_owner.page_list_locked_mut(owner_token).remove_content(owner_offset);
+            page_owner.continuous_attribution_tracker_locked_mut(owner_token).decrement(1);
+            let removed_page = removed.release_page();
+            debug_assert!(removed_page == page);
+            // TODO: This could be optimized to a `change_object_offset` instead of doing a `remove`
+            // here and an insert in `complete_add_page_locked`.
+            // SAFETY: `removed_page` was owned by `page_owner`, under its lock, and so in the page
+            // queues.
+            unsafe { pmm_page_queues().remove(removed_page) };
+
+            out_page = removed_page;
+
+            // Page is being migrated from a once-pinned hidden parent into a sibling child.
+            // Sibling child must now carry the `ever_pinned` flag so that delayed reuse is
+            // correctly triggered if it later frees the page.
+            if page_owner.ever_pinned_locked(owner_token) {
+                self.set_ever_pinned_locked(token, true);
+            }
+        }
+
+        // Now that we can no longer fail to insert the new page into this node, complete the add
+        // page transaction.
+        //
+        // If the new page is different from the original page, then we must remove the original
+        // page from any mappings that reference this node or its descendants.
+        let do_range_update = out_page != page;
+        // SAFETY: `page_transaction` was begun on `self` above under the lock `token` proves is
+        // held, is still active, and no page list operation on `self` has been performed since: the
+        // removal above was from the page list of `page_owner`, which per `# Safety` is not `self`.
+        // `out_page` is an `OBJECT`-state page owned by this function that is in no page queue:
+        // either freshly forked, or just removed from `page_owner` and the page queues. Per
+        // `# Safety` `deferred` was constructed for `self`.
+        let prev_content = unsafe {
+            self.complete_add_page_locked(
+                token,
+                &mut page_transaction,
+                VmPageOrMarker::from_page(out_page),
+                if do_range_update { Some(deferred) } else { None },
+            )
+        };
+        // We should not have been trying to fork at this offset if something already existed.
+        debug_assert!(prev_content.is_empty() || prev_content.is_parent_content());
+
+        Ok(out_page)
+    }
+
+    /// Forks the zero marker `marker`, which is in `marker_owner` at offset `owner_offset`, into
+    /// `offset` of the current node, which must be a visible node, and returns the new page.
+    /// `marker_owner` must be a hidden node. If `Err(Status::SHOULD_WAIT)` is returned then this
+    /// indicates a transient allocation failure that should be resolved by waiting on the
+    /// `page_request` and retrying.
+    ///
+    /// # Safety
+    ///
+    /// * `marker` must point to the slot at `owner_offset` of the page list of `marker_owner`,
+    ///   whose lock `owner_token` proves is held, the slot must hold a marker, and no reference to
+    ///   the slot may be live. No reference or cursor into that page list may be used after this
+    ///   returns successfully (the marker may have been removed from it).
+    /// * `marker_owner` must not be `self`.
+    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
+    ///   conceptually owns.
+    /// * `deferred` must have been constructed for `self`.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn fork_marker_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
+        marker_owner: &VmCowPages,
+        owner_token: &mut LockToken<'_, VmCowPagesLockClass>,
+        mut marker: NonNull<VmPageOrMarker>,
+        owner_offset: u64,
+        deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: &mut AnonymousPageRequest,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert!(self.lock_is_held());
+        debug_assert!(marker_owner.lock_is_held());
+        debug_assert!({
+            // SAFETY: Per `# Safety` `marker` points to a live slot with no `&mut` to it.
+            unsafe { marker.as_ref() }.is_marker()
+        });
+
+        debug_assert!(self.has_parent_locked(token));
+        // We only clone pages from hidden to visible nodes.
+        debug_assert!(marker_owner.is_hidden());
+        debug_assert!(!self.is_hidden());
+        // We don't want to handle intervals here. They should only be present when this node is
+        // backed by a user pager, and such nodes don't have parents so cannot be the target of a
+        // forked page.
+        debug_assert!(self.page_source_type() == PageSourceType::Anonymous);
+
+        // Fork the zero page.
+        // SAFETY: Per `# Safety` the pages of `alloc_list` are `ALLOC`-state pages owned by the
+        // caller, and the source is the zero page.
+        let out_page = unsafe {
+            self.allocate_copy_page(vm_get_zero_page_paddr(), alloc_list, Some(page_request))
+        }?;
+
+        // Insert zero-page into our page list.
+        let mut page_transaction =
+            match self.begin_add_page_locked(token, offset, CanOverwriteSlot::ZeroMarkerOrInterval)
+            {
+                Ok(page_transaction) => page_transaction,
+                Err(status) => {
+                    core::hint::cold_path();
+                    // SAFETY: The contract of `rollback_allocated_page` is that of `free_page`:
+                    // `out_page` was allocated for `self` above, is still owned by this function,
+                    // and is in no page queue or list.
+                    unsafe { self.rollback_allocated_page(out_page) };
+                    return Err(status);
+                }
+            };
+
+        // SAFETY: `page_transaction` was begun on `self` just above with no page list operation
+        // since, and `out_page` is an `OBJECT`-state page owned by this function that is in no page
+        // queue.
+        let _old = unsafe {
+            self.complete_add_page_locked(
+                token,
+                &mut page_transaction,
+                VmPageOrMarker::from_page(out_page),
+                None,
+            )
+        };
+
+        self.range_change_update_locked(
+            token,
+            VmCowRange::new(offset, ::page::SIZE as u64),
+            RangeChangeOp::UnmapZeroPage,
+            Some(deferred),
+        );
+
+        // Move to the correct queue.
+        if self.is_discardable() {
+            // SAFETY: `out_page` was just added to `self`, which placed it in the page queues.
+            unsafe { pmm_page_queues().move_anonymous_to_anonymous_zero_fork(out_page) };
+        }
+
+        // Marker is now shared one less time.
+        // SAFETY: Per `# Safety` `marker` points to a live slot with no `&mut` to it. The slot is
+        // still live: the page list operations above were on `self`, which per `# Safety` is not
+        // `marker_owner`.
+        if unsafe { marker.as_ref() }.marker_share_count() == 0 {
+            // Remove marker from owner
+            let _ = marker_owner.page_list_locked_mut(owner_token).remove_content(owner_offset);
+        } else {
+            // SAFETY: Per `# Safety` `marker` points to a slot of `marker_owner`'s page list that
+            // no other reference is live to, which is still live as explained above, and
+            // `owner_token`, proving that node's lock is held, is exclusively borrowed.
+            unsafe { marker.as_mut() }.decrement_marker_share_count();
+        }
+
+        Ok(out_page)
+    }
+
     /// See `VmObject::get_attributed_memory_in_range`.
     #[inline]
     pub fn get_attributed_memory_in_range_locked(
@@ -3677,12 +5141,23 @@ impl VmCowPages {
         })
         .pin_chain(move |lookup| {
             if search_parent {
-                self.find_page_content_into_locked(
-                    token,
-                    lookup,
-                    offset + self.parent_offset_locked(token),
-                    ::page::SIZE as u64,
-                );
+                // SAFETY: `token` is borrowed for `'a`, so the lock of `self` stays held for as
+                // long as the `PageLookup<'a>` being initialized exists. The second clause is the
+                // safety invariant on `PageLookup::cursor`: the users of the initialized
+                // `PageLookup` uphold the conditions of `VmPageListCursor::new` for as long as its
+                // cursor, or a pointer from the cursor's `current_ptr()`, is used. The one user of
+                // this initializer, `page_would_read_zero_locked`, only reads: it calls `current()`
+                // on the result once, straight after the lookup, and does not keep the reference.
+                // The third clause is not established here: nothing here shows the thread context
+                // or which other `VmCowPages` locks the caller holds.
+                unsafe {
+                    self.find_page_content_into_locked(
+                        token,
+                        lookup,
+                        offset + self.parent_offset_locked(token),
+                        ::page::SIZE as u64,
+                    );
+                }
             }
             Ok(())
         })
@@ -3718,7 +5193,16 @@ impl VmCowPages {
         max_owner_length: u64,
     ) -> impl PinInit<PageLookup<'a>> {
         PageLookup::empty(offset, offset + max_owner_length).pin_chain(move |lookup| {
-            self.find_page_content_into_locked(token, lookup, offset, max_owner_length);
+            // SAFETY: `token` is borrowed for `'a`, so the lock of `self` stays held for as long as
+            // the `PageLookup<'a>` being initialized exists. The second clause is the safety
+            // invariant on `PageLookup::cursor`: the users of the initialized `PageLookup` uphold
+            // the conditions of `VmPageListCursor::new` for as long as its cursor, or a pointer
+            // from the cursor's `current_ptr()`, is used. The one user of this initializer,
+            // `lookup_readable_locked`, only reads, and never uses the cursor of the result: it
+            // reads `visible_end`, `owner_offset` and `owner()`.
+            // The third clause is not established here: nothing here shows the thread context or
+            // which other `VmCowPages` locks the caller holds.
+            unsafe { self.find_page_content_into_locked(token, lookup, offset, max_owner_length) };
             Ok(())
         })
     }
@@ -3726,11 +5210,28 @@ impl VmCowPages {
     /// `find_page_content_locked` searching from `lookup.owner` (or from `self` if it is empty),
     /// where `offset` is relative to that starting node, and filling in `lookup` with the result.
     ///
-    /// `lookup.cursor` must be invalid on entry, as it is for a `PageLookup::empty`; it is only
-    /// assigned if content is found.
-    fn find_page_content_into_locked<'a>(
+    /// `lookup` may be reused from a previous lookup: its `cursor`, `owner_offset` and
+    /// `visible_end` are always overwritten.
+    ///
+    /// # Safety
+    ///
+    /// * The lock of `self`, which `token` proves is held now, must stay held for as long as
+    ///   `lookup` holds the result. If `self` is the owner then `lookup.cursor` points into the
+    ///   page list of `self` with `lookup.owner` empty, so nothing in `lookup` keeps that lock
+    ///   held, and the borrow of `token` ends when this returns.
+    /// * For as long as `lookup.cursor`, or a pointer returned by its `current_ptr()`, is used, the
+    ///   conditions of [`VmPageListCursor::new`] must hold for the page list it points into: no
+    ///   node may be inserted into or removed from that list, and nothing may write to a node while
+    ///   `current()`, `for_every_contiguous()`, or `VmPageList::for_every_page_in_cursor_range()`
+    ///   holds a reference into it.
+    /// * The search may acquire the lock of each ancestor of the starting node in turn, so the
+    ///   conditions of [`LockedPtr::acquire_raw`] must hold for those acquisitions: the thread is
+    ///   in a blockable context with no spinlocks held and no active `ChainLockTransaction`, the
+    ///   caller holds the lock of none of those ancestors, and (under lockdep) every `VmCowPages`
+    ///   lock the caller holds has a lock order below that of each of them.
+    unsafe fn find_page_content_into_locked<'a>(
         &'a self,
-        token: &'a LockToken<'_, VmCowPagesLockClass>,
+        token: &LockToken<'_, VmCowPagesLockClass>,
         lookup: Pin<&mut PageLookup<'a>>,
         mut offset: u64,
         mut max_owner_length: u64,
@@ -3752,9 +5253,11 @@ impl VmCowPages {
             // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`). The cursor is either
             // stored in `lookup` alongside `cur`, which keeps holding that lock, or is not used
             // again once `cur` moves on to the parent. Nothing conflicts with it: this function
-            // only reads `c`'s page list, and only through the cursor, and a caller that is handed
-            // the cursor in `lookup` holds the same locks and only reads the list while it keeps
-            // the cursor (see `page_list_locked_ptr_unchecked`).
+            // only reads `c`'s page list, and only through the cursor, and once the cursor has been
+            // handed to the caller in `lookup`, per `# Safety` no node is inserted into or removed
+            // from that list, and no slot is written under a reference of the cursor, for as long
+            // as the cursor is used (see `page_list_locked_ptr_unchecked` and
+            // `VmPageListCursor::new`).
             let mut cursor = unsafe {
                 VmPageList::lookup_nearest_mut_cursor_raw(
                     c.page_list_locked_ptr_unchecked(c_token),
@@ -3778,7 +5281,9 @@ impl VmCowPages {
             if c.node_has_parent_content_markers()
                 && (!cursor_correct_offset || !p.is_some_and(|slot| slot.is_parent_content()))
             {
-                // `lookup.cursor` is still the invalid cursor that `lookup` was created with.
+                // `lookup` may hold the cursor of a previous lookup (see
+                // `LookupCursor::establish_cursor_slow`), so it must be explicitly invalidated.
+                *lookup.cursor = VmPageListCursor::default();
                 *lookup.owner_offset = offset;
                 *lookup.visible_end = max_owner_length + this_offset;
                 return;
@@ -3839,6 +5344,9 @@ impl VmCowPages {
             // Acquire the parent's lock before `cur`'s is released by `move_from`.
             // SAFETY: This search never releases a reference to a parent, and the `PageLookup`
             // it fills in gives its users no safe way to do so (see `LockedPtr::step_to_parent`).
+            // The parent is an ancestor of the starting node, so per `# Safety` the acquisition
+            // conditions hold for it when `parent_init` is run just below; the one lock that this
+            // search itself may hold then is that of `c`.
             let parent_init = unsafe { c.parent_lock_init_locked(c_token) };
             ksync::lock!(let parent = parent_init.expect("asserted above"));
             cur.as_mut().move_from(parent);
@@ -3847,8 +5355,10 @@ impl VmCowPages {
         // SAFETY: `c`'s lock is held (`cur`, or `token` for `self`), and `PageLookup` keeps
         // `cursor` alongside `cur` so that it is not used past the lock hold (see the invariant on
         // `PageLookup`). Nothing conflicts with it: no other access to `c`'s page list is made
-        // here, and a caller that is handed the cursor in `lookup` only reads the list while it
-        // keeps the cursor (see `page_list_locked_ptr_unchecked`).
+        // here, and once the cursor has been handed to the caller in `lookup`, per `# Safety` no
+        // node is inserted into or removed from that list, and no slot is written under a reference
+        // of the cursor, for as long as the cursor is used (see `page_list_locked_ptr_unchecked`
+        // and `VmPageListCursor::new`).
         let cursor = unsafe {
             VmPageList::lookup_mut_cursor_raw(c.page_list_locked_ptr_unchecked(c_token), offset)
         };
@@ -4474,6 +5984,64 @@ impl VmCowPages {
         // The page source will never succeed synchronously.
         debug_assert!(status.is_err());
         status.map(|()| dirty_len)
+    }
+
+    /// See `VmObjectPaged::get_lookup_cursor_locked`. `range` must be page aligned and must not be
+    /// empty.
+    ///
+    /// # Safety
+    ///
+    /// * `token` must be for the lock of `self`.
+    /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * A method of the cursor may acquire the lock of each ancestor of `self` in turn, so
+    ///   whenever one is called the conditions for those acquisitions must hold: the thread is in a
+    ///   blockable context with no spinlocks held and no active `ChainLockTransaction`, the caller
+    ///   holds the lock of none of those ancestors, and (under lockdep) every `VmCowPages` lock the
+    ///   caller holds has a lock order below that of each of them.
+    #[inline]
+    pub(super) unsafe fn get_lookup_cursor_locked<'a>(
+        &'a self,
+        token: &'a mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> impl PinInit<LookupCursor<'a>, Status> {
+        let init = move |slot: *mut LookupCursor<'a>| {
+            self.assert_canary();
+            debug_assert!(!self.is_hidden());
+            debug_assert!(!range.is_empty());
+            debug_assert!(range.is_page_aligned());
+            debug_assert!(self.life_cycle_locked(token) == LifeCycle::Alive);
+
+            if range.offset >= self.size_locked(token)
+                || !range.is_bounded_by(self.size_locked(token))
+            {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+
+            if let Some(discardable_tracker) = self.discardable_tracker() {
+                // This vmo was discarded and has not been locked yet after the discard. Do not
+                // return any pages.
+                // SAFETY: `token` is the token for the lock of `self`, which owns the tracker.
+                if unsafe { discardable_tracker.was_discarded_locked(token) } {
+                    core::hint::cold_path();
+                    return Err(Status::NOT_FOUND);
+                }
+            }
+
+            // SAFETY: Per the contract of `pin_init_from_closure`, `slot` is valid, pinned,
+            // uninitialized storage for a `LookupCursor`. Per `# Safety` `token` is the caller's
+            // token for the lock of `self`, and it is exclusively borrowed for `'a`, so that lock
+            // is held for `'a` and the caller cannot use its token while the cursor exists. That
+            // leaves the cursor, which alone holds the lock of an owner, and
+            // `LookupCursor::token_mut`, whose contract rules out the changes that
+            // `LookupCursor::new` forbids. The last two clauses of its contract are the last two of
+            // `# Safety`.
+            let Ok(()) = unsafe { LookupCursor::new(self, range).__pinned_init(slot) };
+            Ok(())
+        };
+        // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
+        // it returns `Err`.
+        unsafe { pin_init_from_closure(init) }
     }
 
     /// See `VmObject::fail_page_requests`.
@@ -6131,6 +7699,9 @@ impl VmCowPages {
     }
 
     /// See `VmObject::lookup`.
+    ///
+    /// `lookup_fn` is called while the page list of `self` is being traversed and must not modify
+    /// it.
     pub fn lookup_locked<F>(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -6171,6 +7742,9 @@ impl VmCowPages {
     }
 
     /// See `VmObject::enumerate_dirty_ranges`.
+    ///
+    /// `dirty_range_fn` is called while the page list of `self` is being traversed and must not
+    /// modify it.
     pub fn enumerate_dirty_ranges_locked<F>(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -6800,6 +8374,21 @@ impl VmCowPages {
         }
     }
 
+    /// Frees `page`, which was allocated for an insertion into this VMO that then failed. Out of
+    /// line so that this error path does not grow the functions that roll back.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid allocated page owned by this `VmCowPages` that is not in any page
+    /// queue or list.
+    #[cold]
+    #[inline(never)]
+    unsafe fn rollback_allocated_page(&self, page: VmPagePtr) {
+        // SAFETY: Per `# Safety` `page` is a valid allocated page owned by this `VmCowPages` that
+        // is not in any page queue or list, which is the contract of `free_page`.
+        unsafe { self.free_page(page) }
+    }
+
     /// Allocates a single uninitialized page from the COW `PageCache` (or directly from the PMM if
     /// the page cache is not yet initialized).
     fn cache_alloc_page(alloc_flags: u32) -> Result<VmPagePtr, Status> {
@@ -6975,6 +8564,10 @@ impl VmCowPages {
     ///
     /// `page_or_mark` must be a slot of `self`'s page list at `offset` that currently holds a
     /// valid, live compressed reference belonging to the PMM's `VmCompression` instance.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, `page_or_mark` holds a page in place of the reference.
     unsafe fn replace_reference_with_page_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -7811,7 +9404,8 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_is_range_pinned_locked(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
-/// * `lookup_fn` must point to a valid `VmObject::LookupFunction` for the duration of the call.
+/// * `lookup_fn` must point to a valid `VmObject::LookupFunction` for the duration of the call,
+///   and must not modify the page list of `this`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_lookup_locked(
@@ -7836,7 +9430,7 @@ unsafe extern "C" fn rust_vm_cow_pages_lookup_locked(
 ///
 /// * `this` must point to a valid `VmCowPages`.
 /// * `dirty_range_fn` must point to a valid `DirtyRangeEnumerateFunction` for the duration of
-///   the call.
+///   the call, and must not modify the page list of `this`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_enumerate_dirty_ranges_locked(
@@ -8051,39 +9645,6 @@ unsafe extern "C" fn rust_vm_cow_pages_alloc_page(
     let req = unsafe { page_request.as_mut() };
     this.alloc_page(req).map(|p| {
         page.write(p);
-    })
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid page-aligned
-///   physical RAM address in the physmap that is not concurrently mutated for the duration of the
-///   copy.
-/// * `alloc_list` must be null or a non-null, aligned pointer to an initialized
-///   `VmPageDoublyLinkedList` that no other code accesses for the duration of the call and that
-///   is never moved, and every page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state
-///   that the caller conceptually owns.
-/// * `request` must be null or point to a valid `AnonymousPageRequest` that no other code
-///   accesses for the duration of the call.
-/// * `clone` must point to writable, properly aligned storage for a `VmPagePtr`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_allocate_copy_page(
-    this: &VmCowPages,
-    parent_paddr: PAddr,
-    alloc_list: *mut VmPageDoublyLinkedList,
-    request: *mut AnonymousPageRequest,
-    clone: &mut MaybeUninit<VmPagePtr>,
-) -> Result<(), Status> {
-    // SAFETY: `alloc_list` is either null or valid, exclusively accessed and never moved.
-    let list = unsafe { alloc_list.as_mut().map(|l| Pin::new_unchecked(l)) };
-    // SAFETY: `request` is either null or a valid `AnonymousPageRequest` that no other
-    // code accesses for the duration of the call.
-    let req = unsafe { request.as_mut() };
-    // SAFETY: Caller upholds the `allocate_copy_page` preconditions on `parent_paddr` and
-    // `alloc_list`.
-    unsafe { this.allocate_copy_page(parent_paddr, list, req) }.map(|p| {
-        clone.write(p);
     })
 }
 
@@ -8959,9 +10520,315 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_lookup_depth_locked(cow: &VmCowPage
     cow.debug_lookup_depth_locked(&token)
 }
 
+/// Initializes `cursor` as a `LookupCursor` over `[offset, offset + len)` of `target`, which must
+/// be a page aligned range within `target` that is not empty.
+///
+/// # Safety
+///
+/// * `cursor` must point to valid, aligned, uninitialized storage for a `LookupCursor`. The
+///   storage must not be moved, copied, or reused until
+///   `rust_vm_cow_pages_lookup_cursor_destroy` has returned.
+/// * `target` must point to a valid `VmCowPages` that outlives the cursor, and the caller must
+///   hold `target.lock()` from this call until the cursor has been destroyed.
+/// * If anything other than the cursor changes the page lists, parent links, parent limits or sizes
+///   of `target`, or of the owner the cursor has locked, after the cursor has been used, the cursor
+///   must not be used again other than to destroy it.
+/// * `target` must be `LifeCycle::Alive` and must not be a hidden node.
+/// * A function that takes the cursor may acquire the lock of each ancestor of `target` in turn,
+///   so whenever one is called the caller must not hold any of them and must be in a blockable
+///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under lockdep,
+///   every `VmCowPages` lock the caller holds must have a lock order below that of each of them.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_init<'a>(
+    cursor: &mut MaybeUninit<LookupCursor<'a>>,
+    target: &'a VmCowPages,
+    offset: u64,
+    len: u64,
+) {
+    // The range is passed as two scalars and not as a `VmCowRange` because Clang and rustc lower a
+    // by-value `VmCowRange` to different LLVM types on x86-64, stopping cross-language inlining.
+    // TODO(https://fxbug.dev/537458631): Take a `VmCowRange` once cross-language inlining works.
+    let range = VmCowRange::new(offset, len);
+    // SAFETY: Two operations. `LookupCursor::new`: per the second bullet of `# Safety` the lock of
+    // `target` is held for as long as the cursor exists, which is what `'a` stands for here, and
+    // the third, fourth and fifth bullets are the other three clauses of its contract.
+    // `__pinned_init`: per the first bullet `cursor` is valid uninitialized storage at a pinned
+    // address.
+    unsafe {
+        let Ok(()) = LookupCursor::new(target, range).__pinned_init(cursor.as_mut_ptr());
+    }
+}
+
+/// # Safety
+///
+/// `cursor` must point to an initialized `LookupCursor` that will not be accessed again, and the
+/// lock of its target must still be held. This releases the lock of an ancestor of the target if
+/// the cursor holds one, so the caller must be the thread that acquired it, in a blockable thread
+/// context with no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_destroy(cursor: *mut LookupCursor<'_>) {
+    // SAFETY: The caller guarantees `cursor` is initialized and not used afterwards.
+    unsafe {
+        ptr::drop_in_place(cursor);
+    }
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_target(
+    cursor: &LookupCursor<'_>,
+) -> *mut bindings::VmCowPages {
+    cursor.target.as_raw()
+}
+
+/// Flattens the result of a `LookupCursor::require_*` method into the form that the C++
+/// `LookupCursor` wrapper receives in two registers.
+#[inline]
+fn require_result_into_ffi(
+    result: Result<RequireResult, Status>,
+) -> bindings::VmCowPagesLookupCursorRequireResult {
+    match result {
+        Ok(result) => bindings::VmCowPagesLookupCursorRequireResult {
+            page: result.page.as_ffi().expose_provenance(),
+            status: Status::result_into_raw(Ok(())),
+            writable: result.writable,
+            __bindgen_padding_0: [0; 3],
+        },
+        Err(status) => bindings::VmCowPagesLookupCursorRequireResult {
+            page: 0,
+            status: status.into_raw(),
+            writable: false,
+            __bindgen_padding_0: [0; 3],
+        },
+    }
+}
+
+/// `max_request_pages` must be non-zero and at most the number of pages left in the range of the
+/// cursor, and `page_request` must not hold an active request.
+///
+/// # Safety
+///
+/// * `cursor` must point to a live, initialized, pinned `LookupCursor` that upholds the contract
+///   of `rust_vm_cow_pages_lookup_cursor_init`.
+/// * `deferred` must point to a live, pinned `DeferredOps` that was constructed for the target of
+///   the cursor.
+/// * `page_request` must point to a live, pinned `MultiPageRequest`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_require_owned_page(
+    cursor: Pin<&mut LookupCursor<'_>>,
+    will_write: bool,
+    max_request_pages: u64,
+    deferred: Pin<&mut DeferredOps<'_>>,
+    page_request: Pin<&MultiPageRequest>,
+) -> bindings::VmCowPagesLookupCursorRequireResult {
+    // SAFETY: The C++ caller upholds the contract of `require_owned_page`.
+    require_result_into_ffi(unsafe {
+        cursor.require_owned_page(will_write, max_request_pages, deferred, page_request)
+    })
+}
+
+/// `max_request_pages` and `page_request` must be as for
+/// `rust_vm_cow_pages_lookup_cursor_require_owned_page`.
+///
+/// # Safety
+///
+/// Same as `rust_vm_cow_pages_lookup_cursor_require_owned_page`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_require_page(
+    cursor: Pin<&mut LookupCursor<'_>>,
+    will_write: bool,
+    max_request_pages: u64,
+    deferred: Pin<&mut DeferredOps<'_>>,
+    page_request: Pin<&MultiPageRequest>,
+) -> bindings::VmCowPagesLookupCursorRequireResult {
+    // SAFETY: The C++ caller upholds the contract of `require_page`.
+    require_result_into_ffi(unsafe {
+        cursor.require_page(will_write, max_request_pages, deferred, page_request)
+    })
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized, pinned `LookupCursor` that upholds the contract of
+/// `rust_vm_cow_pages_lookup_cursor_init`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_maybe_page(
+    cursor: Pin<&mut LookupCursor<'_>>,
+    will_write: bool,
+) -> Option<VmPagePtr> {
+    cursor.maybe_page(will_write)
+}
+
+/// # Safety
+///
+/// * `cursor` must point to a live, initialized, pinned `LookupCursor`.
+/// * Until `rust_vm_cow_pages_lookup_cursor_clear_alloc_list` is called on `cursor`, `alloc_list`
+///   must point to a live list that nothing other than the cursor accesses, and every page in it
+///   must be a valid `vm_page_t` in the `ALLOC` state that the caller conceptually owns. The list
+///   must never be moved again until it is destroyed, before or after that call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_give_alloc_list(
+    cursor: Pin<&mut LookupCursor<'_>>,
+    alloc_list: NonNull<VmPageDoublyLinkedList>,
+) {
+    // SAFETY: The C++ caller upholds the contract of `give_alloc_list`.
+    unsafe { cursor.give_alloc_list(alloc_list) }
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_clear_alloc_list(
+    cursor: Pin<&mut LookupCursor<'_>>,
+) {
+    cursor.clear_alloc_list()
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_zero_fork(
+    cursor: Pin<&mut LookupCursor<'_>>,
+) {
+    cursor.disable_zero_fork()
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_mark_accessed(
+    cursor: Pin<&mut LookupCursor<'_>>,
+) {
+    cursor.disable_mark_accessed()
+}
+
+/// # Safety
+///
+/// `cursor` must point to a live, initialized, pinned `LookupCursor` that upholds the contract of
+/// `rust_vm_cow_pages_lookup_cursor_init`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_establish_cursor(
+    cursor: Pin<&mut LookupCursor<'_>>,
+) {
+    cursor.establish_cursor()
+}
+
+/// Returns 1 if the cursor is valid and 0 otherwise.
+///
+/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
+/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
+/// result can reach C++ with bits 1..7 of `%al` set and read as true.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_is_cursor_valid(
+    cursor: &LookupCursor<'_>,
+) -> u8 {
+    u8::from(cursor.is_cursor_valid())
+}
+
+/// Returns 1 if the target of the cursor is the owner and 0 otherwise.
+///
+/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
+/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
+/// result can reach C++ with bits 1..7 of `%al` set and read as true.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_target_is_owner(
+    cursor: &LookupCursor<'_>,
+) -> u8 {
+    u8::from(cursor.target_is_owner())
+}
+
+/// Returns 1 if the slot that the cursor is at holds a page and 0 otherwise.
+///
+/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
+/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
+/// result can reach C++ with bits 1..7 of `%al` set and read as true.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor` that upholds the contract of
+/// `rust_vm_cow_pages_lookup_cursor_init`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_cursor_is_page(
+    cursor: &LookupCursor<'_>,
+) -> u8 {
+    u8::from(cursor.cursor_is_page())
+}
+
+/// Returns 1 if the slot that the cursor is at holds a reference and 0 otherwise.
+///
+/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
+/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
+/// result can reach C++ with bits 1..7 of `%al` set and read as true.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor` that upholds the contract of
+/// `rust_vm_cow_pages_lookup_cursor_init`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_cursor_is_reference(
+    cursor: &LookupCursor<'_>,
+) -> u8 {
+    u8::from(cursor.cursor_is_reference())
+}
+
+/// Returns the owner the cursor has locked, or null if the target of the cursor is the owner.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`. The returned `VmCowPages` is only
+/// locked, and only guaranteed to be valid, until the next operation on the cursor.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_owner(
+    cursor: &LookupCursor<'_>,
+) -> *mut bindings::VmCowPages {
+    // The C++ caller changes the owner through this pointer, so it is taken from the `LockedPtr`
+    // as a pointer, without a shared reference to the owner in between. `bindings::VmCowPages`
+    // is layout-compatible with `VmCowPages`.
+    cursor.owner_info.owner.ptr.map_or(ptr::null_mut(), |owner| owner.as_ptr().cast())
+}
+
+/// Returns the slot of the owner's page list that the cursor is at, or null if there is none.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`. The returned slot is only valid
+/// until the next operation on the cursor or modification of the owner's page list, and Rust code
+/// reaches it through the cursor in between, so it must not be written through.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_owner_cursor(
+    cursor: &LookupCursor<'_>,
+) -> Option<NonNull<VmPageOrMarker>> {
+    cursor.owner_cursor
+}
+
+/// Returns the offset of the cursor in its owner.
+///
+/// # Safety
+///
+/// `cursor` must point to a live, initialized `LookupCursor`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_owner_offset(
+    cursor: &LookupCursor<'_>,
+) -> u64 {
+    cursor.owner_info.owner_offset
+}
+
 #[cfg(ktest)]
 #[unittest::suite]
-/// Tests for the Rust port of VmCowRange, LockedPtr, and the Rust `LookupCursor` wrapper.
+/// Tests for `VmCowRange`, `LockedPtr`, and `LookupCursor`.
 mod vm_cow_pages_rs {
     use super::{LockedPtr, VmCowPages, VmCowRange};
     use crate::kernel::types::PAddr;
@@ -9082,7 +10949,9 @@ mod vm_cow_pages_rs {
             {
                 stack_try_pin_init!(
                     // SAFETY: `guard` holds `vmo`'s lock, `vmo_size` and `page_size` are
-                    // page-aligned, and `page_size` is non-zero.
+                    // page-aligned, and `page_size` is non-zero. The cow pages of `vmo` are alive
+                    // and not hidden, and have no ancestor for a cursor to lock: `vmo` was created
+                    // above by `VmObjectPaged::create` and has not been cloned.
                     let bad = unsafe {
                         vmo.get_lookup_cursor_locked(
                             guard.as_mut().token_mut(),
@@ -9097,7 +10966,8 @@ mod vm_cow_pages_rs {
             {
                 stack_try_pin_init!(
                     // SAFETY: `guard` holds `vmo`'s lock, `0` and `vmo_size` are page-aligned, and
-                    // `vmo_size` is non-zero.
+                    // `vmo_size` is non-zero. The cow pages of `vmo` are alive, not hidden and have
+                    // no ancestor, as above.
                     let cursor = unsafe {
                         vmo.get_lookup_cursor_locked(guard.as_mut().token_mut(), 0, vmo_size)
                     }
@@ -9106,37 +10976,39 @@ mod vm_cow_pages_rs {
                 expect_true!(cursor.lock_is_held());
                 cursor.as_mut().disable_mark_accessed();
 
-                // SAFETY: `paddrs` is empty, so 0 pages are requested within the 3-page window.
-                expect_eq!(unsafe { cursor.as_mut().if_exist_pages(true, &mut []) }.len(), 0);
+                // `paddrs` is empty, so 0 pages are requested within the 3-page window.
+                expect_eq!(cursor.as_mut().if_exist_pages(true, &mut []).len(), 0);
 
                 let mut paddrs = [MaybeUninit::<PAddr>::uninit(); 3];
-                // SAFETY: `paddrs.len() == 3` fits in the 3 remaining pages of `cursor`.
-                let found = unsafe { cursor.as_mut().if_exist_pages(true, &mut paddrs) };
+                // `paddrs.len() == 3` fits in the 3 remaining pages of `cursor`.
+                let found = cursor.as_mut().if_exist_pages(true, &mut paddrs);
                 expect_eq!(found.len(), 1);
 
-                // SAFETY: 2 pages remain in `cursor`'s 3-page window after `found.len() == 1`.
-                let skipped = unsafe { cursor.as_mut().skip_missing_pages() };
+                // 2 pages remain in `cursor`'s 3-page window after `found.len() == 1`.
+                let skipped = cursor.as_mut().skip_missing_pages();
                 expect_eq!(skipped, 2);
             }
 
             {
                 stack_try_pin_init!(
                     // SAFETY: `guard` holds `vmo`'s lock, `0` and `page_size` are page-aligned,
-                    // and `page_size` is non-zero.
+                    // and `page_size` is non-zero. The cow pages of `vmo` are alive, not hidden and
+                    // have no ancestor, as above.
                     let cursor = unsafe {
                         vmo.get_lookup_cursor_locked(guard.as_mut().token_mut(), 0, page_size)
                     }
                 );
                 let mut cursor = unwrap_ok!(cursor);
                 cursor.as_mut().disable_mark_accessed();
-                // SAFETY: 1 page remains in `cursor`, and page 0 was committed above.
-                expect_true!(unsafe { cursor.as_mut().maybe_page(false) }.is_some());
+                // 1 page remains in `cursor`, and page 0 was committed above.
+                expect_true!(cursor.as_mut().maybe_page(false).is_some());
             }
 
             {
                 stack_try_pin_init!(
                     // SAFETY: `guard` holds `vmo`'s lock, `page_size` and `2 * page_size` are
-                    // page-aligned, and `2 * page_size` is non-zero.
+                    // page-aligned, and `2 * page_size` is non-zero. The cow pages of `vmo` are
+                    // alive, not hidden and have no ancestor, as above.
                     let cursor = unsafe {
                         vmo.get_lookup_cursor_locked(
                             guard.as_mut().token_mut(),
@@ -9146,8 +11018,8 @@ mod vm_cow_pages_rs {
                     }
                 );
                 let mut cursor = unwrap_ok!(cursor);
-                // SAFETY: 2 pages remain in `cursor`.
-                expect_true!(unsafe { cursor.as_mut().maybe_page(false) }.is_none());
+                // 2 pages remain in `cursor`.
+                expect_true!(cursor.as_mut().maybe_page(false).is_none());
 
                 // SAFETY: `deferred` belongs to `vmo`, `1` is non-zero and fits in the 1 remaining
                 // page of `cursor`, and `page_req` has no active request.
@@ -9164,7 +11036,8 @@ mod vm_cow_pages_rs {
             {
                 stack_try_pin_init!(
                     // SAFETY: `guard` holds `vmo`'s lock, `page_size` is page-aligned, and
-                    // `page_size` is non-zero.
+                    // `page_size` is non-zero. The cow pages of `vmo` are alive, not hidden and
+                    // have no ancestor, as above.
                     let cursor = unsafe {
                         vmo.get_lookup_cursor_locked(
                             guard.as_mut().token_mut(),

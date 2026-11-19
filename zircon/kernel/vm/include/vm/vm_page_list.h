@@ -95,15 +95,6 @@ class VmPageOrMarker {
     return Pmm::Node().IndexToPage(raw_);
   }
 
-  // Returns the paddr_t of the underlying vm_page*. Is only valid to call if `IsPage` is true. Can
-  // be more efficient than performing |Page()->paddr()| as it saves a memory de-reference.
-  paddr_t PageAsPaddr() const {
-    DEBUG_ASSERT(IsPage());
-    // Do not need to mask any bits out of raw_, since Page has 0's for the type anyway.
-    static_assert(kPageType == 0);
-    return Pmm::Node().IndexToPaddr(raw_);
-  }
-
   ReferenceValue Reference() const {
     DEBUG_ASSERT(IsReference());
     return ReferenceValue(raw_ & ~BIT_MASK32(ReferenceValue::kAlignBits));
@@ -660,19 +651,8 @@ class VMPLCursor : private btree::BTree<uint64_t, VmPlnOwner>::iterator {
  public:
   VMPLCursor() : index_(kPageFanOut) {}
 
-  // See VMPLCursor::current.
-  VmPageOrMarkerRef current_ref() const {
-    if (valid()) {
-      auto [node_offset, node] = get();
-      return VmPageOrMarkerRef(&node->pages_[index_]);
-    }
-    return VmPageOrMarkerRef(nullptr);
-  }
-
   // Retrieve the current VmPageOrMarker pointed at by the cursor. This will be a nullptr if the
   // cursor is no longer valid. The slot pointed at may itself be empty.
-  // Note that it is up to the caller to know the offset, which it can track by remembering how
-  // many |step|s it has done.
   const VmPageOrMarker* current() const {
     if (valid()) {
       auto [node_offset, node] = get();
@@ -681,20 +661,8 @@ class VMPLCursor : private btree::BTree<uint64_t, VmPlnOwner>::iterator {
     return nullptr;
   }
 
-  // Move the cursor to the next entry. The next entry can then be retrieved by calling |current|,
-  // and if there is no next entry then current will return a nullptr.
-  void step() {
-    if (valid()) {
-      index_++;
-      if (index_ == kPageFanOut) {
-        inc_node();
-      }
-    }
-  }
-
   // Calls the provided callback of type [](const VmPageOrMarker*)->zx_status_t on every entry as
-  // long as they are contiguous. This is equivalent a loop calling |step| and |current|, but can
-  // produce more optimal code gen with the internal loop.
+  // long as they are contiguous.
   // The callback can return ZX_ERR_NEXT to continue, ZX_ERR_STOP to cease iteration gracefully, or
   // any other status to terminate with that status code.
   template <typename F>

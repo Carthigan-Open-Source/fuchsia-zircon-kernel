@@ -3302,23 +3302,6 @@ pub unsafe extern "C" fn rust_page_queues_move_to_reclaim_dont_need(
     unsafe { queues.move_to_reclaim_dont_need(page_ptr) };
 }
 
-/// FFI wrapper for [`PageQueues::move_anonymous_to_anonymous_zero_fork`].
-///
-/// # Safety
-///
-/// `page` must be a valid pointer meeting the preconditions of
-/// [`PageQueues::move_anonymous_to_anonymous_zero_fork`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_move_anonymous_to_anonymous_zero_fork(
-    queues: &PageQueues,
-    page: *mut vm_page_t,
-) {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-    // SAFETY: Caller upholds `move_anonymous_to_anonymous_zero_fork` preconditions.
-    unsafe { queues.move_anonymous_to_anonymous_zero_fork(page_ptr) };
-}
-
 /// FFI wrapper for [`PageQueues::compress_failed`].
 ///
 /// # Safety

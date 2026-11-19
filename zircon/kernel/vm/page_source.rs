@@ -2315,18 +2315,6 @@ pub unsafe extern "C" fn rust_page_source_recycle(src: *mut PageSource) {
     unsafe { PageSource::recycle(NonNull::new_unchecked(src)) };
 }
 
-/// FFI for `PageSource::get_pages`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_get_pages(
-    src: &PageSource,
-    offset: u64,
-    len: u64,
-    req: Pin<&PageRequest>,
-    vmo_debug_info: VmoDebugInfo,
-) -> zx_status_t {
-    Status::result_into_raw(src.get_pages(offset, len, req, vmo_debug_info))
-}
-
 /// FFI for `PageSource::on_pages_supplied`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_on_pages_supplied(src: &PageSource, offset: u64, len: u64) {
@@ -2483,14 +2471,6 @@ pub unsafe extern "C" fn rust_multi_page_request_get_anonymous(
 ) -> &mut AnonymousPageRequest {
     // SAFETY: The caller upholds the contract of `MultiPageRequest::get_anonymous`.
     unsafe { req.get_anonymous() }
-}
-
-/// FFI for `MultiPageRequest::get_read_request`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_get_read_request(
-    req: Pin<&MultiPageRequest>,
-) -> Pin<&PageRequest> {
-    req.get_read_request()
 }
 
 /// FFI for `MultiPageRequest::get_lazy_dirty_request`.
