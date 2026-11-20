@@ -29,7 +29,6 @@ use crate::platform_rs::timer::InstantMono;
 use crate::power_management::{
     ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
 };
-use crate::vm::vm_aspace::VmAspace;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -2562,7 +2561,6 @@ unsafe extern "C" {
         sched: *mut Scheduler,
         request: *const PowerLevelUpdateRequest,
     ) -> CpuMask;
-    fn cpp_vmm_context_switch(old_aspace: *mut VmAspace, new_aspace: *mut VmAspace);
 }
 
 /// Returns a pointer to the `ChainLock` embedded in `thread`.
@@ -10444,7 +10442,7 @@ impl Scheduler {
     ) {
         // SAFETY: Both `current_thread` and `next_thread` are valid and locked by
         // the caller, and interrupts are disabled on `self`'s CPU.
-        unsafe {
+        let (current_aspace, next_aspace) = unsafe {
             // Trace the activation of the next thread before context switching.
             sched_trace_context_switch(current_thread, next_thread, self.this_cpu());
 
@@ -10470,10 +10468,22 @@ impl Scheduler {
             // Because of this, it should be OK for us to directly access the aspaces
             // during the context switch, without needing to either check the thread's
             // state, or add any references to the VmAspace object.
-            let current_aspace = super::thread::active_aspace(current_thread);
-            let next_aspace = super::thread::active_aspace(next_thread);
-            if current_aspace != next_aspace {
-                cpp_vmm_context_switch(current_aspace, next_aspace);
+            (
+                super::thread::active_aspace(current_thread),
+                super::thread::active_aspace(next_thread),
+            )
+        };
+        if current_aspace != next_aspace {
+            // SAFETY: Interrupts are disabled, and `current_aspace != next_aspace`. A running
+            // thread's `Thread::aspace` is the user address space loaded in hardware (kept so by
+            // `vmm::set_active_aspace` and by this switch), so `current_aspace` is loaded on this
+            // CPU and kept alive across its final switch (see `Thread::aspace` rule #6).
+            // `next_thread`'s process (or, for a kernel thread, the caller that attached the
+            // aspace) keeps `next_aspace` initialized (`Type::User` or `Type::LowKernel`) and
+            // alive while it is loaded, i.e. until the next switch away from `next_thread`. Both
+            // references are only used for the duration of the call.
+            unsafe {
+                crate::vm::vmm::context_switch(current_aspace.as_ref(), next_aspace.as_ref());
             }
         }
 

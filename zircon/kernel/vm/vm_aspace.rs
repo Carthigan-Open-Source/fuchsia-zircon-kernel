@@ -593,11 +593,6 @@ impl VmAspace {
         ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
     }
 
-    #[inline]
-    pub(super) fn as_ffi_ptr(this: NonNull<Self>) -> *mut bindings::VmAspace {
-        this.as_ptr().cast()
-    }
-
     /// Returns a pointer to the address space `this` refers to.
     #[inline]
     pub fn as_non_null(this: &RefPtr<Self>) -> NonNull<Self> {

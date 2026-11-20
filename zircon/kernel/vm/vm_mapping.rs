@@ -3562,7 +3562,7 @@ impl VmMapping {
             va,
             vmo_offset,
             pf_flags,
-            zr::from_utf8_lossy(&fault::flags_to_string(pf_flags))
+            fault::flags_to_string(pf_flags)
         );
 
         // Need to look up the mmu flags for this virtual address, as well as how large a region

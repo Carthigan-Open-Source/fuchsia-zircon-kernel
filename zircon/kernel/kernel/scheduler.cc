@@ -27,7 +27,6 @@
 #include <kernel/scheduler_state.h>
 #include <kernel/thread.h>
 #include <ktl/utility.h>
-#include <vm/vm.h>
 
 #include <ktl/enforce.h>
 
@@ -140,11 +139,6 @@ FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_power_state_post_update_request(
   }
   sched->queue_lock_.lock().Acquire(SOURCE_TAG);
   return cpus_to_reschedule_mask;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace) {
-  vmm_context_switch(old_aspace, new_aspace);
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

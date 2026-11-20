@@ -519,7 +519,7 @@ TEST(Threads, GetInfoRuntimePageFaultAndLockContention) {
                                        page_size, &addr));
   auto unmap = fit::defer([addr, page_size] { zx::vmar::root_self()->unmap(addr, page_size); });
 
-  // Fault in the unmapped page to exercise `vmm_page_fault_handler` and `PageFaultTimer`.
+  // Fault in the unmapped page to exercise `vmm::page_fault_handler` and `PageFaultTimer`.
   *reinterpret_cast<volatile uint8_t*>(addr) = 1u;
 
   zx_info_task_runtime_t after{};

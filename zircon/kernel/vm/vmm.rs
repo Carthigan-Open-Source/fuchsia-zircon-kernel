@@ -1,25 +1,226 @@
-// Copyright 2026 The Fuchsia Authors
+// Copyright 2016 The Fuchsia Authors
+// Copyright (c) 2014 Travis Geiselbrecht
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ptr::NonNull;
-use vmm_bindings as bindings;
-
+use crate::arch_rs::vm::is_user_accessible;
+use crate::arch_rs::{InterruptDisableGuard, blocking_disallowed, ints_disabled};
+use crate::kernel::task_runtime_timers::PageFaultTimer;
+use crate::kernel::thread::{self, Thread};
+use crate::ktrace_rs::{ArgValue, KTrace};
+use crate::platform_rs::timer::timer_current_mono_ticks;
+use crate::vm::arch_vm_aspace::ArchVmAspace;
+use crate::vm::fault::{self, flag};
 use crate::vm::vm_aspace::VmAspace;
+use core::ptr::NonNull;
+use debug::{ltracef, tracef};
+use zx_status::Status;
 
-/// set the current user aspace as active on the current thread.
-/// [`None`] is a valid argument, which unmaps the current user address space
+const LOCAL_TRACE: u32 = 0;
+const TRACE_PAGE_FAULT: u32 = 0;
+
+// TODO(https://fxbug.dev/42084841): See https://fxbug.dev/42084841 for why we translate results.
+/// Helper function for translating [`thread::page_fault`] status in the context of the
+/// [`page_fault_handler`].
+///
+/// Long-term, we should eliminate this helper function.
+fn translate_page_fault_status(orig_status: Result<(), Status>, flags: u32) -> Result<(), Status> {
+    let Err(err) = orig_status else {
+        return Ok(());
+    };
+    core::hint::cold_path();
+
+    if err == thread::ZX_ERR_INTERNAL_INTR_RETRY {
+        // We were asked to suspend.
+        //
+        // Regardless of whether the fault occurred while in usermode or kernel mode, we lie to the
+        // caller.
+        //
+        // If the fault originated while the CPU was in usermode, the handler will unwind, call
+        // `thread::process_pending_signals` and suspend.  All good.
+        //
+        // If the fault occurred during a user-copy, while the CPU was in kernel mode, the user-copy
+        // will resume and the thread will re-fault if the fault has not already been resolved.
+        // This is actually a problem because if we end up attempting to wait on the re-fault path,
+        // deep down in `WaitQueueBase::block_etc_preamble`, we'll see that the thread is still
+        // signaled and return without blocking.  We can end up in an expensive busy-loop,
+        // re-faulting over and over.
+        //
+        // TODO(https://fxbug.dev/443281947): Fix the busy-loop issue described above.  Once that's
+        // been fixed or we correctly support suspend during page faults we should debug_assert!
+        // here that flags has `flag::USER`.
+        return Ok(());
+    }
+
+    if err == thread::ZX_ERR_INTERNAL_INTR_KILLED && (flags & flag::USER) != 0 {
+        // We were asked to terminate and the fault originated in usermode.
+        //
+        // Because it was usermode, we know we aren't in a usercopy.  Similar to above, lie to the
+        // caller.  The thread will unwind and terminate before returning back to usermode.
+        return Ok(());
+    }
+
+    orig_status
+}
+
+/// Internal routine used by the scheduler to swap MMU contexts.
+///
+/// `oldspace` and `newaspace` must not refer to the same address space (neither both `None` nor
+/// `Some` pointing to the same `VmAspace`).
 ///
 /// # Safety
 ///
-/// The calling CPU has a valid, initialized current thread. `aspace` remains valid while active
-/// and the previous active aspace is restored before `aspace` is destroyed.
+/// The caller must ensure that:
+/// - Interrupts are disabled on the calling CPU.
+/// - `oldspace` is the user address space currently loaded on the calling CPU (or `None` if no
+///   user address space is loaded).
+/// - `newaspace`, if `Some`, is an initialized `Type::User` or `Type::LowKernel` `VmAspace` that
+///   remains alive (not dropped/freed, so its `ArchVmAspace` is not destroyed) while it is loaded
+///   on the calling CPU.
+#[inline]
+pub unsafe fn context_switch(oldspace: Option<&VmAspace>, newaspace: Option<&VmAspace>) {
+    debug_assert!(ints_disabled());
+
+    // SAFETY: Discharged by the caller: interrupts are disabled, `oldspace` is the user address
+    // space loaded on this CPU, distinct `VmAspace`s embed distinct `ArchVmAspace`s so the old and
+    // new `ArchVmAspace`s do not match, and `newaspace`'s `ArchVmAspace` is an initialized user
+    // `ArchVmAspace` (`flags == 0` for `Type::User` and `Type::LowKernel`) that is not destroyed
+    // while loaded on this CPU.
+    unsafe {
+        ArchVmAspace::context_switch(
+            oldspace.map(VmAspace::arch_aspace),
+            newaspace.map(VmAspace::arch_aspace),
+        );
+    }
+}
+
+/// Page fault handler, called during page fault context, with interrupts enabled.
+///
+/// Enforce stack-frame isolation here so full-LTO never inlines `page_fault_handler`'s stack frame
+/// into top-level `exception_handler`, whose stack frame remains live across nested IRQs.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's current `Thread` has been constructed (`ConstructFirstThread` completed)
+///   and is in the `THREAD_RUNNING` state; if `addr` is a user-accessible address, the current
+///   thread is either a user thread or a kernel thread with an attached initialized, non-unified
+///   `Type::User` `VmAspace`.
+/// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+///   (`!blocking_disallowed()`).
+/// - No spinlocks, active `ChainLockTransaction`, conflicting `ArchVmAspace`/`VmObject` locks, or
+///   (when `pf_flags & flag::ACCESS == 0`) lockdep-tracked locks are held on the calling CPU.
+#[inline(never)]
+pub unsafe fn page_fault_handler(addr: zx_types::zx_vaddr_t, pf_flags: u32) -> Result<(), Status> {
+    debug_assert!(!ints_disabled());
+    debug_assert!(!blocking_disallowed());
+
+    // hardware fault, mark it as such
+    let flags = pf_flags | flag::HW_FAULT;
+
+    let current_thread: *mut Thread = thread::current_get();
+    // SAFETY: The caller guarantees the calling CPU has a constructed, running current `Thread`,
+    // which stays alive while it runs this function.
+    let current_thread: &Thread = unsafe { &*current_thread };
+    let start_time = timer_current_mono_ticks();
+    let trace_start_time = KTrace::timestamp();
+    // SAFETY: `current_thread` is the current thread, and `_timer` is dropped on it before this
+    // function returns.
+    let _timer = unsafe { PageFaultTimer::new(current_thread, start_time) };
+
+    if TRACE_PAGE_FAULT != 0 || LOCAL_TRACE != 0 {
+        tracef!(
+            "thread {} va {:#x}, flags {:#x} ({})\n",
+            current_thread.name(),
+            addr,
+            flags,
+            fault::flags_to_string(flags)
+        );
+    }
+
+    // Page faults never happen on kernel addresses. Double check this is a valid user address, then
+    // continue with the user aspace.
+    if !is_user_accessible(addr) {
+        core::hint::cold_path();
+        ltracef!("PageFault: Invalid virtual address {:#x}\n", addr);
+        return Err(Status::NOT_FOUND);
+    }
+
+    // page fault it
+    // SAFETY: Discharged by this function's `# Safety` contract: `is_user_accessible(addr)`
+    // returned `true` (so `!is_kernel_address(addr)`), the calling CPU has a valid running
+    // `Thread` (with an attached initialized, non-unified `Type::User` `VmAspace` for user
+    // addresses), interrupts are enabled, blocking is allowed, and no spinlocks or active
+    // `ChainLockTransaction` are held. Unless `flags` contains `flag::ACCESS`, no locks are held,
+    // so blocking on page requests is allowed; if it does, no locks conflicting with
+    // `ArchVmAspace`'s internal lock are held.
+    let status = translate_page_fault_status(unsafe { thread::page_fault(addr, flags) }, flags);
+
+    crate::ktrace_rs::complete!(
+        "kernel:vm",
+        "page_fault",
+        trace_start_time,
+        "vaddr" => ArgValue::Pointer(addr),
+        "flags" => fault::flags_to_string(flags)
+    );
+
+    status
+}
+
+/// Sets `aspace` as the active user address space on the current thread, or unmaps the current user
+/// address space if `aspace` is [`None`].
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU has a valid, initialized current [`Thread`]; if called from an interrupt or
+///   exception handler, the previous active address space is restored before returning.
+/// - The current thread's `Thread::aspace` currently matches the user address space loaded in the
+///   calling CPU's hardware MMU (i.e. not mid-context-switch and not out of sync after a raw
+///   [`thread::switch_aspace`], [`thread::current_switch_aspace`], or
+///   [`thread::current_clear_aspace`] call).
+/// - Any currently active address space being replaced remains alive until the hardware MMU switch
+///   away from it completes.
+/// - If `aspace` is `Some`, it points to an initialized `Type::User` or `Type::LowKernel`
+///   `VmAspace` that remains alive (not dropped/freed, so its `ArchVmAspace` is not destroyed)
+///   while active on the thread.
+/// - If `aspace` is `None`, the current thread can safely run without an attached user address
+///   space.
 pub unsafe fn set_active_aspace(aspace: Option<NonNull<VmAspace>>) {
-    let aspace_ptr = aspace.map_or(core::ptr::null_mut(), VmAspace::as_ffi_ptr);
-    // SAFETY: Caller attests to the preconditions.
-    unsafe { bindings::cpp_vmm_set_active_aspace(aspace_ptr) };
+    let aspace_ptr: *mut VmAspace = aspace.map_or(core::ptr::null_mut(), NonNull::as_ptr);
+    ltracef!("aspace {:p}\n", aspace_ptr);
+
+    let t = thread::current_get();
+    debug_assert!(!t.is_null());
+
+    // SAFETY: By this function's `# Safety` contract, `t` is the valid, initialized current thread.
+    if core::ptr::eq(aspace_ptr, unsafe { thread::active_aspace(t) }) {
+        return;
+    }
+
+    let _irqd = InterruptDisableGuard::new();
+    // SAFETY: By this function's `# Safety` contract, `t` is the valid, initialized current thread,
+    // `aspace` (if `Some`) remains alive while attached to it (or, if `None`, `t` can safely run
+    // without an attached user address space), and any replaced address space remains alive until
+    // the hardware MMU switch away from it completes below.
+    let old = unsafe { thread::switch_aspace(t, aspace) };
+    // SAFETY: `old` is null or the aspace that was attached to the current thread until now, which
+    // by this function's `# Safety` contract stays alive until the hardware switches away from it
+    // in `context_switch` below.
+    let old = unsafe { old.as_ref() };
+    // SAFETY: By this function's `# Safety` contract, `aspace` (if `Some`) points to a live,
+    // initialized `VmAspace` for the duration of `context_switch` below.
+    let new = unsafe { aspace.map(|a| a.as_ref()) };
+    // SAFETY: Interrupts are disabled by `_irqd`. By this function's `# Safety` contract,
+    // `Thread::aspace` matched the hardware MMU context on entry (and any intervening interrupt or
+    // exception before `_irqd` that called `set_active_aspace` restored the previous active address
+    // space before returning), so `old` is the user address space currently loaded on this CPU and
+    // still differs from `new` (`core::ptr::eq` returned `false` above and only the current thread
+    // mutates its `aspace`). By this function's `# Safety` contract, `new`, if `Some`, is an
+    // initialized `Type::User` or `Type::LowKernel` `VmAspace` that remains alive while loaded.
+    unsafe { context_switch(old, new) };
 }
 
 /// Kernel console `vmm` command implementation.
@@ -333,37 +534,4 @@ mod console {
         cmd_vmm,
         CMD_AVAIL_NORMAL
     );
-}
-
-/// Handles a hardware page fault at `addr` with `VMM_PF_FLAG_*` `pf_flags`, called from page fault
-/// context with interrupts enabled (`vmm_page_fault_handler`).
-///
-/// Stack-frame isolation under full-LTO is enforced directly via `__NO_INLINE` on C++
-/// `vmm_page_fault_handler` so `#[inline]` here compiles to a direct call without an extra
-/// trampoline frame.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - The calling CPU's current `Thread` has been constructed (`ConstructFirstThread` completed)
-///   and is in the `THREAD_RUNNING` state; if `addr` is a user-accessible address, the current
-///   thread is either a user thread or a kernel thread with an attached user `VmAspace`.
-/// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
-///   (`!blocking_disallowed()`).
-/// - No spinlocks, active `ChainLockTransaction`, conflicting `VmAspace`/`VmObject` locks, or
-///   (when `pf_flags & super::fault::flag::ACCESS == 0`) lockdep-tracked locks are held on the
-///   calling CPU.
-#[inline]
-pub unsafe fn page_fault_handler(
-    addr: zx_types::zx_vaddr_t,
-    pf_flags: u32,
-) -> Result<(), zx_status::Status> {
-    debug_assert!(!crate::arch_rs::ints_disabled());
-    debug_assert!(!crate::arch_rs::blocking_disallowed());
-    // SAFETY: Discharged by this function's `# Safety` contract: the calling CPU has a valid
-    // running `Thread` (with an attached user `VmAspace` for user addresses), interrupts are
-    // enabled, blocking is allowed, and no spinlocks, active `ChainLockTransaction`, conflicting VM
-    // locks, or disallowed lockdep-tracked locks are held.
-    let status = unsafe { bindings::cpp_vmm_page_fault_handler(addr, pf_flags) };
-    zx_status::Status::ok(status)
 }

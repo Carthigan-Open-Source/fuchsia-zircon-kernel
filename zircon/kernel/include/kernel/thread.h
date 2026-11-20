@@ -62,8 +62,6 @@ struct Thread;
 static inline Thread* arch_get_current_thread();
 static inline void arch_set_current_thread(Thread*);
 
-static inline fbl::NullLock is_current_thread_token;
-
 // TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
 // CFI between Clang C++ and rustc is supported in the kernel.
 typedef int (*thread_start_routine)(void* arg) [[clang::cfi_unchecked_callee]];
@@ -604,7 +602,6 @@ cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
 cpu_num_t rust_thread_last_cpu(const Thread* thread);
 cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 VmAspace* rust_thread_get_aspace_ref_locked(const Thread* thread);
-zx_status_t rust_thread_current_page_fault(vaddr_t va, uint flags);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
 void rust_thread_current_yield();
 void rust_thread_current_preempt();
@@ -669,10 +666,6 @@ struct Thread : public ChainLockable {
 
   // Internal initialization routines. Eventually, these should be private.
   void SecondaryCpuInitEarly() { rust_thread_secondary_cpu_init_early(this); }
-
-  void AssertIsCurrentThread() const TA_ASSERT(is_current_thread_token) {
-    DEBUG_ASSERT(this == Thread::Current::Get());
-  }
 
   static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
 
@@ -838,19 +831,12 @@ struct Thread : public ChainLockable {
 
     static VmAspace* active_aspace() { return Thread::Current::Get()->aspace_; }
 
-    static VmAspace* switch_aspace(VmAspace* aspace) TA_NO_THREAD_SAFETY_ANALYSIS {
-      return Thread::Current::Get()->switch_aspace(aspace);
-    }
-
-    // These functions handle faults on the address space containing va. If there is no
+    // This function handles faults on the address space containing va. If there is no
     // aspace that contains va, or we don't have access to it, a ZX_ERR_NOT_FOUND is returned.
     //
-    // Calling any of these methods on a pure kernel thread (i.e. one without an associated
+    // Calling this method on a pure kernel thread (i.e. one without an associated
     // `ThreadDispatcher`) is a programming error.
     // May block on page requests and must be called without locks held.
-    static zx_status_t PageFault(vaddr_t va, uint flags) {
-      return rust_thread_current_page_fault(va, flags);
-    }
     static zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
       return rust_thread_current_soft_fault_in_range(va, flags, len);
     }
@@ -998,13 +984,6 @@ struct Thread : public ChainLockable {
   fbl::RefPtr<T> GetAspaceRefLocked() const TA_REQ_SHARED(get_lock()) {
     return fbl::ImportFromRawPtr<T>(rust_thread_get_aspace_ref_locked(this));
   }
-  VmAspace* aspace() TA_REQ(is_current_thread_token) { return aspace_; }
-  const VmAspace* aspace() const TA_REQ(is_current_thread_token) { return aspace_; }
-  VmAspace* switch_aspace(VmAspace* aspace) TA_REQ(is_current_thread_token) {
-    VmAspace* old_aspace = aspace_;
-    aspace_ = aspace;
-    return old_aspace;
-  }
 
   // Returns the currently active address space, which is the address space currently hosting
   // page tables for the thread.
@@ -1013,7 +992,7 @@ struct Thread : public ChainLockable {
   // resolving faults, as it may be a unified aspace that does not keep track of its own mappings.
   //
   // Kernel-only thread -- This will return nullptr, unless a caller has explicitly set aspace_
-  // using `switch_aspace`, which is done by a few kernel unittests.
+  // using Rust `thread::current_switch_aspace`, which is done by a few kernel unittests.
   //
   // User thread -- If the thread is in Restricted Mode, this will return the restricted aspace.
   // Otherwise, it will return the process's normal aspace.

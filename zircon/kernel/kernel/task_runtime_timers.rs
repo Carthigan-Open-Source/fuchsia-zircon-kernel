@@ -15,14 +15,11 @@ use crate::platform_rs::timer::{InstantMonoTicks, timer_current_mono_ticks};
 /// contention runtime statistics of the given thread's `ThreadDispatcher`, if it has one.
 ///
 /// This guard is `!Send` and `!Sync` because it must be dropped on `current_thread`.
-#[repr(C)]
 pub struct ContentionTimer<'a> {
     current_thread: &'a Thread,
     start_ticks: InstantMonoTicks,
     _marker: PhantomData<*mut ()>,
 }
-
-zr::static_assert_size_and_align!(ContentionTimer<'_>, 16, 8);
 
 impl<'a> ContentionTimer<'a> {
     /// Starts timing contention for `current_thread` from `start_ticks`.
@@ -57,14 +54,11 @@ impl Drop for ContentionTimer<'_> {
 /// fault runtime statistics of the given thread's `ThreadDispatcher`, if it has one.
 ///
 /// This guard is `!Send` and `!Sync` because it must be dropped on `current_thread`.
-#[repr(C)]
 pub struct PageFaultTimer<'a> {
     current_thread: &'a Thread,
     start_ticks: InstantMonoTicks,
     _marker: PhantomData<*mut ()>,
 }
-
-zr::static_assert_size_and_align!(PageFaultTimer<'_>, 16, 8);
 
 impl<'a> PageFaultTimer<'a> {
     /// Starts timing a page fault for `current_thread` from `start_ticks`.
@@ -94,46 +88,13 @@ impl Drop for PageFaultTimer<'_> {
     }
 }
 
-/// Drops `timer` in place.
-///
-/// # Safety
-///
-/// `timer` must point to a valid, initialized [`ContentionTimer`] whose `current_thread` is the
-/// current thread and remains alive for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_contention_timer_destroy(timer: *mut ContentionTimer<'_>) {
-    // SAFETY: Caller guarantees `timer` is valid to drop in place.
-    unsafe {
-        core::ptr::drop_in_place(timer);
-    }
-}
-
-/// Drops `timer` in place.
-///
-/// # Safety
-///
-/// `timer` must point to a valid, initialized [`PageFaultTimer`] whose `current_thread` is the
-/// current thread and remains alive for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_fault_timer_destroy(timer: *mut PageFaultTimer<'_>) {
-    // SAFETY: Caller guarantees `timer` is valid to drop in place.
-    unsafe {
-        core::ptr::drop_in_place(timer);
-    }
-}
-
 /// Task runtime timers unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "task_runtime_timers")]
 mod tests {
-    use core::mem::ManuallyDrop;
-
     use unittest::expect_true;
 
-    use super::{
-        ContentionTimer, PageFaultTimer, rust_contention_timer_destroy,
-        rust_page_fault_timer_destroy,
-    };
+    use super::{ContentionTimer, PageFaultTimer};
     use crate::kernel::thread::{ThreadPtr, current_get};
     use crate::platform_rs::timer::timer_current_mono_ticks;
 
@@ -151,12 +112,6 @@ mod tests {
         unsafe {
             let _contention = ContentionTimer::new(current, start);
             let _page_fault = PageFaultTimer::new(current, start);
-
-            let mut contention_ffi = ManuallyDrop::new(ContentionTimer::new(current, start));
-            rust_contention_timer_destroy(&raw mut *contention_ffi);
-
-            let mut page_fault_ffi = ManuallyDrop::new(PageFaultTimer::new(current, start));
-            rust_page_fault_timer_destroy(&raw mut *page_fault_ffi);
         }
     }
 }

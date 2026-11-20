@@ -84,7 +84,6 @@ void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
 
 cpu_mask_t cpp_scheduler_power_state_post_update_request(
     Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
-void cpp_vmm_context_switch(VmAspace* old_aspace, VmAspace* new_aspace);
 
 void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
 void rust_scheduler_unblock_list(Thread::UnblockList* list);

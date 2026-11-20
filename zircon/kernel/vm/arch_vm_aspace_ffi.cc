@@ -107,6 +107,9 @@ FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_arch_set_asid(ArchVmAspace* aspace, ui
 FFI_ALWAYS_INLINE vaddr_t cpp_arch_vm_aspace_next_user_page_table_offset(vaddr_t va) {
   return ArchVmAspace::NextUserPageTableOffset(va);
 }
+FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_context_switch(ArchVmAspace* from, ArchVmAspace* to) {
+  ArchVmAspace::ContextSwitch(from, to);
+}
 FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(
     VmPageDoublyLinkedList* mmu_pages) {
   ArchVmAspace::HandoffPageTablesFromPhysboot(mmu_pages);

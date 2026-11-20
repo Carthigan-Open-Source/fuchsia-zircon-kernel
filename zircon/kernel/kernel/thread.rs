@@ -345,10 +345,10 @@ pub const THREAD_SIGNAL_POLICY_KILL: u32 = 1 << 6;
 // )
 
 /// `ZX_ERR_INTERNAL_INTR_KILLED`; `zx_status::Status` has no named constant for it.
-const ZX_ERR_INTERNAL_INTR_KILLED: Status =
+pub const ZX_ERR_INTERNAL_INTR_KILLED: Status =
     Status::err_from_raw(zx_types::ZX_ERR_INTERNAL_INTR_KILLED);
 /// `ZX_ERR_INTERNAL_INTR_RETRY`, an alias of `ZX_ERR_INTERRUPTED_RETRY`.
-const ZX_ERR_INTERNAL_INTR_RETRY: Status = Status::INTERRUPTED_RETRY;
+pub const ZX_ERR_INTERNAL_INTR_RETRY: Status = Status::INTERRUPTED_RETRY;
 
 /// Process and thread koids for a tracing thread reference.
 #[repr(C)]
@@ -8606,10 +8606,10 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
 /// # Safety
 ///
 /// * Must be called from thread context (`current_get()` non-null and initialized).
-/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
-///   that has explicitly attached a user `VmAspace` (e.g. in unit tests via
-///   [`current_switch_aspace`]).
-/// * The caller must not hold any locks that disallow blocking on page requests.
+/// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
+///   a user thread or a kernel thread that has explicitly attached an initialized, non-unified
+///   `Type::User` `VmAspace` (e.g. in unit tests via [`current_switch_aspace`]).
+/// * The caller must satisfy `resolve_fault`'s locking and blocking preconditions.
 #[inline]
 unsafe fn current_fault(
     va: usize,
@@ -8666,15 +8666,31 @@ unsafe fn current_fault(
 ///
 /// # Safety
 ///
-/// * Must be called from thread context (`current_get()` non-null and initialized).
-/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
-///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
-///   user address is undefined behavior).
-/// * May block on page requests and must be called without locks held.
+/// * Must be called from thread context (`current_get()` non-null, initialized, and in
+///   `THREAD_RUNNING`) with interrupts enabled (`!ints_disabled()`), blocking permitted
+///   (`!blocking_disallowed()`), and no spinlocks or active `ChainLockTransaction` held.
+/// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
+///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
+///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
+///   undefined behavior).
+/// * Unless `flags` contains [`fault::flag::ACCESS`](crate::vm::fault::flag::ACCESS), may block on
+///   page requests and must be called without locks held. An access fault only updates the
+///   accessed flag (see [`VmAspace::accessed_fault`]) and never blocks on page requests, so it
+///   only requires that no locks that conflict with `ArchVmAspace`'s internal lock are held.
 #[inline]
 pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
-    // SAFETY: Upheld by the caller.
-    unsafe { current_fault(va, |aspace| aspace.page_fault(va, flags)) }
+    let resolve = |aspace: &VmAspace| {
+        // SAFETY: `current_fault` returns early on kernel addresses and selects a live,
+        // initialized, non-unified `Type::User` `VmAspace` (`aspace_at(va)` / `restricted_aspace`
+        // for user threads, or the caller's attached initialized, non-unified `Type::User`
+        // `VmAspace` for kernel threads). The caller upholds the thread-state, interrupt,
+        // blocking, and locking preconditions of `VmAspace::page_fault`.
+        unsafe { aspace.page_fault(va, flags) }
+    };
+    // SAFETY: Discharged by the caller: called from thread context on a valid running `Thread`,
+    // with an attached initialized, non-unified `Type::User` `VmAspace` if a kernel thread faults
+    // on a non-kernel address, and satisfying `resolve`'s locking/blocking preconditions.
+    unsafe { current_fault(va, resolve) }
 }
 
 /// Handles a soft fault on the address space containing `va` for the current thread.
@@ -8685,9 +8701,10 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// # Safety
 ///
 /// * Must be called from thread context (`current_get()` non-null and initialized).
-/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
-///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
-///   user address is undefined behavior).
+/// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
+///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
+///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
+///   undefined behavior).
 /// * May block on page requests and must be called without locks held.
 #[cold]
 pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
@@ -8704,9 +8721,10 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// # Safety
 ///
 /// * Must be called from thread context (`current_get()` non-null and initialized).
-/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
-///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
-///   user address is undefined behavior).
+/// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
+///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
+///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
+///   undefined behavior).
 /// * May block on page requests and must be called without locks held.
 #[inline]
 pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(), Status> {
@@ -8722,10 +8740,11 @@ pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(
 /// # Safety
 ///
 /// * Must be called from thread context (`current_get()` non-null and initialized).
-/// * If `va` is a user address, the current thread must either be a user thread or a kernel thread
-///   with an attached user `VmAspace` (calling this on a pure kernel thread with no `aspace` for a
-///   user address is undefined behavior).
-/// * May block on page requests and must be called without locks held.
+/// * If `va` is not a kernel address (`!is_kernel_address(va)`), the current thread must either be
+///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
+///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
+///   undefined behavior).
+/// * Must not hold any locks that conflict with `ArchVmAspace`'s internal lock.
 #[inline]
 pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
     // SAFETY: Upheld by the caller.
@@ -9540,7 +9559,7 @@ pub unsafe fn is_user_thread(thread: *const Thread) -> bool {
 /// resolving faults, as it may be a unified aspace that does not keep track of its own mappings.
 ///
 /// Kernel-only thread -- This will return null, unless a caller has explicitly set the aspace
-/// using `switch_aspace`, which is done by a few kernel unittests.
+/// using [`current_switch_aspace`], which is done by a few kernel unittests.
 ///
 /// User thread -- If the thread is in Restricted Mode, this will return the restricted aspace.
 /// Otherwise, it will return the process's normal aspace.
@@ -9562,8 +9581,8 @@ pub unsafe fn active_aspace(thread: *mut Thread) -> *mut VmAspace {
     debug_assert!(!thread.is_null());
     // SAFETY: Caller guarantees `thread` points to a valid `Thread` that is either the current
     // thread or one of the two threads of a context switch in progress. Relaxed ordering suffices
-    // because only the thread itself mutates `aspace` (`switch_aspace`), or the thread lock is held
-    // during context switch.
+    // because only the thread itself mutates `aspace` (`switch_aspace_raw`), or the thread lock is
+    // held during context switch.
     unsafe { (*thread).aspace.load(Ordering::Relaxed) }
 }
 
@@ -9588,7 +9607,7 @@ pub unsafe fn current_restricted_state() -> *mut RestrictedState {
 /// resolving faults, as it may be a unified aspace that does not keep track of its own mappings.
 ///
 /// Kernel-only thread -- This will return `None`, unless a caller has explicitly set `aspace_`
-/// using `switch_aspace`, which is done by a few kernel unittests.
+/// using [`current_switch_aspace`], which is done by a few kernel unittests.
 ///
 /// User thread -- If the thread is in Restricted Mode, this will return the restricted aspace.
 /// Otherwise, it will return the process's normal aspace.
@@ -9618,6 +9637,33 @@ pub unsafe fn current_active_aspace_ptr() -> Option<NonNull<VmAspace>> {
     NonNull::new(unsafe { active_aspace(current_get()) })
 }
 
+/// Replaces `thread`'s address space pointer with `aspace` and returns the previous pointer without
+/// performing a hardware context switch.
+///
+/// Used by [`set_active_aspace`](crate::vm::vmm::set_active_aspace) so it can reuse an already
+/// fetched `current_get()` pointer and avoid branching on `Some`/`None`.
+///
+/// # Safety
+///
+/// - `thread` must be the calling CPU's valid, initialized current [`Thread`].
+/// - If `aspace` is `Some`, it must point to a valid `VmAspace` that remains alive while attached
+///   to `thread`.
+/// - If `aspace` is `None`, `thread` must be able to safely run without an attached user address
+///   space.
+/// - Any replaced address space must remain valid until any hardware MMU switch or reschedule away
+///   from it completes.
+#[inline(always)]
+pub unsafe fn switch_aspace(
+    thread: *mut Thread,
+    aspace: Option<NonNull<VmAspace>>,
+) -> *mut VmAspace {
+    let ptr = aspace.map_or(core::ptr::null_mut(), NonNull::as_ptr);
+    // SAFETY: Discharged by caller: `thread` is the valid current `Thread`, `ptr` is null or
+    // remains valid while attached, and any replaced address space remains valid until any hardware
+    // MMU switch or reschedule completes.
+    unsafe { switch_aspace_raw(thread, ptr) }
+}
+
 /// Switches the current thread's address space pointer without performing a hardware context
 /// switch.
 ///
@@ -9631,7 +9677,7 @@ pub unsafe fn current_switch_aspace(aspace: &fbl::RefPtr<VmAspace>) -> *mut VmAs
     let ptr = fbl::RefPtr::as_ptr(aspace).cast_mut();
     // SAFETY: Caller guarantees a valid current `Thread` and that `aspace` remains valid while
     // attached to it.
-    unsafe { current_switch_aspace_raw(ptr) }
+    unsafe { switch_aspace_raw(current_get(), ptr) }
 }
 
 /// Clears the current thread's address space pointer without performing a hardware context
@@ -9650,31 +9696,30 @@ pub unsafe fn current_clear_aspace() -> *mut VmAspace {
     // SAFETY: Caller guarantees a valid current `Thread` and that clearing its address space
     // pointer (and keeping any replaced address space valid until switch/reschedule completes) is
     // valid.
-    unsafe { current_switch_aspace_raw(core::ptr::null_mut()) }
+    unsafe { switch_aspace_raw(current_get(), core::ptr::null_mut()) }
 }
 
-/// Replaces the current thread's `aspace` pointer with `aspace` and returns the previous pointer
-/// (`Thread::Current::switch_aspace`).
+/// Replaces `thread`'s `aspace` pointer with `aspace` and returns the previous pointer.
 ///
 /// # Safety
 ///
-/// The calling CPU must have a valid, initialized current [`Thread`], `aspace` must be null or
-/// remain valid while attached to the current thread, and any replaced address space must remain
-/// valid until any hardware MMU switch or reschedule away from it completes.
-#[inline]
-unsafe fn current_switch_aspace_raw(aspace: *mut VmAspace) -> *mut VmAspace {
-    let t = current_get();
-    debug_assert!(!t.is_null());
-    // `Relaxed` ordering suffices: `(*t).aspace` is only mutated by the current thread (so no
-    // concurrent writers exist, and atomic load/store avoids data races without holding `t`'s lock
-    // or the scheduler lock). Cross-CPU readers (`Thread::get_aspace_ref`, `dump_thread_raw`) may
-    // load it concurrently via `Relaxed` atomic load; callers must ensure any attached `VmAspace`
-    // remains valid while attached and until any hardware MMU switch or reschedule completes.
-    // SAFETY: Caller guarantees `t` is the live current `Thread`; raw field projection avoids
+/// `thread` must be the calling CPU's valid, initialized current [`Thread`], `aspace` must be null
+/// or remain valid while attached to `thread`, and any replaced address space must remain valid
+/// until any hardware MMU switch or reschedule away from it completes.
+#[inline(always)]
+unsafe fn switch_aspace_raw(thread: *mut Thread, aspace: *mut VmAspace) -> *mut VmAspace {
+    debug_assert!(!thread.is_null());
+    // `Relaxed` ordering suffices: `(*thread).aspace` is only mutated by the current thread (so no
+    // concurrent writers exist, and atomic load/store avoids data races without holding `thread`'s
+    // lock or the scheduler lock). Cross-CPU readers (`Thread::get_aspace_ref`, `dump_thread_raw`)
+    // may load it concurrently via `Relaxed` atomic load; callers must ensure any attached
+    // `VmAspace` remains valid while attached and until any hardware MMU switch or reschedule
+    // completes.
+    // SAFETY: Caller guarantees `thread` is the live current `Thread`; raw field projection avoids
     // forming `&Thread`.
     unsafe {
-        let old = (*t).aspace.load(Ordering::Relaxed);
-        (*t).aspace.store(aspace, Ordering::Relaxed);
+        let old = (*thread).aspace.load(Ordering::Relaxed);
+        (*thread).aspace.store(aspace, Ordering::Relaxed);
         old
     }
 }
@@ -10237,17 +10282,6 @@ pub unsafe extern "C" fn rust_thread_get_aspace_ref_locked(thread: &Thread) -> *
     unsafe { ChainLockProof::assume_synchronized_read_only(thread) }
         .get_aspace_ref_locked()
         .map_or(core::ptr::null_mut(), |aspace| RefPtr::into_raw(aspace).cast_mut())
-}
-
-/// Forwards C++ `Thread::Current::PageFault`.
-///
-/// # Safety
-///
-/// Same requirements as [`page_fault`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_page_fault(va: usize, flags: u32) -> zx_status_t {
-    // SAFETY: Upheld by the caller.
-    Status::result_into_raw(unsafe { page_fault(va, flags) })
 }
 
 /// Forwards C++ `Thread::Current::SoftFaultInRange`.
@@ -13566,7 +13600,7 @@ mod tests {
             // SAFETY: The current thread is live and interrupts are disabled.
             let after_clear = unsafe { super::active_aspace(current_get()) };
             // SAFETY: Restoring the original `aspace` pointer before re-enabling interrupts.
-            let _ = unsafe { super::current_switch_aspace_raw(orig) };
+            let _ = unsafe { super::switch_aspace_raw(current_get(), orig) };
             // SAFETY: The current thread is live and interrupts are disabled.
             let after_restore = unsafe { super::active_aspace(current_get()) };
             (orig, after_set, cleared, after_clear, after_restore)

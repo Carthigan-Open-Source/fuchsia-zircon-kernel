@@ -638,6 +638,31 @@ impl ArchVmAspace {
         unsafe { bindings::cpp_arch_vm_aspace_next_user_page_table_offset(va) }
     }
 
+    /// Switches the user MMU hardware context of the current CPU from `from` to `to`, where `None`
+    /// means no user address space (`ArchVmAspace::ContextSwitch`).
+    ///
+    /// `from` and `to` must not refer to the same address space (neither both `None` nor `Some`
+    /// pointing to the same `ArchVmAspace`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - Interrupts are disabled on the calling CPU.
+    /// - `from` is the user address space currently loaded on the calling CPU (or `None` if no
+    ///   user address space is loaded).
+    /// - `to`, if `Some`, is an initialized user `ArchVmAspace` (`flags == 0`, not kernel or
+    ///   guest-physical) that is not destroyed while it is loaded on the calling CPU.
+    #[inline]
+    pub unsafe fn context_switch(from: Option<&Self>, to: Option<&Self>) {
+        let from = from.map_or(core::ptr::null_mut(), Self::as_ffi_ptr);
+        let to = to.map_or(core::ptr::null_mut(), Self::as_ffi_ptr);
+        debug_assert!(from != to);
+        // SAFETY: Discharged by the caller: interrupts are disabled, `from` is the user address
+        // space loaded on this CPU, and `to` (if non-null) is an initialized user `ArchVmAspace`
+        // that is not destroyed while loaded on this CPU.
+        unsafe { bindings::cpp_arch_vm_aspace_context_switch(from, to) }
+    }
+
     /// Transfer ownership of pre-PMM kernel page table pages from physboot to the arch VM
     /// backend.
     ///

@@ -57,6 +57,7 @@ paddr_t cpp_arch_vm_aspace_arch_table_phys(ArchVmAspace* aspace);
 void cpp_arch_vm_aspace_arch_set_asid(ArchVmAspace* aspace, uint16_t asid);
 #endif
 vaddr_t cpp_arch_vm_aspace_next_user_page_table_offset(vaddr_t va);
+void cpp_arch_vm_aspace_context_switch(ArchVmAspace* from, ArchVmAspace* to);
 void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(VmPageDoublyLinkedList* mmu_pages);
 
 __END_CDECLS

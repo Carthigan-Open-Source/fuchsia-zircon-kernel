@@ -67,8 +67,6 @@
 #define VM_KTRACE_INSTANT(level, string, args...) \
   KTRACE_INSTANT_ENABLE(VM_KTRACE_LEVEL_ENABLED(level), "kernel:vm", string, ##args)
 
-class VmAspace;
-
 // kernel address space
 static_assert(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE, "");
 
@@ -91,14 +89,5 @@ __CONST vaddr_t vm_get_kernel_heap_base();
 __CONST size_t vm_get_kernel_heap_size();
 
 __END_CDECLS
-
-// internal kernel routines below, do not call directly
-
-// internal routine by the scheduler to swap mmu contexts
-void vmm_context_switch(VmAspace* oldspace, VmAspace* newaspace);
-
-// set the current user aspace as active on the current thread.
-// NULL is a valid argument, which unmaps the current user address space
-void vmm_set_active_aspace(VmAspace* aspace);
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
