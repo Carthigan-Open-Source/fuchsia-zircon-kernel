@@ -54,7 +54,7 @@ use crate::platform_rs::timer::{
 };
 use crate::psci::{
     CpuPoweredDown, PsciCpuSuspendMaxScope, PsciSuspendMode, psci_cpu_suspend,
-    psci_is_cpu_suspend_supported, psci_is_set_suspend_mode_supported,
+    psci_get_suspend_mode, psci_is_cpu_suspend_supported, psci_is_set_suspend_mode_supported,
     psci_is_system_suspend_supported, psci_might_powerdown, psci_select_cpu_suspend_power_state,
     psci_set_suspend_mode, psci_system_suspend,
 };
@@ -99,10 +99,6 @@ static HALTED: AtomicBool = AtomicBool::new(false);
 /// Whether this platform implementation supports CPU suspend. Written on the boot CPU before the
 /// secondary CPUs start, and never afterwards.
 static CPU_SUSPEND_SUPPORTED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
-
-/// Whether PSCI OS-initiated suspend mode was enabled. Written on the boot CPU before the
-/// secondary CPUs start, and never afterwards.
-static OSI_SUSPEND_ENABLED: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
 /// Whether this platform implementation supports system suspend. Written on the boot CPU before
 /// the secondary CPUs start, and never afterwards.
@@ -266,7 +262,7 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
     // Power-domain idle states use OS-initiated coordination (`CONTROL_REGION` only passes
     // `last_to_enter = true` on the last CPU), so only request them when OSI mode was enabled; see
     // `platform_init`.
-    let max_scope = if OSI_SUSPEND_ENABLED.load() && allow_domain {
+    let max_scope = if psci_get_suspend_mode() == PsciSuspendMode::OsInitiated && allow_domain {
         PsciCpuSuspendMaxScope::CpuAndMore
     } else {
         PsciCpuSuspendMaxScope::CpuOnly
@@ -845,7 +841,6 @@ pub unsafe fn platform_init() {
                 now = current_mono_time();
             }
             if status.is_ok() {
-                OSI_SUSPEND_ENABLED.store(true);
                 dprintf!(
                     INFO,
                     "PSCI: using OS initiated suspend mode (after {} us)\n",
@@ -854,8 +849,8 @@ pub unsafe fn platform_init() {
             } else if status == Err(Status::NOT_SUPPORTED) {
                 dprintf!(INFO, "PSCI: OS initiated suspend mode not supported\n");
             } else if status == Err(Status::ACCESS_DENIED) {
-                // Leave `OSI_SUSPEND_ENABLED` false so `platform_suspend_cpu` clamps requests to
-                // CPU-level idle states, since firmware in platform-coordinated mode may reject
+                // Leave PSCI in platform-coordinated mode so `platform_suspend_cpu` clamps requests
+                // to CPU-level idle states, since firmware in platform-coordinated mode may reject
                 // OS-initiated power-domain state IDs. Log unconditionally so any power regression
                 // can be traced back here.
                 kprint!(

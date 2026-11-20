@@ -21,6 +21,7 @@ kernel_rust_mod("iris-rs") {
     "//src/lib/kalloc",
     "//src/lib/ksync",
     "//src/lib/regio",
+    "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/dev/psci:psci-rs",
     "//zircon/kernel/lib/debug",

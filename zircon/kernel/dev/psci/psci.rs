@@ -13,13 +13,16 @@
 
 use crate::arch_rs::arm64::smccc::{arm_smccc_hvc, arm_smccc_smc};
 use crate::arch_rs::arm64::{
-    arch_curr_cpu_num, arm64_get_boot_el, arm64_secondary_resume_start_paddr,
+    arch_curr_cpu_num, arch_max_num_cpus, arm64_get_boot_el, arm64_secondary_resume_start_paddr,
 };
 use crate::arch_rs::ints_disabled;
 use crate::counters;
 use crate::pdev_power::{PdevPowerOps, PowerCpuState, PowerRebootFlags, pdev_register_power};
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use debug::{dprintf, ltrace_entry, ltracef};
+#[cfg(ktest)]
+use unittest as _;
 use zbi::{ArmPsciCpuSuspendStateFlags, DcfgArmPsciCpuSuspendState, DcfgArmPsciDriver};
 use zx_status::Status;
 
@@ -209,6 +212,74 @@ impl PsciState {
     };
 }
 
+/// Maximum number of usable PSCI `CPU_SUSPEND` idle states retained from the physboot handoff.
+///
+/// The devicetree boot shim emits each per-CPU idle state once and each domain idle state once per
+/// referencing PSCI power domain (for example, 2 per-CPU states + 4 clusters * 1-2 cluster states
+/// + 1 system state <= 11 entries on 4-cluster topologies), with headroom to 16.
+pub const MAX_CPU_SUSPEND_STATES: usize = 16;
+
+/// A usable PSCI `CPU_SUSPEND` idle state retained from the ZBI handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsciCpuSuspendState {
+    /// Raw `power_state` parameter passed to `PSCI_CPU_SUSPEND`.
+    pub power_state: u32,
+    /// Validated ZBI state flags (`LOCAL_TIMER_STOPS`, `TARGETS_POWER_DOMAIN`).
+    pub flags: ArmPsciCpuSuspendStateFlags,
+    /// True if entering this state powers down the core or domain (losing architectural context),
+    /// false for standby or retention states (`StateType == 0`).
+    pub is_powerdown: bool,
+    /// True if the boot loader emitted the all-ones (`u64::MAX`) fallback `cpu_mask` because
+    /// devicetree idle-state topology links could not be mapped to CPUs.
+    pub cpu_mask_is_fallback: bool,
+    /// Worst-case latency to enter the state, in microseconds.
+    pub entry_latency_us: u32,
+    /// Worst-case latency to exit the state, in microseconds.
+    pub exit_latency_us: u32,
+    /// Minimum residency for energy break-even, in microseconds.
+    pub min_residency_us: u32,
+    /// Mask of CPUs eligible to enter a per-CPU state, or CPUs that must all be idle for a
+    /// `TARGETS_POWER_DOMAIN` state. Clamped to the CPUs present in the system when returned by
+    /// [`psci_get_cpu_suspend_states`].
+    pub cpu_mask: u64,
+}
+
+impl PsciCpuSuspendState {
+    /// Zero-initialized placeholder for fixed-size query buffers.
+    pub const EMPTY: Self = Self {
+        power_state: 0,
+        flags: ArmPsciCpuSuspendStateFlags::empty(),
+        is_powerdown: false,
+        cpu_mask_is_fallback: false,
+        entry_latency_us: 0,
+        exit_latency_us: 0,
+        min_residency_us: 0,
+        cpu_mask: 0,
+    };
+}
+
+/// Usable PSCI `CPU_SUSPEND` idle states retained during [`psci_init`] for per-domain energy
+/// modeling. Kept separate from [`PsciState`] so hot-path by-value [`state()`] reads do not copy
+/// the 16-entry table.
+struct RetainedCpuSuspendStates {
+    states: [PsciCpuSuspendState; MAX_CPU_SUSPEND_STATES],
+    retained_count: usize,
+}
+
+impl RetainedCpuSuspendStates {
+    const EMPTY: Self =
+        Self { states: [PsciCpuSuspendState::EMPTY; MAX_CPU_SUSPEND_STATES], retained_count: 0 };
+
+    fn get_states(&self, all_cpus: u64, out: &mut [PsciCpuSuspendState]) -> usize {
+        let count = out.len().min(self.retained_count);
+        for (dst, src) in out[..count].iter_mut().zip(&self.states[..count]) {
+            *dst = *src;
+            dst.cpu_mask = src.cpu_mask & all_cpus;
+        }
+        self.retained_count
+    }
+}
+
 // TODO(https://fxbug.dev/540178114): Use the shared `zr` type for boot-initialized statics once
 // `BootInitCell`, `BootStatic`, `BootGlobal`, and `BootCell` are consolidated.
 /// Static storage initialized to a default value at compile time, written at most once during
@@ -231,13 +302,19 @@ impl<T> BootInitCell<T> {
 // SAFETY: `BootInitCell<T>` is module-private and `as_ptr` only returns a raw pointer without
 // dereferencing it, so safe code cannot perform unsynchronized reads or writes through
 // `&BootInitCell<T>`. Every dereference in this module is either the single-CPU boot-time write by
-// `psci_init` (with interrupts disabled before secondary CPUs start) or a by-value read through
-// `state()` that cannot execute concurrently with that write. `T: Send + Sync` permits values
-// written on the boot CPU to be copied and shared across CPUs.
+// `psci_init` (with interrupts disabled before secondary CPUs start) or a read-only access
+// (`state()` by-value copy or `&*RETAINED_SUSPEND_STATES.as_ptr()` shared borrow) that cannot
+// execute concurrently with or alias that write. `T: Send + Sync` permits values written on the
+// boot CPU to be copied and shared across CPUs.
 unsafe impl<T: Send + Sync> Sync for BootInitCell<T> {}
 
 /// The PSCI driver state. See [`PsciState`].
 static PSCI_STATE: BootInitCell<PsciState> = BootInitCell::new(PsciState::DEFAULT);
+
+/// Retained usable PSCI `CPU_SUSPEND` idle states. Written at most once by [`psci_init`] and
+/// read-only thereafter via [`psci_get_cpu_suspend_states`].
+static RETAINED_SUSPEND_STATES: BootInitCell<RetainedCpuSuspendStates> =
+    BootInitCell::new(RetainedCpuSuspendStates::EMPTY);
 
 /// Returns a copy of the PSCI driver state.
 fn state() -> PsciState {
@@ -311,14 +388,18 @@ unsafe fn do_psci_call(function: u32, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     unsafe { (state().do_psci_call)(function, arg0, arg1, arg2) }
 }
 
-/// Parse and print `config`, returning the parsed CPU_SUSPEND power states.
+/// Parse and print `config`, returning the legacy two-slot `CPU_SUSPEND` power states and
+/// populating `retained` with up to [`MAX_CPU_SUSPEND_STATES`] usable idle states for per-domain
+/// energy modeling.
 fn parse_cpu_suspend_power_states(
     power_state_format: PowerStateFormat,
     config: &[DcfgArmPsciCpuSuspendState],
+    retained: &mut RetainedCpuSuspendStates,
 ) -> CpuSuspendPowerStates {
     debug_assert!(power_state_format != PowerStateFormat::Unknown);
 
     let mut power_states = CpuSuspendPowerStates { target_cpu: None, target_power_domain: None };
+    retained.retained_count = 0;
 
     if config.is_empty() {
         dprintf!(INFO, "PSCI power_states: none\n");
@@ -335,8 +416,10 @@ fn parse_cpu_suspend_power_states(
     );
     dprintf!(INFO, "PSCI power_states:\n");
 
+    let mut has_retained_cpu_state = false;
+
     // Iterate over every element. The elements are in no particular order. The last-one-wins
-    // behavior of this loop is somewhat arbitrary.
+    // behavior of `power_states` is somewhat arbitrary.
     for elem in config {
         let flags = elem.flags.bits();
         // Ignore any power state that contains flags we don't know about as they may indicate a
@@ -367,15 +450,74 @@ fn parse_cpu_suspend_power_states(
             continue;
         }
 
+        let targets_domain = elem.flags.contains(ArmPsciCpuSuspendStateFlags::TARGETS_POWER_DOMAIN);
         let power_state = CpuSuspendPowerState { value: elem.power_state, is_powerdown_state };
-        if (flags & ArmPsciCpuSuspendStateFlags::TARGETS_POWER_DOMAIN.bits()) == 0 {
+        if !targets_domain {
             power_states.target_cpu = Some(power_state);
         } else {
             power_states.target_power_domain = Some(power_state);
         }
+
+        if retained.retained_count < retained.states.len() {
+            retained.states[retained.retained_count] = PsciCpuSuspendState {
+                power_state: elem.power_state,
+                flags: elem.flags,
+                is_powerdown: is_powerdown_state,
+                cpu_mask_is_fallback: elem.cpu_mask == u64::MAX,
+                entry_latency_us: elem.entry_latency_us,
+                exit_latency_us: elem.exit_latency_us,
+                min_residency_us: elem.min_residency_us,
+                cpu_mask: elem.cpu_mask,
+            };
+            retained.retained_count += 1;
+            if !targets_domain {
+                has_retained_cpu_state = true;
+            }
+        } else {
+            dprintf!(
+                CRITICAL,
+                "PSCI: WARNING: not retaining id=0x{:x} power_state=0x{:x}: \
+                 more than {} power_states\n",
+                elem.id,
+                elem.power_state,
+                MAX_CPU_SUSPEND_STATES
+            );
+        }
+    }
+
+    if !has_retained_cpu_state {
+        retained.retained_count = 0;
     }
 
     power_states
+}
+
+const fn cpu_mask_for_count(num_cpus: u32) -> u64 {
+    if num_cpus >= u64::BITS { u64::MAX } else { (1u64 << num_cpus) - 1 }
+}
+
+fn system_cpu_mask() -> u64 {
+    cpu_mask_for_count(arch_max_num_cpus())
+}
+
+/// Copies up to `states.len()` of the retained usable PSCI `CPU_SUSPEND` idle states into `states`
+/// and returns the total number of retained usable idle states, or `0` if no retained usable
+/// CPU-targeted idle state exists.
+///
+/// Domain-targeted entries (`TARGETS_POWER_DOMAIN`) are included as configured in the ZBI
+/// regardless of the active PSCI suspend mode; callers must only use them when OS-initiated
+/// suspend mode is enabled. CPU masks in the returned entries are clamped to the CPUs in the
+/// system (with [`PsciCpuSuspendState::cpu_mask_is_fallback`] preserving whether the unclamped ZBI
+/// mask was `u64::MAX`), so this must only be called after the CPU topology has been initialized.
+pub fn psci_get_cpu_suspend_states(states: &mut [PsciCpuSuspendState]) -> usize {
+    let all_cpus = system_cpu_mask();
+    // SAFETY: `RETAINED_SUSPEND_STATES` is statically initialized to
+    // `RetainedCpuSuspendStates::EMPTY` and written at most once by `psci_init` on the boot CPU
+    // with interrupts disabled before secondary CPUs start (`psci_init` does not call
+    // `psci_get_cpu_suspend_states`). No mutable reference or write to `RETAINED_SUSPEND_STATES`
+    // can race with or alias this read-only borrow.
+    let retained = unsafe { &*RETAINED_SUSPEND_STATES.as_ptr() };
+    retained.get_states(all_cpus, states)
 }
 
 /// Holds register state to be saved/restored across a suspend/resume cycle.
@@ -837,6 +979,40 @@ pub enum PsciSuspendMode {
     OsInitiated = 1,
 }
 
+/// Tracks the active PSCI `CPU_SUSPEND` coordination mode (`PlatformCoordinated` until a
+/// successful [`psci_set_suspend_mode`] call switches it). `Relaxed` ordering suffices because no
+/// dependent state is published through this value.
+struct ActiveSuspendMode(AtomicU32);
+
+impl ActiveSuspendMode {
+    const fn new() -> Self {
+        Self(AtomicU32::new(PsciSuspendMode::PlatformCoordinated as u32))
+    }
+
+    fn set_with(
+        &self,
+        mode: PsciSuspendMode,
+        do_call: impl FnOnce(u32, u64, u64, u64) -> u64,
+    ) -> Result<(), Status> {
+        let status =
+            psci_status_to_zx_status(do_call(PSCI64_PSCI_SET_SUSPEND_MODE, mode as u64, 0, 0));
+        if status.is_ok() {
+            self.0.store(mode as u32, Ordering::Relaxed);
+        }
+        status
+    }
+
+    fn get(&self) -> PsciSuspendMode {
+        if self.0.load(Ordering::Relaxed) == PsciSuspendMode::OsInitiated as u32 {
+            PsciSuspendMode::OsInitiated
+        } else {
+            PsciSuspendMode::PlatformCoordinated
+        }
+    }
+}
+
+static ACTIVE_SUSPEND_MODE: ActiveSuspendMode = ActiveSuspendMode::new();
+
 /// Sets the PSCI CPU_SUSPEND coordination mode (see PSCI_SET_SUSPEND_MODE in DEN0022F.b).
 ///
 /// Returns `Ok(())` if the mode was set.
@@ -853,11 +1029,17 @@ pub enum PsciSuspendMode {
 /// Other PSCI results are converted by `psci_status_to_zx_status()` (e.g. PSCI_DISABLED ->
 /// `Status::NOT_SUPPORTED`, unrecognized values -> `Status::BAD_STATE`).
 pub fn psci_set_suspend_mode(mode: PsciSuspendMode) -> Result<(), Status> {
-    // SAFETY: `PSCI64_PSCI_SET_SUSPEND_MODE` configures firmware suspend coordination with a valid
-    // `PsciSuspendMode` discriminant and returns a PSCI status code.
-    psci_status_to_zx_status(unsafe {
-        do_psci_call(PSCI64_PSCI_SET_SUSPEND_MODE, mode as u64, 0, 0)
+    ACTIVE_SUSPEND_MODE.set_with(mode, |func, arg0, arg1, arg2| {
+        // SAFETY: `PSCI64_PSCI_SET_SUSPEND_MODE` configures firmware suspend coordination with a
+        // valid `PsciSuspendMode` discriminant and returns a PSCI status code.
+        unsafe { do_psci_call(func, arg0, arg1, arg2) }
     })
+}
+
+/// Returns the active PSCI `CPU_SUSPEND` coordination mode (`PlatformCoordinated` by default until
+/// a successful [`psci_set_suspend_mode`] call changes it).
+pub fn psci_get_suspend_mode() -> PsciSuspendMode {
+    ACTIVE_SUSPEND_MODE.get()
 }
 
 /// Returns true iff PSCI version is 1.0 or better and SET_SUSPEND_MODE is supported.
@@ -914,6 +1096,7 @@ unsafe fn psci_init(
         do_psci_call: do_call,
         ..PsciState::DEFAULT
     };
+    let mut retained_states = RetainedCpuSuspendStates::EMPTY;
 
     // read information about the psci implementation
     // SAFETY: `do_call` is `psci_hvc_call` only when `CurrentEL.EL == 1`, and `PSCI64_PSCI_VERSION`
@@ -978,16 +1161,22 @@ unsafe fn psci_init(
                 PowerStateFormat::Extended
             };
             init_state.power_state_format = power_state_format;
-            init_state.power_states =
-                parse_cpu_suspend_power_states(power_state_format, psci_cpu_suspend_config);
+            init_state.power_states = parse_cpu_suspend_power_states(
+                power_state_format,
+                psci_cpu_suspend_config,
+                &mut retained_states,
+            );
         }
     }
 
     // SAFETY: The caller guarantees that `psci_init` runs at most once on the boot CPU with
-    // interrupts disabled before any secondary CPU starts, and no reference to `PSCI_STATE` is
-    // ever formed (all reads are by-value copies via `state()`). Thus nothing else accesses
-    // `PSCI_STATE` concurrently.
-    unsafe { *PSCI_STATE.as_ptr() = init_state };
+    // interrupts disabled before any secondary CPU starts, and neither `PSCI_STATE` nor
+    // `RETAINED_SUSPEND_STATES` is accessed during `psci_init` (and no `&mut` reference to either
+    // static is ever formed). Thus nothing else accesses either static concurrently.
+    unsafe {
+        *PSCI_STATE.as_ptr() = init_state;
+        *RETAINED_SUSPEND_STATES.as_ptr() = retained_states;
+    }
 
     // Register with the pdev power driver.
     pdev_register_power(&PSCI_OPS);
@@ -1095,4 +1284,326 @@ mod console {
         cmd_psci,
         CMD_AVAIL_ALWAYS
     );
+}
+
+/// In-kernel unit tests for PSCI `CPU_SUSPEND` state parsing, retention, and query helpers.
+#[cfg(ktest)]
+#[unittest::suite(name = "psci_tests")]
+mod tests {
+    use super::{
+        ActiveSuspendMode, ArmPsciCpuSuspendStateFlags, DcfgArmPsciCpuSuspendState,
+        MAX_CPU_SUSPEND_STATES, PSCI_DENIED, PSCI_NOT_SUPPORTED, PSCI_SUCCESS,
+        PSCI64_PSCI_SET_SUSPEND_MODE, PowerStateFormat, PsciCpuSuspendState, PsciSuspendMode,
+        RetainedCpuSuspendStates, Status, cpu_mask_for_count, parse_cpu_suspend_power_states,
+        psci_get_cpu_suspend_states, psci_get_suspend_mode, psci_is_cpu_suspend_supported,
+        psci_is_set_suspend_mode_supported, system_cpu_mask,
+    };
+    use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_some};
+
+    const CANARY_STATE: PsciCpuSuspendState = PsciCpuSuspendState {
+        power_state: 0xcafe_babe,
+        flags: ArmPsciCpuSuspendStateFlags::empty(),
+        is_powerdown: true,
+        cpu_mask_is_fallback: true,
+        entry_latency_us: 999,
+        exit_latency_us: 999,
+        min_residency_us: 999,
+        cpu_mask: 0xffff_ffff_ffff_ffff,
+    };
+
+    const fn make_zbi_state(
+        id: u32,
+        power_state: u32,
+        flags: u32,
+        entry_latency_us: u32,
+        exit_latency_us: u32,
+        min_residency_us: u32,
+        cpu_mask: u64,
+    ) -> DcfgArmPsciCpuSuspendState {
+        DcfgArmPsciCpuSuspendState {
+            id,
+            power_state,
+            flags: ArmPsciCpuSuspendStateFlags::from_bits_retain(flags),
+            entry_latency_us,
+            exit_latency_us,
+            min_residency_us,
+            cpu_mask,
+        }
+    }
+
+    /// Tests that `get_states` returns `0` when no usable per-CPU state was retained.
+    #[test]
+    fn test_returns_zero_without_usable_cpu_targeted_state() {
+        let mut retained = RetainedCpuSuspendStates::EMPTY;
+        let mut out = [CANARY_STATE; 2];
+
+        // Domain-targeted and unknown-flag entries only (no usable per-CPU entry).
+        const DOMAIN_AND_UNKNOWN: [DcfgArmPsciCpuSuspendState; 2] = [
+            make_zbi_state(1, 0x4001_0010, 0x2, 100, 200, 1_000, 0x0f),
+            make_zbi_state(2, 0x4000_0002, 0x80, 10, 20, 50, 0x0f),
+        ];
+        let power_states = parse_cpu_suspend_power_states(
+            PowerStateFormat::Extended,
+            &DOMAIN_AND_UNKNOWN,
+            &mut retained,
+        );
+        assert_true!(power_states.target_cpu.is_none());
+        assert_eq!(retained.get_states(0xff, &mut out), 0);
+        assert_true!(out[0] == CANARY_STATE);
+
+        // Sixteen domain-targeted entries fill the retention buffer and push the only per-CPU
+        // entry out to index 16: legacy `target_cpu` still sees it, while `get_states` returns 0
+        // because no per-CPU state fit in the retention table.
+        const DOMAIN_THEN_CPU: [DcfgArmPsciCpuSuspendState; MAX_CPU_SUSPEND_STATES + 1] = {
+            let mut arr = [make_zbi_state(1, 0x4001_0010, 0x2, 100, 200, 1_000, 0x0f);
+                MAX_CPU_SUSPEND_STATES + 1];
+            arr[MAX_CPU_SUSPEND_STATES] = make_zbi_state(17, 0x4000_0002, 0x1, 10, 20, 50, 0x0f);
+            arr
+        };
+        let power_states = parse_cpu_suspend_power_states(
+            PowerStateFormat::Extended,
+            &DOMAIN_THEN_CPU,
+            &mut retained,
+        );
+        assert_true!(power_states.target_cpu.is_some());
+        assert_eq!(retained.get_states(0xff, &mut out), 0);
+        assert_true!(out[0] == CANARY_STATE);
+
+        // Populate `retained` with a valid per-CPU state, then verify an empty config resets it.
+        const ONE_CPU_STATE: [DcfgArmPsciCpuSuspendState; 1] =
+            [make_zbi_state(1, 0x4000_0002, 0x1, 10, 20, 50, 0x0f)];
+        let _ = parse_cpu_suspend_power_states(
+            PowerStateFormat::Extended,
+            &ONE_CPU_STATE,
+            &mut retained,
+        );
+        assert_eq!(retained.get_states(0xff, &mut out), 1);
+
+        let power_states =
+            parse_cpu_suspend_power_states(PowerStateFormat::Extended, &[], &mut retained);
+        assert_true!(power_states.target_cpu.is_none());
+        assert_true!(power_states.target_power_domain.is_none());
+        assert_eq!(retained.get_states(0xff, &mut out), 0);
+    }
+
+    /// Tests unknown-flag filtering, partial slices, 64-bit clamping, and fallback mask detection.
+    #[test]
+    fn test_skips_unknown_flags_clamps_masks_and_flags_fallback() {
+        const CONFIG: [DcfgArmPsciCpuSuspendState; 4] = [
+            // Boot-shim all-ones fallback (`u64::MAX`): flagged before clamping.
+            make_zbi_state(1, 0x4000_0002, 0x1, 50, 100, 500, u64::MAX),
+            // Unknown flag bit `0x4`: skipped.
+            make_zbi_state(2, 0x4000_0009, 0x5, 1, 1, 1, 0x0f),
+            // Explicit system mask (`0xff != u64::MAX`): not flagged as fallback.
+            make_zbi_state(3, 0x4001_0010, 0x3, 200, 500, 2_000, 0xff),
+            // Explicit cluster mask (`0x3c`).
+            make_zbi_state(4, 0x0000_0001, 0x0, 10, 20, 60, 0x3c),
+        ];
+
+        let mut retained = RetainedCpuSuspendStates::EMPTY;
+        let power_states =
+            parse_cpu_suspend_power_states(PowerStateFormat::Extended, &CONFIG, &mut retained);
+        assert_eq!(unwrap_some!(power_states.target_cpu).value, 0x0000_0001);
+        assert_eq!(unwrap_some!(power_states.target_power_domain).value, 0x4001_0010);
+
+        // Partial output slice writes only `partial[0..2]` while returning total count `3`,
+        // leaving `partial[2]` untouched.
+        let mut partial = [CANARY_STATE; 3];
+        assert_eq!(retained.get_states(0x0f, &mut partial[..2]), 3);
+        assert_eq!(partial[0].power_state, 0x4000_0002);
+        assert_eq!(partial[0].cpu_mask, 0x0f);
+        assert_true!(partial[0].cpu_mask_is_fallback);
+        assert_eq!(partial[1].power_state, 0x4001_0010);
+        assert_eq!(partial[1].cpu_mask, 0x0f);
+        assert_false!(partial[1].cpu_mask_is_fallback);
+        assert_true!(partial[2] == CANARY_STATE);
+
+        // Full query with 4-CPU mask `0x0f` clamps `0x3c` to `0x0c` and leaves trailing canary.
+        let mut full = [CANARY_STATE; 4];
+        assert_eq!(retained.get_states(0x0f, &mut full), 3);
+        assert_eq!(full[0].power_state, 0x4000_0002);
+        assert_eq!(full[0].flags.bits(), 0x1);
+        assert_true!(full[0].is_powerdown);
+        assert_true!(full[0].cpu_mask_is_fallback);
+        assert_eq!(full[0].entry_latency_us, 50);
+        assert_eq!(full[0].exit_latency_us, 100);
+        assert_eq!(full[0].min_residency_us, 500);
+        assert_eq!(full[0].cpu_mask, 0x0f);
+        assert_eq!(full[1].power_state, 0x4001_0010);
+        assert_eq!(full[1].flags.bits(), 0x3);
+        assert_true!(full[1].is_powerdown);
+        assert_false!(full[1].cpu_mask_is_fallback);
+        assert_eq!(full[1].entry_latency_us, 200);
+        assert_eq!(full[1].exit_latency_us, 500);
+        assert_eq!(full[1].min_residency_us, 2_000);
+        assert_eq!(full[1].cpu_mask, 0x0f);
+        assert_eq!(full[2].power_state, 0x0000_0001);
+        assert_eq!(full[2].flags.bits(), 0x0);
+        assert_false!(full[2].is_powerdown);
+        assert_false!(full[2].cpu_mask_is_fallback);
+        assert_eq!(full[2].entry_latency_us, 10);
+        assert_eq!(full[2].exit_latency_us, 20);
+        assert_eq!(full[2].min_residency_us, 60);
+        assert_eq!(full[2].cpu_mask, 0x0c);
+        assert_true!(full[3] == CANARY_STATE);
+
+        // Verify 64-bit `all_cpus` masks above bit 31 are preserved without 32-bit narrowing.
+        let mut wide = [CANARY_STATE; 1];
+        assert_eq!(retained.get_states(0x8000_0000_0000_000f, &mut wide), 3);
+        assert_eq!(wide[0].cpu_mask, 0x8000_0000_0000_000f);
+        assert_true!(wide[0].cpu_mask_is_fallback);
+    }
+
+    /// Tests `is_powerdown` classification under both Original and Extended `power_state` formats.
+    #[test]
+    fn test_classifies_powerdown_bit_by_format() {
+        let mut retained = RetainedCpuSuspendStates::EMPTY;
+        let mut out = [CANARY_STATE; 2];
+
+        // Original-format bit 16 set while Extended-format bit 30 is clear: retention in Extended,
+        // power-down in Original.
+        const BIT16_ONLY: [DcfgArmPsciCpuSuspendState; 1] =
+            [make_zbi_state(1, 0x0001_0001, 0, 10, 20, 50, 0x0f)];
+        let _ =
+            parse_cpu_suspend_power_states(PowerStateFormat::Extended, &BIT16_ONLY, &mut retained);
+        assert_eq!(retained.get_states(0x0f, &mut out), 1);
+        assert_false!(out[0].is_powerdown);
+
+        let _ =
+            parse_cpu_suspend_power_states(PowerStateFormat::Original, &BIT16_ONLY, &mut retained);
+        assert_eq!(retained.get_states(0x0f, &mut out), 1);
+        assert_true!(out[0].is_powerdown);
+
+        // Extended-format bit 30 set while Original-format bit 16 is clear: retention in Original,
+        // power-down in Extended.
+        const BIT30_ONLY: [DcfgArmPsciCpuSuspendState; 1] =
+            [make_zbi_state(1, 0x4000_0001, 0, 10, 20, 50, 0x0f)];
+        let _ =
+            parse_cpu_suspend_power_states(PowerStateFormat::Original, &BIT30_ONLY, &mut retained);
+        assert_eq!(retained.get_states(0x0f, &mut out), 1);
+        assert_false!(out[0].is_powerdown);
+
+        let _ =
+            parse_cpu_suspend_power_states(PowerStateFormat::Extended, &BIT30_ONLY, &mut retained);
+        assert_eq!(retained.get_states(0x0f, &mut out), 1);
+        assert_true!(out[0].is_powerdown);
+    }
+
+    /// Tests that retained PSCI states cap at `MAX_CPU_SUSPEND_STATES`.
+    #[test]
+    fn test_caps_retained_states_at_max_capacity() {
+        const MANY_STATES: [DcfgArmPsciCpuSuspendState; MAX_CPU_SUSPEND_STATES + 2] = {
+            let mut arr = [make_zbi_state(0, 0, 0, 10, 20, 50, 0xff); MAX_CPU_SUSPEND_STATES + 2];
+            let mut i = 0;
+            while i < arr.len() {
+                let id = (i + 1) as u32;
+                let powerdown_bit = if i % 2 == 1 { 1u32 << 16 } else { 0 };
+                arr[i] = make_zbi_state(id, powerdown_bit | id, 0, 10, 20, 50, 0xff);
+                i += 1;
+            }
+            arr
+        };
+
+        let mut retained = RetainedCpuSuspendStates::EMPTY;
+        let _ =
+            parse_cpu_suspend_power_states(PowerStateFormat::Original, &MANY_STATES, &mut retained);
+
+        let mut out = [PsciCpuSuspendState::EMPTY; MAX_CPU_SUSPEND_STATES];
+        assert_eq!(retained.get_states(0x3f, &mut out), MAX_CPU_SUSPEND_STATES);
+        for (i, state) in out.iter().enumerate() {
+            let id = (i + 1) as u32;
+            let expected_power_state = if i % 2 == 1 { (1u32 << 16) | id } else { id };
+            assert_eq!(state.power_state, expected_power_state);
+            assert_eq!(state.is_powerdown, i % 2 == 1);
+            assert_false!(state.cpu_mask_is_fallback);
+            assert_eq!(state.cpu_mask, 0x3f);
+        }
+    }
+
+    /// Tests live PSCI state querying, CPU-mask clamping against `arch_max_num_cpus`, and mode.
+    #[test]
+    fn test_queries_live_states_and_clamps_to_present_cpus() {
+        assert_eq!(cpu_mask_for_count(0), 0);
+        assert_eq!(cpu_mask_for_count(1), 0x1);
+        assert_eq!(cpu_mask_for_count(8), 0xff);
+        assert_eq!(cpu_mask_for_count(63), 0x7fff_ffff_ffff_ffff);
+        assert_eq!(cpu_mask_for_count(64), u64::MAX);
+        assert_eq!(cpu_mask_for_count(65), u64::MAX);
+
+        let max_cpus = super::arch_max_num_cpus();
+        assert_true!(max_cpus > 0);
+        assert_eq!(system_cpu_mask().count_ones(), max_cpus.min(u64::BITS));
+
+        let mut out = [CANARY_STATE; MAX_CPU_SUSPEND_STATES];
+        let live_count = psci_get_cpu_suspend_states(&mut out);
+        if !psci_is_cpu_suspend_supported() {
+            assert_eq!(live_count, 0);
+        }
+        let written = live_count.min(out.len());
+        for state in &out[..written] {
+            if max_cpus < u64::BITS {
+                assert_eq!(state.cpu_mask >> max_cpus, 0);
+            }
+        }
+        if written < out.len() {
+            assert_true!(out[written] == CANARY_STATE);
+        }
+        if !psci_is_cpu_suspend_supported() || !psci_is_set_suspend_mode_supported() {
+            assert_eq!(psci_get_suspend_mode(), PsciSuspendMode::PlatformCoordinated);
+        }
+    }
+
+    /// Tests suspend-mode tracking across firmware success and rejection responses.
+    #[test]
+    fn test_tracks_active_suspend_mode_transitions() {
+        let tracker = ActiveSuspendMode::new();
+        let mut last_call = (0u32, u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(tracker.get(), PsciSuspendMode::PlatformCoordinated);
+
+        // A denied switch to OS-initiated mode leaves `PlatformCoordinated` active.
+        let denied = tracker.set_with(PsciSuspendMode::OsInitiated, |func, arg0, arg1, arg2| {
+            last_call = (func, arg0, arg1, arg2);
+            PSCI_DENIED as u64
+        });
+        assert_err!(denied, Status::ACCESS_DENIED);
+        assert_eq!(last_call.0, PSCI64_PSCI_SET_SUSPEND_MODE);
+        assert_eq!(last_call.1, 1);
+        assert_eq!(last_call.2, 0);
+        assert_eq!(last_call.3, 0);
+        assert_eq!(tracker.get(), PsciSuspendMode::PlatformCoordinated);
+
+        // A successful switch updates the tracked mode to `OsInitiated`.
+        assert_ok!(tracker.set_with(PsciSuspendMode::OsInitiated, |func, arg0, arg1, arg2| {
+            last_call = (func, arg0, arg1, arg2);
+            PSCI_SUCCESS as u64
+        }));
+        assert_eq!(last_call.0, PSCI64_PSCI_SET_SUSPEND_MODE);
+        assert_eq!(last_call.1, 1);
+        assert_eq!(tracker.get(), PsciSuspendMode::OsInitiated);
+
+        // A failed switch back to `PlatformCoordinated` preserves `OsInitiated`.
+        let unsupported =
+            tracker.set_with(PsciSuspendMode::PlatformCoordinated, |func, arg0, arg1, arg2| {
+                last_call = (func, arg0, arg1, arg2);
+                PSCI_NOT_SUPPORTED as u64
+            });
+        assert_err!(unsupported, Status::NOT_SUPPORTED);
+        assert_eq!(last_call.0, PSCI64_PSCI_SET_SUSPEND_MODE);
+        assert_eq!(last_call.1, 0);
+        assert_eq!(tracker.get(), PsciSuspendMode::OsInitiated);
+
+        // A successful switch back restores `PlatformCoordinated`.
+        assert_ok!(tracker.set_with(
+            PsciSuspendMode::PlatformCoordinated,
+            |func, arg0, arg1, arg2| {
+                last_call = (func, arg0, arg1, arg2);
+                PSCI_SUCCESS as u64
+            }
+        ));
+        assert_eq!(last_call.0, PSCI64_PSCI_SET_SUSPEND_MODE);
+        assert_eq!(last_call.1, 0);
+        assert_eq!(last_call.2, 0);
+        assert_eq!(last_call.3, 0);
+        assert_eq!(tracker.get(), PsciSuspendMode::PlatformCoordinated);
+    }
 }
