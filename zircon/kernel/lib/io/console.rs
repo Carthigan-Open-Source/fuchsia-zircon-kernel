@@ -17,7 +17,7 @@ use crate::arch_rs::blocking_disallowed;
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::vm::is_kernel_address;
 use crate::counters::define_kcounter;
-use crate::debuglog_rs::{DEBUGLOG_INFO, dlog_bypass, dlog_write};
+use crate::debuglog_rs::{DEBUGLOG_INFO, PersistLog, dlog_bypass, dlog_write};
 use crate::kconcurrent::ChainLockTransaction;
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 use crate::kernel::percpu::{PerCpu, PerCpuStdoutState};
@@ -145,12 +145,13 @@ fn stdout_write(str: &[u8], skip_pdlog: SkipPersistedDebuglog) {
         cold_path();
         return;
     }
-    if skip_pdlog == SkipPersistedDebuglog::No {
-        persistent_dlog_write(str);
-    }
-
-    if !dlog_bypass() && dlog_write(DEBUGLOG_INFO, 0, str).is_ok() {
+    let persist =
+        if skip_pdlog == SkipPersistedDebuglog::No { PersistLog::Yes } else { PersistLog::No };
+    if !dlog_bypass() && dlog_write(DEBUGLOG_INFO, 0, str, persist).is_ok() {
         return;
+    }
+    if persist == PersistLog::Yes {
+        persistent_dlog_write(str);
     }
     serial_write(str);
 }

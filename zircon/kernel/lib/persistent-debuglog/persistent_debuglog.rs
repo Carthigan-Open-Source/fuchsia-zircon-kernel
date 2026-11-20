@@ -857,6 +857,12 @@ pub unsafe fn persistent_dlog_set_location(buffer: &'static mut [u8]) {
     unsafe { GLOBAL_PERSISTENT_DEBUGLOG.set_location_slice(buffer) };
 }
 
+/// Returns true if the persistent debuglog is currently active.
+#[inline]
+pub fn persistent_dlog_enabled() -> bool {
+    GLOBAL_PERSISTENT_DEBUGLOG.active_instance().is_some()
+}
+
 /// Writes `bytes` to the persistent debuglog, if enabled.  Otherwise, this is a
 /// no-op.
 pub fn persistent_dlog_write(bytes: &[u8]) {

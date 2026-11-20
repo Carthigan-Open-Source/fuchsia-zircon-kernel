@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::debuglog_rs::{DlogReader, dlog_record_t, dlog_write};
+use crate::debuglog_rs::{DlogReader, PersistLog, dlog_record_t, dlog_write};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
@@ -162,7 +162,7 @@ impl LogDispatcher {
 
     /// Writes `bytes` to debuglog with given options/flags.
     pub fn write(&self, severity: u32, flags: u32, bytes: &[u8]) -> Result<(), Status> {
-        dlog_write(severity, self.state().flags() | flags, bytes)
+        dlog_write(severity, self.state().flags() | flags, bytes, PersistLog::Yes)
     }
 
     /// Reads a record from debuglog.

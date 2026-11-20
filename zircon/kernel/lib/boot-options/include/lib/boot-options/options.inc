@@ -435,9 +435,9 @@ remaining after the minimum crashlog allocation. Persistent tracing and the
 crashlog share the rest.
 
 If the persistent debuglog is larger than the kernel's static recovery buffer,
-the kernel waits until heap initialization to recover the previous log and start
-recording new entries. Kernel logs written before heap initialization are not
-persisted.
+the kernel waits until heap initialization to recover the previous log (up to
+the maximum single kernel heap allocation size, slightly under 1 MiB), replay
+earlier kernel debuglog entries, and start recording new entries.
 
 This option currently takes effect only on the generic ARM platform.
 )""")

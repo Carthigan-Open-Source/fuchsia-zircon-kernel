@@ -32,7 +32,9 @@ use crate::kernel::thread::{
 };
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedMonitoredSpinlock, TrackedMutex};
-use crate::persistent_debuglog_rs::persistent_dlog_init_early;
+use crate::persistent_debuglog_rs::{
+    persistent_dlog_enabled, persistent_dlog_init_early, persistent_dlog_write,
+};
 use crate::platform_rs::debug::{
     platform_dputs_thread, platform_serial_discard_writes_while_suspended, platform_serial_enabled,
     platform_serial_wait_for_resume,
@@ -79,6 +81,24 @@ const fn dlog_hdr_get_fifolen(n: u32) -> usize {
 
 const fn dlog_hdr_get_readlen(n: u32) -> usize {
     ((n >> 12) & 0xFFF) as usize
+}
+
+/// Internal preamble bit marking records written with `PersistLog::No` so
+/// `DLog::persist_existing` skips them during early-boot replay.
+const DLOG_PREAMBLE_SKIP_PERSIST: u32 = 1 << 24;
+zr::static_assert!((dlog_hdr_set(0xFFF, 0xFFF) & DLOG_PREAMBLE_SKIP_PERSIST) == 0);
+
+/// Assembly buffer size with room for a maximum-length log payload, formatted header, and
+/// trailing newline.
+const RENDERED_LOG_BUF_SIZE: usize = DLOG_MAX_DATA + 128;
+
+/// Controls whether a debuglog record is also written to the persistent debuglog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistLog {
+    /// Enqueue the record in the in-memory debuglog only (e.g. `gStdoutNoPersist`).
+    No,
+    /// Enqueue the record and persist it to the persistent debuglog if enabled.
+    Yes,
 }
 
 // must be power of two
@@ -176,6 +196,14 @@ const DLOG_DUMPER_THREAD_NAME: &core::ffi::CStr = c"debuglog-dumper";
 #[cfg(ktest)]
 type OutputHook = (unsafe fn(*const (), &[u8]), *const ());
 
+#[cfg(ktest)]
+#[derive(Clone, Copy)]
+struct PersistHook {
+    is_enabled: unsafe fn(*const ()) -> bool,
+    persist: unsafe fn(*const (), &[u8]),
+    ctx: *const (),
+}
+
 /// The debuglog maintains a circular buffer of debuglog records,
 /// consisting of a common header (`dlog_header_t`) followed by up
 /// to 224 bytes of textual log message. Records are aligned on
@@ -256,6 +284,12 @@ pub struct DLog {
     #[guarded_by(lock)]
     sequence_count: u64,
 
+    /// Set on the global `DLOG` singleton during early boot so records written between
+    /// `LK_INIT_LEVEL_HEAP` and `LK_INIT_LEVEL_HEAP + 1` are replayed in order by
+    /// `persist_existing` instead of being persisted ahead of earlier records and duplicated.
+    #[guarded_by(lock)]
+    defer_persist_until_replay: bool,
+
     /// Signaled when shutdown has completed.
     #[pin]
     shutdown_finished: Event,
@@ -275,21 +309,22 @@ pub struct DLog {
 
     #[cfg(ktest)]
     output_hook: UnsafeCell<Option<OutputHook>>,
+    #[cfg(ktest)]
+    persist_hook: UnsafeCell<Option<PersistHook>>,
 
     #[pin]
     _pinned: PhantomData<PhantomPinned>,
 }
 
 // SAFETY: `DLog` synchronizes access to its raw pointer fields (`readers:
-// KCell<DoublyLinkedList<*mut DlogReader>>` guarded by `readers_lock`, and `#[cfg(ktest)]
-// output_hook: UnsafeCell<Option<(unsafe fn(*const (), &[u8]), *const ())>>` set before starting
-// threads) and mutable state via `lock`, `readers_lock`, and atomic variables.
+// KCell<DoublyLinkedList<*mut DlogReader>>` guarded by `readers_lock`, and `#[cfg(ktest)]`
+// `output_hook` / `persist_hook` set before use) and mutable state via `lock`, `readers_lock`,
+// and atomic variables.
 unsafe impl Send for DLog {}
 // SAFETY: `DLog` synchronizes shared access to its raw pointer fields (`readers:
-// KCell<DoublyLinkedList<*mut DlogReader>>` guarded by `readers_lock`, and `#[cfg(ktest)]
-// output_hook: UnsafeCell<Option<(unsafe fn(*const (), &[u8]), *const ())>>` read-only once
-// threads start) and mutable state across threads via `lock`, `readers_lock`, and atomic
-// variables.
+// KCell<DoublyLinkedList<*mut DlogReader>>` guarded by `readers_lock`, and `#[cfg(ktest)]`
+// `output_hook` / `persist_hook` read-only once initialized) and mutable state across threads via
+// `lock`, `readers_lock`, and atomic variables.
 unsafe impl Sync for DLog {}
 
 #[pinned_drop]
@@ -305,7 +340,12 @@ impl PinnedDrop for DLog {
 }
 
 impl DLog {
+    #[cfg(ktest)]
     fn new() -> impl PinInit<Self> {
+        Self::new_with_defer_persist(false)
+    }
+
+    fn new_with_defer_persist(defer_persist_until_replay: bool) -> impl PinInit<Self> {
         pin_init!(Self {
             notifier_state <- ThreadState::new(),
             dumper_state <- ThreadState::new(),
@@ -319,12 +359,15 @@ impl DLog {
             lifecycle: AtomicU32::new(Lifecycle::Running as u32),
             readers <- ksync::kcell_init(DoublyLinkedList::new()),
             sequence_count: KCell::new(0),
+            defer_persist_until_replay: KCell::new(defer_persist_until_replay),
             shutdown_finished <- Event::init(false),
             dumper_sequence: AtomicU64::new(0),
             dumper_drained_event <- AutounsignalEvent::init(false),
             data <- ksync::kcell_init(DlogData::new_zeroed()),
             #[cfg(ktest)]
             output_hook: UnsafeCell::new(None),
+            #[cfg(ktest)]
+            persist_hook: UnsafeCell::new(None),
             _pinned: PhantomData,
         })
     }
@@ -534,7 +577,18 @@ impl DLog {
         }
     }
 
+    #[cfg(ktest)]
     fn write(&self, severity: u32, flags: u32, bytes: &[u8]) -> Result<(), Status> {
+        self.write_with_persist(severity, flags, bytes, PersistLog::Yes)
+    }
+
+    fn write_with_persist(
+        &self,
+        severity: u32,
+        flags: u32,
+        bytes: &[u8],
+        persist: PersistLog,
+    ) -> Result<(), Status> {
         let str_bytes = if bytes.len() > DLOG_MAX_DATA { &bytes[..DLOG_MAX_DATA] } else { bytes };
         let len = str_bytes.len();
 
@@ -548,8 +602,12 @@ impl DLog {
         let wiresize = size_of::<dlog_header_t>() + dlog_align(len);
 
         // Prepare the record header before taking the lock
+        let mut preamble = dlog_hdr_set(wiresize, size_of::<dlog_header_t>() + len);
+        if persist == PersistLog::No {
+            preamble |= DLOG_PREAMBLE_SKIP_PERSIST;
+        }
         let mut hdr = dlog_header_t {
-            preamble: dlog_hdr_set(wiresize, size_of::<dlog_header_t>() + len),
+            preamble,
             datalen: len as u16,
             severity: severity as u8,
             flags: flags as u8,
@@ -568,6 +626,7 @@ impl DLog {
         }
 
         let mut do_signal = true;
+        let can_persist_live;
         {
             ksync::lock!(let mut guard = self.lock_lock(ksync::source_tag!()));
             let mut fields = guard.as_mut().fields_mut();
@@ -667,6 +726,11 @@ impl DLog {
             }
             *fields.head = fields.head.wrapping_add(wiresize);
             *fields.sequence_count = fields.sequence_count.wrapping_add(1);
+            can_persist_live = !*fields.defer_persist_until_replay;
+        }
+
+        if persist == PersistLog::Yes && can_persist_live && self.is_persist_log_enabled() {
+            self.format_and_persist_record(&hdr, str_bytes);
         }
 
         if do_signal {
@@ -674,6 +738,79 @@ impl DLog {
         }
 
         Ok(())
+    }
+
+    // Kept out of line so `write_with_persist` does not reserve the 352-byte render buffer on its
+    // stack frame when persistent debuglog is inactive.
+    #[inline(never)]
+    fn format_and_persist_record(&self, hdr: &dlog_header_t, bytes: &[u8]) {
+        let mut pdlog_buf = [0u8; RENDERED_LOG_BUF_SIZE];
+        let mut pdlog_file = StringFile::new(&mut pdlog_buf);
+        let hdr_len = Self::format_header(Some(pdlog_file.available_region()), hdr);
+        pdlog_file.skip(hdr_len);
+        pdlog_file.write(bytes);
+        if bytes.last() != Some(&b'\n') {
+            pdlog_file.write(b"\n");
+        }
+        self.persist_log_message(pdlog_file.as_bytes());
+    }
+
+    /// Replays any records currently queued in the debuglog ring buffer to the persistent debuglog.
+    fn persist_existing(&self) {
+        if !self.is_persist_log_enabled() || self.panic.load() {
+            ksync::lock!(let mut guard = self.lock_lock(ksync::source_tag!()));
+            *guard.as_mut().defer_persist_until_replay_mut() = false;
+            return;
+        }
+
+        let mut start_offset = None;
+        let mut offset = 0;
+        let mut rec = dlog_record_t::new_zeroed();
+        loop {
+            let skip_record = {
+                ksync::lock!(let mut guard = self.lock_lock(ksync::source_tag!()));
+                let head = *guard.head();
+                let tail = *guard.tail();
+                let start = *start_offset.get_or_insert_with(|| {
+                    offset = tail;
+                    tail
+                });
+                if head.wrapping_sub(tail) < head.wrapping_sub(offset) {
+                    offset = tail;
+                }
+                let next_record = if offset == head
+                    || head.wrapping_sub(tail) > DLOG_SIZE
+                    || offset.wrapping_sub(start) >= DLOG_SIZE
+                {
+                    None
+                } else {
+                    self.read_record(&guard, offset, None).ok()
+                };
+                let Some(record) = next_record else {
+                    *guard.as_mut().defer_persist_until_replay_mut() = false;
+                    break;
+                };
+                offset = offset.wrapping_add(dlog_hdr_get_fifolen(record.hdr.preamble));
+                if (record.hdr.preamble & DLOG_PREAMBLE_SKIP_PERSIST) != 0 {
+                    true
+                } else {
+                    rec.hdr = record.hdr;
+                    let data_out = rec.data.as_mut_bytes();
+                    let r1_len = record.region1.len();
+                    let r2_len = record.region2.len();
+                    data_out[..r1_len].copy_from_slice(record.region1);
+                    data_out[r1_len..r1_len + r2_len].copy_from_slice(record.region2);
+                    false
+                }
+            };
+
+            if !skip_record {
+                self.format_and_persist_record(
+                    &rec.hdr,
+                    &rec.data.as_bytes()[..rec.hdr.datalen as usize],
+                );
+            }
+        }
     }
 
     /// Blocks until the dumper thread has dumped all queued log messages up to the current
@@ -712,6 +849,33 @@ impl DLog {
             return;
         }
         dlog_serial_write(log);
+    }
+
+    #[inline]
+    fn is_persist_log_enabled(&self) -> bool {
+        #[cfg(ktest)]
+        // SAFETY: `persist_hook` is only written in `DLogPersistTest::new` before `self` is used.
+        if let Some(hook) = unsafe { *self.persist_hook.get() } {
+            // SAFETY: `DLogPersistTest::new` sets `hook.ctx` to a pinned `DLogPersistTest` that
+            // outlives `self`.
+            return unsafe { (hook.is_enabled)(hook.ctx) };
+        }
+        core::ptr::eq(core::ptr::from_ref(self), DLOG.as_ptr().cast_const())
+            && persistent_dlog_enabled()
+    }
+
+    fn persist_log_message(&self, log: &[u8]) {
+        #[cfg(ktest)]
+        // SAFETY: `persist_hook` is only written in `DLogPersistTest::new` before `self` is used.
+        if let Some(hook) = unsafe { *self.persist_hook.get() } {
+            // SAFETY: `DLogPersistTest::new` sets `hook.ctx` to a pinned `DLogPersistTest` that
+            // outlives `self`.
+            unsafe { (hook.persist)(hook.ctx, log) };
+            return;
+        }
+        if core::ptr::eq(core::ptr::from_ref(self), DLOG.as_ptr().cast_const()) {
+            persistent_dlog_write(log);
+        }
     }
 
     /// Attempt to format a debuglog record header into the memory location supplied in `target`.
@@ -969,7 +1133,7 @@ impl DLog {
 
     fn dumper_thread(&self) -> i32 {
         // assembly buffer with room for log text plus header text
-        let mut tmp = [0u8; DLOG_MAX_DATA + 128];
+        let mut tmp = [0u8; RENDERED_LOG_BUF_SIZE];
 
         let mut rec = dlog_record_t::new_zeroed();
         pin_init::stack_pin_init!(let reader = DlogReader::new());
@@ -1356,7 +1520,7 @@ unsafe fn dlog_init_early() {
     // the global constructors are run.
     // SAFETY: Caller guarantees this is called once during single-threaded early boot; `DLOG` is
     // in static storage and is never moved or dropped.
-    let _ = unsafe { Pin::static_ref(&DLOG).init_pin(DLog::new()) };
+    let _ = unsafe { Pin::static_ref(&DLOG).init_pin(DLog::new_with_defer_persist(true)) };
     // SAFETY: Our caller guarantees that this runs once during single-threaded early boot.
     // `lk_main` calls this before the first printf, which is the earliest
     // `persistent_dlog_*` call.
@@ -1366,8 +1530,13 @@ unsafe fn dlog_init_early() {
 /// Writes `bytes` to debuglog.
 ///
 /// Returns `Status::BAD_STATE` if the dlog has already started shutting down.
-pub fn dlog_write(severity: u32, flags: u32, bytes: &[u8]) -> Result<(), Status> {
-    dlog().write(severity, flags, bytes)
+pub fn dlog_write(
+    severity: u32,
+    flags: u32,
+    bytes: &[u8],
+    persist: PersistLog,
+) -> Result<(), Status> {
+    dlog().write_with_persist(severity, flags, bytes, persist)
 }
 
 // Common bottleneck between `sys_debug_write()` and `DLog::dumper_thread`
@@ -1510,12 +1679,23 @@ pub fn dlog_sync() {
     dlog().sync();
 }
 
+fn debuglog_persist_early_init(_level: init::LkInitLevel) {
+    dlog().persist_existing();
+}
+
 fn debuglog_init(_level: init::LkInitLevel) {
     // SAFETY: `DLOG` is in static storage and remains valid and pinned for the lifetime of the
     // kernel.
     unsafe { dlog().start_threads() }
 }
 
+// Replays any records queued in `DLOG` prior to `persistent_dlog_heap` activating
+// persistent RAM logging at `LK_INIT_LEVEL_HEAP`.
+init::lk_init_hook!(
+    debuglog_persist_early,
+    debuglog_persist_early_init,
+    init::LkInitLevel(init::LK_INIT_LEVEL_HEAP.0 + 1)
+);
 init::lk_init_hook!(debuglog, debuglog_init, init::LK_INIT_LEVEL_PLATFORM);
 
 // C++ FFI trampoline.
@@ -1544,7 +1724,7 @@ mod tests {
     struct DLogOutputTestBuffer {
         /// Buffer to hold last rendered log - size = dlog max data + additional buffer for log
         /// header.
-        output_log_buffer: [u8; DLOG_MAX_DATA + 128],
+        output_log_buffer: [u8; RENDERED_LOG_BUF_SIZE],
         last_output_log_len: usize,
         prev_output_log_buffer: [u8; 64],
         prev_output_log_len: usize,
@@ -1570,7 +1750,7 @@ mod tests {
                 output <- AutounsignalEvent::init(false),
                 output_lock <- KMutex::init(),
                 buffer: KCell::new(DLogOutputTestBuffer {
-                    output_log_buffer: [0u8; DLOG_MAX_DATA + 128],
+                    output_log_buffer: [0u8; RENDERED_LOG_BUF_SIZE],
                     last_output_log_len: 0,
                     prev_output_log_buffer: [0u8; 64],
                     prev_output_log_len: 0,
@@ -2264,6 +2444,244 @@ mod tests {
         unittest::assert_ok!(res.map(|_| ()));
         let got = res.unwrap();
         unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+        unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
+    }
+
+    struct DLogPersistTestBuffer {
+        persisted_buffer: [u8; RENDERED_LOG_BUF_SIZE],
+        last_persisted_len: usize,
+        history_buffer: [u8; 4096],
+        history_len: usize,
+        persist_calls: usize,
+    }
+
+    #[guarded]
+    #[pin_data]
+    struct DLogPersistTest {
+        #[pin]
+        log: DLog,
+        enabled: RelaxedAtomicBool,
+        #[mutex]
+        persist_lock: KMutex<TrackedMutex>,
+        #[guarded_by(persist_lock)]
+        buffer: DLogPersistTestBuffer,
+    }
+
+    impl DLogPersistTest {
+        fn new(defer_persist_until_replay: bool) -> Result<Pin<kalloc::Box<Self>>, Status> {
+            let instance = kalloc::Box::try_pin_init(pin_init!(Self {
+                log <- DLog::new_with_defer_persist(defer_persist_until_replay),
+                enabled: RelaxedAtomicBool::new(true),
+                persist_lock <- KMutex::init(),
+                buffer: KCell::new(DLogPersistTestBuffer {
+                    persisted_buffer: [0u8; RENDERED_LOG_BUF_SIZE],
+                    last_persisted_len: 0,
+                    history_buffer: [0u8; 4096],
+                    history_len: 0,
+                    persist_calls: 0,
+                }),
+            }))
+            .map_err(|_| Status::NO_MEMORY)?;
+
+            let self_ptr = core::ptr::from_ref(instance.as_ref().get_ref()).cast::<()>();
+            // SAFETY: We only set `persist_hook` before calling any `DLog` methods, and `instance`
+            // is pinned on the heap and outlives `instance.log`.
+            unsafe {
+                *instance.log.persist_hook.get() = Some(PersistHook {
+                    is_enabled: Self::is_persist_enabled_hook,
+                    persist: Self::persist_log_message_hook,
+                    ctx: self_ptr,
+                });
+            }
+            Ok(instance)
+        }
+
+        /// # Safety
+        ///
+        /// `ctx` must point to a valid `DLogPersistTest` instance.
+        unsafe fn is_persist_enabled_hook(ctx: *const ()) -> bool {
+            // SAFETY: `ctx` points to the pinned `DLogPersistTest` instance.
+            let this = unsafe { &*ctx.cast::<Self>() };
+            this.enabled.load()
+        }
+
+        /// # Safety
+        ///
+        /// `ctx` must point to a valid `DLogPersistTest` instance.
+        unsafe fn persist_log_message_hook(ctx: *const (), log: &[u8]) {
+            // SAFETY: `ctx` points to the pinned `DLogPersistTest` instance.
+            let this = unsafe { &*ctx.cast::<Self>() };
+            ksync::lock!(let mut guard = this.lock_persist_lock());
+            let buf = guard.as_mut().buffer_mut();
+            let copy_len = log.len().min(buf.persisted_buffer.len());
+            buf.persisted_buffer[..copy_len].copy_from_slice(&log[..copy_len]);
+            buf.last_persisted_len = copy_len;
+
+            let avail = buf.history_buffer.len() - buf.history_len;
+            let append_len = log.len().min(avail);
+            buf.history_buffer[buf.history_len..buf.history_len + append_len]
+                .copy_from_slice(&log[..append_len]);
+            buf.history_len += append_len;
+            buf.persist_calls += 1;
+        }
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Verify live persistence, `PersistLog::No` filtering, and early-boot record replay.
+    #[test]
+    fn persist_log_test() {
+        let log = DLogPersistTest::new(false);
+        unittest::assert_true!(log.is_ok());
+        let log = log.unwrap();
+
+        let empty_hdr = dlog_header_t::new_zeroed();
+        let min_hdr_size = DLog::format_header(None, &empty_hdr);
+
+        // Records without a trailing newline get formatted with a header and trailing newline.
+        const NO_NEWLINE: &[u8] = b"heartbeat stat_ms=3";
+        unittest::assert_ok!(log.log.write(DEBUGLOG_INFO, 0, NO_NEWLINE));
+        {
+            ksync::lock!(let guard = log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::expect_eq!(1usize, buf.persist_calls);
+            unittest::assert_ge!(last.len(), min_hdr_size + NO_NEWLINE.len() + 1);
+            unittest::expect_eq!(b'\n', last[last.len() - 1]);
+            unittest::expect_true!(find_subslice(last, NO_NEWLINE).is_some());
+        }
+
+        // Records that already end with a newline do not gain a duplicate newline.
+        const WITH_NEWLINE: &[u8] = b"kernel line\n";
+        unittest::assert_ok!(log.log.write(DEBUGLOG_INFO, 0, WITH_NEWLINE));
+        {
+            ksync::lock!(let guard = log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::expect_eq!(2usize, buf.persist_calls);
+            unittest::assert_ge!(last.len(), min_hdr_size + WITH_NEWLINE.len());
+            unittest::expect_eq!(b'\n', last[last.len() - 1]);
+            unittest::expect_ne!(b'\n', last[last.len() - 2]);
+        }
+
+        // `PersistLog::No` skips persistent-dlog writes while still enqueuing the record.
+        const NO_PERSIST: &[u8] = b"panic buffer line\n";
+        unittest::assert_ok!(log.log.write_with_persist(
+            DEBUGLOG_INFO,
+            0,
+            NO_PERSIST,
+            PersistLog::No
+        ));
+        {
+            ksync::lock!(let guard = log.lock_persist_lock());
+            unittest::expect_eq!(2usize, guard.buffer().persist_calls);
+        }
+
+        // Records written before `persist_existing` (including between `LK_INIT_LEVEL_HEAP`
+        // activation and `LK_INIT_LEVEL_HEAP + 1` replay) are replayed once in order before live
+        // writes resume, while honoring `PersistLog::No` on deferred records.
+        let early_log = DLogPersistTest::new(true);
+        unittest::assert_true!(early_log.is_ok());
+        let early_log = early_log.unwrap();
+        early_log.enabled.store(false);
+        unittest::assert_ok!(early_log.log.write(DEBUGLOG_INFO, 0, b"early line 1\n"));
+        early_log.enabled.store(true);
+        unittest::assert_ok!(early_log.log.write_with_persist(
+            DEBUGLOG_INFO,
+            0,
+            b"early no-persist\n",
+            PersistLog::No
+        ));
+        unittest::assert_ok!(early_log.log.write(DEBUGLOG_INFO, 0, b"early line 2"));
+        {
+            ksync::lock!(let guard = early_log.lock_persist_lock());
+            unittest::expect_eq!(0usize, guard.buffer().persist_calls);
+        }
+
+        early_log.log.persist_existing();
+        {
+            ksync::lock!(let guard = early_log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            let history = &buf.history_buffer[..buf.history_len];
+            unittest::assert_eq!(2usize, buf.persist_calls);
+            unittest::assert_gt!(last.len(), 0usize);
+            unittest::expect_eq!(b'\n', last[last.len() - 1]);
+            unittest::expect_true!(find_subslice(last, b"early line 2").is_some());
+            let pos1 = unittest::unwrap_some!(find_subslice(history, b"early line 1\n"));
+            let pos2 = unittest::unwrap_some!(find_subslice(history, b"early line 2\n"));
+            unittest::expect_lt!(pos1, pos2);
+            unittest::expect_true!(find_subslice(history, b"early no-persist").is_none());
+        }
+
+        unittest::assert_ok!(early_log.log.write(DEBUGLOG_INFO, 0, b"live line 3\n"));
+        {
+            ksync::lock!(let guard = early_log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::assert_eq!(3usize, buf.persist_calls);
+            unittest::expect_true!(find_subslice(last, b"live line 3").is_some());
+        }
+
+        // `persist_existing` when disabled clears `defer_persist_until_replay` without persisting.
+        let disabled_log = DLogPersistTest::new(true);
+        unittest::assert_true!(disabled_log.is_ok());
+        let disabled_log = disabled_log.unwrap();
+        disabled_log.enabled.store(false);
+        unittest::assert_ok!(disabled_log.log.write(DEBUGLOG_INFO, 0, b"disabled early\n"));
+        disabled_log.log.persist_existing();
+        {
+            ksync::lock!(let guard = disabled_log.lock_persist_lock());
+            unittest::expect_eq!(0usize, guard.buffer().persist_calls);
+        }
+        disabled_log.enabled.store(true);
+        unittest::assert_ok!(disabled_log.log.write(DEBUGLOG_INFO, 0, b"enabled after replay\n"));
+        {
+            ksync::lock!(let guard = disabled_log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::assert_eq!(1usize, buf.persist_calls);
+            unittest::expect_true!(find_subslice(last, b"enabled after replay\n").is_some());
+        }
+
+        // `persist_existing` reassembles records whose payload wraps across the end of `data`.
+        let wrap_log = DLogPersistTest::new(true);
+        unittest::assert_true!(wrap_log.is_ok());
+        let wrap_log = wrap_log.unwrap();
+        const WRAPPED_PAYLOAD: &[u8] = b"0123456789abcdef";
+        {
+            ksync::lock!(let mut guard = wrap_log.log.lock_lock(ksync::source_tag!()));
+            let fields = guard.as_mut().fields_mut();
+            let wrap_start = DLOG_SIZE - size_of::<dlog_header_t>() - 8;
+            *fields.head = wrap_start;
+            *fields.tail = wrap_start;
+        }
+        unittest::assert_ok!(wrap_log.log.write(DEBUGLOG_INFO, 0, WRAPPED_PAYLOAD));
+        wrap_log.log.persist_existing();
+        {
+            ksync::lock!(let guard = wrap_log.lock_persist_lock());
+            let buf = guard.buffer();
+            let last = &buf.persisted_buffer[..buf.last_persisted_len];
+            unittest::assert_eq!(1usize, buf.persist_calls);
+            unittest::expect_true!(find_subslice(last, b"0123456789abcdef\n").is_some());
+        }
+
+        pin_init::stack_pin_init!(let reader = DlogReader::new());
+        let reader = reader.into_ref();
+        // SAFETY: `log` outlives `reader` and is disconnected before drop.
+        unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log.log)) };
+        let _disconnect = zr::defer(|| reader.disconnect());
+        let mut rec = dlog_record_t::new_zeroed();
+        unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));
+        unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));
+        unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));
+        unittest::expect_eq!(0u32, rec.hdr.preamble);
+        unittest::expect_eq!(NO_PERSIST.len() as u16, rec.hdr.datalen);
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
     }
 }
