@@ -137,6 +137,23 @@ fn find_optional_flag(args: &[ConsoleArg<'_>], option: &str) -> bool {
     args.iter().any(|arg| arg.str_val == option)
 }
 
+/// Returns the value of a console argument which must be a number that fits in 32 bits.
+///
+/// The console parses every token as a number, giving zero for one which is not. A command
+/// which takes a number must therefore check the token itself: otherwise `lock bti foo`, or an
+/// option written where a number was expected, would act on item zero.
+fn required_u32(arg: &ConsoleArg<'_>, what: &str) -> Result<u32, Status> {
+    if !arg.str_val.starts_with(|c: char| c.is_ascii_digit()) {
+        dprintf!(ALWAYS, "Expected a number for {}, found \"{}\"\n", what, arg.str_val);
+        return Err(Status::INVALID_ARGS);
+    }
+    if arg.u > (u32::MAX as u64) {
+        dprintf!(ALWAYS, "Value out of range for {} ({})!\n", what, arg.u);
+        return Err(Status::OUT_OF_RANGE);
+    }
+    Ok(arg.u as u32)
+}
+
 fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32>, Status> {
     let mut ret: Option<u32> = None;
     let mut i = 0usize;
@@ -151,12 +168,7 @@ fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32
                 dprintf!(ALWAYS, "No value specified for option \"{}\"!\n", option);
                 return Err(Status::INVALID_ARGS);
             }
-            let val = args[i].u;
-            if val > (u32::MAX as u64) {
-                dprintf!(ALWAYS, "Value out of range for option \"{}\" ({})!\n", option, val);
-                return Err(Status::OUT_OF_RANGE);
-            }
-            ret = Some(val as u32);
+            ret = Some(required_u32(&args[i], option)?);
         }
         i += 1;
     }
@@ -627,7 +639,7 @@ impl Smmu {
             return Err(Status::INVALID_ARGS);
         }
 
-        let tgt_val = args[1].u.min(u32::MAX as u64) as u32;
+        let tgt_val = required_u32(&args[1], tgt_type)?;
         if !is_bti && (tgt_val & !self.valid_stream_id_mask()) != 0 {
             dprintf!(ALWAYS, "Invalid SID {:#x}\n", tgt_val);
             return Err(Status::INVALID_ARGS);
@@ -779,7 +791,10 @@ impl Smmu {
                         dprintf!(ALWAYS, "No default SMMU ID specified.\n");
                         return usage(Status::INVALID_ARGS.into_raw());
                     }
-                    args[id_ndx].u as u32
+                    match required_u32(&args[id_ndx], "the default SMMU ID") {
+                        Ok(id) => id,
+                        Err(status) => return usage(status.into_raw()),
+                    }
                 }
             } else {
                 // `Relaxed` suffices: `DEFAULT_SMMU_NDX` is an advisory index hint for interactive
