@@ -277,18 +277,30 @@ mod tests {
     ///
     /// Directly calls the lower-level interface, as opposed to the method on VmObject. The
     /// attribution for the higher-level method is incomplete.
-    fn zero_first_page(cow_pages: &VmCowPages) -> (Result<(), Status>, u64) {
+    ///
+    /// # Safety
+    ///
+    /// * `cow_pages` must be `LifeCycle::Alive` and not a hidden node.
+    /// * The caller must not hold any `VmCowPages` lock or spinlock and must be in a blockable
+    ///   thread context with no active `ChainLockTransaction`.
+    unsafe fn zero_first_page(cow_pages: &VmCowPages) -> (Result<(), Status>, u64) {
         stack_pin_init!(let page_request = MultiPageRequest::new());
         stack_pin_init!(let deferred = DeferredOps::new(cow_pages));
-        lock!(let guard = cow_pages.lock());
+        lock!(let mut guard = cow_pages.lock());
 
-        cow_pages.zero_pages_locked(
-            guard.token(),
-            VmCowRange::new(0, PAGE_SIZE),
-            /*dirty_track=*/ false,
-            deferred.as_mut(),
-            page_request.as_ref(),
-        )
+        // SAFETY: The token is that of `guard`, which holds the lock of `cow_pages`. `0` and
+        // `PAGE_SIZE` are page-aligned, `deferred` was constructed for `cow_pages`, and
+        // `page_request` is newly initialized with no active request. Per `# Safety`, `cow_pages`
+        // is alive and not hidden and the conditions for acquiring ancestor locks hold.
+        unsafe {
+            cow_pages.zero_pages_locked(
+                guard.as_mut().token_mut(),
+                VmCowRange::new(0, PAGE_SIZE),
+                /*dirty_track=*/ false,
+                deferred.as_mut(),
+                page_request.as_ref(),
+            )
+        }
     }
 
     /// Test that zeroing an anonymous VMO decreases the populated slots count.
@@ -310,7 +322,8 @@ mod tests {
         expect_eq!(2u32, cow_pages.debug_get_populated_slots_count());
 
         // Clear out one page, so that afterwards the VMO will only have one populated page.
-        let (status, zeroed_bytes) = zero_first_page(&cow_pages);
+        // SAFETY: `cow_pages` is the live non-hidden backing node of `vmo`, and no locks are held.
+        let (status, zeroed_bytes) = unsafe { zero_first_page(&cow_pages) };
         expect_eq!(PAGE_SIZE, zeroed_bytes);
         expect_ok!(status);
 
@@ -335,7 +348,8 @@ mod tests {
         expect_eq!(2u32, cow_pages.debug_get_populated_slots_count());
 
         // Clear out one page, so that afterwards the VMO will only have one populated page.
-        let (status, zeroed_bytes) = zero_first_page(&cow_pages);
+        // SAFETY: `cow_pages` is the live non-hidden backing node of `vmo`, and no locks are held.
+        let (status, zeroed_bytes) = unsafe { zero_first_page(&cow_pages) };
         expect_eq!(PAGE_SIZE, zeroed_bytes);
         expect_ok!(status);
 
@@ -374,7 +388,9 @@ mod tests {
         expect_eq!(2u32, child_cow_pages.debug_get_populated_slots_count());
 
         // Clear out one page, so that afterwards the VMO will only have one populated page.
-        let (status, zeroed_bytes) = zero_first_page(&child_cow_pages);
+        // SAFETY: `child_cow_pages` is the live non-hidden backing node of `child`, and no locks
+        // are held.
+        let (status, zeroed_bytes) = unsafe { zero_first_page(&child_cow_pages) };
         expect_eq!(PAGE_SIZE, zeroed_bytes);
         expect_ok!(status);
 
@@ -649,7 +665,8 @@ mod tests {
         // Remove the remaining share count for the first page, which will trigger the hidden parent
         // to remove the content from its local page list. Zeroing pages calls
         // DecrementCowContentShareCount, which is what we're interested in tracking.
-        let (status, zeroed_bytes) = zero_first_page(&vmo_cow);
+        // SAFETY: `vmo_cow` is the live non-hidden backing node of `vmo`, and no locks are held.
+        let (status, zeroed_bytes) = unsafe { zero_first_page(&vmo_cow) };
         expect_eq!(PAGE_SIZE, zeroed_bytes);
         expect_ok!(status);
 

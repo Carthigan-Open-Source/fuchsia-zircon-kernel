@@ -49,17 +49,6 @@ VmPageOrMarkerConstSlotAndOffset rust_vm_page_list_find_interval_start_for_end(
     const VmPageList* list, uint64_t end_offset);
 VmPageOrMarkerConstSlotAndOffset rust_vm_page_list_find_interval_end_for_start(
     const VmPageList* list, uint64_t start_offset);
-zx_status_t rust_vm_page_list_add_zero_interval_internal(VmPageList* list, uint64_t start_offset,
-                                                         uint64_t end_offset, uint32_t dirty_state,
-                                                         uint64_t awaiting_clean_len,
-                                                         bool replace_existing_slot);
-vm_page_t* rust_vm_page_list_replace_page_with_zero_interval(VmPageList* list, uint64_t offset,
-                                                             uint32_t dirty_state);
-zx_status_t rust_vm_page_list_overwrite_zero_interval(VmPageList* list, uint64_t old_start_offset,
-                                                      uint64_t old_end_offset,
-                                                      uint64_t new_start_offset,
-                                                      uint64_t new_end_offset,
-                                                      uint32_t new_dirty_state);
 VmPageOrMarker* rust_vm_page_list_batch_inserter_lookup_or_allocate(
     VmPageList::BatchInserter* inserter, uint64_t offset);
 }  // extern "C"
@@ -168,29 +157,6 @@ bool VmPageList::IsOffsetInZeroInterval(uint64_t offset) const {
 
 bool VmPageList::IsOffsetInInterval(uint64_t offset) const {
   return rust_vm_page_list_is_offset_in_interval(this, offset);
-}
-
-zx_status_t VmPageList::AddZeroIntervalInternal(uint64_t start_offset, uint64_t end_offset,
-                                                VmPageOrMarker::IntervalDirtyState dirty_state,
-                                                uint64_t awaiting_clean_len,
-                                                bool replace_existing_slot) {
-  return rust_vm_page_list_add_zero_interval_internal(this, start_offset, end_offset,
-                                                      static_cast<uint32_t>(dirty_state),
-                                                      awaiting_clean_len, replace_existing_slot);
-}
-
-vm_page_t* VmPageList::ReplacePageWithZeroInterval(uint64_t offset,
-                                                   VmPageOrMarker::IntervalDirtyState dirty_state) {
-  return rust_vm_page_list_replace_page_with_zero_interval(this, offset,
-                                                           static_cast<uint32_t>(dirty_state));
-}
-
-zx_status_t VmPageList::OverwriteZeroInterval(uint64_t old_start_offset, uint64_t old_end_offset,
-                                              uint64_t new_start_offset, uint64_t new_end_offset,
-                                              VmPageOrMarker::IntervalDirtyState new_dirty_state) {
-  return rust_vm_page_list_overwrite_zero_interval(this, old_start_offset, old_end_offset,
-                                                   new_start_offset, new_end_offset,
-                                                   static_cast<uint32_t>(new_dirty_state));
 }
 
 // Trampolines into the Rust VmPageSpliceList implementation, which likewise shares the layout of

@@ -104,14 +104,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_locked(
                                 *static_cast<VmCowPages::DeferredOps*>(deferred), page_request);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_zero_pages_locked(
-    VmCowPages* cow, VmCowRange range, bool dirty_track, VmCowPages::DeferredOps* deferred,
-    MultiPageRequest* page_request, uint64_t* out_zeroed_bytes) TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto [status, zeroed_bytes] = cow->ZeroPagesLocked(range, dirty_track, *deferred, page_request);
-  *out_zeroed_bytes = zeroed_bytes;
-  return status;
-}
-
 FFI_ALWAYS_INLINE zx_status_t
 cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range, VmPageSpliceList* pages,
                                      SupplyOptions options, VmCowPages::DeferredOps* deferred,

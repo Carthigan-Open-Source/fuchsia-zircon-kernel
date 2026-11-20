@@ -56,10 +56,6 @@ zx_status_t cpp_vm_cow_pages_replace_page_locked(VmCowPages* cow, vm_page_t* bef
                                                  uint64_t offset, bool with_loaned,
                                                  vm_page_t** after_page, void* deferred,
                                                  AnonymousPageRequest* page_request);
-zx_status_t cpp_vm_cow_pages_zero_pages_locked(VmCowPages* cow, VmCowRange range, bool dirty_track,
-                                               VmCowPages::DeferredOps* deferred,
-                                               MultiPageRequest* page_request,
-                                               uint64_t* out_zeroed_bytes);
 zx_status_t cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range,
                                                  VmPageSpliceList* pages, SupplyOptions options,
                                                  VmCowPages::DeferredOps* deferred,

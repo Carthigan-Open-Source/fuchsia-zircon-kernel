@@ -1232,7 +1232,7 @@ zx_status_t VmObjectPaged::ZeroRangeInternal(uint64_t offset, uint64_t len, bool
 #endif
       // Now that we have a page aligned range we can try hand over to the cow pages zero method.
       ktl::tie(status, zeroed_len) =
-          cow_pages_locked()->ZeroPagesLocked(*cow_range, dirty_track, deferred, &page_request);
+          cow_pages_locked()->ZeroPagesLocked(*cow_range, dirty_track, deferred, page_request);
       if (zeroed_len != 0) {
         // Mark modified since we wrote zeros.
         mark_modified_locked();
