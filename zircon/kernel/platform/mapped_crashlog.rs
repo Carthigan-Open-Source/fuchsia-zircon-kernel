@@ -351,16 +351,16 @@ unsafe impl Interface for MappedCrashlog {
         // Create a string representation of the HW reboot reason.
         // SAFETY: `kBootConstants` is initialized by physboot before kernel entry and remains
         // read-only for the life of the kernel.
-        let hw_reason = unsafe { cpp_boot_constants_hw_reboot_reason() };
+        let hw_reason = HwRebootReason::from_raw(unsafe { cpp_boot_constants_hw_reboot_reason() });
         let mut str_hw_reason_buf = [0u8; 16];
-        let str_hw_reason: &[u8] = match HwRebootReason::from_raw(hw_reason) {
-            Some(HwRebootReason::Undefined) => b"UNKNOWN",
-            Some(HwRebootReason::Cold) => b"COLD BOOT",
-            Some(HwRebootReason::Warm) => b"WARM BOOT",
-            Some(HwRebootReason::Brownout) => b"BROWNOUT",
-            Some(HwRebootReason::Watchdog) => b"HW WATCHDOG",
-            Some(HwRebootReason::UserHardReset) => b"USER HARD RESET",
-            None => kformat!(&mut str_hw_reason_buf, "0x{:08x}", hw_reason),
+        let str_hw_reason: &[u8] = match hw_reason {
+            HwRebootReason::UNDEFINED => b"UNKNOWN",
+            HwRebootReason::COLD => b"COLD BOOT",
+            HwRebootReason::WARM => b"WARM BOOT",
+            HwRebootReason::BROWNOUT => b"BROWNOUT",
+            HwRebootReason::WATCHDOG => b"HW WATCHDOG",
+            HwRebootReason::USER_HARD_RESET => b"USER HARD RESET",
+            _ => kformat!(&mut str_hw_reason_buf, "0x{:08x}", hw_reason.as_raw()),
         };
 
         if let Err(status) = self.log_recovery_result
@@ -380,7 +380,7 @@ unsafe impl Interface for MappedCrashlog {
         // If we failed to recover any crashlog or persistent dlog and there is no HW reboot
         // reason, simply report the size as 0.
         if self.log_recovery_result.is_err()
-            && HwRebootReason::from_raw(hw_reason) == Some(HwRebootReason::Undefined)
+            && hw_reason == HwRebootReason::UNDEFINED
             && dlog.is_empty()
         {
             return 0;

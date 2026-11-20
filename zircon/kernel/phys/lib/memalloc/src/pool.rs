@@ -520,8 +520,8 @@ mod tests {
     fn no_ram() {
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0, 0x1000, zbi::MemType::Reserved),
-            new_zbi_range(0x1000, 0x1000, zbi::MemType::Peripheral),
+            new_zbi_range(0, 0x1000, zbi::MemType::RESERVED),
+            new_zbi_range(0x1000, 0x1000, zbi::MemType::PERIPHERAL),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_err());
 
@@ -538,7 +538,7 @@ mod tests {
         // Output: Err
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0xfff, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0xfff, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_err());
 
             let mut iter = pool.as_ref().iter();
@@ -553,10 +553,10 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Reserved),
-                new_zbi_range(0x1000, 0x800, zbi::MemType::Ram),
-                new_zbi_range(0x800, 0x400, zbi::MemType::Reserved),
-                new_zbi_range(0xc00, 0x200, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RESERVED),
+                new_zbi_range(0x1000, 0x800, zbi::MemType::RAM),
+                new_zbi_range(0x800, 0x400, zbi::MemType::RESERVED),
+                new_zbi_range(0xc00, 0x200, zbi::MemType::RAM),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_err());
 
@@ -575,7 +575,7 @@ mod tests {
         // Output: [ PB  ]
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -590,7 +590,7 @@ mod tests {
         // Output: [ PB  | FR  ]
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -607,8 +607,8 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Peripheral),
-                new_zbi_range(0x1000, 0x1000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::PERIPHERAL),
+                new_zbi_range(0x1000, 0x1000, zbi::MemType::RAM),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -625,7 +625,7 @@ mod tests {
         // Output:     [FR |  PB   ]
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x800, 0x1800, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x800, 0x1800, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -644,9 +644,9 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x2000, zbi::MemType::Ram),
-                new_zbi_range(0x800, 0x1000, zbi::MemType::Peripheral),
-                new_zbi_range(0x2000, 0x1000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x2000, zbi::MemType::RAM),
+                new_zbi_range(0x800, 0x1000, zbi::MemType::PERIPHERAL),
+                new_zbi_range(0x2000, 0x1000, zbi::MemType::RAM),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -670,8 +670,8 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Reserved),
-                new_zbi_range(0, 0x3000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RESERVED),
+                new_zbi_range(0, 0x3000, zbi::MemType::RAM),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -689,8 +689,8 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x3000, zbi::MemType::Ram),
-                new_zbi_range(0x1000, 0x1000, zbi::MemType::Reserved),
+                new_zbi_range(0, 0x3000, zbi::MemType::RAM),
+                new_zbi_range(0x1000, 0x1000, zbi::MemType::RESERVED),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -708,8 +708,8 @@ mod tests {
         {
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x3000, zbi::MemType::Ram),
-                new_zbi_range(0x2000, 0x1000, zbi::MemType::Reserved),
+                new_zbi_range(0, 0x3000, zbi::MemType::RAM),
+                new_zbi_range(0x2000, 0x1000, zbi::MemType::RESERVED),
             ];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -728,7 +728,7 @@ mod tests {
         // bookkeeping.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(0x64000), None).is_err());
         }
 
@@ -736,7 +736,7 @@ mod tests {
         // room for bookkeeping.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(0), Some(0x800)).is_err());
         }
 
@@ -746,7 +746,7 @@ mod tests {
         // Memory Map:  [                              FR                              ]
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x64000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(0xa000), Some(0x32000)).is_ok());
 
             // Bookkeeping is placed at the first free RAM page within the default bounds.
@@ -788,7 +788,7 @@ mod tests {
         //  |-----|-----|-----|
         //        [    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         //        [ PB  | FR  ]
@@ -845,13 +845,13 @@ mod tests {
     fn allocation_with_equal_bounds() {
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(0x1000), Some(0x1000)).is_err());
         }
 
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -889,7 +889,7 @@ mod tests {
         // Allocate once, exactly one page.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -910,7 +910,7 @@ mod tests {
         // Allocate two halves of a page.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -933,7 +933,7 @@ mod tests {
         // Allocate four quarters of a page.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -956,7 +956,7 @@ mod tests {
         // Allocate one byte 4096 times.
         {
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM)];
             assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -981,7 +981,7 @@ mod tests {
         //  |-------|-------|-------|
         //  [      FR       |  DZ   ]
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
         let preallocated_ranges = &mut [Range::new(0x2000, 0x1000, Type::DataZbi)];
         assert!(
             pool.as_mut()
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn freed_allocations() {
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         let mut iter = pool.as_ref().iter();
@@ -1084,7 +1084,7 @@ mod tests {
             // Pool:        [ PB  | PTP ]
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::RAM)];
             let preallocated_ranges = &mut [original];
             assert!(
                 pool.as_mut()
@@ -1113,7 +1113,7 @@ mod tests {
             // Pool:        [  PB   |  PTP  ]
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x1000, zbi::MemType::RAM)];
             let preallocated_ranges = &mut [original];
             assert!(
                 pool.as_mut()
@@ -1141,8 +1141,8 @@ mod tests {
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0x2000, 0x1000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0x2000, 0x1000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [original];
             assert!(
@@ -1170,8 +1170,8 @@ mod tests {
             let original = Range::new(0x2000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0x3000, 0x1000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0x3000, 0x1000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [Range::new(0x1000, 0x2000, Type::PoolTestPayload)];
             assert!(
@@ -1203,8 +1203,8 @@ mod tests {
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [original];
             assert!(
@@ -1235,8 +1235,8 @@ mod tests {
             let original = Range::new(0x2000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [Range::new(0x1000, 0x2000, Type::PoolTestPayload)];
             assert!(
@@ -1269,8 +1269,8 @@ mod tests {
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [Range::new(0x1000, 0x2000, Type::PoolTestPayload)];
             assert!(
@@ -1303,8 +1303,8 @@ mod tests {
             let original = Range::new(0x2000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [Range::new(0x1000, 0x3000, Type::PoolTestPayload)];
             assert!(
@@ -1337,7 +1337,7 @@ mod tests {
             // Pool:        [  PB   |  FR   |  PTP  ]
             let original = Range::new(0x2000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
             let preallocated_ranges = &mut [original];
             assert!(
                 pool.as_mut()
@@ -1366,7 +1366,7 @@ mod tests {
             // Pool:        [  PB   |  FR   |      PTP      ]
             let original = Range::new(0x2000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
-            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+            let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
             let preallocated_ranges = &mut [Range::new(0x2000, 0x2000, Type::PoolTestPayload)];
             assert!(
                 pool.as_mut()
@@ -1399,8 +1399,8 @@ mod tests {
             let original = Range::new(0x1000, 0x1000, Type::PoolTestPayload);
             stack_pin_init!(let pool = uninit_test_pool());
             let zbi_ranges = &mut [
-                new_zbi_range(0, 0x1000, zbi::MemType::Ram),
-                new_zbi_range(0x2000, 0x800, zbi::MemType::Ram),
+                new_zbi_range(0, 0x1000, zbi::MemType::RAM),
+                new_zbi_range(0x2000, 0x800, zbi::MemType::RAM),
             ];
             let preallocated_ranges = &mut [original];
             assert!(
@@ -1426,7 +1426,7 @@ mod tests {
         //         |-----|-----|-----|
         //         [       FR        ]
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0, 0x3000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0, 0x3000, zbi::MemType::RAM)];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         //         [ PB  |    FR     ]
@@ -1488,9 +1488,9 @@ mod tests {
         // Memory map:  [          FR           |  DZ   |  FR   ]       [  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0, 0x3000, zbi::MemType::Ram),
-            new_zbi_range(0x4000, 0x1000, zbi::MemType::Ram),
-            new_zbi_range(0x6000, 0x1000, zbi::MemType::Ram),
+            new_zbi_range(0, 0x3000, zbi::MemType::RAM),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::RAM),
+            new_zbi_range(0x6000, 0x1000, zbi::MemType::RAM),
         ];
         let preallocated_ranges = &mut [Range::new(0x3000, 0x1000, Type::DataZbi)];
         assert!(
@@ -1584,7 +1584,7 @@ mod tests {
         //              |-------|-------|
         // Pool:        [  PB   |  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         // New max capacity: 2 pages
@@ -1644,10 +1644,10 @@ mod tests {
         // Pool:        [PB |FR | P ]     [  PTP  |FR ]     [ N ]     [FR ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x2000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0xc000, 0x1000, zbi::MemType::Ram),
-            new_zbi_range(0x1e000, 0x1000, zbi::MemType::Ram),
+            new_zbi_range(0, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x2000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0xc000, 0x1000, zbi::MemType::RAM),
+            new_zbi_range(0x1e000, 0x1000, zbi::MemType::RAM),
         ];
         let preallocated_ranges = &mut [
             Range::new(0xa000, 0x2000, Type::PoolTestPayload),
@@ -1690,7 +1690,7 @@ mod tests {
     #[test]
     fn out_of_memory() {
         stack_pin_init!(let pool = uninit_test_pool());
-        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::Ram)];
+        let zbi_ranges = &mut [new_zbi_range(0, 0x2000, zbi::MemType::RAM)];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         // Allocate two byte ranges of different types until we cannot allocate anymore due to lack
@@ -1728,8 +1728,8 @@ mod tests {
         // Pool:                                                [PB |    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0xc000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0xc000, 0x2000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1753,8 +1753,8 @@ mod tests {
         // Pool:                                                [PB |    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0xc000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0xc000, 0x2000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1778,8 +1778,8 @@ mod tests {
         // Pool:                        [PB |FR ]       [  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x4000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x8000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x4000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x8000, 0x2000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1804,10 +1804,10 @@ mod tests {
         // Pool:                [PB |FR |   P   ]   [     P     |  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x4000, 0x2000, zbi::MemType::Peripheral),
-            new_zbi_range(0x7000, 0x3000, zbi::MemType::Peripheral),
-            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x4000, 0x2000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x7000, 0x3000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1833,10 +1833,10 @@ mod tests {
         // Pool:                [PB |FR | P ]           [ P ]   [  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0xa000, 0x2000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0xa000, 0x2000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1864,9 +1864,9 @@ mod tests {
         // Pool:                [ P ]   [ P |PB |  FR   ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x2000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x5000, 0x3000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x5000, 0x3000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1890,10 +1890,10 @@ mod tests {
         // Pool:                [PB |FR | P ]           [ P |    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x9000, 0x3000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x9000, 0x3000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1919,11 +1919,11 @@ mod tests {
         // Pool:                [PB |FR | P ]   [ P ]   [ P |    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0x2000, 0x2000, zbi::MemType::Ram),
-            new_zbi_range(0x4000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x6000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x8000, 0x1000, zbi::MemType::Peripheral),
-            new_zbi_range(0x9000, 0x3000, zbi::MemType::Ram),
+            new_zbi_range(0x2000, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x4000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x6000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x8000, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x9000, 0x3000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1948,8 +1948,8 @@ mod tests {
         // Pool:        [PB |    FR     ]   [      FR       ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0, 0x4000, zbi::MemType::Ram),
-            new_zbi_range(0x5000, 0x4000, zbi::MemType::Ram),
+            new_zbi_range(0, 0x4000, zbi::MemType::RAM),
+            new_zbi_range(0x5000, 0x4000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -1975,8 +1975,8 @@ mod tests {
         // Pool:                                [PB|                     FR                     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
-            new_zbi_range(0x140000000, 0x100000000, zbi::MemType::Ram),
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::RAM),
+            new_zbi_range(0x140000000, 0x100000000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -2011,8 +2011,8 @@ mod tests {
         // Pool:                          [PB|     FR    ]        [          FR           ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xc0000000, 0xa0000000, zbi::MemType::Ram),
-            new_zbi_range(0x1a0000000, 0x100000000, zbi::MemType::Ram),
+            new_zbi_range(0xc0000000, 0xa0000000, zbi::MemType::RAM),
+            new_zbi_range(0x1a0000000, 0x100000000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -2048,8 +2048,8 @@ mod tests {
         // Pool:                          [PB|   FR   ]           [    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
-            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::RAM),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -2084,8 +2084,8 @@ mod tests {
         // Pool:                  [PB|  FR  ]         [   FR    ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
-            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::RAM),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
@@ -2120,8 +2120,8 @@ mod tests {
         // Pool:                      [PB|   FR   ]           [    FR     ]
         stack_pin_init!(let pool = uninit_test_pool());
         let zbi_ranges = &mut [
-            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::Ram),
-            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::Ram),
+            new_zbi_range(0xc0000000, 0x80000000, zbi::MemType::RAM),
+            new_zbi_range(0x1c0000000, 0x80000000, zbi::MemType::RAM),
         ];
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
