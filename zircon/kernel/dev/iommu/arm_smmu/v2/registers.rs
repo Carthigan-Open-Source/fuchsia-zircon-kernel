@@ -1727,17 +1727,6 @@ pub mod s2cbr {
         }
     }
 
-    impl TcrExt32Bit {
-        /// Returns the sign-extended 4-bit two's-complement `T0SZ` offset (`-8..=7`, giving an IPA
-        /// region size of `2^(32 - signed_t0sz())` bytes; IHI 0062D.c section 17.3.8).
-        #[inline]
-        pub const fn signed_t0sz(&self) -> i32 {
-            const T0SZ_BITS: u32 = 4;
-            const SIGN_EXT_SHIFT: u32 = i32::BITS - T0SZ_BITS;
-            ((self.t0sz() as i32) << SIGN_EXT_SHIFT) >> SIGN_EXT_SHIFT
-        }
-    }
-
     define_smmu_reg! {
         /// Stage 2 Translation Control Register, AArch64 (`SMMU_CBn_TCR`, offset `0x30`).
         pub struct Tcr64Bit(u32) @ 0x30 => {
