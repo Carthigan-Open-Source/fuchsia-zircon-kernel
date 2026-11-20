@@ -19,7 +19,7 @@ use core::arch::asm;
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 use debug::ltracef;
-use libarch::arm64::MIDR_EL1;
+use libarch::arm64::{MIDR_EL1, MultiprocessorAffinityRegister as Mpidr};
 use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
@@ -322,6 +322,15 @@ pub unsafe fn arch_get_restricted_flag() -> bool {
 
 /// Mask the MPIDR register to only leave the AFFx ids.
 const MPID_AFF_MASK: u64 = ARM64_MPIDR_MASK;
+
+/// Constructs an ARM MPID from `cluster` (AFF1) and `cpu` number (AFF0).
+///
+/// Currently assumes CPU topologies described only in AFF0 and AFF1; AFF2 and AFF3 are left zero.
+#[inline]
+pub const fn arm64_mpid(cluster: u64, cpu: u64) -> u64 {
+    ((cluster << Mpidr::AFF1_SHIFT) & Mpidr::AFF1_MASK)
+        | ((cpu << Mpidr::AFF0_SHIFT) & Mpidr::AFF0_MASK)
+}
 
 /// A list of mpids, indexed by cpu_id.
 /// We can leave this zero-initialized as MPID 0 can be a valid value for CPU 0.

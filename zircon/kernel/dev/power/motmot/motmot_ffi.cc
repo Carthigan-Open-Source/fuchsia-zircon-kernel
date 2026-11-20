@@ -10,7 +10,6 @@
 #include <arch/interrupt.h>
 #include <dev/power/motmot/init.h>
 #include <dev/power/motmot/motmot_ffi.h>
-#include <dev/psci.h>
 #include <kernel/ffi.h>
 
 extern "C" {

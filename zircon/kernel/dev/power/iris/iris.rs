@@ -18,6 +18,10 @@ use crate::pdev_power::{
     power_management_register_domains, power_management_rppm_enabled,
     power_management_set_rate_limits,
 };
+use crate::psci::{
+    psci_cpu_off, psci_cpu_on, psci_get_cpu_state, psci_system_off, psci_system_reset_cold,
+    psci_system_reset2_raw,
+};
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use debug::dprintf;
 use kalloc::Box;
@@ -136,46 +140,35 @@ const DOMAIN_INFOS: [DomainInfo; 4] = [
     },
 ];
 
-unsafe extern "C" {
-    fn psci_system_reset_cold() -> Result<(), Status>;
-    fn psci_system_reset2_raw(reset_type: u32, cookie: u32) -> Result<(), Status>;
-    fn psci_system_off() -> Result<(), Status>;
-    fn psci_cpu_off() -> Result<(), Status>;
-    fn psci_cpu_on(hw_cpu_id: u64, entry: u64, context: u64) -> Result<(), Status>;
-    fn psci_get_cpu_state(hw_cpu_id: u64, out_state: *mut PowerCpuState) -> Result<(), Status>;
-}
-
 /// Reboots the system via PSCI cold reset or vendor-specific warm reset for panic.
 extern "C" fn iris_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
     match flags {
         PowerRebootFlags::Normal | PowerRebootFlags::Bootloader | PowerRebootFlags::Recovery => {
             dprintf!(INFO, "Iris reboot: performing cold reset\n");
-            // SAFETY: PSCI cold reset call to hardware firmware.
-            unsafe { psci_system_reset_cold() }
+            psci_system_reset_cold()
         }
         PowerRebootFlags::Panic => {
             dprintf!(INFO, "Iris panic reboot: performing warm reset\n");
-            // SAFETY: On Iris VENDOR_SPECIFIC_WARM_RESET_TYPE ignores the cookie parameter.
-            unsafe { psci_system_reset2_raw(VENDOR_SPECIFIC_WARM_RESET_TYPE, 0) }
+            // On Iris VENDOR_SPECIFIC_WARM_RESET_TYPE ignores the cookie parameter.
+            psci_system_reset2_raw(VENDOR_SPECIFIC_WARM_RESET_TYPE, 0)
         }
     }
 }
 
 /// Shuts down the system via PSCI system off call.
 extern "C" fn iris_shutdown() -> Result<(), Status> {
-    // SAFETY: PSCI system off call to hardware firmware.
-    unsafe { psci_system_off() }
+    psci_system_off()
 }
 
 /// Powers off the calling CPU core via PSCI cpu off call.
 extern "C" fn iris_cpu_off() -> Result<(), Status> {
-    // SAFETY: PSCI CPU off call.
-    unsafe { psci_cpu_off() }
+    psci_cpu_off()
 }
 
 /// Powers on the CPU core with the specified hardware ID via PSCI.
 extern "C" fn iris_cpu_on(hw_cpu_id: u64, entry: u64, context: u64) -> Result<(), Status> {
-    // SAFETY: PSCI CPU on call.
+    // SAFETY: `PdevPowerOps::cpu_on` callers (via `power_cpu_on`) supply the kernel secondary
+    // entry physical address and bootstrap context (or operator-authorized console arguments).
     unsafe { psci_cpu_on(hw_cpu_id, entry, context) }
 }
 
@@ -187,8 +180,11 @@ extern "C" fn iris_get_cpu_state(
     if out_state.is_null() {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: `out_state` was checked non-null above.
-    unsafe { psci_get_cpu_state(hw_cpu_id, out_state) }
+    let state = psci_get_cpu_state(hw_cpu_id)?;
+    // SAFETY: `out_state` was checked non-null above, and `PdevPowerOps::get_cpu_state` callers
+    // supply a pointer valid for writes of `PowerCpuState`.
+    unsafe { out_state.write(state) };
+    Ok(())
 }
 
 /// Helper function to construct a `regio::MmioBank` for the OPP register block.

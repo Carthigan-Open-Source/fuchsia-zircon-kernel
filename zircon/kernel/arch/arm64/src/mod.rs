@@ -56,11 +56,14 @@ pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{
     arch_get_restricted_flag, arch_max_num_cpus, arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug,
     arch_mp_send_ipi, arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid,
-    arch_set_num_cpus,
+    arch_set_num_cpus, arm64_mpid,
 };
 pub use periphmap::{periph_paddr_to_vaddr, periph_vaddr_to_paddr};
 pub(crate) use registers::{arm64_hw_breakpoint_count, arm64_hw_watchpoint_count};
-pub use secondary::{arm64_create_secondary_stack, arm64_free_secondary_stack};
+pub use secondary::{
+    arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_secondary_resume_start_paddr,
+    arm64_secondary_start_paddr,
+};
 pub use user_copy::{
     arch_copy_from_user, arch_copy_from_user_capture_faults, arch_copy_to_user,
     arch_copy_to_user_capture_faults,

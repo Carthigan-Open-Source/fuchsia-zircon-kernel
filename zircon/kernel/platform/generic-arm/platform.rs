@@ -13,7 +13,7 @@ use crate::arch_rs::arm64::{
     MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
     arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_mpid, arch_set_num_cpus,
     arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_mmu_early_init,
-    clean_dcache_range, cpu_num_to_mpidr, wfi,
+    arm64_secondary_start_paddr, clean_dcache_range, cpu_num_to_mpidr, wfi,
 };
 use crate::arch_rs::{disable_ints, ints_disabled};
 use crate::arm_generic_timer::{platform_resume_timer_curr_cpu, platform_suspend_timer_curr_cpu};
@@ -59,7 +59,6 @@ use crate::psci::{
     psci_set_suspend_mode, psci_system_suspend,
 };
 use crate::vm::pmm;
-use crate::vm::vm::kernel_physical_address_of;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
 use boot_options::BootOptions;
 use core::ffi::c_void;
@@ -81,10 +80,6 @@ unsafe extern "C" {
     static __executable_start: [u8; 0];
     /// The end of the kernel load image, from kernel.ld. Only its address is used.
     static _end: [u8; 0];
-
-    /// The cold start-up routine for secondary CPUs when starting from an OFF state. Only its
-    /// address is used.
-    fn arm64_secondary_start(stack: *mut c_void) -> !;
 
     // TODO(https://fxbug.dev/543468018): Expose these from the `handoff` crate, whose header
     // declares them.
@@ -510,10 +505,7 @@ pub unsafe fn platform_start_cpu(cpu_id: cpu_num_t, mpid: u64, context: u64) -> 
     // SAFETY: The caller guarantees that `platform_early_init` has run.
     unsafe { control_region() }.register();
 
-    // SAFETY: `arm64_secondary_start` is code in the kernel image, inside the range the callee
-    // requires.
-    let kernel_secondary_entry_paddr =
-        unsafe { kernel_physical_address_of((arm64_secondary_start as *const ()).addr()) };
+    let kernel_secondary_entry_paddr = arm64_secondary_start_paddr();
     let ret = power_cpu_on(mpid, u64::from(kernel_secondary_entry_paddr), context);
     dprintf!(
         INFO,

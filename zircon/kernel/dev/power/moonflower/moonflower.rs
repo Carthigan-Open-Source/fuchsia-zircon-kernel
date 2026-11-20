@@ -18,6 +18,9 @@ use crate::pdev_power::{
     power_management_register_domains, power_management_rppm_enabled,
     power_management_set_rate_limits,
 };
+use crate::psci::{
+    psci_cpu_off, psci_cpu_on, psci_get_cpu_state, psci_system_off, psci_system_reset2_raw,
+};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use debug::dprintf;
 use regio::{MmioBank, MmioPtr, Offset, RwSafe};
@@ -58,11 +61,6 @@ unsafe extern "C" {
         boot_partition_sel: u64,
     ) -> i64;
     fn cpp_moonflower_tz_io_write(paddr: usize, val: u32) -> i64;
-    fn psci_system_reset2_raw(reset_type: u32, cookie: u32) -> Result<(), Status>;
-    fn psci_system_off() -> Result<(), Status>;
-    fn psci_cpu_off() -> Result<(), Status>;
-    fn psci_cpu_on(hw_cpu_id: u64, entry: u64, context: u64) -> Result<(), Status>;
-    fn psci_get_cpu_state(hw_cpu_id: u64, out_state: *mut PowerCpuState) -> Result<(), Status>;
 }
 
 /// Configures hardware for reboot/shutdown via Qualcomm TZ SMC call.
@@ -89,26 +87,24 @@ extern "C" fn moonflower_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
     dprintf!(INFO, "Moonflower reboot: flags {:#x}\n", flags as u32);
     set_download_mode(MoonflowerDownloadMode::NoDump);
     configure_hw_for_shutdown();
-    // SAFETY: PSCI warm reset call for Moonflower SoC.
-    unsafe { psci_system_reset2_raw(VENDOR_SPECIFIC_WARM_RESET_TYPE, 0) }
+    psci_system_reset2_raw(VENDOR_SPECIFIC_WARM_RESET_TYPE, 0)
 }
 
 /// Shuts down the Moonflower platform via PSCI system off call.
 extern "C" fn moonflower_shutdown() -> Result<(), Status> {
     configure_hw_for_shutdown();
-    // SAFETY: PSCI system off call to hardware firmware.
-    unsafe { psci_system_off() }
+    psci_system_off()
 }
 
 /// Powers off the calling CPU core via PSCI CPU off call.
 extern "C" fn moonflower_cpu_off() -> Result<(), Status> {
-    // SAFETY: PSCI CPU off call.
-    unsafe { psci_cpu_off() }
+    psci_cpu_off()
 }
 
 /// Powers on the CPU core with the specified hardware ID via PSCI CPU on call.
 extern "C" fn moonflower_cpu_on(hw_cpu_id: u64, entry: u64, context: u64) -> Result<(), Status> {
-    // SAFETY: PSCI CPU on call.
+    // SAFETY: `PdevPowerOps::cpu_on` callers (via `power_cpu_on`) supply the kernel secondary
+    // entry physical address and bootstrap context (or operator-authorized console arguments).
     unsafe { psci_cpu_on(hw_cpu_id, entry, context) }
 }
 
@@ -120,8 +116,11 @@ extern "C" fn moonflower_get_cpu_state(
     if out_state.is_null() {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: PSCI get cpu state with valid pointer.
-    unsafe { psci_get_cpu_state(hw_cpu_id, out_state) }
+    let state = psci_get_cpu_state(hw_cpu_id)?;
+    // SAFETY: `out_state` was checked non-null above, and `PdevPowerOps::get_cpu_state` callers
+    // supply a pointer valid for writes of `PowerCpuState`.
+    unsafe { out_state.write(state) };
+    Ok(())
 }
 
 /// Helper function to construct a `regio::MmioBank` for the OPP index register.
