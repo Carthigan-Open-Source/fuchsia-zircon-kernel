@@ -124,7 +124,8 @@ pub enum S2crPrivCfg {
     /// Use incoming transaction privilege attribute (`0`).
     #[default]
     Default = 0,
-    /// Reserved encoding (`1`), mapped to Default (`1`).
+    /// Reserved encoding (`1`) where `IDR2.DIPANS == 0`; where it is `1`, "Data and Instruction
+    /// Privileged Access Never". Not used by this driver.
     Reserved1 = 1,
     /// Force unprivileged access (`2`).
     Unprivileged = 2,

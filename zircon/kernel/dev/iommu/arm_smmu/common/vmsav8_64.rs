@@ -117,9 +117,12 @@ pub(crate) const fn make_perms(uxn: u64, pxn: u64, ap21: u64) -> u64 {
 ///
 /// The current SMMU driver attempts to do the following for user-created BTIs:
 ///
-/// + Force all transactions to be considered unprivileged using the `S2CR.PRIVCFG` field in the
-///   BTI's SMRG(s). Whether or not this override takes effect depends on static SMMU configuration
-///   which can be read via `IDR2.DIPANS`.
+/// + Force all transactions to be considered unprivileged. SMMUv2 does it with the
+///   `S2CR.PRIVCFG` field of the BTI's SMRG(s), whose Unprivileged encoding (`0b10`) is always
+///   available (`IDR2.DIPANS` only changes what the `0b01` encoding means; IHI 0062D.c section
+///   9.6.23). SMMUv3 does it with `STE.PRIVCFG`, which exists only where
+///   `SMMU_IDR1.ATTR_PERMS_OVR` is set; where it is not, the SMMUv3 driver refuses the one kind
+///   of mapping which depends on it (neither read nor write access).
 /// + Disable WXN/UWXN via the context bank's SCTLR register.
 ///
 /// The final set of possible mappings from `BTI_PERM` flags to effective permissions is given in

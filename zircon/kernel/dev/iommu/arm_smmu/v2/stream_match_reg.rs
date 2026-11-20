@@ -302,9 +302,11 @@ impl StreamMatchRegGroup {
             // of the hints (transient, instruction fetch, write allocation, etc.) to "default".
             //
             // Then configure the register to indicate translation mode, and direct it to our
-            // context bank. Finally, attempt to configure PRIVCFG to unconditionally flag all
-            // transactions as "Unprivileged". Whether or not this will actually change
-            // transactions depends on the IDR2.DIPANS bit.
+            // context bank. Finally, configure PRIVCFG to unconditionally flag all transactions
+            // as "Unprivileged". That encoding (0b10) is always available: IDR2.DIPANS only
+            // changes what the 0b01 encoding means, which we do not use (IHI 0062D.c, the
+            // description of SMMU_S2CRn.PRIVCFG). So, unlike SMMUv3 without ATTR_PERMS_OVR,
+            // there is no SMMUv2 on which a device keeps the privilege it presents.
             //
             // Forcing accesses to be unprivileged provides finer-grained access control in
             // translation mode when using VMSAv8-64 translation tables. Specifically, it is not
