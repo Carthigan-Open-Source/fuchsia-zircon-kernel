@@ -3972,8 +3972,7 @@ pub unsafe extern "C" fn arch_zero_page(_ptr: *mut core::ffi::c_void) {
 
 /// Translates `va` using hardware `AT` instructions and writes the resulting physical address to
 /// `*pa`.
-#[unsafe(no_mangle)]
-pub extern "C" fn arm64_mmu_translate(
+pub fn arm64_mmu_translate(
     va: VAddr,
     pa: &mut PAddr,
     user: bool,

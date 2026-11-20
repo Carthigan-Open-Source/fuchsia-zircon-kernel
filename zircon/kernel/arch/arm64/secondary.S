@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <arch/arm64/asm.h>
 #include <arch/arm64/mmu.h>
 #include <lib/arch/asm.h>
 

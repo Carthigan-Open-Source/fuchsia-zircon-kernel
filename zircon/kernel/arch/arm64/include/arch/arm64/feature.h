@@ -8,11 +8,6 @@
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_FEATURE_H_
 
 #include <stdint.h>
-#include <zircon/compiler.h>
-#include <zircon/features.h>
-
-#include <arch/arm64.h>
-#include <kernel/cpu.h>
 
 enum arm64_microarch {
   UNKNOWN,

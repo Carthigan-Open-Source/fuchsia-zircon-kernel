@@ -10,10 +10,7 @@
 
 #ifndef __ASSEMBLER__
 
-#include <lib/arch/asm.h>
 #include <lib/arch/intrin.h>
-#include <stdbool.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 struct iframe_t;

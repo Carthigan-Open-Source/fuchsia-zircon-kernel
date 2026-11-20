@@ -339,12 +339,6 @@ unsafe extern "C" fn rust_arm64_aspace_handoff_page_tables_from_physboot(
     }
 }
 
-/// Forces subsequent `sync_addr` calls on `state` to clean data caches to PoC.
-#[unsafe(no_mangle)]
-extern "C" fn rust_arm64_icache_force_clean_to_poc(state: &mut ArmVmICacheConsistencyManager) {
-    state.force_clean_to_poc();
-}
-
 /// Cleans/invalidates caches across kernel virtual range `[start, start + len)`.
 ///
 /// # Safety

@@ -98,7 +98,7 @@ if (toolchain_environment == "kernel.phys" ||
     include_dirs = [ "include" ]
 
     configs = [
-      # <arch/current_thread.h> has #include <lib/arch/intrin.h>.
+      # <arch/arm64.h> has #include <lib/arch/intrin.h>.
       "//zircon/kernel/lib/arch/arm64:headers.config",
     ]
   }
@@ -117,22 +117,10 @@ if (toolchain_environment == "kernel.phys" ||
     ]
     deps = [
       "user-copy",
-      "//zircon/kernel/dev/iommu",
-      "//zircon/kernel/dev/iommu/arm_smmu",
-      "//zircon/kernel/dev/psci",
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/counters",
-      "//zircon/kernel/lib/heap",
-      "//zircon/kernel/lib/instrumentation",
-      "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/syscalls",
-      "//zircon/kernel/lib/thread-stack",
       "//zircon/kernel/lib/userabi:headers",
-      "//zircon/kernel/object",
-      "//zircon/kernel/phys/handoff",
-      "//zircon/kernel/platform:headers",
-      "//zircon/system/ulib/pretty",
     ]
     if (toolchain_environment == "kernel") {
       # Provide the functions called by code compiled with :outline-atomics.
@@ -158,7 +146,6 @@ if (toolchain_environment == "kernel.phys" ||
     var_allowlist = [
       "kTbiBit",
       "kTbiMask",
-      "kHighVABit",
       "kUserBitMask",
     ]
     expect_lints = [ "non_upper_case_globals" ]
@@ -226,10 +213,7 @@ if (toolchain_environment == "kernel.phys" ||
   kernel_bindgen_crate("arm64-feature-bindings") {
     headers = [ "include/arch/arm64/feature.h" ]
     cpp = true
-    non_rust_deps = [
-      ":headers",
-      "//zircon/kernel/lib/ktl:headers",
-    ]
+    non_rust_deps = [ ":headers" ]
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
     type_allowlist = [

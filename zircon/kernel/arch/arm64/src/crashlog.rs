@@ -10,10 +10,9 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use libarch::arm64::{ExceptionClass, ExceptionSyndromeRegister};
-use zx_status::Status;
 
-use super::Iframe;
 use super::vm::is_kernel_address;
+use super::{Iframe, arm64_mmu_translate};
 use crate::kernel::types::{PAddr, VAddr};
 
 /// Register state captured for the crashlog on arm64.
@@ -58,13 +57,6 @@ unsafe extern "C" {
     // Bounds of the kernel's code, from kernel.ld. Only their addresses are used.
     static __code_start: [u8; 0];
     static __code_end: [u8; 0];
-
-    fn arm64_mmu_translate(
-        va: VAddr,
-        pa: &mut PAddr,
-        user: bool,
-        write: bool,
-    ) -> Result<(), Status>;
 }
 
 /// Labels of `Iframe::r`, x0-x29.
@@ -154,13 +146,9 @@ pub unsafe fn render_crashlog_registers(target: &mut impl Write, regs: &Crashlog
 
                 if !is_kernel_address(vaddr.0) {
                     let _ = writeln!(target, "ELR[{offset:+}] = non-kernel");
-                } else if
-                // SAFETY: `arm64_mmu_translate` accepts any `va`.
-                unsafe {
-                    arm64_mmu_translate(
-                        vaddr, &mut paddr, /* user */ false, /* write */ false,
-                    )
-                }
+                } else if arm64_mmu_translate(
+                    vaddr, &mut paddr, /* user */ false, /* write */ false,
+                )
                 .is_err()
                 {
                     let _ = writeln!(target, "ELR[{offset:+}] = bad addr");

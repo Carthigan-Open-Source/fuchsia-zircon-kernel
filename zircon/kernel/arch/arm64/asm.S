@@ -6,7 +6,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/asm.h>
-#include <arch/arm64/asm.h>
+#include <asm.h>
 #include <lib/arch/arm64/system-asm.h>
 
 // void arm64_context_switch(vaddr_t* old_sp, vaddr_t new_sp, vaddr_t new_tpidr,

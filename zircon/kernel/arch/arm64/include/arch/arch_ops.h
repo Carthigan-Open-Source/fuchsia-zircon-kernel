@@ -10,17 +10,12 @@
 
 #ifndef __ASSEMBLER__
 
-#include <stdbool.h>
 #include <stdint.h>
-#include <sys/types.h>
 
-#include <arch/arm64.h>
 #include <arch/arm64/feature.h>
 #include <arch/arm64/interrupt.h>
 #include <arch/arm64/mp.h>
 #include <ktl/atomic.h>
-
-#define ENABLE_CYCLE_COUNTER 1
 
 inline uint32_t arch_cpu_features() { return arm64_isa_features; }
 
@@ -33,14 +28,6 @@ inline uint32_t arch_dcache_line_size() { return arm64_cache_features.dcache_siz
 inline uint32_t arch_icache_line_size() { return arm64_cache_features.icache_size; }
 
 constexpr uint32_t arch_vm_features() { return 0; }
-
-// Log architecture-specific data for process creation.
-// This can only be called after the process has been created and before
-// it is running. Alas we can't use zx_koid_t here as the arch layer is at a
-// lower level than zircon.
-static inline void arch_trace_process_create(uint64_t pid, paddr_t tt_phys) {
-  // nothing to do
-}
 
 #endif  // __ASSEMBLER__
 
