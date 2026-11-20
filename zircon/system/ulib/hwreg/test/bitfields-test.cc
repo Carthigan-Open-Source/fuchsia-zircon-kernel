@@ -998,33 +998,33 @@ TEST(RegisterTestCase, ConditionalFields) {
   // 14 -> false
   // 12 -> true
   {
-    volatile uint16_t fake_reg = 0;
+    volatile uint32_t fake_reg = 0;
     hwreg::RegisterMmio mmio(&fake_reg);
     auto reg = RegisterWithConditional<14>::Get().FromValue(0);
     reg.set_xmit(1).WriteTo(&mmio);
-    EXPECT_NE(fake_reg & (1 << 14), 0u);
+    EXPECT_NE(fake_reg & (1u << 14), 0u);
   }
 
   {
-    volatile uint16_t fake_reg = 0;
+    volatile uint32_t fake_reg = 0;
     hwreg::RegisterMmio mmio(&fake_reg);
     auto reg = RegisterWithConditional<13>::Get().FromValue(0);
     reg.set_xmit(1).WriteTo(&mmio);
-    EXPECT_NE(fake_reg & (1 << 13), 0u);
+    EXPECT_NE(fake_reg & (1u << 13), 0u);
   }
   {
-    volatile uint16_t fake_reg = 0;
+    volatile uint32_t fake_reg = 0;
     hwreg::RegisterMmio mmio(&fake_reg);
     auto reg = RegisterWithConditional<12>::Get().FromValue(0);
     reg.set_xmit(1).WriteTo(&mmio);
-    EXPECT_NE(fake_reg & (1 << 12), 0u);
+    EXPECT_NE(fake_reg & (1u << 12), 0u);
   }
   {
-    volatile uint16_t fake_reg = 0;
+    volatile uint32_t fake_reg = 0;
     hwreg::RegisterMmio mmio(&fake_reg);
     auto reg = RegisterWithConditional<11>::Get().FromValue(0);
     reg.set_xmit(1).WriteTo(&mmio);
-    EXPECT_NE(fake_reg & (1 << 11), 0u);
+    EXPECT_NE(fake_reg & (1u << 11), 0u);
   }
 }
 
