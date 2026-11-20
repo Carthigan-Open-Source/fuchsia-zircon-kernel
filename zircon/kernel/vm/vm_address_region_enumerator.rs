@@ -208,6 +208,7 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
             itr.next();
             debug_assert!(curr.state_locked(token) == LifeCycleState::Alive);
 
+            curr.common_canary().assert();
             match curr {
                 VmAddressRegionOrMapping::Mapping(mapping) => {
                     // If the mapping is entirely before `min_addr`, do not run `on_mapping`.

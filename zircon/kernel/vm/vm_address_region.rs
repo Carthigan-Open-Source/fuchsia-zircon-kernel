@@ -267,6 +267,11 @@ impl RegionOrMappingCommon {
 
     // Accessors.
     #[inline]
+    pub(super) fn common_canary(&self) -> &Canary<{ fbl::magic(b"VMRM") }> {
+        &self.canary
+    }
+
+    #[inline]
     pub fn base(&self) -> VAddr {
         self.base
     }
@@ -514,6 +519,11 @@ pub enum VmAddressRegionOrMapping<'a> {
 }
 
 impl<'a> VmAddressRegionOrMapping<'a> {
+    /// Returns the region or mapping whose `RegionOrMappingCommon` `ptr` points to.
+    ///
+    /// This does not check the canary. Callers should consider calling
+    /// `common_canary().assert()` on the result.
+    ///
     /// # Safety
     ///
     /// `ptr` is non-null, aligned, points to the `RegionOrMappingCommon` of a `VmAddressRegion` or
@@ -522,9 +532,7 @@ impl<'a> VmAddressRegionOrMapping<'a> {
     unsafe fn from_raw(ptr: *const RegionOrMappingCommon) -> Self {
         // SAFETY: `ptr` is non-null, aligned, and points to a `RegionOrMappingCommon` that is live
         // for `'a`.
-        let common = unsafe { ptr.as_ref_unchecked() };
-        common.canary.assert();
-        if common.is_mapping() {
+        if unsafe { ptr.as_ref_unchecked() }.is_mapping() {
             // SAFETY: `ptr` points to the first field of a `VmMapping` that is live for `'a`, as
             // `is_mapping()` reports, and has the provenance of that mapping.
             Self::Mapping(unsafe { ptr.cast::<VmMapping>().as_ref_unchecked() })
@@ -560,24 +568,14 @@ impl<'a> VmAddressRegionOrMapping<'a> {
         }
     }
 
-    #[inline]
-    fn as_vm_address_region_ptr(self) -> Option<&'a VmAddressRegion> {
-        match self {
-            Self::Region(region) => Some(region),
-            Self::Mapping(_) => None,
-        }
-    }
-
     /// Returns an owner of the mapping, made from a shared reference to it.
+    ///
+    /// This checks the canary.
     #[inline]
     pub(super) fn as_vm_mapping(self) -> Option<RefPtr<VmMapping>> {
-        self.as_vm_mapping_ptr().map(RefPtr::from_ref)
-    }
-
-    #[inline]
-    fn as_vm_mapping_ptr(self) -> Option<&'a VmMapping> {
+        self.common_canary().assert();
         match self {
-            Self::Mapping(mapping) => Some(mapping),
+            Self::Mapping(mapping) => Some(RefPtr::from_ref(mapping)),
             Self::Region(_) => None,
         }
     }
@@ -735,25 +733,21 @@ impl From<RefPtr<VmMapping>> for OwnedVmAddressRegionOrMapping {
 
 impl OwnedVmAddressRegionOrMapping {
     /// Returns a borrowed view of the region or mapping.
+    ///
+    /// This does not check the canary. Callers should consider calling
+    /// `common_canary().assert()` first.
     #[inline]
     pub fn as_ref(&self) -> VmAddressRegionOrMapping<'_> {
-        let ptr = RefPtr::as_ptr(&self.0);
-        if self.is_mapping() {
-            // SAFETY: `ptr` is non-null, aligned, and by the safety invariant of `self.0` points to
-            // the first field of a `VmMapping`, as `is_mapping()` reports, with the provenance of
-            // that mapping, which `self` holds a reference to.
-            VmAddressRegionOrMapping::Mapping(unsafe { ptr.cast::<VmMapping>().as_ref_unchecked() })
-        } else {
-            // SAFETY: `ptr` is non-null, aligned, and by the safety invariant of `self.0` points to
-            // the first field of a `VmAddressRegion`, as `is_mapping()` reports, with the
-            // provenance of that region, which `self` holds a reference to.
-            VmAddressRegionOrMapping::Region(unsafe {
-                ptr.cast::<VmAddressRegion>().as_ref_unchecked()
-            })
-        }
+        // SAFETY: `self.0` is non-null, aligned, points to the `RegionOrMappingCommon` of a
+        // `VmAddressRegion` or `VmMapping` that is live while `self` is borrowed, and has the
+        // provenance of that whole object.
+        unsafe { VmAddressRegionOrMapping::from_raw(RefPtr::as_ptr(&self.0)) }
     }
 
     /// Returns the region as `Ok`, or the mapping as `Err`.
+    ///
+    /// This does not check the canary. Callers should consider calling
+    /// `common_canary().assert()` first.
     #[inline]
     pub(super) fn into_region_or_mapping(
         self,
@@ -769,14 +763,20 @@ impl OwnedVmAddressRegionOrMapping {
     }
 
     /// Returns the region, or `None` if this is a mapping.
+    ///
+    /// This checks the canary.
     #[inline]
     pub fn into_vm_address_region(self) -> Option<RefPtr<VmAddressRegion>> {
+        self.common_canary().assert();
         self.into_region_or_mapping().ok()
     }
 
     /// Returns the mapping, or `None` if this is a region.
+    ///
+    /// This checks the canary.
     #[inline]
     pub fn into_vm_mapping(self) -> Option<RefPtr<VmMapping>> {
+        self.common_canary().assert();
         self.into_region_or_mapping().err()
     }
 
@@ -1342,8 +1342,10 @@ impl VmAddressRegion {
                     hint::cold_path();
                     return Err(Status::ACCESS_DENIED);
                 }
-                let mapping =
-                    vmar.as_ref().as_vm_mapping().expect("vDSO code mapping is a mapping");
+                let VmAddressRegionOrMapping::Mapping(mapping) = vmar.as_ref() else {
+                    panic!("vDSO code mapping is a mapping");
+                };
+                let mapping = RefPtr::from_ref(mapping);
                 self.aspace().set_vdso_code_mapping_locked(guard.as_mut().token_mut(), mapping);
             }
 
@@ -1360,6 +1362,7 @@ impl VmAddressRegion {
             // Propagate any memory priority settings. This should only fail if not alive, but we
             // hold the lock and just made it alive, so that cannot happen.
             let priority = self.memory_priority_locked(guard.token());
+            vmar.common_canary().assert();
             match vmar.as_ref() {
                 VmAddressRegionOrMapping::Mapping(downcast_mapping) => {
                     downcast_mapping
@@ -1422,7 +1425,7 @@ impl VmAddressRegion {
                 name,
             )
         }?;
-        Ok(res.into_vm_address_region().expect("res is a region"))
+        Ok(res.into_region_or_mapping().ok().expect("res is a region"))
     }
 
     /// Creates a [`VmMapping`] within this region.
@@ -1569,7 +1572,7 @@ impl VmAddressRegion {
                 b"",
             )
         }?;
-        let mapping = res.into_vm_mapping().expect("res is a mapping");
+        let mapping = res.into_region_or_mapping().err().expect("res is a mapping");
         Ok(MapResult { mapping, base: base.0 })
     }
 
@@ -1750,7 +1753,7 @@ impl VmAddressRegion {
                         }
                     }
                     VmAddressRegionOrMapping::Region(region) => {
-                        region.canary.assert();
+                        child.common_canary().assert();
                         child_region = Some(RefPtr::from_ref(region));
                     }
                 }
@@ -1863,7 +1866,9 @@ impl VmAddressRegion {
         let mut vmar = self;
         debug_assert!(vmar.lock_is_held());
         loop {
-            vmar = match region_list::find_region(vmar, token, va)? {
+            let next = region_list::find_region(vmar, token, va)?;
+            next.common_canary().assert();
+            vmar = match next {
                 VmAddressRegionOrMapping::Mapping(mapping) => return Some(mapping),
                 VmAddressRegionOrMapping::Region(region) => region,
             };
@@ -3026,6 +3031,10 @@ pub(crate) mod region_list {
             unsafe { bindings::cpp_vm_address_region_subregions_cursor_is_valid(self.as_ffi_ptr()) }
         }
 
+        /// Returns the region or mapping at the cursor, or `None` if the cursor is not valid.
+        ///
+        /// This does not check the canary. Callers should consider calling
+        /// `common_canary().assert()` on the result.
         #[inline]
         pub(crate) fn get(&self) -> Option<VmAddressRegionOrMapping<'a>> {
             if !self.is_valid() {

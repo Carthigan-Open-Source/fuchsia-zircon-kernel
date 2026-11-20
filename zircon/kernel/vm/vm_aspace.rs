@@ -1754,7 +1754,10 @@ impl VmAspace {
             };
 
             vmar = match next.into_region_or_mapping() {
-                Ok(region) => region,
+                Ok(region) => {
+                    region.common_canary().assert();
+                    region
+                }
                 Err(mapping) => return Some(mapping.into()),
             };
         }
