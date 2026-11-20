@@ -274,6 +274,11 @@ impl SmmuEnv {
 
     /// Cleans CPU data cache lines covering `[start, start + len)` to the Point of Coherency.
     ///
+    /// On arm64 this ends with a `dsb sy` (`CleanDataCacheRange`), so it returns only once the
+    /// cleaned stores are in memory. Callers rely on that where a later store, with no barrier
+    /// of its own in between, makes the cleaned memory reachable by the SMMU; each such call
+    /// site says so. An implementation without the barrier would need one added at those sites.
+    ///
     /// # Safety
     /// `[start, start + len)` must be a mapped kernel virtual address range (in practice, the
     /// physmap address of a translation table page), or the mock physmap equivalent in host tests.

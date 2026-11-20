@@ -133,6 +133,9 @@ impl PageCache {
         unsafe {
             zero_table_page(page_vaddr);
         }
+        // The `dsb sy` which ends this clean (on arm64) is relied on. The page is linked into a
+        // translation table by a later descriptor store, and the SMMU may walk into it as soon
+        // as that descriptor is in memory. It must find zeroes, not what the page held before.
         // SAFETY: `page_vaddr` is the physmap address of the page we just allocated.
         unsafe {
             SmmuEnv::clean_dcache_range(page_vaddr, PAGE_SIZE_USIZE);
