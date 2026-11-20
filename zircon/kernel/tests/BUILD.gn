@@ -94,7 +94,6 @@ if (toolchain_environment == "kernel") {
       "relaxed_atomic_tests.cc",
       "relocation_tests.cc",
       "scheduler_run_queue_tests.cc",
-      "timer_tests.cc",
       "variant_tests.cc",
     ]
     deps = [
@@ -147,6 +146,7 @@ if (toolchain_environment == "kernel") {
       "spinner.rs",
       "string_tests.rs",
       "tests.rs",
+      "timer_tests.rs",
       "uart_tests.rs",
     ]
     deps = [
@@ -161,6 +161,7 @@ if (toolchain_environment == "kernel") {
       "//third_party/rust_crates:pin-init",
       "//third_party/rust_crates:rand",
       "//zircon/kernel/lib/arch:arch-rs",
+      "//zircon/kernel/lib/crypto:crypto-rs",
       "//zircon/kernel/lib/debug",
       "//zircon/kernel/lib/init:init_rust",
       "//zircon/kernel/lib/libc:rust",

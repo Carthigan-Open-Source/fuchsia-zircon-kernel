@@ -8,17 +8,14 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_TIMER_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_TIMER_H_
 
-#include <lib/kconcurrent/chainlock.h>
 // Unused here; kept because many files rely on it (and on ktl/span.h) transitively.
 #include <string-file.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <fbl/canary.h>
 #include <kernel/cpu.h>
 #include <kernel/deadline.h>
 #include <kernel/ffi.h>
-#include <kernel/spinlock.h>
 #include <ktl/array.h>
 #include <ktl/bit.h>
 #include <ktl/byte.h>
@@ -33,10 +30,6 @@ void rust_timer_destroy(const Timer* timer);
 void rust_timer_set(Timer* timer, const Deadline* deadline,
                     void (*callback)(Timer*, zx_time_t now, void* arg), void* arg);
 bool rust_timer_cancel(Timer* timer);
-zx_status_t rust_timer_trylock_or_cancel(Timer* timer, ChainLock* lock);
-bool rust_timer_cancel_pending(const Timer* timer);
-zx_duration_t rust_timer_slack_for_test(const Timer* timer);
-zx_time_t rust_timer_scheduled_time_for_test(const Timer* timer, zx_clock_t expected_clock_id);
 }  // extern "C"
 
 #ifdef UNITTESTS_ENABLED
@@ -110,24 +103,6 @@ class Timer {
     Set(Deadline::no_slack(deadline), callback, arg);
   }
 
-  // Special helper routine to simultaneously try to acquire a spinlock and
-  // check for timer cancel, which is needed in a few special cases. Returns
-  // ZX_OK if spinlock was acquired, ZX_ERR_TIMED_OUT if timer was canceled.
-  zx_status_t TrylockOrCancel(MonitoredSpinLock* lock) TA_TRY_ACQ(false, lock);
-  zx_status_t TrylockOrCancel(ChainLock& lock) TA_REQ(chainlock_transaction_token)
-      TA_TRY_ACQ(false, lock) TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_timer_trylock_or_cancel(this, &lock);
-  }
-
-  // Private accessors for timer tests.
-  zx_duration_t slack_for_test() const { return rust_timer_slack_for_test(this); }
-
-  // This function returns a zx_instant_mono_t if the expected_clock_id is ZX_CLOCK_MONOTONIC and a
-  // zx_instant_boot_t if the expected_clock_id is ZX_CLOCK_BOOT.
-  zx_time_t scheduled_time_for_test(zx_clock_t expected_clock_id) const {
-    return rust_timer_scheduled_time_for_test(this, expected_clock_id);
-  }
-
  private:
   // The Rust Timer (kernel/timer.rs) lives in this storage; only Rust interprets it.
   static constexpr size_t kStorageSize = 72;
@@ -135,7 +110,7 @@ class Timer {
   using Storage = OpaqueStorage<kStorageSize, kStorageAlign>;
 
   // The initial state of a Rust Timer is all zero bytes, except for the fields below. Their
-  // offsets mirror the Rust #[repr(C)] layout in kernel/timer.rs, and the timer_rust suite's
+  // offsets mirror the Rust #[repr(C)] layout in kernel/timer.rs, and the timer suite's
   // constinit_timer test checks that a constexpr-constructed Timer reads back as expected in Rust.
   static constexpr uint32_t kMagic = fbl::magic("timr");
   static constexpr size_t kMagicOffset = 16;

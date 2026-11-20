@@ -21,19 +21,20 @@ mod pi_tests;
 mod sleep_tests;
 mod spinner;
 mod string_tests;
+mod timer_tests;
 mod uart_tests;
 
-use core::ffi::c_int;
 use core::marker::PhantomData;
 
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
-use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
+use crate::console::{CMD_AVAIL_NORMAL, static_command};
 use crate::kernel::scheduler::{Scheduler, peek_is_active};
 use crate::kernel_tests::benchmarks::benchmarks;
 use crate::kernel_tests::clock_tests::clock_tests;
 use crate::kernel_tests::fibo::fibo;
 use crate::kernel_tests::sleep_tests::sleep_tests;
 use crate::kernel_tests::spinner::spinner;
+use crate::kernel_tests::timer_tests::{timer_diag, timer_stress};
 use crate::kernel_tests::uart_tests::uart_tests;
 
 /// Passes `ptr` through an empty register-only inline assembly constraint so LLVM cannot
@@ -115,24 +116,6 @@ impl Drop for InactiveCpuGuard {
             unsafe { Scheduler::set_curr_cpu_active(self.was_active) };
         }
     }
-}
-
-unsafe extern "C" {
-    /// Runs kernel timer diagnostics.
-    ///
-    /// # Safety
-    ///
-    /// `argv` must be valid for reads of `argc` initialized `CmdArgs` entries for the duration of
-    /// the call.
-    fn timer_diag(argc: c_int, argv: *const CmdArgs, flags: u32) -> c_int;
-
-    /// Runs kernel timer stress tests.
-    ///
-    /// # Safety
-    ///
-    /// `argv` must be valid for reads of `argc` initialized `CmdArgs` entries for the duration of
-    /// the call.
-    fn timer_stress(argc: c_int, argv: *const CmdArgs, flags: u32) -> c_int;
 }
 
 static_command!(
