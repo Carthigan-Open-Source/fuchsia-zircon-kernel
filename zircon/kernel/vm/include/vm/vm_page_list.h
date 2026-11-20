@@ -1157,10 +1157,6 @@ class VmPageList final {
   // populated/split from.
   void ReturnIntervalSlot(uint64_t offset);
 
-  // Clips an interval from the end by len, i.e. moves the end from interval_end to
-  // interval_end - len. The total length of the interval must be larger than len.
-  zx_status_t ClipIntervalEnd(uint64_t interval_end, uint64_t len);
-
   // Returns true if the specified offset falls in a sparse zero interval.
   bool IsOffsetInZeroInterval(uint64_t offset) const;
 

@@ -42,8 +42,6 @@ bool rust_vm_page_list_is_offset_in_interval(const VmPageList* list, uint64_t of
 void rust_vm_page_list_return_interval_slot(VmPageList* list, uint64_t offset);
 zx_status_t rust_vm_page_list_populate_slots_in_interval(VmPageList* list, uint64_t start_offset,
                                                          uint64_t end_offset);
-zx_status_t rust_vm_page_list_clip_interval_end(VmPageList* list, uint64_t interval_end,
-                                                uint64_t len);
 VmPageOrMarker* rust_vm_page_list_lookup_or_allocate_internal(VmPageList* list, uint64_t offset);
 VmPageOrMarkerSlotAndBool rust_vm_page_list_lookup_or_allocate_check_for_interval(
     VmPageList* list, uint64_t offset, bool split_interval);
@@ -193,10 +191,6 @@ zx_status_t VmPageList::OverwriteZeroInterval(uint64_t old_start_offset, uint64_
   return rust_vm_page_list_overwrite_zero_interval(this, old_start_offset, old_end_offset,
                                                    new_start_offset, new_end_offset,
                                                    static_cast<uint32_t>(new_dirty_state));
-}
-
-zx_status_t VmPageList::ClipIntervalEnd(uint64_t interval_end, uint64_t len) {
-  return rust_vm_page_list_clip_interval_end(this, interval_end, len);
 }
 
 // Trampolines into the Rust VmPageSpliceList implementation, which likewise shares the layout of

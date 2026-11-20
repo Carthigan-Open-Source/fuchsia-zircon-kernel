@@ -50,6 +50,7 @@ zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t 
                                                  uint64_t range_len, bool range_is_zero);
 void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                        uint64_t len, VmObject::RangeChangeOp op);
+void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
 // |deferred| is a VmCowPages::DeferredOps* (see the declaration in vm_cow_pages.h).
 zx_status_t cpp_vm_cow_pages_replace_page_locked(VmCowPages* cow, vm_page_t* before_page,
                                                  uint64_t offset, bool with_loaned,

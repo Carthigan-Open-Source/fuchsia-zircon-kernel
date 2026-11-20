@@ -1014,7 +1014,7 @@ zx_status_t VmObjectPaged::CommitRangeInternal(uint64_t offset, uint64_t len, bo
       }
 
       status = cow_pages_locked()->CommitRangeLocked(*GetCowRange(offset, len), deferred,
-                                                     &committed_len, &page_request);
+                                                     &committed_len, page_request);
       DEBUG_ASSERT(committed_len <= len);
 
       // If we're required to pin, try to pin the committed range before waiting on the

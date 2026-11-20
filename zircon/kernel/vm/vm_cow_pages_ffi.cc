@@ -92,6 +92,10 @@ FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_cow_children(
   VmCowPages::RangeChangeUpdateCowChildren(VmCowPages::LockedPtr(cow), VmCowRange(offset, len), op);
 }
 
+FFI_ALWAYS_INLINE void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s) {
+  cow->ResizeUpdateChildLimits(s);
+}
+
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_locked(
     VmCowPages* cow, vm_page_t* before_page, uint64_t offset, bool with_loaned,
     vm_page_t** after_page, void* deferred,

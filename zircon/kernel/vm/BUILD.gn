@@ -1071,6 +1071,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
     "cpp_vm_cow_pages_range_change_update_cow_children",
+    "cpp_vm_cow_pages_resize_update_child_limits",
     "cpp_vm_cow_pages_replace_page_locked",
     "cpp_vm_cow_pages_zero_pages_locked",
     "cpp_vm_cow_pages_supply_pages_locked",

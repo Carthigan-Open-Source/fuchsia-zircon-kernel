@@ -22,7 +22,7 @@ pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
     IntervalHandling, ReferenceValue, VmPageList, VmPageListCursor, VmPageOrMarker,
-    VmPageOrMarkerRef, VmPageSpliceList,
+    VmPageOrMarkerRef, VmPageSpliceList, ZeroRangeDirtyState,
 };
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::arch_rs::ops::zero_page as arch_zero_page;
@@ -53,7 +53,9 @@ use fbl::{
 use kalloc::AllocError;
 use ksync::{Adoptable, KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;
-use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init};
+use pin_init::{
+    PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init, stack_try_pin_init,
+};
 use vm_constants_rs as constants;
 use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
@@ -913,17 +915,19 @@ struct LockedParentWalker<'w, 'a> {
     /// Tracks whether a call to `current` should return the `pre_locked_parent`, or the normal
     /// `current` tracker.
     current_is_pre_locked_parent: bool,
-    pre_locked_parent: Option<&'w LockedPtr<'a>>,
+    pre_locked_parent: Option<(&'w VmCowPages, &'w LockToken<'w, VmCowPagesLockClass>)>,
     #[pin]
     current: LockedPtr<'a>,
 }
 
 impl<'w, 'a> LockedParentWalker<'w, 'a> {
-    /// Construct the parent walker with a reference to a `LockedPtr` of any locked parent. This
-    /// can be `None`, or the referenced `LockedPtr` can be empty, if the immediate parent is
-    /// either not locked, or does not exist.
+    /// Construct the parent walker with the immediate parent and a token for its lock, if the
+    /// caller has locked it. This can be `None` if the immediate parent is either not locked, or
+    /// does not exist.
     #[inline]
-    fn new(maybe_locked_parent: Option<&'w LockedPtr<'a>>) -> impl PinInit<Self> {
+    fn new(
+        maybe_locked_parent: Option<(&'w VmCowPages, &'w LockToken<'w, VmCowPagesLockClass>)>,
+    ) -> impl PinInit<Self> {
         pin_init!(Self {
             current_is_pre_locked_parent: false,
             pre_locked_parent: maybe_locked_parent,
@@ -943,7 +947,7 @@ impl<'w, 'a> LockedParentWalker<'w, 'a> {
         if let Some(pre_locked_parent) = self.pre_locked_parent
             && self.current_is_pre_locked_parent
         {
-            return pre_locked_parent.locked();
+            return pre_locked_parent;
         }
         self.current.locked_or(cow, cow_token)
     }
@@ -958,7 +962,8 @@ impl<'w, 'a> LockedParentWalker<'w, 'a> {
 
     /// Walk up the hierarchy, changing the current node to the current nodes parent. It is an
     /// error to call this if current has no parent.
-    #[inline]
+    // Kept out of line: this runs once per ancestor.
+    #[inline(never)]
     fn walk_up(
         self: Pin<&mut Self>,
         cow: &VmCowPages,
@@ -970,10 +975,7 @@ impl<'w, 'a> LockedParentWalker<'w, 'a> {
         // If the next node in the chain matches the pre locked parent, then use that, otherwise
         // move current up and acquire the lock.
         if let Some(next) = next
-            && self
-                .pre_locked_parent
-                .and_then(LockedPtr::get)
-                .is_some_and(|pre_locked| ptr::eq(next, pre_locked))
+            && self.pre_locked_parent.is_some_and(|(pre_locked, _)| ptr::eq(next, pre_locked))
         {
             // Double check that the pre_locked_parent is actually the immediate parent.
             debug_assert!(cow.parent_locked(cow_token).is_some_and(|p| ptr::eq(p, next)));
@@ -1001,7 +1003,20 @@ trait OwnedHierarchyWalk {
 
     /// Walks `[start_offset, end_offset)` of `cow`'s page list, calling `per_page_fn` for every
     /// populated slot and `per_gap_fn` for every gap.
-    fn traverse<PageFunc, GapFunc>(
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `cow`: a `LockToken` only proves that some `VmCowPages`
+    /// lock is held.
+    ///
+    /// If `Self` mutates slots in `cow`'s page list (`MutEntry`):
+    ///
+    /// * `per_page_fn` and `per_gap_fn` must not access `cow.state().page_list` (other than through
+    ///   the `Self::Entry` passed to `per_page_fn`).
+    /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
+    ///   it and used during or after it). The traversal holds a `&mut` to the page list, which the
+    ///   shared `token` does not make exclusive, and it can remove nodes from the list.
+    unsafe fn traverse<PageFunc, GapFunc>(
         cow: &VmCowPages,
         token: &LockToken<'_, VmCowPagesLockClass>,
         start_offset: u64,
@@ -1020,8 +1035,13 @@ struct ConstEntry;
 impl OwnedHierarchyWalk for ConstEntry {
     type Entry<'s> = &'s VmPageOrMarker;
 
+    /// Traverses `cow`'s page list by shared reference.
+    ///
+    /// # Safety
+    ///
+    /// No additional preconditions beyond `OwnedHierarchyWalk::traverse`.
     #[inline]
-    fn traverse<PageFunc, GapFunc>(
+    unsafe fn traverse<PageFunc, GapFunc>(
         cow: &VmCowPages,
         token: &LockToken<'_, VmCowPagesLockClass>,
         start_offset: u64,
@@ -1039,6 +1059,46 @@ impl OwnedHierarchyWalk for ConstEntry {
             per_page_fn,
             per_gap_fn,
         )
+    }
+}
+
+/// Entries are `&mut VmPageOrMarker`: the callback may modify them or replace them with an empty
+/// entry.
+struct MutEntry;
+
+impl OwnedHierarchyWalk for MutEntry {
+    type Entry<'s> = &'s mut VmPageOrMarker;
+
+    /// Traverses `cow`'s page list via `remove_pages_and_iterate_gaps`.
+    ///
+    /// # Safety
+    ///
+    /// * `token` must be for the lock of `cow`.
+    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.state().page_list` other than
+    ///   through the `&mut VmPageOrMarker` passed to `per_page_fn`.
+    /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
+    ///   it and used during or after it).
+    #[inline]
+    unsafe fn traverse<PageFunc, GapFunc>(
+        cow: &VmCowPages,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        start_offset: u64,
+        end_offset: u64,
+        per_page_fn: PageFunc,
+        per_gap_fn: GapFunc,
+    ) -> Result<(), Status>
+    where
+        PageFunc: for<'s> FnMut(Self::Entry<'s>, u64) -> Status,
+        GapFunc: FnMut(u64, u64) -> Status,
+    {
+        // SAFETY: Contract of `page_list_locked_ptr_unchecked`: per `# Safety` `token` is for
+        // `cow`'s lock, and it is borrowed for this whole call, which is as long as `list` is used.
+        // Nothing else accesses the page list while `list` is live: per `# Safety` the callbacks
+        // only reach it through the `&mut VmPageOrMarker` handed to `per_page_fn`, and no reference
+        // or cursor into it from before the call is in use. The pointer is to the page list inside
+        // `cow.state()`, so it is valid to dereference.
+        let list = unsafe { &mut *cow.page_list_locked_ptr_unchecked(token) };
+        list.remove_pages_and_iterate_gaps(start_offset, end_offset, per_page_fn, per_gap_fn)
     }
 }
 
@@ -1243,8 +1303,9 @@ impl PinnedDrop for DeferredOps<'_> {
         // logical operation involving the cow pages and must remain serialized, as demonstrated by
         // `free_pages` itself taking a reference to the `VmCowPages`.
         // SAFETY: Pages only enter `freed_list` through `freed_list(self_cow)` /
-        // `remove_page_locked`, whose contracts require the pages to have been removed from their
-        // page list and the page queues by `self_cow` or another `VmCowPages` in its hierarchy.
+        // `remove_page_locked` / `release_owned_pages_range_locked`, whose contracts require the
+        // pages to have been removed from their page list and the page queues by `self_cow` or
+        // another `VmCowPages` in its hierarchy.
         unsafe { this.freed_list.free_pages(self_cow) };
     }
 }
@@ -2717,9 +2778,11 @@ struct BatchPQRemove<'a> {
     // between calls (`push` flushes as soon as `count` reaches the limit). Every initialized page
     // is a valid `OBJECT`-state page in the page queues that was removed from the page list of a
     // `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against (see
-    // `ScopedPageFreedList::list`), and that `VmCowPages`' lock is held by the caller until the
-    // page has been flushed. When `count > 0` every initialized page has
-    // `is_loaned() == self.is_loaned`.
+    // `ScopedPageFreedList::list`), with no remaining owners, and the lock of that `VmCowPages`
+    // stays held until `flush` removes the page from the page queues. Holding that lock prevents
+    // the owning `VmCowPages` from being merged or destroyed and prevents concurrent page-queue
+    // consumers from reclaiming or racing on the page while its back pointer is still visible in
+    // the page queues. When `count > 0` every initialized page has `is_loaned() == self.is_loaned`.
     pages: [MaybeUninit<VmPagePtr>; BATCH_PQ_REMOVE_MAX_PAGES],
     freed_list: Pin<&'a mut ScopedPageFreedList>,
 }
@@ -2742,9 +2805,8 @@ impl<'a> BatchPQRemove<'a> {
     ///
     /// `page` must be a valid `VmPage` in the `OBJECT` state in the page queues that has been
     /// removed from the page list of a `VmCowPages` in the same hierarchy as the one `freed_list`
-    /// is later freed against, and that `VmCowPages`' lock must be held by the caller until the
-    /// page has been flushed, so `object.pin_count` and the loaned flag cannot change
-    /// concurrently.
+    /// is later freed against, with no remaining owners, while that `VmCowPages`' lock is held by
+    /// the caller, and that lock must remain held until `flush` is called.
     #[inline]
     unsafe fn push(&mut self, page: VmPagePtr) {
         // SAFETY: Caller guarantees `page` is a valid `VmPage` in the `OBJECT` state under the
@@ -2782,10 +2844,11 @@ impl<'a> BatchPQRemove<'a> {
     /// # Safety
     ///
     /// `page_or_marker` must be (or have been removed from) a slot of the page list of a
-    /// `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against, and that
-    /// `VmCowPages`' lock must be held by the caller until the content has been flushed; any page
-    /// it holds is in the `OBJECT` state, owned by that VMO and present in the page queues, and
-    /// any reference it holds is owned by that slot.
+    /// `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against, while
+    /// that `VmCowPages`' lock is held by the caller; any page it holds is in the `OBJECT` state,
+    /// owned by that VMO with no remaining shared owners and present in the page queues, that
+    /// `VmCowPages`' lock must remain held until `flush` is called, and any reference it holds is
+    /// owned by that slot.
     #[inline]
     unsafe fn push_content(&mut self, page_or_marker: &mut VmPageOrMarker) {
         if page_or_marker.is_page() {
@@ -2817,7 +2880,7 @@ impl<'a> BatchPQRemove<'a> {
                 core::hint::cold_path();
                 // SAFETY: Per the struct safety invariant, all `pages` are valid loaned
                 // `OBJECT`-state pages in the page queues, removed from the page list of a
-                // `VmCowPages` in `freed_list`'s hierarchy whose lock the caller still holds.
+                // `VmCowPages` in `freed_list`'s hierarchy with no remaining owners.
                 unsafe {
                     pmm::node().begin_free_loaned_array(
                         pages,
@@ -2830,8 +2893,8 @@ impl<'a> BatchPQRemove<'a> {
             } else {
                 // SAFETY: Per the struct safety invariant, all `pages` are non-loaned
                 // `OBJECT`-state pages in the page queues, removed from the page list of a
-                // `VmCowPages` in `freed_list`'s hierarchy whose lock the caller still holds, which
-                // is what `ScopedPageFreedList::list` requires of the pages added to it.
+                // `VmCowPages` in `freed_list`'s hierarchy with no remaining owners, which is what
+                // `ScopedPageFreedList::list` requires of the pages added to it.
                 unsafe {
                     pmm_page_queues()
                         .remove_array_into_list(pages, self.freed_list.as_mut().list());
@@ -3262,6 +3325,9 @@ struct VmCowPagesState {
     parent_offset: KCell<u64, VmCowPagesLockClass>,
 
     /// Offset in *this object* above which accesses will no longer access the parent.
+    // Invariant: `parent_limit <= size`. Every writer of either field keeps it, and
+    // `release_owned_pages_locked` relies on it: once it has released up to the end of the node, no
+    // part of the released range can still see the parent.
     parent_limit: KCell<u64, VmCowPagesLockClass>,
 
     /// Offset in our root parent where this object would start if projected onto it. This value
@@ -4935,7 +5001,6 @@ impl VmCowPages {
             },
             range.offset,
             range.len,
-            None,
         );
         debug_assert!(status.is_ok());
 
@@ -4944,21 +5009,90 @@ impl VmCowPages {
 
     /// See `for_every_owned_hierarchy_page_in_range`. Each entry given to `func` is constant and
     /// may not be modified in any way.
+    ///
+    /// `token` must be for the lock of `self`.
     #[inline]
     fn for_every_owned_hierarchy_page_in_range_locked<T>(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
-        func: T,
+        mut func: T,
         offset: u64,
         size: u64,
-        parent: Option<&LockedPtr<'_>>,
     ) -> Result<(), Status>
     where
         T: for<'s> FnMut(&'s VmPageOrMarker, &VmCowPages, u64, u64) -> Status,
     {
-        self.for_every_owned_hierarchy_page_in_range::<ConstEntry, T>(
-            token, func, offset, size, parent,
-        )
+        debug_assert!(self.lock_is_held());
+        let mut ctx = ();
+        // SAFETY: `ConstEntry` only reads `cur`'s page list via shared reference (`&VmPageList`).
+        // For the token, this safe function relies on its callers passing `token` as its doc says,
+        // as every safe `*_locked` method relies on its `token`. No pre-locked parent is passed.
+        unsafe {
+            self.for_every_owned_hierarchy_page_in_range::<ConstEntry, _, _, _>(
+                token,
+                &mut ctx,
+                |_, p, owner, this_off, owner_off| func(p, owner, this_off, owner_off),
+                |_, _| {},
+                offset,
+                size,
+                None,
+            )
+        }
+    }
+
+    /// Iterates owned hierarchy entries in `[offset, offset + size)`, giving `func` a mutable
+    /// entry that it may modify or replace with an empty entry, and calling `on_node_done` after
+    /// traversing each node while that node's lock is still held.
+    ///
+    /// See `for_every_owned_hierarchy_page_in_range`.
+    ///
+    /// # Safety
+    ///
+    /// * `token` must be for the lock of `self`, and the token in `parent` (if any) for the lock
+    ///   of the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock
+    ///   is held.
+    /// * `func` must not access the page list of the node it is called for (`owner`) other than
+    ///   through the `&mut VmPageOrMarker` passed to it.
+    /// * No reference or cursor into the page list of `self` may be live across the call (obtained
+    ///   before it and used during or after it).
+    /// * If `parent` is `Some`, the same applies to the page list of that parent: the walk mutates
+    ///   it, although the token passed for it is shared.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// While `func` or `on_node_done` is running, the lock of the `owner` passed to it is held,
+    /// and `on_node_done` is invoked for each traversed node before the walk releases that node's
+    /// lock.
+    #[inline]
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn remove_owned_hierarchy_pages_in_range_locked<Ctx, T, D>(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        ctx: &mut Ctx,
+        func: T,
+        on_node_done: D,
+        offset: u64,
+        size: u64,
+        parent: Option<(&VmCowPages, &LockToken<'_, VmCowPagesLockClass>)>,
+    ) -> Result<(), Status>
+    where
+        T: for<'s> FnMut(&mut Ctx, &'s mut VmPageOrMarker, &VmCowPages, u64, u64) -> Status,
+        D: FnMut(&mut Ctx, &VmCowPages),
+    {
+        debug_assert!(self.lock_is_held());
+        // SAFETY: The contract of `for_every_owned_hierarchy_page_in_range` for `MutEntry` is this
+        // function's `# Safety`.
+        unsafe {
+            self.for_every_owned_hierarchy_page_in_range::<MutEntry, Ctx, T, D>(
+                token,
+                ctx,
+                func,
+                on_node_done,
+                offset,
+                size,
+                parent,
+            )
+        }
     }
 
     /// Iterates a range within a visible node, invoking a callback for every `VmPageListEntry` the
@@ -4980,9 +5114,9 @@ impl VmCowPages {
     ///  * `func`: Callback function invoked for each non-empty entry.
     ///  * `offset`: Offset relative to `self` to begin iterating at.
     ///  * `size`: Size of the range to iterate.
-    ///  * `parent`: If the caller has locked the immediate parent, then it can pass it in here to
-    ///    avoid double locking, otherwise if no parent or not locked `None` (or an empty
-    ///    `LockedPtr`) can be given.
+    ///  * `parent`: If the caller has locked the immediate parent, then it can pass the parent and
+    ///    a token for its lock in here to avoid double locking, otherwise if no parent or not
+    ///    locked `None` can be given.
     ///
     /// The type `P` selects the entry type handed to `func` and the matching page list traversal;
     /// see [`OwnedHierarchyWalk`].
@@ -4995,17 +5129,42 @@ impl VmCowPages {
     ///
     /// Returns `Ok(())` if no `func` invocations returned any errors, otherwise returns the error
     /// code from the failing `func` invocation.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`, and the token in `parent` (if any) for the lock of
+    /// the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock is
+    /// held.
+    ///
+    /// If `P` mutates slots in the walked nodes' page lists (`MutEntry`):
+    ///
+    /// * `func` must not access the page list of the node it is called for (`owner`) other than
+    ///   through the entry passed to it.
+    /// * No reference or cursor into the page list of `self`, or of the parent given in `parent`
+    ///   (if any), may be live across the call (obtained before it and used during or after it).
+    ///   `token` and the token in `parent` are shared, so they do not rule such a reference out.
+    ///   Every other node the walk visits is an ancestor whose lock the walk acquires itself.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// While `func` or `on_node_done` is running, the lock of the `owner` passed to it is held,
+    /// and `on_node_done` is invoked for each traversed node before the walk releases that node's
+    /// lock.
     #[inline]
-    fn for_every_owned_hierarchy_page_in_range<P: OwnedHierarchyWalk, T>(
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn for_every_owned_hierarchy_page_in_range<P: OwnedHierarchyWalk, Ctx, T, D>(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
+        ctx: &mut Ctx,
         mut func: T,
+        mut on_node_done: D,
         offset: u64,
         size: u64,
-        parent: Option<&LockedPtr<'_>>,
+        parent: Option<(&VmCowPages, &LockToken<'_, VmCowPagesLockClass>)>,
     ) -> Result<(), Status>
     where
-        T: for<'s> FnMut(P::Entry<'s>, &VmCowPages, u64, u64) -> Status,
+        T: for<'s> FnMut(&mut Ctx, P::Entry<'s>, &VmCowPages, u64, u64) -> Status,
+        D: FnMut(&mut Ctx, &VmCowPages),
     {
         debug_assert!(::page::is_page_rounded(offset as usize));
         debug_assert!(::page::is_page_rounded(size as usize));
@@ -5047,7 +5206,7 @@ impl VmCowPages {
                     }
                     return Status::NEXT;
                 }
-                let status = func(p, cur, page_offset - cur_to_self, page_offset);
+                let status = func(ctx, p, cur, page_offset - cur_to_self, page_offset);
                 if status == Status::STOP {
                     stopped_early = true;
                 }
@@ -5081,7 +5240,22 @@ impl VmCowPages {
                 Status::NEXT
             };
 
-            P::traverse(cur, cur_token, start_in_cur, end_in_cur, page_callback, gap_callback)?;
+            // SAFETY: `cur_token` is for `cur`'s lock: for `self` and the parent given in `parent`
+            // that is this function's `# Safety`, and any other `cur` is an ancestor that `walker`
+            // locked during this call, whose `LockedPtr` gives the token for that lock. The caller
+            // guarantees `func` does not touch `cur`'s page list other than through the entry
+            // handed to it, and the callbacks reach `cur_token` only via `parent_limit_locked`,
+            // which does not touch the page list. No reference or cursor into `cur`'s page list
+            // from before this call is in use: for `self` and the parent given in `parent` that is
+            // again this function's `# Safety`, and into the page list of an ancestor that `walker`
+            // locked this function makes no reference outside `P::traverse`.
+            let traverse_result = unsafe {
+                P::traverse(cur, cur_token, start_in_cur, end_in_cur, page_callback, gap_callback)
+            };
+            // Invoke `on_node_done` while `cur`'s lock is still held by `walker`, on every exit
+            // path (error, early stop, walk_up, or reset).
+            on_node_done(ctx, cur);
+            traverse_result?;
 
             // If the page callback wanted to stop early, then do so.
             if stopped_early {
@@ -6042,6 +6216,780 @@ impl VmCowPages {
         // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
         // it returns `Err`.
         unsafe { pin_init_from_closure(init) }
+    }
+
+    /// Releases any pages this VMO can reference from the provided start offset till the end of the
+    /// VMO.
+    ///
+    /// This releases both directly owned pages, as well as pages in hidden parents that may be
+    /// considered owned by this VMO.
+    /// If applicable this method will update the `parent_limit` to reflect that it has removed any
+    /// reference to its parent range, and it can be assumed that upon return that
+    /// `parent_limit <= start`.
+    /// The caller is responsible for actually freeing the pages, which are returned in
+    /// `freed_list`.
+    /// If the caller has locked the immediate parent, then it can pass the parent and a token for
+    /// its lock in as `parent` to avoid double locking, otherwise if no parent or not locked `None`
+    /// can be given.
+    ///
+    /// # Safety
+    ///
+    /// * `start` must be page aligned and at most the size of `self`.
+    /// * `token` must be for the lock of `self`, and the token in `parent` (if any) for the lock
+    ///   of the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock
+    ///   is held.
+    /// * `parent`, if given, must be the immediate parent of `self`.
+    /// * This acquires the lock of each ancestor of `self` that it walks into, other than the one
+    ///   given in `parent`, so the caller must not hold any of them and must be in a blockable
+    ///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under
+    ///   lockdep, every `VmCowPages` lock the caller holds must have a lock order below that of
+    ///   each ancestor this acquires.
+    /// * `freed_list` must only later be freed against `self` or another `VmCowPages` in the same
+    ///   hierarchy.
+    /// * `self` must not be a hidden node, and no reference or cursor into the page list of `self`,
+    ///   or into the page list or to the continuous attribution tracker of the parent given in
+    ///   `parent` (if any), may be live across the call (obtained before it and used during or
+    ///   after it), as for `release_owned_pages_range_locked`.
+    #[inline]
+    unsafe fn release_owned_pages_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        start: u64,
+        parent: Option<(&VmCowPages, &LockToken<'_, VmCowPagesLockClass>)>,
+        freed_list: Pin<&mut ScopedPageFreedList>,
+    ) {
+        let len = self.size_locked(token) - start;
+        // SAFETY: All but the last clause of the contract of `release_owned_pages_range_locked` are
+        // this function's `# Safety`; for the range, `start` is page aligned and at most the size
+        // of `self`, which is a multiple of the page size and is where the range ends. For the last
+        // clause: the range runs to the end of `self`, so afterwards no part of it can see the
+        // parent, as `parent_limit` is at most the size of `self` (the invariant of
+        // `VmCowPagesState::parent_limit`).
+        unsafe {
+            self.release_owned_pages_range_locked(token, start, len, parent, freed_list);
+        }
+    }
+
+    /// Similar to `release_owned_pages_locked`, but only releases the specified range, and as such
+    /// provides no guarantee on the value of `parent_limit`, with respect to `offset`, requiring
+    /// the caller to handle any issues with potential visibility into the parent range and content
+    /// that should no longer be referenced.
+    ///
+    /// More specifically, whereupon the conclusion of `release_owned_pages_locked` it can be
+    /// assumed that `parent_limit <= start` it CANNOT be assumed that `parent_limit <= offset`.
+    ///
+    /// # Safety
+    ///
+    /// * `[offset, offset + len)` must be page aligned and within the size of `self`.
+    /// * `token` must be for the lock of `self`, and the token in `parent` (if any) for the lock
+    ///   of the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock
+    ///   is held.
+    /// * `parent`, if given, must be the immediate parent of `self`.
+    /// * This acquires the lock of each ancestor of `self` that it walks into, other than the one
+    ///   given in `parent`, so the caller must not hold any of them and must be in a blockable
+    ///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under
+    ///   lockdep, every `VmCowPages` lock the caller holds must have a lock order below that of
+    ///   each ancestor this acquires.
+    /// * `freed_list` must only later be freed against `self` or another `VmCowPages` in the same
+    ///   hierarchy.
+    /// * `self` must not be a hidden node: content in `self`'s own page list is released without
+    ///   looking at a share count, so it must have no other owner.
+    /// * No reference or cursor into the page list of `self` may be live across the call (obtained
+    ///   before it and used during or after it).
+    /// * If `parent` is `Some`, no reference or cursor into the page list of that parent, and no
+    ///   reference to its continuous attribution tracker, may be live across the call (obtained
+    ///   before it and used during or after it): both are mutated, although the token passed for
+    ///   the parent is shared.
+    /// * If `self` can still see its parent in part of the released range when this returns (the
+    ///   range ends below `parent_limit` and `self` does not use parent content markers), the
+    ///   caller must stop that part from seeing the parent, for example by populating it, before it
+    ///   is released again: a second release would walk into the hidden ancestors again and
+    ///   decrement share counts there for content that `self` has already released.
+    // Kept out of line: releasing a range is not on any fast path, and its callers (the dead
+    // transition, resize, and supply paths) should not each inline a copy of it.
+    #[inline(never)]
+    unsafe fn release_owned_pages_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        len: u64,
+        parent: Option<(&VmCowPages, &LockToken<'_, VmCowPagesLockClass>)>,
+        freed_list: Pin<&mut ScopedPageFreedList>,
+    ) {
+        debug_assert!(self.lock_is_held());
+        debug_assert!(!self.is_hidden());
+        debug_assert!(offset <= self.size_locked(token));
+        debug_assert!(offset + len <= self.size_locked(token));
+
+        // A `Cell` because the count is shared: the deferred closure below holds a reference to it
+        // until this function returns, while the callbacks given to the page list and to the
+        // hierarchy walk increment it.
+        let populated_slots_removed_from_this = Cell::new(0u32);
+        // Must record these to the `continuous_attribution_tracker` before returning.
+        let tracker_ptr = self.continuous_attribution_tracker_locked_ptr(token);
+        let _do_record = ::zr::defer(|| {
+            let removed = populated_slots_removed_from_this.get();
+            if removed > 0 {
+                // SAFETY: `tracker_ptr` points to `self.state().continuous_attribution_tracker`
+                // (obtained up front so `_do_record` does not borrow `token` across the body),
+                // `self`'s lock is held for the entire duration of this function, and no other
+                // reference to `self`'s tracker is live when this deferred closure runs on return.
+                unsafe { (*tracker_ptr).decrement(removed) };
+            }
+        });
+
+        let mut page_remover = BatchPQRemove::new(freed_list);
+
+        // If we know that the only pages in this range that need to be freed are from our own page
+        // list, and we no longer need to consider our parent, then just remove them.
+        if !self.is_parent_hidden_locked(token) || offset >= self.parent_limit_locked(token) {
+            if offset == 0 && len == self.size_locked(token) {
+                self.page_list_locked_mut(token).remove_all_content(|mut p| {
+                    if p.is_page_or_ref() || p.is_parent_content() {
+                        populated_slots_removed_from_this
+                            .set(populated_slots_removed_from_this.get() + 1);
+                    }
+                    // SAFETY: `p` is a slot removed from `self`'s page list while `self`'s lock is
+                    // held, and `page_remover`'s `freed_list` will be freed against `self`'s
+                    // hierarchy per `# Safety`.
+                    unsafe { page_remover.push_content(&mut p) };
+                });
+            } else {
+                let _ = self.page_list_locked_mut(token).remove_pages(
+                    offset,
+                    offset + len,
+                    |p, _off| {
+                        if p.is_page_or_ref() || p.is_parent_content() {
+                            populated_slots_removed_from_this
+                                .set(populated_slots_removed_from_this.get() + 1);
+                        }
+                        // SAFETY: `p` is a slot of `self`'s page list while `self`'s lock is held,
+                        // and `page_remover`'s `freed_list` will be freed against `self`'s
+                        // hierarchy per `# Safety`.
+                        unsafe { page_remover.push_content(p) };
+                        Status::NEXT
+                    },
+                );
+            }
+            page_remover.flush();
+            // Potentially trim the parent limit to reflect the range that has been freed.
+            let parent_limit = self.parent_limit_locked(token);
+            if offset + len >= parent_limit {
+                self.set_parent_limit_locked(token, cmp::min(parent_limit, offset));
+            }
+            return;
+        }
+
+        let compression = pmm::node().get_page_compression();
+
+        // Track whether any page was pushed from an ancestor (`owner != self`) so `on_node_done`
+        // flushes `page_remover` before the walk releases that ancestor's lock.
+        struct RemoveCtx<'a, 'b> {
+            page_remover: &'a mut BatchPQRemove<'b>,
+            ancestor_pushed: bool,
+        }
+        let mut remove_ctx = RemoveCtx { page_remover: &mut page_remover, ancestor_pushed: false };
+
+        // Decrement the share count on all pages, both directly owned by us and shared via our
+        // parents, that this node can see, and free any pages with a zero ref count.
+        let remove_fn = |ctx: &mut RemoveCtx<'_, '_>,
+                         p: &mut VmPageOrMarker,
+                         owner: &VmCowPages,
+                         _this_offset: u64,
+                         _owner_offset: u64| {
+            // Explicitly handle this case separately since although we would naturally find these
+            // to have a share_count of 0 and free them, we would always like to free any markers,
+            // however we can only free markers that are precisely in `self` since markers have no
+            // refcount.
+            if ptr::eq(self, owner) {
+                if p.is_page_or_ref() || p.is_parent_content() {
+                    populated_slots_removed_from_this
+                        .set(populated_slots_removed_from_this.get() + 1);
+                }
+                // SAFETY: `p` is a slot of `self`'s page list while `self`'s lock is held,
+                // `self`'s lock stays held until `page_remover.flush()` below, and `freed_list`
+                // will be freed against `self`'s hierarchy per `# Safety`.
+                unsafe { ctx.page_remover.push_content(p) };
+                return Status::NEXT;
+            }
+
+            if p.is_page() {
+                let page = p.page();
+                // SAFETY: `page` is in `owner`'s page list (`OBJECT` state) and `owner`'s lock is
+                // held per `remove_owned_hierarchy_pages_in_range_locked`'s postcondition.
+                let share_count = unsafe { page.get_share_count() };
+                if share_count == 0 {
+                    // SAFETY: `remove_owned_hierarchy_pages_in_range_locked` holds `owner`'s lock
+                    // while invoking this callback, and nothing else borrows `owner`'s attribution
+                    // tracker during the callback: for the parent given in `parent` that is this
+                    // function's `# Safety`, and any other `owner` here is an ancestor that the
+                    // walk locked itself.
+                    let mut owner_token = unsafe { LockToken::new() };
+                    owner.continuous_attribution_tracker_locked_mut(&mut owner_token).decrement(1);
+                    ctx.ancestor_pushed = true;
+                    // SAFETY: `p` is a slot of `owner`'s page list (`owner` is in `self`'s
+                    // hierarchy) with `share_count == 0` while `owner`'s lock is held, and
+                    // `ctx.ancestor_pushed` ensures `on_node_done` flushes `ctx.page_remover`
+                    // before the walk releases `owner`'s lock.
+                    unsafe { ctx.page_remover.push_content(p) };
+                } else {
+                    // SAFETY: `page` is in `owner`'s page list (`OBJECT` state) and `owner`'s lock
+                    // is held.
+                    unsafe { page.set_share_count(share_count - 1) };
+                }
+            } else if p.is_reference() {
+                let compression = compression.expect("reference requires page compression");
+                // SAFETY: `p.reference()` is a valid compressed reference in `owner`'s page list
+                // and `owner`'s lock is held.
+                let share_count = unsafe { compression.get_metadata(p.reference()) };
+                if share_count == 0 {
+                    // SAFETY: `remove_owned_hierarchy_pages_in_range_locked` holds `owner`'s lock
+                    // while invoking this callback, and nothing else borrows `owner`'s attribution
+                    // tracker during the callback: for the parent given in `parent` that is this
+                    // function's `# Safety`, and any other `owner` here is an ancestor that the
+                    // walk locked itself.
+                    let mut owner_token = unsafe { LockToken::new() };
+                    owner.continuous_attribution_tracker_locked_mut(&mut owner_token).decrement(1);
+                    // SAFETY: `p` is a reference slot of `owner`'s page list (`owner` is in
+                    // `self`'s hierarchy) with `share_count == 0` while `owner`'s lock is held;
+                    // `push_content` frees references immediately without buffering in `pages`.
+                    unsafe { ctx.page_remover.push_content(p) };
+                } else {
+                    // SAFETY: `p.reference()` is a valid compressed reference in `owner`'s page
+                    // list and `owner`'s lock is held.
+                    unsafe { compression.set_metadata(p.reference(), share_count - 1) };
+                }
+            } else if p.is_marker() {
+                if p.marker_share_count() == 0 {
+                    // SAFETY: `p` is a marker slot of `owner`'s page list; `push_content` empties
+                    // it without buffering in `pages`.
+                    unsafe { ctx.page_remover.push_content(p) };
+                } else {
+                    p.decrement_marker_share_count();
+                }
+            }
+            Status::NEXT
+        };
+        let on_node_done = |ctx: &mut RemoveCtx<'_, '_>, owner: &VmCowPages| {
+            if ctx.ancestor_pushed {
+                debug_assert!(!ptr::eq(self, owner));
+                ctx.page_remover.flush();
+                ctx.ancestor_pushed = false;
+            }
+        };
+        // SAFETY: `remove_fn` only mutates the `p` handed to it and
+        // `owner.continuous_attribution_tracker`, without accessing `owner`'s `page_list` other
+        // than through `p`. Per `# Safety` no reference or cursor into the page list of `self`, or
+        // of the parent given in `parent`, is live across this call, and this function holds none
+        // of its own here. Also per `# Safety`, `token` and the token in `parent` are for the locks
+        // of `self` and of that parent.
+        let status = unsafe {
+            self.remove_owned_hierarchy_pages_in_range_locked(
+                token,
+                &mut remove_ctx,
+                remove_fn,
+                on_node_done,
+                offset,
+                len,
+                parent,
+            )
+        };
+        debug_assert!(status.is_ok());
+
+        if self.node_has_parent_content_markers() {
+            // Any parent content markers for the pages that we removed the reference counts for
+            // need to be separately removed.
+            let _ = self.page_list_locked_mut(token).remove_pages(
+                offset,
+                offset + len,
+                |slot, _off| {
+                    debug_assert!(slot.is_parent_content());
+                    populated_slots_removed_from_this
+                        .set(populated_slots_removed_from_this.get() + 1);
+                    *slot = VmPageOrMarker::empty();
+                    Status::NEXT
+                },
+            );
+        }
+
+        // This node can no longer see into its parent in the range we just released.
+        debug_assert!(offset < self.parent_limit_locked(token));
+        if offset + len >= self.parent_limit_locked(token) {
+            self.set_parent_limit_locked(token, offset);
+        }
+
+        page_remover.flush();
+    }
+
+    /// Attempts to commit a range of pages.
+    ///
+    /// This has three kinds of return status:
+    /// * `Ok(())` => The whole range was successfully committed and `range.len` is returned as the
+    ///   committed length.
+    /// * `Err(Status::SHOULD_WAIT)` => A partial (potentially 0) range was committed (returned as
+    ///   the committed length) and the passed in `page_request` should be waited on before retrying
+    ///   the commit operation. The portion that was successfully committed does not need to be
+    ///   retried.
+    /// * `Err(_)` => Any other error, the number of pages committed is undefined.
+    ///
+    /// The `range.offset` and `range.len` are assumed to be page aligned and within the range of
+    /// `size`.
+    ///
+    /// # Safety
+    ///
+    /// * `range` must be page-aligned.
+    /// * `deferred` must have been constructed for `self`.
+    /// * `page_request` must not hold an active request.
+    /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
+    ///   `self` must hold for the duration of the call.
+    pub unsafe fn commit_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        mut deferred: Pin<&mut DeferredOps<'_>>,
+        page_request: Pin<&MultiPageRequest>,
+    ) -> (Result<(), Status>, u64) {
+        self.assert_canary();
+        debug_assert!(self.lock_is_held());
+        ltracef!("offset {:#x}, len {:#x}\n", range.offset, range.len);
+
+        debug_assert!(range.is_page_aligned());
+        debug_assert!(range.is_bounded_by(self.size_locked(token)));
+        self.continuous_attribution_validation_assert(token);
+
+        // If this vmo has a direct page source, then the source will provide the backing memory.
+        // For children that eventually depend on a page source, we skip preallocating memory to
+        // avoid potentially overallocating pages if something else touches the vmo while we're
+        // blocked on the request. Otherwise we optimize things by preallocating all the pages.
+        stack_pin_init!(let page_list = VmPageDoublyLinkedList::new());
+        if !self.root_has_page_source() {
+            // make a pass through the list to find out how many pages we need to allocate
+            let mut count = (range.len / (::page::SIZE as u64)) as usize;
+            let _ = self.page_list_locked(token).for_every_page_in_range(
+                range.offset,
+                range.end(),
+                |p, _off| {
+                    if p.is_page() {
+                        count -= 1;
+                    }
+                    Status::NEXT
+                },
+            );
+
+            if count == 0 {
+                return (Ok(()), range.len);
+            }
+
+            let status = pmm::alloc_pages(count, self.pmm_alloc_flags(), page_list.as_mut());
+            // Ignore Status::SHOULD_WAIT since the loop below will fall back to a page by page
+            // allocation, allowing us to wait for single pages should we need to.
+            if let Err(err) = status
+                && err != Status::SHOULD_WAIT
+            {
+                core::hint::cold_path();
+                return (Err(err), 0);
+            }
+        }
+
+        // SAFETY: `page_list` is pinned on the stack and never moved; consuming `page_list` into a
+        // raw pointer here avoids aliasing `&mut VmPageDoublyLinkedList` between `_list_cleanup`
+        // and `cursor.give_alloc_list`.
+        let page_list_ptr = NonNull::from(unsafe { page_list.get_unchecked_mut() });
+        let _list_cleanup = ::zr::defer(|| {
+            // SAFETY: Two operations. `&mut *page_list_ptr.as_ptr()`: `page_list_ptr` points to the
+            // list that `stack_pin_init!` declared above. That declaration precedes this guard, so
+            // the list is still live when this runs, and nothing else accesses it then: the only
+            // other user, `cursor`, is declared in the inner block below and has been dropped.
+            // `Pin::new_unchecked`: the list was pinned in place and is never moved; it is dropped
+            // in place, after this guard has run.
+            let page_list = unsafe { Pin::new_unchecked(&mut *page_list_ptr.as_ptr()) };
+            if !page_list.is_empty() {
+                // SAFETY: `page_list` only contains pages allocated above when
+                // `!self.root_has_page_source()`, which are valid allocated pages not in any page
+                // queue.
+                unsafe { self.free_pages(page_list) };
+            }
+        });
+
+        let start_offset = range.offset;
+        let end = range.end();
+        let (status, committed_len) = {
+            stack_try_pin_init!(
+                // SAFETY: Per `# Safety` `range` is page-aligned, `self` is alive and not hidden,
+                // and the conditions for acquiring the locks of its ancestors hold for this call,
+                // within which `cursor` is used and dropped.
+                let cursor = unsafe { self.get_lookup_cursor_locked(token, range) }
+            );
+            let mut cursor = match cursor {
+                Ok(cursor) => cursor,
+                Err(err) => {
+                    core::hint::cold_path();
+                    return (Err(err), 0);
+                }
+            };
+            // Commit represents an explicit desire to have pages and should not be deduped back to
+            // the zero page.
+            cursor.as_mut().disable_zero_fork();
+            // SAFETY: `page_list_ptr` points to `page_list`, which is only accessed by `cursor`
+            // until `clear_alloc_list` below, and every page in it was returned by
+            // `pmm::alloc_pages` in the `ALLOC` state.
+            unsafe { cursor.as_mut().give_alloc_list(page_list_ptr) };
+
+            let mut status = Ok(());
+            let mut offset = start_offset;
+            while offset < end {
+                // SAFETY: Per `# Safety` `deferred` was made for `self` and `page_request` has no
+                // active request on entry (and the loop breaks on the first error, before a request
+                // made by `require_owned_page` could be overwritten). `(end - offset) / page::SIZE`
+                // is non-zero (since `offset < end` and both are page-aligned) and equals the
+                // number of pages remaining in `cursor`.
+                let result = unsafe {
+                    cursor.as_mut().require_owned_page(
+                        false,
+                        (end - offset) / (::page::SIZE as u64),
+                        deferred.as_mut(),
+                        page_request,
+                    )
+                };
+
+                if let Err(err) = result {
+                    status = Err(err);
+                    break;
+                }
+                offset += ::page::SIZE as u64;
+            }
+            // Record how much we were able to process.
+            let committed_len = offset - start_offset;
+
+            // Clear the alloc list from the cursor and let `_list_cleanup` free any remaining
+            // pages.
+            cursor.as_mut().clear_alloc_list();
+            (status, committed_len)
+        };
+
+        self.continuous_attribution_validation_assert(token);
+        (status, committed_len)
+    }
+
+    /// Helper to invalidate any READ requests in the specified range by spuriously resolving them.
+    fn invalidate_read_requests_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        len: u64,
+    ) {
+        debug_assert!(self.lock_is_held());
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        debug_assert!(::page::is_page_rounded(len as usize));
+        debug_assert!(::range_check::in_range_max(offset, len, self.size_locked(token)));
+
+        let page_source =
+            self.page_source().expect("invalidate_read_requests_locked requires a page source");
+
+        let start = offset;
+        let end = offset + len;
+
+        let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+            start,
+            end,
+            |_p, _off| Status::NEXT,
+            |gap_start, gap_end| {
+                page_source.on_pages_supplied(gap_start, gap_end - gap_start);
+                Status::NEXT
+            },
+        );
+        debug_assert!(status.is_ok());
+    }
+
+    /// Helper to invalidate any DIRTY requests in the specified range by spuriously resolving them.
+    fn invalidate_dirty_requests_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        len: u64,
+    ) {
+        debug_assert!(self.lock_is_held());
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        debug_assert!(::page::is_page_rounded(len as usize));
+        debug_assert!(::range_check::in_range_max(offset, len, self.size_locked(token)));
+
+        debug_assert!(self.page_source_type() == PageSourceType::UserPager);
+        let page_source =
+            self.page_source().expect("invalidate_dirty_requests_locked requires a page source");
+        debug_assert!(page_source.should_trap_dirty_transitions());
+
+        let start = offset;
+        let end = offset + len;
+
+        let status = self.page_list_locked(token).for_every_page_and_contiguous_run_in_range(
+            start,
+            end,
+            #[inline(always)]
+            |p, _off| {
+                // A marker is a clean zero page and might have an outstanding DIRTY request.
+                if p.is_marker() {
+                    return true;
+                }
+                // An interval is an uncommitted zero page and might have an outstanding DIRTY
+                // request irrespective of dirty state.
+                if p.is_interval_zero() {
+                    return true;
+                }
+                // Although a reference is implied to be clean, VMO backed by a page source should
+                // never have references.
+                debug_assert!(!p.is_reference());
+                // Not parent content in pager-backed VMOs.
+                debug_assert!(!p.is_parent_content());
+
+                let page = p.page();
+                // SAFETY: `page` is in `self`'s page list (`OBJECT` state) and `token` proves
+                // `self`'s lock is held.
+                debug_assert!(unsafe { Self::is_page_dirty_tracked(page) });
+
+                // A page that is not Dirty already might have an outstanding DIRTY request.
+                // SAFETY: As above.
+                !unsafe { Self::is_page_dirty(page) }
+            },
+            |_p, _off| {
+                // Nothing to update for the page as we're not actually marking it Dirty.
+                Status::NEXT
+            },
+            |start, end, _unused| {
+                // Resolve any DIRTY requests in this contiguous range.
+                page_source.on_pages_dirtied(start, end - start);
+                Status::NEXT
+            },
+        );
+        // We don't expect an error from the traversal.
+        debug_assert!(status.is_ok());
+
+        // Now resolve DIRTY requests for any gaps. After request generation, pages could either
+        // have been evicted, or zero intervals written back, leading to gaps. So it is possible
+        // for gaps to have outstanding DIRTY requests.
+        let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+            start,
+            end,
+            |_p, _off| {
+                // Nothing to do for pages. We already handled them above.
+                Status::NEXT
+            },
+            |gap_start, gap_end| {
+                // Resolve any DIRTY requests in this gap.
+                page_source.on_pages_dirtied(gap_start, gap_end - gap_start);
+                Status::NEXT
+            },
+        );
+        // We don't expect an error from the traversal.
+        debug_assert!(status.is_ok());
+    }
+
+    /// Resizes the range of this cow pages. `s` must be a multiple of the page size.
+    ///
+    /// # Safety
+    ///
+    /// * `self` must not be a hidden node.
+    /// * `s` must be page-aligned and `<= VmPageList::MAX_SIZE`.
+    /// * This acquires `self.lock()`, and can acquire the `paged_vmo_lock` of the page source at
+    ///   the root of `self`'s hierarchy and the locks of other nodes in that hierarchy. The caller
+    ///   must not hold `self.lock()`, the lock of any other `VmCowPages`, or that
+    ///   `paged_vmo_lock`, and must be in a blockable thread context, with no spinlocks held and no
+    ///   active `ChainLockTransaction`.
+    pub unsafe fn resize(&self, s: u64) -> Result<(), Status> {
+        self.assert_canary();
+
+        ltracef!("vmcp {:p}, size {}\n", self, s);
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        // In the case where we are shrinking any child limits may need to be updated, but the
+        // locking order requires their locks to be acquired without our lock held, and so we do
+        // this after dropping the main lock, but before any pages are freed from the deferred ops.
+        // See the comment and checks where this is set to true for details on the correctness.
+        let mut update_child_limits = false;
+        {
+            #[rustfmt::skip]
+            ksync::lock!(let mut guard = self
+                .lock_ref()
+                .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+            let token = guard.as_mut().token_mut();
+
+            // make sure everything is aligned before we get started
+            debug_assert!(::page::is_page_rounded(self.size_locked(token) as usize));
+            debug_assert!(::page::is_page_rounded(s as usize));
+
+            // see if we're shrinking or expanding the vmo
+            if s < self.size_locked(token) {
+                // shrinking
+                let start = s;
+                let end = self.size_locked(token);
+                let len = end - start;
+
+                // bail if there are any pinned pages in the range we're trimming
+                if self.any_pages_pinned_locked(token, start, len as usize) {
+                    core::hint::cold_path();
+                    return Err(Status::BAD_STATE);
+                }
+
+                // unmap all of the pages in this range on all the mapping regions
+                self.range_change_update_locked(
+                    token,
+                    VmCowRange::new(start, len),
+                    RangeChangeOp::Unmap,
+                    Some(deferred.as_mut()),
+                );
+
+                // Resolve any outstanding page requests tracked by the page source that are now
+                // out-of-bounds.
+                if let Some(page_source) = self.page_source() {
+                    // Tell the page source that any non-resident pages that are now out-of-bounds
+                    // were supplied, to ensure that any reads of those pages get woken up.
+                    self.invalidate_read_requests_locked(token, start, len);
+
+                    // If DIRTY requests are supported, also tell the page source that any
+                    // non-Dirty pages that are now out-of-bounds were dirtied (without actually
+                    // dirtying them), to ensure that any threads blocked on DIRTY requests for
+                    // those pages get woken up.
+                    if self.page_source_type() == PageSourceType::UserPager
+                        && page_source.should_trap_dirty_transitions()
+                    {
+                        self.invalidate_dirty_requests_locked(token, start, len);
+                    }
+                }
+
+                // If pager-backed and the new size falls partway in an interval, we will need to
+                // clip the interval.
+                if self.page_source_type() == PageSourceType::UserPager {
+                    // Check if the first populated slot we find in the now-invalid range is an
+                    // interval end.
+                    let mut interval_end = u64::MAX;
+                    let status = self.page_list_locked(token).for_every_page_in_range(
+                        start,
+                        end,
+                        |p, off| {
+                            if p.is_interval_end() {
+                                interval_end = off;
+                            }
+                            // We found the first populated slot. Stop the traversal.
+                            Status::STOP
+                        },
+                    );
+                    debug_assert!(status.is_ok());
+
+                    if interval_end != u64::MAX {
+                        let status = self.page_list_locked_mut(token).clip_interval_end(
+                            interval_end,
+                            interval_end - start + (::page::SIZE as u64),
+                        );
+                        if let Err(err) = status {
+                            core::hint::cold_path();
+                            debug_assert_eq!(err, Status::NO_MEMORY);
+                            return Err(err);
+                        }
+                    }
+                }
+
+                // Clip the parent limit and release any pages, if any, in this node or the parents.
+                //
+                // It should never exceed this node's size, either the current size (which is `end`)
+                // or the new size (which is `start`).
+                debug_assert!(self.parent_limit_locked(token) <= end);
+
+                // SAFETY: `token` is from the guard on `self`'s lock taken above. `deferred` was
+                // constructed for `self`, so `deferred.freed_list(self)` will be freed against
+                // `self`. Per `# Safety`, `self` is not a hidden node and `start` (`s`) is
+                // page-aligned, and this branch is only taken when it is below the size of `self`.
+                // No reference or cursor into `self`'s page list is live here, and `parent` is
+                // `None`. The ancestor locks that this may acquire are covered by the lock clause
+                // of `# Safety`: the only `VmCowPages` lock held here is that of `self`.
+                unsafe {
+                    self.release_owned_pages_locked(
+                        token,
+                        start,
+                        None,
+                        deferred.as_mut().freed_list(self),
+                    );
+                }
+
+                // If the tail of a parent disappears, the children shouldn't be able to see that
+                // region again, even if the parent is later reenlarged. So update the children's
+                // parent limits.
+                if self.children_list_len_locked(token) != 0 {
+                    // The only scenario where we can have children is if this is a pager backed
+                    // hierarchy, in which case the DeferredOps constructed at the top of this
+                    // function holds the pager hierarchy lock, which is held over all resize
+                    // operations. Due to this lock being held we know that, even once the VMO lock
+                    // is dropped, no resize operation to reenlarge can occur till after we have
+                    // completed updating the child limits.
+                    // In the present state, with our size reduced but child parent_limit not
+                    // updated, the children will just walk up to us, see that the offset is beyond
+                    // our size, and substitute a zero page. Once the child parent_limits are
+                    // updated they will instead not walk up to us, and substitute a zero page.
+                    assert!(self.root_has_page_source());
+                    update_child_limits = true;
+                }
+            } else if s > self.size_locked(token) {
+                // Check that this VMOs new size would not cause it to overflow if projected onto
+                // the root.
+                if self.root_parent_offset_locked(token).checked_add(s).is_none() {
+                    core::hint::cold_path();
+                    return Err(Status::INVALID_ARGS);
+                }
+                // expanding
+                // figure the starting and ending page offset that is affected
+                let start = self.size_locked(token);
+                let end = s;
+                let len = end - start;
+
+                // inform all our children or mapping that there's new bits
+                self.range_change_update_locked(
+                    token,
+                    VmCowRange::new(start, len),
+                    RangeChangeOp::Unmap,
+                    Some(deferred.as_mut()),
+                );
+
+                // If pager-backed, need to insert a dirty zero interval beyond the old size.
+                if self.page_source_type() == PageSourceType::UserPager {
+                    let status = self.page_list_locked_mut(token).add_zero_interval(
+                        start,
+                        end,
+                        ZeroRangeDirtyState::Dirty,
+                    );
+                    if let Err(err) = status {
+                        core::hint::cold_path();
+                        debug_assert_eq!(err, Status::NO_MEMORY);
+                        return Err(err);
+                    }
+                }
+            }
+
+            // save bytewise size
+            self.set_size_locked(token, s);
+
+            // We were able to successfully resize. Mark as modified.
+            self.mark_modified_locked(token);
+
+            self.continuous_attribution_validation_assert(token);
+        }
+        // Now that the lock is dropped, check if we need to update the child limits before the
+        // DeferredOps get finalized. When iterating over our children it is important that we
+        // iterate precisely over *all* of our children and exactly our direct children (i.e. not
+        // our children's children). The TreeWalkCursor is able to provide these guarantees in this
+        // case since clone creation is serialized with the page_source_lock in the DeferredOps,
+        // just like here.
+        // Serializing the clone calls with resize ensures that any child we are iterating cannot
+        // move down in the tree and gain a new parent, which happens when a hidden node needs to
+        // be inserted. The deletion path is not an issue since if the node we are iterating at
+        // gets deleted then the cursor will just move to its sibling (or get deleted if no
+        // sibling), which is the behavior that we want anyway.
+        if update_child_limits {
+            // SAFETY: `self.as_raw()` is a valid `VmCowPages` whose lock was just released above,
+            // and `deferred` holds the hierarchy `page_source_lock`.
+            unsafe {
+                bindings::cpp_vm_cow_pages_resize_update_child_limits(self.as_raw(), s);
+            }
+        }
+        Ok(())
     }
 
     /// See `VmObject::fail_page_requests`.
@@ -9167,17 +10115,6 @@ unsafe extern "C" fn rust_vm_cow_pages_size_locked(this: &VmCowPages) -> u64 {
 /// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_set_size_locked(this: &VmCowPages, v: u64) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    this.set_size_locked(&mut token, v)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_parent_offset_locked(this: &VmCowPages) -> u64 {
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
@@ -10663,32 +11600,6 @@ unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_maybe_page(
 
 /// # Safety
 ///
-/// * `cursor` must point to a live, initialized, pinned `LookupCursor`.
-/// * Until `rust_vm_cow_pages_lookup_cursor_clear_alloc_list` is called on `cursor`, `alloc_list`
-///   must point to a live list that nothing other than the cursor accesses, and every page in it
-///   must be a valid `vm_page_t` in the `ALLOC` state that the caller conceptually owns. The list
-///   must never be moved again until it is destroyed, before or after that call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_give_alloc_list(
-    cursor: Pin<&mut LookupCursor<'_>>,
-    alloc_list: NonNull<VmPageDoublyLinkedList>,
-) {
-    // SAFETY: The C++ caller upholds the contract of `give_alloc_list`.
-    unsafe { cursor.give_alloc_list(alloc_list) }
-}
-
-/// # Safety
-///
-/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_clear_alloc_list(
-    cursor: Pin<&mut LookupCursor<'_>>,
-) {
-    cursor.clear_alloc_list()
-}
-
-/// # Safety
-///
 /// `cursor` must point to a live, initialized, pinned `LookupCursor`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_zero_fork(
@@ -10824,6 +11735,122 @@ unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_owner_offset(
     cursor: &LookupCursor<'_>,
 ) -> u64 {
     cursor.owner_info.owner_offset
+}
+
+/// Releases any pages `cow` can reference in `[offset, offset + len)`, placing freed pages into
+/// `freed_list`.
+///
+/// # Safety
+///
+/// * `[offset, offset + len)` must be page aligned and within the size of `cow`.
+/// * `cow` must point to a valid `VmCowPages` that is not a hidden node, and the caller must hold
+///   `cow.lock()` exclusively with no conflicting Rust borrow of the state it guards live.
+/// * If `parent` is `Some`, it must point to `cow`'s immediate parent, and the caller must hold
+///   `parent.lock()` for the duration of this call with no conflicting Rust borrow of the state it
+///   guards live.
+/// * This acquires the lock of each ancestor of `cow` that it walks into, other than `parent`, so
+///   the caller must not hold any of them and must be in a blockable thread context, with no
+///   spinlocks held and no active `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock
+///   the caller holds must have a lock order below that of each ancestor this acquires.
+/// * `freed_list` must point to a valid, pinned `ScopedPageFreedList` that will only later be
+///   freed against `cow` or another `VmCowPages` in the same hierarchy.
+/// * The caller must deal with any part of the range in which `cow` can still see its parent
+///   afterwards, as [`VmCowPages::release_owned_pages_range_locked`] requires.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_release_owned_pages_range_locked(
+    cow: &VmCowPages,
+    offset: u64,
+    len: u64,
+    parent: Option<&VmCowPages>,
+    freed_list: Pin<&mut ScopedPageFreedList>,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: If `parent` is `Some`, per `# Safety` the caller holds `parent.lock()` for the
+    // duration of this call with no conflicting borrow live, and the token is only passed on in
+    // that case. `cow.lock()`, a lock of the same class, is held either way.
+    let parent_token = unsafe { LockToken::new() };
+    // SAFETY: `token` and `parent_token` are for the locks of `cow` and of `parent`, as made above.
+    // Every other clause of the contract of `release_owned_pages_range_locked` is part of this
+    // function's `# Safety`: the range, `parent` being the immediate parent, the ancestor locks,
+    // `freed_list`, `cow` not being hidden, no live Rust borrow of the state that the locks of
+    // `cow` and `parent` guard (which includes their page lists and the attribution tracker of
+    // `parent`), and the part of the range that still sees the parent.
+    unsafe {
+        cow.release_owned_pages_range_locked(
+            &mut token,
+            offset,
+            len,
+            parent.map(|p| (p, &parent_token)),
+            freed_list,
+        );
+    }
+}
+
+/// Invalidates any DIRTY requests in `[offset, offset + len)` by spuriously resolving them.
+///
+/// # Safety
+///
+/// `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
+/// conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_invalidate_dirty_requests_locked(
+    cow: &VmCowPages,
+    offset: u64,
+    len: u64,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    cow.invalidate_dirty_requests_locked(&token, offset, len);
+}
+
+/// Attempts to commit `range` in `cow`, writing the committed length to `committed_len`.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
+///   with no conflicting Rust borrow of the state it guards live.
+/// * This may acquire the lock of each ancestor of `cow` in turn, so the caller must not hold any
+///   of them and must be in a blockable thread context, with no spinlocks held and no active
+///   `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock the caller holds must have a
+///   lock order below that of each of them.
+/// * `cow` must be `LifeCycle::Alive` and must not be a hidden node.
+/// * `range` must be page-aligned.
+/// * `deferred` must point to a valid, pinned `DeferredOps` constructed for `cow`.
+/// * `committed_len` must be valid for writes.
+/// * `page_request` must point to a valid, pinned `MultiPageRequest` with no active request.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_commit_range_locked(
+    cow: &VmCowPages,
+    range: VmCowRange,
+    deferred: Pin<&mut DeferredOps<'_>>,
+    committed_len: &mut MaybeUninit<u64>,
+    page_request: Pin<&MultiPageRequest>,
+) -> Result<(), Status> {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: The caller upholds the `range`, `deferred`, and `page_request` preconditions. The
+    // callee's last two clauses are the third and second bullets of `# Safety`.
+    let (status, len) =
+        unsafe { cow.commit_range_locked(&mut token, range, deferred, page_request) };
+    committed_len.write(len);
+    status
+}
+
+/// Resizes `cow` to `s` bytes. `s` must be a multiple of the page size.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages` that is not a hidden node.
+/// * `s` must be page-aligned and `<= VmPageList::MAX_SIZE`.
+/// * This acquires `cow.lock()`, and can acquire the `paged_vmo_lock` of the page source at the
+///   root of `cow`'s hierarchy and the locks of other nodes in that hierarchy. The caller must not
+///   hold `cow.lock()`, the lock of any other `VmCowPages`, or that `paged_vmo_lock`, and must be
+///   in a blockable thread context, with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_resize(cow: &VmCowPages, s: u64) -> Result<(), Status> {
+    // SAFETY: Caller upholds the `# Safety` preconditions of `VmCowPages::resize`.
+    unsafe { cow.resize(s) }
 }
 
 #[cfg(ktest)]

@@ -4263,10 +4263,15 @@ impl VmPageList {
         PageFunc: FnMut(&mut VmPageOrMarker, u64) -> Status,
         GapFunc: FnMut(u64, u64) -> Status,
     {
-        self.remove_pages_and_iterate_gaps_internal(start_offset, end_offset, |e| match e {
-            PageOrGapMut::Page(slot, off) => per_page_fn(slot, off),
-            PageOrGapMut::Gap(gap_start, gap_end) => per_gap_fn(gap_start, gap_end),
-        })
+        self.remove_pages_and_iterate_gaps_internal(
+            start_offset,
+            end_offset,
+            #[inline(always)]
+            |e| match e {
+                PageOrGapMut::Page(slot, off) => per_page_fn(slot, off),
+                PageOrGapMut::Gap(gap_start, gap_end) => per_gap_fn(gap_start, gap_end),
+            },
+        )
     }
 
     /// Internal version of `remove_pages_and_iterate_gaps` that calls a single `func` for both
@@ -4950,15 +4955,6 @@ extern "C" fn rust_vm_page_list_populate_slots_in_interval(
     end_offset: u64,
 ) -> Result<(), Status> {
     list.populate_slots_in_interval(start_offset, end_offset)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_clip_interval_end(
-    list: &mut VmPageList,
-    interval_end: u64,
-    len: u64,
-) -> Result<(), Status> {
-    list.clip_interval_end(interval_end, len)
 }
 
 #[repr(C)]
