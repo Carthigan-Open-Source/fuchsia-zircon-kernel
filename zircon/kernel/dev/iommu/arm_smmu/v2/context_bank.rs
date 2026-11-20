@@ -523,12 +523,7 @@ impl ContextBank {
         }
     }
 
-    /// Decodes a `TCR.TG1` field value (`reg_bits`) into log2 granule size bits.
-    ///
-    /// Temporary porting note: the C++ `AdoptRegisterState` passed `tcr.tg1()` (cast to `TcrTg0`)
-    /// into `DecodeGranuleSizeBits(TcrTg0)`, even though `TCR.TG0` and `TCR.TG1` use different
-    /// 2-bit hardware encodings (`TG0`: `00` = 4KB, `01` = 64KB, `10` = 16KB; `TG1`: `01` = 16KB,
-    /// `10` = 4KB, `11` = 64KB). Here `TG1` is decoded using [`TcrTg1`] when `TTBR1` is enabled.
+    /// Decodes `TCR.TG1`, whose encoding of the granule sizes differs from `TG0`'s.
     fn decode_tg1_granule_size_bits(&self, reg_bits: TcrTg1) -> u32 {
         match reg_bits {
             TcrTg1::Granule4KB => 12,  // 4KB
@@ -1015,9 +1010,9 @@ impl ContextBank {
                 smmu.name(),
                 arm_smmu_mode_to_string(smmu.op_mode()),
                 cb_ndx,
-                if ttbr0_disabled { "" } else { "TRBR0" },
+                if ttbr0_disabled { "" } else { "TTBR0" },
                 if ttbr0_disabled || ttbr1_disabled { "" } else { " and " },
-                if ttbr1_disabled { "" } else { "TRBR1" }
+                if ttbr1_disabled { "" } else { "TTBR1" }
             );
         };
 
@@ -1073,6 +1068,9 @@ impl ContextBank {
                         self.ttbrs[0].enabled = tcr.epd0() == 0;
                         self.ttbrs[1].enabled = tcr.epd1() == 0;
 
+                        // `TG0` and `TG1` are only meaningful when their respective `TTBR` is in
+                        // use (`TG1`'s reset value is a reserved encoding): do not warn about a
+                        // field nobody programmed.
                         self.ttbrs[0].granule_size_bits = if self.ttbrs[0].enabled {
                             self.decode_granule_size_bits(tcr.tg0())
                         } else {

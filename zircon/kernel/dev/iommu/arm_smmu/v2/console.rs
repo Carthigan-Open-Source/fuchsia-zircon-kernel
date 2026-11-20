@@ -153,7 +153,7 @@ fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32
             }
             let val = args[i].u;
             if val > (u32::MAX as u64) {
-                dprintf!(ALWAYS, "Value out of range for for option \"{}\" ({})!\n", option, val);
+                dprintf!(ALWAYS, "Value out of range for option \"{}\" ({})!\n", option, val);
                 return Err(Status::OUT_OF_RANGE);
             }
             ret = Some(val as u32);

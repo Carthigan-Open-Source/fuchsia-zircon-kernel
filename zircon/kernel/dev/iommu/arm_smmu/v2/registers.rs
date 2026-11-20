@@ -1199,7 +1199,7 @@ pub mod gr0 {
             29:29 => compindexs, set_compindexs ["COMPINDEXS"]: u32;
             28:28 => hads, set_hads ["HADS"]: u32;
             27:27 => e2hs, set_e2hs ["E2HS"]: u32;
-            26:16 => exnumsmgr, set_exnumsmgr ["EXNUMSMGR"]: u32;
+            26:16 => exnumsmrg, set_exnumsmrg ["EXNUMSMRG"]: u32;
             15:15 => vmid16s, set_vmid16s ["VMID16S"]: u32;
             14:14 => ptfsv8_64kb, set_ptfsv8_64kb ["PTFSv8_64kb"]: u32;
             13:13 => ptfsv8_16kb, set_ptfsv8_16kb ["PTFSv8_16kb"]: u32;
@@ -1761,9 +1761,7 @@ pub mod s1cbr {
     // + AArch64                  (`AddrMode::Mode64Bit`, `VA64 == 1`)
     //
     // Note: in `Ttbr0_32Bit` and `Ttbr1_32Bit`, bit 0 is `IRGN[1]` and bit 6 is `IRGN[0]` per the
-    // ARM SMMUv2 specification; the accessor at bit 6 is named `irgn0`/`set_irgn0` to disambiguate
-    // it from `irgn1`/`set_irgn1` in the flat `define_smmu_reg!` expansion while preserving the
-    // `"IRGN1"` display label for register dump output parity.
+    // ARM SMMUv2 specification.
     define_smmu_reg! {
         /// Translation Table Base Register 0, AArch32 Short-descriptor (`SMMU_CBn_TTBR0`, offset
         /// `0x20`).
@@ -1773,7 +1771,7 @@ pub mod s1cbr {
             2:2  => imp, set_imp ["IMP"]: u32;
             4:3  => rgn, set_rgn ["RGN"]: u32;
             5:5  => nos, set_nos ["NOS"]: u32;
-            6:6  => irgn0, set_irgn0 ["IRGN1"]: u32;
+            6:6  => irgn0, set_irgn0 ["IRGN0"]: u32;
             31:7 => base_address, set_base_address ["BaseAddress"]: u32;
         }
     }
@@ -1840,8 +1838,7 @@ pub mod s1cbr {
         }
     }
 
-    // Note: bit 6 (`IRGN[0]`) is named `irgn0`/`set_irgn0` to disambiguate it from bit 0 (`irgn1`)
-    // in the flat `define_smmu_reg!` expansion while preserving `"IRGN1"` for dump output parity.
+    // Note: bit 0 is `IRGN[1]` and bit 6 is `IRGN[0]`.
     define_smmu_reg! {
         /// Translation Table Base Register 1, AArch32 Short-descriptor (`SMMU_CBn_TTBR1`, offset
         /// `0x28`).
@@ -1851,7 +1848,7 @@ pub mod s1cbr {
             2:2  => imp, set_imp ["IMP"]: u32;
             4:3  => rgn, set_rgn ["RGN"]: u32;
             5:5  => nos, set_nos ["NOS"]: u32;
-            6:6  => irgn0, set_irgn0 ["IRGN1"]: u32;
+            6:6  => irgn0, set_irgn0 ["IRGN0"]: u32;
             31:7 => base_address, set_base_address ["BaseAddress"]: u32;
         }
     }
@@ -1948,9 +1945,6 @@ pub mod s1cbr {
         }
     }
 
-    // Note: bit 30 (`NSCFG1`) is named `nscfg1`/`set_nscfg1` to disambiguate it from bit 14
-    // (`nscfg0`) in the flat `define_smmu_reg!` expansion while preserving `"NSCFG0"` for dump
-    // output parity.
     define_smmu_reg! {
         /// Translation Control Register, AArch32 Long-descriptor (`SMMU_CBn_TCR`, offset `0x30`).
         pub struct TcrExt32Bit(u32) @ 0x30 => {
@@ -1966,7 +1960,7 @@ pub mod s1cbr {
             25:24 => irgn1, set_irgn1 ["IRGN1"]: enum TcrIrg0;
             27:26 => orgn1, set_orgn1 ["ORGN1"]: enum TcrOrg0;
             29:28 => sh1, set_sh1 ["SH1"]: enum TcrSh0;
-            30:30 => nscfg1, set_nscfg1 ["NSCFG0"]: u32;
+            30:30 => nscfg1, set_nscfg1 ["NSCFG1"]: u32;
             31:31 => eae, set_eae ["EAE"]: u32;
         }
     }
@@ -2401,7 +2395,7 @@ pub mod s2cbr {
             8:8   => hupcf, set_hupcf ["HUPCF"]: u32;
             12:9  => res1, set_res1 ["__res1"]: u32;
             13:13 => ptw, set_ptw ["PTW"]: u32;
-            15:14 => psu, set_psu ["PSU"]: u32;
+            15:14 => bsu, set_bsu ["BSU"]: u32;
             19:16 => mem_attr, set_mem_attr ["MemAttr"]: u32;
             20:20 => res2, set_res2 ["__res2"]: u32;
             23:22 => shcfg, set_shcfg ["SHCFG"]: u32;
@@ -2466,7 +2460,7 @@ pub mod s2cbr {
             18:16 => pa_size, set_pa_size ["PASize"]: enum TcrIps;
             20:19 => [rsvdz];
             21:21 => ha, set_ha ["HA"]: u32;
-            22:22 => hb, set_hb ["HB"]: u32;
+            22:22 => hd, set_hd ["HD"]: u32;
             31:23 => [rsvdz];
         }
     }
