@@ -4,10 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::{c_char, c_int, c_void};
+#[cfg(console_enabled)]
+use core::ffi::c_int;
+use core::ffi::{c_char, c_void};
 use core::pin::Pin;
+use core::ptr;
+#[cfg(console_enabled)]
+use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use core::{ptr, slice};
 
 use boot_options::BootOptions;
 use debug::dprintf;
@@ -22,10 +26,7 @@ use zbi::KernelDriverIrqFlags;
 use zx_status::Status;
 #[cfg(console_enabled)]
 use zx_types::ZX_ERR_INTERNAL;
-use zx_types::{
-    ZX_OK, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_MMIO, zx_instant_boot_t, zx_instant_mono_t,
-    zx_status_t,
-};
+use zx_types::{ZX_OK, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_MMIO, zx_instant_mono_t, zx_status_t};
 
 use crate::arch_rs::InterruptDisableGuard;
 use crate::cbuf::Cbuf;
@@ -1332,113 +1333,6 @@ pub extern "C" fn rust_uart_rx_queue_full() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_uart_rx_queue_write_char(c: u8) {
     RX_QUEUE.write_char(c);
-}
-
-/// FFI trampoline for [`platform_serial_enabled`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_enabled() -> bool {
-    platform_serial_enabled()
-}
-
-/// FFI trampoline for [`platform_serial_suspend`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_suspend() -> zx_status_t {
-    Status::result_into_raw(platform_serial_suspend())
-}
-
-/// FFI trampoline for [`platform_serial_resume`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_resume() -> zx_status_t {
-    Status::result_into_raw(platform_serial_resume())
-}
-
-/// FFI trampoline for [`platform_serial_discard_writes_while_suspended`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_discard_writes_while_suspended() {
-    platform_serial_discard_writes_while_suspended();
-}
-
-/// FFI trampoline for [`platform_serial_wait_for_resume`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_wait_for_resume(
-    interruptible: Interruptible,
-) -> zx_status_t {
-    Status::result_into_raw(platform_serial_wait_for_resume(interruptible))
-}
-
-/// FFI trampoline for [`platform_serial_is_suspended`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_is_suspended() -> bool {
-    platform_serial_is_suspended()
-}
-
-/// FFI trampoline for [`platform_serial_suspended_at`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_serial_suspended_at() -> zx_instant_boot_t {
-    platform_serial_suspended_at().0
-}
-
-/// FFI trampoline for [`platform_dputs_thread`].
-///
-/// # Safety
-///
-/// When `len > 0` and `str_ptr` is non-null, `str_ptr` must be valid for reads of `len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_dputs_thread(
-    str_ptr: *const c_char,
-    len: usize,
-) -> zx_status_t {
-    if str_ptr.is_null() {
-        return ZX_OK;
-    }
-    // A zero-length write still goes through the gate, so it reports `ZX_ERR_SHOULD_WAIT` while
-    // the UART is suspended.
-    let s: &[u8] = if len == 0 {
-        &[]
-    } else {
-        // SAFETY: `str_ptr` is non-null and the caller guarantees it is valid for `len` bytes.
-        unsafe { slice::from_raw_parts(str_ptr.cast::<u8>(), len) }
-    };
-    platform_dputs_thread(s)
-}
-
-/// FFI trampoline for [`platform_dgetc`].
-///
-/// # Safety
-///
-/// `c` must be a valid, aligned pointer writable for 1 `c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_dgetc(c: *mut c_char, wait: bool) -> c_int {
-    let mut ch: c_char = 0;
-    let ret = platform_dgetc(&mut ch, wait);
-    if ret > 0 {
-        // SAFETY: Caller guarantees `c` is a valid writable pointer.
-        unsafe { *c = ch };
-    }
-    ret
-}
-
-/// FFI trampoline for [`platform_pgetc`].
-///
-/// # Safety
-///
-/// `c` must be a valid, aligned pointer writable for 1 `c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_pgetc(c: *mut c_char) -> c_int {
-    let mut ch: c_char = 0;
-    let ret = platform_pgetc(&mut ch);
-    if ret == 0 {
-        // SAFETY: Caller guarantees `c` is a valid writable pointer.
-        unsafe { *c = ch };
-    }
-    ret
-}
-
-/// FFI trampoline for [`platform_pputc`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_pputc(c: c_char) {
-    #[allow(clippy::unnecessary_cast)]
-    platform_pputc(c as u8);
 }
 
 /// platform debug UART tests

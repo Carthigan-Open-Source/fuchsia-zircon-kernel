@@ -1882,18 +1882,6 @@ impl EffectiveProfile {
     }
 }
 
-/// Returns the weight or memoized packed deadline parameters of the effective profile.
-///
-/// # Safety
-/// The caller must ensure that `ep` points to a valid, initialized `EffectiveProfile`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_effective_profile_get_weight_or_packed_deadline_params(
-    ep: *mut EffectiveProfile,
-) -> i32 {
-    // SAFETY: Caller ensures `ep` is a valid pointer.
-    unsafe { (*ep).get_weight_or_packed_deadline_params() }
-}
-
 impl SchedulerState {
     /// This value requires the thread's lock to be held, since it may need to
     /// memoize the packed deadline parameters.
@@ -2054,19 +2042,6 @@ impl SchedulerState {
         };
         self.hard_affinity & valid_mask
     }
-}
-
-/// Recomputes the effective profile of the scheduler state.
-///
-/// # Safety
-/// The caller must ensure that `state` points to a valid, initialized `SchedulerState`
-/// and that the appropriate locks are held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_state_recompute_effective_profile(
-    state: *mut SchedulerState,
-) {
-    // SAFETY: Caller ensures state pointer is valid and locks are held.
-    unsafe { (*state).recompute_effective_profile() };
 }
 
 /// The disposition is a concise representation of the valid combinations of
@@ -14348,40 +14323,6 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     }
 }
 
-/// Unblocks `thread`, releasing its lock and rescheduling as needed.
-///
-/// # Safety
-/// - `thread` must point to a valid, initialized, non-idle `Thread` whose lock is held by an
-///   active, finalized `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token)`), with no
-///   `ChainLockProof` or guard for it live; the lock is released on return
-///   (`TA_REL(thread->get_lock())`).
-/// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
-///   (`TA_EXCL(queue_lock_)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_unblock(thread: *mut Thread) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { unblock_raw(thread) };
-}
-
-/// Unblocks all threads in `list`, releasing each thread's lock and rescheduling as needed.
-///
-/// # Safety
-/// - `list` must point to a valid, initialized, pinned `Thread::UnblockList` that is exclusively
-///   accessed for the duration of the call, and whose contained threads are all valid, non-idle
-///   `Thread`s with their locks held by an active, finalized `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token)`). Each lock is released on return.
-/// - Interrupts must be disabled.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_unblock_list(list: *mut UnblockList) {
-    debug_assert!(!list.is_null());
-    // SAFETY: C++ `Thread::UnblockList` shares `UnblockList`'s single-word sentinel-encoded head
-    // layout over `Thread::unblock_list_node`, and the caller guarantees `list` is valid,
-    // exclusively accessed, and stays pinned in the caller's frame before being destroyed empty.
-    let list = unsafe { Pin::new_unchecked(&mut *list) };
-    // SAFETY: Forwarded from the caller.
-    unsafe { unblock_list_raw(list) };
-}
-
 impl Scheduler {
     /// Initializes a thread's scheduler state.
     ///
@@ -14577,18 +14518,6 @@ pub unsafe extern "C" fn rust_kernel_scheduler_initialize_thread(
 ) {
     // SAFETY: Forwarded from the caller.
     unsafe { Scheduler::initialize_thread(thread, &*profile) };
-}
-
-/// Migrates unpinned threads off the current CPU's `sched`.
-///
-/// # Safety
-/// `sched` must be the current CPU's valid, initialized `Scheduler`; interrupts
-/// must be disabled, and no `ChainLockTransaction` or `queue_lock_` may be held
-/// (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_scheduler_migrate_unpinned_threads(sched: *mut Scheduler) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { Scheduler::migrate_unpinned_threads(sched) };
 }
 
 impl Scheduler {

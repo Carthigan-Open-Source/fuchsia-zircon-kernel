@@ -6,8 +6,8 @@
 
 #include <lib/arch/intrin.h>
 
+#include <arch/arch_ops.h>
 #include <arch/arm64/smccc.h>
-#include <arch/interrupt.h>
 #include <dev/power/motmot/init.h>
 #include <dev/power/motmot/motmot_ffi.h>
 #include <kernel/ffi.h>

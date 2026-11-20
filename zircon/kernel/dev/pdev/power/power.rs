@@ -281,7 +281,6 @@ pub fn power_system_resume() -> Result<(), Status> {
 #[cfg(ktest)]
 #[unittest::suite(name = "pdev_power")]
 mod tests {
-    use crate::pdev_power::power_ffi::rust_power_get_cpu_state;
     use crate::pdev_power::{
         PdevPowerOps, PowerCpuState, PowerRebootFlags, pdev_swap_power_for_test, power_cpu_off,
         power_cpu_on, power_get_cpu_state, power_management_register_domains,
@@ -460,18 +459,6 @@ mod tests {
         TEST_SYSTEM_RESUME_CALLED.store(0, Ordering::Relaxed);
         assert_ok!(power_system_resume());
         assert_eq!(TEST_SYSTEM_RESUME_CALLED.load(Ordering::Relaxed), 1);
-    }
-
-    /// Tests null pointer handling for FFI power operations.
-    #[test]
-    fn test_null_pointer_arguments() {
-        let _guard = TestOpsGuard::new(&TEST_OPS);
-
-        // SAFETY: Testing null pointer validation behavior.
-        assert_err!(
-            unsafe { rust_power_get_cpu_state(1, core::ptr::null_mut()) },
-            Status::INVALID_ARGS
-        );
     }
 
     /// Tests registering an empty domain slice with power_management_register_domains.

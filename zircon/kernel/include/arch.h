@@ -8,8 +8,7 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_ARCH_H_
 #define ZIRCON_KERNEL_INCLUDE_ARCH_H_
 
-#include <sys/types.h>
-#include <zircon/compiler.h>
+#include <stdint.h>
 
 struct iframe_t;
 

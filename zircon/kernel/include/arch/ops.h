@@ -14,8 +14,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
-#include <zircon/compiler.h>
-#include <zircon/time.h>
 
 #include <kernel/cpu.h>
 
@@ -35,15 +33,7 @@ extern "C" {
 void arch_clean_cache_range(vaddr_t start, size_t len);
 void arch_clean_invalidate_cache_range(vaddr_t start, size_t len);
 void arch_invalidate_cache_range(vaddr_t start, size_t len);
-void arch_sync_cache_range(vaddr_t start, size_t len);
 }  // extern C
-
-// Used to suspend work on a CPU until it is further shutdown.
-// This will only be invoked with interrupts disabled.  This function
-// must not re-enter the scheduler.
-// flush_done should be signaled after state is flushed.
-class MpUnplugEvent;
-extern "C" void arch_flush_state_and_halt(MpUnplugEvent *flush_done) __NO_RETURN;
 
 // Arch optimized version of a page zero routine against a page aligned buffer.
 // Usually implemented in or called from assembly.

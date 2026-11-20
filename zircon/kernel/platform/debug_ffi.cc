@@ -12,6 +12,7 @@
 #include <lib/zircon-internal/thread_annotations.h>
 #include <platform.h>
 #include <stdio.h>
+#include <string-file.h>
 
 #include <cassert>
 #include <type_traits>

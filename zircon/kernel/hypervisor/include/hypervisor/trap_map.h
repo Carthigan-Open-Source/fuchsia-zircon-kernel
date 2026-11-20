@@ -7,6 +7,7 @@
 #ifndef ZIRCON_KERNEL_HYPERVISOR_INCLUDE_HYPERVISOR_TRAP_MAP_H_
 #define ZIRCON_KERNEL_HYPERVISOR_INCLUDE_HYPERVISOR_TRAP_MAP_H_
 
+#include <lib/zx/result.h>
 #include <zircon/syscalls/port.h>
 
 #include <fbl/ref_ptr.h>

@@ -613,22 +613,6 @@ pub unsafe fn timer_set_ticks_to_time_ratio(ticks_to_time: Ratio) {
     }
 }
 
-/// C++ FFI entry point for [`timer_set_ticks_to_time_ratio`].
-///
-/// # Safety
-///
-/// Must be called at most once, on the boot CPU with interrupts disabled,
-/// before secondary CPUs are started. No other CPU or interrupt handler may
-/// access the ticks-to-time ratio or `ticks_per_second` concurrently with this
-/// call.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_set_ticks_to_time_ratio(ticks_to_time: &Ratio) {
-    // SAFETY: Caller upholds the `timer_set_ticks_to_time_ratio` safety contract.
-    unsafe { timer_set_ticks_to_time_ratio(*ticks_to_time) }
-}
-
 /// C++ FFI entry point for [`timer_get_ticks_to_time_ratio`].
 // SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
 // `zircon/kernel/include/platform/timer.h`.
@@ -651,14 +635,6 @@ pub extern "C" fn rust_current_mono_time() -> InstantMono {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_current_boot_time() -> InstantBoot {
     current_boot_time()
-}
-
-/// C++ FFI entry point for [`current_mono_and_boot_time`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_current_mono_and_boot_time() -> InstantMonoAndBootTime {
-    current_mono_and_boot_time()
 }
 
 // TODO(https://fxbug.dev/540178114): Switch `kernel/scheduler.rs` to call
@@ -781,8 +757,8 @@ mod tests {
     use super::{
         DurationMono, InstantBoot, InstantMono, Round, TICKS_TO_TIME, current_boot_ticks,
         current_boot_time, current_mono_and_boot_time, current_mono_ticks, current_mono_time,
-        current_mono_time_and_boot_ticks, rust_current_boot_time, rust_current_mono_and_boot_time,
-        rust_current_mono_time, rust_current_mono_time_and_boot_ticks, rust_ticks_per_second,
+        current_mono_time_and_boot_ticks, rust_current_boot_time, rust_current_mono_time,
+        rust_current_mono_time_and_boot_ticks, rust_ticks_per_second,
         rust_timer_get_ticks_to_time_ratio, ticks_per_second, timer_current_mono_and_boot_ticks,
         timer_get_ticks_to_time_ratio, zx_sec,
     };
@@ -981,7 +957,6 @@ mod tests {
         let boot_time_1 = current_boot_time();
         let ffi_boot_time = rust_current_boot_time();
         let both_time = current_mono_and_boot_time();
-        let ffi_both_time = rust_current_mono_and_boot_time();
         let mixed = current_mono_time_and_boot_ticks();
         let ffi_mixed = rust_current_mono_time_and_boot_ticks();
         let obs_end = timer_current_mono_and_boot_ticks();
@@ -999,16 +974,14 @@ mod tests {
         assert_ge!(mono_time_1.0, expected_start_mono.0);
         assert_le!(mono_time_1.0, ffi_mono_time.0);
         assert_le!(ffi_mono_time.0, both_time.mono_time.0);
-        assert_le!(both_time.mono_time.0, ffi_both_time.mono_time.0);
-        assert_le!(ffi_both_time.mono_time.0, mixed.mono_time.0);
+        assert_le!(both_time.mono_time.0, mixed.mono_time.0);
         assert_le!(mixed.mono_time.0, ffi_mixed.mono_time.0);
         assert_le!(ffi_mixed.mono_time.0, expected_end_mono.0);
 
         assert_ge!(boot_time_1.0, expected_start_boot.0);
         assert_le!(boot_time_1.0, ffi_boot_time.0);
         assert_le!(ffi_boot_time.0, both_time.boot_time.0);
-        assert_le!(both_time.boot_time.0, ffi_both_time.boot_time.0);
-        assert_le!(ffi_both_time.boot_time.0, ratio.scale::<{ Round::DOWN }>(mixed.boot_ticks.0));
+        assert_le!(both_time.boot_time.0, ratio.scale::<{ Round::DOWN }>(mixed.boot_ticks.0));
         assert_le!(mixed.boot_ticks.0, ffi_mixed.boot_ticks.0);
         assert_le!(ffi_mixed.boot_ticks.0, obs_end.boot_now);
         assert_le!(ratio.scale::<{ Round::DOWN }>(ffi_mixed.boot_ticks.0), expected_end_boot.0);

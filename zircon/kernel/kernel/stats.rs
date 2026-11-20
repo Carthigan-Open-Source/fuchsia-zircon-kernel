@@ -408,12 +408,6 @@ pub fn inc_timers() {
     cpu_stats_inc!(timers);
 }
 
-/// Increment the performance monitor interrupt counter for the current CPU.
-#[inline(always)]
-pub fn inc_perf_ints() {
-    cpu_stats_inc!(perf_ints);
-}
-
 /// Increment the syscall counter for the current CPU.
 #[inline(always)]
 pub fn inc_syscalls() {

@@ -712,14 +712,11 @@ pub unsafe extern "C" fn rust_event_wait_worker(
     event: *const Event,
     deadline: &Deadline,
     interruptible: Interruptible,
-    signal_mask: u32,
 ) -> zx_status_t {
     // SAFETY: The caller guarantees `event` points to a valid `Event`, `deadline` is on the
     // monotonic timeline (if finite), and we are in blockable thread context with no active
     // `ChainLockTransaction`.
-    Status::result_into_raw(unsafe {
-        Event::wait_worker(event, deadline, interruptible, signal_mask)
-    })
+    Status::result_into_raw(unsafe { Event::wait_worker(event, deadline, interruptible, 0) })
 }
 
 /// FFI entry point for `Event::Signal`.

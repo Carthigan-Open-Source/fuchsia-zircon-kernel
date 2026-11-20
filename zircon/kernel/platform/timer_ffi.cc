@@ -11,9 +11,6 @@
 #include <platform/timer.h>
 
 static_assert(sizeof(affine::Ratio) == 8 && alignof(affine::Ratio) == 4);
-static_assert(sizeof(InstantMonoAndBootTime) == 16 && alignof(InstantMonoAndBootTime) == 8);
-static_assert(offsetof(InstantMonoAndBootTime, mono_time) == 0);
-static_assert(offsetof(InstantMonoAndBootTime, boot_time) == 8);
 static_assert(sizeof(InstantMonoTimeAndBootTicks) == 16 &&
               alignof(InstantMonoTimeAndBootTicks) == 8);
 static_assert(offsetof(InstantMonoTimeAndBootTicks, mono_time) == 0);

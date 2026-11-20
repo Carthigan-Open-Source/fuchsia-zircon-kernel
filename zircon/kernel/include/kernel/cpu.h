@@ -31,8 +31,6 @@ constexpr cpu_mask_t cpu_num_to_mask(cpu_num_t num) {
   return (static_cast<cpu_mask_t>(1u) << num);
 }
 
-constexpr cpu_mask_t mask_all_but_one(cpu_num_t num) { return CPU_MASK_ALL ^ cpu_num_to_mask(num); }
-
 // Removes one CPU from the mask and returns its ID.
 //
 // Returns INVALID_CPU if the mask is empty.

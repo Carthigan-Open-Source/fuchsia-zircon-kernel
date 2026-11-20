@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_PORT_DISPATCHER_H_
 
 #include <lib/object-constants.h>
+#include <lib/zx/result.h>
 #include <stddef.h>
 #include <zircon/rights.h>
 #include <zircon/syscalls/port.h>

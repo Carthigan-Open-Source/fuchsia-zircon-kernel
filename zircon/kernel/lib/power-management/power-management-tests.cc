@@ -30,6 +30,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/spinlock.h>
 #include <kernel/thread.h>
+#include <kernel/timer.h>
 #include <ktl/limits.h>
 #include <ktl/optional.h>
 

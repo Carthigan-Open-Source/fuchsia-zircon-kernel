@@ -15,7 +15,6 @@
 #include <zircon/types.h>
 
 #include <arch/mp.h>
-#include <arch/mp_unplug_event.h>
 #include <arch/ops.h>
 #include <arch/riscv64.h>
 #include <arch/riscv64/mmu.h>

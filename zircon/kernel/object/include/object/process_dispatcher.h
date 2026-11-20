@@ -138,7 +138,6 @@ class ProcessDispatcher final : public Dispatcher {
     rust_process_dispatcher_get_task_runtime_stats(this, &stats);
     return stats.Get();
   }
-  zx_info_task_runtime_t GetRuntimeStats() const { return GetTaskRuntimeStats(); }
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 

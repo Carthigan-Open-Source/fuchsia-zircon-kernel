@@ -7,16 +7,9 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_LK_MAIN_H_
 #define ZIRCON_KERNEL_INCLUDE_LK_MAIN_H_
 
-#include <sys/types.h>
 #include <zircon/compiler.h>
 
 __BEGIN_CDECLS
-
-// Forward declaration; defined in <phys/handoff/handoff.h>.
-struct PhysHandoff;
-
-// main entry point from boot assembly
-void lk_main(PhysHandoff* handoff) __NO_RETURN __EXTERNALLY_VISIBLE;
 
 void lk_secondary_cpu_entry(void);
 

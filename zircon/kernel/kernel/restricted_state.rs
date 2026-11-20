@@ -225,28 +225,13 @@ pub unsafe extern "C" fn rust_restricted_state_destroy(ptr: *mut RestrictedState
     }
 }
 
-/// Return whether the restricted state indicates that the thread is in restricted mode.
-///
-/// # Safety
-///
-/// `state` must point to a valid, live [`RestrictedState`] whose `in_restricted` field is not
-/// concurrently mutated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_restricted_state_in_restricted(
-    state: *const RestrictedState,
-) -> bool {
-    // SAFETY: Caller guarantees `state` points to a valid `RestrictedState` with no concurrent
-    // mutation of `in_restricted`.
-    unsafe { RestrictedState::in_restricted_ptr(state) }
-}
-
 /// Restricted state kernel unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "restricted_state_tests")]
 mod tests {
     use super::{
-        NonNull, RestrictedState, rust_restricted_state_destroy,
-        rust_restricted_state_in_restricted, zx_exception_report_t, zx_restricted_state_t,
+        NonNull, RestrictedState, rust_restricted_state_destroy, zx_exception_report_t,
+        zx_restricted_state_t,
     };
 
     /// Verifies creation of RestrictedState and basic field accessors and mutators.
@@ -294,7 +279,7 @@ mod tests {
 
         // SAFETY: raw_ptr points to a valid, initialized RestrictedState returned by create.
         unsafe {
-            unittest::expect_false!(rust_restricted_state_in_restricted(raw_ptr));
+            unittest::expect_false!(RestrictedState::in_restricted_ptr(raw_ptr));
         }
 
         // SAFETY: raw_ptr was returned by rust_restricted_state_create and has not been destroyed.

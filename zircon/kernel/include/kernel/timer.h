@@ -95,14 +95,6 @@ class Timer {
   //
   bool Cancel() { return rust_timer_cancel(this); }
 
-  // Equivalent to Set with no slack
-  // The deadline parameter should be interpreted differently depending on the clock_id_ field.
-  // If clock_id_ is set to ZX_CLOCK_MONOTONIC, deadline is a zx_instant_mono_t.
-  // If clock_id_ is set to ZX_CLOCK_BOOT, deadline is a zx_instant_boot_t.
-  void SetOneshot(zx_time_t deadline, Callback callback, void* arg) {
-    Set(Deadline::no_slack(deadline), callback, arg);
-  }
-
  private:
   // The Rust Timer (kernel/timer.rs) lives in this storage; only Rust interprets it.
   static constexpr size_t kStorageSize = 72;

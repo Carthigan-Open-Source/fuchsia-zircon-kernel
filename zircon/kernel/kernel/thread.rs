@@ -9964,64 +9964,6 @@ pub unsafe fn current_get_backtrace_with_fp(fp: usize, out_bt: &mut Backtrace) {
     unsafe { get_backtrace_common(current_get(), fp, out_bt) };
 }
 
-/// Forwards C++ `Thread::set_signals`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_set_signals(thread: &Thread, bits: u32) {
-    thread.set_signals(bits);
-}
-
-/// Forwards C++ `Thread::clear_signals`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_clear_signals(thread: &Thread, bits: u32) {
-    thread.clear_signals(bits);
-}
-
-/// Forwards C++ `Thread::flags`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_flags(thread: &Thread) -> u32 {
-    thread.flags()
-}
-
-/// Forwards C++ `Thread::detached`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_detached(thread: &Thread) -> bool {
-    thread.detached()
-}
-
-/// Forwards C++ `Thread::free_struct`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_free_struct(thread: &Thread) -> bool {
-    thread.free_struct()
-}
-
-/// Forwards C++ `Thread::set_free_struct`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`Thread::set_free_struct`] storage-ownership invariants.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_free_struct(thread: &Thread, value: bool) {
-    // SAFETY: Forwarded from C++ `Thread::set_free_struct` caller.
-    unsafe { thread.set_free_struct(value) };
-}
-
-/// Forwards C++ `Thread::idle`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_idle(thread: &Thread) -> bool {
-    thread.is_idle()
-}
-
-/// Forwards C++ `Thread::set_idle`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`Thread::set_idle`] idle-thread invariants.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_idle(thread: &Thread, value: bool) {
-    // SAFETY: Forwarded from C++ `Thread::set_idle` caller.
-    unsafe { thread.set_idle(value) };
-}
-
 /// Forwards C++ `Thread::vcpu`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_vcpu(thread: &Thread) -> bool {
@@ -10038,22 +9980,6 @@ pub extern "C" fn rust_thread_set_vcpu(thread: &Thread, value: bool) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_name(thread: &Thread) -> *const c_char {
     thread.name.as_ptr().cast::<c_char>()
-}
-
-/// Forwards C++ `Thread::set_name`.
-///
-/// # Safety
-///
-/// - When `len > 0`, `name` must be valid for reads of `len` initialized bytes (the
-///   [`zr::slice_from_raw_parts`] preconditions), and `[name, name + len)` must not overlap
-///   `thread`'s `name` buffer or be concurrently mutated for the duration of this call. When
-///   `len == 0`, `name` is not dereferenced and may be null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_name(thread: &Thread, name: *const c_char, len: usize) {
-    // SAFETY: Caller guarantees `name` is valid for `len` non-overlapping, unmutated bytes when
-    // `len > 0`, and `zr::slice_from_raw_parts` handles `len == 0` without dereferencing `name`.
-    let bytes = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), len) };
-    thread.set_name(bytes);
 }
 
 /// Forwards C++ `Thread::CheckKillOrSuspendSignal`.
@@ -10094,7 +10020,7 @@ pub unsafe extern "C" fn rust_thread_create_etc(
 /// Wraps the `this` pointer that a C++ `Thread` method passes to its `rust_thread_*` forwarder.
 ///
 /// The forwarders take a raw pointer rather than `&Thread` because the callee may free the
-/// `Thread` before returning (e.g. `join`, `forget`, or `detach` of an exited thread, or a
+/// `Thread` before returning (e.g. `join` or `forget` of an exited thread, or a
 /// detached thread exiting once resumed), so no reference to it may be live across the call. The
 /// pointer is not dereferenced here; the forwarder's own safety contract covers its use.
 ///
@@ -10119,19 +10045,6 @@ pub unsafe extern "C" fn rust_thread_resume(thread: *mut Thread) {
     let thread = unsafe { thread_ptr_from_ffi(thread) };
     // SAFETY: Forwarded from the C++ caller.
     unsafe { thread.resume() };
-}
-
-/// Forwards C++ `Thread::Detach`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::detach`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_detach(thread: *mut Thread) -> zx_status_t {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    Status::result_into_raw(unsafe { thread.detach() })
 }
 
 /// Forwards C++ `Thread::DetachAndResume`.
@@ -10198,12 +10111,6 @@ pub unsafe extern "C" fn rust_thread_secondary_cpu_init_early(thread: *mut Threa
     unsafe { secondary_cpu_init_early(thread) };
 }
 
-/// Forwards C++ `Thread::user_thread`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_user_thread(thread: &Thread) -> *mut crate::object::ThreadDispatcher {
-    thread.user_thread()
-}
-
 /// Forwards C++ `ThreadDispatcher::GetCurrent`.
 ///
 /// # Safety
@@ -10213,15 +10120,6 @@ pub extern "C" fn rust_thread_user_thread(thread: &Thread) -> *mut crate::object
 pub unsafe extern "C" fn rust_thread_current_user_thread() -> *mut crate::object::ThreadDispatcher {
     // SAFETY: Forwarded from C++ caller in thread context.
     unsafe { current_user_thread() }
-}
-
-/// Forwards C++ `Thread::SetBaseProfile`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_set_base_profile(
-    thread: &Thread,
-    profile: &SchedulerStateBaseProfile,
-) {
-    thread.set_base_profile(profile);
 }
 
 /// Forwards C++ `Thread::SetCpuAffinity`.
@@ -10267,23 +10165,6 @@ pub unsafe extern "C" fn rust_thread_last_cpu_locked(thread: &Thread) -> cpu_num
     unsafe { ChainLockProof::assume_synchronized_read_only(thread) }.last_cpu()
 }
 
-/// Forwards C++ `Thread::GetAspaceRefLocked`.
-///
-/// # Safety
-///
-/// The caller must hold shared or exclusive synchronization satisfying
-/// `TA_REQ_SHARED(get_lock())` for the duration of the call, such that no concurrent writes or
-/// live mutable references to `thread`'s `aspace` field exist.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_get_aspace_ref_locked(thread: &Thread) -> *mut VmAspace {
-    // SAFETY: The caller guarantees read-only synchronization with no concurrent writes or live
-    // mutable references to `thread`'s `aspace`, and the temporary proof does not escape this
-    // call.
-    unsafe { ChainLockProof::assume_synchronized_read_only(thread) }
-        .get_aspace_ref_locked()
-        .map_or(core::ptr::null_mut(), |aspace| RefPtr::into_raw(aspace).cast_mut())
-}
-
 /// Forwards C++ `Thread::Current::SoftFaultInRange`.
 ///
 /// # Safety
@@ -10305,12 +10186,6 @@ pub extern "C" fn rust_thread_current_yield() {
     r#yield();
 }
 
-/// Forwards C++ `Thread::Current::Preempt`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_current_preempt() {
-    preempt();
-}
-
 /// Forwards C++ `Thread::Current::Sleep`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_current_sleep(deadline: InstantMono) -> zx_status_t {
@@ -10321,43 +10196,6 @@ pub extern "C" fn rust_thread_current_sleep(deadline: InstantMono) -> zx_status_
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_current_sleep_relative(delay: DurationMono) -> zx_status_t {
     Status::result_into_raw(sleep_relative(delay))
-}
-
-/// Forwards C++ `Thread::OwnerName`.
-///
-/// # Safety
-///
-/// `out_name` must point to writable, non-null storage of `ZX_MAX_NAME_LEN` bytes (which may be
-/// uninitialized).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_owner_name(
-    thread: &Thread,
-    out_name: *mut [core::mem::MaybeUninit<u8>; ZX_MAX_NAME_LEN],
-) {
-    let mut buf = [0u8; ZX_MAX_NAME_LEN];
-    thread.owner_name(&mut buf);
-    // SAFETY: Caller guarantees `out_name` points to `ZX_MAX_NAME_LEN` writable bytes that do not
-    // alias local stack buffer `buf`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), out_name.cast::<u8>(), ZX_MAX_NAME_LEN);
-    }
-}
-
-/// Forwards C++ `Thread::Dump`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dump(thread: &Thread, full: bool) {
-    thread.dump(full);
-}
-
-/// Forwards C++ `Thread::DumpDuringPanic`.
-///
-/// # Safety
-///
-/// Same requirements as [`Thread::dump_during_panic`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dump_during_panic(thread: *const Thread, full: bool) {
-    // SAFETY: Forwarded from C++ caller in panic context.
-    unsafe { Thread::dump_during_panic(thread, full) };
 }
 
 /// Forwards C++ `Thread::Current::GetBacktrace(vaddr_t, Backtrace&)`.
@@ -10486,37 +10324,6 @@ pub unsafe extern "C" fn rust_thread_set_migrate_fn_locked(
     }
 }
 
-/// Forwards C++ `Thread::CallMigrateFnForCpu`.
-///
-/// # Safety
-///
-/// Same requirements as [`Thread::call_migrate_fn_for_cpu`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_call_migrate_fn_for_cpu(cpu: cpu_num_t) {
-    // SAFETY: Forwarded from C++ `Thread::CallMigrateFnForCpu` caller.
-    unsafe { Thread::call_migrate_fn_for_cpu(cpu) };
-}
-
-/// Forwards C++ `Thread::SetContextSwitchFn`.
-///
-/// # Safety
-///
-/// - The caller must not hold `thread`'s lock or have an active `ChainLockTransaction` on the
-///   current CPU (`TA_EXCL(get_lock())`).
-/// - If `func` is `Some(f)`, `f(ctx)` must be sound to invoke whenever the scheduler calls the
-///   context-switch callback with `thread`'s lock held and interrupts disabled, and `ctx` must
-///   remain valid until the callback is cleared or the thread is joined/destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_context_switch_fn(
-    thread: &Thread,
-    func: Option<RawContextSwitchFn>,
-    ctx: *mut c_void,
-) {
-    // SAFETY: Forwarded from C++ `Thread::SetContextSwitchFn` caller.
-    let cb = unsafe { wrap_cpp_context_switch_fn(func, ctx) };
-    thread.set_context_switch_fn(cb);
-}
-
 /// Forwards C++ `Thread::SetContextSwitchFnLocked`.
 ///
 /// # Safety
@@ -10557,67 +10364,6 @@ pub unsafe extern "C" fn rust_thread_set_context_switch_fn_locked(
 pub unsafe extern "C" fn rust_ktrace_report_live_threads() {
     // SAFETY: Forwarded from C++ `ktrace_report_live_threads` caller.
     unsafe { ktrace_report_live_threads() };
-}
-
-/// Forwards C++ `TaskState::Init`.
-///
-/// # Safety
-///
-/// `task_state` is a valid `TaskState` not yet visible to any other thread, with no live Rust
-/// reference to it (see [`TaskState::init`]).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_task_state_init(
-    task_state: *mut TaskState,
-    entry: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
-    arg: *mut c_void,
-) {
-    // SAFETY: Forwarded from the C++ `TaskState::Init` caller, which upholds `init`'s contract.
-    unsafe { TaskState::init(task_state, entry, arg) };
-}
-
-/// Forwards C++ `TaskState::Join`.
-///
-/// # Safety
-///
-/// - A `ChainLockTransaction` must be active and finalized on this CPU (`assert_active` is
-///   debug-only; calling with no active transaction is UB in release).
-/// - `current_thread` must be the valid, currently executing `Thread` in `THREAD_RUNNING`, not
-///   queued in any wait queue, in a context where blocking is permitted (no spinlocks held,
-///   blocking not disallowed), with no Rust guard or proof for it live.
-/// - `*task_state` must be valid at the time of the call with no Rust guard or proof for its
-///   `retcode_wait_queue` live, and the queue must remain valid while `current_thread` remains
-///   blocked in it (and at least until both the queue lock and `current_thread`'s lock are
-///   released during the block operation); see [`TaskState::join`].
-/// - `task_state`'s queue lock and `current_thread`'s lock must be held by the active
-///   transaction's *current* token as the only held chain locks (both are debug-asserted).
-/// - The queue lock is released by this call (`TA_REL(get_lock())`) and must not be released
-///   again by the caller; `current_thread`'s lock is still held on return (`TA_REQ`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_task_state_join(
-    task_state: *mut TaskState,
-    current_thread: *mut Thread,
-    deadline: zx_instant_mono_t,
-) -> zx_status_t {
-    debug_assert!(!task_state.is_null());
-    debug_assert!(!current_thread.is_null());
-    // SAFETY: A transaction is active and finalized by precondition.
-    let token = unsafe { ChainLockTransaction::assert_active() };
-    // SAFETY:
-    // - `current_thread` is the valid current thread per caller contract, and it outlives the
-    //   call, so a `&Thread` may live across the block. Its lock is held by the active transaction
-    //   (`assert_held`, debug-only) with no other proof live, and a proof never releases the lock,
-    //   so the caller keeps that responsibility.
-    // - `task_state` is passed as a raw pointer: `TaskState::join` scopes the `&WaitQueue` and its
-    //   adopted guard to the preamble so that nothing into the (possibly freed) target is live
-    //   across `WaitQueueBase::block_etc_postamble`. All other blocking preconditions of
-    //   `TaskState::join` are upheld by the caller.
-    let res = unsafe {
-        let thread: &Thread = &*current_thread;
-        thread.lock().assert_held(&token);
-        let mut thread_proof = ChainLockProof::assume_held_unchecked(thread);
-        TaskState::join(task_state, &mut thread_proof, InstantMono(deadline), &token)
-    };
-    Status::result_into_raw(res)
 }
 
 /// The default trampoline used when running the Thread. This can be
@@ -10774,14 +10520,6 @@ pub extern "C" fn rust_preemption_state_preempt_set_pending(
     reschedule_mask: crate::kernel::types::cpu_mask_t,
 ) {
     preemption_state.preempt_set_pending(reschedule_mask);
-}
-
-/// Forwards C++ `PreemptionState::EvaluateTimesliceExtension`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_preemption_state_evaluate_timeslice_extension(
-    preemption_state: &PreemptionState,
-) -> bool {
-    preemption_state.evaluate_timeslice_extension()
 }
 
 /// Unit tests for Thread.
@@ -11389,13 +11127,6 @@ mod tests {
         // SAFETY: As above.
         let cstr = unsafe { CStr::from_ptr(super::rust_thread_name(current).cast()) };
         expect_true!(cstr.to_bytes().is_empty());
-
-        // `rust_thread_set_name` accepts a null pointer when `len == 0`.
-        current.set_name(b"nonempty");
-        // SAFETY: `len == 0` does not dereference the name pointer.
-        unsafe { super::rust_thread_set_name(current, core::ptr::null(), 0) };
-        current.name_bytes(&mut buf);
-        expect_true!(buf == [0u8; ZX_MAX_NAME_LEN]);
 
         // `ThreadPtr::{set_name, name}` delegates to the underlying `Thread` buffer.
         // SAFETY: Threading is initialized during ktests and `thread_ptr` is the live current

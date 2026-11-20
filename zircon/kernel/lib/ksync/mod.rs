@@ -56,8 +56,8 @@ pub(crate) use declare_singleton_spinlock;
 /// Declares a singleton monitored spinlock (integrated with the kernel lockup detector).
 ///
 /// The optional trailing `cpu_align` or `cpu_align_exclusive` argument controls the placement of
-/// the singleton's static storage, like the C++ `__CPU_ALIGN` and `__CPU_ALIGN_EXCLUSIVE`
-/// attributes. For example:
+/// the singleton's static storage, aligning it to a cache line (like C++ `__CPU_ALIGN`) and, for
+/// `cpu_align_exclusive`, placing it in the `.data.cpu_align_exclusive` section. For example:
 ///
 /// ```ignore
 /// crate::ksync_kernel::declare_singleton_monitored_spinlock!(MyGlobalLock, cpu_align_exclusive);

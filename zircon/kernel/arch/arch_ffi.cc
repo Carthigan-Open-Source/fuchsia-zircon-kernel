@@ -10,7 +10,6 @@
 #include <zircon/types.h>
 
 #include <arch/arch_ops.h>
-#include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <kernel/ffi.h>
 #include <kernel/percpu.h>

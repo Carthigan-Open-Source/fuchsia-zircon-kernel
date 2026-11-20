@@ -9,7 +9,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_
 
-#include <lib/fxt/interned_string.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stddef.h>
@@ -23,7 +22,6 @@
 #include <kernel/lock_validation_guard.h>
 #include <kernel/lockdep.h>
 #include <kernel/spin_tracing_config.h>
-#include <kernel/thread.h>
 
 class CriticalMutex;
 class Mutex;
@@ -33,7 +31,6 @@ class Mutex;
 // `# Safety` sections in mutex.rs for their preconditions.
 extern "C" {
 void rust_mutex_init(Mutex* mutex);
-void rust_mutex_init_with_name(Mutex* mutex, const fxt::InternedString* name);
 void rust_mutex_set_lock_class_id(Mutex* mutex, lockdep::LockClassId lcid);
 void rust_mutex_destroy(Mutex* mutex);
 void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration)
@@ -41,10 +38,8 @@ void rust_mutex_acquire(Mutex* mutex, zx_duration_t spin_max_duration)
 void rust_mutex_release(Mutex* mutex) TA_EXCL(chainlock_transaction_token);
 bool rust_mutex_is_held(const Mutex* mutex);
 void rust_mutex_assert_held(const Mutex* mutex);
-bool rust_mutex_is_contested(const Mutex* mutex);
 
 void rust_critical_mutex_init(CriticalMutex* mutex);
-void rust_critical_mutex_init_with_name(CriticalMutex* mutex, const fxt::InternedString* name);
 void rust_critical_mutex_set_lock_class_id(CriticalMutex* mutex, lockdep::LockClassId lcid);
 void rust_critical_mutex_destroy(CriticalMutex* mutex);
 [[nodiscard]] bool rust_critical_mutex_acquire(CriticalMutex* mutex,
@@ -64,10 +59,6 @@ bool rust_critical_mutex_is_contested(const CriticalMutex* mutex);
 class TA_CAP("mutex") Mutex {
  public:
   Mutex() { rust_mutex_init(this); }
-  // |name_stringref| must be a static "..."_intern instance in __fxt_interned_string_table.
-  explicit Mutex(const fxt::InternedString& name_stringref) {
-    rust_mutex_init_with_name(this, &name_stringref);
-  }
 
   ~Mutex() { rust_mutex_destroy(this); }
 
@@ -101,12 +92,6 @@ class TA_CAP("mutex") Mutex {
   // Can be used when thread safety analysis can't prove you are holding
   // a lock. The asserts may be optimized away in release builds.
   void AssertHeld() const TA_ASSERT() { rust_mutex_assert_held(this); }
-
-  // Is the mutex contested i.e. is at least one thread blocked waiting on it?
-  //
-  // The contested flag does not track threads which are spin-waiting on the
-  // Mutex and have yet to enter a blocking phase.
-  bool IsContested() const { return rust_mutex_is_contested(this); }
 
   // Records the lock class name of |lcid| for mutex name tracing. Called by lockdep::Lock<Mutex>
   // when it is constructed, before the mutex is shared.
@@ -161,10 +146,6 @@ class TA_CAP("mutex") Mutex {
 class TA_CAP("mutex") CriticalMutex {
  public:
   CriticalMutex() { rust_critical_mutex_init(this); }
-  // See |Mutex::Mutex(const fxt::InternedString&)|.
-  explicit CriticalMutex(const fxt::InternedString& name_stringref) {
-    rust_critical_mutex_init_with_name(this, &name_stringref);
-  }
   ~CriticalMutex() { rust_critical_mutex_destroy(this); }
 
   // No moving or copying allowed.
@@ -291,17 +272,6 @@ LOCK_DEP_POLICY(CriticalMutex, CriticalMutexPolicy);
 #define DECLARE_CRITICAL_MUTEX(containing_type, ...) \
   LOCK_DEP_INSTRUMENT(containing_type, ::CriticalMutex, ##__VA_ARGS__)
 
-// Declares a |lock_type| member of the struct or class |containing_type|.
-//
-// Example usage:
-//
-// struct MyType {
-//     DECLARE_LOCK(MyType, LockType [, LockFlags]) lock;
-// };
-//
-#define DECLARE_LOCK(containing_type, lock_type, ...) \
-  LOCK_DEP_INSTRUMENT(containing_type, lock_type, ##__VA_ARGS__)
-
 // By default, singleton mutexes in the kernel use Mutex in order to avoid
 // a useless global dtor
 //
@@ -313,14 +283,5 @@ LOCK_DEP_POLICY(CriticalMutex, CriticalMutexPolicy);
 
 #define DECLARE_SINGLETON_CRITICAL_MUTEX(name, ...) \
   LOCK_DEP_SINGLETON_LOCK(name, ::CriticalMutex, ##__VA_ARGS__)
-
-// Declares a singleton |lock_type| with the name |name|.
-//
-// Example usage:
-//
-//  DECLARE_SINGLETON_LOCK(MyGlobalLock, LockType, [, LockFlags]);
-//
-#define DECLARE_SINGLETON_LOCK(name, lock_type, ...) \
-  LOCK_DEP_SINGLETON_LOCK(name, lock_type, ##__VA_ARGS__)
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_MUTEX_H_

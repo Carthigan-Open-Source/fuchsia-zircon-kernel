@@ -12,19 +12,14 @@
 #include <debug.h>
 #include <lib/backtrace.h>
 #include <lib/concurrent/capability_token.h>
-#include <lib/fit/function.h>
 #include <lib/fxt/thread_ref.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/page-map/accessor.h>
 #include <lib/relaxed_atomic.h>
 #include <lib/zircon-internal/thread_annotations.h>
-#include <lib/zx/result.h>
-#include <platform.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
-#include <zircon/syscalls/object.h>
 #include <zircon/syscalls/rseq.h>
-#include <zircon/syscalls/scheduler.h>
 #include <zircon/types.h>
 
 #include <arch/arch_thread.h>
@@ -36,20 +31,16 @@
 #include <fbl/null_lock.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
-#include <kernel/deadline.h>
 #include <kernel/ffi.h>
 #include <kernel/koid.h>
 #include <kernel/preempt_disabled_token.h>
 #include <kernel/restricted_state.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
-#include <kernel/timer.h>
 #include <kernel/wait.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
-#include <ktl/optional.h>
 #include <ktl/string_view.h>
-#include <ktl/unique_ptr.h>
 #include <lockdep/thread_lock_state.h>
 #include <vm/kstack.h>
 
@@ -103,11 +94,8 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 #define NUM_PRIORITIES (32)
 #define LOWEST_PRIORITY (0)
 #define HIGHEST_PRIORITY (NUM_PRIORITIES - 1)
-#define DPC_PRIORITY (NUM_PRIORITIES - 2)
-#define IDLE_PRIORITY LOWEST_PRIORITY
 #define LOW_PRIORITY (NUM_PRIORITIES / 4)
 #define DEFAULT_PRIORITY (NUM_PRIORITIES / 2)
-#define HIGH_PRIORITY ((NUM_PRIORITIES / 4) * 3)
 
 class PreemptionState;
 
@@ -125,7 +113,6 @@ bool rust_preemption_state_set_timeslice_extension(const PreemptionState& preemp
 void rust_preemption_state_clear_timeslice_extension(const PreemptionState& preemption_state);
 void rust_preemption_state_preempt_set_pending(const PreemptionState& preemption_state,
                                                cpu_mask_t reschedule_mask);
-bool rust_preemption_state_evaluate_timeslice_extension(const PreemptionState& preemption_state);
 }  // extern "C"
 
 class PreemptionState {
@@ -148,18 +135,11 @@ class PreemptionState {
     Active = 0b10u << kTimesliceExtensionFlagsShift,
   };
 
-  cpu_mask_t preempts_pending() const { return preempts_pending_.load(); }
-  void preempts_pending_clear() { preempts_pending_.store(0); }
-  void preempts_pending_add(cpu_mask_t mask) { preempts_pending_.fetch_or(mask); }
-
   bool PreemptIsEnabled() const {
     // Preemption is enabled iff both counts are zero and there's no runtime
     // extension.
     return state_.load() == 0;
   }
-
-  uint32_t PreemptDisableCount() const { return PreemptDisableCount(state_.load()); }
-  uint32_t EagerReschedDisableCount() const { return EagerReschedDisableCount(state_.load()); }
 
   // TODO(https://fxbug.dev/537458631): PreemptDisable, PreemptReenable,
   // PreemptReenableDelayFlush, EagerReschedDisable, and EagerReschedReenable
@@ -219,10 +199,6 @@ class PreemptionState {
   void PreemptReenableAnnotated() TA_REL(preempt_disabled_token) {
     preempt_disabled_token.Release();
     PreemptReenable();
-  }
-
-  static void AssertPreemptionDisabled() TA_ASSERT(preempt_disabled_token) {
-    preempt_disabled_token.AssertHeld();
   }
 
   // PreemptReenableDelayFlush() decrements the preempt disable counter, but
@@ -350,16 +326,7 @@ class PreemptionState {
     rust_preemption_state_preempt_set_pending(*this, reschedule_mask);
   }
 
-  // Evaluate the thread's timeslice extension (if present), activating or
-  // expiring it as necessary.
-  //
-  // Returns whether preemption is enabled.
-  bool EvaluateTimesliceExtension() {
-    return rust_preemption_state_evaluate_timeslice_extension(*this);
-  }
-
  private:
-  friend class PreemptDisableTestAccess;
   friend concurrent::CapabilityToken<PreemptionState>;
 
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
@@ -428,20 +395,6 @@ class PreemptionState {
   RelaxedAtomic<zx_instant_mono_t> timeslice_extension_deadline_{};
 };
 
-class TaskState;
-
-extern "C" {
-
-// Rust implementations of TaskState::Init and Join; the C++ methods of the same name in TaskState
-// are thin forwarders to these. Unlike the rust_thread_* accessor entries, Join deals with chain
-// locks: it is entered with the queue's lock and the current thread's lock held and releases the
-// queue's lock.
-void rust_task_state_init(TaskState* task_state, thread_start_routine entry, void* arg);
-zx_status_t rust_task_state_join(TaskState* task_state, Thread* current_thread,
-                                 zx_instant_mono_t deadline);
-
-}  // extern "C"
-
 // TaskState is responsible for running the task defined by
 // |entry(arg)|, and reporting its value to any joining threads.
 //
@@ -450,37 +403,19 @@ class TaskState {
  public:
   TaskState() = default;
 
-  void Init(thread_start_routine entry, void* arg) { rust_task_state_init(this, entry, arg); }
-
-  zx_status_t Join(Thread* current_thread, zx_instant_mono_t deadline) TA_REL(get_lock())
-      TA_REQ(chainlock_transaction_token, ChainLockable::GetLock(*current_thread)) {
-    const zx_status_t status = rust_task_state_join(this, current_thread, deadline);
-    get_lock().MarkReleased();
-    return status;
-  }
-
-  thread_start_routine entry() const { return entry_; }
-  void* arg() const { return arg_; }
-
-  int retcode() const { return retcode_; }
-
-  ChainLock& get_lock() TA_RET_CAP(retcode_wait_queue_.get_lock()) {
-    return retcode_wait_queue_.get_lock();
-  }
-
  private:
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
   friend struct TaskStateLayout;
 
   // The Thread's entry point, and its argument.
-  thread_start_routine entry_ = nullptr;
-  void* arg_ = nullptr;
+  [[maybe_unused]] thread_start_routine entry_ = nullptr;
+  [[maybe_unused]] void* arg_ = nullptr;
 
   // Storage for the return code.
   //
   // TODO(johngro): This is logically protected by our thread's lock.  What is a
   // good way to represent this with a static annotation?
-  int retcode_ = 0;
+  [[maybe_unused]] int retcode_ = 0;
 
   // Other threads waiting to join this Thread.
   WaitQueue retcode_wait_queue_;
@@ -492,19 +427,6 @@ class TaskState {
 // handlers running in the thread's context.
 class MemoryAllocationState {
  public:
-  void Disable() {
-    ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-    disable_count_ = disable_count_ + 1;
-    ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-  }
-
-  void Enable() {
-    ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-    DEBUG_ASSERT(disable_count_ > 0);
-    disable_count_ = disable_count_ - 1;
-    ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
-  }
-
   // Returns true if memory allocation is allowed.
   bool IsEnabled() {
     ktl::atomic_signal_fence(ktl::memory_order_seq_cst);
@@ -564,21 +486,12 @@ enum class ThreadMigrateStage : uint8_t {
 
 extern "C" {
 
-// Rust implementations of the Thread flags, signals and name accessors and of
+// Rust implementations of the Thread flags and name accessors and of
 // CheckKillOrSuspendSignal. The C++ methods of the same name below are thin
 // forwarders to these; none of them takes a lock.
-void rust_thread_set_signals(const Thread* thread, uint32_t bits);
-void rust_thread_clear_signals(const Thread* thread, uint32_t bits);
-uint32_t rust_thread_flags(const Thread* thread);
-bool rust_thread_detached(const Thread* thread);
-bool rust_thread_free_struct(const Thread* thread);
-void rust_thread_set_free_struct(const Thread* thread, bool value);
-bool rust_thread_idle(const Thread* thread);
-void rust_thread_set_idle(const Thread* thread, bool value);
 bool rust_thread_vcpu(const Thread* thread);
 void rust_thread_set_vcpu(const Thread* thread, bool value);
 const char* rust_thread_name(const Thread* thread);
-void rust_thread_set_name(Thread* thread, const char* name, size_t len);
 zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
 
 // Rust implementations of Thread and Thread::Current methods. The C++ methods of the same name
@@ -589,27 +502,19 @@ Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
                                const SchedulerState::BaseProfile& profile,
                                thread_trampoline_routine alt_trampoline);
 void rust_thread_resume(Thread* thread);
-zx_status_t rust_thread_detach(Thread* thread);
 zx_status_t rust_thread_detach_and_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
 void rust_thread_secondary_cpu_init_early(Thread* thread);
-void rust_thread_set_base_profile(Thread* thread, const SchedulerState::BaseProfile& profile);
-ThreadDispatcher* rust_thread_user_thread(const Thread* thread);
 ThreadDispatcher* rust_thread_current_user_thread();
 cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
 cpu_num_t rust_thread_last_cpu(const Thread* thread);
 cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
-VmAspace* rust_thread_get_aspace_ref_locked(const Thread* thread);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
 void rust_thread_current_yield();
-void rust_thread_current_preempt();
 zx_status_t rust_thread_current_sleep(zx_instant_mono_t deadline);
 zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
-void rust_thread_owner_name(const Thread* thread, char (*out_name)[ZX_MAX_NAME_LEN]);
-void rust_thread_dump(const Thread* thread, bool full);
-void rust_thread_dump_during_panic(const Thread* thread, bool full);
 void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
 Thread* rust_thread_create_empty_named(const char* name, size_t name_len);
@@ -619,8 +524,6 @@ void rust_thread_set_migrate_fn(Thread* thread,
                                 void* ctx);
 void rust_thread_set_migrate_fn_locked(
     Thread* thread, void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage), void* ctx);
-void rust_thread_call_migrate_fn_for_cpu(cpu_num_t cpu);
-void rust_thread_set_context_switch_fn(Thread* thread, void (*func)(void* ctx), void* ctx);
 void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
 
 }  // extern "C"
@@ -641,11 +544,6 @@ struct Thread : public ChainLockable {
       TA_EXCL(chainlock_transaction_token) {
     return CreateEtc(nullptr, name, entry, arg, SchedulerState::BaseProfile{priority}, nullptr);
   }
-  static Thread* Create(ktl::string_view name, thread_start_routine entry, void* arg,
-                        const SchedulerState::BaseProfile& profile)
-      TA_EXCL(chainlock_transaction_token) {
-    return CreateEtc(nullptr, name, entry, arg, profile, nullptr);
-  }
   static Thread* CreateEtc(Thread* t, ktl::string_view name, thread_start_routine entry, void* arg,
                            const SchedulerState::BaseProfile& profile,
                            thread_trampoline_routine alt_trampoline)
@@ -653,24 +551,10 @@ struct Thread : public ChainLockable {
     return rust_thread_create_etc(t, name.data(), name.size(), entry, arg, profile, alt_trampoline);
   }
 
-  // Public routines used by debugging code to dump thread state.
-
-  // Dump the information of a single thread. If |full| is true then a multi-line verbose dump of
-  // much information is performed, otherwise a single short summary line is dumped.
-  void Dump(bool full) const TA_EXCL(get_lock()) { rust_thread_dump(this, full); }
-
-  // Same stuff, but skip the locks when we are panic'ing
-  void DumpDuringPanic(bool full) const TA_NO_THREAD_SAFETY_ANALYSIS {
-    rust_thread_dump_during_panic(this, full);
-  }
-
   // Internal initialization routines. Eventually, these should be private.
   void SecondaryCpuInitEarly() { rust_thread_secondary_cpu_init_early(this); }
 
   static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
-
-  // Get the associated ThreadDispatcher.
-  ThreadDispatcher* user_thread() const { return rust_thread_user_thread(this); }
 
   // Returns the koid of the associated ProcessDispatcher for user threads or
   // ZX_KOID_INVLID for kernel threads.
@@ -683,15 +567,9 @@ struct Thread : public ChainLockable {
   // Return the pid/tid of the thread as a tracing thread reference.
   fxt::ThreadRef<fxt::RefType::kInline> fxt_ref() const { return {pid(), tid()}; }
 
-  // Implicit conversion to a tracing thread reference.
-  operator fxt::ThreadRef<fxt::RefType::kInline>() const { return fxt_ref(); }
-
   // Called to mark a thread as schedulable.
   void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
   void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
-  // Marks a thread as detached, in this state its memory will be released once
-  // execution is done.
-  zx_status_t Detach() TA_EXCL(chainlock_transaction_token) { return rust_thread_detach(this); }
   zx_status_t DetachAndResume() TA_EXCL(chainlock_transaction_token) {
     return rust_thread_detach_and_resume(this);
   }
@@ -706,18 +584,6 @@ struct Thread : public ChainLockable {
   // `ZX_OK` will be returned.
   zx_status_t CheckKillOrSuspendSignal() const {
     return rust_thread_check_kill_or_suspend_signal(this);
-  }
-
-  /**
-   * @brief Set the base profile for this thread.
-   *
-   * The chosen scheduling discipline and its associate parameters are defined by the BaseProfile
-   * object.
-   *
-   * @param params The weight to apply to the thread.
-   */
-  void SetBaseProfile(const SchedulerState::BaseProfile& profile) TA_EXCL(get_lock()) {
-    rust_thread_set_base_profile(this, profile);
   }
 
   void* recursive_object_deletion_list() { return recursive_object_deletion_list_; }
@@ -759,27 +625,13 @@ struct Thread : public ChainLockable {
     rust_thread_set_migrate_fn_locked(this, fn.func, fn.ctx);
   }
 
-  // Call |migrate_fn| for each thread that was last run on the current CPU.
-  // Note: no locks should be held during this operation, and interrupts need to
-  // be disabled.
-  static void CallMigrateFnForCpu(cpu_num_t cpu) { rust_thread_call_migrate_fn_for_cpu(cpu); }
-
   // The context switch function will be invoked when a thread is context
   // switched to or away from. This will be called when a thread is about to be
   // run on a CPU, after it's stopped from running on a CPU, or about to exit.
   template <typename F>
-  void SetContextSwitchFn(F&& context_switch_fn) TA_EXCL(get_lock()) {
-    CppCallback<> fn(ktl::forward<F>(context_switch_fn));
-    rust_thread_set_context_switch_fn(this, fn.func, fn.ctx);
-  }
-  template <typename F>
   void SetContextSwitchFnLocked(F&& context_switch_fn) TA_REQ(get_lock()) {
     CppCallback<> fn(ktl::forward<F>(context_switch_fn));
     rust_thread_set_context_switch_fn_locked(this, fn.func, fn.ctx);
-  }
-
-  void OwnerName(char (&out_name)[ZX_MAX_NAME_LEN]) const {
-    rust_thread_owner_name(this, &out_name);
   }
 
   // Last cpu this thread was running on, or INVALID_CPU if it has never run.
@@ -788,15 +640,6 @@ struct Thread : public ChainLockable {
     return rust_thread_last_cpu_locked(this);
   }
 
-  // Return true if thread has been signaled.
-  bool IsSignaled() { return signals() != 0; }
-  bool IsIdle() const { return idle(); }
-
-  // Returns true if this Thread's user state has been saved.
-  //
-  // Caller must hold the thread's lock.
-  bool IsUserStateSavedLocked() const TA_REQ(get_lock()) { return user_state_saved_; }
-
   // All of these operations implicitly operate on the current thread.
   struct Current {
     // This is defined below, just after the Thread declaration.
@@ -804,7 +647,6 @@ struct Thread : public ChainLockable {
 
     // Scheduler routines to be used by regular kernel code.
     static void Yield() { rust_thread_current_yield(); }
-    static void Preempt() { rust_thread_current_preempt(); }
 
     // Wait until the deadline has occurred (non-interruptible).
     static zx_status_t Sleep(zx_instant_mono_t deadline) {
@@ -814,8 +656,6 @@ struct Thread : public ChainLockable {
     static zx_status_t SleepRelative(zx_duration_mono_t delay) {
       return rust_thread_current_sleep_relative(delay);
     }
-
-    static void SetName(const char* name) { Thread::Current::Get()->set_name(name); }
 
     static PreemptionState& preemption_state() {
       return Thread::Current::Get()->preemption_state();
@@ -848,11 +688,6 @@ struct Thread : public ChainLockable {
     static void GetBacktrace(vaddr_t fp, Backtrace& out_bt) {
       rust_thread_current_get_backtrace_with_fp(fp, out_bt);
     }
-
-    static void Dump(bool full) { Thread::Current::Get()->Dump(full); }
-    static void DumpDuringPanic(bool full) TA_NO_THREAD_SAFETY_ANALYSIS {
-      Thread::Current::Get()->DumpDuringPanic(full);
-    }
   };  // struct Current;
 
   // Traits for the temporary unblock list, used to batch-unblock threads.
@@ -884,35 +719,9 @@ struct Thread : public ChainLockable {
 
   thread_state state() const TA_REQ_SHARED(get_lock()) { return scheduler_state_.state(); }
 
-  // The scheduler can set threads to be running.
-  void set_running() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_RUNNING); }
-  // While wait queues can set threads to be blocked.
-  void set_blocked() TA_REQ(get_lock()) { scheduler_state_.set_state(THREAD_BLOCKED); }
-  void set_blocked_read_lock() TA_REQ(get_lock()) {
-    scheduler_state_.set_state(THREAD_BLOCKED_READ_LOCK);
-  }
-
   // Accessors for specific flags_ bits.
-  bool detached() const { return rust_thread_detached(this); }
-  bool free_struct() const { return rust_thread_free_struct(this); }
-  void set_free_struct(bool value) { rust_thread_set_free_struct(this, value); }
-  bool idle() const { return rust_thread_idle(this); }
-  void set_idle(bool value) { rust_thread_set_idle(this, value); }
   bool vcpu() const { return rust_thread_vcpu(this); }
   void set_vcpu(bool value) { rust_thread_set_vcpu(this, value); }
-
-  // Access to the entire flags_ value, for diagnostics.
-  unsigned int flags() const { return rust_thread_flags(this); }
-
-  // Accessors for pending signals. Reads are inline relaxed loads so IsSignaled() on syscall exit
-  // stays a single load; mutations forward to Rust.
-  // TODO(https://fxbug.dev/42077109): Write down memory order requirements for accessing signals.
-  uint32_t signals() const { return signals_.load(ktl::memory_order_relaxed); }
-  void set_signals(uint32_t bits) { rust_thread_set_signals(this, bits); }
-  void clear_signals(uint32_t bits) { rust_thread_clear_signals(this, bits); }
-
-  TaskState& task_state() { return task_state_; }
-  const TaskState& task_state() const { return task_state_; }
 
   PreemptionState& preemption_state() { return preemption_state_; }
   const PreemptionState& preemption_state() const { return preemption_state_; }
@@ -932,15 +741,7 @@ struct Thread : public ChainLockable {
     return wait_queue_state_;
   }
 
-#if WITH_LOCK_DEP
-  lockdep::ThreadLockState& lock_state() { return lock_state_; }
-  const lockdep::ThreadLockState& lock_state() const { return lock_state_; }
-#endif
-
   RestrictedState* restricted_state() { return restricted_state_.get(); }
-  bool in_restricted() const {
-    return restricted_state_ ? rust_restricted_state_in_restricted(restricted_state_.get()) : false;
-  }
 
   arch_thread& arch() { return arch_; }
   const arch_thread& arch() const { return arch_; }
@@ -965,9 +766,10 @@ struct Thread : public ChainLockable {
   // 3) The currently running thread is allowed to access its own currently
   //    assigned aspace without needing any locks.
   // 4) Any other thread who wishes to access a thread's aspace must do so via
-  //    GetAspaceRefLocked, which will return a RefPtr to the thread's current
-  //    aspace as long as the thread has not entered the THREAD_DEATH state.
-  // 5) Other threads who access a thread's aspace via GetAspaceRefLocked cannot
+  //    Rust `Thread::get_aspace_ref` or `ChainLockProof::get_aspace_ref_locked`,
+  //    which will return a RefPtr to the thread's current aspace as long as the
+  //    thread has not entered the THREAD_DEATH state.
+  // 5) Other threads who access a thread's aspace via those methods cannot
   //    assume that either the thread or the aspace is still alive after the
   //    thread's lock is dropped.  At best, they know that the RefPtr is keeping
   //    the VmAspace object alive from a C++ perspective, nothing more.
@@ -980,10 +782,6 @@ struct Thread : public ChainLockable {
   //    switch is in the process of dying, but we know that its process cannot
   //    exit (destroying its aspace in the process) until after it has context
   //    switched for the last time.
-  template <typename T = VmAspace>
-  fbl::RefPtr<T> GetAspaceRefLocked() const TA_REQ_SHARED(get_lock()) {
-    return fbl::ImportFromRawPtr<T>(rust_thread_get_aspace_ref_locked(this));
-  }
 
   // Returns the currently active address space, which is the address space currently hosting
   // page tables for the thread.
@@ -1004,18 +802,10 @@ struct Thread : public ChainLockable {
   const VmAspace* active_aspace() const { return aspace_; }
 
   const char* name() const { return rust_thread_name(this); }
-  // This may truncate |name|, so that it (including a trailing NUL
-  // byte) fit in ZX_MAX_NAME_LEN bytes.
-  void set_name(ktl::string_view name) { rust_thread_set_name(this, name.data(), name.size()); }
 
   Linebuffer& linebuffer() { return linebuffer_; }
 
   using Canary = fbl::Canary<fbl::magic("thrd")>;
-  const Canary& canary() const { return canary_; }
-
-  void RecomputeEffectiveProfile() TA_REQ(get_lock()) {
-    scheduler_state_.RecomputeEffectiveProfile();
-  }
 
  private:
   // The architecture-specific methods for getting and setting the
@@ -1053,7 +843,6 @@ struct Thread : public ChainLockable {
     }
   };
 
- private:
   // <kernel/thread_layout.h> exposes member offsets to the Rust mirror of this class.
   friend struct ThreadLayout;
 
@@ -1142,7 +931,7 @@ struct Thread : public ChainLockable {
   // might be observed by another process, we save user register state to the thread's arch_thread_t
   // so that it may be accessed by a debugger.  Upon leaving a suspended or exception state, we
   // restore user register state.
-  bool user_state_saved_ TA_GUARDED(get_lock()){false};
+  [[maybe_unused]] bool user_state_saved_ TA_GUARDED(get_lock()){false};
 
   // For threads with migration functions, indicates whether a migration is in progress. When true,
   // the migrate function has been called with Before but not yet with After.
@@ -1209,39 +998,6 @@ Thread* Thread::Current::Get() { return arch_get_current_thread(); }
 
 // Call the arch-specific signal handler.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);
-
-// RAII helper to enforce that a block of code does not allocate memory.
-//
-// See |Thread::Current::memory_allocation_state()|.
-class ScopedMemoryAllocationDisabled {
- public:
-  ScopedMemoryAllocationDisabled() { Thread::Current::memory_allocation_state().Disable(); }
-  ~ScopedMemoryAllocationDisabled() { Thread::Current::memory_allocation_state().Enable(); }
-  DISALLOW_COPY_ASSIGN_AND_MOVE(ScopedMemoryAllocationDisabled);
-};
-
-// AssertInWaitQueue asserts (as its name implies) that this thread is
-// currently blocked in |wq|, and that the wait queue is locked.  This should
-// be sufficient to establish (at runtime) that it is safe to allow
-// read-access to the thread's members which are used to track the thread's
-// state in the queue.
-//
-// TODO(johngro) : Link to something documenting the reasoning behind this.
-// 1) Consider making these asserts extra-debug-only asserts, so that most
-//    builds do not need to suffer the runtime overhead of using them.
-// 2) Consider ways to limit the scope of the read-only capability to just the
-//    wait queue state (and other things protected by the fact that we are
-//    blocked in the wait queue) and nothing else.  While the wait queue state
-//    cannot mutate while we exist in the wait queue (at least, not without
-//    holding both the wait queue and thread's lock), other things can.
-static inline void AssertInWaitQueue(const Thread& t, const WaitQueueBase& wq) TA_REQ(wq.get_lock())
-    TA_ASSERT_SHARED(t.get_lock()) {
-  [&]() TA_NO_THREAD_SAFETY_ANALYSIS {
-    DEBUG_ASSERT(t.wait_queue_state().InWaitQueue());
-    DEBUG_ASSERT(t.state() == THREAD_BLOCKED || t.state() == THREAD_BLOCKED_READ_LOCK);
-    DEBUG_ASSERT(t.wait_queue_state().blocking_wait_queue() == &wq);
-  }();
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 //

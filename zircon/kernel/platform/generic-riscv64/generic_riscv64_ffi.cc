@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/system-topology.h>
+#include <sys/types.h>
 
 #include <kernel/cpu_distance_map.h>
 

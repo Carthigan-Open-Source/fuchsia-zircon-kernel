@@ -18,7 +18,6 @@
 #include <platform.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <zircon/syscalls/scheduler.h>
 #include <zircon/types.h>
 
 #include <ffl/fixed.h>
@@ -26,12 +25,12 @@
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
 #include <kernel/thread.h>
-#include <ktl/algorithm.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
+#include <platform/timer.h>
 
 struct RunQueueIterator {
   Thread* current;
@@ -57,16 +56,6 @@ void rust_kernel_run_queue_init(void* rq);
 void rust_kernel_run_queue_destroy(void* rq);
 }
 
-// Ensure this define has a value when not defined globally by the build system.
-#ifndef SCHEDULER_TRACING_LEVEL
-#define SCHEDULER_TRACING_LEVEL 0
-#endif
-
-// Ensure this define has a value when not defined globally by the build system.
-#ifndef SCHEDULER_QUEUE_TRACING_ENABLED
-#define SCHEDULER_QUEUE_TRACING_ENABLED false
-#endif
-
 // The processing rate of a CPU relative to the fastest CPU in the system.
 using SchedProcessingRate = ffl::Fixed<int64_t, 31>;
 
@@ -85,8 +74,6 @@ void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
 cpu_mask_t cpp_scheduler_power_state_post_update_request(
     Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
 
-void rust_scheduler_unblock(Thread* thread) TA_REL(thread->get_lock());
-void rust_scheduler_unblock_list(Thread::UnblockList* list);
 cpu_mask_t rust_scheduler_peek_active_mask();
 void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessingRate active_rate,
                                                 SchedProcessingRate max_rate, bool has_domain);
@@ -95,11 +82,6 @@ bool rust_scheduler_request_power_level_for_testing(Scheduler* sched, uint8_t po
 
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
-void rust_kernel_scheduler_migrate_unpinned_threads(Scheduler* sched);
-
-void rust_kernel_scheduler_state_recompute_effective_profile(SchedulerState* state);
-int32_t rust_kernel_effective_profile_get_weight_or_packed_deadline_params(
-    SchedulerState::EffectiveProfile* ep);
 }
 // Implements fair and deadline scheduling algorithms and manages the associated
 // per-CPU state.
@@ -149,93 +131,6 @@ class Scheduler {
   // Returns the number of the CPU this scheduler instance is associated with.
   cpu_num_t this_cpu() const TA_NO_THREAD_SAFETY_ANALYSIS { return rust_state_.this_cpu; }
 
-  // Returns the index of the logical cluster of the CPU this scheduler instance
-  // is associated with.
-  size_t cluster() const TA_NO_THREAD_SAFETY_ANALYSIS { return rust_state_.cluster; }
-
-  SchedDuration fair_period() const TA_REQ(queue_lock_) { return rust_state_.fair_period; }
-  SchedUtilization reciprocal_fair_period() const TA_REQ(queue_lock_) {
-    return rust_state_.reciprocal_fair_period;
-  }
-  SchedWeight weight_total() const TA_REQ(queue_lock_) { return rust_state_.weight_total; }
-
-  // Returns the lock-free value of the estimated deadline utilization for the
-  // CPU this scheduler is associated with.
-  SchedUtilization exported_deadline_utilization() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_deadline_utilization.load();
-  }
-
-  // Returns the lock-free value of the estimated deadline utilization for the
-  // CPU, clamped to the current rate limits, for the CPU this scheduler is
-  // associated with.
-  SchedUtilization exported_clamped_deadline_utilization() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_clamped_deadline_utilization.load();
-  }
-
-  // Returns the lock-free value of the estimated fair utilization for the
-  // CPU this scheduler is associated with.
-  SchedUtilization exported_fair_utilization() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_fair_utilization.load();
-  }
-
-  // Returns the lock-free value of the estimated fair utilization for the
-  // CPU, clamped to the current rate limits, for the CPU this scheduler is
-  // associated with.
-  SchedUtilization exported_clamped_fair_utilization() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_clamped_fair_utilization.load();
-  }
-
-  // Returns the lock-free value of the total estimated utilization (deadline + fair)
-  // for the CPU, clamped to the current rate limits, for the CPU this scheduler
-  // is associated with.
-  SchedUtilization exported_clamped_total_utilization() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_clamped_total_utilization.load();
-  }
-
-  // Returns the lock-free value of the processing rate for the CPU this
-  // scheduler is associated with.
-  SchedProcessingRate exported_processing_rate() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_processing_rate.load();
-  }
-
-  // Returns the lock-free value of the max processing rate for the CPU this
-  // scheduler is associated with.
-  SchedProcessingRate exported_max_processing_rate() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.exported_max_processing_rate.load();
-  }
-
-  // Returns the processing rate of the CPU this scheduler instance is
-  // associated with.
-  SchedProcessingRate processing_rate() const TA_REQ(queue_lock_) {
-    return rust_state_.power_level_control.processing_rate;
-  }
-
-  // Returns the reciprocal processing rate of the CPU this scheduler instance
-  // is associated with.
-  SchedProcessingRate processing_rate_reciprocal() const TA_REQ(queue_lock_) {
-    return rust_state_.power_level_control.processing_rate_reciprocal;
-  }
-  bool cpu_deactivating() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.cpu_deactivating.load(ktl::memory_order_relaxed);
-  }
-  Thread* previous_thread() const TA_NO_THREAD_SAFETY_ANALYSIS {
-    return rust_state_.previous_thread.load(ktl::memory_order_relaxed);
-  }
-  int32_t runnable_task_count() const TA_REQ(queue_lock_) {
-    return rust_state_.runnable_task_count;
-  }
-
-  // Returns a pointer to the currently running thread, if any.
-  //
-  // TODO(johngro); This is not particularly safe.  As soon as we returned this
-  // thread's pointer, it could (in theory) exit.  We probably need to require
-  // that the scheduler's queue lock be held in order to peek at the active
-  // thread member.
-  Thread* active_thread() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_state_.active_thread;
-  }
-
   // Public entry points.
 
   // See the comment in create_etc (kernel/thread.rs) for why InitializeThread
@@ -249,30 +144,6 @@ class Scheduler {
   static void InitializeThread(Thread* thread, const SchedulerState::BaseProfile& profile)
       TA_REQ(thread->get_lock()) {
     rust_kernel_scheduler_initialize_thread(thread, &profile);
-  }
-
-  // Finish unblocking a thread.  This function expects the thread to be locked
-  // when called.  It will:
-  //
-  // 1) Select a scheduler compatible with the thread.
-  // 2) Place the thread into that scheduler's run queue.
-  // 3) Drop the thread's lock.
-  // 4) Reschedule if needed/permitted.
-  static void Unblock(Thread* thread) TA_REQ(chainlock_transaction_token)
-      TA_REL(thread->get_lock()) {
-    rust_scheduler_unblock(thread);
-  }
-
-  // Unblock list expects to receive a list of threads, all of whose
-  // locks are currently held.  It will drop each thread's lock after
-  // successfully assigning it to a scheduler.
-  static void Unblock(Thread::UnblockList thread_list) TA_REQ(chainlock_transaction_token) {
-    rust_scheduler_unblock_list(&thread_list);
-  }
-
-  // Migrates any threads that can run on other CPUs off of the current CPU.
-  static void MigrateUnpinnedThreads() {
-    rust_kernel_scheduler_migrate_unpinned_threads(Get(arch_curr_cpu_num()));
   }
 
   // Peek at the current active mask for all schedulers.
@@ -345,15 +216,6 @@ class Scheduler {
   const auto& queue_lock_cap() const TA_RET_CAP(queue_lock_) { return queue_lock_; }
 
  private:
-  friend struct Thread;
-
-  // EffectiveProfile and BaseProfile are both inner classes of SchedulerState which
-  // are also frequently used by the methods in Scheduler.  Make a couple of handy
-  // private aliases to keep us from needing to say
-  // SchedulerState::(Effective|Base)Profile in all of the Scheduler methods.
-  using EffectiveProfile = SchedulerState::EffectiveProfile;
-  using BaseProfile = SchedulerState::BaseProfile;
-
   static void AssertLayout() TA_NO_THREAD_SAFETY_ANALYSIS {
     static_assert(kMinimumFairCapacity.raw_value() == 1'000'000);
     static_assert(kDefaultFairPeriod.raw_value() == 10'000'000);
@@ -486,7 +348,6 @@ class Scheduler {
   using BandwidthReservationCache =
       power_management::BandwidthReservationCache<kMaxBandwidthReservations>;
 
- public:
   struct PowerLevelControlState {
     SchedProcessingRate processing_rate{1};
     SchedProcessingRate processing_rate_reciprocal{1};

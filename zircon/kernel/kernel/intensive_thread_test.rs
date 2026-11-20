@@ -30,7 +30,7 @@ mod intensive_thread_tests {
         INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
     };
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
-    use crate::top::debug::spin;
+    use crate::top::debug::spin_usecs;
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
     use core::pin::Pin;
@@ -602,7 +602,7 @@ mod intensive_thread_tests {
     static PREEMPT_COUNT: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn preempt_tester(_arg: *mut c_void) -> i32 {
-        spin(1000000);
+        spin_usecs(1000000);
 
         let _ = PREEMPT_COUNT.fetch_sub(1, Ordering::SeqCst);
 
@@ -996,7 +996,7 @@ mod intensive_thread_tests {
                 }
                 2 => {
                     // spin for a bit
-                    spin(rng.random_range(0..100));
+                    spin_usecs(rng.random_range(0..100));
                 }
                 3 => {
                     // yield

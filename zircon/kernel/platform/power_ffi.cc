@@ -16,14 +16,6 @@ static_assert(alignof(PlatformAllowDomainPowerDown) == alignof(uint8_t));
 static_assert(static_cast<uint8_t>(PlatformAllowDomainPowerDown::No) == 0);
 static_assert(static_cast<uint8_t>(PlatformAllowDomainPowerDown::Yes) == 1);
 
-static_assert(sizeof(platform_halt_action) == sizeof(uint32_t));
-static_assert(alignof(platform_halt_action) == alignof(uint32_t));
-static_assert(HALT_ACTION_HALT == 0);
-static_assert(HALT_ACTION_REBOOT == 1);
-static_assert(HALT_ACTION_REBOOT_BOOTLOADER == 2);
-static_assert(HALT_ACTION_REBOOT_RECOVERY == 3);
-static_assert(HALT_ACTION_SHUTDOWN == 4);
-
 static_assert(sizeof(zircon_crash_reason_t) == sizeof(uint32_t));
 static_assert(alignof(zircon_crash_reason_t) == alignof(uint32_t));
 static_assert(static_cast<uint32_t>(ZirconCrashReason::Invalid) == 0);

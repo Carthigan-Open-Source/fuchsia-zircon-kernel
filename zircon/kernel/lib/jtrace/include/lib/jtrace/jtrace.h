@@ -14,7 +14,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
 #include <kernel/jtrace_config.h>
-#include <kernel/persistent_ram.h>
 #include <ktl/type_traits.h>
 #include <ktl/unique_ptr.h>
 

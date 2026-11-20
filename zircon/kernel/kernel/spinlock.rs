@@ -81,8 +81,6 @@ impl SpinLockOptions {
     ///
     /// See //zircon/kernel/lib/lockup_detector/README.md.
     pub const MONITORED: u32 = 1 << 0;
-    /// Opt this spinlock out of lock spin tracing even when it is enabled kernel-wide.
-    pub const TRACE_DISABLED: u32 = 1 << 1;
 }
 
 /// Outcome of a non-blocking [`SpinLock::try_acquire`] or [`MonitoredSpinLock::try_acquire`]
@@ -105,8 +103,7 @@ impl TryAcquireResult {
 }
 
 /// A spinlock whose holder must keep interrupts disabled, optionally integrated with the lockup
-/// detector ([`SpinLockOptions::MONITORED`]) and opted out of lock spin tracing
-/// ([`SpinLockOptions::TRACE_DISABLED`]).
+/// detector ([`SpinLockOptions::MONITORED`]).
 ///
 /// Layout-compatible with the C++ `SpinLockBase<Options>`: its `spin_tracing::LockNameStorage`
 /// base (empty unless scheduler lock spin tracing is enabled) followed by the lock word.
@@ -170,15 +167,8 @@ pub type SpinLock = SpinLockBase<{ SpinLockOptions::NONE }>;
 /// protected by the guard.
 pub type MonitoredSpinLock = SpinLockBase<{ SpinLockOptions::MONITORED }>;
 
-/// A spinlock that never produces lock spin trace events, matching the C++
-/// `TraceDisabledSpinLock`.
-pub type TraceDisabledSpinLock = SpinLockBase<{ SpinLockOptions::TRACE_DISABLED }>;
-
 impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
     const IS_MONITORED: bool = (OPTIONS & SpinLockOptions::MONITORED) != SpinLockOptions::NONE;
-
-    const IS_TRACE_DISABLED: bool = !SCHEDULER_LOCK_SPIN_TRACING_ENABLED
-        || (OPTIONS & SpinLockOptions::TRACE_DISABLED) != SpinLockOptions::NONE;
 
     /// Creates an unheld spinlock.
     #[inline]
@@ -230,7 +220,7 @@ impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
     /// As for [`SpinLock::acquire`], with `cpu == curr_cpu_num()`.
     #[inline(always)]
     unsafe fn acquire_internal_on_cpu(&self, cpu: cpu_num_t) {
-        if Self::IS_TRACE_DISABLED {
+        if !SCHEDULER_LOCK_SPIN_TRACING_ENABLED {
             // SAFETY: The caller has disabled interrupts, `cpu == curr_cpu_num()`, and this CPU
             // does not hold this spinlock.
             unsafe { arch_spin_lock_non_instrumented(&self.spinlock, cpu) };
@@ -438,7 +428,6 @@ macro_rules! impl_unmonitored_spinlock {
 }
 
 impl_unmonitored_spinlock!(SpinLock);
-impl_unmonitored_spinlock!(TraceDisabledSpinLock);
 
 impl MonitoredSpinLock {
     /// Acquire the spinlock, entering the lockup detector critical section named `name`.
@@ -914,9 +903,6 @@ zr::static_assert!(offset_of!(SpinLock, spinlock) == EXPECTED_SPINLOCK_WORD_OFFS
 zr::static_assert!(size_of::<MonitoredSpinLock>() == EXPECTED_SPINLOCK_SIZE);
 zr::static_assert!(align_of::<MonitoredSpinLock>() == EXPECTED_SPINLOCK_ALIGN);
 zr::static_assert!(offset_of!(MonitoredSpinLock, spinlock) == EXPECTED_SPINLOCK_WORD_OFFSET);
-zr::static_assert!(size_of::<TraceDisabledSpinLock>() == EXPECTED_SPINLOCK_SIZE);
-zr::static_assert!(align_of::<TraceDisabledSpinLock>() == EXPECTED_SPINLOCK_ALIGN);
-zr::static_assert!(offset_of!(TraceDisabledSpinLock, spinlock) == EXPECTED_SPINLOCK_WORD_OFFSET);
 
 // Must match `kExpectedSpinlockSize` and `kExpectedSpinlockAlign` in
 // `zircon/kernel/lib/ksync/bindings.cc`.
@@ -945,17 +931,6 @@ pub unsafe extern "C" fn rust_spinlock_acquire(lock: &SpinLock) {
     unsafe { lock.acquire() };
 }
 
-/// FFI trampoline for [`TraceDisabledSpinLock::acquire`].
-///
-/// # Safety
-///
-/// As for [`TraceDisabledSpinLock::acquire`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_trace_disabled_spinlock_acquire(lock: &TraceDisabledSpinLock) {
-    // SAFETY: The caller upholds `acquire`'s contract.
-    unsafe { lock.acquire() };
-}
-
 /// FFI trampoline for [`MonitoredSpinLock::acquire`].
 ///
 /// # Safety
@@ -969,32 +944,6 @@ pub unsafe extern "C" fn rust_monitored_spinlock_acquire(
 ) {
     // SAFETY: The caller upholds `acquire_raw`'s contract.
     unsafe { lock.acquire_raw(name) };
-}
-
-/// FFI trampoline for [`SpinLock::try_acquire`]. Returns false when the lock is acquired, and
-/// true when the lock is not acquired.
-///
-/// # Safety
-///
-/// As for [`SpinLock::try_acquire`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_spinlock_try_acquire(lock: &SpinLock) -> bool {
-    // SAFETY: The caller upholds `try_acquire`'s contract.
-    !unsafe { lock.try_acquire() }.is_acquired()
-}
-
-/// FFI trampoline for [`TraceDisabledSpinLock::try_acquire`]. Returns false when the lock is
-/// acquired, and true when the lock is not acquired.
-///
-/// # Safety
-///
-/// As for [`TraceDisabledSpinLock::try_acquire`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_trace_disabled_spinlock_try_acquire(
-    lock: &TraceDisabledSpinLock,
-) -> bool {
-    // SAFETY: The caller upholds `try_acquire`'s contract.
-    !unsafe { lock.try_acquire() }.is_acquired()
 }
 
 /// FFI trampoline for [`MonitoredSpinLock::try_acquire`]. Returns false when the lock is
@@ -1022,17 +971,6 @@ pub unsafe extern "C" fn rust_monitored_spinlock_try_acquire(
 pub unsafe extern "C" fn rust_spinlock_release(lock: *const SpinLock) {
     // SAFETY: The caller upholds `release_raw`'s contract.
     unsafe { SpinLock::release_raw(lock) };
-}
-
-/// FFI trampoline for [`SpinLockBase::release_raw`] on a [`TraceDisabledSpinLock`].
-///
-/// # Safety
-///
-/// As for [`SpinLockBase::release_raw`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_trace_disabled_spinlock_release(lock: *const TraceDisabledSpinLock) {
-    // SAFETY: The caller upholds `release_raw`'s contract.
-    unsafe { TraceDisabledSpinLock::release_raw(lock) };
 }
 
 /// FFI trampoline for [`SpinLockBase::release_raw`] on a [`MonitoredSpinLock`].

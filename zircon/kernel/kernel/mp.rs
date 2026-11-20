@@ -1224,15 +1224,6 @@ pub extern "C" fn rust_mp_unplug_cpu_mask(
     Status::result_into_raw(unplug_cpu_mask(mask, deadline))
 }
 
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`set_cpu_online`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_set_cpu_online(cpu: cpu_num_t, online: bool) {
-    // SAFETY: The caller upholds the safety requirements of `set_cpu_online`.
-    unsafe { set_cpu_online(cpu, online) };
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_mp_get_online_mask() -> cpu_mask_t {
     get_online_mask()

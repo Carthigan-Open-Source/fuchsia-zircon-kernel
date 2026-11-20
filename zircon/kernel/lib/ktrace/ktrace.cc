@@ -18,10 +18,8 @@
 #include <zircon/types.h>
 
 #include <arch/ops.h>
-#include <arch/user_copy.h>
 #include <fbl/alloc_checker.h>
 #include <hypervisor/ktrace.h>
-#include <kernel/koid.h>
 #include <kernel/mp.h>
 #include <kernel/thread.h>
 #include <ktl/algorithm.h>

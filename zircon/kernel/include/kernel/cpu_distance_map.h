@@ -157,11 +157,6 @@ class CpuDistanceMap {
     return ktl::nullopt;
   }
 
-  // Creates a default distance map where every CPU is equidistant.
-  static ktl::optional<CpuDistanceMap> Create(size_t cpu_count) {
-    return Create(cpu_count, [](cpu_num_t i, cpu_num_t j) -> Distance { return i == j ? 0 : 1; });
-  }
-
   // Returns a linear index into the compact distance matrix.
   //
   // The compact distance matrix is the upper triangle of the full distance

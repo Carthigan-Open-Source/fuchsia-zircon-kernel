@@ -401,15 +401,6 @@ pub fn platform_halt(suggested_action: PlatformHaltAction, reason: ZirconCrashRe
     platform_specific_halt(suggested_action, reason, halt_on_panic);
 }
 
-/// FFI trampoline for [`platform_halt`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_halt(
-    suggested_action: PlatformHaltAction,
-    reason: ZirconCrashReason,
-) -> ! {
-    platform_halt(suggested_action, reason)
-}
-
 /// Prepares the platform to print a panic: stops the other CPUs and switches the
 /// console to a mode that works without them.
 #[inline]

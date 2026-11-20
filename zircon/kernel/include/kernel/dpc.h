@@ -6,9 +6,9 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_DPC_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_DPC_H_
 
+#include <assert.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <stdint.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <fbl/intrusive_double_list.h>
@@ -32,7 +32,7 @@ class Dpc : public fbl::DoublyLinkedListable<Dpc*, fbl::NodeOptions::AllowCopyMo
   }
 
  private:
-  Func* const func_;
+  [[maybe_unused]] Func* const func_;
   void* const arg_;
 };
 

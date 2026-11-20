@@ -7,11 +7,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_RESTRICTED_STATE_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_RESTRICTED_STATE_H_
 
-#include <assert.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#include <ktl/type_traits.h>
 #include <ktl/unique_ptr.h>
 
 // Encapsulates a thread's restricted mode state.
@@ -27,7 +22,6 @@ struct RestrictedState;
 extern "C" {
 
 void rust_restricted_state_destroy(RestrictedState* ptr);
-bool rust_restricted_state_in_restricted(const RestrictedState* state);
 
 }  // extern "C"
 
