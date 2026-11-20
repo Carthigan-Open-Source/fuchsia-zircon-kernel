@@ -17,6 +17,7 @@ use crate::vm::vm_cow_pages::{
 use crate::vm::{page_queues, pmm};
 use core::fmt::Write;
 use core::marker::PhantomPinned;
+use core::mem;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use fbl::StringBuffer;
@@ -376,14 +377,8 @@ impl ReclaimFailureStats {
         reclaimed_result: Result<VmCowReclaimSuccess, VmCowReclaimFailure>,
         evicted_page: Option<VmPagePtr>,
     ) {
-        let prev_evicted_page = self.prev_evicted_page;
-        let prev_eviction_result = self.prev_eviction_result;
-        // Wait until the very end to update prev_evicted_page and prev_eviction_result, because we
-        // will use the old values to perform the check.
-        let _update_prev = zr::defer(|| {
-            self.prev_evicted_page = evicted_page;
-            self.prev_eviction_result = reclaimed_result;
-        });
+        let prev_evicted_page = mem::replace(&mut self.prev_evicted_page, evicted_page);
+        let prev_eviction_result = mem::replace(&mut self.prev_eviction_result, reclaimed_result);
 
         if evicted_page != prev_evicted_page {
             return;

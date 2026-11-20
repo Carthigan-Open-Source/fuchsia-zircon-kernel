@@ -15,6 +15,7 @@ use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
 use bitmap::{Bitmap, RawBitmapGeneric};
 use bitmap_storage::BitmapStorage;
+use core::mem::DropGuard;
 use debug::ltracef;
 use fbl::Canary;
 use page_list::{OwnedPage, PageList};
@@ -643,47 +644,33 @@ impl VirtualAlloc {
     }
 
     fn alloc_map_pages(&self, vaddr: usize, num_pages: usize) -> Result<(), Status> {
-        struct Cleanup {
-            vaddr: usize,
-            mapped_count: usize,
-        }
-
-        impl Cleanup {
-            fn cancel(self) {
-                core::mem::forget(self);
-            }
-        }
-
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if self.mapped_count > 0 {
-                    // SAFETY: `[vaddr, vaddr + mapped_count * page::SIZE)` lies within the kernel
-                    // aspace, nothing relies on it staying mapped, and no Rust reference into it
-                    // is live. `enlarge` is `ARCH_UNMAP_OPTION_NONE`. Unless
-                    // `unmap_only_enlarge_on_oom()` is true, `can_attempt_contiguous_mappings()`
-                    // is false and the range partly covers no large page.
-                    let status = unsafe {
-                        VmAspace::kernel_aspace().arch_aspace().unmap(
-                            self.vaddr,
-                            self.mapped_count,
-                            ARCH_UNMAP_OPTION_NONE,
-                        )
-                    };
-                    assert!(status.is_ok());
-                }
-            }
-        }
-
         const MMU_FLAGS: ArchMmuFlags =
             ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
         assert!(num_pages > 0);
         stack_pin_init!(let alloc_pages = PageList::new());
-        let mut cleanup = Cleanup { vaddr, mapped_count: 0 };
+        // Unmaps the pages mapped so far unless dismissed.
+        let mut mapped_count = DropGuard::new(0, |mapped_count| {
+            if mapped_count > 0 {
+                // SAFETY: `[vaddr, vaddr + mapped_count * page::SIZE)` lies within the kernel
+                // aspace, nothing relies on it staying mapped, and no Rust reference into it is
+                // live. `enlarge` is `ARCH_UNMAP_OPTION_NONE`. Unless
+                // `unmap_only_enlarge_on_oom()` is true, `can_attempt_contiguous_mappings()` is
+                // false and the range partly covers no large page.
+                let status = unsafe {
+                    VmAspace::kernel_aspace().arch_aspace().unmap(
+                        vaddr,
+                        mapped_count,
+                        ARCH_UNMAP_OPTION_NONE,
+                    )
+                };
+                assert!(status.is_ok());
+            }
+        });
 
         if self.can_attempt_contiguous_mappings() {
             let align_pages = 1usize << (self.align_log2 - page::SHIFT);
             if align_pages > 1 {
-                while cleanup.mapped_count + align_pages <= num_pages {
+                while *mapped_count + align_pages <= num_pages {
                     stack_pin_init!(let contiguous_pages = PageList::new());
                     // Being in this path we know that `align_pages` is >1, which can only happen
                     // if our `align_log2` is greater than the system `page::SHIFT`. As such we
@@ -706,16 +693,16 @@ impl VirtualAlloc {
                     // allocated from the PMM.
                     unsafe {
                         VmAspace::kernel_aspace().arch_aspace().map_contiguous(
-                            vaddr + cleanup.mapped_count * page::SIZE,
+                            vaddr + *mapped_count * page::SIZE,
                             paddr,
                             align_pages,
                             MMU_FLAGS,
                         )?;
                     }
-                    cleanup.mapped_count += align_pages;
+                    *mapped_count += align_pages;
                 }
-                if cleanup.mapped_count == num_pages {
-                    cleanup.cancel();
+                if *mapped_count == num_pages {
+                    DropGuard::dismiss(mapped_count);
                     alloc_pages.as_mut().forget_pages();
                     return Ok(());
                 }
@@ -724,7 +711,7 @@ impl VirtualAlloc {
 
         // Allocate any remaining pages.
         stack_pin_init!(let remaining_pages = PageList::new());
-        remaining_pages.as_mut().alloc_pages(num_pages - cleanup.mapped_count, 0)?;
+        remaining_pages.as_mut().alloc_pages(num_pages - *mapped_count, 0)?;
 
         // Place them specifically at the end of any already allocated pages. This ensures that if
         // we should iterate too far we will hit a null page and not one of our contiguous pages to
@@ -733,10 +720,10 @@ impl VirtualAlloc {
         let mut current_page = alloc_pages.as_mut().splice_back(remaining_pages.as_mut());
         assert!(current_page.is_valid());
 
-        while cleanup.mapped_count < num_pages {
+        while *mapped_count < num_pages {
             const BATCH_PAGES: usize = 128;
             let mut paddrs = [PAddr(0); BATCH_PAGES];
-            let map_pages = core::cmp::min(BATCH_PAGES, num_pages - cleanup.mapped_count);
+            let map_pages = core::cmp::min(BATCH_PAGES, num_pages - *mapped_count);
             assert!(map_pages > 0);
             for paddr in paddrs.iter_mut().take(map_pages) {
                 assert!(current_page.is_valid());
@@ -749,20 +736,20 @@ impl VirtualAlloc {
             // `VirtualAlloc`, and `paddrs` contains `map_pages` valid physical addresses.
             unsafe {
                 VmAspace::kernel_aspace().arch_aspace().map(
-                    vaddr + cleanup.mapped_count * page::SIZE,
+                    vaddr + *mapped_count * page::SIZE,
                     paddrs.as_mut_ptr(),
                     map_pages,
                     MMU_FLAGS,
                     ExistingEntryAction::Error,
                 )?;
             }
-            cleanup.mapped_count += map_pages;
+            *mapped_count += map_pages;
         }
         // If we successfully mapped everything we should have iterated all the way to the end of
         // the pages we allocated.
         assert!(!current_page.is_valid());
 
-        cleanup.cancel();
+        DropGuard::dismiss(mapped_count);
         alloc_pages.as_mut().forget_pages();
 
         ltracef!("Mapped {num_pages} pages at {vaddr:x}\n");

@@ -64,7 +64,7 @@ mod aspace_rs {
     };
     use core::ffi::c_void;
     use core::marker::PhantomData;
-    use core::mem::{MaybeUninit, size_of, size_of_val};
+    use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
     use fbl::RefPtr;
@@ -606,7 +606,7 @@ mod aspace_rs {
         // scanning.
         let aspace = unwrap_some!(VmAspace::create(Type::User, b"test-aspace"));
 
-        let _cleanup_aspace = zr::defer(|| {
+        let aspace = DropGuard::new(aspace, |aspace| {
             let _ = aspace.destroy();
         });
 
@@ -668,7 +668,7 @@ mod aspace_rs {
         // SAFETY: `thread` is valid and not yet joined.
         unsafe { thread.resume() };
 
-        let _cleanup_thread = zr::defer(|| {
+        let _cleanup_thread = DropGuard::new(thread, |thread| {
             state.running.store(false, Ordering::SeqCst);
             state.touch_event.signal();
             // SAFETY: `thread` is valid and joined once.
@@ -755,6 +755,9 @@ mod aspace_rs {
             b"test restricted aspace",
             ShareOpt::Restricted,
         ));
+        let restricted_aspace = DropGuard::new(restricted_aspace, |restricted_aspace| {
+            let _ = restricted_aspace.destroy();
+        });
         let shared_aspace = unwrap_some!(VmAspace::create_with_opts(
             shared_aspace_base,
             shared_aspace_size,
@@ -762,20 +765,21 @@ mod aspace_rs {
             b"test shared aspace",
             ShareOpt::Shared,
         ));
+        let shared_aspace = DropGuard::new(shared_aspace, |shared_aspace| {
+            let _ = shared_aspace.destroy();
+        });
         // SAFETY: `shared_aspace` and `restricted_aspace` were created as shared and restricted
         // respectively, with `restricted_aspace` below `shared_aspace` and sharing no top-level
         // page table entry. `restricted_aspace` was just created and nothing has been mapped into
         // it or built from it, so it has no mappings and is not part of another unified aspace.
-        // `_cleanup_aspace` destroys `unified_aspace`, which is its only reference, or panics,
+        // `_unified_aspace` destroys `unified_aspace`, which is its only reference, or panics,
         // which halts the kernel, and reverse declaration order drops it before the strong
         // references `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
             VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
         });
-        let _cleanup_aspace = zr::defer(|| {
+        let _unified_aspace = DropGuard::new(unified_aspace, |unified_aspace| {
             unified_aspace.destroy().expect("destroy unified aspace");
-            let _ = restricted_aspace.destroy();
-            let _ = shared_aspace.destroy();
         });
         VmAspace::drop_all_user_page_tables();
     }
@@ -808,6 +812,9 @@ mod aspace_rs {
             b"test restricted aspace",
             ShareOpt::Restricted,
         ));
+        let restricted_aspace = DropGuard::new(restricted_aspace, |restricted_aspace| {
+            let _ = restricted_aspace.destroy();
+        });
         let shared_aspace = unwrap_some!(VmAspace::create_with_opts(
             shared_aspace_base,
             shared_aspace_size,
@@ -815,21 +822,22 @@ mod aspace_rs {
             b"test shared aspace",
             ShareOpt::Shared,
         ));
+        let shared_aspace = DropGuard::new(shared_aspace, |shared_aspace| {
+            let _ = shared_aspace.destroy();
+        });
         // SAFETY: `shared_aspace` and `restricted_aspace` were created as shared and restricted
         // respectively, with `restricted_aspace` below `shared_aspace` and sharing no top-level
         // page table entry. `restricted_aspace` was just created and nothing has been mapped into
         // it or built from it, so it has no mappings and is not part of another unified aspace.
-        // `_cleanup_aspace` destroys `unified_aspace`, which is its only reference, or panics,
-        // which halts the kernel, and reverse declaration order drops it before the strong
-        // references `shared_aspace` and `restricted_aspace`.
+        // The guard on `unified_aspace` destroys it, which is its only reference, or panics, which
+        // halts the kernel, and reverse declaration order drops it before the strong references
+        // `shared_aspace` and `restricted_aspace`.
         let unified_aspace = unwrap_some!(unsafe {
             VmAspace::create_unified(&shared_aspace, &restricted_aspace, b"test unified aspace")
         });
 
-        let _cleanup_aspace = zr::defer(|| {
+        let unified_aspace = DropGuard::new(unified_aspace, |unified_aspace| {
             unified_aspace.destroy().expect("destroy unified aspace");
-            let _ = restricted_aspace.destroy();
-            let _ = shared_aspace.destroy();
         });
 
         // Create regions of user memory that we can touch in both the shared and
@@ -869,7 +877,7 @@ mod aspace_rs {
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
         // SAFETY: `unified_aspace` remains valid while active.
         unsafe { vmm::set_active_aspace(Some(VmAspace::as_non_null(&unified_aspace))) };
-        let _reset_old_aspace = zr::defer(|| {
+        let _reset_old_aspace = DropGuard::new(old_aspace, |old_aspace| {
             // SAFETY: `old_aspace` remains valid while active.
             unsafe { vmm::set_active_aspace(old_aspace) };
         });
@@ -3531,13 +3539,9 @@ mod aspace_rs {
             b"test vmar",
         ));
 
-        struct CleanupSubVmar<'a>(&'a vmar::VmAddressRegion);
-        impl Drop for CleanupSubVmar<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.destroy();
-            }
-        }
-        let _cleanup_sub_vmar = CleanupSubVmar(&vmar);
+        let vmar = DropGuard::new(vmar, |vmar| {
+            let _ = vmar.destroy();
+        });
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
 

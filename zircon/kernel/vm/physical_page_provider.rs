@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::mem::DropGuard;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -413,7 +414,8 @@ impl PhysicalPageProvider {
         // VMOs' `paged_vmo_lock` (which are part of the active working set) between the LRU thread
         // and this unloaning thread.
         PhysicalPageBorrowingConfig::get().notify_unloan_started();
-        let _cleanup = zr::defer(|| PhysicalPageBorrowingConfig::get().notify_unloan_finished());
+        let _cleanup =
+            DropGuard::new((), |()| PhysicalPageBorrowingConfig::get().notify_unloan_finished());
 
         let phys_base = self.phys_base.load(Ordering::Acquire);
         debug_assert_ne!(phys_base, Self::INVALID_PHYS_BASE);
@@ -659,17 +661,13 @@ impl PhysicalPageProvider {
 
                 // Any pages that do not get supplied for any reason, due to failures from supply
                 // or because we got detached, should be re-loaned.
-                struct ReclaimUnprocessedGuard<'a> {
-                    splice_list: Pin<&'a mut VmPageSpliceList>,
-                    contiguous_pages: Pin<&'a mut VmPageDoublyLinkedList>,
-                    provider: &'a PhysicalPageProvider,
-                }
-                impl Drop for ReclaimUnprocessedGuard<'_> {
-                    fn drop(&mut self) {
+                let mut guard = DropGuard::new(
+                    (splice_list.as_mut(), contiguous_pages.as_mut()),
+                    move |(mut splice_list, mut contiguous_pages)| {
                         // Pop all remaining content off of this splice list, appending any pages
                         // to `contiguous_pages`.
-                        while !self.splice_list.is_processed() {
-                            let mut page_or_marker = self.splice_list.as_mut().pop();
+                        while !splice_list.is_processed() {
+                            let mut page_or_marker = splice_list.as_mut().pop();
                             if page_or_marker.is_page() {
                                 let p = page_or_marker.release_page();
                                 // SAFETY: `p` was just released from the splice list, which had
@@ -679,15 +677,13 @@ impl PhysicalPageProvider {
                                 debug_assert!(!page.get_node().in_container());
                                 // SAFETY: `p` is a valid page that is not in any container, and
                                 // the pages backing `VmPage`s outlive their membership in
-                                // `self.contiguous_pages`.
-                                unsafe {
-                                    self.contiguous_pages.as_mut().push_back_raw(p.as_non_null())
-                                };
+                                // `contiguous_pages`.
+                                unsafe { contiguous_pages.as_mut().push_back_raw(p.as_non_null()) };
                             }
                         }
 
-                        if !self.contiguous_pages.is_empty() {
-                            ksync::lock!(let _guard = self.provider.lock_loaned_state_lock());
+                        if !contiguous_pages.is_empty() {
+                            ksync::lock!(let _guard = self.lock_loaned_state_lock());
                             // We're about to return these pages to the PMM.  There is no need to
                             // delay their reuse because we know these pages would have never been
                             // involved in a DMA, because they have never been pinned, because we
@@ -696,19 +692,13 @@ impl PhysicalPageProvider {
                             let delay_reuse = PmmOptDelayReuse::Default;
                             // SAFETY: The pages in `contiguous_pages` are valid and owned by us.
                             unsafe {
-                                pmm::node().begin_loan(self.contiguous_pages.as_mut(), delay_reuse);
+                                pmm::node().begin_loan(contiguous_pages.as_mut(), delay_reuse);
                             }
                         }
-                    }
-                }
+                    },
+                );
 
-                let mut guard = ReclaimUnprocessedGuard {
-                    splice_list: splice_list.as_mut(),
-                    contiguous_pages: contiguous_pages.as_mut(),
-                    provider: self,
-                };
-
-                let ReclaimUnprocessedGuard { splice_list, contiguous_pages, .. } = &mut guard;
+                let (splice_list, contiguous_pages) = &mut *guard;
                 let status = VmPageSpliceList::create_from_page_list(
                     supply_length,
                     contiguous_pages.as_mut(),
@@ -722,7 +712,7 @@ impl PhysicalPageProvider {
                     // Do not attempt to then supply the pages, move to the next range.
                     continue;
                 }
-                debug_assert!(guard.contiguous_pages.is_empty());
+                debug_assert!(contiguous_pages.is_empty());
 
                 // First take the VMO lock before taking our lock to ensure lock ordering is
                 // correct. As we hold a reference we know that even if racing with `on_close` this
@@ -749,7 +739,7 @@ impl PhysicalPageProvider {
                         let supply_result = cow_ref.supply_pages_locked(
                             cow_lock.token(),
                             VmCowRange::new(supply_offset, supply_length),
-                            guard.splice_list.as_mut(),
+                            splice_list.as_mut(),
                             SupplyOptions::PhysicalPageProvider,
                             deferred.as_mut(),
                             None,

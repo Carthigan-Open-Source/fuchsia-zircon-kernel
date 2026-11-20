@@ -24,8 +24,8 @@ mod tests {
         change_vmo_high_priority_count, make_committed_pager_vmo,
         make_partially_committed_pager_vmo,
     };
+    use core::mem::DropGuard;
     use core::num::NonZeroI64;
-    use core::pin::Pin;
     use fbl::{RefPtr, Vector};
     use kprint::kprintln;
     use ksync::lock;
@@ -762,39 +762,29 @@ mod tests {
         expect_eq!(1u32, vmo_cow.debug_get_populated_slots_count());
 
         {
-            // The list has to stay borrowed by `add_new_pages_locked` below, so it cannot be moved
-            // into a `zr::defer` closure; use an explicit guard instead.
-            struct CleanupList<'a> {
-                list: Pin<&'a mut VmPageDoublyLinkedList>,
-            }
-
-            impl Drop for CleanupList<'_> {
-                fn drop(&mut self) {
-                    // SAFETY: `add_new_pages_locked` takes ownership of the pages it consumed
-                    // regardless of its return value, so whatever remains on the list is still a
-                    // set of valid allocated PMM pages that have not been freed.
-                    unsafe {
-                        pmm::free_list(self.list.as_mut());
-                    }
-                }
-            }
-
             stack_pin_init!(let deferred = DeferredOps::new(&vmo_cow));
             lock!(let mut guard = vmo_cow.lock());
 
             stack_pin_init!(let list = VmPageDoublyLinkedList::new());
             let count: usize = 3;
             assert_ok!(pmm::alloc_pages(count, 0, list.as_mut()));
-            let mut cleanup = CleanupList { list };
+            let mut list = DropGuard::new(list, |list| {
+                // SAFETY: `add_new_pages_locked` takes ownership of the pages it consumed
+                // regardless of its return value, so whatever remains on the list is still a set
+                // of valid allocated PMM pages that have not been freed.
+                unsafe {
+                    pmm::free_list(list);
+                }
+            });
 
             expect_err!(
-                // SAFETY: `cleanup.list` holds freshly allocated `ALLOC`-state pages exclusively
+                // SAFETY: `list` holds freshly allocated `ALLOC`-state pages exclusively
                 // owned by this test and not in any page queue.
                 unsafe {
                     vmo_cow.add_new_pages_locked(
                         guard.as_mut().token_mut(),
                         0,
-                        cleanup.list.as_mut(),
+                        list.as_mut(),
                         CanOverwriteSlot::Empty,
                         /*zero=*/ true,
                         Some(deferred.as_mut()),

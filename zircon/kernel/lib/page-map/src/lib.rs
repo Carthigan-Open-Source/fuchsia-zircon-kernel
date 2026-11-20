@@ -22,7 +22,7 @@ use crate::vm::page::object::MAX_PIN_COUNT;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
-use core::mem::{align_of, size_of};
+use core::mem::{DropGuard, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{RefPtr, WavlTree, WavlTreeKeyable};
@@ -251,9 +251,8 @@ impl PageMap {
             MAPPING_SIZE as u64,
             /*write=*/ true,
         )?;
-        let mut unpin = zr::defer({
-            let vmo = vmo.clone();
-            move || vmo.unpin(page_offset_in_vmo as u64, MAPPING_SIZE as u64)
+        let unpin = DropGuard::new(vmo.clone(), move |vmo| {
+            vmo.unpin(page_offset_in_vmo as u64, MAPPING_SIZE as u64)
         });
 
         // Then map into the kernel aspace.
@@ -268,11 +267,8 @@ impl PageMap {
             page_offset_in_vmo as u64,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
         )?;
-        let mut unmap = zr::defer({
-            let mapping = mapping_result.mapping.clone();
-            move || {
-                let _ = mapping.destroy();
-            }
+        let unmap = DropGuard::new(mapping_result.mapping.clone(), |mapping| {
+            let _ = mapping.destroy();
         });
 
         // Fault-in the range.
@@ -283,8 +279,8 @@ impl PageMap {
             vmo,
             mapping_result.mapping,
         ))?;
-        unmap.cancel();
-        unpin.cancel();
+        DropGuard::dismiss(unmap);
+        DropGuard::dismiss(unpin);
 
         Ok(new_entry)
     }

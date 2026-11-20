@@ -8,9 +8,9 @@
 #[cfg(ktest)]
 #[unittest::suite(name = "mmu")]
 mod mmu_tests {
-    use core::cell::Cell;
     use core::convert::Infallible;
     use core::ffi::c_void;
+    use core::mem::DropGuard;
     use core::pin::Pin;
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -466,27 +466,22 @@ mod mmu_tests {
         const MAPPING_START: usize = (1usize << PGTABLE_L1_SHIFT) - MAPPING_SIZE / 2;
 
         // Allocate the pages which will be mapped into the test aspace.
-        let mapping_pages: [Cell<Option<VmPagePtr>>; MAPPING_PAGE_COUNT] =
-            [const { Cell::new(None) }; MAPPING_PAGE_COUNT];
-        let mut mapping_paddrs = [PAddr(0); MAPPING_PAGE_COUNT];
-
-        let _undo = zr::defer(|| {
-            for mapping_page in &mapping_pages {
-                if let Some(page) = mapping_page.take() {
-                    // SAFETY: `page` was allocated by `pmm::alloc_page` below and is no longer
-                    // mapped into any `ArchVmAspace`.
-                    unsafe { pmm::free_page(page) };
-                }
+        let mut mapping_pages = DropGuard::new([None; MAPPING_PAGE_COUNT], |mapping_pages| {
+            for page in mapping_pages.into_iter().flatten() {
+                // SAFETY: `page` was allocated by `pmm::alloc_page` below and is no longer
+                // mapped into any `ArchVmAspace`.
+                unsafe { pmm::free_page(page) };
             }
         });
+        let mut mapping_paddrs = [PAddr(0); MAPPING_PAGE_COUNT];
 
         for (i, mapping_paddr) in mapping_paddrs.iter_mut().enumerate() {
             let (page, paddr) = unwrap_ok!(pmm::alloc_page(0));
-            mapping_pages[i].set(Some(page));
+            mapping_pages[i] = Some(page);
             *mapping_paddr = paddr;
         }
 
-        let _cleanup_node = zr::defer(|| {
+        let _cleanup_node = DropGuard::new((), |()| {
             while let Some(page_nn) = with_node(|node| node.pop_front()) {
                 // SAFETY: Every entry in `NODE` was freshly allocated via `pmm::alloc_page` below
                 // and was never consumed by an `ArchVmAspace`.
@@ -788,9 +783,7 @@ mod mmu_tests {
                 assert_ok!(mapping_result.mapping.map_range(0, ALLOC_SIZE, false, false));
 
                 let va = mapping_result.base;
-                let mapping = mapping_result.mapping;
-
-                let _cleanup_mapping = zr::defer(|| {
+                let _cleanup_mapping = DropGuard::new(mapping_result.mapping, |mapping| {
                     let _ = mapping.destroy();
                 });
 
@@ -843,7 +836,7 @@ mod mmu_tests {
                 // SAFETY: `thread` was just created and has not been resumed yet.
                 unsafe { thread.resume() };
 
-                let _cleanup_thread = zr::defer(|| {
+                let _cleanup_thread = DropGuard::new(thread, |thread| {
                     state.running.store(false, Ordering::SeqCst);
                     // SAFETY: `thread` was resumed above and is joined once here.
                     assert!(unsafe { thread.join(InstantMono::INFINITE) }.is_ok());
@@ -881,7 +874,7 @@ mod mmu_tests {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
-        let _cleanup_aspace = zr::defer(|| {
+        let aspace = DropGuard::new(aspace, |aspace| {
             assert!(aspace.destroy().is_ok());
         });
 
@@ -909,8 +902,7 @@ mod mmu_tests {
                 arch_rw_flags,
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
-            let mapping = mapping_result.mapping;
-            let _cleanup_mapping = zr::defer(|| {
+            let _cleanup_mapping = DropGuard::new(mapping_result.mapping, |mapping| {
                 assert!(mapping.destroy().is_ok());
             });
 
@@ -943,9 +935,8 @@ mod mmu_tests {
                 SMALL_PAGES_U64 * PAGE_SIZE_U64,
             ));
             assert_ok!(vmo.commit_range_pinned(0, SMALL_PAGES_U64 * PAGE_SIZE_U64, false));
-            let vmo_for_unpin = vmo.clone();
-            let _unpin = zr::defer(|| {
-                vmo_for_unpin.unpin(0, SMALL_PAGES_U64 * PAGE_SIZE_U64);
+            let vmo = DropGuard::new(vmo, |vmo| {
+                vmo.unpin(0, SMALL_PAGES_U64 * PAGE_SIZE_U64);
             });
 
             let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
@@ -958,8 +949,7 @@ mod mmu_tests {
                 arch_rw_flags,
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
-            let mapping = mapping_result.mapping;
-            let _cleanup_mapping = zr::defer(|| {
+            let _cleanup_mapping = DropGuard::new(mapping_result.mapping, |mapping| {
                 assert!(mapping.destroy().is_ok());
             });
 
@@ -989,9 +979,8 @@ mod mmu_tests {
             ));
             assert_ok!(vmo.commit_range(0, SMALL_PAGES_U64 * PAGE_SIZE_U64));
             assert_ok!(vmo.commit_range_pinned(PAGE_SIZE_U64, 2 * PAGE_SIZE_U64, false));
-            let vmo_for_unpin = vmo.clone();
-            let _unpin = zr::defer(|| {
-                vmo_for_unpin.unpin(PAGE_SIZE_U64, 2 * PAGE_SIZE_U64);
+            let vmo = DropGuard::new(vmo, |vmo| {
+                vmo.unpin(PAGE_SIZE_U64, 2 * PAGE_SIZE_U64);
             });
 
             let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
@@ -1004,8 +993,7 @@ mod mmu_tests {
                 arch_rw_flags,
             ));
             assert_ok!(mapping_result.mapping.map_range(0, SMALL_PAGES * PAGE_SIZE, false, false));
-            let mapping = mapping_result.mapping;
-            let _cleanup_mapping = zr::defer(|| {
+            let _cleanup_mapping = DropGuard::new(mapping_result.mapping, |mapping| {
                 assert!(mapping.destroy().is_ok());
             });
 
@@ -1043,10 +1031,9 @@ mod mmu_tests {
             for i in (0..ALT_PAGES_U64).step_by(2) {
                 assert_ok!(vmo.commit_range_pinned(i * PAGE_SIZE_U64, PAGE_SIZE_U64, false));
             }
-            let vmo_for_unpin = vmo.clone();
-            let _unpin = zr::defer(|| {
+            let vmo = DropGuard::new(vmo, |vmo| {
                 for i in (0..ALT_PAGES_U64).step_by(2) {
-                    vmo_for_unpin.unpin(i * PAGE_SIZE_U64, PAGE_SIZE_U64);
+                    vmo.unpin(i * PAGE_SIZE_U64, PAGE_SIZE_U64);
                 }
             });
 
@@ -1060,8 +1047,7 @@ mod mmu_tests {
                 arch_rw_flags,
             ));
             assert_ok!(mapping_result.mapping.map_range(0, ALT_PAGES * PAGE_SIZE, false, false));
-            let mapping = mapping_result.mapping;
-            let _cleanup_mapping = zr::defer(|| {
+            let _cleanup_mapping = DropGuard::new(mapping_result.mapping, |mapping| {
                 assert!(mapping.destroy().is_ok());
             });
 

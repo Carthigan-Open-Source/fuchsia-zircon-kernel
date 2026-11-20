@@ -10,6 +10,8 @@
 #[unittest::suite(name = "lockup_detector")]
 mod lockup_detector_tests {
     use core::ffi::CStr;
+    #[cfg(target_arch = "aarch64")]
+    use core::mem::DropGuard;
     use core::ptr;
     use core::sync::atomic::Ordering;
 
@@ -241,7 +243,7 @@ mod lockup_detector_tests {
             const NAME: &[u8] = b"lockup_detector test";
             let root_vmar = unwrap_some!(VmAspace::kernel_aspace().root_vmar());
             let vmar = unwrap_ok!(root_vmar.create_sub_vmar(0, REGION_SIZE, 0, VMAR_FLAGS, NAME));
-            let _vmar_cleanup = defer(|| {
+            let vmar = DropGuard::new(vmar, |vmar| {
                 let _ = vmar.destroy();
             });
 

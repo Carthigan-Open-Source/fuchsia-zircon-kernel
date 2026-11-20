@@ -12,6 +12,7 @@ use crate::object::{
 use crate::user_copy::{UserInOutPtr, UserOutPtr};
 use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::VmObject;
+use core::mem::DropGuard;
 use fbl::RefPtr;
 use syscalls_macro::syscall;
 use zx_status::Status;
@@ -57,8 +58,7 @@ pub fn sys_vmar_allocate(
     let (handle, new_rights) = vmar.allocate(offset, size, options)?;
 
     // Setup a handler to destroy the new VMAR if the syscall is unsuccessful.
-    let vmar_dispatcher = handle.dispatcher().clone();
-    let mut cleanup_handler = zr::defer(|| {
+    let vmar_dispatcher = DropGuard::new(handle.dispatcher().clone(), |vmar_dispatcher| {
         let _ = vmar_dispatcher.destroy();
     });
 
@@ -67,7 +67,7 @@ pub fn sys_vmar_allocate(
     // Create a handle and attach the dispatcher to it
     *child_vmar = handle.make_and_add_handle(new_rights)?;
 
-    cleanup_handler.cancel();
+    DropGuard::dismiss(vmar_dispatcher);
     Ok(())
 }
 
@@ -179,8 +179,7 @@ fn vmar_map_common(
     let map_result = vmar.map(vmar_offset, vmo, vmo_offset, len, options)?;
 
     // Setup a handler to destroy the new mapping if the syscall is unsuccessful.
-    let mapping = map_result.mapping;
-    let mut cleanup_handler = zr::defer(|| {
+    let mapping = DropGuard::new(map_result.mapping, |mapping| {
         let _ = mapping.destroy();
     });
 
@@ -193,8 +192,7 @@ fn vmar_map_common(
 
     mapped_addr.copy_to_user(&map_result.base)?;
 
-    cleanup_handler.cancel();
-    drop(cleanup_handler);
+    let mapping = DropGuard::dismiss(mapping);
 
     // This mapping will now always be used via the aspace so it is free to be merged into different
     // actual mapping objects.

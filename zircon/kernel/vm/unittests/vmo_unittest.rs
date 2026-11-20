@@ -47,7 +47,7 @@ mod vmo_rs {
     };
     use core::cell::Cell;
     use core::ffi::c_void;
-    use core::mem::MaybeUninit;
+    use core::mem::{DropGuard, MaybeUninit};
     use core::num::NonZeroI64;
     use core::{ptr, slice};
     use debug::dprintf;
@@ -3071,16 +3071,12 @@ mod vmo_rs {
                 )
             });
 
-            struct DeferCleanupMapping(*mut c_void);
-            impl Drop for DeferCleanupMapping {
-                fn drop(&mut self) {
-                    // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is
-                    // pinned by a pin this code owns, and nothing uses that mapping any more.
-                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0.addr()) };
-                    assert!(res.is_ok());
-                }
-            }
-            let _defer_cleanup_mapping = DeferCleanupMapping(ptr);
+            let _defer_cleanup_mapping = DropGuard::new(ptr, |ptr| {
+                // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned
+                // by a pin this code owns, and nothing uses that mapping any more.
+                let res = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+                assert!(res.is_ok());
+            });
             let base: *mut u8 = ptr.cast();
             // SAFETY: `base` points to a committed mapping of `alloc_size` bytes.
             let base = unsafe { slice::from_raw_parts_mut(base, alloc_size as usize) };
@@ -3783,16 +3779,12 @@ mod vmo_rs {
                     ARCH_RW_FLAGS,
                 )
             });
-            struct DeferCleanupMapping(*mut c_void);
-            impl Drop for DeferCleanupMapping {
-                fn drop(&mut self) {
-                    // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is
-                    // pinned by a pin this code owns, and nothing uses that mapping any more.
-                    let res = unsafe { VmAspace::kernel_aspace().free_region(self.0.addr()) };
-                    assert!(res.is_ok());
-                }
-            }
-            let _cleanup_mapping = DeferCleanupMapping(ptr);
+            let _cleanup_mapping = DropGuard::new(ptr, |ptr| {
+                // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned
+                // by a pin this code owns, and nothing uses that mapping any more.
+                let res = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+                assert!(res.is_ok());
+            });
 
             expect_ok!(vmo.zero_range(0, 2 * PAGE_SIZE));
         });
@@ -4510,16 +4502,12 @@ mod vmo_rs {
                 ARCH_RW_FLAGS,
             )
         });
-        struct DeferCleanupMapping(usize);
-        impl Drop for DeferCleanupMapping {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` is in a mapping of the root VMAR whose whole VMO range is pinned
-                // by a pin this code owns, and nothing uses that mapping any more.
-                let status = unsafe { VmAspace::kernel_aspace().free_region(self.0) };
-                assert!(status.is_ok());
-            }
-        }
-        let _cleanup_mapping = DeferCleanupMapping(ptr as usize);
+        let _cleanup_mapping = DropGuard::new(ptr, |ptr| {
+            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
+            // pin this code owns, and nothing uses that mapping any more.
+            let status = unsafe { VmAspace::kernel_aspace().free_region(ptr.addr()) };
+            assert!(status.is_ok());
+        });
 
         // Show that this is indeed a unidirectional clone, and that the kernel mapping will be
         // subject to the attempted unmap.
@@ -5025,7 +5013,7 @@ mod vmo_rs {
         // SAFETY: Running on an initialized thread.
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
         let destroy_ok = Cell::new(false);
-        let mut cleanup_aspace = zr::defer(|| {
+        let aspace = DropGuard::new(aspace, |aspace| {
             // SAFETY: It is sound to restore the previous address space.
             unsafe { vmm::set_active_aspace(old_aspace) };
             destroy_ok.set(aspace.destroy().is_ok());
@@ -5051,8 +5039,8 @@ mod vmo_rs {
         // fill with known pattern and test
         expect_true!(fill_and_test_user(uptr, alloc_size));
 
-        // cleanup_aspace destroys the whole space now.
-        cleanup_aspace.call();
+        // Dropping `aspace` restores the old address space and destroys this one now.
+        drop(aspace);
         expect_true!(destroy_ok.get());
     }
 
@@ -5207,8 +5195,7 @@ mod vmo_rs {
                 ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
             )
         );
-        let mapping = result.mapping;
-        let _cleanup = zr::defer(|| {
+        let mapping = DropGuard::new(result.mapping, |mapping| {
             let _ = mapping.destroy();
         });
         assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
@@ -5523,7 +5510,7 @@ mod vmo_rs {
         // SAFETY: Running on an initialized thread.
         let old_aspace = unsafe { thread::current_active_aspace_ptr() };
         let destroy_ok = Cell::new(false);
-        let mut cleanup_aspace = zr::defer(|| {
+        let aspace = DropGuard::new(aspace, |aspace| {
             // SAFETY: It is sound to restore the previous address space.
             unsafe { vmm::set_active_aspace(old_aspace) };
             destroy_ok.set(aspace.destroy().is_ok());
@@ -5640,7 +5627,7 @@ mod vmo_rs {
         let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize - map_size_usize]));
         expect_true!(fill_init[..size_usize - map_size_usize] == *buf_init);
 
-        cleanup_aspace.call();
+        drop(aspace);
         expect_true!(destroy_ok.get());
     }
 

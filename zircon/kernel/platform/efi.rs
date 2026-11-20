@@ -16,7 +16,7 @@ use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::{Type, VmAspace};
 use crate::vm::vm_object_physical::VmObjectPhysical;
 use crate::vm::vmm;
-use core::mem::{align_of, size_of};
+use core::mem::{DropGuard, align_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use debug::dprintf;
@@ -261,9 +261,8 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     let Some(efi_aspace) = VmAspace::create(Type::LowKernel, b"uefi") else {
         return Err(Status::NO_RESOURCES);
     };
-    let aspace_for_cleanup = efi_aspace.clone();
-    let mut cleanup = zr::defer(move || {
-        let _ = aspace_for_cleanup.destroy();
+    let efi_aspace = DropGuard::new(efi_aspace, |efi_aspace| {
+        let _ = efi_aspace.destroy();
     });
 
     // SAFETY: `efi_memory_attributes` is non-null and points to `size` bytes of hand-off memory
@@ -327,7 +326,7 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         Ok(())
     })?;
 
-    cleanup.cancel();
+    let efi_aspace = DropGuard::dismiss(efi_aspace);
     EFI_SYSTEM_TABLE_SET.store(true, Ordering::Relaxed);
     EFI_SYSTEM_TABLE.store(efi_system_table, Ordering::Relaxed);
     EFI_ASPACE.store(RefPtr::into_raw(efi_aspace).cast_mut(), Ordering::Release);

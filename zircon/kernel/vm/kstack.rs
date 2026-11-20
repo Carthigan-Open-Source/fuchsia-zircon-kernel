@@ -16,7 +16,7 @@ use crate::counters::define_kcounter;
 use crate::thread_stack::internal::STACK_GUARD_REGION_SIZE;
 use boot_options::BootOptions;
 use core::ffi::{c_int, c_void};
-use core::mem::MaybeUninit;
+use core::mem::{DropGuard, MaybeUninit};
 use core::ops::Deref;
 use core::ptr;
 use debug::{dprintf, ltracef};
@@ -163,7 +163,7 @@ fn map(
 
     // destroy the vmar if we early abort
     // this will also clean up any mappings that may get placed on the vmar
-    let mut vmar_cleanup = zr::defer(|| {
+    let kstack_vmar = DropGuard::new(kstack_vmar, |kstack_vmar| {
         let _ = kstack_vmar.destroy();
     });
 
@@ -195,8 +195,7 @@ fn map(
 
     // Cancel the cleanup handler on the vmar since we're about to save a
     // reference to it.
-    vmar_cleanup.cancel();
-    drop(vmar_cleanup);
+    let kstack_vmar = DropGuard::dismiss(kstack_vmar);
 
     // save the relevant bits
     map.vmar = Some(kstack_vmar);

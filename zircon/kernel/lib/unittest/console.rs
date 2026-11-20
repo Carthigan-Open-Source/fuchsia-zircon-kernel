@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::{c_int, c_void};
+use core::mem::DropGuard;
 use core::pin::Pin;
 use core::slice;
 
@@ -190,7 +191,7 @@ fn run_testcase_in_thread(testcase: &'static TestSuiteRegistration, repeat: usiz
             return false;
         }
     };
-    let _destroy_aspace = zr::defer(|| {
+    let aspace = DropGuard::new(aspace, |aspace| {
         let destroy_status = aspace.destroy();
         debug_assert!(destroy_status.is_ok());
     });
