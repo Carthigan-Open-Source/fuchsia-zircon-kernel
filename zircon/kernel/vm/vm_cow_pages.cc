@@ -543,8 +543,8 @@ class VmCowPages::TreeWalkCursor
         if (VmCowPages* child_parent = child.locked().parent_locked()) {
           LockedPtr parent(child_parent);
           Guard<CriticalMutex> guard{&lock_};
-          // If nothing raced then the parent of child should still be cur_.
-          if (parent.get() == cur_) {
+          // If nothing raced then cur_ has not moved and the parent of child should still be cur_.
+          if (!cur_moved_ && parent.get() == cur_) {
             // Both cur_ and child must be in the alive state, otherwise cur_ would have been
             // updated on a dead transition. The fact that a dead transition has not occurred, and
             // that child lock must be acquired to perform said transition, is why it is safe for us
@@ -555,6 +555,9 @@ class VmCowPages::TreeWalkCursor
             MoveCurLocked(&parent.locked(), &child.locked(),
                           cumulative_parent_offset_ + child.locked().parent_offset_locked(),
                           (debug_depth_ + 1));
+            // We are returning cur_locked_ directly without calling UpdateCurLocked, so clear
+            // cur_moved_ now that we hold the lock on the new cur_.
+            cur_moved_ = false;
             cur_locked_ = ktl::move(child);
             // cur_ is updated and cur_locked_ holds a lock acquired with the correct order so we
             // can directly return and do not need to use UpdateCurLocked to reacquire.
@@ -562,13 +565,21 @@ class VmCowPages::TreeWalkCursor
           }
         }
       }
-      // We raced with a modification to the tree. This modification will have set the new value of
-      // cur_ (possibly to nullptr if the cursor has been deleted), and we call UpdateCurLocked to
-      // retrieve this and then go around the loop and check again for a child.
-    } while (UpdateCurLocked());
-    // Only reach here if UpdateCurLocked returns false, which only happens if the cursor was
-    // deleted, in which case we definitely have no child.
-    return false;
+      // We raced with a modification to the tree. This modification may have moved cur_ to a new
+      // un-visited node (e.g. via a hidden parent merge or node removal) or deleted the cursor.
+      // Re-acquire cur_locked_ via UpdateCurLocked to see what happened.
+      const UpdateResult result = UpdateCurLocked();
+      if (result == UpdateResult::Invalid) {
+        // Cursor was deleted, so iteration is complete.
+        return false;
+      }
+      if (result == UpdateResult::Moved) {
+        // cur_ was re-homed onto a different, un-visited node while the lock was dropped. Return
+        // true so the caller visits this node rather than advancing past it.
+        return true;
+      }
+      // cur_ did not move (e.g. only its front child changed), so loop and check again for a child.
+    } while (true);
   }
 
   // Move the cursor to the next un-visited sibling, skipping any children of the current node.
@@ -584,7 +595,7 @@ class VmCowPages::TreeWalkCursor
       // re-lock) cur_.
       MoveToNextSibling(&cur.locked());
     }
-    return UpdateCurLocked();
+    return UpdateCurLocked() != UpdateResult::Invalid;
   }
 
   // Retrieves the offset that projects an offset from the starting node into an offset in the
@@ -673,9 +684,15 @@ class VmCowPages::TreeWalkCursor
     }
   }
 
+  enum class UpdateResult : uint8_t {
+    Invalid,
+    Unchanged,
+    Moved,
+  };
+
   // Updates cur_locked_ to be what is in cur_. This is used to resolve scenarios where the lock to
   // current needs to be dropped, and hence a racing deletion might move it.
-  bool UpdateCurLocked() TA_EXCL(lock_) {
+  UpdateResult UpdateCurLocked() TA_EXCL(lock_) {
     // We must do this loop as the lock ordering is vmo->cursor and so in between dropping the
     // cursor lock to acquire cur_locked_, cur_ could move again.
     Guard<CriticalMutex> guard{&lock_};
@@ -688,7 +705,7 @@ class VmCowPages::TreeWalkCursor
       cur_locked.release();
       // Cursor was deleted.
       if (!cur_) {
-        return false;
+        return UpdateResult::Invalid;
       }
       cur = fbl::MakeRefPtrUpgradeFromRaw(cur_, lock_);
       guard.CallUnlocked([&cur, &cur_locked]() { cur_locked = LockedPtr(cur.get()); });
@@ -697,8 +714,10 @@ class VmCowPages::TreeWalkCursor
     // destroyed without our backlink being updated, which would require someone else to acquire the
     // lock first. All this is only true if the object is presently in the Alive state.
     DEBUG_ASSERT(cur_locked.locked().life_cycle_locked() == LifeCycle::Alive);
+    const bool moved = cur_moved_;
+    cur_moved_ = false;
     cur_locked_ = ktl::move(cur_locked);
-    return true;
+    return moved ? UpdateResult::Moved : UpdateResult::Unchanged;
   }
 
   // Erase the cursor, removing all the backlinks.
@@ -726,6 +745,7 @@ class VmCowPages::TreeWalkCursor
     new_cur->cur_cursor_list_.push_back(this);
     debug_depth_ = new_depth;
     cur_ = new_cur;
+    cur_moved_ = true;
   }
 
   // Reset and invalidate the cursor.
@@ -771,6 +791,10 @@ class VmCowPages::TreeWalkCursor
   // change, using AssertHeld is dangerous as it can provide a false sense of correctness.
   VmCowPages* root_ TA_GUARDED(lock_) = nullptr;
   VmCowPages* cur_ TA_GUARDED(lock_) = nullptr;
+  // Set whenever MoveCurLocked updates cur_, and cleared once the cursor owner holds cur_locked_
+  // for the new node. Used by NextChild to distinguish cur_ remaining on the same node from cur_
+  // having been re-homed to an un-visited node while cur_locked_ was dropped.
+  bool cur_moved_ TA_GUARDED(lock_) = false;
 
   // Probably depth of cur_ with respect to root_. As the cow-pages has a fine-grained lock, there
   // is a chance that a node outside of the lock races and it becomes inaccurate.
