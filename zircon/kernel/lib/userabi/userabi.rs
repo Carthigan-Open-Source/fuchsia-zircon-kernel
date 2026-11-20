@@ -16,6 +16,8 @@ use crate::counters::{
     ARENA_VMO_NAME, CounterArena, CounterDesc, DESCRIPTOR_VMO_NAME, define_kcounter,
 };
 use crate::crashlog::crashlog_stash;
+#[cfg(enable_entropy_collector_test)]
+use crate::crypto::entropy::{ENTROPY_VMO, ENTROPY_VMO_STREAM_SIZE, ENTROPY_WAS_LOST};
 use crate::instrumentation::InstrumentationData;
 use crate::object::{
     ChannelDispatcher, HandleOwner, InitialMutability, JobDispatcher, KernelHandle, LogDispatcher,
@@ -33,6 +35,8 @@ use core::ffi::{c_char, c_int, c_void};
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::from_mut;
+#[cfg(enable_entropy_collector_test)]
+use core::sync::atomic::Ordering;
 use core::{mem, slice};
 use debug::{dprintf, kernel_oops};
 use elf::{initial_stack_pointer, map_handoff_elf};
@@ -40,8 +44,6 @@ use fbl::{RefPtr, Vector};
 use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
 use userabi_ffi::boot_options_show;
-#[cfg(enable_entropy_collector_test)]
-use userabi_ffi::{entropy_vmo, entropy_vmo_stream_size, entropy_was_lost};
 use zr::{defer, slice_from_raw_parts_mut};
 use zx_status::Status;
 #[cfg(target_arch = "x86_64")]
@@ -371,11 +373,17 @@ fn bootstrap_vmos(
 
     #[cfg(enable_entropy_collector_test)]
     {
-        if entropy_was_lost() {
+        if ENTROPY_WAS_LOST.load(Ordering::Relaxed) {
             return Err(Status::NO_MEMORY);
         }
-        let entropy_handle =
-            get_vmo_handle(entropy_vmo().as_deref(), true, entropy_vmo_stream_size())?;
+        // SAFETY: `setup_entropy_vmo` initializes `ENTROPY_VMO` at `LK_INIT_LEVEL_VM + 1` before
+        // `userboot_init` runs, and never mutates it afterwards.
+        let entropy_vmo = unsafe { (*ENTROPY_VMO.0.get()).as_deref().map(Deref::deref) };
+        let entropy_handle = get_vmo_handle(
+            entropy_vmo,
+            true,
+            ENTROPY_VMO_STREAM_SIZE.load(Ordering::Relaxed) as u64,
+        )?;
         push_handle(entropy_handle);
     }
 

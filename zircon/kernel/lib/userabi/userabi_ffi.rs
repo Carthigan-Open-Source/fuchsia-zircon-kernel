@@ -6,10 +6,6 @@
 
 use super::VDso;
 use crate::vm::vm_object::VmObject;
-#[cfg(enable_entropy_collector_test)]
-use core::ffi::c_void;
-#[cfg(enable_entropy_collector_test)]
-use fbl::RefPtr;
 use libc::stdio::FILE;
 use zx_types::zx_ticks_t;
 
@@ -18,33 +14,10 @@ pub fn boot_options_show(defaults: bool, out: &FILE) {
     unsafe { cpp_boot_options_show(defaults, out) }
 }
 
-#[cfg(enable_entropy_collector_test)]
-pub fn entropy_was_lost() -> bool {
-    // SAFETY: Reads the global `entropy_was_lost` flag.
-    unsafe { cpp_entropy_was_lost() }
-}
-
-#[cfg(enable_entropy_collector_test)]
-pub fn entropy_vmo() -> Option<RefPtr<VmObject>> {
-    // SAFETY: `cpp_entropy_vmo` exports a reference to `entropy_vmo` or returns null.
-    unsafe { VmObject::from_raw(cpp_entropy_vmo().cast()) }
-}
-
-#[cfg(enable_entropy_collector_test)]
-pub fn entropy_vmo_stream_size() -> u64 {
-    // SAFETY: Reads the global `entropy_vmo_stream_size`.
-    unsafe { cpp_entropy_vmo_stream_size() as u64 }
-}
-
 unsafe extern "C" {
     fn cpp_boot_options_show(defaults: bool, out: *const FILE);
-    #[cfg(enable_entropy_collector_test)]
-    fn cpp_entropy_was_lost() -> bool;
-    #[cfg(enable_entropy_collector_test)]
-    fn cpp_entropy_vmo() -> *mut c_void;
-    #[cfg(enable_entropy_collector_test)]
-    fn cpp_entropy_vmo_stream_size() -> usize;
 }
+
 /// FFI entry point for [`VDso::vmo_is_vdso`]. C++ passes a non-null `const VmObject*`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vdso_vmo_is_vdso(vmo: &VmObject) -> bool {

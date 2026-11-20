@@ -61,34 +61,19 @@ mod enabled {
     // not to synchronize threads.
     static ENTROPY_LEN: AtomicUsize = AtomicUsize::new(0);
 
-    /// Wrapper around `Option<RefPtr<VmObjectPaged>>` with the exact pointer layout of C++
-    /// `fbl::RefPtr<VmObjectPaged>`.
+    /// Wrapper around `Option<RefPtr<VmObjectPaged>>` for the global `ENTROPY_VMO` static.
     #[repr(transparent)]
-    pub struct EntropyVmo(UnsafeCell<Option<RefPtr<VmObjectPaged>>>);
-
-    // `ENTROPY_VMO` is read from C++ as a `fbl::RefPtr<VmObjectPaged>`, so it must be exactly one
-    // pointer wide.
-    zr::static_assert_size_and_align!(
-        EntropyVmo,
-        core::mem::size_of::<*const ()>(),
-        core::mem::align_of::<*const ()>(),
-    );
+    pub struct EntropyVmo(pub UnsafeCell<Option<RefPtr<VmObjectPaged>>>);
 
     // SAFETY: `VmObjectPaged` is an internally synchronized C++ object with an atomic refcount,
     // and `ENTROPY_VMO` is written once in `setup_entropy_vmo` (`LK_INIT_LEVEL_VM + 1`) before
     // `userboot` reads it.
     unsafe impl Sync for EntropyVmo {}
 
-    // These statics are read from C++ in order to pass the `VmObject` on to userboot (where it's
-    // added to the filesystem): `lib/crypto/entropy/quality_test.h` declares
-    // `crypto::entropy::entropy_vmo`, `entropy_vmo_stream_size` and `entropy_was_lost` with
-    // `__asm__` labels matching the `export_name`s below, so `cpp_entropy_*()` in
-    // `kernel/lib/userabi/userabi_ffi.cc` resolves directly to these definitions.
-    #[unsafe(export_name = "rust_crypto_entropy_vmo")]
+    // These statics are read in `kernel/lib/userabi/userabi.rs`, in order to pass the `VmObject`
+    // on to userboot (where it's added to the filesystem).
     pub static ENTROPY_VMO: EntropyVmo = EntropyVmo(UnsafeCell::new(None));
-    #[unsafe(export_name = "rust_crypto_entropy_vmo_stream_size")]
     pub static ENTROPY_VMO_STREAM_SIZE: AtomicUsize = AtomicUsize::new(0);
-    #[unsafe(export_name = "rust_crypto_entropy_was_lost")]
     pub static ENTROPY_WAS_LOST: AtomicBool = AtomicBool::new(false);
 
     fn setup_entropy_vmo(_level: init::LkInitLevel) {

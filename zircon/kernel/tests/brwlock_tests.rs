@@ -18,6 +18,7 @@ mod brwlock_tests {
     use unittest::{assert_true, expect_eq, expect_le, expect_ok, expect_true, subtest};
     use zx_status::Status;
 
+    use crate::crypto::global_prng;
     use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::mp::get_online_mask;
     use crate::kernel::scheduler::BaseProfile;
@@ -27,10 +28,6 @@ mod brwlock_tests {
     use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask, highest_cpu_set, lowest_cpu_set};
     use crate::ksync_kernel::{TrackedBrwLockNoPi, TrackedBrwLockPi};
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
-
-    unsafe extern "C" {
-        fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
-    }
 
     /// Use a delay spinner to create fine grained delays between 0 and 1msec
     fn rand_delay(rng: &mut SmallRng) {
@@ -230,10 +227,7 @@ mod brwlock_tests {
 
         fn reader_worker(&self) {
             let mut seed = [0u8; 32];
-            // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
-            unsafe {
-                cpp_global_prng_draw(seed.as_mut_ptr(), seed.len());
-            }
+            global_prng::draw(&mut seed);
             let mut rng = SmallRng::from_seed(seed);
 
             // `Relaxed` is sufficient for polling the one-way `kill` flag in a loop and for
@@ -252,10 +246,7 @@ mod brwlock_tests {
 
         fn writer_worker(&self) {
             let mut seed = [0u8; 32];
-            // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
-            unsafe {
-                cpp_global_prng_draw(seed.as_mut_ptr(), seed.len());
-            }
+            global_prng::draw(&mut seed);
             let mut rng = SmallRng::from_seed(seed);
 
             // `Relaxed` is sufficient for polling the one-way `kill` flag in a loop and for

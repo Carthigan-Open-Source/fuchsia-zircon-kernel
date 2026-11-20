@@ -23,12 +23,6 @@ __BEGIN_CDECLS
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_boot_options_show(bool defaults, FILE* out);
 
-#if ENABLE_ENTROPY_COLLECTOR_TEST
-FFI_ALWAYS_INLINE bool cpp_entropy_was_lost();
-FFI_ALWAYS_INLINE VmObject* cpp_entropy_vmo();
-FFI_ALWAYS_INLINE size_t cpp_entropy_vmo_stream_size();
-#endif
-
 __END_CDECLS
 
 #endif  // _KERNEL

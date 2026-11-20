@@ -4,163 +4,57 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <assert.h>
 #include <lib/crypto/entropy_pool.h>
 #include <lib/crypto/prng.h>
 #include <lib/crypto/prng_ffi.h>
-#include <lib/fit/defer.h>
-#include <string.h>
-#include <zircon/compiler.h>
-#include <zircon/errors.h>
-#include <zircon/types.h>
+#include <lib/jitterentropy/jitterentropy.h>
+#include <lib/object-constants.h>
 
-#include <explicit-memory/bytes.h>
-#include <kernel/ffi.h>
-#include <kernel/mutex.h>
-#include <ktl/atomic.h>
-#include <ktl/bit.h>
-#include <ktl/memory.h>
-#include <ktl/span.h>
-#include <ktl/utility.h>
-#include <openssl/chacha.h>
 #include <openssl/sha.h>
 
 #include <ktl/enforce.h>
 
+// The Rust implementation mirrors these layouts; keep them in sync with
+// //zircon/kernel/lib/object-constants/include/lib/object-constants.h.
+static_assert(sizeof(crypto::Prng) == kPrngSize);
+static_assert(alignof(crypto::Prng) == kPrngAlign);
+static_assert(sizeof(crypto::EntropyPool) == kEntropyPoolSize);
+static_assert(alignof(crypto::EntropyPool) == kEntropyPoolAlign);
+static_assert(sizeof(SHA256_CTX) == kSha256CtxSize);
+static_assert(alignof(SHA256_CTX) == kSha256CtxAlign);
+static_assert(sizeof(struct rand_data) == kJitterentropyRandDataSize);
+static_assert(alignof(struct rand_data) == kJitterentropyRandDataAlign);
+
 namespace crypto {
-namespace {
 
-const uint128_t kNonceOverflow = ((uint128_t)1ULL) << 96;
-
-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "must be LE");
-
-}  // namespace
-
-Prng::Prng(const void* data, size_t size) : Prng(data, size, NonThreadSafeTag()) {
-  BecomeThreadSafe();
+Prng::Prng(const void* data, size_t size) {
+  rust_crypto_prng_init(&storage_, static_cast<const uint8_t*>(data), size,
+                        /*thread_safe=*/true);
 }
 
-Prng::Prng(const void* data, size_t size, NonThreadSafeTag tag) : nonce_(0), accumulated_(0) {
-  AddEntropy(data, size);
+Prng::Prng(const void* data, size_t size, NonThreadSafeTag) {
+  rust_crypto_prng_init(&storage_, static_cast<const uint8_t*>(data), size,
+                        /*thread_safe=*/false);
 }
 
-Prng::~Prng() {
-  Guard<SpinLock, IrqSave> spinlock_guard(&pool_lock_);
-  nonce_ = 0;
-}
+Prng::~Prng() { rust_crypto_prng_destroy(this); }
 
 void Prng::AddEntropy(const void* data, size_t size) {
-  DEBUG_ASSERT(data || size == 0);
-  ASSERT(size <= kMaxEntropy);
-
-  // Concurrent calls to |AddEntropy| must run sequentially.
-  Guard<Mutex> add_entropy_guard(&add_entropy_lock_);
-  EntropyPool pool;
-  {
-    Guard<SpinLock, IrqSave> pool_guard(&pool_lock_);
-    pool = pool_.Clone();
-  }
-
-  pool.Add(ktl::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data), size));
-
-  {
-    Guard<SpinLock, IrqSave> pool_guard(&pool_lock_);
-    pool_ = ktl::move(pool);
-  }
-
-  // Increment how much entropy has been added, and signal if we have enough.
-  size_t total_entropy = accumulated_.fetch_add(size) + size;
-  if (is_thread_safe() && total_entropy >= kMinEntropy) {
-    ready_->Signal();
-  }
+  rust_crypto_prng_add_entropy(this, static_cast<const uint8_t*>(data), size);
 }
 
-// AddEntropy() with NULL input effectively reseeds with hash of current key.
-void Prng::SelfReseed() { AddEntropy(nullptr, 0); }
+void Prng::SelfReseed() { rust_crypto_prng_self_reseed(this); }
 
 void Prng::Draw(void* out, size_t size) {
-  DEBUG_ASSERT(out || size == 0);
-  ASSERT(size <= kMaxDrawLen);
-  // Wait if other threads should add entropy.
-  if (is_thread_safe() && accumulated_.load() < kMinEntropy) {
-    ready_->Wait();
-  }
-  // Save these on the stack, but guarantee we clean them up
-  EntropyPool pool;
-  uint128_t nonce;
-  auto cleanup = fit::defer([&] { mandatory_memset(&nonce, 0, sizeof(nonce)); });
-  {
-    Guard<SpinLock, IrqSave> pool_guard(&pool_lock_);
-    nonce = ++nonce_;
-    pool = pool_.Clone();
-  }
-  ASSERT(nonce < kNonceOverflow);
-  uint8_t* nonce_u8 = reinterpret_cast<uint8_t*>(&nonce);
-  uint8_t* buf = reinterpret_cast<uint8_t*>(out);
-
-  // We randomize |buf| by encrypting it with a key that is never exposed to
-  // the caller, and a 96-bit nonce that changes on each call.  We don't zero
-  // |buf| because the encrypted output meets the criteria of the PRNG
-  // regardless of its original contents.  We reset the counter to 0 on each
-  // request; it can't overflow because of the limit on the overall size.
-  CRYPTO_chacha_20(buf, buf, size, pool.contents().data(), nonce_u8, 0);
+  rust_crypto_prng_draw(this, static_cast<uint8_t*>(out), size);
 }
 
 uint64_t Prng::RandInt(uint64_t exclusive_upper_bound) {
-  ASSERT(exclusive_upper_bound != 0);
-
-  const uint log2 = static_cast<uint>(ktl::bit_width(exclusive_upper_bound - 1));
-  const size_t mask =
-      (log2 != sizeof(uint64_t) * CHAR_BIT) ? (uint64_t(1) << log2) - 1 : UINT64_MAX;
-  DEBUG_ASSERT(exclusive_upper_bound - 1 <= mask);
-
-  // This loop should terminate very fast, since the probability that the
-  // drawn value is >= exclusive_upper_bound is less than 0.5.  This is the
-  // classic discard out-of-range values approach.
-  while (true) {
-    uint64_t v;
-    Draw(reinterpret_cast<uint8_t*>(&v), sizeof(uint64_t) / sizeof(uint8_t));
-    v &= mask;
-    if (v < exclusive_upper_bound) {
-      return v;
-    }
-  }
+  return rust_crypto_prng_rand_int(this, exclusive_upper_bound);
 }
 
-// It is safe to call this function from PRNG's constructor provided
-// |ready_| and |accumulated_| initialized.
-void Prng::BecomeThreadSafe() {
-  ASSERT(!is_thread_safe());
-  ready_.Initialize(accumulated_.load() >= kMinEntropy);
-  is_thread_safe_ = true;
-}
+void Prng::BecomeThreadSafe() { rust_crypto_prng_become_thread_safe(this); }
 
-bool Prng::is_thread_safe() const {
-  // Safe to read |is_thread_safe_|; it is read-only in a threaded context.
-  return is_thread_safe_;
-}
+bool Prng::is_thread_safe() const { return rust_crypto_prng_is_thread_safe(this); }
 
 }  // namespace crypto
-
-static_assert(sizeof(ffi::Uninitialized<crypto::Prng>) == kCryptoPrngSize);
-static_assert(alignof(ffi::Uninitialized<crypto::Prng>) == kCryptoPrngAlign);
-
-extern "C" {
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_crypto_prng_construct(ffi::Uninitialized<crypto::Prng>* prng,
-                                                 const void* data, size_t size) {
-  prng->Initialize(data, size);
-}
-
-FFI_ALWAYS_INLINE void cpp_crypto_prng_destruct(crypto::Prng* prng) { ktl::destroy_at(prng); }
-
-FFI_ALWAYS_INLINE void cpp_crypto_prng_add_entropy(crypto::Prng* prng, const void* data,
-                                                   size_t size) {
-  prng->AddEntropy(data, size);
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_crypto_prng_rand_int(crypto::Prng* prng,
-                                                    uint64_t exclusive_upper_bound) {
-  return prng->RandInt(exclusive_upper_bound);
-}
-}

@@ -49,6 +49,7 @@ use state::LockupDetectorState;
 use crate::arch_rs::curr_cpu_num as arch_curr_cpu_num;
 use crate::counters::{Counter, define_kcounter};
 use crate::crashlog::STDOUT_PANIC_BUFFER;
+use crate::crypto::global_prng;
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::mp::is_cpu_online;
 use crate::kernel::percpu::PerCpu;
@@ -69,11 +70,6 @@ use crate::platform_rs::timer::{
     DurationBoot, current_boot_time, timer_current_boot_ticks, timer_get_ticks_to_time_ratio,
     zx_msec, zx_usec,
 };
-
-unsafe extern "C" {
-    // Defined in //zircon/kernel/lib/crypto/global_prng.cc.
-    fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
-}
 
 /// Whether critical section instrumentation is compiled in.
 pub(super) const LOCKUP_CRITICAL_SECTION_ENABLED: bool = true;
@@ -595,8 +591,7 @@ fn deadline_with_jitter_after(duration: zx_duration_boot_t, percent: u32) -> Dea
     let max_delta = Ratio::new(percent, 100).scale::<{ Round::DOWN }>(duration);
     let delta = if max_delta > 0 {
         let mut seed = [0u8; 32];
-        // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
-        unsafe { cpp_global_prng_draw(seed.as_mut_ptr(), seed.len()) };
+        global_prng::draw(&mut seed);
         let mut rng = SmallRng::from_seed(seed);
         rng.random_range(0..=max_delta)
     } else {

@@ -7,7 +7,6 @@
 //! Entropy collectors feeding the kernel's global CPRNG.
 
 pub mod collector;
-mod entropy_ffi;
 pub mod hw_rng_collector;
 pub mod jitterentropy_collector;
 pub mod quality_test;
@@ -16,3 +15,5 @@ pub use collector::{Collector, CollectorBase};
 pub use hw_rng_collector::HwRngCollector;
 pub use jitterentropy_collector::JitterentropyCollector;
 pub use quality_test::early_boot_test;
+#[cfg(enable_entropy_collector_test)]
+pub use quality_test::{ENTROPY_VMO, ENTROPY_VMO_STREAM_SIZE, ENTROPY_WAS_LOST};

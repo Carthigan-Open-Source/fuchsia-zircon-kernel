@@ -470,6 +470,12 @@ const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff);
 // Copies the platform ID into *out and returns true, or returns false if none
 // was handed off.
 bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out);
+// Returns a pointer to the handoff entropy pool in place if present, or nullptr
+// if no pool was handed off.
+const crypto::EntropyPool* cpp_phys_handoff_entropy_pool();
+// Resets the handoff entropy pool in place, running ~EntropyPool() to shred its
+// contents with mandatory_memset.
+void cpp_phys_handoff_reset_entropy_pool();
 
 // MappedMmioRange accessors, for Rust callers: bindgen leaves the
 // PhysHandoffSpan base opaque, and paddr_ is private.

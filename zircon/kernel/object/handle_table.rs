@@ -271,17 +271,9 @@ unsafe impl Send for HandleTable {}
 unsafe impl Sync for HandleTable {}
 
 fn generate_random_handle_mixer() -> u32 {
-    unsafe extern "C" {
-        fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
-    }
-    let mut secret: u32 = 0;
-    // SAFETY: `secret` buffer is valid and appropriately sized for random draw.
-    unsafe {
-        cpp_global_prng_draw(
-            core::ptr::from_mut(&mut secret).cast::<u8>(),
-            core::mem::size_of::<u32>(),
-        );
-    }
+    let mut secret = [0u8; core::mem::size_of::<u32>()];
+    crate::crypto::global_prng::draw(&mut secret);
+    let secret = u32::from_ne_bytes(secret);
     // Handle values must always have the low HANDLE_RESERVED_BITS set.  Do not
     // ever attempt to toggle these bits using the random_value xor mask.
     secret << HANDLE_RESERVED_BITS

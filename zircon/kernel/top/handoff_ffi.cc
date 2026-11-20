@@ -234,4 +234,12 @@ FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_executable(
   return perms.executable();
 }
 
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const crypto::EntropyPool* cpp_phys_handoff_entropy_pool() {
+  return gPhysHandoff->entropy_pool.has_value() ? &*gPhysHandoff->entropy_pool : nullptr;
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_phys_handoff_reset_entropy_pool() { gPhysHandoff->entropy_pool.reset(); }
+
 }  // extern "C"

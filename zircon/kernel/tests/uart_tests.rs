@@ -15,12 +15,9 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::console::CmdArgs;
+use crate::crypto::global_prng;
 use crate::debuglog_rs::dlog_serial_write;
 use crate::io::serial_write;
-
-unsafe extern "C" {
-    fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
-}
 
 /// Shared scratch buffer for formatting UART test lines.
 ///
@@ -96,10 +93,7 @@ fn uart_print_lots_of_lines(block: bool) {
     const MIN_SINGLE_LINE_LEN: i32 = 80;
 
     let mut seed = [0u8; 32];
-    // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
-    unsafe {
-        cpp_global_prng_draw(seed.as_mut_ptr(), seed.len());
-    }
+    global_prng::draw(&mut seed);
     let mut rng = SmallRng::from_seed(seed);
 
     ksync::lock!(let mut guard = buf().lock_lock());

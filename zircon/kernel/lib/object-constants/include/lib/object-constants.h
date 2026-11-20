@@ -291,4 +291,20 @@ constexpr size_t kThreadStateArm64SveSize = sizeof(zx_arm64_thread_state_sve_reg
 constexpr size_t kThreadStateArm64SveAlign = alignof(zx_arm64_thread_state_sve_regs_t);
 #endif
 
+// Size and alignment for crypto::Prng (Rust implementation behind the C++ facade).
+constexpr size_t kPrngSize = 176 + (2 * kLockClassIdSize);
+constexpr size_t kPrngAlign = 16;
+
+// Size and alignment for crypto::EntropyPool (shared layout between C++ and Rust).
+constexpr size_t kEntropyPoolSize = 32;
+constexpr size_t kEntropyPoolAlign = 1;
+
+// Size and alignment for BoringSSL's SHA256_CTX (opaque storage in Rust).
+constexpr size_t kSha256CtxSize = 112;
+constexpr size_t kSha256CtxAlign = 4;
+
+// Size and alignment for jitterentropy's struct rand_data (opaque storage in Rust).
+constexpr size_t kJitterentropyRandDataSize = 80;
+constexpr size_t kJitterentropyRandDataAlign = 8;
+
 #endif  // ZIRCON_KERNEL_LIB_OBJECT_CONSTANTS_INCLUDE_LIB_OBJECT_CONSTANTS_H_

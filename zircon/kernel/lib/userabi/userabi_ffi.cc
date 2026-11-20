@@ -10,10 +10,6 @@
 #include <lib/userabi/vdso-constants.h>
 #include <stddef.h>
 
-#if ENABLE_ENTROPY_COLLECTOR_TEST
-#include <lib/crypto/entropy/quality_test.h>
-#endif
-
 static_assert(sizeof(FILE) == 16 && alignof(FILE) == 8);
 static_assert(sizeof(vdso_constants) == 56 && alignof(vdso_constants) == 8);
 static_assert(offsetof(vdso_constants, max_num_cpus) == 0);
@@ -53,18 +49,5 @@ extern "C" {
 FFI_ALWAYS_INLINE void cpp_boot_options_show(bool defaults, FILE* out) {
   BootOptions::Get()->Show(defaults, out);
 }
-
-#if ENABLE_ENTROPY_COLLECTOR_TEST
-FFI_ALWAYS_INLINE bool cpp_entropy_was_lost() { return crypto::entropy::entropy_was_lost; }
-
-FFI_ALWAYS_INLINE VmObject* cpp_entropy_vmo() {
-  fbl::RefPtr<VmObject> vmo = crypto::entropy::entropy_vmo;
-  return fbl::ExportToRawPtr(&vmo);
-}
-
-FFI_ALWAYS_INLINE size_t cpp_entropy_vmo_stream_size() {
-  return crypto::entropy::entropy_vmo_stream_size;
-}
-#endif
 
 }  // extern "C"

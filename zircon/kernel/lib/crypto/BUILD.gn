@@ -5,7 +5,6 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
@@ -18,7 +17,10 @@ library_headers("headers") {
   public_deps = [
     ":crypto-entropy-src.headers",
 
-    # <lib/crypto/prng.h> has #include <ktl/atomic.h>.
+    # <lib/crypto/prng.h> has #include <lib/object-constants.h>.
+    "//zircon/kernel/lib/object-constants:headers",
+
+    # <lib/crypto/prng.h> has #include <ktl/byte.h>.
     "//zircon/kernel/lib/ktl:headers",
   ]
 }
@@ -27,6 +29,9 @@ library_headers("crypto-entropy-src.headers") {
   headers = [ "lib/crypto/entropy_pool.h" ]
 }
 
+# The C++ EntropyPool is shared with physboot (which hands a pool over to the
+# kernel), so it stays in C++; the kernel proper uses the layout-identical Rust
+# port in entropy_pool.rs.
 source_set("crypto-entropy-src") {
   sources = [ "entropy_pool.cc" ]
   public_deps = [ ":crypto-entropy-src.headers" ]
@@ -53,18 +58,19 @@ kernel_rust_mod("crypto-rs") {
   output_name = "crypto"
   source_root = "mod.rs"
   sources = [
+    "boringssl.rs",
     "entropy/collector.rs",
-    "entropy/entropy_ffi.rs",
     "entropy/hw_rng_collector.rs",
     "entropy/jitterentropy_collector.rs",
     "entropy/mod.rs",
     "entropy/quality_test.rs",
+    "entropy_pool.rs",
     "global_prng.rs",
     "mod.rs",
     "prng.rs",
+    "prng_ffi.rs",
   ]
   deps = [
-    ":crypto-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kprint",
@@ -75,6 +81,8 @@ kernel_rust_mod("crypto-rs") {
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/third_party/lib/jitterentropy",
   ]
@@ -83,68 +91,28 @@ kernel_rust_mod("crypto-rs") {
 
 static_library("crypto") {
   public_deps = [ ":headers" ]
-  sources = [
-    "global_prng.cc",
-    "prng.cc",
-  ]
+  sources = [ "prng.cc" ]
   deps = [
     ":crypto-entropy-src",
-    ":crypto-entropy-test",
     ":crypto-rs",
     "boringssl",
-    "entropy",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/init",
+    "//zircon/kernel/dev/hw_rng",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/phys/handoff",
-    "//zircon/system/ulib/explicit-memory",
-  ]
-}
+    "//zircon/kernel/lib/object-constants",
 
-kernel_bindgen_crate("crypto-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [
-    "include/lib/crypto/global_prng.h",
-    "include/lib/crypto/prng_ffi.h",
+    # prng.cc only static_asserts the layout of
+    # <lib/jitterentropy/jitterentropy.h>; the library itself is linked by
+    # :crypto-rs, which calls into it.
+    "//zircon/third_party/lib/jitterentropy:headers",
   ]
-  non_rust_deps = [ ":headers" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [ "crypto::Prng" ]
-  type_blocklist = [ "crypto::Prng::NonThreadSafeTag" ]
-  opaque_types = [ "crypto::Prng" ]
-  function_blocklist = [ "crypto::Prng_.*" ]
-  function_allowlist = [
-    "cpp_crypto_prng_add_entropy",
-    "cpp_crypto_prng_construct",
-    "cpp_crypto_prng_destruct",
-    "cpp_crypto_prng_rand_int",
-    "cpp_global_prng_draw",
-  ]
-  var_allowlist = [ "kCryptoPrng.*" ]
-  expect_lints = [ "non_upper_case_globals" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
 }
 
 group("tests") {
   testonly = true
 }
 
-source_set("kernel-tests") {
+group("kernel-tests") {
   testonly = true
-  sources = [
-    "global_prng_unittest.cc",
-    "prng_unittest.cc",
-  ]
-  deps = [
-    ":crypto",
-    "entropy:kernel-tests",
-    "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zircon-internal",
-  ]
 }
 
 group("phys-tests") {

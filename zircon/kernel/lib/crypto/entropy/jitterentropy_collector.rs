@@ -13,6 +13,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use ksync::KMutex;
 use lazy_init::LazyInit;
+use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 
@@ -30,17 +31,14 @@ const JITTERENTROPY_MEM_SIZE: usize = match option_env!("JITTERENTROPY_MEM_SIZE"
     None => 64 * 1024,
 };
 
-const JITTERENTROPY_RAND_DATA_SIZE: usize = 80;
-const JITTERENTROPY_RAND_DATA_ALIGN: usize = 8;
-
 /// Storage for an opaque jitterentropy `struct rand_data` entropy collector.
 #[repr(C, align(8))]
-struct RandData(zr::OpaqueBytes<JITTERENTROPY_RAND_DATA_SIZE>);
+struct RandData(zr::OpaqueBytes<{ object_constants::kJitterentropyRandDataSize }>);
 
 zr::static_assert_size_and_align!(
     RandData,
-    JITTERENTROPY_RAND_DATA_SIZE,
-    JITTERENTROPY_RAND_DATA_ALIGN,
+    object_constants::kJitterentropyRandDataSize,
+    object_constants::kJitterentropyRandDataAlign,
 );
 
 unsafe extern "C" {

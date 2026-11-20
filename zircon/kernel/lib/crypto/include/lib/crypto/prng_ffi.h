@@ -11,25 +11,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <kernel/ffi.h>
-
-// Values of crypto::Prng's constants, for Rust (crypto::Prng is opaque to bindgen). Rust asserts
-// every value.
-constexpr size_t kCryptoPrngMinEntropy = crypto::Prng::kMinEntropy;
-constexpr size_t kCryptoPrngMaxEntropy = crypto::Prng::kMaxEntropy;
-constexpr size_t kCryptoPrngMaxDrawLen = crypto::Prng::kMaxDrawLen;
-constexpr size_t kCryptoPrngSize = sizeof(crypto::Prng);
-constexpr size_t kCryptoPrngAlign = alignof(crypto::Prng);
-
 extern "C" {
 
-void cpp_crypto_prng_construct(ffi::Uninitialized<crypto::Prng>* prng, const void* data,
-                               size_t size);
-void cpp_crypto_prng_destruct(crypto::Prng* prng);
+// Rust trampolines (//zircon/kernel/lib/crypto/prng_ffi.rs) backing the crypto::Prng facade.
+void rust_crypto_prng_init(void* storage, const uint8_t* data, size_t size, bool thread_safe);
+void rust_crypto_prng_destroy(crypto::Prng* prng);
+void rust_crypto_prng_add_entropy(crypto::Prng* prng, const uint8_t* data, size_t size);
+void rust_crypto_prng_self_reseed(crypto::Prng* prng);
+void rust_crypto_prng_draw(crypto::Prng* prng, uint8_t* out, size_t size);
+uint64_t rust_crypto_prng_rand_int(crypto::Prng* prng, uint64_t exclusive_upper_bound);
+void rust_crypto_prng_become_thread_safe(crypto::Prng* prng);
+bool rust_crypto_prng_is_thread_safe(const crypto::Prng* prng);
 
-void cpp_crypto_prng_add_entropy(crypto::Prng* prng, const void* data, size_t size);
+// Returns the global PRNG singleton (//zircon/kernel/lib/crypto/global_prng.rs).
+crypto::Prng* rust_crypto_global_prng_get_instance();
 
-uint64_t cpp_crypto_prng_rand_int(crypto::Prng* prng, uint64_t exclusive_upper_bound);
-}
+}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_LIB_CRYPTO_INCLUDE_LIB_CRYPTO_PRNG_FFI_H_

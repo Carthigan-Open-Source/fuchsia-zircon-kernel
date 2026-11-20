@@ -579,7 +579,7 @@ impl VmAspace {
             high_priority_count: AtomicI64::new(0),
             list_node: DoublyLinkedListNode::new(),
             region_lock <- KMutex::init(),
-            aslr_prng <- Prng::new(&[]),
+            aslr_prng <- Prng::init(&[]),
             // SAFETY: `base`, `size` and the flags of `type_` define a valid address space
             // configuration. The caller initializes the arch aspace with `init*` before any other
             // use and drops the address space only once its mappings are gone, and `PinnedDrop`

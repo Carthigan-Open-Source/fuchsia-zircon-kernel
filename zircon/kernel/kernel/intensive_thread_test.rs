@@ -12,6 +12,7 @@
 #[unittest::suite(name = "intensive_thread")]
 mod intensive_thread_tests {
     use crate::arch_rs::{curr_cpu_num, ints_disabled};
+    use crate::crypto::global_prng;
     use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
     use crate::kernel::event::{AutounsignalEvent, Event};
     use crate::kernel::mp::is_cpu_online;
@@ -50,20 +51,13 @@ mod intensive_thread_tests {
     const ZX_ERR_INTERNAL_INTR_KILLED: Status =
         Status::err_from_raw(zx_types::ZX_ERR_INTERNAL_INTR_KILLED);
 
-    unsafe extern "C" {
-        fn cpp_global_prng_draw(buffer: *mut u8, len: usize);
-    }
-
     /// Returns a private PRNG seeded from the kernel's global PRNG.
     ///
     /// Each worker thread owns its own `SmallRng` so the threads do not synchronize with each
     /// other through shared PRNG state.
     fn new_rng() -> SmallRng {
         let mut seed = [0u8; 32];
-        // SAFETY: `cpp_global_prng_draw` writes `seed.len()` bytes into `seed`.
-        unsafe {
-            cpp_global_prng_draw(seed.as_mut_ptr(), seed.len());
-        }
+        global_prng::draw(&mut seed);
         SmallRng::from_seed(seed)
     }
 
