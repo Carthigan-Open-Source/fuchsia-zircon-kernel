@@ -199,13 +199,25 @@ than the threshold.  A threshold shorter than the heartbeat period is raised to
 it, with a warning at boot.  An episode that continues is reported again every
 10 thresholds.
 
-See also `kernel.lockup-detector.fair-starvation-relief-ms` and
+See also `kernel.lockup-detector.fair-starvation-exception`,
+`kernel.lockup-detector.fair-starvation-relief-ms` and
 [lockup detector](/zircon/kernel/lib/lockup_detector/README.md).
 
 When 0, fair starvation detection is disabled.
 
 When kernel.lockup-detector.heartbeat-period-ms is 0, fair starvation detection
 is disabled.
+)""")
+
+DEFINE_OPTION("kernel.lockup-detector.fair-starvation-exception", bool,
+              lockup_detector_fair_starvation_exception, {false}, R"""(
+When enabled, a fair starvation report (see
+`kernel.lockup-detector.fair-starvation-threshold-ms`) also raises a policy
+exception on the deadline thread that the report names, if it is a user thread
+and is the thread running when the report is made, so that the system's
+exception handling records where the thread was executing.  A report that names
+no thread raises no exception.  crashsvc prints the thread and resumes it.  If
+nothing handles the exception, the thread's process is terminated.
 )""")
 
 DEFINE_OPTION("kernel.lockup-detector.fair-starvation-relief-ms", uint64_t,

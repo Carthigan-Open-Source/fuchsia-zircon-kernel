@@ -37,7 +37,8 @@ use libc::stdio::{fprintf, stdout};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use zx_types::{
-    zx_duration_boot_t, zx_duration_boot_ticks_t, zx_instant_boot_t, zx_instant_boot_ticks_t,
+    ZX_EXCP_POLICY_CODE_SPIN_DETECTION, zx_duration_boot_t, zx_duration_boot_ticks_t,
+    zx_instant_boot_t, zx_instant_boot_ticks_t,
 };
 
 use diagnostics::{FailureSeverity, dump_common_diagnostics};
@@ -53,6 +54,10 @@ use crate::kernel::mp::is_cpu_online;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
 use crate::kernel::scheduler;
+use crate::kernel::thread::{
+    THREAD_SIGNAL_POLICY_EXCEPTION, Thread, current_get, preempt_set_pending,
+    signal_policy_exception,
+};
 use crate::kernel::timer::Timer;
 use crate::kernel::types::{INVALID_CPU, cpu_num_t};
 use crate::pdev_watchdog::{hw_watchdog_pet, hw_watchdog_suppress_petting};
@@ -633,6 +638,10 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
         hw_watchdog_pet();
     }
 
+    // Check whether a deadline thread is starving fair threads on this CPU.
+    // SAFETY: This is the current CPU's heartbeat timer callback.
+    unsafe { check_fair_starvation(current_cpu) };
+
     // Now, check each of the lockup conditions for each of our peers.
     for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
         if cpu == current_cpu || !is_cpu_online(cpu) || !scheduler::peek_is_active(cpu) {
@@ -692,6 +701,123 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
                 do_heartbeat_and_check_peer_cpus,
                 arg,
             );
+        }
+    }
+}
+
+/// Reports a fair starvation episode on the current CPU, if the scheduler has one due. See
+/// `kernel.lockup-detector.fair-starvation-threshold-ms`.
+///
+/// The scheduler tracks how long the CPU has run deadline threads while fair threads were queued
+/// (see `Scheduler::poll_fair_starvation`).
+///
+/// # Safety
+///
+/// Must be called from the current CPU's heartbeat timer callback: interrupts are disabled, no
+/// scheduler queue lock is held, no `ChainLockTransaction` is active, and the current thread is
+/// the one the timer interrupted. The current CPU's `PerCpu` and the current thread must be
+/// initialized.
+unsafe fn check_fair_starvation(cpu: cpu_num_t) {
+    // SAFETY: Interrupts are disabled and no queue lock is held, per the caller.
+    if let Some(report) = unsafe { scheduler::Scheduler::poll_fair_starvation() } {
+        // SAFETY: Forwarded from the caller.
+        unsafe { report_fair_starvation(cpu, &report) };
+    }
+}
+
+/// Reports the fair starvation episode `report` on the current CPU: prints the threads involved,
+/// optionally raises a policy exception on the reported thread, and leaves the CPU in its relief
+/// cool-down if one is configured.
+///
+/// This is kept out of line so that the heartbeat callback, which runs on the stack of whatever
+/// thread the timer interrupted, does not carry the stack frame of a report that is rarely made.
+///
+/// # Safety
+///
+/// Must be called from the current CPU's heartbeat timer callback: interrupts are disabled, no
+/// scheduler queue lock is held, no `ChainLockTransaction` is active, and the current thread is
+/// the one the timer interrupted. The current CPU's `PerCpu` and the current thread must be
+/// initialized.
+#[cold]
+#[inline(never)]
+unsafe fn report_fair_starvation(cpu: cpu_num_t, report: &scheduler::FairStarvationReport) {
+    // The scheduler only names a deadline thread that ran for more than half of the episode.
+    // When several deadline threads share the CPU, as they do when it is overloaded, no one
+    // thread is the cause.
+    if report.culprit_tid != 0 {
+        kprintln!(
+            "lockup_detector: CPU-{}: fair threads starved for {} ms by deadline thread tid {} \
+             ({} fair threads queued, running tid {})",
+            cpu,
+            report.starved_ns / zx_msec(1),
+            report.culprit_tid,
+            report.fair_queued,
+            report.running_tid
+        );
+    } else {
+        kprintln!(
+            "lockup_detector: CPU-{}: fair threads starved for {} ms by deadline threads, none \
+             of which ran for more than half of that time ({} fair threads queued, running tid \
+             {})",
+            cpu,
+            report.starved_ns / zx_msec(1),
+            report.fair_queued,
+            report.running_tid
+        );
+    }
+    // SAFETY: Interrupts are disabled, no queue lock is held, and the current CPU's `PerCpu` is
+    // initialized, per the caller. `stdout()` is initialized during early boot and is not
+    // changed during normal kernel operation; see `libc::stdio::stdout`.
+    unsafe { scheduler::Scheduler::dump_fair_starvation() };
+    if report.relief_ns != 0 {
+        kprintln!(
+            "lockup_detector: CPU-{}: fair threads get priority for a share of this CPU for {} ms",
+            cpu,
+            report.relief_ns / zx_msec(1)
+        );
+        // Relief is applied when this CPU next selects a thread. Request that now, instead of
+        // waiting for the running deadline thread's time slice to end.
+        preempt_set_pending();
+    }
+
+    if BootOptions::get().lockup_detector_fair_starvation_exception {
+        // The current thread is the thread the timer interrupted, which is the running thread in
+        // the report: this CPU cannot reschedule while interrupts are disabled. A thread can only
+        // raise a policy exception on itself, so the reported thread gets one only if it is the
+        // one running. The exception is delivered when the thread next returns to user mode.
+        // The thread's fields are read through the raw pointer. No lock is held here, so a
+        // reference to the whole `Thread` could alias references that other CPUs form under the
+        // thread's lock.
+        let current = current_get();
+        // SAFETY: `current` is the valid, live running thread on this CPU.
+        let (current_tid, current_signals) =
+            unsafe { (Thread::tid_ptr(current), Thread::signals_ptr(current)) };
+        debug_assert_eq!(current_tid, report.running_tid);
+        if report.culprit_tid == 0 {
+            kprintln!("lockup_detector: CPU-{}: no policy exception: no thread to report", cpu);
+        } else if !report.running_is_user || report.running_tid != report.culprit_tid {
+            kprintln!(
+                "lockup_detector: CPU-{}: no policy exception: tid {} is not running or is not a \
+                 user thread",
+                cpu,
+                report.culprit_tid
+            );
+        } else if current_signals & THREAD_SIGNAL_POLICY_EXCEPTION != 0 {
+            // The timer interrupted the thread in a syscall that has a policy exception pending
+            // for a violation. A thread has one pending policy exception at a time; keep the
+            // violation, which this diagnostic must not replace.
+            kprintln!(
+                "lockup_detector: CPU-{}: no policy exception: tid {} has one pending",
+                cpu,
+                report.running_tid
+            );
+        } else {
+            kprintln!(
+                "lockup_detector: CPU-{}: raising a policy exception on tid {}",
+                cpu,
+                report.running_tid
+            );
+            signal_policy_exception(ZX_EXCP_POLICY_CODE_SPIN_DETECTION, cpu);
         }
     }
 }
@@ -763,6 +889,19 @@ pub unsafe fn lockup_init() {
     // Initialize parameters for the heartbeat checks.
     // SAFETY: Caller guarantees single-CPU boot context on `BOOT_CPU_ID` prior to any reader.
     unsafe { HeartbeatLockupChecker::init_static_params() };
+    // The fair starvation check reports from the heartbeat, so it is enabled from here, and only
+    // if heartbeats are enabled. A heartbeat period that does not fit in a duration disables
+    // heartbeats too.
+    if HeartbeatLockupChecker::period() > 0
+        && let Some(threshold_ms) = scheduler::fair_starvation_init()
+    {
+        dprintf!(
+            INFO,
+            "lockup_detector: WARNING: kernel.lockup-detector.fair-starvation-threshold-ms is \
+             shorter than the heartbeat period; using {} ms\n",
+            threshold_ms
+        );
+    }
 
     dprintf!(
         INFO,

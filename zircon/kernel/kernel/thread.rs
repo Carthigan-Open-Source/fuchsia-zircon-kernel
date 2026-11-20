@@ -2735,7 +2735,7 @@ impl Thread {
     ///
     /// `this` must point to a valid, live [`Thread`].
     #[inline]
-    unsafe fn signals_ptr(this: *const Self) -> u32 {
+    pub(crate) unsafe fn signals_ptr(this: *const Self) -> u32 {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `signals` field place without forming a reference to the whole `Thread`.
         let signals = unsafe { &raw const (*this).signals };
@@ -9331,6 +9331,18 @@ unsafe fn process_pending_signals_slow(
     // to enable interrupts in handling we have to re-enter the loop above in order to process
     // signals that may have been raised.
 
+    // A policy exception that was delivered after the kick was seen has already left restricted
+    // mode: the exception is redirected to normal mode. That can happen when an interrupt raises
+    // the exception while interrupts are enabled above. Leaving restricted mode again would
+    // overwrite the saved restricted state, so keep the kick for the next time the thread enters
+    // restricted mode instead.
+    // SAFETY: Per-CPU state is initialized and interrupts are disabled.
+    if exit_to_normal_mode && !unsafe { crate::arch_rs::get_restricted_flag() } {
+        exit_to_normal_mode = false;
+        // SAFETY: `current_thread` is the valid, live running thread.
+        unsafe { Thread::set_restricted_kick_pending(current_thread, true) };
+    }
+
     if exit_to_normal_mode {
         match source {
             crate::arch_rs::GeneralRegsSource::Iframe => {
@@ -9866,11 +9878,18 @@ pub fn current_memory_allocation_state_is_enabled() -> bool {
     unsafe { (*current_memory_allocation_state()).is_enabled() }
 }
 
-/// Signals an exception on the current thread, to be handled when the current syscall exits.
+/// Signals an exception on the current thread, to be handled when the thread next returns to user
+/// mode: when the current syscall exits, or, if this is called from an interrupt, when the
+/// interrupt returns.
 ///
 /// Unlike other signals, this is synchronous, in the sense that a thread signals itself. This
 /// exists primarily so that we can unwind the stack in order to get the state of userland's
 /// callee-saved registers at the point where userland invoked the syscall.
+///
+/// The lockup detector calls this from the timer interrupt, for
+/// `ZX_EXCP_POLICY_CODE_SPIN_DETECTION`. The interrupted thread can be in restricted mode, or in
+/// `process_pending_signals` with interrupts enabled, so the signal can be raised while other
+/// signals are being processed.
 ///
 /// `policy_exception_code` should be a `ZX_EXCP_POLICY_CODE_*` value.
 pub fn signal_policy_exception(policy_exception_code: u32, policy_exception_data: u32) {

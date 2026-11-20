@@ -14650,9 +14650,10 @@ struct RawFileWriter(*mut libc::stdio::FILE);
 
 impl core::fmt::Write for RawFileWriter {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        // SAFETY: Construction of `RawFileWriter` in `dump_header`, `dump_thread`, and
-        // `dump_active_thread_to` requires `self.0` to point to a valid, initialized `FILE` whose
-        // `write` callback is sound to invoke for the duration of the call.
+        // SAFETY: Construction of `RawFileWriter` in `dump_header`, `dump_thread`,
+        // `dump_active_thread_to`, and `dump_fair_starvation` requires `self.0` to point to a
+        // valid, initialized `FILE` whose `write` callback is sound to invoke for the duration of
+        // the call.
         if unsafe { libc::stdio::FILE::write_raw(self.0, s.as_bytes()) } < 0 {
             Err(core::fmt::Error)
         } else {
@@ -15663,7 +15664,302 @@ impl Scheduler {
             })
         }
     }
+
+    /// Prints the current CPU's running thread and up to `FAIR_STARVATION_MAX_DUMPED_THREADS`
+    /// threads from the front of its fair run queue, with their ids and affinity masks, to
+    /// stdout.
+    ///
+    /// The threads are copied with `queue_lock_` held and printed after it is released, so that
+    /// a slow console does not keep other CPUs waiting for the lock. They are copied into a
+    /// buffer from `FAIR_STARVATION_DUMP_POOL` and not onto the stack, which belongs to whatever
+    /// thread the interrupt arrived on. If every buffer is in use, the threads are not printed.
+    ///
+    /// The number of queued threads is read here and in `poll_fair_starvation` under separate
+    /// acquisitions of the lock, so the two can differ when another CPU takes or adds threads in
+    /// between.
+    ///
+    /// # Safety
+    /// Interrupts must be disabled, the current CPU's `queue_lock_` must not be held, and the
+    /// current CPU's `PerCpu` and its `Scheduler`, including `this_cpu`, must be initialized.
+    /// `stdout()` must be initialized, and nothing may change the `FILE` it points to during
+    /// the call.
+    #[cold]
+    #[inline(never)]
+    pub unsafe fn dump_fair_starvation() {
+        use core::fmt::Write;
+        // `stdout()` is initialized and not changed during the call, per the caller.
+        let mut writer = RawFileWriter(libc::stdio::stdout());
+        let Some(mut dump) = FAIR_STARVATION_DUMP_POOL.claim() else {
+            COUNTER_FAIR_STARVATION_DUMPS_DROPPED.add(1);
+            let _ = writeln!(writer, "  thread details dropped: no free buffer");
+            return;
+        };
+        {
+            let cpu = crate::arch_rs::curr_cpu_num();
+            // SAFETY: Interrupts are disabled, so `cpu` is stable, and its `PerCpu` and scheduler
+            // are initialized, per the caller.
+            let sched = unsafe { scheduler_get(cpu) };
+            // Nothing is printed while the lock is held, so this does not need the chain lock
+            // transaction that `dump_to` establishes.
+            // SAFETY: `sched` is valid, interrupts are disabled, and `queue_lock_` is not held.
+            let _guard = unsafe { QueueLockGuard::acquire(sched) };
+            // SAFETY: `_guard` holds `queue_lock_`, which synchronizes `active_thread`, the fair
+            // run queue, and the threads associated with this scheduler. Each entry is filled in
+            // place.
+            unsafe {
+                let state = (*sched).state.get();
+                let active_thread = (*state).active_thread;
+                if !active_thread.is_null() {
+                    (*sched).fill_fair_starvation_thread_info(&mut dump.running, active_thread);
+                    dump.has_running = true;
+                }
+                let fair_queue = &raw const (*state).fair_run_queue;
+                let mut iter = rust_kernel_run_queue_iterator_create(fair_queue);
+                while dump.queued_len < FAIR_STARVATION_MAX_DUMPED_THREADS
+                    && rust_kernel_run_queue_iterator_is_valid(&iter)
+                {
+                    let index = dump.queued_len;
+                    (*sched).fill_fair_starvation_thread_info(
+                        &mut dump.queued[index],
+                        rust_kernel_run_queue_iterator_get(&iter),
+                    );
+                    dump.queued_len += 1;
+                    rust_kernel_run_queue_iterator_next(&mut iter);
+                }
+                dump.queued_total = rust_kernel_run_queue_size(fair_queue);
+            }
+        }
+        let _ = dump.write_to(&mut writer);
+    }
+
+    /// Copies what `dump_fair_starvation` prints about `thread` to `info`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`, and `thread` must be this scheduler's active thread
+    /// or in one of its run queues.
+    unsafe fn fill_fair_starvation_thread_info(
+        &self,
+        info: &mut FairStarvationThreadInfo,
+        thread: *const Thread,
+    ) {
+        // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held, so its
+        // scheduler state is stable. Fields are projected through raw pointers, as in
+        // `dump_thread`.
+        unsafe {
+            self.assert_in_scheduler(thread);
+            let state = Thread::scheduler_state_raw(thread);
+            let ep = &raw const (*state).effective_profile;
+            info.tid = Thread::tid_ptr(thread);
+            info.pid = Thread::pid_ptr(thread);
+            info.name = thread_name(thread);
+            info.hard_affinity = (*state).hard_affinity;
+            info.soft_affinity = (*state).soft_affinity;
+            info.last_cpu = (*state).last_cpu;
+            info.deadline = (EffectiveProfile::discipline_raw(ep) == SchedDiscipline::Deadline)
+                .then(|| EffectiveProfile::deadline_raw(ep));
+        }
+    }
 }
+
+/// The number of queued fair threads that `Scheduler::dump_fair_starvation` prints at most.
+const FAIR_STARVATION_MAX_DUMPED_THREADS: usize = 8;
+
+/// The number of buffers in `FAIR_STARVATION_DUMP_POOL`: how many CPUs can print the threads of
+/// a fair starvation report at the same time.
+const FAIR_STARVATION_DUMP_SLOTS: usize = 4;
+
+// Counts the fair starvation reports whose thread details were not printed because every buffer
+// was in use.
+define_kcounter!(
+    COUNTER_FAIR_STARVATION_DUMPS_DROPPED,
+    "scheduler.fair_starvation.dumps_dropped",
+    Sum
+);
+
+/// What `Scheduler::dump_fair_starvation` prints about one thread.
+struct FairStarvationThreadInfo {
+    tid: u64,
+    pid: u64,
+    name: ThreadName,
+    hard_affinity: CpuMask,
+    soft_affinity: CpuMask,
+    last_cpu: CpuNum,
+    /// The thread's deadline parameters, if it is a deadline thread.
+    deadline: Option<SchedDeadlineParams>,
+}
+
+impl FairStarvationThreadInfo {
+    /// Returns an entry that is all zeros, so that a static pool of them takes no space in the
+    /// kernel image. Entries are filled before they are printed.
+    const fn empty() -> Self {
+        Self {
+            tid: 0,
+            pid: 0,
+            name: ThreadName::empty(),
+            hard_affinity: 0,
+            soft_affinity: 0,
+            last_cpu: 0,
+            deadline: None,
+        }
+    }
+
+    /// Writes one line describing the thread, which is `role` in the report.
+    fn write_to(&self, writer: &mut impl core::fmt::Write, role: &str) -> core::fmt::Result {
+        write!(
+            writer,
+            "  {} tid={} pid={} name={} hard_affinity={:#x} soft_affinity={:#x} last_cpu={}",
+            role,
+            self.tid,
+            self.pid,
+            self.name,
+            self.hard_affinity,
+            self.soft_affinity,
+            self.last_cpu,
+        )?;
+        match self.deadline {
+            Some(params) => writeln!(
+                writer,
+                " deadline=({} ns, {} ns)",
+                params.capacity_ns.raw_value(),
+                params.deadline_ns.raw_value(),
+            ),
+            None => writeln!(writer, " fair"),
+        }
+    }
+}
+
+/// The threads of one fair starvation report: the contents of a buffer in
+/// `FAIR_STARVATION_DUMP_POOL`.
+struct FairStarvationDump {
+    /// The running thread; valid when `has_running` is set.
+    running: FairStarvationThreadInfo,
+    has_running: bool,
+    /// The first `queued_len` entries are threads from the front of the fair run queue.
+    queued: [FairStarvationThreadInfo; FAIR_STARVATION_MAX_DUMPED_THREADS],
+    queued_len: usize,
+    /// The number of threads in the fair run queue.
+    queued_total: usize,
+}
+
+impl FairStarvationDump {
+    const fn new() -> Self {
+        Self {
+            running: FairStarvationThreadInfo::empty(),
+            has_running: false,
+            queued: [const { FairStarvationThreadInfo::empty() };
+                FAIR_STARVATION_MAX_DUMPED_THREADS],
+            queued_len: 0,
+            queued_total: 0,
+        }
+    }
+
+    /// Empties the dump. The entries themselves are left as they are; the lengths say which are
+    /// valid.
+    fn clear(&mut self) {
+        self.has_running = false;
+        self.queued_len = 0;
+        self.queued_total = 0;
+    }
+
+    /// Writes one line for each thread, and one for the queued threads that are left out.
+    fn write_to(&self, writer: &mut impl core::fmt::Write) -> core::fmt::Result {
+        if self.has_running {
+            self.running.write_to(writer, "running")?;
+        }
+        for info in &self.queued[..self.queued_len] {
+            info.write_to(writer, "queued ")?;
+        }
+        if self.queued_total > self.queued_len {
+            writeln!(
+                writer,
+                "  ... and {} more fair threads",
+                self.queued_total - self.queued_len
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// One buffer of a `FairStarvationDumpPool`. Slots are aligned so that CPUs that use different
+/// slots do not share cache lines.
+#[repr(align(64))]
+struct FairStarvationDumpSlot {
+    /// Whether the slot is claimed. Safety invariant: `dump` is only accessed through the
+    /// `ClaimedFairStarvationDump` that set this, until that is dropped. A free slot is false,
+    /// so that a static pool is zero-initialized and takes no space in the kernel image.
+    claimed: core::sync::atomic::AtomicBool,
+    dump: core::cell::UnsafeCell<FairStarvationDump>,
+}
+
+// SAFETY: `dump` is only accessed through a `ClaimedFairStarvationDump`, and at most one exists
+// for a slot at a time: it is created by a compare-exchange of `claimed` that only one caller
+// can win, and `claimed` is only cleared when that guard is dropped.
+unsafe impl Sync for FairStarvationDumpSlot {}
+
+/// A fixed pool of buffers for the threads of fair starvation reports. A CPU claims a buffer
+/// from its heartbeat interrupt, so claiming never waits: when every buffer is in use, `claim`
+/// returns `None`.
+struct FairStarvationDumpPool {
+    slots: [FairStarvationDumpSlot; FAIR_STARVATION_DUMP_SLOTS],
+}
+
+impl FairStarvationDumpPool {
+    const fn new() -> Self {
+        Self {
+            slots: [const {
+                FairStarvationDumpSlot {
+                    claimed: core::sync::atomic::AtomicBool::new(false),
+                    dump: core::cell::UnsafeCell::new(FairStarvationDump::new()),
+                }
+            }; FAIR_STARVATION_DUMP_SLOTS],
+        }
+    }
+
+    /// Claims a free slot and empties its dump. Returns `None` if no slot is free.
+    fn claim(&self) -> Option<ClaimedFairStarvationDump<'_>> {
+        use core::sync::atomic::Ordering;
+        for slot in &self.slots {
+            if slot
+                .claimed
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let mut claimed = ClaimedFairStarvationDump { slot };
+                claimed.clear();
+                return Some(claimed);
+            }
+        }
+        None
+    }
+}
+
+/// Exclusive access to the dump of a claimed slot. The slot is freed when this is dropped.
+struct ClaimedFairStarvationDump<'a> {
+    slot: &'a FairStarvationDumpSlot,
+}
+
+impl core::ops::Deref for ClaimedFairStarvationDump<'_> {
+    type Target = FairStarvationDump;
+    fn deref(&self) -> &FairStarvationDump {
+        // SAFETY: This guard has exclusive access to the slot's dump; see the `Sync` impl.
+        unsafe { &*self.slot.dump.get() }
+    }
+}
+
+impl core::ops::DerefMut for ClaimedFairStarvationDump<'_> {
+    fn deref_mut(&mut self) -> &mut FairStarvationDump {
+        // SAFETY: This guard has exclusive access to the slot's dump; see the `Sync` impl.
+        unsafe { &mut *self.slot.dump.get() }
+    }
+}
+
+impl Drop for ClaimedFairStarvationDump<'_> {
+    fn drop(&mut self) {
+        self.slot.claimed.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+static FAIR_STARVATION_DUMP_POOL: FairStarvationDumpPool = FairStarvationDumpPool::new();
 
 /// Peeks at the active scheduler mask. See `peek_active_mask`.
 #[unsafe(no_mangle)]
@@ -18610,6 +18906,49 @@ mod tests {
         let _ = state.poll(1100 * FS_MS, threshold, 100 * FS_MS, true, None);
         unittest::expect_eq!(state.relief_owed(1100 * FS_MS, 4 * FS_MS, 5), 200_000);
         unittest::expect_eq!(state.relief_window_end(1100 * FS_MS, 4 * FS_MS), 1104 * FS_MS);
+    }
+
+    /// Verifies claiming and freeing the buffers of a fair starvation dump pool.
+    #[test]
+    fn test_fair_starvation_dump_pool() {
+        use super::{FAIR_STARVATION_DUMP_SLOTS, FairStarvationDumpPool};
+        static POOL: FairStarvationDumpPool = FairStarvationDumpPool::new();
+
+        // Every slot can be claimed once, and then no more.
+        let mut first = POOL.claim();
+        let mut second = POOL.claim();
+        let third = POOL.claim();
+        let fourth = POOL.claim();
+        unittest::expect_eq!(FAIR_STARVATION_DUMP_SLOTS, 4);
+        unittest::expect_true!(
+            first.is_some() && second.is_some() && third.is_some() && fourth.is_some()
+        );
+        unittest::expect_true!(POOL.claim().is_none());
+
+        // Each claim has its own dump.
+        if let (Some(first), Some(second)) = (&mut first, &mut second) {
+            first.queued_total = 11;
+            second.queued_total = 22;
+            unittest::expect_eq!(first.queued_total, 11);
+            unittest::expect_eq!(second.queued_total, 22);
+        }
+
+        // Dropping a claim frees its slot, and a new claim finds the dump empty.
+        drop(first);
+        let again = POOL.claim();
+        unittest::expect_true!(again.as_ref().map(|dump| dump.queued_total) == Some(0));
+        unittest::expect_true!(POOL.claim().is_none());
+        // The other claims are not affected.
+        unittest::expect_true!(second.as_ref().map(|dump| dump.queued_total) == Some(22));
+
+        // Once everything is dropped, every slot is free again.
+        drop(again);
+        drop(second);
+        drop(third);
+        drop(fourth);
+        let all = [POOL.claim(), POOL.claim(), POOL.claim(), POOL.claim()];
+        unittest::expect_true!(all.iter().all(|claim| claim.is_some()));
+        unittest::expect_true!(POOL.claim().is_none());
     }
 
     /// Verifies that the fair starvation threshold is at least the heartbeat period.
