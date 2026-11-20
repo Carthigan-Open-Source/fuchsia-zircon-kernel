@@ -28,6 +28,7 @@ mod page_list {
     use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
     use crate::vm::page_state::VmPageState;
     use crate::vm::pmm;
+    use crate::vm::pmm_node::PmmOptDelayReuse;
     use core::ops::Deref;
     use core::pin::Pin;
     use core::ptr::NonNull;
@@ -159,11 +160,11 @@ mod page_list {
         }
 
         /// Frees all pages currently in `self` back to the PMM, leaving `self` empty.
-        pub fn free_pages(self: Pin<&mut Self>) {
+        pub fn free_pages(self: Pin<&mut Self>, delay_reuse: PmmOptDelayReuse) {
             if !self.list.is_empty() {
                 // SAFETY: All pages in `self` are valid allocated PMM pages owned by `self`.
                 unsafe {
-                    pmm::free_list(self.project().list);
+                    pmm::node().free_list(self.project().list, delay_reuse);
                 }
             }
         }
@@ -186,7 +187,7 @@ mod page_list {
     #[pinned_drop]
     impl PinnedDrop for PageList {
         fn drop(self: Pin<&mut Self>) {
-            self.free_pages();
+            self.free_pages(PmmOptDelayReuse::Default);
         }
     }
 
@@ -864,6 +865,7 @@ mod tests {
         ARCH_UNMAP_OPTION_NONE, ExistingEntryAction,
     };
     use crate::vm::page_state::{VmPageState, bindings as page_bindings};
+    use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_address_region::{VmAddressRegion, flag as vmar_flag};
     use crate::vm::vm_aspace::VmAspace;
@@ -1454,12 +1456,15 @@ mod tests {
             // size aligned and so no page is a candidate for any other allocation.
             let head_page = temp_pages.as_mut().pop_front().expect("head_page must exist");
             pages.as_mut().push_front(head_page);
-            temp_pages.as_mut().free_pages();
+            temp_pages.as_mut().free_pages(PmmOptDelayReuse::Default);
         }
 
         // A size aligned allocation should still work, as it should fall back to using
         // non-contiguous pages.
         let result = alloc.alloc_pages(ALIGN_PAGES);
+        // Return pages to the tail of the PMM free list rather than the head. Otherwise, we starve
+        // large contiguous allocations.
+        pages.as_mut().free_pages(PmmOptDelayReuse::Yes);
         assert_true!(result.is_ok());
         alloc.free_pages(unwrap_ok!(result), ALIGN_PAGES);
     }
