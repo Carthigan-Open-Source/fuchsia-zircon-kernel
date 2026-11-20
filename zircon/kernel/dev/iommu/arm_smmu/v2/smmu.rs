@@ -411,6 +411,13 @@ pub struct Smmu {
 
     #[mutex]
     pub(crate) lock: KMutex<SmmuRawMutex>,
+    /// Set while user mode holds this SMMU, given to it by `zx_iommu_create` (`fetch`); a second
+    /// request meanwhile fails with `ALREADY_BOUND`.
+    ///
+    /// Cleared when the IOMMU dispatcher user mode held it through is destroyed, which is when
+    /// its last handle is closed (or when `zx_iommu_create` fails after `fetch`):
+    /// `unbind_user_mode`. So a component which held the handle and restarted can bind the SMMU
+    /// again. BTIs made meanwhile are not undone by that; they hold this object themselves.
     #[guarded_by(lock)]
     pub(crate) user_mode_bound: bool,
     #[pin]
@@ -931,6 +938,18 @@ impl Smmu {
         } else {
             Err(Status::ALREADY_BOUND)
         }
+    }
+
+    /// Ends the binding made by `fetch`: the IOMMU dispatcher user mode held this SMMU through
+    /// has been destroyed, or could not be made at all.
+    ///
+    /// The caller ends each binding exactly once. Nothing else is undone: a BTI made through
+    /// the binding stays in `bti_list` until its own last handle is closed, and whoever binds
+    /// next gets `ALREADY_EXISTS` from `create_bti` for a stream ID such a BTI still has.
+    pub(crate) fn unbind_user_mode(&self) {
+        ksync::lock!(let mut guard = self.lock_lock());
+        assert!(*guard.user_mode_bound());
+        *guard.as_mut().user_mode_bound_mut() = false;
     }
 
     /// Cleanly tears down an `Smmu` instance between tests and removes it from the static

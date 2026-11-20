@@ -125,6 +125,40 @@ impl Iommu {
         }
     }
 
+    /// Gives back what [`Iommu::create`] took, for a caller which then failed to make the
+    /// dispatcher user mode would have held it through.
+    ///
+    /// Fetching an SMMU binds it to user mode. The binding normally ends when the dispatcher
+    /// is destroyed ([`Iommu::on_dispatcher_destroyed`]); when no dispatcher could be made,
+    /// nothing else would end it, and the SMMU would be unusable until the next boot. A stub
+    /// IOMMU is made afresh for each caller and needs nothing.
+    pub(crate) fn abandon_create(&self) {
+        self.unbind();
+    }
+
+    /// Ends the binding to user mode which [`Iommu::create`] made, when the dispatcher which
+    /// held this object is destroyed: its last handle is closed, and nothing can reach the
+    /// IOMMU through it any more. Another `zx_iommu_create` may then have it.
+    ///
+    /// Called exactly once for each dispatcher, and never together with
+    /// [`Iommu::abandon_create`]: a binding is ended once. Ended twice, the second could end
+    /// the binding of whoever had bound in between.
+    ///
+    /// BTIs made through the binding are not affected. They hold the driver's own objects,
+    /// not the dispatcher, and carry on; a later binder which asks for a BTI on a stream ID
+    /// one of them still has is told it exists.
+    pub(crate) fn on_dispatcher_destroyed(&self) {
+        self.unbind();
+    }
+
+    fn unbind(&self) {
+        match self {
+            Self::Stub(_) => {}
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV2(iommu) => iommu.unbind_user_mode(),
+        }
+    }
+
     /// Creates a new Bus Transaction Initiator ([`Bti`]) in this specific [`Iommu`] instance.
     ///
     /// `bti_id` encodes a packed form of the ID of the initiator indicated to the IOMMU (along

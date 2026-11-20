@@ -68,6 +68,8 @@ impl IommuDispatcherState {
 impl PinnedDrop for IommuDispatcherState {
     fn drop(self: core::pin::Pin<&mut Self>) {
         DISPATCHER_IOMMU_DESTROY_COUNT.add(1);
+        // User mode's hold on the IOMMU ends with the dispatcher it held it through.
+        self.iommu.on_dispatcher_destroyed();
     }
 }
 
@@ -87,7 +89,8 @@ impl IommuDispatcher {
         let iommu = Iommu::create(type_param, &desc)?;
         // SAFETY: `cpp_iommu_dispatcher_create` initializes `handle` on success.
         let handle =
-            unsafe { KernelHandle::create(|out| cpp_iommu_dispatcher_create(&iommu, out)) }?;
+            unsafe { KernelHandle::create(|out| cpp_iommu_dispatcher_create(&iommu, out)) }
+                .inspect_err(|_| iommu.abandon_create())?;
         Ok((handle, ZX_DEFAULT_IOMMU_RIGHTS))
     }
 
