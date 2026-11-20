@@ -47,14 +47,18 @@ unsafe extern "C" {
     static __stop_unittest_testcases: TestSuiteRegistration;
 }
 
-fn get_testcases() -> &'static [TestSuiteRegistration] {
+fn get_testcases() -> Option<Box<[TestSuiteRegistration]>> {
     let start = &raw const __start_unittest_testcases;
     let stop = &raw const __stop_unittest_testcases;
     // Safety: both symbols bound the same linker-defined section.
     let count = unsafe { stop.offset_from(start) };
     debug_assert!(count >= 0);
     // Safety: the section holds `count` contiguous registrations.
-    unsafe { slice::from_raw_parts(start, count as usize) }
+    let registrations = unsafe { slice::from_raw_parts(start, count as usize) };
+
+    let mut sorted = Box::try_from(registrations).ok()?;
+    sorted.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    Some(sorted)
 }
 
 /// Returns the length of the longest of the given names, used as the column
@@ -87,7 +91,10 @@ fn usage(progname: &str) {
 }
 
 fn list_cases() {
-    let testcases = get_testcases();
+    let Some(testcases) = get_testcases() else {
+        kprintln!("failed to allocate memory for test cases");
+        return;
+    };
 
     let name_width = max_namelen(testcases.iter().map(TestSuiteRegistration::name));
 
@@ -96,14 +103,14 @@ fn list_cases() {
     let plurality = if count == 1 { "" } else { "s" };
     kprintln!("There {:s} {} test case{:s} available...", is_are, count, plurality);
 
-    for testcase in testcases {
+    for testcase in testcases.iter() {
         kprint!("  ");
         print_padded(testcase.name(), name_width);
         kprintln!(" : {:s}", testcase.desc().unwrap_or("<no description>"));
     }
 }
 
-fn run_unittest(testcase: &'static TestSuiteRegistration, repeat: usize) -> bool {
+fn run_unittest(testcase: &TestSuiteRegistration, repeat: usize) -> bool {
     let tests = testcase.cases();
 
     let name_width = max_namelen(tests.iter().map(TestCaseRegistration::name));
@@ -173,17 +180,17 @@ fn run_unittest(testcase: &'static TestSuiteRegistration, repeat: usize) -> bool
 }
 
 struct ThreadContext {
-    testcase: &'static TestSuiteRegistration,
+    testcase: TestSuiteRegistration,
     repeat: usize,
 }
 
 extern "C" fn run_unittest_thread_entry(arg: *mut c_void) -> i32 {
     // SAFETY: `arg` is the `ThreadContext` supplied at thread creation.
     let ctx = unsafe { &*(arg as *const ThreadContext) };
-    run_unittest(ctx.testcase, ctx.repeat) as i32
+    run_unittest(&ctx.testcase, ctx.repeat) as i32
 }
 
-fn run_testcase_in_thread(testcase: &'static TestSuiteRegistration, repeat: usize) -> bool {
+fn run_testcase_in_thread(testcase: &TestSuiteRegistration, repeat: usize) -> bool {
     let aspace = match VmAspace::create(AspaceType::User, b"unittest") {
         Some(a) => a,
         None => {
@@ -196,7 +203,7 @@ fn run_testcase_in_thread(testcase: &'static TestSuiteRegistration, repeat: usiz
         debug_assert!(destroy_status.is_ok());
     });
 
-    let ctx = ThreadContext { testcase, repeat };
+    let ctx = ThreadContext { testcase: *testcase, repeat };
     // Safety: `ctx` outlives the thread, as every path below joins before
     // returning.
     let thread = match unsafe {
@@ -259,7 +266,10 @@ unsafe extern "C" fn run_unittests(argc: c_int, argv: *const CmdArgs, _flags: u3
     }
 
     let run_all = casename == "all";
-    let testcases = get_testcases();
+    let Some(testcases) = get_testcases() else {
+        kprintln!("failed to allocate memory for test cases");
+        return -1;
+    };
     let num_tests = if run_all { testcases.len() } else { 1 };
     let mut failed: Box<[usize]> = match Box::try_new_zeroed_slice(num_tests) {
         Ok(b) => b,
