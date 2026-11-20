@@ -25,6 +25,7 @@ use crate::kernel::thread::{Thread, current_get, secondary_cpu_init_early};
 use crate::kernel::types::{PAddr, cpu_num_t};
 use crate::top::init::lk_init_level;
 use crate::top::main::lk_secondary_cpu_entry;
+use crate::vm::kstack::KernelStack;
 use crate::vm::vm::kernel_physical_address_of;
 
 unsafe extern "C" {
@@ -63,14 +64,25 @@ pub fn arm64_secondary_resume_start_paddr() -> PAddr {
 }
 
 /// one for each secondary CPU, indexed by (cpu_num - 1).
-/// Zero-initialized BSS storage; each slot's `KernelStack` starts in its default empty state
-/// (`None` = null pointers) and the full `Thread` is constructed in place by
+/// Zero-initialized BSS storage; each `Thread` is constructed in place by
 /// [`secondary_cpu_init_early`].
 ///
 /// Rust reaches the slots only through place expressions and raw pointers, never a reference: a
 /// slot holds no `Thread` until its CPU first starts, and each start constructs one again in place.
 static mut INIT_THREAD: [MaybeUninit<Thread>; SMP_MAX_CPUS - 1] =
     [const { MaybeUninit::zeroed() }; SMP_MAX_CPUS - 1];
+
+/// The stack each secondary CPU starts on, indexed by (cpu_num - 1), kept until the next create or
+/// free for the CPU tears it down.
+///
+/// Held outside [`INIT_THREAD`], because [`secondary_cpu_init_early`] empties the `Thread`'s own
+/// stack without tearing it down. Only [`arm64_create_secondary_stack`] and
+/// [`arm64_free_secondary_stack`] reach the elements, through raw pointers.
+//
+// SAFETY: Each field of `KernelStack` is a `Mapping`, which holds only an `Option<RefPtr<_>>`, and
+// `RefPtr` is a `#[repr(transparent)]` `NonNull`, so all zero bytes are `None` in each: an empty
+// stack, the same as `KernelStack::default()`.
+static mut INIT_STACK: [KernelStack; SMP_MAX_CPUS - 1] = unsafe { core::mem::zeroed() };
 
 /// Structure used to pass information to a newly booted secondary cpu.
 ///
@@ -106,31 +118,31 @@ zr::static_assert!(tp_offset(offset_of!(Arm64SpInfo, stack_guard)) == ZX_TLS_STA
 zr::static_assert!(tp_offset(offset_of!(Arm64SpInfo, unsafe_sp)) == ZX_TLS_UNSAFE_SP_OFFSET);
 
 /// Allocates a stack for the secondary cpu with bootstrap data placed on it.
-/// Ready to be passed to the cpu when starting it for the first time.
+/// Ready to be passed to the cpu when starting it.
 /// On success, returns a virtual address near the top of the stack just below
 /// the bootstrap payload.
 ///
+/// Frees the stack of the CPU's previous start first, if it has one.
+///
 /// # Safety
 ///
-/// `cpu_num` must be in `1..SMP_MAX_CPUS`, since this indexes the per-CPU init threads with
-/// `cpu_num - 1`. CPU `cpu_num` must not be running, and its init thread's `KernelStack` must be
-/// empty: never initialized, freed since, or reset by a start of the CPU. The caller must
-/// serialize this with every other create and free for `cpu_num`, and the calling thread's
-/// `Thread` must be initialized.
+/// `cpu_num` must be in `1..SMP_MAX_CPUS`, since this indexes the per-CPU stacks with
+/// `cpu_num - 1`. CPU `cpu_num` must be fully stopped: the bootstrap thread of its previous start
+/// has exited and switched off the stack this frees. The caller must serialize this with every
+/// other create and free for `cpu_num`, and the calling thread's `Thread` must be initialized.
 pub unsafe fn arm64_create_secondary_stack(cpu_num: cpu_num_t) -> Result<usize, Status> {
     // Allocate a stack for the init thread of this particular secondary cpu.
     debug_assert!(cpu_num > 0 && (cpu_num as usize) < SMP_MAX_CPUS, "cpu_num: {}", cpu_num);
-    // SAFETY: Taking the address of an element of `INIT_THREAD` reads nothing and forms no
+    // SAFETY: Taking the address of an element of `INIT_STACK` reads nothing and forms no
     // reference.
-    let thread = unsafe { &raw mut INIT_THREAD[cpu_num as usize - 1] }.cast::<Thread>();
-    // SAFETY: `thread`'s `KernelStack` is valid. Its zero bytes at boot are an empty
-    // `KernelStack`, and each start of the CPU constructs a new `Thread` over the slot
-    // (`secondary_cpu_init_early`), which resets the stack to `KernelStack::default()`. That
-    // thread's detached exit then leaves the slot alone, because its stack is empty. Nothing else
-    // accesses that `KernelStack` while `stack` lives: CPU `cpu_num` is not running, and the caller
-    // serializes this with every other create and free for `cpu_num`.
-    let stack = unsafe { &mut *Thread::stack_ptr(thread) };
-    debug_assert!(stack.base() == 0);
+    let stack = unsafe { &raw mut INIT_STACK[cpu_num as usize - 1] };
+    // SAFETY: `stack` is a valid `KernelStack`, empty from its zero bytes at boot until this
+    // function first initializes it. Only this function and `arm64_free_secondary_stack` access
+    // it, and the caller serializes those for `cpu_num`.
+    let stack = unsafe { &mut *stack };
+    // Free the previous start's stack. CPU `cpu_num` is fully stopped (see `# Safety`), so that
+    // start's bootstrap thread has exited and is off the stack.
+    stack.teardown()?;
     stack.init()?;
 
     // Get the stack pointers.
@@ -166,13 +178,12 @@ pub unsafe fn arm64_create_secondary_stack(cpu_num: cpu_num_t) -> Result<usize, 
 /// `cpu_num`.
 pub unsafe fn arm64_free_secondary_stack(cpu_num: cpu_num_t) -> Result<(), Status> {
     debug_assert!(cpu_num > 0 && (cpu_num as usize) < SMP_MAX_CPUS);
-    // SAFETY: Taking the address of an element of `INIT_THREAD` reads nothing and forms no
+    // SAFETY: Taking the address of an element of `INIT_STACK` reads nothing and forms no
     // reference.
-    let thread = unsafe { &raw mut INIT_THREAD[cpu_num as usize - 1] }.cast::<Thread>();
-    // SAFETY: `thread`'s `KernelStack` is valid, as in `arm64_create_secondary_stack`. Nothing else
-    // accesses it during the call: CPU `cpu_num` is not running on it, and the caller serializes
-    // this with every other create and free for `cpu_num`.
-    unsafe { (*Thread::stack_ptr(thread)).teardown() }
+    let stack = unsafe { &raw mut INIT_STACK[cpu_num as usize - 1] };
+    // SAFETY: `stack` is a valid `KernelStack`, as in `arm64_create_secondary_stack`. Only that
+    // function and this one access it, and the caller serializes those for `cpu_num`.
+    unsafe { (*stack).teardown() }
 }
 
 /// called from assembly.
@@ -199,18 +210,18 @@ pub unsafe extern "C" fn arm64_secondary_entry() {
     // - TPIDR_EL1 still points just past this start's `Arm64SpInfo`, the fake `arch_thread`:
     //   `arm64_secondary_start` set it, and `arm64_cpu_early_init` does not write it.
     // - `thread` is this CPU's own `INIT_THREAD` slot, so it is non-null, aligned and writable
-    //   storage for a `Thread`, which the static keeps pinned and live. Its `KernelStack` is
-    //   initialized: `arm64_create_secondary_stack` set it up for this start, and the CPU runs on
-    //   it. No other CPU accesses the slot while this CPU runs. It is not in `THREAD_LIST`: before
-    //   the CPU's first start the slot holds no `Thread`, and on a restart `arch_mp_cpu_hotplug`
-    //   requires the CPU to be fully stopped, so the thread of its previous start has exited.
-    //   `construct_first_thread` made that thread detached, and a detached thread's exit erases
-    //   it from the list.
+    //   storage for a `Thread`, which the static keeps pinned and live. No other CPU accesses the
+    //   slot while this CPU runs. It is not in `THREAD_LIST`: before the CPU's first start the slot
+    //   holds no `Thread`, and on a restart `arch_mp_cpu_hotplug` requires the CPU to be fully
+    //   stopped, so the thread of its previous start has exited. `construct_first_thread` made
+    //   that thread detached, and a detached thread's exit erases it from the list.
     // - The boot CPU's `lk_main` ran `thread::init_early` (`thread_lists_init`) and `kernel_init`
     //   (`PerCpu::initialize_secondaries_begin`) before `platform_init` first started a secondary
     //   CPU.
     // - Nothing on this CPU since `arm64_secondary_start` takes `Thread::get_list_lock()` or opens
     //   a `ChainLockTransaction`.
+    // The CPU runs on the stack that `arm64_create_secondary_stack` set up for this start, which
+    // `INIT_STACK` holds, not `thread`.
     unsafe { secondary_cpu_init_early(thread) };
     // Run early secondary cpu init routines up to the threading level.
     // SAFETY: This is the start-up sequence that the `SecondaryCpus` hooks below

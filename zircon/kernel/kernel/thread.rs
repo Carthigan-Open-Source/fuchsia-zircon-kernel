@@ -3053,22 +3053,6 @@ impl Thread {
         unsafe { &*stack.cast::<KernelStack>() }
     }
 
-    /// Raw place of the [`KernelStack`] in `this`'s `stack` member, without forming a `&Thread`.
-    ///
-    /// # Safety
-    ///
-    /// `this` must point to storage for a [`Thread`]; the result is only an offset of `this`.
-    #[inline(always)]
-    pub unsafe fn stack_ptr(this: *mut Self) -> *mut KernelStack {
-        // SAFETY: `this` points to storage for a `Thread` per the caller, and `&raw mut` projects
-        // the `stack` field place without forming a reference to the whole `Thread`.
-        let stack = unsafe { &raw mut (*this).stack };
-        // SAFETY: `stack` points at an `Opaque`, which any bytes are valid for, so the shared
-        // reference `get` takes is valid. The `KernelStack` there has the size and alignment
-        // asserted after the struct definition.
-        unsafe { (*stack).get().cast::<KernelStack>() }
-    }
-
     /// Allocates a default-constructed, unscheduled test-only [`Thread`] on the heap, returning
     /// null on allocation failure.
     #[cfg(ktest)]
@@ -7511,13 +7495,13 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!t.is_null() && t.is_aligned());
 
-    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), `t`'s
-    // `KernelStack` was already initialized by the caller (`secondary_cpu_init_early` asserts
-    // `stack.base() != 0`), and `init_in_place` overwrites `stack` with `KernelStack::default()`
-    // without tearing down the prior `KernelStack` (matching the pre-existing C++ placement-new
-    // `new (t) Thread(name)` behavior; secondary CPU bootstrap threads are static/immortal and
-    // arm64 hotplug expects `stack.base() == 0` when re-initializing). Clean this up in a
-    // follow-up once the C++ port is complete.
+    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), x86 and
+    // riscv64 initialize `t`'s `KernelStack` before calling `secondary_cpu_init_early`, and
+    // `init_in_place` overwrites `stack` with `KernelStack::default()` without tearing down the
+    // prior `KernelStack` (matching the pre-existing C++ placement-new `new (t) Thread(name)`
+    // behavior; secondary CPU bootstrap threads are immortal). arm64 keeps each secondary CPU's
+    // stack outside its `Thread`, so `t`'s is empty there. Clean this up in a follow-up once the
+    // C++ port is complete.
     // SAFETY: Caller guarantees `t` points to properly aligned, writable, pinned storage for a
     // `Thread` dedicated to this CPU that is not concurrently accessed and not in any intrusive
     // list; any prior `KernelStack` state on secondary CPUs is intentionally overwritten in place
@@ -8799,12 +8783,12 @@ pub unsafe fn current_runtime() -> DurationMono {
 
 /// Creates a thread around the current execution context on a secondary CPU.
 ///
-/// Prior to calling, `thread`'s `KernelStack` must be properly constructed (see
-/// `KernelStack::init`).
-// TODO(https://fxbug.dev/584127903): `construct_first_thread::<false>` reinitializes `Thread` in
-// place at `thread` (matching the original C++ placement-new `new (t) Thread(name)`), which
-// overwrites `stack` with `KernelStack::default()` without tearing down the pre-initialized
-// `KernelStack`. Clean this up in a follow-up.
+/// `construct_first_thread::<false>` constructs a new `Thread` in place over `thread`, which leaves
+/// its stack empty without tearing down whatever it held, so the caller must own the stack the CPU
+/// runs on.
+// TODO(https://fxbug.dev/584127903): x86 and riscv64 initialize the stack in `thread` itself, so
+// this reinitialization (matching the original C++ placement-new `new (t) Thread(name)`) leaks it.
+// Clean this up in a follow-up.
 ///
 /// # Safety
 ///
@@ -8813,19 +8797,14 @@ pub unsafe fn current_runtime() -> DurationMono {
 ///   RISC-V, the architectural thread pointer must still point to the early-boot fake `arch_thread`
 ///   (or `thread` itself on RISC-V secondary CPUs).
 /// - `thread` must be non-null, properly aligned to `align_of::<Thread>()`, and point to valid
-///   storage for the calling secondary CPU's bootstrap `Thread` with its `KernelStack` already
-///   initialized (`stack.base() != 0`), not concurrently accessed on any other CPU and not in
-///   `THREAD_LIST`, that remains pinned and live for as long as it stays installed as the current
-///   thread / in `THREAD_LIST`.
+///   storage for the calling secondary CPU's bootstrap `Thread`, not concurrently accessed on any
+///   other CPU and not in `THREAD_LIST`, that remains pinned and live for as long as it stays
+///   installed as the current thread / in `THREAD_LIST`.
 /// - `PerCpu::initialize_secondaries_begin()` and [`thread_lists_init`] must have completed on the
 ///   boot CPU, and neither `Thread::get_list_lock()` nor any `ChainLockTransaction` may be held.
 pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!thread.is_null() && thread.is_aligned());
-    // SAFETY: Caller guarantees `thread` is aligned and points to `Thread`-sized storage whose
-    // `KernelStack` has already been initialized with no concurrent mutation; `Thread::stack` does
-    // not form `&Thread`.
-    debug_assert!(unsafe { Thread::stack(thread) }.base() != 0);
 
     // At this point, the CPU isn't far enough along to allow threads to block. Set blocking
     // disallowed to catch bugs where code might block before we're ready.

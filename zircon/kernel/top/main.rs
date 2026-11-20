@@ -367,8 +367,8 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 ///
 /// # Safety
 ///
-/// Must be called at most once per secondary CPU on its initial bootstrap stack with interrupts
-/// disabled, after `lk_init_secondary_cpus` has completed on the boot CPU.
+/// Must be called at most once per start of a secondary CPU, on its initial bootstrap stack with
+/// interrupts disabled, after `lk_init_secondary_cpus` has completed on the boot CPU.
 // SAFETY: Exported symbol matches `extern "C" void lk_secondary_cpu_entry()` in `<lk/main.h>` and
 // has no other definition.
 #[unsafe(no_mangle)]

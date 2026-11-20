@@ -10,15 +10,16 @@
 
 use super::feature::{MPIDR_EL1_RAW, midr_to_microarch};
 use super::secondary::{arm64_create_secondary_stack, arm64_free_secondary_stack};
-use crate::generic_arm::platform_start_cpu;
+use crate::generic_arm::{platform_get_cpu_state, platform_start_cpu};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_t, mask_all_but_one};
+use crate::pdev_power::PowerCpuState;
 use arm64_feature_bindings::arm64_microarch;
 use arm64_mp_bindings::{ARM64_MPIDR_MASK, PERCPU_IN_RESTRICTED_MODE};
 use core::arch::asm;
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
-use debug::ltracef;
+use debug::{dprintf, ltracef};
 use libarch::arm64::{MIDR_EL1, MultiprocessorAffinityRegister as Mpidr};
 use zx_status::Status;
 
@@ -525,22 +526,39 @@ pub fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 /// `platform_early_init` must have run. The caller must run in thread context on a thread whose
 /// `Thread` is initialized. It must serialize this with every other hotplug and unplug of `cpu_id`,
 /// and `cpu_id` must be fully stopped: not still booting and not partway through halting. Otherwise
-/// its secondary stack can be reinitialized or freed while that CPU is running on it.
+/// the stack its last start used can be freed while its last bootstrap thread is still on it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
-    // arm64_create_secondary_stack indexes its per-CPU threads by `cpu_id - 1`.
+    // arm64_create_secondary_stack indexes its per-CPU stacks by `cpu_id - 1`.
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() || cpu_id as usize >= SMP_MAX_CPUS {
         return Err(Status::INVALID_ARGS);
     }
     if crate::kernel::mp::is_cpu_online(cpu_id) {
         return Err(Status::BAD_STATE);
     }
+    // A CPU the platform does not report as powered off may still be starting or halting, with its
+    // bootstrap thread on the stack the create frees.
+    match platform_get_cpu_state(cpu_id) {
+        Ok(PowerCpuState::Off | PowerCpuState::Stopped) => {}
+        // The platform cannot report CPU state, so this relies on the caller alone.
+        Err(Status::NOT_SUPPORTED) => {}
+        Ok(_) => return Err(Status::BAD_STATE),
+        Err(status) => {
+            dprintf!(
+                INFO,
+                "arch_mp_cpu_hotplug: cannot get cpu-{} state (status {})\n",
+                cpu_id,
+                status.into_raw()
+            );
+            return Err(status);
+        }
+    }
 
     // Create a stack for the thread running on the CPU.
-    // SAFETY: The check above puts `cpu_id` in `1..SMP_MAX_CPUS`, and the caller guarantees that it
-    // is fully stopped, serializes this with its other hotplugs and unplugs, and runs on a thread
-    // whose `Thread` is initialized. Its init thread's `KernelStack` is empty: any earlier stack
-    // was freed after a failed start or reset by a successful one.
+    // SAFETY: The range check above puts `cpu_id` in `1..SMP_MAX_CPUS`, and the caller guarantees
+    // that it is fully stopped, serializes this with its other hotplugs and unplugs, and runs on a
+    // thread whose `Thread` is initialized. A fully stopped CPU's last bootstrap thread has exited
+    // and switched off the stack the create frees.
     let stack = unsafe { arm64_create_secondary_stack(cpu_id) }?;
 
     // Start the CPU.
@@ -548,7 +566,8 @@ pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), St
     // SAFETY: The caller guarantees that `platform_early_init` has run. `stack` is the stack
     // `arm64_create_secondary_stack` just created for `cpu_id`, and `mpid` is the MPIDR registered
     // for it. CPU `cpu_id` is not running: the caller guarantees it is fully stopped (see
-    // `# Safety`), and the `is_cpu_online` check above rejected an online one.
+    // `# Safety`), the `is_cpu_online` check above rejected an online one, and the platform
+    // reported it powered off if it can report CPU state.
     let status = unsafe { platform_start_cpu(cpu_id, mpid, stack as u64) };
     if status.is_err() {
         // Start failed, so free the stack.
