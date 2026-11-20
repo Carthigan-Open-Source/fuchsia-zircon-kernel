@@ -6654,6 +6654,19 @@ impl Scheduler {
     unsafe fn dequeue_thread(&self, now: SchedTime) -> EvaluateResult {
         // SAFETY: `queue_lock_` is held by the caller.
         unsafe {
+            // During a relief cool-down, fair threads run ahead of deadline threads until they
+            // have had their share of the window. See `fair_relief_owed`.
+            if self.fair_relief_selects_fair(now) {
+                core::hint::cold_path();
+                // Count the selection only when it displaces deadline work. Without an eligible
+                // deadline thread, the fair thread would have been selected anyway.
+                if self.is_deadline_thread_eligible(now) {
+                    COUNTER_FAIR_STARVATION_RELIEF_PICKS.add(1);
+                }
+                let res = self.dequeue_fair_thread(now);
+                return EvaluateResult::selected(res);
+            }
+
             if self.is_deadline_thread_eligible(now) {
                 let res = self.dequeue_deadline_thread(now);
                 return EvaluateResult::selected(res);
@@ -6737,7 +6750,19 @@ impl Scheduler {
                     return self.dequeue_thread(now);
                 }
 
-                if self.is_deadline_thread_eligible(now) {
+                // During a relief cool-down, fair threads run ahead of deadline threads until
+                // they have had their share of the window. See `fair_relief_owed`.
+                let relief_owed = self.fair_relief_owed(now).raw_value() > 0;
+                if relief_owed && is_deadline && !(*self.fair_run_queue()).is_empty() {
+                    core::hint::cold_path();
+                    COUNTER_FAIR_STARVATION_RELIEF_PICKS.add(1);
+                    let res = self.dequeue_fair_thread(now);
+                    return EvaluateResult::selected(res);
+                }
+
+                // A fair thread that is using the relief share is not preempted by deadline work.
+                let fair_relief_running = relief_owed && !is_deadline;
+                if !fair_relief_running && self.is_deadline_thread_eligible(now) {
                     if is_deadline {
                         // The current thread is deadline and eligible. Select the eligible
                         // thread with the earliest finish time, which may still be the current
@@ -7599,6 +7624,16 @@ impl Scheduler {
         // scheduler overhead.
         // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
         let is_deadline = unsafe { (*current_state).effective_profile.is_deadline() };
+        // SAFETY: `queue_lock_` is held and `current_thread` is the thread running on this CPU.
+        unsafe {
+            self.account_fair_starvation(
+                now,
+                current_thread,
+                curr_is_idle,
+                is_deadline,
+                actual_runtime_ns,
+            )
+        };
         let scaled_runtime = if is_deadline {
             // SAFETY: `queue_lock_` is held.
             unsafe { self.scale_down(actual_runtime_ns) }
@@ -8869,6 +8904,16 @@ where
 
             // SAFETY: Both `thread`'s lock and `scheduler`'s `queue_lock_` are held.
             unsafe {
+                // The run segment that ends here is accounted for the fair starvation check now,
+                // while the thread still has the profile it ran with: `reschedule_common` only
+                // sees the time since `last_started_running`, which is reset below.
+                (*scheduler).account_fair_starvation(
+                    now.mono_time,
+                    thread,
+                    false,
+                    (*state_ptr).effective_profile.is_deadline(),
+                    actual_runtime_ns,
+                );
                 (*state_ptr).runtime_ns += actual_runtime_ns;
                 (*state_ptr).time_slice_used_ns += scaled_actual_runtime_ns;
                 (*state_ptr).last_started_running = now.mono_time;
@@ -10199,6 +10244,10 @@ impl Scheduler {
         let next_state_ptr = unsafe { Thread::scheduler_state_raw(next_thread) };
         let next_is_idle = result.next_is_idle;
         let timeslice_expired = result.timeslice_expired;
+
+        // SAFETY: `queue_lock_` is held and `next_thread` was selected to run on this CPU.
+        unsafe { self.update_fair_starvation_clock(now, next_thread, next_is_idle) };
+
         // Each path below must set the preemption time.
         // TODO(eieio): Debug assert that the value set is >= now.
         let mut preemption_time_ns;
@@ -10246,9 +10295,12 @@ impl Scheduler {
             // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
             preemption_time_ns = unsafe {
                 if (*next_state_ptr).effective_profile.is_fair() {
-                    self.clamp_to_deadline(target)
+                    self.clamp_fair_to_deadline(target, now)
                 } else {
-                    self.clamp_to_earlier_deadline(target, next_thread)
+                    self.clamp_deadline_to_relief(
+                        self.clamp_to_earlier_deadline(target, next_thread),
+                        now,
+                    )
                 }
             };
             debug_assert!(preemption_time_ns <= target);
@@ -10307,9 +10359,12 @@ impl Scheduler {
             // SAFETY: `next_thread`'s lock and `queue_lock_` are held.
             preemption_time_ns = unsafe {
                 if (*next_state_ptr).effective_profile.is_fair() {
-                    self.clamp_to_deadline(target)
+                    self.clamp_fair_to_deadline(target, now)
                 } else {
-                    self.clamp_to_earlier_deadline(target, next_thread)
+                    self.clamp_deadline_to_relief(
+                        self.clamp_to_earlier_deadline(target, next_thread),
+                        now,
+                    )
                 }
             };
             debug_assert!(preemption_time_ns <= target);
@@ -14925,6 +14980,691 @@ impl Scheduler {
     }
 }
 
+/// Converts a boot option in milliseconds to nanoseconds, saturating instead of wrapping.
+fn fair_starvation_ms_to_ns(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX).saturating_mul(1_000_000)
+}
+
+/// Returns the window over which fair threads are guaranteed their relief share, from
+/// `kernel.lockup-detector.fair-starvation-relief-window-ms`. See `Scheduler::fair_relief_owed`.
+fn fair_relief_window_ns() -> i64 {
+    let window_ms = boot_options::BootOptions::get()
+        .lockup_detector_fair_starvation_relief_window_ms
+        .clamp(1, 1_000);
+    fair_starvation_ms_to_ns(window_ms)
+}
+
+/// Returns `kernel.lockup-detector.fair-starvation-relief-percent`, clamped to its range.
+fn fair_relief_percent() -> i64 {
+    i64::from(
+        boot_options::BootOptions::get()
+            .lockup_detector_fair_starvation_relief_percent
+            .clamp(1, 50),
+    )
+}
+
+/// A continuing starvation episode is reported again after this many thresholds.
+const FAIR_STARVATION_REPEAT_THRESHOLDS: i64 = 10;
+
+/// A starvation episode that `FairStarvationCpuState::poll` found due for a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FairStarvationEpisode {
+    /// How long fair threads have gone without running.
+    starved_ns: i64,
+    /// The deadline thread that is known to have run for more than half of the episode, or 0
+    /// if there is none.
+    culprit_tid: u64,
+    /// Whether the report armed a relief cool-down.
+    relief_armed: bool,
+}
+
+/// Per-CPU state of the fair starvation check. Each entry is only accessed with its CPU's
+/// `queue_lock_` held; the atomics are for interior mutability, not for sharing. Entries are
+/// aligned so that CPUs do not share cache lines.
+///
+/// The logic lives in methods that take the time and the scheduler's observations as arguments,
+/// so that it can be tested without a scheduler.
+#[repr(align(64))]
+struct FairStarvationCpuState {
+    /// When this CPU last began running deadline threads with fair threads queued, without
+    /// running a fair thread since. 0 when fair threads are not being starved.
+    starved_since: RelaxedAtomicI64,
+    /// The value of `starved_since` for the episode that was last reported.
+    reported_since: RelaxedAtomicI64,
+    /// When the last report was made.
+    last_report: RelaxedAtomicI64,
+    /// The leader of a weighted majority vote over the deadline threads that ran during the
+    /// episode, its lead, and how long it has run since it took the lead. See `vote`.
+    culprit_tid: RelaxedAtomicU64,
+    culprit_vote_ns: RelaxedAtomicI64,
+    culprit_run_ns: RelaxedAtomicI64,
+    /// When the relief cool-down ends. 0 when relief is not armed.
+    relief_until: RelaxedAtomicI64,
+    /// The start of the current relief window and the time fair threads have run in it.
+    relief_window_start: RelaxedAtomicI64,
+    relief_window_fair_ns: RelaxedAtomicI64,
+}
+
+zr::static_assert!(core::mem::size_of::<FairStarvationCpuState>() == 128);
+
+impl FairStarvationCpuState {
+    const fn new() -> Self {
+        Self {
+            starved_since: RelaxedAtomicI64::new(0),
+            reported_since: RelaxedAtomicI64::new(0),
+            last_report: RelaxedAtomicI64::new(0),
+            culprit_tid: RelaxedAtomicU64::new(0),
+            culprit_vote_ns: RelaxedAtomicI64::new(0),
+            culprit_run_ns: RelaxedAtomicI64::new(0),
+            relief_until: RelaxedAtomicI64::new(0),
+            relief_window_start: RelaxedAtomicI64::new(0),
+            relief_window_fair_ns: RelaxedAtomicI64::new(0),
+        }
+    }
+
+    /// Updates the starvation clock after a thread was selected to run at `now`. `starving` is
+    /// true when a deadline thread was selected while fair threads are queued. The clock starts
+    /// when that first happens and stops when a fair thread is selected or none is waiting.
+    fn update_clock(&self, now: i64, starving: bool) {
+        let since = self.starved_since.load();
+        if !starving {
+            // Most reschedules find nothing starving; do not dirty the cache line for them.
+            if since != 0 {
+                self.starved_since.store(0);
+            }
+        } else if since == 0 {
+            self.start_clock(now);
+        }
+    }
+
+    /// Starts a starvation episode at `now`.
+    fn start_clock(&self, now: i64) {
+        self.starved_since.store(now);
+        self.culprit_tid.store(0);
+        self.culprit_vote_ns.store(0);
+        self.culprit_run_ns.store(0);
+    }
+
+    /// One step of a weighted majority vote (Boyer-Moore): returns the new leader, its lead, and
+    /// how long it has run since it took the lead, after `tid` ran for `runtime`.
+    ///
+    /// A thread that ran for more than half of the total time ends up as the leader. If no
+    /// thread did, the leader is an arbitrary one of them, so the leader alone does not show that
+    /// there was a majority. The leader's time since it took the lead is a lower bound on its
+    /// total: when that is more than half of the total time, the leader did have a majority.
+    fn vote(leader: (u64, i64, i64), tid: u64, runtime: i64) -> (u64, i64, i64) {
+        let (leader, lead_ns, run_ns) = leader;
+        if leader == tid {
+            (leader, lead_ns.saturating_add(runtime), run_ns.saturating_add(runtime))
+        } else if runtime > lead_ns {
+            (tid, runtime - lead_ns, runtime)
+        } else {
+            (leader, lead_ns - runtime, run_ns)
+        }
+    }
+
+    /// Returns the stored state of the vote. See `vote`.
+    fn vote_state(&self) -> (u64, i64, i64) {
+        (self.culprit_tid.load(), self.culprit_vote_ns.load(), self.culprit_run_ns.load())
+    }
+
+    /// Moves the relief window forward on fixed boundaries until it contains `now`.
+    fn advance_relief_window(&self, now: i64, window: i64) {
+        let start = self.relief_window_start.load();
+        let elapsed = now - start;
+        if elapsed >= window {
+            self.relief_window_start.store(start + elapsed / window * window);
+            self.relief_window_fair_ns.store(0);
+        }
+    }
+
+    /// Accounts the `runtime` that thread `tid` ran up to `now`: a fair thread's time counts
+    /// against the relief window's quota, and a deadline thread's time is a vote for the culprit
+    /// of the current episode.
+    fn account(&self, now: i64, tid: u64, is_deadline: bool, runtime: i64, window: i64) {
+        if !is_deadline {
+            if self.relief_until.load() != 0 {
+                self.advance_relief_window(now, window);
+                // Only the part of the run that falls in the current window counts against its
+                // quota. The rest was counted against, or ran over, the previous window.
+                let in_window = core::cmp::max(
+                    core::cmp::min(runtime, now - self.relief_window_start.load()),
+                    0,
+                );
+                self.relief_window_fair_ns
+                    .store(self.relief_window_fair_ns.load().saturating_add(in_window));
+            }
+            return;
+        }
+        let since = self.starved_since.load();
+        if since == 0 {
+            return;
+        }
+        // Only the part of the run that falls in the episode counts.
+        let runtime = core::cmp::max(core::cmp::min(runtime, now - since), 0);
+        let (leader, lead_ns, run_ns) = Self::vote(self.vote_state(), tid, runtime);
+        self.culprit_tid.store(leader);
+        self.culprit_vote_ns.store(lead_ns);
+        self.culprit_run_ns.store(run_ns);
+    }
+
+    /// Ends the relief cool-down if it is over at `now`. Returns true if it ended.
+    ///
+    /// Detection starts over when the cool-down ends: fair threads that were already waiting
+    /// then are counted as starved from the end of the cool-down, so that the next report needs
+    /// a full threshold without relief.
+    fn expire_relief(&self, now: i64) -> bool {
+        let until = self.relief_until.load();
+        if until != 0 && now >= until {
+            self.relief_until.store(0);
+            if self.starved_since.load() != 0 {
+                self.start_clock(until);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns how much more time fair threads are owed in the relief window that contains
+    /// `now`: `percent` of `window`, less what they have had, and no more than what is left of
+    /// the cool-down, so that relief does not hold deadline threads back after it ends. 0 when
+    /// relief is not armed or the cool-down is over.
+    fn relief_owed(&self, now: i64, window: i64, percent: i64) -> i64 {
+        let until = self.relief_until.load();
+        if until == 0 || now >= until {
+            return 0;
+        }
+        self.advance_relief_window(now, window);
+        let owed = core::cmp::max(window / 100 * percent - self.relief_window_fair_ns.load(), 0);
+        core::cmp::min(owed, until - now)
+    }
+
+    /// Returns when the relief window that contains `now` ends, or the end of the cool-down if
+    /// that comes first. `i64::MAX` when relief is not armed.
+    fn relief_window_end(&self, now: i64, window: i64) -> i64 {
+        let until = self.relief_until.load();
+        if until == 0 {
+            return i64::MAX;
+        }
+        self.advance_relief_window(now, window);
+        core::cmp::min(self.relief_window_start.load().saturating_add(window), until)
+    }
+
+    /// Checks the starvation clock at `now`. Returns the episode if fair threads have gone
+    /// without running for `threshold` and the episode has not been reported yet; a continuing
+    /// episode is due again every `FAIR_STARVATION_REPEAT_THRESHOLDS` thresholds. A report arms
+    /// a relief cool-down of `relief_ns`, if that is nonzero.
+    ///
+    /// Nothing is reported during a relief cool-down. Fair threads can still wait for longer
+    /// than `threshold` within a relief window that is longer than that, and a report then
+    /// would start the cool-down again, without end. The caller ends a cool-down that is over
+    /// with `expire_relief` before it calls this.
+    ///
+    /// `fair_queued` is whether fair threads are queued now. `running` is the id of the running
+    /// thread and how long it has run since it was last accounted, if it is a deadline thread.
+    fn poll(
+        &self,
+        now: i64,
+        threshold: i64,
+        relief_ns: i64,
+        fair_queued: bool,
+        running: Option<(u64, i64)>,
+    ) -> Option<FairStarvationEpisode> {
+        let since = self.starved_since.load();
+        if since == 0 {
+            return None;
+        }
+        if !fair_queued {
+            // The clock is only updated when this CPU reschedules, and another CPU can take
+            // every queued fair thread without that happening. Nothing is being starved.
+            self.starved_since.store(0);
+            return None;
+        }
+        if self.relief_until.load() != 0 {
+            return None;
+        }
+        let due = if self.reported_since.load() == since {
+            now - self.last_report.load()
+                >= threshold.saturating_mul(FAIR_STARVATION_REPEAT_THRESHOLDS)
+        } else {
+            now - since >= threshold
+        };
+        if !due {
+            return None;
+        }
+        self.reported_since.store(since);
+        self.last_report.store(now);
+
+        let relief_armed = relief_ns != 0;
+        if relief_armed {
+            self.relief_until.store(now.saturating_add(relief_ns));
+            self.relief_window_start.store(now);
+            self.relief_window_fair_ns.store(0);
+        }
+
+        // The running thread's time since it was last accounted is not in the vote yet. Count it
+        // here, without storing it, so that a thread that has kept the CPU without a reschedule
+        // is not passed over for one that ran briefly before it.
+        let mut vote = self.vote_state();
+        if let Some((tid, ran_ns)) = running {
+            let ran_ns = core::cmp::max(core::cmp::min(ran_ns, now - since), 0);
+            vote = Self::vote(vote, tid, ran_ns);
+        }
+        // Only name a thread that is known to have run for more than half of the episode. When
+        // several deadline threads share the CPU, none of them is the cause on its own.
+        let (leader, _, run_ns) = vote;
+        let culprit_tid = if run_ns > (now - since) / 2 { leader } else { 0 };
+        Some(FairStarvationEpisode { starved_ns: now - since, culprit_tid, relief_armed })
+    }
+}
+
+static FAIR_STARVATION_STATE: [FairStarvationCpuState; crate::kernel::mp::SMP_MAX_CPUS] =
+    [const { FairStarvationCpuState::new() }; crate::kernel::mp::SMP_MAX_CPUS];
+
+// Counts the fair starvation episodes reported. See `Scheduler::poll_fair_starvation`.
+define_kcounter!(COUNTER_FAIR_STARVATION_REPORTS, "scheduler.fair_starvation.reports", Sum);
+// Counts the times a fair thread was selected ahead of deadline work during a relief cool-down.
+define_kcounter!(
+    COUNTER_FAIR_STARVATION_RELIEF_PICKS,
+    "scheduler.fair_starvation.relief_picks",
+    Sum
+);
+
+/// The values the reschedule path reads to decide whether the fair starvation check has anything
+/// to do. They are read on every reschedule and written only at boot and when a relief cool-down
+/// starts or ends, so they are kept together on a cache line of their own.
+#[repr(align(64))]
+struct FairStarvationGates {
+    /// `kernel.lockup-detector.fair-starvation-threshold-ms` in nanoseconds; 0 when the check is
+    /// disabled. Set once by `fair_starvation_init`.
+    threshold_ns: RelaxedAtomicI64,
+    /// The CPUs that have a relief cool-down armed. Each CPU reads only its own bit on the
+    /// reschedule path. Bit n is set and cleared only by CPU n while it holds its own
+    /// `queue_lock_`, so a relaxed read of it by CPU n always sees CPU n's last write; the
+    /// atomic operations only keep the other CPUs' bits intact.
+    relief_cpus: core::sync::atomic::AtomicU64,
+}
+
+static FAIR_STARVATION_GATES: FairStarvationGates = FairStarvationGates {
+    threshold_ns: RelaxedAtomicI64::new(0),
+    relief_cpus: core::sync::atomic::AtomicU64::new(0),
+};
+
+zr::static_assert!(crate::kernel::mp::SMP_MAX_CPUS <= u64::BITS as usize);
+
+/// Returns the fair starvation threshold to use, in milliseconds, for the configured threshold
+/// and heartbeat period: 0 (disabled) when either is 0, and at least the heartbeat period
+/// otherwise. Reports are made from the heartbeat, so a shorter threshold has no effect.
+fn effective_fair_starvation_threshold_ms(threshold_ms: u64, heartbeat_period_ms: u64) -> u64 {
+    if threshold_ms == 0 || heartbeat_period_ms == 0 {
+        return 0;
+    }
+    core::cmp::max(threshold_ms, heartbeat_period_ms)
+}
+
+/// Enables the fair starvation check if the boot options ask for it. Called once by the lockup
+/// detector, whose heartbeat makes the reports, before secondary CPUs start.
+///
+/// Returns the threshold in use, in milliseconds, if it had to be raised to the heartbeat
+/// period, so that the caller can warn about the configuration.
+pub fn fair_starvation_init() -> Option<u64> {
+    let options = boot_options::BootOptions::get();
+    let configured_ms = options.lockup_detector_fair_starvation_threshold_ms;
+    let threshold_ms = effective_fair_starvation_threshold_ms(
+        configured_ms,
+        options.lockup_detector_heartbeat_period_ms,
+    );
+    FAIR_STARVATION_GATES.threshold_ns.store(fair_starvation_ms_to_ns(threshold_ms));
+    (threshold_ms != 0 && threshold_ms != configured_ms).then_some(threshold_ms)
+}
+
+/// Returns the fair starvation threshold in nanoseconds; 0 when the check is disabled.
+#[inline(always)]
+fn fair_starvation_threshold_ns() -> i64 {
+    FAIR_STARVATION_GATES.threshold_ns.load()
+}
+
+/// A fair starvation episode reported by `Scheduler::poll_fair_starvation`.
+#[derive(Clone, Copy)]
+pub struct FairStarvationReport {
+    /// How long fair threads have gone without running.
+    pub starved_ns: i64,
+    /// The deadline thread that is known to have run for more than half of the episode, or 0
+    /// if there is none.
+    pub culprit_tid: u64,
+    /// The thread running now.
+    pub running_tid: u64,
+    /// Whether the running thread is a user thread.
+    pub running_is_user: bool,
+    /// The number of fair threads queued.
+    pub fair_queued: usize,
+    /// The length of the relief cool-down that was armed; 0 if relief is disabled.
+    pub relief_ns: i64,
+}
+
+impl Scheduler {
+    /// Returns this CPU's fair starvation state.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn fair_starvation_state(&self) -> &'static FairStarvationCpuState {
+        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
+        &FAIR_STARVATION_STATE[unsafe { self.this_cpu() } as usize]
+    }
+
+    /// Returns true if this CPU has a relief cool-down armed. See `FairStarvationGates`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline(always)]
+    unsafe fn fair_relief_armed(&self) -> bool {
+        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
+        let bit = 1u64 << unsafe { self.this_cpu() };
+        FAIR_STARVATION_GATES.relief_cpus.load(core::sync::atomic::Ordering::Relaxed) & bit != 0
+    }
+
+    /// Returns how much more time fair threads are owed in the current relief window, or 0 when
+    /// no relief cool-down is in effect.
+    ///
+    /// After a starvation report (see `poll_fair_starvation`), this CPU guarantees fair threads
+    /// `kernel.lockup-detector.fair-starvation-relief-percent` of each
+    /// `kernel.lockup-detector.fair-starvation-relief-window-ms` until the cool-down ends: while
+    /// time is owed and a fair thread is runnable, fair threads are selected ahead of deadline
+    /// threads, and a deadline thread is preempted at the end of each window (see
+    /// `clamp_deadline_to_relief`). Deadline threads can miss deadlines meanwhile; the share is
+    /// not part of deadline admission because it only exists after a report.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline(always)]
+    unsafe fn fair_relief_owed(&self, now: SchedTime) -> SchedDuration {
+        // SAFETY: `queue_lock_` is held by the caller.
+        if !unsafe { self.fair_relief_armed() } {
+            return SchedDuration::from_raw(0);
+        }
+        // SAFETY: `queue_lock_` is held by the caller.
+        unsafe { self.fair_relief_owed_slow(now) }
+    }
+
+    /// The part of `fair_relief_owed` that runs while this CPU has a relief cool-down armed.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn fair_relief_owed_slow(&self, now: SchedTime) -> SchedDuration {
+        // SAFETY: `queue_lock_` is held by the caller.
+        let state = unsafe { self.fair_starvation_state() };
+        let now = now.raw_value();
+        if state.expire_relief(now) {
+            // SAFETY: `queue_lock_` is held by the caller.
+            unsafe { self.clear_fair_relief_armed() };
+            return SchedDuration::from_raw(0);
+        }
+        SchedDuration::from_raw(state.relief_owed(
+            now,
+            fair_relief_window_ns(),
+            fair_relief_percent(),
+        ))
+    }
+
+    /// Clears this CPU's bit in `FairStarvationGates::relief_cpus`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    unsafe fn clear_fair_relief_armed(&self) {
+        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
+        let bit = 1u64 << unsafe { self.this_cpu() };
+        FAIR_STARVATION_GATES.relief_cpus.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns true if relief requires a queued fair thread to be selected ahead of deadline work.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn fair_relief_selects_fair(&self, now: SchedTime) -> bool {
+        // SAFETY: `queue_lock_` is held by the caller.
+        unsafe {
+            self.fair_relief_owed(now).raw_value() > 0 && !(*self.fair_run_queue()).is_empty()
+        }
+    }
+
+    /// Returns the preemption time for a fair thread whose time slice ends at `completion_time`:
+    /// the start of the next eligible deadline thread, if that comes first. During a relief
+    /// cool-down, deadline threads do not preempt until the time owed to fair threads has run.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn clamp_fair_to_deadline(
+        &self,
+        completion_time: SchedTime,
+        now: SchedTime,
+    ) -> SchedTime {
+        // SAFETY: `queue_lock_` is held by the caller.
+        let owed = unsafe { self.fair_relief_owed(now) };
+        if owed.raw_value() != 0 {
+            core::hint::cold_path();
+            // SAFETY: `queue_lock_` is held by the caller.
+            let eligible_time =
+                core::cmp::max(unsafe { self.get_next_eligible_time() }, now + owed);
+            return core::cmp::min(completion_time, eligible_time);
+        }
+        // SAFETY: `queue_lock_` is held by the caller.
+        unsafe { self.clamp_to_deadline(completion_time) }
+    }
+
+    /// Returns the preemption time for a deadline thread whose preemption time is otherwise
+    /// `completion_time`. During a relief cool-down it is no later than the end of the current
+    /// relief window, where fair threads are owed their share again. Without this, a deadline
+    /// thread with a long time slice would run through several windows and fair threads would
+    /// get less than their share. The clamp does not depend on a fair thread being queued now,
+    /// so that one that wakes during the window waits at most until the window ends.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline(always)]
+    unsafe fn clamp_deadline_to_relief(
+        &self,
+        completion_time: SchedTime,
+        now: SchedTime,
+    ) -> SchedTime {
+        // SAFETY: `queue_lock_` is held by the caller.
+        if !unsafe { self.fair_relief_armed() } {
+            return completion_time;
+        }
+        // SAFETY: `queue_lock_` is held by the caller.
+        unsafe { self.clamp_deadline_to_relief_slow(completion_time, now) }
+    }
+
+    /// The part of `clamp_deadline_to_relief` that runs while this CPU has relief armed.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn clamp_deadline_to_relief_slow(
+        &self,
+        completion_time: SchedTime,
+        now: SchedTime,
+    ) -> SchedTime {
+        // SAFETY: `queue_lock_` is held by the caller.
+        let state = unsafe { self.fair_starvation_state() };
+        let window_end = state.relief_window_end(now.raw_value(), fair_relief_window_ns());
+        core::cmp::min(completion_time, SchedTime::from_raw(window_end))
+    }
+
+    /// Accounts the time `thread` ran up to `now` for the fair starvation check. This is called
+    /// wherever a run segment of the thread ends: when this scheduler's CPU switches away from
+    /// it, and when a profile change restarts its time slice while it runs, which another CPU
+    /// can do.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_` and `thread` must be the thread running on this
+    /// scheduler's CPU.
+    #[inline(always)]
+    unsafe fn account_fair_starvation(
+        &self,
+        now: SchedTime,
+        thread: *const Thread,
+        is_idle: bool,
+        is_deadline: bool,
+        runtime: SchedDuration,
+    ) {
+        if fair_starvation_threshold_ns() == 0 || is_idle {
+            return;
+        }
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.account_fair_starvation_slow(now, thread, is_deadline, runtime) }
+    }
+
+    /// The part of `account_fair_starvation` that runs when the check is enabled.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_` and `thread` must be the thread running on this
+    /// scheduler's CPU.
+    #[cold]
+    #[inline(never)]
+    unsafe fn account_fair_starvation_slow(
+        &self,
+        now: SchedTime,
+        thread: *const Thread,
+        is_deadline: bool,
+        runtime: SchedDuration,
+    ) {
+        // SAFETY: `queue_lock_` is held by the caller, and `thread` is a valid `Thread`.
+        let (state, tid) = unsafe { (self.fair_starvation_state(), Thread::tid_ptr(thread)) };
+        state.account(
+            now.raw_value(),
+            tid,
+            is_deadline,
+            runtime.raw_value(),
+            fair_relief_window_ns(),
+        );
+    }
+
+    /// Updates the fair starvation clock after `next_thread` was selected to run: the clock runs
+    /// while deadline threads are selected with fair threads queued, and stops when a fair thread
+    /// is selected or none is waiting.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`, and `next_thread` must be the thread selected to run
+    /// on this CPU.
+    #[inline(always)]
+    unsafe fn update_fair_starvation_clock(
+        &self,
+        now: SchedTime,
+        next_thread: *mut Thread,
+        next_is_idle: bool,
+    ) {
+        if fair_starvation_threshold_ns() == 0 {
+            return;
+        }
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.update_fair_starvation_clock_slow(now, next_thread, next_is_idle) }
+    }
+
+    /// The part of `update_fair_starvation_clock` that runs when the check is enabled.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`, and `next_thread` must be the thread selected to run
+    /// on this CPU.
+    #[cold]
+    #[inline(never)]
+    unsafe fn update_fair_starvation_clock_slow(
+        &self,
+        now: SchedTime,
+        next_thread: *mut Thread,
+        next_is_idle: bool,
+    ) {
+        // SAFETY: `queue_lock_` is held by the caller, which synchronizes the fair run queue.
+        // `next_thread` is associated with this scheduler, so its effective profile is stable
+        // while `queue_lock_` is held; the discipline is read through a raw pointer, without
+        // creating a reference to the profile, as in `dump_thread`.
+        let (state, starving) = unsafe {
+            let next_state = Thread::scheduler_state_raw(next_thread);
+            (
+                self.fair_starvation_state(),
+                !next_is_idle
+                    && !(*self.fair_run_queue()).is_empty()
+                    && EffectiveProfile::discipline_raw(&raw const (*next_state).effective_profile)
+                        == SchedDiscipline::Deadline,
+            )
+        };
+        state.update_clock(now.raw_value(), starving);
+    }
+
+    /// Checks the current CPU's fair starvation clock. Returns a report if fair threads have gone
+    /// without running for `kernel.lockup-detector.fair-starvation-threshold-ms` behind deadline
+    /// threads and the episode has not been reported yet; a continuing episode is reported again
+    /// every `FAIR_STARVATION_REPEAT_THRESHOLDS` thresholds.
+    ///
+    /// Making a report arms the relief cool-down, if
+    /// `kernel.lockup-detector.fair-starvation-relief-ms` is nonzero. Relief only ever follows a
+    /// report, so that it does not hide the starvation it relieves.
+    ///
+    /// # Safety
+    /// Interrupts must be disabled, the current CPU's `queue_lock_` must not be held, and the
+    /// current CPU's `PerCpu` and its `Scheduler`, including `this_cpu`, must be initialized.
+    pub unsafe fn poll_fair_starvation() -> Option<FairStarvationReport> {
+        let threshold = fair_starvation_threshold_ns();
+        if threshold == 0 {
+            return None;
+        }
+        let cpu = crate::arch_rs::curr_cpu_num();
+        // SAFETY: Interrupts are disabled, so `cpu` is stable, and its `PerCpu` and scheduler
+        // are initialized, per the caller.
+        let sched = unsafe { scheduler_get(cpu) };
+        // SAFETY: `sched` is valid, interrupts are disabled, and `queue_lock_` is not held.
+        let _guard = unsafe { QueueLockGuard::acquire(sched) };
+        // SAFETY: `_guard` holds `queue_lock_`, which synchronizes the starvation state,
+        // `active_thread`, the fair run queue, and the scheduler state of the active thread,
+        // whose fields are read through raw pointers as in `dump_thread`.
+        unsafe {
+            let state = (*sched).fair_starvation_state();
+            let now = crate::platform_rs::timer::current_mono_time().0;
+            // A CPU that stops rescheduling during a cool-down, for example because it went
+            // idle, does not notice the cool-down ending in `fair_relief_owed`. End it here.
+            if state.expire_relief(now) {
+                (*sched).clear_fair_relief_armed();
+            }
+            let active_thread = (*(*sched).state.get()).active_thread;
+            if active_thread.is_null() {
+                return None;
+            }
+            let running_tid = Thread::tid_ptr(active_thread);
+            let active_state = Thread::scheduler_state_raw(active_thread);
+            let running_is_deadline =
+                EffectiveProfile::discipline_raw(&raw const (*active_state).effective_profile)
+                    == SchedDiscipline::Deadline;
+            let running = running_is_deadline
+                .then(|| (running_tid, now - (*active_state).last_started_running.raw_value()));
+            let fair_queued = rust_kernel_run_queue_size((*sched).fair_run_queue());
+            let relief_ns = fair_starvation_ms_to_ns(
+                boot_options::BootOptions::get().lockup_detector_fair_starvation_relief_ms,
+            );
+            let episode = state.poll(now, threshold, relief_ns, fair_queued != 0, running)?;
+            COUNTER_FAIR_STARVATION_REPORTS.add(1);
+            if episode.relief_armed {
+                FAIR_STARVATION_GATES
+                    .relief_cpus
+                    .fetch_or(1u64 << cpu, core::sync::atomic::Ordering::Relaxed);
+            }
+            Some(FairStarvationReport {
+                starved_ns: episode.starved_ns,
+                culprit_tid: episode.culprit_tid,
+                running_tid,
+                running_is_user: Thread::pid_ptr(active_thread) != 0,
+                fair_queued,
+                relief_ns: if episode.relief_armed { relief_ns } else { 0 },
+            })
+        }
+    }
+}
+
 /// Peeks at the active scheduler mask. See `peek_active_mask`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
@@ -17596,6 +18336,295 @@ mod tests {
         unittest::expect_eq!(remaining, sched_ms(2).raw_value());
         unittest::expect_eq!(target.time_slice_used_ns.raw_value(), sched_ms(1).raw_value());
         unittest::expect_eq!(target.finish_time.raw_value(), sched_ms(5).raw_value());
+    }
+
+    const FS_MS: i64 = 1_000_000;
+
+    /// Verifies that fair starvation options in milliseconds saturate instead of wrapping.
+    #[test]
+    fn test_fair_starvation_ms_to_ns() {
+        use super::fair_starvation_ms_to_ns as to_ns;
+        unittest::expect_eq!(to_ns(0), 0);
+        unittest::expect_eq!(to_ns(2000), 2000 * FS_MS);
+        unittest::expect_eq!(to_ns(u64::MAX), i64::MAX);
+        unittest::expect_eq!(to_ns(1u64 << 63), i64::MAX);
+        unittest::expect_eq!(to_ns(i64::MAX as u64), i64::MAX);
+    }
+
+    /// Verifies when the fair starvation clock starts, stops and reports.
+    #[test]
+    fn test_fair_starvation_clock_and_poll() {
+        use super::{FairStarvationCpuState, FairStarvationEpisode};
+        let threshold = 100 * FS_MS;
+        let state = FairStarvationCpuState::new();
+
+        // Nothing is reported while nothing is starving.
+        state.update_clock(10 * FS_MS, false);
+        unittest::expect_true!(state.poll(500 * FS_MS, threshold, 0, true, None).is_none());
+
+        // The clock starts when a deadline thread is selected with fair threads queued, and
+        // later selections of deadline threads do not restart it.
+        state.update_clock(1000 * FS_MS, true);
+        state.update_clock(1040 * FS_MS, true);
+        unittest::expect_true!(state.poll(1099 * FS_MS, threshold, 0, true, None).is_none());
+        unittest::expect_true!(
+            state.poll(1100 * FS_MS, threshold, 0, true, None)
+                == Some(FairStarvationEpisode {
+                    starved_ns: 100 * FS_MS,
+                    culprit_tid: 0,
+                    relief_armed: false
+                })
+        );
+
+        // The same episode is not reported again until ten thresholds after the report.
+        unittest::expect_true!(state.poll(1200 * FS_MS, threshold, 0, true, None).is_none());
+        unittest::expect_true!(state.poll(2099 * FS_MS, threshold, 0, true, None).is_none());
+        unittest::expect_true!(
+            state.poll(2100 * FS_MS, threshold, 0, true, None).map(|e| e.starved_ns)
+                == Some(1100 * FS_MS)
+        );
+
+        // Selecting a fair thread, or finding none queued, ends the episode. A new episode is
+        // reported after one threshold.
+        state.update_clock(2200 * FS_MS, false);
+        unittest::expect_true!(state.poll(5000 * FS_MS, threshold, 0, true, None).is_none());
+        state.update_clock(6000 * FS_MS, true);
+        unittest::expect_true!(
+            state.poll(6100 * FS_MS, threshold, 0, true, None).map(|e| e.starved_ns)
+                == Some(100 * FS_MS)
+        );
+    }
+
+    /// Verifies that no episode is reported once the queued fair threads are gone.
+    #[test]
+    fn test_fair_starvation_poll_after_steal() {
+        use super::FairStarvationCpuState;
+        let threshold = 100 * FS_MS;
+        let state = FairStarvationCpuState::new();
+
+        // The clock is running, and another CPU takes the fair threads without this CPU
+        // rescheduling. The poll does not report, does not arm relief, and stops the clock.
+        state.update_clock(1000 * FS_MS, true);
+        unittest::expect_true!(
+            state
+                .poll(1500 * FS_MS, threshold, 50 * FS_MS, false, Some((7, 500 * FS_MS)))
+                .is_none()
+        );
+        unittest::expect_eq!(state.relief_owed(1500 * FS_MS, 20 * FS_MS, 5), 0);
+        // Fair threads being queued again later does not revive the old episode.
+        unittest::expect_true!(state.poll(1600 * FS_MS, threshold, 0, true, None).is_none());
+    }
+
+    /// Verifies the choice of the thread reported for a fair starvation episode.
+    #[test]
+    fn test_fair_starvation_culprit() {
+        use super::FairStarvationCpuState;
+        let threshold = 100 * FS_MS;
+        let window = 20 * FS_MS;
+        let culprit = |state: &FairStarvationCpuState, now_ms: i64, running| {
+            state.poll(now_ms * FS_MS, threshold, 0, true, running).map(|e| e.culprit_tid)
+        };
+
+        // A thread that ran for more than half of the episode is chosen, whatever the order.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1010 * FS_MS, 1, true, 10 * FS_MS, window);
+        state.account(1070 * FS_MS, 2, true, 60 * FS_MS, window);
+        state.account(1100 * FS_MS, 3, true, 30 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(2));
+
+        // When no thread ran for more than half of the episode, none is chosen, although the
+        // vote has a leader.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1040 * FS_MS, 1, true, 40 * FS_MS, window);
+        state.account(1070 * FS_MS, 2, true, 30 * FS_MS, window);
+        state.account(1100 * FS_MS, 3, true, 30 * FS_MS, window);
+        unittest::expect_eq!(state.culprit_tid.load(), 3);
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(0));
+
+        // Three threads that take turns: the leader changes, and none is chosen.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        for i in 0..10 {
+            let end = (1010 + i * 10) * FS_MS;
+            state.account(end, 1 + (i as u64 % 3), true, 10 * FS_MS, window);
+        }
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(0));
+
+        // Time that deadline threads ran before the episode is not counted, including the first
+        // part of a run that the episode started in.
+        let state = FairStarvationCpuState::new();
+        state.account(900 * FS_MS, 1, true, 500 * FS_MS, window);
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1100 * FS_MS, 2, true, 100 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(2));
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1040 * FS_MS, 1, true, 500 * FS_MS, window);
+        unittest::expect_eq!(state.culprit_run_ns.load(), 40 * FS_MS);
+        state.account(1100 * FS_MS, 2, true, 60 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(2));
+
+        // A thread that has kept the CPU without a reschedule since it was selected has not been
+        // accounted. It is still chosen over one that ran briefly before it.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1005 * FS_MS, 1, true, 5 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, Some((2, 95 * FS_MS))) == Some(2));
+        // Counting the running thread at the poll does not change the stored vote: once it is
+        // accounted, it is counted once.
+        unittest::expect_eq!(state.culprit_tid.load(), 1);
+        state.account(1100 * FS_MS, 2, true, 95 * FS_MS, window);
+        unittest::expect_eq!(state.culprit_tid.load(), 2);
+        unittest::expect_eq!(state.culprit_run_ns.load(), 95 * FS_MS);
+
+        // A running thread's unaccounted time is counted only as far as the episode goes back.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1060 * FS_MS, 1, true, 60 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, Some((2, 40 * FS_MS))) == Some(1));
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1045 * FS_MS, 1, true, 45 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, Some((2, 5000 * FS_MS))) == Some(2));
+
+        // The time the leader ran before it took the lead is not known, so a thread that did
+        // run for more than half of the episode can go unnamed. It is never the other way round.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        state.account(1030 * FS_MS, 1, true, 30 * FS_MS, window);
+        state.account(1070 * FS_MS, 2, true, 40 * FS_MS, window);
+        state.account(1100 * FS_MS, 1, true, 30 * FS_MS, window);
+        unittest::expect_true!(culprit(&state, 1100, None) == Some(0));
+    }
+
+    /// Verifies that nothing is reported during relief and that detection starts over after it.
+    #[test]
+    fn test_fair_starvation_no_report_during_relief() {
+        use super::FairStarvationCpuState;
+        let threshold = 100 * FS_MS;
+        let relief = 1000 * FS_MS;
+        let state = FairStarvationCpuState::new();
+
+        state.update_clock(1000 * FS_MS, true);
+        let episode = state.poll(1100 * FS_MS, threshold, relief, true, None);
+        unittest::expect_true!(episode.map(|e| e.relief_armed) == Some(true));
+
+        // Fair threads take their share at the start of a 500 ms window, and then wait for more
+        // than the threshold within it. That is not reported, and does not extend the relief.
+        state.update_clock(1100 * FS_MS, false);
+        state.update_clock(1125 * FS_MS, true);
+        unittest::expect_false!(state.expire_relief(1300 * FS_MS));
+        unittest::expect_true!(state.poll(1300 * FS_MS, threshold, relief, true, None).is_none());
+        unittest::expect_eq!(state.relief_window_end(1300 * FS_MS, 500 * FS_MS), 1600 * FS_MS);
+        state.update_clock(1600 * FS_MS, false);
+        state.update_clock(1625 * FS_MS, true);
+        state.account(2000 * FS_MS, 1, true, 375 * FS_MS, 500 * FS_MS);
+        unittest::expect_false!(state.expire_relief(2099 * FS_MS));
+        unittest::expect_true!(state.poll(2099 * FS_MS, threshold, relief, true, None).is_none());
+
+        // When relief ends, fair threads that are waiting count as starved from then on, and
+        // the vote starts over. The next report needs a full threshold after that.
+        unittest::expect_true!(state.expire_relief(2150 * FS_MS));
+        unittest::expect_eq!(state.starved_since.load(), 2100 * FS_MS);
+        unittest::expect_eq!(state.culprit_tid.load(), 0);
+        unittest::expect_true!(state.poll(2199 * FS_MS, threshold, relief, true, None).is_none());
+        let episode = state.poll(2200 * FS_MS, threshold, relief, true, None);
+        unittest::expect_true!(episode.map(|e| e.starved_ns) == Some(100 * FS_MS));
+
+        // Relief that ends while nothing is waiting does not start the clock.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        let _ = state.poll(1100 * FS_MS, threshold, relief, true, None);
+        state.update_clock(1100 * FS_MS, false);
+        unittest::expect_true!(state.expire_relief(2100 * FS_MS));
+        unittest::expect_eq!(state.starved_since.load(), 0);
+    }
+
+    /// Verifies the fair starvation relief windows, quota and expiry.
+    #[test]
+    fn test_fair_starvation_relief_windows() {
+        use super::FairStarvationCpuState;
+        let threshold = 100 * FS_MS;
+        let window = 20 * FS_MS;
+        let quota = FS_MS; // 5% of 20 ms.
+        let state = FairStarvationCpuState::new();
+
+        // Relief is not armed until a report is made.
+        unittest::expect_eq!(state.relief_owed(900 * FS_MS, window, 5), 0);
+        unittest::expect_eq!(state.relief_window_end(900 * FS_MS, window), i64::MAX);
+        state.update_clock(1000 * FS_MS, true);
+        unittest::expect_eq!(state.relief_owed(1050 * FS_MS, window, 5), 0);
+        let episode = state.poll(1100 * FS_MS, threshold, 100 * FS_MS, true, None);
+        unittest::expect_true!(episode.map(|e| e.relief_armed) == Some(true));
+
+        // The first window starts at the report. Fair threads are owed the quota, and a deadline
+        // thread is preempted at the end of the window.
+        unittest::expect_eq!(state.relief_owed(1100 * FS_MS, window, 5), quota);
+        unittest::expect_eq!(state.relief_window_end(1100 * FS_MS, window), 1120 * FS_MS);
+
+        // Fair runtime uses up the quota for the window; deadline runtime does not.
+        state.account(1100 * FS_MS + 400_000, 9, false, 400_000, window);
+        unittest::expect_eq!(state.relief_owed(1101 * FS_MS, window, 5), quota - 400_000);
+        state.account(1105 * FS_MS, 1, true, 4 * FS_MS, window);
+        unittest::expect_eq!(state.relief_owed(1105 * FS_MS, window, 5), quota - 400_000);
+        state.account(1106 * FS_MS, 9, false, FS_MS, window);
+        unittest::expect_eq!(state.relief_owed(1106 * FS_MS, window, 5), 0);
+        unittest::expect_eq!(state.relief_window_end(1106 * FS_MS, window), 1120 * FS_MS);
+
+        // Windows advance on fixed boundaries from the report, even when the CPU does not
+        // reschedule for several of them: at 1175 the window is 1160 to 1180, not 1175 to 1195.
+        unittest::expect_eq!(state.relief_owed(1175 * FS_MS, window, 5), quota);
+        unittest::expect_eq!(state.relief_window_end(1175 * FS_MS, window), 1180 * FS_MS);
+
+        // A fair thread that runs across a window boundary uses the new window's quota for the
+        // part that falls in it, so that time is not given a second time in the new window.
+        state.account(1180 * FS_MS + 300_000, 9, false, 800_000, window);
+        unittest::expect_eq!(state.relief_owed(1180 * FS_MS + 300_000, window, 5), quota - 300_000);
+
+        // The last window is cut short by the end of the cool-down, which ends relief.
+        unittest::expect_eq!(state.relief_window_end(1185 * FS_MS, window), 1200 * FS_MS);
+        unittest::expect_false!(state.expire_relief(1199 * FS_MS));
+        unittest::expect_true!(state.expire_relief(1200 * FS_MS));
+        unittest::expect_false!(state.expire_relief(1201 * FS_MS));
+        unittest::expect_eq!(state.relief_owed(1201 * FS_MS, window, 5), 0);
+        unittest::expect_eq!(state.relief_window_end(1201 * FS_MS, window), i64::MAX);
+
+        // What is owed is limited to what is left of the cool-down, so that a fair thread
+        // selected just before the end does not hold deadline threads back after it. Here the
+        // cool-down ends at 1200.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        let _ = state.poll(1100 * FS_MS, threshold, 100 * FS_MS, true, None);
+        unittest::expect_eq!(state.relief_owed(1199 * FS_MS, window, 5), quota);
+        unittest::expect_eq!(state.relief_owed(1199 * FS_MS + 600_000, window, 5), 400_000);
+        unittest::expect_eq!(state.relief_owed(1200 * FS_MS, window, 5), 0);
+        // The same when the window is longer than the cool-down.
+        unittest::expect_eq!(state.relief_owed(1150 * FS_MS, 1000 * FS_MS, 5), 50 * FS_MS);
+        unittest::expect_eq!(state.relief_owed(1170 * FS_MS, 1000 * FS_MS, 5), 30 * FS_MS);
+
+        // A shorter window gives the same share in smaller pieces.
+        let state = FairStarvationCpuState::new();
+        state.update_clock(1000 * FS_MS, true);
+        let _ = state.poll(1100 * FS_MS, threshold, 100 * FS_MS, true, None);
+        unittest::expect_eq!(state.relief_owed(1100 * FS_MS, 4 * FS_MS, 5), 200_000);
+        unittest::expect_eq!(state.relief_window_end(1100 * FS_MS, 4 * FS_MS), 1104 * FS_MS);
+    }
+
+    /// Verifies that the fair starvation threshold is at least the heartbeat period.
+    #[test]
+    fn test_effective_fair_starvation_threshold() {
+        use super::effective_fair_starvation_threshold_ms as effective;
+        // Disabled when either the threshold or the heartbeat is disabled.
+        unittest::expect_eq!(effective(0, 1000), 0);
+        unittest::expect_eq!(effective(2000, 0), 0);
+        // A threshold at or above the heartbeat period is used as is.
+        unittest::expect_eq!(effective(1000, 1000), 1000);
+        unittest::expect_eq!(effective(2000, 1000), 2000);
+        // A shorter threshold is raised to the heartbeat period.
+        unittest::expect_eq!(effective(100, 1000), 1000);
+        unittest::expect_eq!(effective(1, 100), 100);
     }
 
     /// Builds a fair effective profile with the given priority.
