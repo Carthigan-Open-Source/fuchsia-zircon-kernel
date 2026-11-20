@@ -601,7 +601,6 @@ ThreadDispatcher* rust_thread_user_thread(const Thread* thread);
 ThreadDispatcher* rust_thread_current_user_thread();
 cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
-cpu_mask_t rust_thread_set_soft_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 cpu_num_t rust_thread_last_cpu(const Thread* thread);
 cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 VmAspace* rust_thread_get_aspace_ref_locked(const Thread* thread);
@@ -731,31 +730,17 @@ struct Thread : public ChainLockable {
   void* recursive_object_deletion_list() { return recursive_object_deletion_list_; }
   void set_recursive_object_deletion_list(void* ptr) { recursive_object_deletion_list_ = ptr; }
 
-  // Get/set the mask of valid CPUs that thread may run on. If a new mask
-  // is set, the thread will be migrated to satisfy the new constraint.
+  // Get/set the hard CPU affinity mask of valid CPUs that the thread may run on. If a new mask is
+  // set, the thread will be migrated to satisfy the new constraint, and the scheduler will panic if
+  // it can't satisfy this affinity.
   //
-  // Affinity comes in two flavours:
-  //
-  //   * "hard affinity", which will always be respected by the scheduler.
-  //     The scheduler will panic if it can't satisfy this affinity.
-  //
-  //   * "soft affinity" indicating where the thread should ideally be scheduled.
-  //     The scheduler will respect the mask unless there are no other
-  //     options (e.g., the soft affinity and hard affinity don't contain
-  //     any common CPUs).
-  //
-  // If the two masks conflict, the hard affinity wins.
-  //
-  // Setting the affinity mask returns the previous value to make pinning and
-  // restoring operations simpler and more efficient.
+  // Setting the affinity mask returns the previous value to make pinning and restoring operations
+  // simpler and more efficient.
   cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock()) {
     return rust_thread_set_cpu_affinity(this, affinity);
   }
   cpu_mask_t GetCpuAffinity() const TA_EXCL(get_lock()) {
     return rust_thread_get_cpu_affinity(this);
-  }
-  cpu_mask_t SetSoftCpuAffinity(cpu_mask_t affinity) TA_EXCL(get_lock()) {
-    return rust_thread_set_soft_cpu_affinity(this, affinity);
   }
 
   using MigrateStage = ThreadMigrateStage;
@@ -837,9 +822,6 @@ struct Thread : public ChainLockable {
       return rust_thread_current_sleep_relative(delay);
     }
 
-    // Migrates the current thread to the CPU identified by target_cpu.
-    static void MigrateToCpu(cpu_num_t target_cpu) { SetCpuAffinity(cpu_num_to_mask(target_cpu)); }
-
     static void SetName(const char* name) { Thread::Current::Get()->set_name(name); }
 
     static PreemptionState& preemption_state() {
@@ -848,10 +830,6 @@ struct Thread : public ChainLockable {
 
     static MemoryAllocationState& memory_allocation_state() {
       return Thread::Current::Get()->memory_allocation_state_;
-    }
-
-    static cpu_mask_t SetCpuAffinity(cpu_mask_t affinity) {
-      return Thread::Current::Get()->SetCpuAffinity(affinity);
     }
 
     static RestrictedState* restricted_state() {

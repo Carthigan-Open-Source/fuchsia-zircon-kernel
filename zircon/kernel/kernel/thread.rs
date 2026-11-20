@@ -6237,8 +6237,7 @@ impl ThreadPtr {
         unsafe { self.as_ref() }.get_soft_cpu_affinity()
     }
 
-    /// Sets the soft CPU affinity mask of the thread and returns its previous soft affinity mask
-    /// (`Thread::SetSoftCpuAffinity`).
+    /// Sets the soft CPU affinity mask of the thread and returns its previous soft affinity mask.
     ///
     /// If a new mask is set, the thread will be migrated to satisfy the new constraint if possible.
     /// Soft affinity indicates where the thread should ideally be scheduled; the scheduler will
@@ -10200,22 +10199,6 @@ pub unsafe extern "C" fn rust_thread_set_cpu_affinity(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_get_cpu_affinity(thread: &Thread) -> cpu_mask_t {
     thread.get_cpu_affinity()
-}
-
-/// Forwards C++ `Thread::SetSoftCpuAffinity`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::set_soft_cpu_affinity`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_soft_cpu_affinity(
-    thread: *mut Thread,
-    affinity: cpu_mask_t,
-) -> cpu_mask_t {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    unsafe { thread.set_soft_cpu_affinity(affinity) }
 }
 
 /// Forwards C++ `Thread::LastCpu`.

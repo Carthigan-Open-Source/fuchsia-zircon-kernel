@@ -312,16 +312,6 @@ pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status
     }
 }
 
-/// FFI trampoline for [`platform_get_cpu_state`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_get_cpu_state(
-    cpu_id: cpu_num_t,
-    out_state: &mut PowerCpuState,
-) -> Result<(), Status> {
-    *out_state = platform_get_cpu_state(cpu_id)?;
-    Ok(())
-}
-
 #[inline]
 fn platform_specific_halt(
     suggested_action: PlatformHaltAction,

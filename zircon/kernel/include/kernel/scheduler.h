@@ -282,15 +282,6 @@ class Scheduler {
   // circumstances, the set of active schedulers can change at any time.
   static cpu_mask_t PeekActiveMask() { return rust_scheduler_peek_active_mask(); }
 
-  // Peek at the current active mask state for a given CPU's scheduler.
-  //
-  // Note that this is just a lockless atomic load.  Baring special
-  // circumstances, the set of active schedulers can change at any time.
-  static bool PeekIsActive(cpu_num_t cpu) {
-    const cpu_mask_t mask = cpu_num_to_mask(cpu);
-    return (PeekActiveMask() & mask) != 0;
-  }
-
   using PowerDomain = power_management::PowerDomain;
   using PowerDomainSet = power_management::PowerDomainSet;
 

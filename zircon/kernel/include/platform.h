@@ -242,14 +242,4 @@ inline zx_instant_boot_t platform_serial_suspended_at() {
   return rust_platform_serial_suspended_at();
 }
 
-// Get the state of a CPU.
-extern "C" zx_status_t rust_platform_get_cpu_state(cpu_num_t cpu_id, power_cpu_state* out_state);
-inline zx::result<power_cpu_state> platform_get_cpu_state(cpu_num_t cpu_id) {
-  power_cpu_state state{};
-  if (zx_status_t status = rust_platform_get_cpu_state(cpu_id, &state); status != ZX_OK) {
-    return zx::error(status);
-  }
-  return zx::ok(state);
-}
-
 #endif  // ZIRCON_KERNEL_INCLUDE_PLATFORM_H_

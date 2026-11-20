@@ -1238,11 +1238,6 @@ pub extern "C" fn rust_mp_get_online_mask() -> cpu_mask_t {
     get_online_mask()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_is_cpu_online(cpu: cpu_num_t) -> bool {
-    is_cpu_online(cpu)
-}
-
 /// # Safety
 ///
 /// `argv` must point to a valid array of at least `argc` [`crate::console::CmdArgs`] elements,

@@ -63,6 +63,5 @@ inline zx_status_t mp_unplug_cpu(cpu_num_t cpu) {
 void mp_set_cpu_online(cpu_num_t cpu, bool online);
 inline void mp_set_curr_cpu_online(bool online) { mp_set_cpu_online(arch_curr_cpu_num(), online); }
 cpu_mask_t mp_get_online_mask();
-bool mp_is_cpu_online(cpu_num_t cpu);
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_MP_H_
