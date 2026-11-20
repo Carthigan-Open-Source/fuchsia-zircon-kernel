@@ -16,11 +16,11 @@ use super::{common, v2};
 /// - [`boot_options::BootOptions::get()`] must have been initialized by the kernel boot path
 ///   before calling this function.
 /// - If `v2_count > 0`, `v2_configs` must be non-null, properly aligned, and point to
-///   `v2_count` valid, initialized [`v2::ZbiDcfgArmSmmuDriver`] elements for the duration
+///   `v2_count` valid, initialized [`v2::ZbiDcfgArmSmmuV2Driver`] elements for the duration
 ///   of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_arm_smmu_init(
-    v2_configs: *const v2::ZbiDcfgArmSmmuDriver,
+    v2_configs: *const v2::ZbiDcfgArmSmmuV2Driver,
     v2_count: usize,
 ) {
     assert!(v2_count == 0 || (!v2_configs.is_null() && v2_configs.is_aligned()));

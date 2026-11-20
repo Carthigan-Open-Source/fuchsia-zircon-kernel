@@ -476,7 +476,7 @@ transaction stalling features, even when an SMMU supports such a thing.
 ### Initialization
 
 Zircon SMMU driver instances are instantiated using details provided in the ZBI
-in an array of `zbi_dcfg_arm_smmu_driver_t`, one driver instance per structure
+in an array of `zbi_dcfg_arm_smmu_v2_driver_t`, one driver instance per structure
 instance.  The initialization information passed via ZBI contains a number of
 details, however the most critical of these are:
 

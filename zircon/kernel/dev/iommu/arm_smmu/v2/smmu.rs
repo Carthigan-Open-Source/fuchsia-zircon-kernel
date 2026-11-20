@@ -59,10 +59,10 @@ pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH: u32 = 1 << 2;
 /// (`ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW`).
 pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW: u32 = 1 << 3;
 
-/// Maximum number of IRQ descriptors in [`ZbiDcfgArmSmmuDriver::irqs`].
+/// Maximum number of IRQ descriptors in [`ZbiDcfgArmSmmuV2Driver::irqs`].
 pub const ZBI_ARM_SMMU_MAX_IRQS: usize = 128;
 
-/// Maximum number of handoff SMR entries in [`ZbiDcfgArmSmmuDriver::handoff_smrs`].
+/// Maximum number of handoff SMR entries in [`ZbiDcfgArmSmmuV2Driver::handoff_smrs`].
 pub const ZBI_ARM_SMMU_MAX_HANDOFF_SMRS: usize = 16;
 
 /// ZBI IRQ descriptor for an ARM SMMUv2 interrupt line.
@@ -81,7 +81,7 @@ zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuIrq>() == 4);
 /// ZBI driver configuration payload for an ARM SMMUv2 instance.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct ZbiDcfgArmSmmuDriver {
+pub struct ZbiDcfgArmSmmuV2Driver {
     /// Base physical address of the SMMU address space (Global Register Space 0).
     pub mmio_phys: u64,
     /// Number of context banks that a driver should limit itself to using (`0` for no override).
@@ -101,10 +101,10 @@ pub struct ZbiDcfgArmSmmuDriver {
     pub handoff_smrs: [u32; ZBI_ARM_SMMU_MAX_HANDOFF_SMRS],
 }
 
-zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuDriver>() == 1120);
-zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuDriver>() == 8);
+zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV2Driver>() == 1120);
+zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuV2Driver>() == 8);
 
-impl Default for ZbiDcfgArmSmmuDriver {
+impl Default for ZbiDcfgArmSmmuV2Driver {
     fn default() -> Self {
         Self {
             mmio_phys: 0,
@@ -757,6 +757,24 @@ impl SmmuV2 {
         None
     }
 
+    /// Creates, initializes, and registers a new `SmmuV2` instance from a ZBI driver config.
+    pub fn create(config: &ZbiDcfgArmSmmuV2Driver) -> Result<RefPtr<Self>, Status> {
+        // It is an error to attempt to create an SMMU instance with registers which
+        // have already been used.
+        ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
+        if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
+            return Err(Status::ALREADY_BOUND);
+        }
+
+        // Looks like this is a new instance. Allocate an instance, then attempt to
+        // initialize it. If we succeed, add the instance to the global list.
+        let instance = Self::allocate_empty(config.mmio_phys, SmmuInitState::default())?;
+
+        instance.init(config)?;
+        INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
+        Ok(instance)
+    }
+
     fn allocate_empty(
         phys_reg_base: u64,
         init_state: SmmuInitState,
@@ -777,24 +795,6 @@ impl SmmuV2 {
             context_irqs: KCell::new(Array::new()),
         })
         .map_err(|_| Status::NO_MEMORY)
-    }
-
-    /// Creates, initializes, and registers a new `SmmuV2` instance from a ZBI driver config.
-    pub fn create(config: &ZbiDcfgArmSmmuDriver) -> Result<RefPtr<Self>, Status> {
-        // It is an error to attempt to create an SMMU instance with registers which
-        // have already been used.
-        ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
-        if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
-            return Err(Status::ALREADY_BOUND);
-        }
-
-        // Looks like this is a new instance. Allocate an instance, then attempt to
-        // initialize it. If we succeed, add the instance to the global list.
-        let instance = Self::allocate_empty(config.mmio_phys, SmmuInitState::default())?;
-
-        instance.init(config)?;
-        INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
-        Ok(instance)
     }
 
     /// Creates an unregistered `SmmuV2` backed by an owned fake MMIO register buffer (`GR0`,
@@ -1121,7 +1121,7 @@ impl SmmuV2 {
         Ok(bti)
     }
 
-    fn init(&self, config: &ZbiDcfgArmSmmuDriver) -> Result<(), Status> {
+    fn init(&self, config: &ZbiDcfgArmSmmuV2Driver) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock_lock());
 
         // First, find our register bank in the peripheral map and stash our virtual
