@@ -7,7 +7,7 @@
 //! ARM SMMUv2 Stream Match Register Group (`SMRn` + `S2CRn`) state and hardware programming.
 //!
 //! Each [`StreamMatchRegGroup`] manages one `(SMRn, S2CRn)` register pair in Global Register
-//! Space 0 (`GR0`) and can be linked into an `SmmuBti`'s intrusive doubly-linked list of stream
+//! Space 0 (`GR0`) and can be linked into an `SmmuV2Bti`'s intrusive doubly-linked list of stream
 //! match groups.
 
 use core::pin::Pin;
@@ -36,7 +36,7 @@ pub struct StreamMatchRegGroup {
 // SAFETY: The only `!Send` field of `StreamMatchRegGroup` is
 // `list_node: DoublyLinkedListNode<StreamMatchRegGroup>` (which contains
 // `UnsafeCell<NodeLinks<Self>>`). `StreamMatchRegGroup` and any intrusive list containing it are
-// only accessed or transferred across threads while holding the owning `Smmu` or `SmmuBti`
+// only accessed or transferred across threads while holding the owning `SmmuV2` or `SmmuV2Bti`
 // synchronization lock.
 unsafe impl Send for StreamMatchRegGroup {}
 
@@ -133,8 +133,8 @@ impl StreamMatchRegGroup {
     /// [`StreamMatchRegGroup`] drops.
     ///
     /// Note: Exclusive access is statically enforced because every live [`StreamMatchRegGroup`] is
-    /// owned by `SmmuBti::smrg_list` (`#[guarded_by(lock)]`) or exclusively held during
-    /// `Smmu::init` before BTI publication, so obtaining `&mut self` requires holding the owning
+    /// owned by `SmmuV2Bti::smrg_list` (`#[guarded_by(lock)]`) or exclusively held during
+    /// `SmmuV2::init` before BTI publication, so obtaining `&mut self` requires holding the owning
     /// lock.
     pub fn disable(&mut self) {
         // Disable ourselves, and clear out the bookkeeping that indicates that we were enabled.
@@ -146,7 +146,7 @@ impl StreamMatchRegGroup {
     }
 
     /// Pinned wrapper for [`Self::disable`] when iterating over an intrusive list of
-    /// [`StreamMatchRegGroup`]s (`SmmuBti::smrg_list`).
+    /// [`StreamMatchRegGroup`]s (`SmmuV2Bti::smrg_list`).
     #[inline]
     pub fn disable_pinned(self: Pin<&mut Self>) {
         // SAFETY: `disable` only mutates `gr0_base`, `mode`, and `cb_ndx`; it does not move `self`
@@ -287,7 +287,7 @@ impl StreamMatchRegGroup {
     /// Enables this SMRG in translation mode pointing at `cb_ndx`.
     ///
     /// Note: Exclusive access is statically enforced because every live [`StreamMatchRegGroup`] is
-    /// stored in `SmmuBti::smrg_list` (`#[guarded_by(lock)]`), so obtaining `&mut self` requires
+    /// stored in `SmmuV2Bti::smrg_list` (`#[guarded_by(lock)]`), so obtaining `&mut self` requires
     /// holding the owning BTI's lock.
     pub fn enable_for_context_bank(&mut self, cb_ndx: u32) {
         debug_assert!((self.mode == S2crType::Invalid) == (self.cb_ndx == Self::INVALID_CB_NDX));
@@ -328,7 +328,7 @@ impl StreamMatchRegGroup {
     }
 
     /// Pinned wrapper for [`Self::enable_for_context_bank`] when iterating over an intrusive list
-    /// of [`StreamMatchRegGroup`]s (`SmmuBti::smrg_list`).
+    /// of [`StreamMatchRegGroup`]s (`SmmuV2Bti::smrg_list`).
     #[inline]
     pub fn enable_for_context_bank_pinned(self: Pin<&mut Self>, cb_ndx: u32) {
         // SAFETY: `enable_for_context_bank` only mutates `mode` and `cb_ndx`; it does not move

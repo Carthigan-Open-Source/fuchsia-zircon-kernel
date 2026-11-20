@@ -529,8 +529,8 @@ impl SmmuEnv {
     }
 }
 
-/// Owned `PinnedVmObject` wrapper used by [`super::super::v2::SmmuBti`] and
-/// [`super::super::v2::SmmuPmt`].
+/// Owned `PinnedVmObject` wrapper used by [`super::super::v2::SmmuV2Bti`] and
+/// [`super::super::v2::SmmuV2Pmt`].
 ///
 /// In kernel builds (`cfg(is_kernel)`), this wraps [`crate::vm::pinned_vm_object::PinnedVmObject`]
 /// directly without any C++ FFI round-trip. In standalone host test builds (`cfg(not(is_kernel))`),

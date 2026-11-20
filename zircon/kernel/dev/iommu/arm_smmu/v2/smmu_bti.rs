@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! ARM SMMUv2 Bus Transaction Initiator (`SmmuBti`) implementation.
+//! ARM SMMUv2 Bus Transaction Initiator (`SmmuV2Bti`) implementation.
 
 use core::pin::Pin;
 use debug::dprintf;
@@ -24,8 +24,8 @@ use crate::arm_smmu::common::{
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
-use crate::arm_smmu::v2::smmu::{Smmu, SmmuLockGuard};
-use crate::arm_smmu::v2::smmu_pmt::{SmmuPmt, SmmuPmtState};
+use crate::arm_smmu::v2::smmu::{SmmuV2, SmmuV2LockGuard};
+use crate::arm_smmu::v2::smmu_pmt::{SmmuPmtState, SmmuV2Pmt};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
 
@@ -35,17 +35,17 @@ use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
 ///
 /// ### BTI and PMT Reference Cycles and Lifecycles
 ///
-/// An `SmmuBti` is initially held by:
-/// 1) Its parent `Smmu`'s `bti_list` (`RefPtr<SmmuBti>`),
-/// 2) The user-facing `BusTransactionInitiatorDispatcher` (`RefPtr<SmmuBti>`), and
-/// 3) Each child `SmmuPmt` (`SmmuPmt::owner: RefPtr<SmmuBti>`), plus any context-bank IRQ vector
-///    associated with the BTI while active (`ContextIrqVector::bti`).
+/// An `SmmuV2Bti` is initially held by:
+/// 1) Its parent `SmmuV2`'s `bti_list` (`RefPtr<SmmuV2Bti>`),
+/// 2) The user-facing `BusTransactionInitiatorDispatcher` (`RefPtr<SmmuV2Bti>`), and
+/// 3) Each child `SmmuV2Pmt` (`SmmuV2Pmt::owner: RefPtr<SmmuV2Bti>`), plus any context-bank IRQ
+///    vector associated with the BTI while active (`ContextIrqVector::bti`).
 ///
-/// Each active `SmmuPmt` is held by:
-/// 1) `SmmuBti::active_pmt_list` (`RefPtr<SmmuPmt>`), and
-/// 2) The user-facing `PinnedMemoryTokenDispatcher` (`RefPtr<SmmuPmt>`).
+/// Each active `SmmuV2Pmt` is held by:
+/// 1) `SmmuV2Bti::active_pmt_list` (`RefPtr<SmmuV2Pmt>`), and
+/// 2) The user-facing `PinnedMemoryTokenDispatcher` (`RefPtr<SmmuV2Pmt>`).
 ///
-/// Unlike `StubBti`, an `SmmuBti` does not retain `RefPtr<SmmuPmt>` references to quarantined
+/// Unlike `StubBti`, an `SmmuV2Bti` does not retain `RefPtr<SmmuV2Pmt>` references to quarantined
 /// PMTs: when a PMT's final dispatcher handle is closed without first calling `zx_pmt_unpin`
 /// (`on_pmt_zero_handles`), the BTI revokes hardware access (either unmapping the PMT's PTEs in
 /// `Enforced` mode or placing the context bank into `Fault` mode in `Passthru` mode), removes the
@@ -63,26 +63,27 @@ use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
 /// - **End of Life (`Shutdown`)**: Reached either in `on_dispatcher_zero_handles` when not
 ///   orphaned, or in `on_pmt_zero_handles` when an orphaned BTI's last active PMT is released (and
 ///   either `quarantined_pmt_count == 0` or the SMMU is in `Enforced` mode). `on_end_of_life`
-///   calls `Smmu::shutdown_bti` (which synchronizes and disables the context-bank IRQ, shuts down
-///   the BTI's SMRGs, context bank, and `DeviceAspace`, and unlinks the BTI from `Smmu::bti_list`)
-///   and clears `self.smmu` so the `SmmuBti` destructs once the last `RefPtr` drops.
+///   calls `SmmuV2::shutdown_bti` (which synchronizes and disables the context-bank IRQ, shuts
+///   down the BTI's SMRGs, context bank, and `DeviceAspace`, and unlinks the BTI from
+///   `SmmuV2::bti_list`) and clears `self.smmu` so the `SmmuV2Bti` destructs once the last
+///   `RefPtr` drops.
 ///
 /// ### Lock Hierarchy
 ///
 /// Locks must be acquired from outermost to innermost in the following order:
-/// 1. `Smmu::lock` (`KMutex`)
-/// 2. `SmmuBti::pmt_lock` (`KMutex`, shared with child `SmmuPmt` instances via
-///    `SmmuBtiPmtLockClass`)
-/// 3. `SmmuBti::lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
-/// 4. `Smmu::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
+/// 1. `SmmuV2::lock` (`KMutex`)
+/// 2. `SmmuV2Bti::pmt_lock` (`KMutex`, shared with child `SmmuV2Pmt` instances via
+///    `SmmuV2BtiPmtLockClass`)
+/// 3. `SmmuV2Bti::lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
+/// 4. `SmmuV2::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
 #[ksync::guarded]
 #[fbl::ref_counted]
 #[pin_data(PinnedDrop)]
 #[derive(Recyclable)]
 #[repr(C)]
-pub struct SmmuBti {
+pub struct SmmuV2Bti {
     #[pin]
-    pub(crate) list_node: DoublyLinkedListNode<SmmuBti>,
+    pub(crate) list_node: DoublyLinkedListNode<SmmuV2Bti>,
     bti_id: u64,
 
     /// Separate PMT lock class to prevent lock ordering inversions between PMT and BTI locks.
@@ -93,7 +94,7 @@ pub struct SmmuBti {
     pub(crate) pmt_lock: KMutex<SmmuRawMutex>,
     #[pin]
     #[guarded_by(pmt_lock)]
-    pub(crate) active_pmt_list: DoublyLinkedList<RefPtr<SmmuPmt>, DefaultObjectTag, TrackingSize>,
+    pub(crate) active_pmt_list: DoublyLinkedList<RefPtr<SmmuV2Pmt>, DefaultObjectTag, TrackingSize>,
     /// Note: We don't need to actually hold references to "quarantined" PMTs. If a user leaks a PMT
     /// without unpinning it, we simply enter the fault state and lock down this BTI so that the
     /// actual initiator hardware cannot access any memory anymore, after which we can return all
@@ -118,11 +119,11 @@ pub struct SmmuBti {
 
     #[mutex]
     pub(crate) lock: KMutex<SmmuRawSpinLock>,
-    /// Reference to the parent `Smmu`. Guarded by `lock` as an `Option<RefPtr<Smmu>>` so
+    /// Reference to the parent `SmmuV2`. Guarded by `lock` as an `Option<RefPtr<SmmuV2>>` so
     /// `on_end_of_life` can soundly clear the parent reference without `const_cast` or interior
     /// mutability outside the lock.
     #[guarded_by(lock)]
-    pub(crate) smmu: Option<RefPtr<Smmu>>,
+    pub(crate) smmu: Option<RefPtr<SmmuV2>>,
     #[guarded_by(lock)]
     pub(crate) mode: BtiMode,
     #[pin]
@@ -137,21 +138,21 @@ pub struct SmmuBti {
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
 // projection struct literal, where derive helper attributes like `#[dll_node]` are rejected.
-impl DoublyLinkedListContainable<Self> for SmmuBti {
+impl DoublyLinkedListContainable<Self> for SmmuV2Bti {
     #[inline]
     fn get_node(&self) -> &DoublyLinkedListNode<Self> {
         &self.list_node
     }
 }
 
-// SAFETY: All mutable fields of `SmmuBti` are synchronized by `pmt_lock`, `lock`, or the enclosing
-// `Smmu::lock` (for `list_node`).
-unsafe impl Send for SmmuBti {}
-// SAFETY: Shared references to `SmmuBti` only mutate state under `pmt_lock` or `lock`.
-unsafe impl Sync for SmmuBti {}
+// SAFETY: All mutable fields of `SmmuV2Bti` are synchronized by `pmt_lock`, `lock`, or the
+// enclosing `SmmuV2::lock` (for `list_node`).
+unsafe impl Send for SmmuV2Bti {}
+// SAFETY: Shared references to `SmmuV2Bti` only mutate state under `pmt_lock` or `lock`.
+unsafe impl Sync for SmmuV2Bti {}
 
 struct BtiTlbInvalidator<'a> {
-    bti: &'a SmmuBti,
+    bti: &'a SmmuV2Bti,
 }
 
 impl TlbInvalidator for BtiTlbInvalidator<'_> {
@@ -169,7 +170,7 @@ impl TlbInvalidator for NoOpTlbInvalidator {
 }
 
 #[pinned_drop]
-impl PinnedDrop for SmmuBti {
+impl PinnedDrop for SmmuV2Bti {
     fn drop(self: Pin<&mut Self>) {
         // By the time we destruct, we should have been shut down already and all of
         // our resources explicitly released.
@@ -194,7 +195,7 @@ impl PinnedDrop for SmmuBti {
     }
 }
 
-impl SmmuBti {
+impl SmmuV2Bti {
     /// Returns the bus transaction ID for this BTI.
     #[inline]
     pub fn bti_id(&self) -> u64 {
@@ -243,11 +244,11 @@ impl SmmuBti {
         DeviceAspace::create(LOWER_ASPACE_BOUND, DEV_ASPACE_SIZE, DEFAULT_MAX_PAGE_CACHE_ENTRIES)
     }
 
-    /// Creates and initializes a new `SmmuBti` instance, taking control of `smrg` and (optional)
+    /// Creates and initializes a new `SmmuV2Bti` instance, taking control of `smrg` and (optional)
     /// `context_bank`.
     ///
     /// On success, the supplied resources (`smrg` and `context_bank`) are marked as unavailable in
-    /// the owning `Smmu`'s bookkeeping.
+    /// the owning `SmmuV2`'s bookkeeping.
     ///
     /// Note: Fallible allocations (`Self::create_aspace()` and `pin_make_ref_counted!`) are
     /// performed upfront before clearing `available_cbs` / `available_smrgs` or linking hardware
@@ -260,24 +261,24 @@ impl SmmuBti {
     /// written to the hardware before the resources are dropped is:
     ///
     /// 1) The SMRG is disabled: SMR read and write with VALID, MASK and ID zero, S2CR read and
-    ///    write with TYPE = Fault, then a barrier. From `Smmu::create_bti` this repeats what
+    ///    write with TYPE = Fault, then a barrier. From `SmmuV2::create_bti` this repeats what
     ///    `create_and_lockdown` just wrote, so no register changes value. From
-    ///    `Smmu::adopt_smrg` (`initial_mode` is `Adopted`, and only the BTI allocation can fail)
-    ///    it turns off a stream match which the bootloader had enabled; what follows from that
-    ///    is listed in the comment on the context bank failure in `adopt_smrg`.
+    ///    `SmmuV2::adopt_smrg` (`initial_mode` is `Adopted`, and only the BTI allocation can
+    ///    fail) it turns off a stream match which the bootloader had enabled; what follows from
+    ///    that is listed in the comment on the context bank failure in `adopt_smrg`.
     /// 2) A context bank which is not adopted goes through `set_mode(Shutdown)`, the sequence
     ///    run whenever a BTI is shut down: `disable_regs` (TCR EPD0/EPD1 set, barrier, SCTLR,
     ///    CBAR, TTBR0, TTBR1, TLBIASID and sync), then a read and write each of CBA2R and TCR.
     ///    It ends in the state every released context bank is in: faulting, with table walks
     ///    disabled. The SMRG is disabled throughout, so no stream can reach the context bank
     ///    while it is rewritten. An adopted context bank is given up without a register being
-    ///    touched (`abandon_adoption`); it is still marked available, so `Smmu::lockdown`
+    ///    touched (`abandon_adoption`); it is still marked available, so `SmmuV2::lockdown`
     ///    disables it afterwards.
     ///
     /// Both resources stay available for a later BTI.
     pub(crate) fn create(
-        smmu: &Smmu,
-        smmu_guard: &mut Pin<&mut SmmuLockGuard<'_>>,
+        smmu: &SmmuV2,
+        smmu_guard: &mut Pin<&mut SmmuV2LockGuard<'_>>,
         mut smrg: UniquePtr<StreamMatchRegGroup>,
         mut context_bank: Option<UniquePtr<ContextBank>>,
         initial_mode: BtiMode,
@@ -316,7 +317,7 @@ impl SmmuBti {
             None
         };
 
-        let bti = match pin_make_ref_counted!(SmmuBti {
+        let bti = match pin_make_ref_counted!(SmmuV2Bti {
             list_node: DoublyLinkedListNode::new(),
             bti_id,
             pmt_lock <- KMutex::init(),
@@ -403,13 +404,13 @@ impl SmmuBti {
         Ok(bti)
     }
 
-    /// Maps a pinned VMO into this BTI and returns the resulting `SmmuPmt`.
+    /// Maps a pinned VMO into this BTI and returns the resulting `SmmuV2Pmt`.
     pub fn map(
         &self,
         pinned_vmo: SmmuPinnedVmo,
         perms: u32,
         req_contig: RequireContiguousMapping,
-    ) -> Result<RefPtr<SmmuPmt>, Status> {
+    ) -> Result<RefPtr<SmmuV2Pmt>, Status> {
         let vmo_offset = pinned_vmo.offset();
         let vmo_size = pinned_vmo.size();
 
@@ -454,7 +455,7 @@ impl SmmuBti {
         //
         // After that, we drop `self.lock` (a spinlock, under which the heap cannot be
         // used) while performing VMO contiguity checks (when needed in `Bypass` mode),
-        // page-table updates, and `SmmuPmt` heap allocation, and then re-enter
+        // page-table updates, and `SmmuV2Pmt` heap allocation, and then re-enter
         // `self.lock` to re-validate our mode in case a context fault raced with us.
         let observed_mode = {
             ksync::lock!(let guard = self.lock_lock());
@@ -497,7 +498,7 @@ impl SmmuBti {
             // `release_mapping_locked` method.
             // SAFETY: `pmt_guard` holds `self.pmt_lock`.
             let pmt = unsafe {
-                SmmuPmt::create(self, &mut pmt_guard, pinned_vmo, observed_mode, mapped_location)
+                SmmuV2Pmt::create(self, &mut pmt_guard, pinned_vmo, observed_mode, mapped_location)
             }
             .ok_or(Status::NO_MEMORY)?;
 
@@ -536,7 +537,7 @@ impl SmmuBti {
             if mode_changed {
                 // The PMT never became active, so it still owns the mapping we just made. Give
                 // the mapping back now, while we hold `pmt_lock` (and after the spinlock above
-                // has been dropped, as TLB invalidation takes it). `SmmuPmt::drop` takes no
+                // has been dropped, as TLB invalidation takes it). `SmmuV2Pmt::drop` takes no
                 // locks, so it cannot do this for us.
                 // SAFETY: `pmt` was created above with `self` as its owner, and `pmt_guard` holds
                 // `self.pmt_lock`.
@@ -559,7 +560,7 @@ impl SmmuBti {
     /// Unmaps a previously mapped `Allocation` under `pmt_lock`.
     pub(crate) fn release_mapping_locked(
         &self,
-        pmt_guard: &mut Pin<&mut SmmuBtiPmtLockGuard<'_>>,
+        pmt_guard: &mut Pin<&mut SmmuV2BtiPmtLockGuard<'_>>,
         mapping: Option<Allocation>,
     ) {
         if let Some(alloc) = mapping {
@@ -661,7 +662,7 @@ impl SmmuBti {
             smmu.reenable_context_bank_irq_locked(self, &guard);
         }
 
-        // The debug console can invalidate our stream match registers (`smmu isids`), which
+        // The debug console can invalidate our stream match registers (`smmuv2 isids`), which
         // takes our streams away without changing our mode. Releasing the quarantine is how
         // user mode says it is in control of its hardware again, so give them back.
         for smrg in guard.smrg_list().iter() {
@@ -823,8 +824,8 @@ impl SmmuBti {
 
             // It should be impossible for our SMMU to be in Disabled mode. If the
             // bootloaders configured the SMMUs to operate in Disabled mode, then we
-            // should never have created an `Smmu` instance, and therefore should not
-            // have been able to create any `SmmuBti` instances either (we should have
+            // should never have created an `SmmuV2` instance, and therefore should not
+            // have been able to create any `SmmuV2Bti` instances either (we should have
             // created a `StubIommu` instance instead).
             ArmSmmuMode::Disabled => {
                 debug_assert!(false);
@@ -902,7 +903,7 @@ impl SmmuBti {
     }
 
     /// Shuts down this BTI's hardware resources and returns its SMRGs and ContextBank to the SMMU.
-    pub(crate) fn shutdown(&self, smmu_guard: &mut Pin<&mut SmmuLockGuard<'_>>) {
+    pub(crate) fn shutdown(&self, smmu_guard: &mut Pin<&mut SmmuV2LockGuard<'_>>) {
         pin_init::stack_pin_init!(
             let local_smrgs = DoublyLinkedList::<
                 UniquePtr<StreamMatchRegGroup>,
@@ -936,7 +937,7 @@ impl SmmuBti {
                     // At this point in time, we should be certain that we no longer have any
                     // registered context bank IRQs, and that there are not any context bank
                     // interrupts in flight targeting this BTI. This was taken care of for us by
-                    // our SMMU instance during `Smmu::shutdown_bti`.
+                    // our SMMU instance during `SmmuV2::shutdown_bti`.
                     debug_assert!(!smmu_guard.available_cbs().test_bit(cb.cb_ndx()));
                     smmu_guard.as_mut().available_cbs_mut().set_bit(cb.cb_ndx());
                 }
@@ -1010,7 +1011,7 @@ impl SmmuBti {
     /// Adds a `StreamMatchRegGroup` to this BTI under `smmu_guard`.
     pub(crate) fn add_smrg(
         &self,
-        smmu_guard: &mut Pin<&mut SmmuLockGuard<'_>>,
+        smmu_guard: &mut Pin<&mut SmmuV2LockGuard<'_>>,
         smrg: UniquePtr<StreamMatchRegGroup>,
     ) {
         ksync::lock!(let mut guard = self.lock_lock());
@@ -1020,8 +1021,8 @@ impl SmmuBti {
     /// Adds a `StreamMatchRegGroup` to this BTI under both `smmu_guard` and `guard`.
     pub(crate) fn add_smrg_locked(
         &self,
-        smmu_guard: &mut Pin<&mut SmmuLockGuard<'_>>,
-        guard: &mut Pin<&mut SmmuBtiLockGuard<'_>>,
+        smmu_guard: &mut Pin<&mut SmmuV2LockGuard<'_>>,
+        guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>,
         smrg: UniquePtr<StreamMatchRegGroup>,
     ) {
         // Currently, there are only three places that we ever add an SMRG to a BTI:
@@ -1071,7 +1072,7 @@ impl SmmuBti {
     /// Sets the operating mode of this BTI and its owned hardware blocks.
     pub(crate) fn set_mode_locked(
         &self,
-        guard: &mut Pin<&mut SmmuBtiLockGuard<'_>>,
+        guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>,
         target_mode: BtiMode,
     ) -> Result<(), Status> {
         // Are we already there?
@@ -1133,7 +1134,7 @@ impl SmmuBti {
     }
 
     /// Handles a context bank fault interrupt under `guard`.
-    pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuBtiLockGuard<'_>>) {
+    pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>) {
         // TODO(johngro): Currently, the only thing for us to do here is to enter
         // "Fault" mode. Some day, we'd like to define a signal that we can raise on
         // our BTI object so that user-mode is aware that this has happened. See the
@@ -1186,7 +1187,7 @@ impl SmmuBti {
 
     /// Returns the context bank index under `guard` (or `u32::MAX` if none).
     #[inline]
-    pub(crate) fn cb_ndx_locked(guard: &SmmuBtiLockGuard<'_>) -> u32 {
+    pub(crate) fn cb_ndx_locked(guard: &SmmuV2BtiLockGuard<'_>) -> u32 {
         guard.context_bank().as_ref().map_or(u32::MAX, |cb| cb.cb_ndx())
     }
 
@@ -1197,7 +1198,7 @@ impl SmmuBti {
         Self::cb_ndx_locked(&guard)
     }
 
-    /// Invalidates all SMRGs on this BTI (used by debug console `smmu isids`).
+    /// Invalidates all SMRGs on this BTI (used by debug console `smmuv2 isids`).
     pub(crate) fn invalidate_sids(&self) -> Result<(), Status> {
         ksync::lock!(let guard = self.lock_lock());
         // Adopted and Shutdown BTIs can never invalidate their Stream IDs.
@@ -1212,7 +1213,7 @@ impl SmmuBti {
 
     /// Renders the space-separated list of 16-bit Stream IDs matched by this BTI into `buffer`.
     pub(crate) fn render_sid_list_locked<'a>(
-        guard: &SmmuBtiLockGuard<'_>,
+        guard: &SmmuV2BtiLockGuard<'_>,
         buffer: &'a mut [u8],
     ) -> &'a str {
         // Stop accumulating characters and automatically truncate the string if we run out of room
@@ -1249,13 +1250,13 @@ impl SmmuBti {
         core::str::from_utf8(&buffer[..pos]).unwrap_or("")
     }
 
-    /// Handles explicit `SmmuPmt::unpin` of a child PMT.
+    /// Handles explicit `SmmuV2Pmt::unpin` of a child PMT.
     ///
     /// # Safety
     ///
     /// `pmt` must be owned by `self`.
-    pub(crate) unsafe fn on_pmt_unpin(&self, pmt: &SmmuPmt) {
-        let mut removed_pmt: Option<RefPtr<SmmuPmt>> = None;
+    pub(crate) unsafe fn on_pmt_unpin(&self, pmt: &SmmuV2Pmt) {
+        let mut removed_pmt: Option<RefPtr<SmmuV2Pmt>> = None;
 
         // If there is still a PMO to unpin, move it outside of the scope of the lock
         // before doing so.
@@ -1299,7 +1300,7 @@ impl SmmuBti {
                 .take()
         };
 
-        // Drop the list's `RefPtr<SmmuPmt>` outside `pmt_lock` and `lock` so that if it was the
+        // Drop the list's `RefPtr<SmmuV2Pmt>` outside `pmt_lock` and `lock` so that if it was the
         // last reference to `pmt`, we do not interact with the heap while a spinlock is held.
         drop(removed_pmt);
 
@@ -1308,17 +1309,17 @@ impl SmmuBti {
         released_vmo.reset();
     }
 
-    /// Handles `SmmuPmt::on_zero_handles` when a PMT's dispatcher reaches zero user handles.
+    /// Handles `SmmuV2Pmt::on_zero_handles` when a PMT's dispatcher reaches zero user handles.
     ///
     /// # Safety
     ///
     /// `pmt` must be owned by `self`.
-    pub(crate) unsafe fn on_pmt_zero_handles(&self, pmt: &SmmuPmt) {
+    pub(crate) unsafe fn on_pmt_zero_handles(&self, pmt: &SmmuV2Pmt) {
         let quarantined_page_count: u64;
         let quarantined_pmt_count: u64;
         let was_orphaned: bool;
         let reached_end_of_life: bool;
-        let mut removed_pmt: Option<RefPtr<SmmuPmt>> = None;
+        let mut removed_pmt: Option<RefPtr<SmmuV2Pmt>> = None;
 
         // If there is still a PMO to unpin, move it outside of the scope of the lock
         // before doing so.

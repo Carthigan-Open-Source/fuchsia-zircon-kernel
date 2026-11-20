@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! ARM SMMUv2 Pinned Memory Token (`SmmuPmt`) implementation.
+//! ARM SMMUv2 Pinned Memory Token (`SmmuV2Pmt`) implementation.
 
 use core::pin::Pin;
 
@@ -19,10 +19,10 @@ use crate::arm_smmu::common::{
     Allocation, INVALID_PADDR, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource, QueryAddressResult,
     SmmuPinnedVmo, is_page_rounded, round_up_page_size,
 };
-use crate::arm_smmu::v2::smmu_bti::{SmmuBti, SmmuBtiPmtLockClass, SmmuBtiPmtLockGuard};
+use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiPmtLockClass, SmmuV2BtiPmtLockGuard};
 use crate::arm_smmu::v2::utils::BtiMode;
 
-/// Lifecycle state of an [`SmmuPmt`] instance.
+/// Lifecycle state of an [`SmmuV2Pmt`] instance.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmmuPmtState {
@@ -44,20 +44,21 @@ pub(crate) enum SmmuPmtState {
 
 /// An SMMUv2 Pinned Memory Token representing a pinned VMO region mapped into a BTI.
 ///
-/// The lifecycle of an [`SmmuPmt`] can be complicated due to the requirement to support the
+/// The lifecycle of an [`SmmuV2Pmt`] can be complicated due to the requirement to support the
 /// pattern where a user obtains a handle to a PMT via a `zx_bti_pin` syscall, and then destroys
 /// the last handle to the PMT without first deliberately unpinning the memory in the PMT via a
 /// call to `zx_pmt_unpin`.
 ///
-/// Refer to the comments in [`SmmuBti`] (`v2/smmu_bti.rs`) for a detailed lifecycle state diagram.
+/// Refer to the comments in [`SmmuV2Bti`] (`v2/smmu_bti.rs`) for a detailed lifecycle state
+/// diagram.
 ///
-/// ## External Lock Projection (`SmmuBti::pmt_lock`)
+/// ## External Lock Projection (`SmmuV2Bti::pmt_lock`)
 ///
-/// Mutable state (`pinned_vmo`, `state`, `map_location`) is protected by the owning `SmmuBti`'s
-/// `pmt_lock` (`SmmuBtiPmtLockClass`). Because `#[ksync::guarded]` requires a `#[mutex(...)]`
+/// Mutable state (`pinned_vmo`, `state`, `map_location`) is protected by the owning `SmmuV2Bti`'s
+/// `pmt_lock` (`SmmuV2BtiPmtLockClass`). Because `#[ksync::guarded]` requires a `#[mutex(...)]`
 /// field on the struct to generate token-checked field projections (`guard_pmt_lock` /
 /// `guard_pmt_lock_mut`), `pmt_lock` is a zero-sized `KMutex<PhantomMutex>` tagged with the shared
-/// `SmmuBtiPmtLockClass`. Callers lock `owner.lock_pmt_lock()` and pass its `LockToken` into
+/// `SmmuV2BtiPmtLockClass`. Callers lock `owner.lock_pmt_lock()` and pass its `LockToken` into
 /// `pmt.guard_pmt_lock(token)` / `pmt.guard_pmt_lock_mut(token)`. The token proves that a
 /// `pmt_lock` is held, but not which BTI's: a zero-sized lock cannot be checked against its
 /// guard, so these calls are `unsafe`, and each caller states why the token is of the PMT's own
@@ -67,52 +68,53 @@ pub(crate) enum SmmuPmtState {
 #[pin_data(PinnedDrop)]
 #[derive(Recyclable)]
 #[repr(C)]
-pub struct SmmuPmt {
+pub struct SmmuV2Pmt {
     #[pin]
-    pub(crate) list_node: DoublyLinkedListNode<SmmuPmt>,
-    owner: RefPtr<SmmuBti>,
+    pub(crate) list_node: DoublyLinkedListNode<SmmuV2Pmt>,
+    owner: RefPtr<SmmuV2Bti>,
     bti_mode: BtiMode,
     size: u64,
-    #[mutex(SmmuBtiPmtLockClass)]
+    #[mutex(SmmuV2BtiPmtLockClass)]
     pub(crate) pmt_lock: KMutex<PhantomMutex>,
     #[guarded_by(pmt_lock)]
     pub(crate) pinned_vmo: SmmuPinnedVmo,
     #[guarded_by(pmt_lock)]
     pub(crate) state: SmmuPmtState,
-    /// Optional device address space allocation. While `SmmuPmt` instances always have this field,
+    /// Optional device address space allocation. While `SmmuV2Pmt` instances always have this
+    /// field,
     /// it is only `Some` when a translation-mode mapping is active (or about to be released on
-    /// an aborted `SmmuBti::map`).
+    /// an aborted `SmmuV2Bti::map`).
     #[guarded_by(pmt_lock)]
     pub(crate) map_location: Option<Allocation>,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
 // projection struct literal, where derive helper attributes like `#[dll_node]` are rejected.
-impl DoublyLinkedListContainable<Self> for SmmuPmt {
+impl DoublyLinkedListContainable<Self> for SmmuV2Pmt {
     #[inline]
     fn get_node(&self) -> &DoublyLinkedListNode<Self> {
         &self.list_node
     }
 }
 
-// SAFETY: `SmmuPmt` state is synchronized via `SmmuBti::pmt_lock` and atomic `RefCounted`.
-unsafe impl Send for SmmuPmt {}
-// SAFETY: `SmmuPmt` state is synchronized via `SmmuBti::pmt_lock` and atomic `RefCounted`.
-unsafe impl Sync for SmmuPmt {}
+// SAFETY: `SmmuV2Pmt` state is synchronized via `SmmuV2Bti::pmt_lock` and atomic `RefCounted`.
+unsafe impl Send for SmmuV2Pmt {}
+// SAFETY: `SmmuV2Pmt` state is synchronized via `SmmuV2Bti::pmt_lock` and atomic `RefCounted`.
+unsafe impl Sync for SmmuV2Pmt {}
 
-impl SmmuPmt {
-    /// Creates a new [`SmmuPmt`] in the [`SmmuPmtState::Initial`] state while holding
+impl SmmuV2Pmt {
+    /// Creates a new [`SmmuV2Pmt`] in the [`SmmuPmtState::Initial`] state while holding
     /// `owner.pmt_lock`.
     ///
-    /// If allocation of the [`SmmuPmt`] fails, any `map_location` is immediately unmapped via
+    /// If allocation of the [`SmmuV2Pmt`] fails, any `map_location` is immediately unmapped via
     /// `owner.release_mapping_locked(pmt_guard, map_location)` before returning `None`.
     ///
     /// # Safety
     ///
     /// `pmt_guard` must hold `owner.pmt_lock`.
     pub(crate) unsafe fn create(
-        owner: &SmmuBti,
-        pmt_guard: &mut Pin<&mut SmmuBtiPmtLockGuard<'_>>,
+        owner: &SmmuV2Bti,
+        pmt_guard: &mut Pin<&mut SmmuV2BtiPmtLockGuard<'_>>,
         pinned_vmo: SmmuPinnedVmo,
         bti_mode: BtiMode,
         map_location: Option<Allocation>,
@@ -146,8 +148,8 @@ impl SmmuPmt {
                 Some(pmt)
             }
             Err(_) => {
-                // Failed to allocate the SmmuPmt instance. Tell our owning BTI to release any
-                // mapping we may have failed to transfer to the new SmmuPmt instance.
+                // Failed to allocate the SmmuV2Pmt instance. Tell our owning BTI to release any
+                // mapping we may have failed to transfer to the new SmmuV2Pmt instance.
                 owner.release_mapping_locked(pmt_guard, map_location);
                 None
             }
@@ -283,9 +285,9 @@ impl SmmuPmt {
         unsafe { self.owner.on_pmt_zero_handles(self) };
     }
 
-    /// Returns a reference to the owning [`SmmuBti`].
+    /// Returns a reference to the owning [`SmmuV2Bti`].
     #[inline]
-    pub fn owner(&self) -> &RefPtr<SmmuBti> {
+    pub fn owner(&self) -> &RefPtr<SmmuV2Bti> {
         &self.owner
     }
 
@@ -303,20 +305,20 @@ impl SmmuPmt {
 
     /// Returns the number of pinned pages while holding `owner.pmt_lock`.
     #[inline]
-    pub(crate) fn pages(&self, _token: &LockToken<'_, SmmuBtiPmtLockClass>) -> u64 {
+    pub(crate) fn pages(&self, _token: &LockToken<'_, SmmuV2BtiPmtLockClass>) -> u64 {
         self.size >> PAGE_SHIFT
     }
 }
 
 #[pinned_drop]
-impl PinnedDrop for SmmuPmt {
+impl PinnedDrop for SmmuV2Pmt {
     fn drop(self: Pin<&mut Self>) {
         // By the time that our PMT destructs, it must not be in any container (e.g. our owner's
         // `active_pmt_list`), and its state must be one of `Initial`, `Released`, or `Quarantined`
         // (we should never destruct while `Active`).
         //
         // The only legitimate reason for us to still be holding a pinned VMO is because we took
-        // ownership of it while in the `Initial` state during `SmmuBti::map`, but our BTI entered
+        // ownership of it while in the `Initial` state during `SmmuV2Bti::map`, but our BTI entered
         // the fault state before the PMT could be added to `active_pmt_list`. It is okay if this
         // happens: we have never been exposed to any users, and the pinned memory will be returned
         // as our `SmmuPinnedVmo` drops.
@@ -346,13 +348,13 @@ impl PinnedDrop for SmmuPmt {
         debug_assert!(!this.pinned_vmo.get_inner_mut().has_vmo() || state == SmmuPmtState::Initial);
 
         // A mapping must never reach this point: `on_pmt_unpin` and `on_pmt_zero_handles` take
-        // it, and the abort path of `SmmuBti::map` releases it before dropping the PMT.
+        // it, and the abort path of `SmmuV2Bti::map` releases it before dropping the PMT.
         // Returning it here would need `pmt_lock`, and letting it drop would free the address
         // range while leaving the device able to reach memory which is about to be unpinned, so
         // treat it as fatal.
         assert!(
             this.map_location.get_inner_mut().is_none(),
-            "SmmuPmt dropped with a mapping still attached (state {state:?})"
+            "SmmuV2Pmt dropped with a mapping still attached (state {state:?})"
         );
     }
 }

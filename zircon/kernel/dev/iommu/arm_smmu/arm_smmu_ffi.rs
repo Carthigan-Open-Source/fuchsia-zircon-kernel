@@ -9,7 +9,7 @@
 use super::{common, v2};
 
 /// Validates `"kernel.arm-smmu-mode"` and creates, initializes, and registers all
-/// [`v2::Smmu`] instances described by `(v2_configs, v2_count)`.
+/// [`v2::SmmuV2`] instances described by `(v2_configs, v2_count)`.
 ///
 /// # Safety
 ///
@@ -34,7 +34,7 @@ pub unsafe extern "C" fn rust_arm_smmu_init(
     common::warn_on_invalid_boot_options();
 
     for config in v2_slice {
-        if let Err(status) = v2::Smmu::create(config) {
+        if let Err(status) = v2::SmmuV2::create(config) {
             debug::dprintf!(
                 INFO,
                 "WARNING - Failed to construct ARM SMMU @ {:#010x} result {}\n",

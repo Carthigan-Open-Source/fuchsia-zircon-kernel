@@ -17,13 +17,15 @@ pub(crate) mod smmu;
 pub(crate) mod smmu_bti;
 pub(crate) mod smmu_pmt;
 pub(crate) mod stream_match_reg;
+#[cfg(ktest)]
+pub(crate) mod unit_tests;
 pub(crate) mod utils;
 
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use context_bank::ContextBank;
-pub(crate) use smmu::{Smmu, ZbiDcfgArmSmmuDriver};
-pub(crate) use smmu_bti::SmmuBti;
-pub(crate) use smmu_pmt::SmmuPmt;
+pub(crate) use smmu::{SmmuV2, ZbiDcfgArmSmmuDriver};
+pub(crate) use smmu_bti::SmmuV2Bti;
+pub(crate) use smmu_pmt::SmmuV2Pmt;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use stream_match_reg::StreamMatchRegGroup;
 #[cfg(any(ktest, not(is_kernel)))]

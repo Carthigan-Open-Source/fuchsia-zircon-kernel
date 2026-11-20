@@ -39,7 +39,7 @@ use crate::arm_smmu::v2::registers::gr0::{
 };
 use crate::arm_smmu::v2::registers::gr1::{Cbar, Cbfrsynra};
 use crate::arm_smmu::v2::registers::s1cbr::{Far, Fsr, Fsynr0, Sctlr};
-use crate::arm_smmu::v2::smmu_bti::{SmmuBti, SmmuBtiLockGuard};
+use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiLockGuard};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{
     Bitmask128, BtiMode, SmmuParams, SmrValue, arm_cbar_type_to_string, arm_s2cr_type_to_string,
@@ -134,25 +134,25 @@ zr::static_assert!(core::mem::align_of::<ZxIommuDescArmSmmu>() == 8);
 // mutex is constructed by an lk init hook.
 #[cfg(is_kernel)]
 #[ksync::guarded]
-pub(crate) struct SmmuInstanceMutex {
+pub(crate) struct SmmuV2InstanceMutex {
     #[mutex]
     pub(crate) lock: ksync::KMutex<SmmuRawMutex>,
 }
 
 #[cfg(is_kernel)]
-pub(crate) type SmmuInstanceLock = SmmuInstanceMutexLockClass;
+pub(crate) type SmmuV2InstanceLock = SmmuV2InstanceMutexLockClass;
 
 #[cfg(is_kernel)]
-static SMMU_INSTANCE_LOCK: lazy_init::LazyInit<SmmuInstanceMutex, lazy_init::NoCheck> =
+static SMMU_V2_INSTANCE_LOCK: lazy_init::LazyInit<SmmuV2InstanceMutex, lazy_init::NoCheck> =
     lazy_init::LazyInit::uninit();
 
 #[cfg(is_kernel)]
-impl SmmuInstanceLock {
+impl SmmuV2InstanceLock {
     #[inline]
     pub(crate) fn get() -> &'static ksync::KMutex<Self, SmmuRawMutex> {
-        // SAFETY: `SMMU_INSTANCE_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
-        // `SmmuInstanceLock` can be accessed.
-        &unsafe { SMMU_INSTANCE_LOCK.get_unchecked() }.lock
+        // SAFETY: `SMMU_V2_INSTANCE_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `SmmuV2InstanceLock` can be accessed.
+        &unsafe { SMMU_V2_INSTANCE_LOCK.get_unchecked() }.lock
     }
 
     #[inline]
@@ -162,25 +162,29 @@ impl SmmuInstanceLock {
 }
 
 #[cfg(is_kernel)]
-fn smmu_instance_lock_init(_level: init::LkInitLevel) {
-    // SAFETY: lk init hooks run once during single-threaded early boot before `SmmuInstanceLock`
+fn smmu_v2_instance_lock_init(_level: init::LkInitLevel) {
+    // SAFETY: lk init hooks run once during single-threaded early boot before `SmmuV2InstanceLock`
     // can be accessed.
     unsafe {
-        let Ok(()) = Pin::static_ref(&SMMU_INSTANCE_LOCK)
-            .init_pin(pin_init::pin_init!(SmmuInstanceMutex { lock <- ksync::KMutex::init() }));
+        let Ok(()) = Pin::static_ref(&SMMU_V2_INSTANCE_LOCK)
+            .init_pin(pin_init::pin_init!(SmmuV2InstanceMutex { lock <- ksync::KMutex::init() }));
     }
 }
 #[cfg(is_kernel)]
-init::lk_init_hook!(smmu_instance_lock, smmu_instance_lock_init, init::LK_INIT_LEVEL_EARLIEST);
+init::lk_init_hook!(
+    smmu_v2_instance_lock,
+    smmu_v2_instance_lock_init,
+    init::LK_INIT_LEVEL_EARLIEST
+);
 
 pub(crate) struct GlobalInstanceList {
     initialized: core::cell::UnsafeCell<bool>,
     inner: core::cell::UnsafeCell<
-        core::mem::MaybeUninit<DoublyLinkedList<RefPtr<Smmu>, DefaultObjectTag, TrackingSize>>,
+        core::mem::MaybeUninit<DoublyLinkedList<RefPtr<SmmuV2>, DefaultObjectTag, TrackingSize>>,
     >,
 }
 
-// SAFETY: Access to `GlobalInstanceList` is synchronized via `SmmuInstanceLock`.
+// SAFETY: Access to `GlobalInstanceList` is synchronized via `SmmuV2InstanceLock`.
 unsafe impl Sync for GlobalInstanceList {}
 
 impl GlobalInstanceList {
@@ -193,9 +197,9 @@ impl GlobalInstanceList {
 
     pub(crate) fn get_mut<'a>(
         &'a self,
-        _token: &'a mut LockToken<'_, SmmuInstanceLock>,
-    ) -> Pin<&'a mut DoublyLinkedList<RefPtr<Smmu>, DefaultObjectTag, TrackingSize>> {
-        // SAFETY: Synchronized by the mutable `LockToken` for `SmmuInstanceLock`, which stays
+        _token: &'a mut LockToken<'_, SmmuV2InstanceLock>,
+    ) -> Pin<&'a mut DoublyLinkedList<RefPtr<SmmuV2>, DefaultObjectTag, TrackingSize>> {
+        // SAFETY: Synchronized by the mutable `LockToken` for `SmmuV2InstanceLock`, which stays
         // borrowed for as long as the returned reference is live, so that two calls cannot hand
         // out two live `&mut` references to the list.
         unsafe {
@@ -338,7 +342,7 @@ impl IrqDef {
 /// read of one of their elements would alias.
 #[derive(Default)]
 pub(crate) struct IrqCookie {
-    smmu: *const Smmu,
+    smmu: *const SmmuV2,
     ndx: u32,
 }
 
@@ -356,10 +360,10 @@ pub(crate) struct ContextIrqVector {
     pub(crate) enabled: bool,
     pub(crate) registered: bool,
     pub(crate) in_flight: bool,
-    pub(crate) bti: Option<RefPtr<SmmuBti>>,
+    pub(crate) bti: Option<RefPtr<SmmuV2Bti>>,
 }
 
-/// Init-time immutable hardware configuration cached during `Smmu::init`.
+/// Init-time immutable hardware configuration cached during `SmmuV2::init`.
 #[derive(Debug, Default)]
 pub(crate) struct SmmuInitState {
     /// Stashed debug name formatted during initialization.
@@ -398,9 +402,9 @@ pub(crate) struct SmmuInitState {
 #[pin_data(PinnedDrop)]
 #[derive(Recyclable)]
 #[repr(C)]
-pub struct Smmu {
+pub struct SmmuV2 {
     #[pin]
-    pub(crate) list_node: DoublyLinkedListNode<Smmu>,
+    pub(crate) list_node: DoublyLinkedListNode<SmmuV2>,
     phys_reg_base: u64,
     init_state: core::cell::UnsafeCell<SmmuInitState>,
     /// The cookies registered with the interrupt controller, one per entry of `global_irqs` and
@@ -422,7 +426,7 @@ pub struct Smmu {
     pub(crate) user_mode_bound: bool,
     #[pin]
     #[guarded_by(lock)]
-    pub(crate) bti_list: DoublyLinkedList<RefPtr<SmmuBti>, DefaultObjectTag, TrackingSize>,
+    pub(crate) bti_list: DoublyLinkedList<RefPtr<SmmuV2Bti>, DefaultObjectTag, TrackingSize>,
     /// Each SMMU may have up to 128 either stream match register groups, or
     /// context banks, for us to allocate and associate with BTIs. Keep a 128-bit
     /// bitmask for each resource type which tracks which registers/context banks
@@ -443,22 +447,22 @@ pub struct Smmu {
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
 // projection struct literal, where derive helper attributes like `#[dll_node]` are rejected.
-impl DoublyLinkedListContainable<Self> for Smmu {
+impl DoublyLinkedListContainable<Self> for SmmuV2 {
     #[inline]
     fn get_node(&self) -> &DoublyLinkedListNode<Self> {
         &self.list_node
     }
 }
 
-// SAFETY: Mutable fields of `Smmu` are either initialized once in `init()` before publication or
-// synchronized by `lock`, `irq_lock`, or `SmmuInstanceLock`.
-unsafe impl Send for Smmu {}
-// SAFETY: Shared access to `Smmu` synchronizes mutable state via `lock`, `irq_lock`, or
-// `SmmuInstanceLock`.
-unsafe impl Sync for Smmu {}
+// SAFETY: Mutable fields of `SmmuV2` are either initialized once in `init()` before publication or
+// synchronized by `lock`, `irq_lock`, or `SmmuV2InstanceLock`.
+unsafe impl Send for SmmuV2 {}
+// SAFETY: Shared access to `SmmuV2` synchronizes mutable state via `lock`, `irq_lock`, or
+// `SmmuV2InstanceLock`.
+unsafe impl Sync for SmmuV2 {}
 
 #[pinned_drop]
-impl PinnedDrop for Smmu {
+impl PinnedDrop for SmmuV2 {
     fn drop(mut self: Pin<&mut Self>) {
         // By the time that we destruct, all of our interrupts should be unregistered.
         // Assert this.
@@ -494,8 +498,8 @@ impl PinnedDrop for Smmu {
 
 extern "C" fn global_irq_thunk(cookie: *mut c_void) {
     // SAFETY: `cookie` was registered in `register_global_irqs` pointing to an `IrqCookie` in
-    // `Smmu::global_irq_cookies`, which is never written after `init()` and which lives, along
-    // with the `Smmu` it points to, until after `unregister_interrupts` completes.
+    // `SmmuV2::global_irq_cookies`, which is never written after `init()` and which lives, along
+    // with the `SmmuV2` it points to, until after `unregister_interrupts` completes.
     unsafe {
         let cookie = &*(cookie as *const IrqCookie);
         (*cookie.smmu).handle_global_irq(cookie.ndx);
@@ -504,8 +508,8 @@ extern "C" fn global_irq_thunk(cookie: *mut c_void) {
 
 extern "C" fn context_irq_thunk(cookie: *mut c_void) {
     // SAFETY: `cookie` was registered in `register_context_irqs` pointing to an `IrqCookie` in
-    // `Smmu::context_irq_cookies`, which is never written after `init()` and which lives, along
-    // with the `Smmu` it points to, until after `unregister_interrupts` completes.
+    // `SmmuV2::context_irq_cookies`, which is never written after `init()` and which lives, along
+    // with the `SmmuV2` it points to, until after `unregister_interrupts` completes.
     unsafe {
         let cookie = &*(cookie as *const IrqCookie);
         (*cookie.smmu).handle_context_irq(cookie.ndx);
@@ -519,9 +523,9 @@ trait IrqVectorEntry: Sized {
     fn irq_def(&self) -> IrqDef;
     fn registered(&self) -> bool;
     fn set_registered(&mut self, registered: bool);
-    fn cookies(smmu: &Smmu) -> &core::cell::UnsafeCell<Array<IrqCookie>>;
-    fn slice<'b>(guard: &'b SmmuIrqLockGuard<'_>) -> &'b [Self];
-    fn slice_mut<'b>(guard: Pin<&'b mut SmmuIrqLockGuard<'_>>) -> &'b mut [Self];
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>>;
+    fn slice<'b>(guard: &'b SmmuV2IrqLockGuard<'_>) -> &'b [Self];
+    fn slice_mut<'b>(guard: Pin<&'b mut SmmuV2IrqLockGuard<'_>>) -> &'b mut [Self];
 }
 
 impl IrqVectorEntry for GlobalIrqVector {
@@ -544,17 +548,17 @@ impl IrqVectorEntry for GlobalIrqVector {
     }
 
     #[inline]
-    fn cookies(smmu: &Smmu) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
         &smmu.global_irq_cookies
     }
 
     #[inline]
-    fn slice<'b>(guard: &'b SmmuIrqLockGuard<'_>) -> &'b [Self] {
+    fn slice<'b>(guard: &'b SmmuV2IrqLockGuard<'_>) -> &'b [Self] {
         guard.global_irqs()
     }
 
     #[inline]
-    fn slice_mut<'b>(guard: Pin<&'b mut SmmuIrqLockGuard<'_>>) -> &'b mut [Self] {
+    fn slice_mut<'b>(guard: Pin<&'b mut SmmuV2IrqLockGuard<'_>>) -> &'b mut [Self] {
         guard.global_irqs_mut()
     }
 }
@@ -579,22 +583,22 @@ impl IrqVectorEntry for ContextIrqVector {
     }
 
     #[inline]
-    fn cookies(smmu: &Smmu) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
+    fn cookies(smmu: &SmmuV2) -> &core::cell::UnsafeCell<Array<IrqCookie>> {
         &smmu.context_irq_cookies
     }
 
     #[inline]
-    fn slice<'b>(guard: &'b SmmuIrqLockGuard<'_>) -> &'b [Self] {
+    fn slice<'b>(guard: &'b SmmuV2IrqLockGuard<'_>) -> &'b [Self] {
         guard.context_irqs()
     }
 
     #[inline]
-    fn slice_mut<'b>(guard: Pin<&'b mut SmmuIrqLockGuard<'_>>) -> &'b mut [Self] {
+    fn slice_mut<'b>(guard: Pin<&'b mut SmmuV2IrqLockGuard<'_>>) -> &'b mut [Self] {
         guard.context_irqs_mut()
     }
 }
 
-impl Smmu {
+impl SmmuV2 {
     fn format_smmu_name(phys_reg_base: u64) -> ([u8; 32], usize) {
         let mut buf = [0u8; 32];
         let prefix = b"SMMU@0x";
@@ -678,9 +682,9 @@ impl Smmu {
     #[inline]
     pub(crate) fn num_cbs(&self) -> u32 {
         // `Relaxed` suffices: `num_cbs` is only written during `init()` before `self` is published
-        // under `SmmuInstanceLock` (and before any context IRQ is unmasked), so lock release/acquire
-        // already orders all post-init reads; `AtomicU32` only avoids `&mut SmmuInitState` after
-        // IRQ handlers are registered.
+        // under `SmmuV2InstanceLock` (and before any context IRQ is unmasked), so lock
+        // release/acquire already orders all post-init reads; `AtomicU32` only avoids
+        // `&mut SmmuInitState` after IRQ handlers are registered.
         self.init_state().num_cbs.load(Ordering::Relaxed)
     }
 
@@ -714,7 +718,7 @@ impl Smmu {
     #[inline]
     pub(in crate::arm_smmu) fn controller_params<'a>(
         &'a self,
-        guard: &'a SmmuLockGuard<'_>,
+        guard: &'a SmmuV2LockGuard<'_>,
     ) -> SmmuParams<'a> {
         SmmuParams {
             name: self.name(),
@@ -742,7 +746,7 @@ impl Smmu {
     }
 
     fn find_instance(
-        token: &mut LockToken<'_, SmmuInstanceLock>,
+        token: &mut LockToken<'_, SmmuV2InstanceLock>,
         phys_reg_base: u64,
     ) -> Option<RefPtr<Self>> {
         for smmu in INSTANCES.get_mut(token).iter() {
@@ -757,7 +761,7 @@ impl Smmu {
         phys_reg_base: u64,
         init_state: SmmuInitState,
     ) -> Result<RefPtr<Self>, Status> {
-        pin_make_ref_counted!(Smmu {
+        pin_make_ref_counted!(SmmuV2 {
             list_node: DoublyLinkedListNode::new(),
             phys_reg_base,
             init_state: core::cell::UnsafeCell::new(init_state),
@@ -775,11 +779,11 @@ impl Smmu {
         .map_err(|_| Status::NO_MEMORY)
     }
 
-    /// Creates, initializes, and registers a new `Smmu` instance from a ZBI driver config.
+    /// Creates, initializes, and registers a new `SmmuV2` instance from a ZBI driver config.
     pub fn create(config: &ZbiDcfgArmSmmuDriver) -> Result<RefPtr<Self>, Status> {
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
-        ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+        ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
         if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
             return Err(Status::ALREADY_BOUND);
         }
@@ -793,9 +797,9 @@ impl Smmu {
         Ok(instance)
     }
 
-    /// Creates an unregistered `Smmu` backed by an owned fake MMIO register buffer (`GR0`, `GR1`,
-    /// and 6 `CB` pages) for in-kernel unit tests without touching peripheral maps or hardware
-    /// interrupt controllers.
+    /// Creates an unregistered `SmmuV2` backed by an owned fake MMIO register buffer (`GR0`,
+    /// `GR1`, and 6 `CB` pages) for in-kernel unit tests without touching peripheral maps or
+    /// hardware interrupt controllers.
     #[cfg(ktest)]
     pub(in crate::arm_smmu) fn create_for_unit_test(
         op_mode: ArmSmmuMode,
@@ -813,13 +817,13 @@ impl Smmu {
         let raw_regs = fake_regs.into_raw();
         let mut free_raw_regs = zr::defer(|| {
             // SAFETY: `raw_regs` came from `fake_regs.into_raw()` above and `allocate_empty`
-            // failed before `Smmu` took ownership.
+            // failed before `SmmuV2` took ownership.
             unsafe { drop(Array::from_raw(raw_regs)) };
         });
         let base_vaddr = raw_regs.cast::<u64>().expose_provenance();
         // SAFETY: `raw_regs` is an 8-byte-aligned `TEST_REG_PAGES * PAGE_SIZE_USIZE` heap
         // allocation with exposed provenance, owned by `SmmuInitState::unit_test_regs` until
-        // `Smmu`'s `PinnedDrop::drop` runs after all child BTIs/PMTs have been torn down, and
+        // `SmmuV2`'s `PinnedDrop::drop` runs after all child BTIs/PMTs have been torn down, and
         // writes to this RAM-backed test buffer cannot cause DMA or hardware UB.
         let (gr0_base, gr1_base, cb0_base) = unsafe {
             (
@@ -879,7 +883,7 @@ impl Smmu {
         Ok(instance)
     }
 
-    /// Looks up and binds an `Smmu` instance matching `desc` (a [`ZxIommuDescArmSmmu`]).
+    /// Looks up and binds an `SmmuV2` instance matching `desc` (a [`ZxIommuDescArmSmmu`]).
     ///
     /// Returns `Ok(Some(smmu))` when the SMMU is in `Passthru` or `Enforced` mode, or `Ok(None)`
     /// when the global or per-instance SMMU mode is `Disabled` (indicating the caller should
@@ -916,7 +920,7 @@ impl Smmu {
         // that no other handle is currently bound to it.
         let register_base = u64::from_ne_bytes(bytes) & !7u64;
 
-        ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+        ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
         let Some(instance) =
             Self::find_instance(instance_guard.as_mut().token_mut(), register_base)
         else {
@@ -952,17 +956,17 @@ impl Smmu {
         *guard.as_mut().user_mode_bound_mut() = false;
     }
 
-    /// Cleanly tears down an `Smmu` instance between tests and removes it from the static
+    /// Cleanly tears down an `SmmuV2` instance between tests and removes it from the static
     /// `INSTANCES` list while verifying destructor invariants.
     ///
-    /// In production kernel boots, `Smmu` instances registered in `INSTANCES` live for the
-    /// lifetime of the kernel, whereas unit and model tests create and destroy multiple `Smmu`
+    /// In production kernel boots, `SmmuV2` instances registered in `INSTANCES` live for the
+    /// lifetime of the kernel, whereas unit and model tests create and destroy multiple `SmmuV2`
     /// instances within a single process.
     #[cfg(any(ktest, not(is_kernel)))]
     pub fn destroy_for_test(smmu: RefPtr<Self>) {
         let mut target: Option<RefPtr<Self>> = None;
         {
-            ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+            ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
             let list = INSTANCES.get_mut(instance_guard.as_mut().token_mut());
             let found = list.iter().any(|s| core::ptr::eq(s, &*smmu));
             if found {
@@ -984,7 +988,7 @@ impl Smmu {
         drop(target);
     }
 
-    /// Tears down an unregistered `Smmu` created by [`Self::create_for_unit_test`], dismantling
+    /// Tears down an unregistered `SmmuV2` created by [`Self::create_for_unit_test`], dismantling
     /// any remaining orphaned or adopted BTIs before dropping the instance.
     #[cfg(ktest)]
     pub(in crate::arm_smmu) fn shutdown_for_unit_test(smmu: RefPtr<Self>) {
@@ -1060,8 +1064,8 @@ impl Smmu {
         }
     }
 
-    /// Creates a new [`SmmuBti`] for `bus_txn_id`.
-    pub fn create_bti(&self, bus_txn_id: u64) -> Result<RefPtr<SmmuBti>, Status> {
+    /// Creates a new [`SmmuV2Bti`] for `bus_txn_id`.
+    pub fn create_bti(&self, bus_txn_id: u64) -> Result<RefPtr<SmmuV2Bti>, Status> {
         // If our SMMU driver is set to disabled, no one should be attempting to
         // allocate any BTIs here. They should be using StubIommus instead. Check
         // upfront before acquiring `self.lock` or touching hardware registers.
@@ -1109,7 +1113,7 @@ impl Smmu {
         // Almost there. Now we just need to construct a BTI, and activate it
         // according to our current SMMU mode of operation (either passthru, or
         // enforced).
-        let bti = SmmuBti::create(self, &mut guard, smrg, Some(cb), bti_mode)?;
+        let bti = SmmuV2Bti::create(self, &mut guard, smrg, Some(cb), bti_mode)?;
 
         // Victory! Add ourselves to the list of active BTIs, and return a reference
         // for the BTI dispatcher to hold on to.
@@ -1482,8 +1486,8 @@ impl Smmu {
                 guard.as_mut().available_cbs_mut().clear_bit(i);
             }
             // `Relaxed` suffices: written while holding `self.lock` before `self` is published
-            // under `SmmuInstanceLock` or any context IRQ is unmasked; `AtomicU32` only avoids forming
-            // `&mut SmmuInitState` after IRQ handlers are registered.
+            // under `SmmuV2InstanceLock` or any context IRQ is unmasked; `AtomicU32` only avoids
+            // forming `&mut SmmuInitState` after IRQ handlers are registered.
             self.init_state().num_cbs.store(context_irq_cnt, Ordering::Relaxed);
         }
 
@@ -1552,7 +1556,7 @@ impl Smmu {
 
         for (i, item) in src.iter().enumerate() {
             arr[i] = GlobalIrqVector { irq_def: IrqDef::from_zbi(*item), registered: false };
-            cookies[i] = IrqCookie { smmu: self as *const Smmu, ndx: i as u32 };
+            cookies[i] = IrqCookie { smmu: self as *const SmmuV2, ndx: i as u32 };
         }
 
         // SAFETY: `self` has not been published yet, we hold `self.lock`, and no interrupt
@@ -1599,7 +1603,7 @@ impl Smmu {
                 in_flight: false,
                 bti: None,
             };
-            cookies[i] = IrqCookie { smmu: self as *const Smmu, ndx: i as u32 };
+            cookies[i] = IrqCookie { smmu: self as *const SmmuV2, ndx: i as u32 };
         }
 
         // SAFETY: `self` has not been published yet, we hold `self.lock`, and no interrupt
@@ -1711,7 +1715,7 @@ impl Smmu {
         self.register_irqs::<ContextIrqVector>()
     }
 
-    fn deactivate_irqs<V: IrqVectorEntry>(&self, irq_guard: &mut Pin<&mut SmmuIrqLockGuard<'_>>) {
+    fn deactivate_irqs<V: IrqVectorEntry>(&self, irq_guard: &mut Pin<&mut SmmuV2IrqLockGuard<'_>>) {
         let len = V::slice(irq_guard).len();
         for i in 0..len {
             let maybe_def = {
@@ -1760,7 +1764,7 @@ impl Smmu {
         // So, we drop `irq_lock` while we unregister. Why is this ok? We hold `irq_lock` only:
         // 1) During interrupt dispatch, where we hold only `irq_lock` and do not mutate our
         //    interrupt tables.
-        // 2) When associating or disassociating a context interrupt and an `SmmuBti`, where we
+        // 2) When associating or disassociating a context interrupt and an `SmmuV2Bti`, where we
         //    also hold the top-level `lock` mutex.
         // 3) When re-enabling a context bank interrupt (`reenable_context_bank_irq_locked`),
         //    where we hold `bti.lock` -> `irq_lock` without `lock`, and return early whenever
@@ -1768,7 +1772,7 @@ impl Smmu {
         //
         // Dropping `irq_lock` around `unregister_int_handler` synchronizes with any in-flight
         // interrupt dispatch before we re-lock and mutate the table. And `unregister_interrupts`
-        // runs either before the `Smmu` is published (`init` error cleanup, when no BTI has been
+        // runs either before the `SmmuV2` is published (`init` error cleanup, when no BTI has been
         // handed out) or during teardown under `lock` after every BTI has already been shut down
         // (so every `vec.bti` is `None` and re-enable returns early).
         //
@@ -1910,7 +1914,7 @@ impl Smmu {
             {
                 ksync::lock!(let mut bti_guard = bti.lock_lock());
                 let name_buf = *bti_guard.name();
-                let bti_name = SmmuBti::name_display(&name_buf);
+                let bti_name = SmmuV2Bti::name_display(&name_buf);
                 self.print_common_context_irq_fault_details(cb_ndx, Some(bti_name));
                 bti.handle_fault_locked(&mut bti_guard);
             }
@@ -2049,7 +2053,7 @@ impl Smmu {
         Fsr::from_value(fsr.reg_value() & Fsr::CLEAR_ALL).write_to(&cb_base);
     }
 
-    fn lockdown(&self, guard: &SmmuLockGuard<'_>) {
+    fn lockdown(&self, guard: &SmmuV2LockGuard<'_>) {
         let gr0_base = self.gr0_base();
         let gr1_base = self.gr1_base();
         let params = self.controller_params(guard);
@@ -2132,7 +2136,7 @@ impl Smmu {
     }
 
     /// Shuts down `bti` and removes it from this SMMU's BTI list.
-    pub(crate) fn shutdown_bti(&self, bti: &SmmuBti) {
+    pub(crate) fn shutdown_bti(&self, bti: &SmmuV2Bti) {
         // Shutting a BTI down is a process which takes a bit of care. The sequence
         // is generally as follows:
         //
@@ -2191,7 +2195,7 @@ impl Smmu {
     }
 
     /// Associates `bti` with the context bank interrupt at `cb_ndx` and unmasks it.
-    pub(crate) fn associate_bti_irq(&self, bti: &RefPtr<SmmuBti>, cb_ndx: u32) {
+    pub(crate) fn associate_bti_irq(&self, bti: &RefPtr<SmmuV2Bti>, cb_ndx: u32) {
         ksync::lock!(let mut irq_guard = self.lock_irq_lock());
         let idx = cb_ndx as usize;
         if idx >= irq_guard.context_irqs().len() {
@@ -2218,7 +2222,7 @@ impl Smmu {
     /// Masks and disassociates the context bank interrupt at `cb_ndx`, synchronizing with any
     /// in-flight IRQ.
     pub(crate) fn shutdown_context_bank_irq(&self, cb_ndx: u32) {
-        let bti_ref: Option<RefPtr<SmmuBti>>;
+        let bti_ref: Option<RefPtr<SmmuV2Bti>>;
         let mut in_flight: bool;
         let idx = cb_ndx as usize;
         {
@@ -2258,14 +2262,14 @@ impl Smmu {
     /// faults recorded while `bti` was in its fault state.
     pub(crate) fn reenable_context_bank_irq_locked(
         &self,
-        bti: &SmmuBti,
-        bti_guard: &Pin<&mut SmmuBtiLockGuard<'_>>,
+        bti: &SmmuV2Bti,
+        bti_guard: &Pin<&mut SmmuV2BtiLockGuard<'_>>,
     ) {
         // `bti.lock` already disabled interrupts via `IrqSavePolicy`, so acquire `irq_lock`
         // with `SmmuNoIrqSavePolicy`.
         ksync::lock!(let mut irq_guard = self.lock_irq_lock_policy::<SmmuNoIrqSavePolicy>());
 
-        let cb_ndx = SmmuBti::cb_ndx_locked(bti_guard);
+        let cb_ndx = SmmuV2Bti::cb_ndx_locked(bti_guard);
         if cb_ndx == u32::MAX {
             // The BTI has no context bank: it is being shut down, or was adopted without one.
             // Nothing to re-enable, and nothing wrong.
@@ -2299,8 +2303,8 @@ impl Smmu {
         //   and masked lets the handler report and quarantine that fault cleanly once we drop
         //   `bti.lock`.
         //
-        // `vec.bti` is consulted: `shutdown_context_bank_irq` clears `vec.bti` under `Smmu::lock`
-        // and `irq_lock` before `SmmuBti::shutdown` takes `bti.lock` to return `cb_ndx` to the
+        // `vec.bti` is consulted: `shutdown_context_bank_irq` clears `vec.bti` under `SmmuV2::lock`
+        // and `irq_lock` before `SmmuV2Bti::shutdown` takes `bti.lock` to return `cb_ndx` to the
         // pool, so `vec.bti` is either `None` (shutdown is underway and the interrupt must stay
         // disabled) or points to `bti`.
         let vec = &mut irq_guard.as_mut().context_irqs_mut()[idx];
@@ -2336,16 +2340,16 @@ impl Smmu {
     /// things may end up happening:
     ///
     /// 1) If the SMRG state references a context bank which has not yet been adopted, a new
-    ///    `ContextBank` object will be created and adopted, and a new `SmmuBti` object will be
+    ///    `ContextBank` object will be created and adopted, and a new `SmmuV2Bti` object will be
     ///    created to hold the newly adopted SMRG and `ContextBank` objects. The existing SMRG and
     ///    `ContextBank` register state will be left as is. Internal bookkeeping will be updated to
     ///    match the pre-existing state.
     /// 2) If the SMRG state references a `ContextBank` which has already been adopted by a
-    ///    different adopted SMRG, the newly adopted SMRG will be added to the existing `SmmuBti`
+    ///    different adopted SMRG, the newly adopted SMRG will be added to the existing `SmmuV2Bti`
     ///    which was created to contain the pre-existing SMRG(s)/`ContextBank` state.
     fn adopt_smrg(
         &self,
-        guard: &mut Pin<&mut SmmuLockGuard<'_>>,
+        guard: &mut Pin<&mut SmmuV2LockGuard<'_>>,
         smrg_ndx: u32,
         reg_stream_ids: SmrValue,
     ) -> Result<(), Status> {
@@ -2383,7 +2387,7 @@ impl Smmu {
         // which is already using the same context bank as this SMRG. If we find one,
         // just add this SMRG to it. Otherwise, we'll need to create a new BTI.
         if smrg.mode() == S2crType::Translation {
-            let mut found_bti: Option<RefPtr<SmmuBti>> = None;
+            let mut found_bti: Option<RefPtr<SmmuV2Bti>> = None;
             for bti in guard.bti_list().iter() {
                 if bti.cb_ndx() == smrg.cb_ndx() {
                     found_bti = Some(RefPtr::from_ref(bti));
@@ -2430,7 +2434,7 @@ impl Smmu {
             None
         };
 
-        let bti = SmmuBti::create(self, guard, smrg, context_bank, BtiMode::Adopted)?;
+        let bti = SmmuV2Bti::create(self, guard, smrg, context_bank, BtiMode::Adopted)?;
         guard.as_mut().bti_list_mut().push_back(bti);
         Ok(())
     }

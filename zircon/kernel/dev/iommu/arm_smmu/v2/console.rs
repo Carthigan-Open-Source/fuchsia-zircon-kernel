@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! ARM SMMUv2 kernel debug console commands (`smmu help`, `smmu list`, `smmu set`, `smmu show`,
-//! `smmu dumpregs`, `smmu lock`, and `smmu isids`).
+//! ARM SMMUv2 kernel debug console commands (`smmuv2 help`, `smmuv2 list`, `smmuv2 set`,
+//! `smmuv2 show`, `smmuv2 dumpregs`, `smmuv2 lock`, and `smmuv2 isids`).
 //!
 //! Console command output is printed with `dprintf!(ALWAYS, ...)` so that it is never compiled out
 //! by a reduced `kernel_debug_print_level`.
@@ -29,9 +29,9 @@ use crate::arm_smmu::v2::registers::s1cbr::{
     Ttbr1_32Bit, Ttbr1_64Bit, Ttbr1Ext32Bit,
 };
 use crate::arm_smmu::v2::registers::{FieldDesc, SmmuMmio};
-use crate::arm_smmu::v2::smmu::{INSTANCES, Smmu, SmmuInstanceLock, SmmuLockGuard, TagBuf};
-use crate::arm_smmu::v2::smmu_bti::SmmuBti;
-use crate::arm_smmu::v2::smmu_pmt::SmmuPmt;
+use crate::arm_smmu::v2::smmu::{INSTANCES, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf};
+use crate::arm_smmu::v2::smmu_bti::SmmuV2Bti;
+use crate::arm_smmu::v2::smmu_pmt::SmmuV2Pmt;
 use crate::arm_smmu::v2::utils::{
     AddrMode, Bitmask128, BtiMode, SmrValue, addr_mode_to_string, arm_cbar_type_to_string,
     arm_s2cr_type_to_string, arm_smmu_mode_to_string, bti_mode_to_string,
@@ -39,14 +39,14 @@ use crate::arm_smmu::v2::utils::{
 
 #[cfg(console_enabled)]
 crate::console::static_command!(
-    CMD_SMMU,
-    c"smmu".as_ptr(),
+    CMD_SMMUV2,
+    c"smmuv2".as_ptr(),
     c"SMMUv2 commands".as_ptr(),
-    cmd_smmu,
+    cmd_smmuv2,
     crate::console::CMD_AVAIL_NORMAL
 );
 
-/// Kernel console command entry point for `smmu`.
+/// Kernel console command entry point for `smmuv2`.
 ///
 /// # Safety
 ///
@@ -56,7 +56,7 @@ crate::console::static_command!(
 /// valid pointer to a NUL-terminated C string that likewise remains valid for reads and unmutated
 /// for the duration of this call.
 #[cfg(console_enabled)]
-unsafe extern "C" fn cmd_smmu(
+unsafe extern "C" fn cmd_smmuv2(
     argc: core::ffi::c_int,
     argv: *const crate::console::CmdArgs,
     flags: u32,
@@ -79,16 +79,16 @@ unsafe extern "C" fn cmd_smmu(
             *dst = ConsoleArg { str_val: src.as_str(), u: src.arg_uint };
         }
     }
-    Smmu::console_cmd(&parsed_args[..count], flags)
+    SmmuV2::console_cmd(&parsed_args[..count], flags)
 }
 
-/// The most arguments [`Smmu::console_cmd`] takes, the command's own name included.
+/// The most arguments [`SmmuV2::console_cmd`] takes, the command's own name included.
 pub const MAX_CONSOLE_ARGS: usize = 16;
 
 #[cfg(console_enabled)]
 zr::static_assert!(MAX_CONSOLE_ARGS == crate::console::MAX_NUM_ARGS);
 
-/// Parsed console argument passed to [`Smmu::console_cmd`].
+/// Parsed console argument passed to [`SmmuV2::console_cmd`].
 #[derive(Clone, Copy, Debug)]
 pub struct ConsoleArg<'a> {
     /// String token.
@@ -100,7 +100,7 @@ pub struct ConsoleArg<'a> {
 static DEFAULT_SMMU_NDX: AtomicU32 = AtomicU32::new(0);
 
 fn usage(ret: i32) -> i32 {
-    dprintf!(ALWAYS, "Usage: smmu <cmd>\n");
+    dprintf!(ALWAYS, "Usage: smmuv2 <cmd>\n");
     dprintf!(ALWAYS, "Valid commands are:\n");
     dprintf!(ALWAYS, "  help     : show this message\n");
     dprintf!(
@@ -262,8 +262,8 @@ pub(in crate::arm_smmu) fn dump_reg(
     dprintf!(ALWAYS, "\n");
 }
 
-impl Smmu {
-    /// Dumps raw register information for this SMMU (`smmu dumpregs`).
+impl SmmuV2 {
+    /// Dumps raw register information for this SMMU (`smmuv2 dumpregs`).
     pub(crate) fn cmd_dump_regs(&self) {
         ksync::lock!(let guard = self.lock_lock());
 
@@ -585,7 +585,7 @@ impl Smmu {
         }
     }
 
-    fn cmd_show_all_locked(&self, guard: &SmmuLockGuard<'_>, show_pmts: bool, verbose: bool) {
+    fn cmd_show_all_locked(&self, guard: &SmmuV2LockGuard<'_>, show_pmts: bool, verbose: bool) {
         let st = self.init_state();
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
@@ -597,7 +597,7 @@ impl Smmu {
         for (i, bti) in guard.bti_list().iter().enumerate() {
             let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
             bti.get_name(&mut bti_name_buf);
-            let bti_name = SmmuBti::name_display(&bti_name_buf);
+            let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
             dprintf!(ALWAYS, "\nBTI #{} (\"{}\")\n", i, bti_name);
             bti.cmd_show(1, show_pmts, verbose);
         }
@@ -605,10 +605,10 @@ impl Smmu {
 
     fn find_cmd_target_locked(
         &self,
-        guard: &SmmuLockGuard<'_>,
+        guard: &SmmuV2LockGuard<'_>,
         args: &[ConsoleArg<'_>],
         out_ndx: Option<&mut u32>,
-    ) -> Result<Option<RefPtr<SmmuBti>>, Status> {
+    ) -> Result<Option<RefPtr<SmmuV2Bti>>, Status> {
         let mut local_ndx = 0u32;
         let ndx_ref = match out_ndx {
             Some(r) => {
@@ -684,7 +684,7 @@ impl Smmu {
 
     fn cmd_bti_op<F>(&self, args: &[ConsoleArg<'_>], cmd_ndx: usize, mut op: F) -> i32
     where
-        F: FnMut(&Smmu, &SmmuBti, u32),
+        F: FnMut(&SmmuV2, &SmmuV2Bti, u32),
     {
         ksync::lock!(let guard = self.lock_lock());
 
@@ -772,7 +772,7 @@ impl Smmu {
 
         // If the command is anything but "help" or "list", then we are going to need
         // to find an SMMU to operate on.
-        let mut chosen_smmu: Option<RefPtr<Smmu>> = None;
+        let mut chosen_smmu: Option<RefPtr<SmmuV2>> = None;
         if cmd != Cmd::Help && cmd != Cmd::List {
             let maybe_id = match find_optional_u32(args, "--id") {
                 Ok(id) => id,
@@ -798,14 +798,14 @@ impl Smmu {
                 }
             } else {
                 // `Relaxed` suffices: `DEFAULT_SMMU_NDX` is an advisory index hint for interactive
-                // console commands and does not synchronize any other state (`SmmuInstanceLock`
+                // console commands and does not synchronize any other state (`SmmuV2InstanceLock`
                 // guards `INSTANCES` lookup below).
                 maybe_id.unwrap_or_else(|| DEFAULT_SMMU_NDX.load(Ordering::Relaxed))
             };
 
             // Lock and try to find the target SMMU. Error out if we cannot.
             {
-                ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+                ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
                 let list = INSTANCES.get_mut(instance_guard.as_mut().token_mut());
                 for (ndx, smmu) in list.iter().enumerate() {
                     if (ndx as u32) == tgt_ndx {
@@ -835,7 +835,7 @@ impl Smmu {
         match cmd {
             Cmd::Help => usage(0),
             Cmd::List => {
-                ksync::lock!(let mut instance_guard = SmmuInstanceLock::lock());
+                ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
                 let list = INSTANCES.get_mut(instance_guard.as_mut().token_mut());
                 dprintf!(ALWAYS, "Discovered {} SMMU instances\n", list.len());
                 for (id, smmu) in list.iter().enumerate() {
@@ -853,11 +853,11 @@ impl Smmu {
                         let mut sid_buf = [0u8; 128];
                         let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
                         bti.get_name(&mut bti_name_buf);
-                        let bti_name = SmmuBti::name_display(&bti_name_buf);
+                        let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
 
                         ksync::lock!(let bti_pmt_guard = bti.lock_pmt_lock());
                         ksync::lock!(let bti_guard = bti.lock_lock());
-                        let sid_str = SmmuBti::render_sid_list_locked(&bti_guard, &mut sid_buf);
+                        let sid_str = SmmuV2Bti::render_sid_list_locked(&bti_guard, &mut sid_buf);
                         dprintf!(
                             ALWAYS,
                             "    BTI[{}] - Mode {}{} StreamIDs [{}] Name \"{}\"\n",
@@ -897,7 +897,7 @@ impl Smmu {
                 smmu.cmd_bti_op(args, cmd_ndx, |smmu, bti, ndx| {
                     let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
                     bti.get_name(&mut bti_name_buf);
-                    let bti_name = SmmuBti::name_display(&bti_name_buf);
+                    let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
                     match bti.invalidate_sids() {
                         Ok(()) => {
                             dprintf!(
@@ -932,8 +932,8 @@ impl Smmu {
     }
 }
 
-impl SmmuBti {
-    /// Prints diagnostic details of this BTI for `smmu show`.
+impl SmmuV2Bti {
+    /// Prints diagnostic details of this BTI for `smmuv2 show`.
     fn cmd_show(&self, ilvl: usize, show_pmts: bool, verbose: bool) {
         ksync::lock!(let pmt_guard = self.lock_pmt_lock());
         ksync::lock!(let guard = self.lock_lock());
@@ -1345,8 +1345,8 @@ impl SmmuBti {
         }
     }
 
-    /// Locks down this BTI for the debug console `smmu lock` command.
-    fn cmd_lock(&self, smmu: &Smmu, ndx: u32) {
+    /// Locks down this BTI for the debug console `smmuv2 lock` command.
+    fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
         let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
         self.get_name(&mut bti_name_buf);
         let bti_name = Self::name_display(&bti_name_buf);
@@ -1368,8 +1368,8 @@ impl SmmuBti {
             // address space. Don't actually release the pinned memory yet; we are
             // only trying to force some faults.
             let mut released = 0usize;
-            let mut maybe_pmt_ptr: Option<*const SmmuPmt> =
-                pmt_guard.active_pmt_list().front().map(|p| p as *const SmmuPmt);
+            let mut maybe_pmt_ptr: Option<*const SmmuV2Pmt> =
+                pmt_guard.active_pmt_list().front().map(|p| p as *const SmmuV2Pmt);
             while let Some(pmt_ptr) = maybe_pmt_ptr {
                 // In general, we should be able to assert that all active PMTs have a
                 // mapping during normal operation. However, it is possible that someone
@@ -1387,7 +1387,7 @@ impl SmmuBti {
                         let mut cursor =
                             unsafe { pmt_guard.as_mut().active_pmt_list_mut().cursor_at(pmt) };
                         cursor.move_next();
-                        cursor.get().map(|next| next as *const SmmuPmt)
+                        cursor.get().map(|next| next as *const SmmuV2Pmt)
                     };
                     let token = pmt_guard.as_mut().token_mut();
                     // SAFETY: `pmt` is on this BTI's active list, so `self` owns it, and
@@ -1414,7 +1414,7 @@ impl SmmuBti {
         } else {
             ksync::lock!(let mut guard = self.lock_lock());
             // If the SMMU is not operating in Enforced mode, it must be in passthru
-            // mode (if it was in disabled mode, there would be no constructed `SmmuBti`
+            // mode (if it was in disabled mode, there would be no constructed `SmmuV2Bti`
             // objects).
             debug_assert_eq!(smmu.op_mode(), ArmSmmuMode::Passthru);
 

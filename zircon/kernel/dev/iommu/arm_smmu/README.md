@@ -16,13 +16,13 @@ Rust ones.
 
 | What | Where |
 | :--- | :--- |
-| `Smmu`, `SmmuBti`, `SmmuPmt` | `v2/smmu.rs`, `v2/smmu_bti.rs`, `v2/smmu_pmt.rs` |
+| `SmmuV2`, `SmmuV2Bti`, `SmmuV2Pmt` | `v2/smmu.rs`, `v2/smmu_bti.rs`, `v2/smmu_pmt.rs` |
 | `StreamMatchRegGroup`, `ContextBank` | `v2/stream_match_reg.rs`, `v2/context_bank.rs` |
 | Register definitions | `v2/registers.rs` |
-| Debug console (`k smmu`) | `v2/console.rs` |
+| Debug console (`k smmuv2`) | `v2/console.rs` |
 | Stage 1 translation tables, the device address space, the page cache | `common/` |
 | The `Iommu`, `Bti` and `Pmt` types which dispatch to this driver or the stub IOMMU | `../mod.rs`, `../stub.rs` |
-| In-kernel tests (`k ut arm_smmu`) | `unit_tests.rs` |
+| In-kernel tests (`k ut arm_smmu`, `k ut arm_smmu_v2`) | `unit_tests.rs`, `v2/unit_tests.rs` |
 
 ## References
 
@@ -599,13 +599,13 @@ Kernel IOMMU drivers must provide implementations of three different interfaces
 to the dispatcher level of the kernel so that it can implement the syscall
 interface.  For the SMMU driver, these implementations are:
 
-##### `Smmu`
+##### `SmmuV2`
 
 This is what an `Iommu` (`../mod.rs`) holds for an SMMU.
 
 The primary purpose of this interface is to create BTI interfaces with specific
 stream IDs in response to user-mode requests.  In addition to the interface
-contract, the `Smmu` implementation is generally responsible for managing much
+contract, the `SmmuV2` implementation is generally responsible for managing much
 of the hardware bookkeeping and resource allocation.
 
 It:
@@ -620,7 +620,7 @@ It:
   Hardware](#initial-lock-down-and-adopted-hardware)).
 + Collects resources and constructs BTIs based on higher level requests.
 
-##### `SmmuBti`
+##### `SmmuV2Bti`
 
 This is what a `Bti` (`../mod.rs`) holds for an SMMU.
 
@@ -636,7 +636,7 @@ bookkeeping which defines the virtual address space seen by a "device", and a
 address space from any one of a collection of Stream IDs which are configured by
 user-mode BTI creation requests.
 
-SMMU BTIs are constructed during a call to `create_bti` on the `Smmu`.  A
+SMMU BTIs are constructed during a call to `create_bti` on the `SmmuV2`.  A
 single `bus_txn_id` argument is provided by user-mode and specifies the Stream
 ID(s) to be assigned to this BTI instance.  Currently, the parameter carries the
 mask and value fields used to program an SMR, with the value packed into bits
@@ -646,7 +646,7 @@ Any attempt to create a new BTI which shares any Stream IDs with a currently
 active BTI will fail.  Each SID must always map to exactly one policy, or none
 at all.
 
-Each `SmmuBti` instance logically owns at least one
+Each `SmmuV2Bti` instance logically owns at least one
 `StreamMatchRegGroup`, and exactly one `ContextBank`
 object.  Currently, the only way for a BTI instance to have _more_ than one SMRG
 object in its collection would be for it to adopt that configuration from one
@@ -661,15 +661,15 @@ The primary user-facing purpose of a BTI object is to manage the "mapping"
 portion of a `zx_bti_pin` operation.  Higher level code is responsible for
 "pinning" a VMO using a `PinnedVmObject`, which prevents the VMM from swapping
 out or relocating any of the physical pages which back the pinned range of the
-VMO.  Ownership of the pinned VMO object is then given to the `SmmuBti`
-implementation via the `map` call.  If the `SmmuBti` instance is not in a
+VMO.  Ownership of the pinned VMO object is then given to the `SmmuV2Bti`
+implementation via the `map` call.  If the `SmmuV2Bti` instance is not in a
 faulted state, it is responsible for setting up any required PTEs and performing
 any TLB maintenance needed to locate the `PinnedVmObject` in the device's
 virtual address space (with the proper permissions) before transferring
-ownership of the `PinnedVmObject` to newly constructed `SmmuPmt`
+ownership of the `PinnedVmObject` to newly constructed `SmmuV2Pmt`
 instance.
 
-##### `SmmuPmt`
+##### `SmmuV2Pmt`
 
 This is what a `Pmt` (`../mod.rs`) holds for an SMMU.
 
@@ -680,7 +680,7 @@ to be implemented to allow the dispatcher level to operate properly.
 ###### `query_address`
 
 Given an offset into the pinned memory, returns the address of the memory in the
-_devices virtual address_ space.  When the `SmmuBti` is operating in passthru
+_devices virtual address_ space.  When the `SmmuV2Bti` is operating in passthru
 mode, this will simply be the physical address of the memory.  When operating in
 enforced/translation mode, it will be an actual device vaddr which will be
 translated by the MMU hardware to the true physical address during transactions.
@@ -748,9 +748,9 @@ execution takes place in IRQ context.
 
 #### Smmu Locks
 
-The top level `Smmu` object contains three locks.  They are:
+The top level `SmmuV2` object contains three locks.  They are:
 
-+ The `SmmuInstanceLock`.  A singleton mutex used to protect the global
++ The `SmmuV2InstanceLock`.  A singleton mutex used to protect the global
   collection of Smmus instances as they are created, and as users attempt to
   create Iommu dispatchers representing specific Smmu instances.  When needed,
   this lock must be held before any other locks.
@@ -776,8 +776,8 @@ claiming the interrupts.  The Zircon interrupt drivers serialize calls to
 interrupts using an internal spinlock.  Other interrupt operations (such as
 masking and unmasking) are _not protected by this internal spinlock_.
 
-Global interrupts are unmasked at the end of `Smmu::init` and will be handled
-by the top level `Smmu` class.
+Global interrupts are unmasked at the end of `SmmuV2::init` and will be handled
+by the top level `SmmuV2` class.
 
 When a BTI is created, it needs to associate its instance with the specific
 interrupt, and unmask the interrupt so that it can fire.  When it is time for
@@ -786,7 +786,7 @@ mask the interrupt, and synchronize with any interrupt dispatch which may be in
 flight.
 
 The `irq_lock` is used synchronize these association/disassociation events
-against in-flight IRQ dispatch.  The main `Smmu` instance maintains a set of
+against in-flight IRQ dispatch.  The main `SmmuV2` instance maintains a set of
 `ContextIrqVector` instances protected by the `irq_lock`.  In this structure,
 there is a `RefPtr` to the BTI instance which the interrupt targets, as well as
 a flag indicating whether or not an interrupt is in flight.
@@ -798,7 +798,7 @@ During association, the lock is held and the BTI records a reference to itself
 in the proper `ContextIrqVector`.  The interrupt is then unmasked and the
 `irq_lock` is dropped.
 
-During dispatch, `Smmu::handle_context_irq` will hold the `irq_lock` as it
+During dispatch, `SmmuV2::handle_context_irq` will hold the `irq_lock` as it
 examines the interrupt's `ContextIrqVector` state.  It will take a local
 reference to any associated BTI, mark the interrupt as being in flight and mask
 the interrupt before dropping the lock.
@@ -823,7 +823,7 @@ the BTI association with the IRQ.
 
 #### BTI Locks
 
-The `SmmuBti` object currently contains two locks, `lock` which is a
+The `SmmuV2Bti` object currently contains two locks, `lock` which is a
 spinlock, and `pmt_lock` which is a mutex.  When both locks must be held, the
 `pmt_lock` must be acquired first (also implied by the fact that the pmt lock
 is a mutex, while the main lock is a spinlock).
@@ -869,12 +869,13 @@ A BTI's `pmt_lock` is used:
 
 #### PMT Locks
 
-The `SmmuPmt` object currently does not have any lock members.  Instead,
-all `SmmuPmt` hold a reference to their owning `SmmuBti` object which is valid
-for the entire life of the `SmmuPmt` object, released only when the `SmmuPmt` is
-finally destroyed.  `SmmuPmt` state is protected using their owning `SmmuBti`'s
-`pmt_lock`: a method which touches that state takes the `LockToken` of the
-owner's `pmt_lock` as an argument, so it cannot be called without the lock held.
+The `SmmuV2Pmt` object currently does not have any lock members.  Instead, all
+`SmmuV2Pmt` hold a reference to their owning `SmmuV2Bti` object which is valid
+for the entire life of the `SmmuV2Pmt` object, released only when the
+`SmmuV2Pmt` is finally destroyed.  `SmmuV2Pmt` state is protected using their
+owning `SmmuV2Bti`'s `pmt_lock`: a method which touches that state takes the
+`LockToken` of the owner's `pmt_lock` as an argument, so it cannot be called
+without the lock held.
 
 ### Resource ownership
 
@@ -942,16 +943,17 @@ maintain the configuration they were given by the early stages of system boot.
 ### The kernel debug console
 
 A small debug console is implemented by the driver in engineering builds which
-have the kernel console enabled.  It can be accessed using the `k smmu` command.
-It allows developers to enumerate the discovered SMMUs and the BTIs which
-currently exist along with their state. Additionally, it can be used to dump the
-low level register state of the SMMUs and provides physical register addresses
-so that developers can more easily directly manipulate the register state using
-`k pm` commands.  Finally, it can be used to force lockdown of non-adopted BTI
-hardware, either at the context bank level or the SMRG level.  Revoking access
-at the context bank level while hardware is still attempting to perform accesses
-results in CB faults, while force-disabling the SMRs will result in a global
-fault due to a sudden inability to match a transaction's Stream ID.
+have the kernel console enabled.  It can be accessed using the `k smmuv2`
+command.  It allows developers to enumerate the discovered SMMUs and the BTIs
+which currently exist along with their state.  Additionally, it can be used to
+dump the low level register state of the SMMUs and provides physical register
+addresses so that developers can more easily directly manipulate the register
+state using `k pm` commands.  Finally, it can be used to force lockdown of
+non-adopted BTI hardware, either at the context bank level or the SMRG level.
+Revoking access at the context bank level while hardware is still attempting to
+perform accesses results in CB faults, while force-disabling the SMRs will
+result in a global fault due to a sudden inability to match a transaction's
+Stream ID.
 
 Extreme care should be taken when using the console to perform any modification
 to SMMU state using the console.  Do not be surprised if attempts to modify a

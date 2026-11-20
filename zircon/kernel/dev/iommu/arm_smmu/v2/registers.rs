@@ -656,7 +656,7 @@ impl TcrIps {
 /// `define_smmu_reg!` generates a `#[repr(transparent)]` wrapper struct over `u32` or `u64` that
 /// implements `LayoutOver` (`Copy + From<Base> + Into<Base>`), typed bitfield getters and
 /// chainable `&mut Self` setters, reserved-as-zero (`[rsvdz]`) write masking, and a static
-/// `FIELDS: &'static [FieldDesc]` slice used by the `smmu dumpregs` / `smmu show -v` kernel
+/// `FIELDS: &'static [FieldDesc]` slice used by the `smmuv2 dumpregs` / `smmuv2 show -v` kernel
 /// console commands.
 ///
 /// Two addressing forms are supported:

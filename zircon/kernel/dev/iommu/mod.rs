@@ -100,7 +100,7 @@ pub enum Iommu {
     Stub(RefPtr<StubIommu>),
     /// ARM SMMUv2 controller.
     #[cfg(target_arch = "aarch64")]
-    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::Smmu>),
+    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2>),
 }
 
 impl Iommu {
@@ -117,7 +117,7 @@ impl Iommu {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            zx_types::ZX_IOMMU_TYPE_ARM_SMMU => match crate::arm_smmu::v2::Smmu::fetch(desc)? {
+            zx_types::ZX_IOMMU_TYPE_ARM_SMMU => match crate::arm_smmu::v2::SmmuV2::fetch(desc)? {
                 Some(smmu) => Ok(Self::ArmSmmuV2(smmu)),
                 None => StubIommu::create().map(Self::Stub),
             },
@@ -189,7 +189,7 @@ pub enum Bti {
     Stub(RefPtr<StubBti>),
     /// ARM SMMUv2 BTI.
     #[cfg(target_arch = "aarch64")]
-    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuBti>),
+    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2Bti>),
 }
 
 impl Bti {
@@ -407,7 +407,7 @@ pub enum Pmt {
     Stub(RefPtr<StubPmt>),
     /// ARM SMMUv2 PMT.
     #[cfg(target_arch = "aarch64")]
-    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuPmt>),
+    ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2Pmt>),
 }
 
 impl Pmt {

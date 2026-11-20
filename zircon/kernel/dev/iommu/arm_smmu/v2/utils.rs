@@ -184,7 +184,7 @@ pub enum AddrMode {
     Invalid = 3,
 }
 
-/// Operational mode for an `SmmuBti` or `ContextBank`.
+/// Operational mode for an `SmmuV2Bti` or `ContextBank`.
 ///
 /// This enum is used in two places, at the BTI level, and at the context bank level for the
 /// (single) context bank owned by a BTI. Note that when operating in fully enforced mode, the BTI
@@ -533,9 +533,9 @@ impl IntoIterator for &SmrValue {
 ///
 /// Methods taking `&impl SmmuController` correspond to operations that require the controller lock
 /// (`TA_REQ(smmu.get_lock())`). Production callers construct [`SmmuParams`] via
-/// `Smmu::controller_params(&guard)`, which statically requires holding `SmmuLockGuard`, while
+/// `SmmuV2::controller_params(&guard)`, which statically requires holding `SmmuV2LockGuard`, while
 /// standalone unit tests can construct [`SmmuParams`] directly over a fake MMIO buffer without
-/// instantiating a full `Smmu`.
+/// instantiating a full `SmmuV2`.
 pub(in crate::arm_smmu) trait SmmuController {
     /// Returns the diagnostic name of the SMMU instance (e.g. `"SMMU@0x04e54000"`).
     fn name(&self) -> &str;
@@ -565,8 +565,8 @@ pub(in crate::arm_smmu) trait SmmuController {
     fn get_cb_base(&self, cb_ndx: u32) -> SmmuMmio;
 }
 
-/// Lightweight value bundle implementing [`SmmuController`] for both locked production `Smmu`
-/// calls (via `Smmu::controller_params(&guard)`) and standalone host/kernel unit tests.
+/// Lightweight value bundle implementing [`SmmuController`] for both locked production `SmmuV2`
+/// calls (via `SmmuV2::controller_params(&guard)`) and standalone host/kernel unit tests.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::arm_smmu) struct SmmuParams<'a> {
     /// Diagnostic name of the SMMU instance.

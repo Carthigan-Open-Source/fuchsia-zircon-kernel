@@ -154,8 +154,8 @@ pub struct ContextBank {
 
 // SAFETY: The only `!Send` field of `ContextBank` is `list_node: DoublyLinkedListNode<ContextBank>`
 // (which contains `UnsafeCell<NodeLinks<Self>>`). `ContextBank` and any intrusive list containing
-// it are only accessed or transferred across threads while holding the owning `Smmu` or `SmmuBti`
-// synchronization lock.
+// it are only accessed or transferred across threads while holding the owning `SmmuV2` or
+// `SmmuV2Bti` synchronization lock.
 unsafe impl Send for ContextBank {}
 
 impl Drop for ContextBank {
@@ -271,7 +271,7 @@ impl ContextBank {
 
     /// Records the `TTBR0` bookkeeping fields from an attached [`DeviceAspace`].
     ///
-    /// Called by `SmmuBti` during BTI construction when attaching a newly created stage-1 address
+    /// Called by `SmmuV2Bti` during BTI construction when attaching a newly created stage-1 address
     /// space to its Context Bank.
     #[inline]
     pub(crate) fn attach_aspace(&mut self, aspace: &DeviceAspace) {
@@ -668,9 +668,9 @@ impl ContextBank {
     /// Transitions this Context Bank's hardware configuration and bookkeeping to `target_mode`.
     ///
     /// Note: Exclusive access is statically enforced because every live [`ContextBank`] is owned
-    /// by `SmmuBti::context_bank` (`#[guarded_by(lock)]`) or exclusively held during `Smmu::init`
-    /// before BTI publication, so obtaining `&mut self` requires holding the owning lock (passing
-    /// only `smmu_name` for diagnostic logging).
+    /// by `SmmuV2Bti::context_bank` (`#[guarded_by(lock)]`) or exclusively held during
+    /// `SmmuV2::init` before BTI publication, so obtaining `&mut self` requires holding the owning
+    /// lock (passing only `smmu_name` for diagnostic logging).
     pub(crate) fn set_mode(&mut self, smmu_name: &str, target_mode: BtiMode) {
         // Upper levels should ensure that we never call this method for:
         //
@@ -1165,7 +1165,7 @@ impl ContextBank {
     /// Forces the internal mode of this context bank to `mode` during test teardown (e.g., to
     /// transition an `Adopted` context bank to `Fault` before shutting it down).
     ///
-    /// Used by `Smmu::test_shutdown_and_destroy` (`#[cfg(test)]` / host tests) because `set_mode`
+    /// Used by `SmmuV2::test_shutdown_and_destroy` (`#[cfg(test)]` / host tests) because `set_mode`
     /// asserts that an `Adopted` context bank is never transitioned during normal operation.
     #[cfg(any(ktest, not(is_kernel)))]
     pub(crate) fn force_mode_for_test(&mut self, mode: BtiMode) {
