@@ -38,17 +38,60 @@ type Region = region_alloc::Region<SmmuRawMutex>;
 type RegionAllocator = region_alloc::RegionAllocator<SmmuRawMutex>;
 
 /// An allocation in a device's aspace is a `UniquePtr` to a region from our region allocator.
-pub type Allocation = UniquePtr<Region>;
+type Allocation = UniquePtr<Region>;
+
+/// Linear token representing an active stage-1 mapping in a [`DeviceAspace`].
+///
+/// Dropping the underlying region allocation directly would return its IOVA range to the region
+/// allocator while leaving valid page-table descriptors and cached TLB entries in place. A
+/// `MappingAllocation` can only be created by [`DeviceAspace::map`] and can only be disarmed by
+/// [`DeviceAspace::unmap`] (either directly or after storing inside a [`MappedPin`] and extracting
+/// via [`MappedPin::unmap`]).
+///
+/// # Panics
+///
+/// Dropping an unconsumed `MappingAllocation` panics via `assert!` in all build configurations.
+#[must_use = "a MappingAllocation must be passed to DeviceAspace::unmap or MappedPin::new"]
+pub struct MappingAllocation(Option<Allocation>);
+
+impl MappingAllocation {
+    #[inline]
+    fn new(alloc: Allocation) -> Self {
+        Self(Some(alloc))
+    }
+
+    /// Base device virtual address (IOVA) of this mapping.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.0.as_ref().expect("MappingAllocation must hold a region").base()
+    }
+
+    /// Size in bytes of this mapping.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.0.as_ref().expect("MappingAllocation must hold a region").size()
+    }
+
+    #[inline]
+    fn into_raw(mut self) -> Allocation {
+        self.0.take().expect("MappingAllocation must hold a region")
+    }
+}
+
+impl Drop for MappingAllocation {
+    fn drop(&mut self) {
+        assert!(self.0.is_none(), "MappingAllocation dropped without calling DeviceAspace::unmap");
+    }
+}
 
 /// Pinned memory, together with the mapping (if any) through which a device reaches it.
 ///
 /// The memory goes back to its VMO, and from there to the PMM, when the [`SmmuPinnedVmo`] is
 /// dropped. That must not happen while a device can still reach it. So the pin cannot be taken
 /// out of this type on its own: the only way to it is [`MappedPin::unmap`], which first hands the
-/// mapping to the caller's closure and only then gives up the pin, as an [`UnmappedPin`]. The
-/// type enforces that ordering; the closure itself must still perform a real
-/// [`DeviceAspace::unmap`] (clearing and cleaning PTEs and completing TLB invalidation) rather
-/// than merely dropping the [`Allocation`].
+/// mapping to the caller's closure and only then gives up the pin, as an [`UnmappedPin`]. Because
+/// the mapping is a linear [`MappingAllocation`], the closure itself cannot accidentally drop it
+/// without calling [`DeviceAspace::unmap`].
 ///
 /// What this does not cover is a BTI which bypasses translation: there is no mapping, and what
 /// keeps a device from memory released by a leaked pin is the BTI having been put into fault
@@ -63,7 +106,7 @@ pub type Allocation = UniquePtr<Region>;
 #[derive(Default)]
 pub struct MappedPin {
     vmo: SmmuPinnedVmo,
-    mapping: Option<Allocation>,
+    mapping: Option<MappingAllocation>,
 }
 
 impl MappedPin {
@@ -73,7 +116,7 @@ impl MappedPin {
     }
 
     /// Joins a pin to the mapping made for it (`None` for a BTI which does not translate).
-    pub fn new(vmo: SmmuPinnedVmo, mapping: Option<Allocation>) -> Self {
+    pub fn new(vmo: SmmuPinnedVmo, mapping: Option<MappingAllocation>) -> Self {
         Self { vmo, mapping }
     }
 
@@ -91,7 +134,7 @@ impl MappedPin {
 
     /// Returns the mapping, if there is one.
     #[inline]
-    pub fn mapping(&self) -> Option<&Allocation> {
+    pub fn mapping(&self) -> Option<&MappingAllocation> {
         self.mapping.as_ref()
     }
 
@@ -112,7 +155,7 @@ impl MappedPin {
     /// `unmap` is called with the mapping, if there is one. It must not return until no device
     /// can reach the memory through it: the descriptors cleared and cleaned, and the TLB
     /// invalidation completed (`DeviceAspace::unmap` with the BTI's invalidator).
-    pub fn unmap(mut self, unmap: impl FnOnce(Allocation)) -> UnmappedPin {
+    pub fn unmap(mut self, unmap: impl FnOnce(MappingAllocation)) -> UnmappedPin {
         if let Some(mapping) = self.mapping.take() {
             unmap(mapping);
         }
@@ -247,7 +290,7 @@ impl DeviceAspace {
         perms: u32,
         tlb_inval_op: &mut impl TlbInvalidator,
         location: Option<u64>,
-    ) -> Result<Allocation, Status> {
+    ) -> Result<MappingAllocation, Status> {
         // All requests have to be:
         //
         // 1) page aligned.
@@ -306,6 +349,7 @@ impl DeviceAspace {
         // Now use our `TranslationTableHelper` helper to populate our translation
         // tables. If something goes wrong during this process, hand our allocation
         // off to `unmap` to undo the changes we have made before we get out.
+        let alloc = MappingAllocation::new(alloc);
         let root_tt_page = self.root_tt_page.expect("root_tt_page must be valid during map");
         let alloc_base = alloc.base();
         let alloc_size = alloc.size();
@@ -371,7 +415,8 @@ impl DeviceAspace {
 
     /// Unmaps `alloc` from this device address space, invalidating TLB entries via `tlb_inval_op`
     /// before trimming the page cache.
-    pub fn unmap(&mut self, alloc: Allocation, tlb_inval_op: &mut impl TlbInvalidator) {
+    pub fn unmap(&mut self, alloc: MappingAllocation, tlb_inval_op: &mut impl TlbInvalidator) {
+        let alloc = alloc.into_raw();
         // Start by caching our allocation's device virtual address and size. Then
         // return the allocation to the region allocator.
         //

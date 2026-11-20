@@ -16,7 +16,7 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::{
-    Allocation, INVALID_PADDR, MappedPin, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource,
+    INVALID_PADDR, MappedPin, MappingAllocation, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource,
     QueryAddressResult, SmmuPinnedVmo, is_page_rounded, round_up_page_size,
 };
 use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiPmtLockClass, SmmuV2BtiPmtLockGuard};
@@ -115,7 +115,7 @@ impl SmmuV2Pmt {
         pmt_guard: &mut Pin<&mut SmmuV2BtiPmtLockGuard<'_>>,
         pinned_vmo: SmmuPinnedVmo,
         bti_mode: BtiMode,
-        map_location: Option<Allocation>,
+        map_location: Option<MappingAllocation>,
     ) -> Option<RefPtr<Self>> {
         debug_assert!(bti_mode == BtiMode::Bypass || bti_mode == BtiMode::Translation);
         debug_assert!((bti_mode == BtiMode::Translation) == map_location.is_some());

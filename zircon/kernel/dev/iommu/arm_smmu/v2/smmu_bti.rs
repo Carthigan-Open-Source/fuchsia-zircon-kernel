@@ -17,10 +17,10 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::{
-    ALL_PERM_FLAGS, Allocation, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
-    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, MappedPin, PAGE_SIZE, PinnedVmoSource,
-    RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock,
-    TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
+    ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
+    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, MappedPin, MappingAllocation,
+    PAGE_SIZE, PinnedVmoSource, RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex,
+    SmmuRawSpinLock, TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
@@ -563,11 +563,11 @@ impl SmmuV2Bti {
         Ok(pmt)
     }
 
-    /// Unmaps a previously mapped `Allocation` under `pmt_lock`.
+    /// Unmaps a previously mapped [`MappingAllocation`] under `pmt_lock`.
     pub(crate) fn release_mapping_locked(
         &self,
         pmt_guard: &mut Pin<&mut SmmuV2BtiPmtLockGuard<'_>>,
-        mapping: Option<Allocation>,
+        mapping: Option<MappingAllocation>,
     ) {
         if let Some(alloc) = mapping {
             // Give the mapping back to our `DeviceAspace`, which will manage the process
