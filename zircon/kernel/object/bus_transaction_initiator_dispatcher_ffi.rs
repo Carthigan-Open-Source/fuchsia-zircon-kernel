@@ -19,6 +19,9 @@ unsafe extern "C" {
     /// Allocates and initializes a new `BusTransactionInitiatorDispatcher` via C++
     /// `KernelHandle`, writing the resulting handle to `handle_out` on `ZX_OK`.
     ///
+    /// On any status other than `ZX_OK`, no dispatcher has been constructed, `bti` has not been
+    /// retained, and `handle_out` is left uninitialized.
+    ///
     /// # Safety
     ///
     /// `bti` must be a valid reference for the duration of the call, and `handle_out` must

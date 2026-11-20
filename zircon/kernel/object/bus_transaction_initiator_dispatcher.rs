@@ -91,12 +91,23 @@ impl BusTransactionInitiatorDispatcher {
     /// Creates a new BusTransactionInitiatorDispatcher and returns its kernel handle and rights.
     pub fn create(iommu: &Iommu, bti_id: u64) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let bti = iommu.create_bti(bti_id)?;
-        // SAFETY: `cpp_bus_transaction_initiator_dispatcher_create` initializes `handle` on
-        // success.
+        // SAFETY: `cpp_bus_transaction_initiator_dispatcher_create` initializes `out` on `ZX_OK`;
+        // on any other status, no dispatcher has been constructed, `bti` has not been retained,
+        // and `out` is left uninitialized.
         let handle = unsafe {
             KernelHandle::create(|out| cpp_bus_transaction_initiator_dispatcher_create(&bti, out))
-        }?;
-        Ok((handle, ZX_DEFAULT_BTI_RIGHTS))
+        };
+        match handle {
+            Ok(handle) => Ok((handle, ZX_DEFAULT_BTI_RIGHTS)),
+            Err(status) => {
+                // The driver's BTI exists but no dispatcher ever will, so nothing retained `bti`
+                // or will call `on_zero_handles`. Tell it what the dispatcher would have told it
+                // when its last handle closed: otherwise it stays registered with its IOMMU,
+                // holding its stream IDs, and every later attempt to create a BTI for them fails.
+                bti.on_dispatcher_zero_handles();
+                Err(status)
+            }
+        }
     }
 
     /// Pins the given VMO range and returns a `PinnedMemoryTokenDispatcher` representing the

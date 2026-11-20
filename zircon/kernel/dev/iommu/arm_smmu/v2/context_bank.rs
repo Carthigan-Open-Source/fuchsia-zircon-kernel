@@ -422,8 +422,20 @@ impl ContextBank {
         Ok(cb)
     }
 
-    /// Validates `cb_ndx`, allocates a [`UniquePtr<ContextBank>`], and adopts its pre-existing
-    /// hardware register state.
+    /// Gives up a context bank which was adopted from the bootloader, without touching it.
+    ///
+    /// For the paths on which a bank was adopted but the BTI which would have held it could not
+    /// be created. The registers are left as the bootloader had them; this only puts the object
+    /// into the state its destructor expects.
+    pub(crate) fn abandon_adoption(&mut self) {
+        debug_assert_eq!(self.mode, BtiMode::Adopted);
+        self.gr1_base = SmmuMmio::null();
+        self.cb_base = SmmuMmio::null();
+        self.mode = BtiMode::Shutdown;
+    }
+
+    /// Validates `cb_ndx`, allocates a [`UniquePtr<ContextBank>`], and adopts its initial state
+    /// from the existing hardware registers.
     pub(in crate::arm_smmu) fn create_and_adopt<S: SmmuController>(
         smmu: &S,
         cb_ndx: u32,

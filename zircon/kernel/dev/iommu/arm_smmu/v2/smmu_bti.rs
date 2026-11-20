@@ -270,8 +270,9 @@ impl SmmuBti {
     ///    CBAR, TTBR0, TTBR1, TLBIASID and sync), then a read and write each of CBA2R and TCR.
     ///    It ends in the state every released context bank is in: faulting, with table walks
     ///    disabled. The SMRG is disabled throughout, so no stream can reach the context bank
-    ///    while it is rewritten. An adopted context bank is not touched here; it is still
-    ///    marked available, so `Smmu::lockdown` disables it afterwards.
+    ///    while it is rewritten. An adopted context bank is given up without a register being
+    ///    touched (`abandon_adoption`); it is still marked available, so `Smmu::lockdown`
+    ///    disables it afterwards.
     ///
     /// Both resources stay available for a later BTI.
     pub(crate) fn create(
@@ -304,9 +305,8 @@ impl SmmuBti {
                         status.into_raw()
                     );
                     smrg.disable();
-                    if let Some(ref mut cb) = context_bank
-                        && cb.mode() != BtiMode::Adopted
-                    {
+                    if let Some(ref mut cb) = context_bank {
+                        debug_assert_ne!(cb.mode(), BtiMode::Adopted);
                         cb.set_mode(smmu.name(), BtiMode::Shutdown);
                     }
                     return Err(status);
@@ -339,10 +339,14 @@ impl SmmuBti {
                     aspace.free_translation_tables(&mut NoOpTlbInvalidator);
                 }
                 smrg.disable();
-                if let Some(ref mut cb) = context_bank
-                    && cb.mode() != BtiMode::Adopted
-                {
-                    cb.set_mode(smmu.name(), BtiMode::Shutdown);
+                // An adopted bank is left exactly as the bootloader had it: there is no state
+                // of ours to undo, only the object to put into the state its destructor expects.
+                if let Some(ref mut cb) = context_bank {
+                    if cb.mode() == BtiMode::Adopted {
+                        cb.abandon_adoption();
+                    } else {
+                        cb.set_mode(smmu.name(), BtiMode::Shutdown);
+                    }
                 }
                 return Err(Status::NO_MEMORY);
             }
@@ -755,9 +759,9 @@ impl SmmuBti {
     /// Conducts final cleanup when this BTI reaches the end of its life.
     ///
     /// There are two possible ways to get here:
-    /// 1) The final user-mode handle to the BTI is closed, the BTI has no active PMTs, and either
-    ///    it has no quarantined PMTs or the SMMU is in `Enforced` mode
-    ///    (`on_dispatcher_zero_handles`).
+    /// 1) The final user-mode handle to the BTI is closed (or its dispatcher could not be
+    ///    created), the BTI has no active PMTs, and either it has no quarantined PMTs or the SMMU
+    ///    is in `Enforced` mode (`on_dispatcher_zero_handles`).
     /// 2) An orphaned BTI loses its last active PMT (whether already unpinned or leaked when its
     ///    final handle closes), and either it has no quarantined PMTs or the SMMU is in `Enforced`
     ///    mode (`on_pmt_zero_handles`).

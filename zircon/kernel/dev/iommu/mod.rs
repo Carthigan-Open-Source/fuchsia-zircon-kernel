@@ -242,8 +242,9 @@ impl Bti {
     }
 
     /// Called when the `BusTransactionInitiatorDispatcher` which owns this BTI reaches the end of
-    /// its user-mode life (`SoloDispatcher::on_zero_handles`), after which no new PMTs can be
-    /// created on this BTI. Lets the driver level know in case there is cleanup to be done.
+    /// its user-mode life (`SoloDispatcher::on_zero_handles`), or when that dispatcher could not
+    /// be created after [`Iommu::create_bti`] succeeded, after which no new PMTs can be created on
+    /// this BTI. Lets the driver level know in case there is cleanup to be done.
     pub fn on_dispatcher_zero_handles(&self) {
         match self {
             Self::Stub(bti) => bti.on_dispatcher_zero_handles(),
