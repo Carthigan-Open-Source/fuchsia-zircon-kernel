@@ -177,9 +177,11 @@ pub(in crate::arm_smmu) fn dump_reg(
     let paddr = SmmuEnv::periph_vaddr_to_paddr(base.base()).wrapping_add(reg_offset as u64);
     dprintf!(ALWAYS, "{:indent$}{} : [{:#x}]\n", "", tag, paddr, indent = indent);
 
+    // Size the name column from the fields which are printed below. RSVDZ fields (which have no
+    // name) and the `__resN` reserved fields are not printed, so they do not widen the column.
     let mut max_name_width = "raw".len();
     for f in fields {
-        if !f.name.is_empty() {
+        if !f.name.is_empty() && !f.name.starts_with("__res") {
             max_name_width = max_name_width.max(f.name.len());
         }
     }
