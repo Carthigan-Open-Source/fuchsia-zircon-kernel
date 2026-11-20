@@ -878,16 +878,21 @@ impl Smmu {
     /// when the global or per-instance SMMU mode is `Disabled` (indicating the caller should
     /// substitute a `StubIommu`).
     pub fn fetch(desc: &[u8]) -> Result<Option<RefPtr<Self>>, Status> {
-        // If the global SMMU mode is set to Disabled, attempt to create a stub IOMMU
-        // for the user. Any SMMUs we have in our global list are only there so we
-        // can dump registers using `k` commands.
-        if SmmuEnv::boot_option_smmu_mode(None) == ArmSmmuMode::Disabled {
-            return Ok(None);
-        }
+        // When SMMUs are disabled by default, a request we cannot match to an instance gets a
+        // stub IOMMU rather than an error: the caller is on a system which, as far as it should
+        // be able to tell, has no SMMU.
+        //
+        // The default does not decide the answer for an instance we do find, though. The mode of
+        // a specific SMMU can be overridden by its base address, in either direction, and it is
+        // the instance's own mode which says whether it is in use (below).
+        let disabled_by_default = SmmuEnv::boot_option_smmu_mode(None) == ArmSmmuMode::Disabled;
 
         // Check our parameters, then go looking for an instance which was created
         // during kernel startup which has not already been bound by user-mode.
         let Ok(bytes): Result<[u8; 8], _> = desc.try_into() else {
+            if disabled_by_default {
+                return Ok(None);
+            }
             dprintf!(INFO, "Bad desc when fetching SMMUv2 ({:p}, {})\n", desc.as_ptr(), desc.len());
             return Err(Status::INVALID_ARGS);
         };
@@ -908,13 +913,13 @@ impl Smmu {
         let Some(instance) =
             Self::find_instance(instance_guard.as_mut().token_mut(), register_base)
         else {
-            return Err(Status::NOT_FOUND);
+            return if disabled_by_default { Ok(None) } else { Err(Status::NOT_FOUND) };
         };
 
-        // At this point, we know that the default `ArmSmmuMode` is _not_ disabled.
-        // But, if we found the instance requested by the user whose mode has been
-        // overridden to disabled, do not return a reference to the disabled
-        // instance. Give them a new stub IOMMU instance instead.
+        // If the instance requested by the user is disabled, whether by default or because its
+        // mode has been overridden, do not return a reference to it. Give them a new stub IOMMU
+        // instance instead. Any disabled SMMUs we have in our global list are only there so we
+        // can dump registers using `k` commands.
         if instance.op_mode() == ArmSmmuMode::Disabled {
             return Ok(None);
         }
