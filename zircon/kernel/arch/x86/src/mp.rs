@@ -807,7 +807,7 @@ pub fn mp_reschedule(mut mask: cpu_mask_t) {
     }
 }
 
-/// Enters the architectural idle state on the calling CPU (`ArchIdlePowerThread::EnterIdleState`).
+/// Enters the architectural idle state on the calling CPU.
 ///
 /// # Safety
 ///

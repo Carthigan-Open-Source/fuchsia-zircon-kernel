@@ -18,7 +18,6 @@
 #include <zircon/time.h>
 
 #include <kernel/cpu.h>
-#include <kernel/ffi.h>
 
 // Fast routines that most arches will implement inline.
 void arch_enable_ints();
@@ -69,42 +68,6 @@ inline void arch_set_blocking_disallowed(bool value) {
 }
 
 inline uint32_t arch_num_spinlocks_held() { return READ_PERCPU_FIELD(num_spinlocks); }
-
-extern "C" {
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_arch_enter_idle_state();
-}  // extern "C"
-class ArchIdlePowerThread {
- private:
-  friend void cpp_arch_enter_idle_state();
-
-  // ArchIdlePowerThread::EnterIdleState is a method which is closely coupled
-  // to the behavior of the IdlePowerThreads (one per CPU).  It should really
-  // never be used anywhere else but there (hence the extra effort to bury it as
-  // a private member of a trivial container class).
-  //
-  // When called from IdlePowerThread::Run, the rules are:
-  // 1) Preemption *must* be disabled.
-  // 2) Interrupts *must* be disabled.
-  // 3) Preemption will *not* be re-enabled at any point during the
-  //    EnterIdleState method.
-  // 4) Interrupts *may* be re-enabled as needed by the architecture specific
-  //    implementation, but this is not guaranteed to happen.  If they are
-  //    re-enabled, the will be disabled again before the function returns.
-  // 5) If an implementation needs to re-enable interrupts during its sequence,
-  //    it will *always* do so just before falling into the instruction which
-  //    waits for the interrupt intended to kick the system out of idle.  IOW -
-  //    if the final entry into the idle-but-waiting-for-irq state requires that
-  //    interrupts be re-enabled, the operation can be considered to be "atomic"
-  //    from the caller's perspective.  The wakeup interrupt will not be missed
-  //    because of a race.
-  //
-  // For callers, the primary takeaway from these rules is that users *must*
-  // disable IRQs, but *must not* rely on interrupts being disabled for the
-  // entire time to preserve any of their invariants.
-  //
-  static void EnterIdleState();
-};
 
 #endif  // !__ASSEMBLER__
 

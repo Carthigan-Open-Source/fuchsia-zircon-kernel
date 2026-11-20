@@ -167,7 +167,7 @@ pub fn num_spinlocks_held() -> u32 {
     }
 }
 
-/// Enters the architecture-specific processor idle state (`ArchIdlePowerThread::EnterIdleState`).
+/// Enters the architecture-specific processor idle state.
 ///
 /// When called from `IdlePowerThread::run`, the rules are:
 /// 1. Preemption *must* be disabled.

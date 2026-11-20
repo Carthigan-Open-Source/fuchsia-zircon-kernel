@@ -100,7 +100,6 @@ if (toolchain_base_environment == "kernel") {
       "mmu.cc",
       "mp.cc",
       "riscv64_context_switch.S",
-      "riscv64_ffi.cc",
       "riscv64_user_copy.S",
       "stvec.S",
       "user_copy_c.cc",

@@ -107,7 +107,6 @@ if (toolchain_environment == "kernel.phys" ||
     public_deps = [ ":headers" ]
 
     sources = [
-      "arm64_ffi.cc",
       "asm.S",
       "cache-ops.S",
       "exceptions.S",

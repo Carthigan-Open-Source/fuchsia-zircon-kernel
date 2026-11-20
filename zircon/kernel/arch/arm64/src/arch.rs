@@ -513,12 +513,11 @@ pub unsafe fn arch_late_init_percpu() {
 }
 
 /// Puts the calling CPU in a low-power state until an interrupt arrives. Backs
-/// `ArchIdlePowerThread::EnterIdleState()`, whose contract the caller follows.
+/// [`enter_idle_state`](crate::arch_rs::ops::enter_idle_state), whose contract the caller follows.
 ///
 /// # Safety
 ///
 /// Caller upholds the idle-thread, interrupt-disabled, and preempt-disabled invariants.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_enter_idle_state() {
     // section K14.2.3 of the ARM ARM (DDI 0487K.a) says:
     //
