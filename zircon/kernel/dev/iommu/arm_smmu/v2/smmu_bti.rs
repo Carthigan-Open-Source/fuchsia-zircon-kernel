@@ -18,7 +18,7 @@ use zx_status::Status;
 
 use crate::arm_smmu::common::{
     ALL_PERM_FLAGS, Allocation, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
-    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, PAGE_SIZE, PinnedVmoSource,
+    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, MappedPin, PAGE_SIZE, PinnedVmoSource,
     RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock,
     TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
 };
@@ -541,10 +541,16 @@ impl SmmuV2Bti {
                 // locks, so it cannot do this for us.
                 // SAFETY: `pmt` was created above with `self` as its owner, and `pmt_guard` holds
                 // `self.pmt_lock`.
-                let mapping = unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }
-                    .map_location_mut()
+                let pin = unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }
+                    .pin_mut()
                     .take();
-                self.release_mapping_locked(&mut pmt_guard, mapping);
+                let unmapped =
+                    pin.unmap(|mapping| self.release_mapping_locked(&mut pmt_guard, Some(mapping)));
+                // The PMT keeps the pin, now without a mapping, and unpins it when it is dropped.
+                // SAFETY: `pmt` was created above with `self` as its owner, and `pmt_guard` holds
+                // `self.pmt_lock`.
+                *unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.pin_mut() =
+                    MappedPin::new(unmapped.into_vmo(), None);
             }
             (pmt, mode_changed)
         };
@@ -1265,11 +1271,13 @@ impl SmmuV2Bti {
             // the device's address space (as would be the case if this BTI is operating
             // in passthru mode), then this will be a no-op.
             ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
-            let mapping =
-                // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-                // `self.pmt_lock`.
-                unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.map_location_mut().take();
-            self.release_mapping_locked(&mut pmt_guard, mapping);
+            // The mapping goes first. Only what comes back from `unmap` can be released.
+            // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
+            // `self.pmt_lock`.
+            let pin =
+                unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.pin_mut().take();
+            let unmapped =
+                pin.unmap(|mapping| self.release_mapping_locked(&mut pmt_guard, Some(mapping)));
 
             ksync::lock!(let _guard = self.lock_lock());
             // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
@@ -1286,18 +1294,10 @@ impl SmmuV2Bti {
                     SmmuPmtState::Released;
             } else {
                 debug_assert!(!pmt.in_container());
-                // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-                // `self.pmt_lock`.
-                debug_assert!(
-                    !unsafe { pmt.guard_pmt_lock(pmt_guard.token()) }.pinned_vmo().has_vmo()
-                );
+                debug_assert!(!unmapped.has_vmo());
             }
 
-            // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-            // `self.pmt_lock`.
-            unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }
-                .pinned_vmo_mut()
-                .take()
+            unmapped.into_vmo()
         };
 
         // Drop the list's `RefPtr<SmmuV2Pmt>` outside `pmt_lock` and `lock` so that if it was the
@@ -1326,11 +1326,13 @@ impl SmmuV2Bti {
         let mut quarantined_vmo = {
             // Release the mapping for this PMT, if any.
             ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
-            let mapping =
-                // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-                // `self.pmt_lock`.
-                unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.map_location_mut().take();
-            self.release_mapping_locked(&mut pmt_guard, mapping);
+            // The mapping goes first. Only what comes back from `unmap` can be released.
+            // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
+            // `self.pmt_lock`.
+            let pin =
+                unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.pin_mut().take();
+            let unmapped =
+                pin.unmap(|mapping| self.release_mapping_locked(&mut pmt_guard, Some(mapping)));
 
             ksync::lock!(let mut guard = self.lock_lock());
             // Our SMMU reference is cleared by `on_end_of_life`. A PMT which was explicitly
@@ -1373,11 +1375,7 @@ impl SmmuV2Bti {
                 // not on the active list.
                 debug_assert_eq!(state, SmmuPmtState::Released);
                 debug_assert!(!pmt.in_container());
-                // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-                // `self.pmt_lock`.
-                debug_assert!(
-                    !unsafe { pmt.guard_pmt_lock(pmt_guard.token()) }.pinned_vmo().has_vmo()
-                );
+                debug_assert!(!unmapped.has_vmo());
             }
 
             // The BTI's totals, whichever state this PMT was in: PMTs quarantined earlier
@@ -1398,11 +1396,7 @@ impl SmmuV2Bti {
             if reached_end_of_life {
                 *pmt_guard.as_mut().orphaned_mut() = false;
             }
-            // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
-            // `self.pmt_lock`.
-            unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }
-                .pinned_vmo_mut()
-                .take()
+            unmapped.into_vmo()
         };
 
         drop(removed_pmt);

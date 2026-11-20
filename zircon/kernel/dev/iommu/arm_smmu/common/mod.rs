@@ -31,7 +31,7 @@ pub(crate) use constants::{
     IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
 };
 pub(crate) use device_aspace::{
-    Allocation, DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, TlbInvalidator,
+    Allocation, DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, MappedPin, TlbInvalidator,
 };
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use env::SmmuPage;

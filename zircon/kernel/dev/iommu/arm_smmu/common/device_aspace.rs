@@ -14,7 +14,7 @@ use region_alloc::{AllowOverlap, RegionSpan};
 use zx_status::Status;
 
 use super::constants::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PAGE_SIZE_USIZE};
-use super::env::{PinnedVmoSource, SmmuEnv, SmmuPage, SmmuRawMutex};
+use super::env::{PinnedVmoSource, SmmuEnv, SmmuPage, SmmuPinnedVmo, SmmuRawMutex};
 use super::page_cache::PageCache;
 use super::translation_table::{TranslationTableHelper, table_slice};
 use super::vmsav8_64::{
@@ -39,6 +39,111 @@ type RegionAllocator = region_alloc::RegionAllocator<SmmuRawMutex>;
 
 /// An allocation in a device's aspace is a `UniquePtr` to a region from our region allocator.
 pub type Allocation = UniquePtr<Region>;
+
+/// Pinned memory, together with the mapping (if any) through which a device reaches it.
+///
+/// The memory goes back to its VMO, and from there to the PMM, when the [`SmmuPinnedVmo`] is
+/// dropped. That must not happen while a device can still reach it. So the pin cannot be taken
+/// out of this type on its own: the only way to it is [`MappedPin::unmap`], which first hands the
+/// mapping to the caller's closure and only then gives up the pin, as an [`UnmappedPin`]. The
+/// type enforces that ordering; the closure itself must still perform a real
+/// [`DeviceAspace::unmap`] (clearing and cleaning PTEs and completing TLB invalidation) rather
+/// than merely dropping the [`Allocation`].
+///
+/// What this does not cover is a BTI which bypasses translation: there is no mapping, and what
+/// keeps a device from memory released by a leaked pin is the BTI having been put into fault
+/// mode first. That order is still kept by the order of statements.
+///
+/// # Panics
+///
+/// Dropping a `MappedPin` panics (via `assert!`, including in release builds) if a mapping is
+/// still attached -- including when overwriting an existing value (for example `*pin_mut() = ...`)
+/// or discarding the result of [`MappedPin::take`]. Always consume an attached mapping through
+/// [`MappedPin::unmap`] first.
+#[derive(Default)]
+pub struct MappedPin {
+    vmo: SmmuPinnedVmo,
+    mapping: Option<Allocation>,
+}
+
+impl MappedPin {
+    /// Constructs a `MappedPin` holding nothing.
+    pub const fn empty() -> Self {
+        Self { vmo: SmmuPinnedVmo::empty(), mapping: None }
+    }
+
+    /// Joins a pin to the mapping made for it (`None` for a BTI which does not translate).
+    pub fn new(vmo: SmmuPinnedVmo, mapping: Option<Allocation>) -> Self {
+        Self { vmo, mapping }
+    }
+
+    /// Returns the pin, to look at but not to take.
+    #[inline]
+    pub fn vmo(&self) -> &SmmuPinnedVmo {
+        &self.vmo
+    }
+
+    /// Returns `true` if this holds pinned memory.
+    #[inline]
+    pub fn has_vmo(&self) -> bool {
+        self.vmo.has_vmo()
+    }
+
+    /// Returns the mapping, if there is one.
+    #[inline]
+    pub fn mapping(&self) -> Option<&Allocation> {
+        self.mapping.as_ref()
+    }
+
+    /// Returns `true` if a mapping is attached.
+    #[inline]
+    pub fn has_mapping(&self) -> bool {
+        self.mapping.is_some()
+    }
+
+    /// Takes the contents, leaving this empty.
+    #[inline]
+    pub fn take(&mut self) -> Self {
+        core::mem::take(self)
+    }
+
+    /// Removes the mapping, then gives up the pin.
+    ///
+    /// `unmap` is called with the mapping, if there is one. It must not return until no device
+    /// can reach the memory through it: the descriptors cleared and cleaned, and the TLB
+    /// invalidation completed (`DeviceAspace::unmap` with the BTI's invalidator).
+    pub fn unmap(mut self, unmap: impl FnOnce(Allocation)) -> UnmappedPin {
+        if let Some(mapping) = self.mapping.take() {
+            unmap(mapping);
+        }
+        UnmappedPin(self.vmo.take())
+    }
+}
+
+impl Drop for MappedPin {
+    fn drop(&mut self) {
+        // Dropping a mapping would give its address range back while leaving the device able to
+        // reach memory which is about to be unpinned. `unmap` is the only way out.
+        assert!(self.mapping.is_none(), "MappedPin dropped with its mapping still attached");
+    }
+}
+
+/// Pinned memory which no mapping reaches any more. See [`MappedPin`].
+pub struct UnmappedPin(SmmuPinnedVmo);
+
+impl UnmappedPin {
+    /// Returns `true` if this holds pinned memory.
+    #[inline]
+    pub fn has_vmo(&self) -> bool {
+        self.0.has_vmo()
+    }
+
+    /// Returns the pin, which the caller may now release.
+    #[inline]
+    pub fn into_vmo(self) -> SmmuPinnedVmo {
+        self.0
+    }
+}
 
 /// Trait implemented by SMMU context bank TLB invalidation helpers passed into
 /// [`DeviceAspace::map`], [`DeviceAspace::unmap`], and [`DeviceAspace::free_translation_tables`].

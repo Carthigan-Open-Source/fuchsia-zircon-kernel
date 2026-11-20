@@ -17,7 +17,7 @@ use fbl::RefPtr;
 use zx_status::Status;
 
 pub(in crate::arm_smmu) use crate::arm_smmu::common::mmio::dump_reg;
-use crate::arm_smmu::common::{ArmSmmuMode, PAGE_SHIFT, ZX_MAX_NAME_LEN};
+use crate::arm_smmu::common::{ArmSmmuMode, MappedPin, PAGE_SHIFT, ZX_MAX_NAME_LEN};
 use crate::arm_smmu::v2::registers::gr0::{
     Cr0, Cr2, Idr0, Idr1, Idr2, Idr7, S2cr, S2crBypass, S2crFault, S2crTranslation, S2crType, Smr,
 };
@@ -914,7 +914,7 @@ impl SmmuV2Bti {
             for (ndx, pmt) in pmt_guard.active_pmt_list().iter().enumerate() {
                 // SAFETY: `pmt` is on this BTI's active list, so `self` owns it, and `pmt_guard`
                 // holds `self.pmt_lock`.
-                if let Some(ref loc) = *unsafe { pmt.guard_pmt_lock(token) }.map_location() {
+                if let Some(loc) = unsafe { pmt.guard_pmt_lock(token) }.pin().mapping() {
                     let base = loc.base();
                     let size = loc.size();
                     let page_size = size >> PAGE_SHIFT;
@@ -932,8 +932,8 @@ impl SmmuV2Bti {
                     page_total += page_size;
                 } else {
                     // If we have an active PMT in a BTI operating in translation mode, we
-                    // may not have our `map_location` any more because someone used the debug
-                    // console to force-drop our mapping with the `lock` command.
+                    // may not have a mapping (`pin().mapping()`) any more because someone used the
+                    // debug console to force-drop our mapping with the `lock` command.
                     dprintf!(ALWAYS, "{:indent1$}PMT[{:3}] : ???\n", "", ndx, indent1 = indent1);
                 }
             }
@@ -1289,7 +1289,7 @@ impl SmmuV2Bti {
                 // has run this command twice and the mappings were already released. To
                 // keep our reporting consistent, make sure to only count mappings we
                 // actually released.
-                let (maybe_mapping, next_ptr) = {
+                let (pin, next_ptr) = {
                     // SAFETY: `pmt_ptr` points to an active PMT in `active_pmt_list`, and
                     // `pmt_lock` is held across the dereference (and `release_mapping_locked`
                     // does not unlink nodes from `active_pmt_list`).
@@ -1305,14 +1305,22 @@ impl SmmuV2Bti {
                     let token = pmt_guard.as_mut().token_mut();
                     // SAFETY: `pmt` is on this BTI's active list, so `self` owns it, and
                     // `pmt_guard` holds `self.pmt_lock`.
-                    let maybe_mapping =
-                        unsafe { pmt.guard_pmt_lock_mut(token) }.map_location_mut().take();
-                    (maybe_mapping, next_ptr)
+                    let pin = unsafe { pmt.guard_pmt_lock_mut(token) }.pin_mut().take();
+                    (pin, next_ptr)
                 };
-                if let Some(mapping) = maybe_mapping {
-                    self.release_mapping_locked(&mut pmt_guard, Some(mapping));
+                if pin.has_mapping() {
                     released += 1;
                 }
+                // The mapping is removed and the pin is kept, now without one.
+                let unmapped =
+                    pin.unmap(|mapping| self.release_mapping_locked(&mut pmt_guard, Some(mapping)));
+                // SAFETY: As above: `pmt_lock` is still held, and releasing the mapping did not
+                // unlink the PMT.
+                let pmt = unsafe { &*pmt_ptr };
+                // SAFETY: `pmt` is on this BTI's active list, so `self` owns it, and `pmt_guard`
+                // holds `self.pmt_lock`.
+                *unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) }.pin_mut() =
+                    MappedPin::new(unmapped.into_vmo(), None);
                 maybe_pmt_ptr = next_ptr;
             }
             dprintf!(

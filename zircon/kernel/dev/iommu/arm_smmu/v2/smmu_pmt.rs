@@ -16,8 +16,8 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::{
-    Allocation, INVALID_PADDR, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource, QueryAddressResult,
-    SmmuPinnedVmo, is_page_rounded, round_up_page_size,
+    Allocation, INVALID_PADDR, MappedPin, PAGE_SHIFT, PAGE_SIZE, PinnedVmoSource,
+    QueryAddressResult, SmmuPinnedVmo, is_page_rounded, round_up_page_size,
 };
 use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiPmtLockClass, SmmuV2BtiPmtLockGuard};
 use crate::arm_smmu::v2::utils::BtiMode;
@@ -54,7 +54,7 @@ pub(crate) enum SmmuPmtState {
 ///
 /// ## External Lock Projection (`SmmuV2Bti::pmt_lock`)
 ///
-/// Mutable state (`pinned_vmo`, `state`, `map_location`) is protected by the owning `SmmuV2Bti`'s
+/// Mutable state (`pin`, `state`) is protected by the owning `SmmuV2Bti`'s
 /// `pmt_lock` (`SmmuV2BtiPmtLockClass`). Because `#[ksync::guarded]` requires a `#[mutex(...)]`
 /// field on the struct to generate token-checked field projections (`guard_pmt_lock` /
 /// `guard_pmt_lock_mut`), `pmt_lock` is a zero-sized `KMutex<PhantomMutex>` tagged with the shared
@@ -76,16 +76,13 @@ pub struct SmmuV2Pmt {
     size: u64,
     #[mutex(SmmuV2BtiPmtLockClass)]
     pub(crate) pmt_lock: KMutex<PhantomMutex>,
+    /// The pinned memory and, when a translation-mode mapping is active (or about to be released
+    /// on an aborted `map`), the mapping through which the device reaches it. Kept as one value
+    /// so that the pin cannot be released while the mapping is still in place; see [`MappedPin`].
     #[guarded_by(pmt_lock)]
-    pub(crate) pinned_vmo: SmmuPinnedVmo,
+    pub(crate) pin: MappedPin,
     #[guarded_by(pmt_lock)]
     pub(crate) state: SmmuPmtState,
-    /// Optional device address space allocation. While `SmmuV2Pmt` instances always have this
-    /// field,
-    /// it is only `Some` when a translation-mode mapping is active (or about to be released on
-    /// an aborted `SmmuV2Bti::map`).
-    #[guarded_by(pmt_lock)]
-    pub(crate) map_location: Option<Allocation>,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
@@ -107,7 +104,8 @@ impl SmmuV2Pmt {
     /// `owner.pmt_lock`.
     ///
     /// If allocation of the [`SmmuV2Pmt`] fails, any `map_location` is immediately unmapped via
-    /// `owner.release_mapping_locked(pmt_guard, map_location)` before returning `None`.
+    /// [`MappedPin::unmap`] (calling `owner.release_mapping_locked`) and `pinned_vmo` is dropped
+    /// afterwards before returning `None`.
     ///
     /// # Safety
     ///
@@ -130,9 +128,8 @@ impl SmmuV2Pmt {
             bti_mode,
             size,
             pmt_lock: KMutex::new(PhantomMutex),
-            pinned_vmo: KCell::new(SmmuPinnedVmo::empty()),
+            pin: KCell::new(MappedPin::empty()),
             state: KCell::new(SmmuPmtState::Initial),
-            map_location: KCell::new(None),
         });
 
         match res {
@@ -142,15 +139,18 @@ impl SmmuV2Pmt {
                     // promises that `pmt_guard` holds `owner.pmt_lock`.
                     let mut inner =
                         unsafe { pmt.guard_pmt_lock_mut(pmt_guard.as_mut().token_mut()) };
-                    *inner.pinned_vmo_mut() = pinned_vmo;
-                    *inner.map_location_mut() = map_location;
+                    *inner.pin_mut() = MappedPin::new(pinned_vmo, map_location);
                 }
                 Some(pmt)
             }
             Err(_) => {
                 // Failed to allocate the SmmuV2Pmt instance. Tell our owning BTI to release any
                 // mapping we may have failed to transfer to the new SmmuV2Pmt instance.
-                owner.release_mapping_locked(pmt_guard, map_location);
+                // The pin is dropped, and its memory unpinned, only once the mapping is gone.
+                drop(
+                    MappedPin::new(pinned_vmo, map_location)
+                        .unmap(|mapping| owner.release_mapping_locked(pmt_guard, Some(mapping))),
+                );
                 None
             }
         }
@@ -170,8 +170,8 @@ impl SmmuV2Pmt {
 
         // Grab our owner's PMT lock and check to be sure we are in the proper state to be querying
         // addresses. It is important that we check to make sure that we are in the `Active` state
-        // as well as checking that our `pinned_vmo` state holds a valid VMO, because it is our
-        // guarantee that our `map_location` is valid when we are operating in `Translation` mode.
+        // as well as checking that our `pin` holds a valid VMO, because it is our guarantee that
+        // our `pin.mapping()` is valid when we are operating in `Translation` mode.
         //
         // If (someday) a fault happens which causes the underlying VMO to become un-pinned (it
         // would need to be deferred to a thread, as we cannot unpin at interrupt time), the worst
@@ -180,7 +180,7 @@ impl SmmuV2Pmt {
         ksync::lock!(let owner_guard = self.owner.lock_pmt_lock());
         // SAFETY: `owner_guard` holds `self.owner.pmt_lock`, which is the lock guarding `self`.
         let inner = unsafe { self.guard_pmt_lock(owner_guard.token()) };
-        if *inner.state() != SmmuPmtState::Active || !inner.pinned_vmo().has_vmo() {
+        if *inner.state() != SmmuPmtState::Active || !inner.pin().has_vmo() {
             return Err(Status::BAD_STATE);
         }
 
@@ -189,7 +189,7 @@ impl SmmuV2Pmt {
         // the device's perspective. All we need to do is bounds check the request and offset our
         // request by our mapped location's base address.
         if self.bti_mode == BtiMode::Translation {
-            let Some(loc) = inner.map_location().as_ref() else {
+            let Some(loc) = inner.pin().mapping() else {
                 return Err(Status::BAD_STATE);
             };
             // Make sure the query fits inside of the mapping in our device's address space.
@@ -209,8 +209,8 @@ impl SmmuV2Pmt {
         // The `SmmuPinnedVmo` demands that we ask it only about regions which have been properly
         // bound to the original pin location, and which are page aligned in both offset and size.
         // Since `query_offset` is relative to our pin aperture, we need to offset it by the
-        // `pinned_vmo`'s offset into the underlying VMO. We have already checked to be sure that
-        // `query_offset` is page aligned, and we know that `pinned_vmo.offset()` must be as well,
+        // `pin.vmo()`'s offset into the underlying VMO. We have already checked to be sure that
+        // `query_offset` is page aligned, and we know that `pin.vmo().offset()` must be as well,
         // so the sum must be too.
         //
         // Make sure that we have rounded `query_size` up to the nearest page boundary as well so
@@ -232,15 +232,15 @@ impl SmmuV2Pmt {
         // here, before the offset is rebased or the size rounded: otherwise a query could reach
         // pages of the VMO this PMT never pinned, or wrap around.
         debug_assert_eq!(self.bti_mode, BtiMode::Bypass);
-        let pinned_size = inner.pinned_vmo().size();
+        let pinned_size = inner.pin().vmo().size();
         if query_offset >= pinned_size || (query_size as u64) > (pinned_size - query_offset) {
             return Err(Status::OUT_OF_RANGE);
         }
-        let query_offset = query_offset + inner.pinned_vmo().offset();
+        let query_offset = query_offset + inner.pin().vmo().offset();
         let mut query_size_u64 = round_up_page_size(query_size as u64);
 
         for attempt in 0..2 {
-            match inner.pinned_vmo().lookup_contiguous(query_offset, query_size_u64) {
+            match inner.pin().vmo().lookup_contiguous(query_offset, query_size_u64) {
                 Ok(paddr) => {
                     debug_assert_ne!(paddr, INVALID_PADDR);
                     return Ok(QueryAddressResult {
@@ -326,7 +326,7 @@ impl PinnedDrop for SmmuV2Pmt {
         // Otherwise, we made it into the `active_pmt_list`, and the only way out of the list
         // (aside from shutting down the entire SMMU in tests) is via `on_pmt_unpin` or
         // `on_pmt_zero_handles`, which will put us into the `Released` or `Quarantined` state
-        // (respectively) and take `pinned_vmo` and `map_location`.
+        // (respectively) and take the `pin`, mapping first.
         //
         // No locks are taken here. `drop` may run wherever the last reference happens to be
         // released (including with our owner's `pmt_lock` held), and it has exclusive access to
@@ -345,15 +345,15 @@ impl PinnedDrop for SmmuV2Pmt {
 
         // As described above: still holding a pinned VMO is only legitimate in the `Initial`
         // state.
-        debug_assert!(!this.pinned_vmo.get_inner_mut().has_vmo() || state == SmmuPmtState::Initial);
+        debug_assert!(!this.pin.get_inner_mut().has_vmo() || state == SmmuPmtState::Initial);
 
-        // A mapping must never reach this point: `on_pmt_unpin` and `on_pmt_zero_handles` take
-        // it, and the abort path of `SmmuV2Bti::map` releases it before dropping the PMT.
-        // Returning it here would need `pmt_lock`, and letting it drop would free the address
-        // range while leaving the device able to reach memory which is about to be unpinned, so
-        // treat it as fatal.
+        // A mapping must never reach this point: `on_pmt_unpin` and `on_pmt_zero_handles` unmap
+        // before they release the pin, and the abort path of `SmmuV2Bti::map` unmaps before
+        // dropping the PMT. Returning the mapping here would need `pmt_lock`, and letting it
+        // drop would free the address range while leaving the device able to reach memory
+        // which is about to be unpinned, so treat it as fatal.
         assert!(
-            this.map_location.get_inner_mut().is_none(),
+            !this.pin.get_inner_mut().has_mapping(),
             "SmmuV2Pmt dropped with a mapping still attached (state {state:?})"
         );
     }
