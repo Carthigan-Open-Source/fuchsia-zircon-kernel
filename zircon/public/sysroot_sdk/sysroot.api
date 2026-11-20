@@ -186,7 +186,7 @@
   "include/zircon/syscalls.h": "32d732c10890bb5d8163b9cd1b7d5df0",
   "include/zircon/syscalls/clock.h": "5fc22aaa4b66ca59b0b412bf4995dc1b",
   "include/zircon/syscalls/debug.h": "f0929efe0fafdad03359f958d24f9602",
-  "include/zircon/syscalls/exception.h": "7ea1cc5acbd768ed5f6aa04e26fb0cbf",
+  "include/zircon/syscalls/exception.h": "dfbd7bb7971fad63370b28a95b4d7718",
   "include/zircon/syscalls/gen/cdecls-next.inc": "81d2af05fc936c76d3a505f118ad885d",
   "include/zircon/syscalls/gen/cdecls.inc": "9f927c6aa5c5aa45640753afb4be8658",
   "include/zircon/syscalls/gen/testonly-cdecls.inc": "e61e89c078db5a55951d977e61147135",
