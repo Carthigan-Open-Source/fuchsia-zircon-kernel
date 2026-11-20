@@ -24,8 +24,10 @@
 #include <kernel/koid.h>
 #include <kernel/mp.h>
 #include <kernel/thread.h>
+#include <ktl/algorithm.h>
 #include <ktl/atomic.h>
 #include <ktl/iterator.h>
+#include <ktl/limits.h>
 #include <lk/init.h>
 #include <vm/fault.h>
 #include <vm/vm_aspace.h>
@@ -355,10 +357,16 @@ zx::result<size_t> KTrace::ReadUser(user_out_ptr<void> ptr, uint32_t offset, siz
   // Reads must be serialized with respect to all other non-write operations.
   Guard<Mutex> guard{&lock_};
 
+  const size_t total_size = static_cast<size_t>(buffer_size_) * num_buffers_;
+
   // If the passed in ptr is nullptr, then return the buffer size needed to read all of the
   // per-CPU buffers' contents.
   if (!ptr) {
-    return zx::ok(buffer_size_ * num_buffers_);
+    return zx::ok(total_size);
+  }
+
+  if (len > ktl::numeric_limits<uint32_t>::max()) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   // If the per-CPU buffers have not been initialized, there's nothing to do, so return early.
@@ -368,7 +376,7 @@ zx::result<size_t> KTrace::ReadUser(user_out_ptr<void> ptr, uint32_t offset, siz
 
   // Eventually, this should support users passing in buffers smaller than the sum of the size of
   // all per-CPU buffers, but for now we do not allow this.
-  if (len < (buffer_size_ * num_buffers_)) {
+  if (len < total_size) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
@@ -377,6 +385,10 @@ zx::result<size_t> KTrace::ReadUser(user_out_ptr<void> ptr, uint32_t offset, siz
   user_out_ptr<ktl::byte> byte_ptr = ptr.reinterpret<ktl::byte>();
 
   auto copy_fn = [&](uint32_t byte_offset, ktl::span<ktl::byte> src) {
+    if (src.empty()) {
+      return ZX_OK;
+    }
+
     // This is safe to do while holding the lock_ because the KTrace lock is a leaf lock that is
     // not acquired during the course of a page fault.
     zx_status_t status = ZX_ERR_BAD_STATE;
@@ -400,7 +412,12 @@ zx::result<size_t> KTrace::ReadUser(user_out_ptr<void> ptr, uint32_t offset, siz
   };
 
   for (uint32_t i = 0; i < num_buffers_; i++) {
-    const zx::result<size_t> result = percpu_buffers_[i].Read(copy_fn, static_cast<uint32_t>(len));
+    const uint32_t to_read =
+        static_cast<uint32_t>(ktl::min<size_t>(len - bytes_read, buffer_size_));
+    if (to_read == 0) {
+      break;
+    }
+    const zx::result<size_t> result = percpu_buffers_[i].Read(copy_fn, to_read);
     if (result.is_error()) {
       DiagsPrintf(INFO, "failed to copy out ktrace data: %d\n", result.status_value());
       // If we copied some data from a previous buffer, we have to return the fact that we did so

@@ -127,6 +127,7 @@ unified_only = [
   "default-exception-handler",  # needs job tree w/o exception handler.
   "hotplug",
   "interrupt",
+  "ktrace",
   "next-vdso",
   "pager-writeback",
   "profile",
