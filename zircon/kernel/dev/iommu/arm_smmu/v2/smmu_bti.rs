@@ -267,8 +267,9 @@ impl SmmuV2Bti {
     ///    fail) it turns off a stream match which the bootloader had enabled; what follows from
     ///    that is listed in the comment on the context bank failure in `adopt_smrg`.
     /// 2) A context bank which is not adopted goes through `set_mode(Shutdown)`, the sequence
-    ///    run whenever a BTI is shut down: `disable_regs` (TCR EPD0/EPD1 set, barrier, SCTLR,
-    ///    CBAR, TTBR0, TTBR1, TLBIASID and sync), then a read and write each of CBA2R and TCR.
+    ///    run whenever a BTI is shut down: `disable_regs` (`CBA2R`/`CBAR` Stage-1 setup, barrier,
+    ///    `TCR` `EPD0`/`EPD1` set, `TCR2`, barrier, `SCTLR`, `TTBR0`, `TTBR1`, `TLBIASID` and
+    ///    sync, and fault-register clear), then a read and write each of `CBA2R` and `TCR`.
     ///    It ends in the state every released context bank is in: faulting, with table walks
     ///    disabled. The SMRG is disabled throughout, so no stream can reach the context bank
     ///    while it is rewritten. An adopted context bank is given up without a register being
@@ -392,9 +393,13 @@ impl SmmuV2Bti {
             let res = bti.set_mode_locked(&mut guard, initial_mode);
             debug_assert!(res.is_ok());
 
-            // If we have a context bank, associate ourselves with our context bank's
-            // interrupt, then enable the interrupt at the context bank level.
+            // If we have a context bank, clear any stale fault status on an adopted bank,
+            // associate ourselves with our context bank's interrupt, and enable the interrupt at
+            // the context bank level (`disable_regs` already cleared non-adopted banks).
             if let Some(ref mut cb) = *guard.as_mut().context_bank_mut() {
+                if initial_mode == BtiMode::Adopted {
+                    cb.clear_fault_regs_for_adopt();
+                }
                 let cb_ndx = cb.cb_ndx();
                 smmu.associate_bti_irq(&bti, cb_ndx);
                 cb.enable_fault_interrupt();
@@ -1148,46 +1153,52 @@ impl SmmuV2Bti {
         // README.md for more details.
         //
         // There should be nothing for us to do if we are already shut down.
-        if *guard.mode() != BtiMode::Shutdown {
-            if guard.smmu().is_none() {
-                return;
-            };
-            // The only way this should ever be the case is if we have adopted hardware
-            // whose SMRG registers didn't specify a valid context bank, but secretly
-            // actually had one which was configured using virtualized register
-            // techniques by the system at either EL2/sEL3. In theory, we can promote
-            // this to an ASSERT, but for now it is just a warning.
-            if guard.context_bank().is_none() {
-                let smmu_name = guard.smmu().as_ref().expect("checked above").name();
-                dprintf!(
-                    INFO,
-                    "{}: WARNING - Context fault received, but BTI has no associated context \
-                     bank.\n",
-                    smmu_name
-                );
-            }
+        if *guard.mode() == BtiMode::Shutdown || guard.smmu().is_none() {
+            return;
+        }
 
-            let res = self.set_mode_locked(guard, BtiMode::Fault);
+        // The only way this should ever be the case is if we have adopted hardware
+        // whose SMRG registers didn't specify a valid context bank, but secretly
+        // actually had one which was configured using virtualized register
+        // techniques by the system at either EL2/sEL3. In theory, we can promote
+        // this to an ASSERT, but for now it is just a warning.
+        if guard.context_bank().is_none() {
             let smmu_name = guard.smmu().as_ref().expect("checked above").name();
-            let mut sid_buf = [0u8; 128];
-            let sid_str = Self::render_sid_list_locked(guard, &mut sid_buf);
-            if let Err(err) = res {
-                dprintf!(
-                    INFO,
-                    "{}: WARNING - Failed to place BTI controlling StreamID(s) [{}] into fault \
-                     mode (err {}).\n",
-                    smmu_name,
-                    sid_str,
-                    err.into_raw()
-                );
-            } else {
-                dprintf!(
-                    INFO,
-                    "{}: BTI controlling StreamID(s) [{}] has entered fault mode.\n",
-                    smmu_name,
-                    sid_str
-                );
-            }
+            dprintf!(
+                INFO,
+                "{}: WARNING - Context fault received, but BTI has no associated context \
+                 bank.\n",
+                smmu_name
+            );
+        }
+
+        let was_adopted = *guard.mode() == BtiMode::Adopted;
+        if !was_adopted {
+            let res = self.set_mode_locked(guard, BtiMode::Fault);
+            debug_assert!(res.is_ok());
+        }
+
+        let smmu_name = guard.smmu().as_ref().expect("checked above").name();
+        let mut sid_buf = [0u8; 128];
+        let sid_str = Self::render_sid_list_locked(guard, &mut sid_buf);
+        if was_adopted {
+            // Adopted BTIs never rewrite their stream or translation state (`set_mode_locked`
+            // refuses `Adopted`). The fault report has been logged and `SCTLR.CFIE` cleared on
+            // the bank so further faults on this adopted bank do not storm the CPU.
+            dprintf!(
+                INFO,
+                "{}: Adopted BTI controlling StreamID(s) [{}] took a context fault; further \
+                 fault interrupts on this bank are disabled.\n",
+                smmu_name,
+                sid_str
+            );
+        } else {
+            dprintf!(
+                INFO,
+                "{}: BTI controlling StreamID(s) [{}] has entered fault mode.\n",
+                smmu_name,
+                sid_str
+            );
         }
     }
 
