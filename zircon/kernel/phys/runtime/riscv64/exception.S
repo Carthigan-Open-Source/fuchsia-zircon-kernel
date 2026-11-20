@@ -100,7 +100,7 @@
   sd a0, (2 * 8)(sp)
   .cfi_offset sp, 2 * 8
 
-#if __has_feature(shadow_call_Stack)
+#if __has_feature(shadow_call_stack)
   // Reset the shadow call stack to the one reserved for phys exceptions.
   lla shadow_call_sp, phys_exception_shadow_call_stack  // Grows up.
 #endif
