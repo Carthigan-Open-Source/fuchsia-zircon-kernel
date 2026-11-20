@@ -1668,6 +1668,116 @@ pub fn test_device_aspace_map_at_location_edge_cases() -> bool {
 }
 
 // ============================================================================
+// Non-MMIO Bitfield Macro & `dump_bitfields` Unit Tests
+// ============================================================================
+
+/// Tests the non-MMIO arm of `define_smmu_reg!` (`struct Name(u64) => { ... }`) across integer,
+/// boolean, enum, `[rsvdz]`, and `__res` fields without `FieldDesc` in scope, and exercises
+/// `dump_bitfields` directly.
+pub fn test_non_mmio_bitfields() -> bool {
+    use super::common::mmio::{define_smmu_reg, dump_bitfields};
+
+    dprintf!(INFO, "[Backend: Rust->Rust] NonMmioBitfields\n");
+
+    #[repr(u32)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TestCfg {
+        Abort = 0,
+        Bypass = 4,
+        Stage1 = 5,
+        Reserved = 7,
+    }
+
+    impl TestCfg {
+        const fn from_raw(raw: u32) -> Self {
+            match raw {
+                0 => Self::Abort,
+                4 => Self::Bypass,
+                5 => Self::Stage1,
+                _ => Self::Reserved,
+            }
+        }
+    }
+
+    define_smmu_reg! {
+        /// Synthetic 64-bit in-memory structure doubleword covering all supported field kinds.
+        pub struct TestStructDw(u64) => {
+            63:63 => valid, set_valid ["VALID"]: bool;
+            62:60 => [rsvdz];
+            59:56 => res0, set_res0 ["__res0"]: u64;
+            55:12 => addr, set_addr ["ADDR"]: u64;
+            11:4  => [rsvdz];
+            3:1   => cfg, set_cfg ["CFG"]: enum TestCfg;
+            0:0   => leaf, set_leaf ["LEAF"]: bool;
+        }
+    }
+
+    let expected_rsvdz: u64 = (0b111u64 << 60) | (0xffu64 << 4);
+    check_eq!(TestStructDw::RSVDZ_MASK, expected_rsvdz);
+    check_eq!(TestStructDw::default().reg_value(), 0);
+
+    let mut dw = TestStructDw::from(0u64);
+    dw.set_valid(true)
+        .set_res0(0xa)
+        .set_addr(0x1_2345_6789)
+        .set_cfg(TestCfg::Stage1)
+        .set_leaf(true);
+    check!(dw.valid());
+    check_eq!(dw.res0(), 0xa);
+    check_eq!(dw.addr(), 0x1_2345_6789);
+    check_eq!(dw.cfg(), TestCfg::Stage1);
+    check!(dw.leaf());
+
+    let expected_raw: u64 =
+        (1u64 << 63) | (0xau64 << 56) | (0x1_2345_6789u64 << 12) | (5u64 << 1) | 1u64;
+    check_eq!(dw.reg_value(), expected_raw);
+    check_eq!(u64::from(dw), expected_raw);
+
+    // Clearing boolean fields and changing enum/integer fields leaves adjacent bits intact.
+    dw.set_valid(false).set_cfg(TestCfg::Bypass).set_leaf(false);
+    check!(!dw.valid());
+    check_eq!(dw.cfg(), TestCfg::Bypass);
+    check!(!dw.leaf());
+    check_eq!(dw.addr(), 0x1_2345_6789);
+    check_eq!(dw.res0(), 0xa);
+
+    // Raw value injection with RSVDZ bits set: verify `RSVDZ_MASK` strips only `[rsvdz]` ranges.
+    let with_rsvdz = TestStructDw::from_value(expected_raw | expected_rsvdz);
+    check_eq!(with_rsvdz.reg_value() & !TestStructDw::RSVDZ_MASK, expected_raw);
+
+    let mut reset_dw = with_rsvdz;
+    reset_dw.set_reg_value(expected_raw);
+    check_eq!(reset_dw, TestStructDw::from_value(expected_raw));
+
+    // Verify `FIELDS` metadata and `FieldDesc::extract` values.
+    check_eq!(TestStructDw::FIELDS.len(), 7);
+    check_eq!(TestStructDw::FIELDS[0].name, "VALID");
+    check_eq!(TestStructDw::FIELDS[0].extract(expected_raw), 1);
+    check_eq!(TestStructDw::FIELDS[1].name, "");
+    check_eq!(TestStructDw::FIELDS[2].name, "__res0");
+    check_eq!(TestStructDw::FIELDS[2].extract(expected_raw), 0xa);
+    check_eq!(TestStructDw::FIELDS[3].name, "ADDR");
+    check_eq!(TestStructDw::FIELDS[3].extract(expected_raw), 0x1_2345_6789);
+    check_eq!(TestStructDw::FIELDS[4].name, "");
+    check_eq!(TestStructDw::FIELDS[5].name, "CFG");
+    check_eq!(TestStructDw::FIELDS[5].extract(expected_raw), 5);
+    check_eq!(TestStructDw::FIELDS[6].name, "LEAF");
+    check_eq!(TestStructDw::FIELDS[6].extract(expected_raw), 1);
+
+    // Exercise `dump_bitfields` directly on the 64-bit structure doubleword.
+    dump_bitfields(
+        "TEST_DW0",
+        0x4000_1000,
+        expected_raw,
+        core::mem::size_of::<u64>(),
+        TestStructDw::FIELDS,
+        1,
+    );
+
+    true
+}
+
+// ============================================================================
 // 7. `EscapedName` Unit Tests
 // ============================================================================
 
@@ -1810,6 +1920,12 @@ mod ktest_suite {
     #[test]
     fn device_aspace_map_at_location_edge_cases() {
         unittest::assert_true!(super::test_device_aspace_map_at_location_edge_cases());
+    }
+
+    /// Tests the non-MMIO `define_smmu_reg!` arm and `dump_bitfields` helper on a `u64` value.
+    #[test]
+    fn non_mmio_bitfields() {
+        unittest::assert_true!(super::test_non_mmio_bitfields());
     }
 
     /// Tests `EscapedName` NUL termination, UTF-8 passthrough, and invalid-byte escaping.

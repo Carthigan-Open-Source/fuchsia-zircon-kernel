@@ -16,7 +16,8 @@ use debug::dprintf;
 use fbl::RefPtr;
 use zx_status::Status;
 
-use crate::arm_smmu::common::{ArmSmmuMode, PAGE_SHIFT, SmmuEnv, ZX_MAX_NAME_LEN};
+pub(in crate::arm_smmu) use crate::arm_smmu::common::mmio::dump_reg;
+use crate::arm_smmu::common::{ArmSmmuMode, PAGE_SHIFT, ZX_MAX_NAME_LEN};
 use crate::arm_smmu::v2::registers::gr0::{
     Cr0, Cr2, Idr0, Idr1, Idr2, Idr7, S2cr, S2crBypass, S2crFault, S2crTranslation, S2crType, Smr,
 };
@@ -28,7 +29,6 @@ use crate::arm_smmu::v2::registers::s1cbr::{
     Sctlr, Tcr, Tcr2, Tcr32Bit, Tcr64Bit, TcrExt32Bit, Ttbr0_32Bit, Ttbr0_64Bit, Ttbr0Ext32Bit,
     Ttbr1_32Bit, Ttbr1_64Bit, Ttbr1Ext32Bit,
 };
-use crate::arm_smmu::v2::registers::{FieldDesc, SmmuMmio};
 use crate::arm_smmu::v2::smmu::{INSTANCES, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf};
 use crate::arm_smmu::v2::smmu_bti::SmmuV2Bti;
 use crate::arm_smmu::v2::smmu_pmt::SmmuV2Pmt;
@@ -173,93 +173,6 @@ fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32
         i += 1;
     }
     Ok(ret)
-}
-
-/// Formats and prints a register and its bitfields to the kernel console.
-pub(in crate::arm_smmu) fn dump_reg(
-    tag: &str,
-    raw_val: u64,
-    byte_width: usize,
-    reg_offset: u32,
-    fields: &[FieldDesc],
-    base: &SmmuMmio,
-    ilvl: usize,
-) {
-    let indent = ilvl * 2;
-    let paddr = SmmuEnv::periph_vaddr_to_paddr(base.base()).wrapping_add(reg_offset as u64);
-    dprintf!(ALWAYS, "{:indent$}{} : [{:#x}]\n", "", tag, paddr, indent = indent);
-
-    // Size the name column from the fields which are printed below. RSVDZ fields (which have no
-    // name) and the `__resN` reserved fields are not printed, so they do not widen the column.
-    let mut max_name_width = "raw".len();
-    for f in fields {
-        if !f.name.is_empty() && !f.name.starts_with("__res") {
-            max_name_width = max_name_width.max(f.name.len());
-        }
-    }
-
-    let msb = ((byte_width * 8) - 1) as u32;
-    if byte_width == 8 {
-        dprintf!(
-            ALWAYS,
-            "{:indent$}[{:2}:{:2}] : {:>width$} : {:#018x} ({})\n",
-            "",
-            msb,
-            0,
-            "raw",
-            raw_val,
-            raw_val,
-            indent = indent,
-            width = max_name_width
-        );
-    } else {
-        dprintf!(
-            ALWAYS,
-            "{:indent$}[{:2}:{:2}] : {:>width$} : {:#010x} ({})\n",
-            "",
-            msb,
-            0,
-            "raw",
-            raw_val as u32,
-            raw_val as u32,
-            indent = indent,
-            width = max_name_width
-        );
-    }
-
-    for f in fields {
-        if !f.name.is_empty() && !f.name.starts_with("__res") {
-            let val = f.extract(raw_val);
-            if byte_width == 8 {
-                dprintf!(
-                    ALWAYS,
-                    "{:indent$}[{:2}:{:2}] : {:>width$} : {:#018x} ({})\n",
-                    "",
-                    f.msb,
-                    f.lsb,
-                    f.name,
-                    val,
-                    val,
-                    indent = indent,
-                    width = max_name_width
-                );
-            } else {
-                dprintf!(
-                    ALWAYS,
-                    "{:indent$}[{:2}:{:2}] : {:>width$} : {:#010x} ({})\n",
-                    "",
-                    f.msb,
-                    f.lsb,
-                    f.name,
-                    val as u32,
-                    val as u32,
-                    indent = indent,
-                    width = max_name_width
-                );
-            }
-        }
-    }
-    dprintf!(ALWAYS, "\n");
 }
 
 impl SmmuV2 {

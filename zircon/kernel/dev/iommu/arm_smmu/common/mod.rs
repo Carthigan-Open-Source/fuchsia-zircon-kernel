@@ -10,9 +10,12 @@
 pub(crate) mod constants;
 pub(crate) mod device_aspace;
 pub(crate) mod env;
+pub(crate) mod irq;
+pub(crate) mod mmio;
 pub(crate) mod page_cache;
 pub(crate) mod smmu_mode;
 pub(crate) mod translation_table;
+pub(crate) mod utils;
 pub(crate) mod vmsav8_64;
 
 #[cfg(is_kernel)]

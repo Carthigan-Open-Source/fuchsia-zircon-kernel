@@ -22,6 +22,8 @@ pub(crate) mod unit_tests;
 pub(crate) mod utils;
 
 #[cfg(any(ktest, not(is_kernel)))]
+pub(crate) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
+#[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use context_bank::ContextBank;
 pub(crate) use smmu::{SmmuV2, ZbiDcfgArmSmmuV2Driver};
 pub(crate) use smmu_bti::SmmuV2Bti;
@@ -30,8 +32,8 @@ pub(crate) use smmu_pmt::SmmuV2Pmt;
 pub(crate) use stream_match_reg::StreamMatchRegGroup;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use utils::{
-    AddrMode, Bitmask128, BtiMode, SmrValue, addr_mode_to_string, arm_cbar_type_to_string,
-    arm_s2cr_type_to_string, arm_smmu_mode_to_string, bti_mode_to_string, smr_intersects,
+    AddrMode, SmrValue, addr_mode_to_string, arm_cbar_type_to_string, arm_s2cr_type_to_string,
+    arm_smmu_mode_to_string, smr_intersects,
 };
 #[cfg(any(ktest, not(is_kernel)))]
 pub(in crate::arm_smmu) use utils::{SmmuController, SmmuParams};
