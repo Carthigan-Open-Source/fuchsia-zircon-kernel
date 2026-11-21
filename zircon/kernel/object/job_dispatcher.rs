@@ -4,44 +4,41 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::Name;
 use super::channel_dispatcher::ChannelDispatcher;
 use super::dispatcher::DispatcherOps;
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
-use super::job_dispatcher_ffi::{
-    cpp_job_dispatcher_accumulate_exited_process_stats_locked, cpp_job_dispatcher_alloc,
-    cpp_job_dispatcher_create_debug_exceptionate, cpp_job_dispatcher_enumerate_children,
-    cpp_job_dispatcher_enumerate_children_recursive, cpp_job_dispatcher_exceptionate,
-    cpp_job_dispatcher_get_info, cpp_job_dispatcher_get_policy,
-    cpp_job_dispatcher_get_runtime_stats, cpp_job_dispatcher_kill_job_with_kill_on_oom,
-    cpp_job_dispatcher_lookup_job_by_id, cpp_job_dispatcher_lookup_process_by_id,
-    cpp_job_dispatcher_set_basic_policy_v1, cpp_job_dispatcher_set_basic_policy_v2,
-    cpp_job_dispatcher_set_kill_on_oom, cpp_job_dispatcher_set_timer_slack_policy,
-    cpp_job_dispatcher_shutdown_exceptionates_locked,
-};
+use super::job_dispatcher_ffi::cpp_job_dispatcher_alloc;
 use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
 use super::root_job_observer::RootJobObserver;
 use super::singleton::get_root_job_dispatcher;
 use crate::counters::define_kcounter;
-use crate::ksync_kernel::TrackedCriticalMutex;
-use core::ffi::c_void;
+use crate::kernel::deadline::{DurationUnknown, SlackMode, TimerSlack};
+use crate::kernel::task_runtime_stats::TaskRuntimeStats;
+use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
+use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
-    HasRefCountUpgradeable, IsOpaqueRefCounted, Recyclable, RefPtr, SinglyLinkedList,
-    SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize,
+    Array, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    HasRefCount, HasRefCountUpgradeable, InlineArray, IsOpaqueRefCounted, Recyclable, RefPtr,
+    SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
 };
-use ksync::{KMutex, LOCK_FLAGS_NESTABLE, LockToken, guarded};
+use ksync::{KMutex, LOCK_FLAGS_NESTABLE, guarded};
 use object_constants_rs as object_constants;
-use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init, stack_try_pin_init};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_JOB_RIGHTS, ZX_JOB_NO_JOBS, ZX_JOB_NO_PROCESSES, ZX_JOB_TERMINATED, ZX_MAX_NAME_LEN,
-    ZX_OBJ_TYPE_JOB, ZX_OBJECT_SIGNAL_6, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL, zx_koid_t,
-    zx_policy_basic_v1_t, zx_policy_basic_v2_t, zx_policy_timer_slack_t, zx_rights_t, zx_signals_t,
+    ZX_DEFAULT_JOB_RIGHTS, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT,
+    ZX_EXCEPTION_CHANNEL_TYPE_JOB, ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER, ZX_JOB_NO_JOBS,
+    ZX_JOB_NO_PROCESSES, ZX_JOB_TERMINATED, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_JOB, ZX_OBJECT_SIGNAL_6,
+    ZX_POL_OVERRIDE_DENY, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL, ZX_TASK_RETCODE_OOM_KILL,
+    ZX_TIMER_SLACK_CENTER, ZX_TIMER_SLACK_EARLY, ZX_TIMER_SLACK_LATE, zx_info_job_t,
+    zx_info_task_runtime_t, zx_koid_t, zx_policy_basic_v1_t, zx_policy_basic_v2_t,
+    zx_policy_timer_slack_t, zx_rights_t, zx_signals_t,
 };
 
 /// Job signal active when a job has no child jobs and no child processes.
@@ -66,7 +63,25 @@ const ROOT_JOB_MAX_HEIGHT: u32 = 32;
 /// The name assigned to the root job by [`JobDispatcher::create_root_job`].
 const ROOT_JOB_NAME: &[u8] = b"root";
 
+/// Number of debug exceptionates snapshotted without a heap allocation in
+/// [`JobDispatcher::for_each_debug_exceptionate`].
+const DEBUG_EXCEPTIONATE_INLINE_COUNT: usize = 4;
+
+/// Assume the typical set-policy call has 8 items or less.
+const POLICY_BASIC_INLINE_COUNT: usize = 8;
+
+/// Capacity of an [`OomBitJobArray`].
+const OOM_BIT_JOB_ARRAY_SIZE: usize = 8;
+
 /// Interface for walking a job/process tree.
+///
+/// # Execution Context
+///
+/// [`JobDispatcher::enumerate_children`] invokes `on_job` and `on_process` without holding the
+/// job's lock so callbacks may perform user copies, whereas
+/// [`JobDispatcher::enumerate_children_recursive`] invokes them while holding all ancestor
+/// `JobDispatcher` `CriticalMutex` locks so callbacks must not fault on user copies or acquire
+/// unordered ancestor job locks.
 pub trait JobEnumerator {
     /// Visits a job. If `on_job` returns false, the enumeration stops.
     fn on_job(&mut self, _job: &JobDispatcher) -> bool {
@@ -96,6 +111,66 @@ enum State {
     Killing,
     /// Every child is gone and `ZX_JOB_TERMINATED` has been raised.
     Dead,
+}
+
+/// References to the live children of a job, collected under the job lock and released by the
+/// caller once the lock has been dropped. See [`JobDispatcher::for_each_child_in_locked`].
+struct LiveRefsArray<T: HasRefCount + Recyclable> {
+    /// Uninitialized-capable backing allocation; elements in `0..len` are initialized.
+    buf: Array<MaybeUninit<RefPtr<T>>>,
+    /// Number of initialized elements in `buf[..len]`; always `<= buf.len()`.
+    len: usize,
+}
+
+impl<T: HasRefCount + Recyclable> LiveRefsArray<T> {
+    /// Creates an empty `LiveRefsArray` without allocating.
+    const fn new() -> Self {
+        Self { buf: Array::new(), len: 0 }
+    }
+
+    /// Allocates uninitialized storage for up to `capacity` `RefPtr<T>`s.
+    fn try_with_capacity(capacity: usize) -> Result<Self, kalloc::AllocError> {
+        Ok(Self { buf: Array::<RefPtr<T>>::try_new_uninit_slice(capacity)?, len: 0 })
+    }
+
+    /// Appends `item` into the next uninitialized slot without running drop glue.
+    ///
+    /// # Safety
+    ///
+    /// `self.len` must be strictly less than `self.buf.len()`.
+    #[inline]
+    unsafe fn push_unchecked(&mut self, item: RefPtr<T>) {
+        debug_assert!(self.len < self.buf.len());
+        // SAFETY: The caller guarantees `self.len < self.buf.len()`.
+        let slot = unsafe { self.buf.get_unchecked_mut(self.len) };
+        slot.write(item);
+        self.len += 1;
+    }
+}
+
+impl<T: HasRefCount + Recyclable> Default for LiveRefsArray<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: HasRefCount + Recyclable> core::ops::Deref for LiveRefsArray<T> {
+    type Target = [RefPtr<T>];
+
+    #[inline]
+    fn deref(&self) -> &[RefPtr<T>] {
+        // SAFETY: `self.len <= self.buf.len()` and every element in `0..self.len` was initialized
+        // by `push_unchecked`.
+        unsafe { self.buf.get_unchecked(..self.len).assume_init_ref() }
+    }
+}
+
+impl<T: HasRefCount + Recyclable> Drop for LiveRefsArray<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.len <= self.buf.len()` and every element in `0..self.len` was initialized
+        // by `push_unchecked` and has not yet been dropped.
+        unsafe { self.buf.get_unchecked_mut(..self.len).assume_init_drop() };
+    }
 }
 
 /// A job's raw (non-owning) list of child jobs.
@@ -134,12 +209,133 @@ type RawProcessList =
 /// Owning list of processes still to be killed, used by [`JobDispatcher::kill`].
 type ProcessList = SinglyLinkedList<RefPtr<ProcessDispatcher>, ProcessDispatcherJobListTag>;
 
+/// Fixed-capacity collection of OOM-kill candidates; see
+/// [`JobDispatcher::collect_jobs_with_oom_bit`].
+struct OomBitJobArray {
+    /// Uninitialized backing slots; elements in `0..count` are initialized.
+    jobs: [MaybeUninit<RefPtr<JobDispatcher>>; OOM_BIT_JOB_ARRAY_SIZE],
+    /// Number of initialized elements in `jobs[..count]`; always `<= OOM_BIT_JOB_ARRAY_SIZE`.
+    count: usize,
+}
+
+impl OomBitJobArray {
+    /// Creates an empty `OomBitJobArray` without initializing its backing slots.
+    const fn new() -> Self {
+        Self { jobs: [const { MaybeUninit::uninit() }; OOM_BIT_JOB_ARRAY_SIZE], count: 0 }
+    }
+
+    /// Returns whether `self` has reached its fixed capacity.
+    #[inline]
+    const fn is_full(&self) -> bool {
+        self.count >= OOM_BIT_JOB_ARRAY_SIZE
+    }
+
+    /// Appends `job` into the next uninitialized slot without running drop glue.
+    ///
+    /// # Safety
+    ///
+    /// `self.count` must be strictly less than [`OOM_BIT_JOB_ARRAY_SIZE`].
+    #[inline]
+    unsafe fn push_unchecked(&mut self, job: RefPtr<JobDispatcher>) {
+        debug_assert!(self.count < OOM_BIT_JOB_ARRAY_SIZE);
+        // SAFETY: The caller guarantees `self.count < OOM_BIT_JOB_ARRAY_SIZE`.
+        let slot = unsafe { self.jobs.get_unchecked_mut(self.count) };
+        slot.write(job);
+        self.count += 1;
+    }
+}
+
+impl Default for OomBitJobArray {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::ops::Deref for OomBitJobArray {
+    type Target = [RefPtr<JobDispatcher>];
+
+    #[inline]
+    fn deref(&self) -> &[RefPtr<JobDispatcher>] {
+        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
+        // initialized by `push_unchecked`.
+        unsafe { self.jobs.get_unchecked(..self.count).assume_init_ref() }
+    }
+}
+
+impl core::ops::DerefMut for OomBitJobArray {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [RefPtr<JobDispatcher>] {
+        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
+        // initialized by `push_unchecked`.
+        unsafe { self.jobs.get_unchecked_mut(..self.count).assume_init_mut() }
+    }
+}
+
+impl Drop for OomBitJobArray {
+    fn drop(&mut self) {
+        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
+        // initialized by `push_unchecked` and has not yet been dropped.
+        unsafe { self.jobs.get_unchecked_mut(..self.count).assume_init_drop() };
+    }
+}
+
 /// Returns whether `obj` is currently linked into the list identified by `Tag`.
 fn in_container<T, Tag>(obj: &T) -> bool
 where
     T: DoublyLinkedListContainable<T, Tag>,
 {
     DoublyLinkedListContainable::<T, Tag>::get_node(obj).in_container()
+}
+
+/// Sorts `slice` in-place using `compare`, preserving the relative order of equal elements.
+fn stable_sort_by<T, F>(slice: &mut [T], mut compare: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && compare(&slice[j - 1], &slice[j]) == Ordering::Greater {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+/// `DebugExceptionate` is a specialization for [`Exceptionate`] because we allow multiple debug
+/// exception channels on a job. Rather than being statically owned, its lifecycle is dynamically
+/// managed by [`JobDispatcher::create_debug_exceptionate`].
+#[ref_counted]
+#[derive(Recyclable, DoublyLinkedListContainable)]
+#[pin_data]
+#[repr(C)]
+struct DebugExceptionate {
+    /// The `ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER` exceptionate itself.
+    #[pin]
+    exceptionate: Exceptionate,
+    /// Node through which the owning job links this entry into its `debug_exceptionates` list.
+    #[pin]
+    #[dll_node]
+    node: DoublyLinkedListNode<DebugExceptionate>,
+}
+
+impl DebugExceptionate {
+    /// Allocates a new `DebugExceptionate` of the given exception channel type.
+    fn try_create(exception_type: u32) -> Result<RefPtr<Self>, kalloc::AllocError> {
+        fbl::pin_make_ref_counted!(DebugExceptionate {
+            exceptionate <- Exceptionate::new(exception_type),
+            node: DoublyLinkedListNode::new(),
+        })
+    }
+}
+
+impl core::ops::Deref for DebugExceptionate {
+    type Target = Exceptionate;
+
+    /// Lets a `DebugExceptionate` be used wherever a plain [`Exceptionate`] is expected.
+    #[inline]
+    fn deref(&self) -> &Exceptionate {
+        &self.exceptionate
+    }
 }
 
 /// Internal state storage for [`JobDispatcher`].
@@ -157,16 +353,26 @@ pub struct JobDispatcherState {
     /// The parent job, or `None` for the root job. Set once at construction.
     parent: Option<RefPtr<JobDispatcher>>,
 
+    /// The user-friendly job name. For debug purposes only. That
+    /// is, there is no mechanism to mint a handle to a job via this name.
+    #[pin]
+    name: Name<ZX_MAX_NAME_LEN>,
+
     /// The code passed to [`JobDispatcher::kill`], reported through `ZX_INFO_JOB`.
     #[guarded_by(lock)]
     return_code: i64,
     /// Lifecycle state; only ever advances `Ready` -> `Killing` -> `Dead`.
     #[guarded_by(lock)]
     state: State,
+    /// Whether this job volunteers to be killed by [`JobDispatcher::kill_job_with_kill_on_oom`].
+    ///
+    /// TODO(cpu): The OOM kill system is incomplete, see https://fxbug.dev/42107677 for details.
+    #[guarded_by(lock)]
+    kill_on_oom: bool,
 
     /// Access to the pointers in these lists, especially any promotions to
     /// `RefPtr`, must be handled very carefully, because the children can die
-    /// even when `lock` is held. See [`JobDispatcher::take_each_child_locked`] for more details
+    /// even when `lock` is held. See [`JobDispatcher::for_each_child_in_locked`] for more details
     /// and for a safe way to enumerate them.
     #[pin]
     #[guarded_by(lock)]
@@ -175,6 +381,23 @@ pub struct JobDispatcherState {
     #[pin]
     #[guarded_by(lock)]
     procs: RawProcessList,
+
+    /// The policy inherited by every child; frozen once the job has children.
+    #[guarded_by(lock)]
+    policy: JobPolicy,
+
+    /// The `ZX_EXCEPTION_CHANNEL_TYPE_JOB` exceptionate, which has its own lock.
+    #[pin]
+    exceptionate: Exceptionate,
+    /// The debugger exceptionates created by [`JobDispatcher::create_debug_exceptionate`],
+    /// pruned of disconnected entries on every walk.
+    #[pin]
+    #[guarded_by(lock)]
+    debug_exceptionates: DoublyLinkedList<RefPtr<DebugExceptionate>>,
+
+    /// Aggregated runtime stats for processes that have exited.
+    #[guarded_by(lock)]
+    exited_process_runtime_stats: TaskRuntimeStats,
 
     /// Node through which the parent job links this job into its raw `jobs` list; exclusively
     /// accessed under the parent job's `lock`.
@@ -185,8 +408,10 @@ pub struct JobDispatcherState {
     /// [`State::Ready`] under the parent job's `lock`.
     list_node: SinglyLinkedListNode<JobDispatcher>,
 
-    /// Nestable because every job shares one lock class and recursive tree walks hold a parent's
-    /// lock while acquiring a child's, ordered by [`JobDispatcher::lock_order`].
+    /// Nestable because every job shares one lock class and the tree walks
+    /// ([`JobDispatcher::collect_jobs_with_oom_bit`],
+    /// [`JobDispatcher::enumerate_children_recursive`]) hold a parent's lock while acquiring a
+    /// child's, ordered by [`JobDispatcher::lock_order`].
     #[mutex(flags = LOCK_FLAGS_NESTABLE)]
     lock: KMutex<TrackedCriticalMutex>,
 }
@@ -205,6 +430,7 @@ impl JobDispatcherState {
     /// allocating).
     pub(super) fn init(
         parent: Option<RefPtr<JobDispatcher>>,
+        policy: JobPolicy,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         let max_height = parent.as_ref().map_or(ROOT_JOB_MAX_HEIGHT, |p| {
             p.max_height().checked_sub(1).expect("parent job cannot have children")
@@ -213,10 +439,16 @@ impl JobDispatcherState {
             canary: Canary::new(),
             max_height,
             parent,
+            name <- Name::init(),
             return_code: 0.into(),
             state: State::Ready.into(),
+            kill_on_oom: false.into(),
             jobs <- ksync::kcell_init(DoublyLinkedList::new()),
             procs <- ksync::kcell_init(DoublyLinkedList::new()),
+            policy: policy.into(),
+            exceptionate <- Exceptionate::new(ZX_EXCEPTION_CHANNEL_TYPE_JOB),
+            debug_exceptionates <- ksync::kcell_init(DoublyLinkedList::new()),
+            exited_process_runtime_stats: TaskRuntimeStats::default().into(),
             raw_list_node: DoublyLinkedListNode::new(),
             list_node: SinglyLinkedListNode::new(),
             lock <- KMutex::init(),
@@ -290,21 +522,14 @@ impl JobDispatcher {
         ZX_DEFAULT_JOB_RIGHTS
     }
 
-    /// Asserts that `self.state()` carries a live `JOBD` canary.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once remaining C++ `JobDispatcher` methods move to
-    /// Rust.
-    pub(super) fn assert_canary(&self) {
-        self.state().canary.assert();
-    }
-
     /// Unlinks this job from its parent and, if that was the parent's last child, finishes the
     /// parent's dead transition.
     ///
     /// Called from the C++ destructor before [`JobDispatcherState`] is dropped. The job must still
     /// be a complete, shared object at that point: until it has left the parent's `jobs` list, a
-    /// tree walk holding the parent's lock can reach it and only then learn from the failed
-    /// refcount upgrade that it is dying.
+    /// tree walk holding the parent's lock can reach it (and, in
+    /// [`Self::collect_jobs_with_oom_bit`], lock it) and only then learn from the failed refcount
+    /// upgrade that it is dying.
     ///
     /// # Safety
     ///
@@ -322,8 +547,71 @@ impl JobDispatcher {
     /// build an increasing counter by inverting the max_height. We add 1 to the counter just so
     /// the order value of 0 is reserved for the default order when the lock is acquired without an
     /// order being specified.
-    pub(super) fn lock_order(&self) -> u32 {
-        ROOT_JOB_MAX_HEIGHT - self.max_height() + 1
+    fn lock_order(&self) -> usize {
+        (ROOT_JOB_MAX_HEIGHT - self.max_height() + 1) as usize
+    }
+
+    /// Calls the provided `func` on all live elements of `children`, which must be one of `jobs`
+    /// or `procs`. Stops iterating early if `func` returns an error, returning that error from
+    /// this method. `lock` must be held when calling this method, and it will still be held while
+    /// the callback is called.
+    ///
+    /// The returned [`LiveRefsArray`] needs to be destructed when `lock` is not held anymore. The
+    /// recommended pattern is:
+    ///
+    /// ```rust
+    ///  let refs: LiveRefsArray<_>;
+    ///  {
+    ///      ksync::lock!(let guard = self.state().lock_lock());
+    ///      (refs, result) = for_each_child_in_locked(guard.jobs(), ...);
+    ///  }
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// `children` must be the `jobs` or `procs` list of a `JobDispatcherState` whose `lock` the
+    /// caller holds (projected from a live guard of that lock), and `func` must keep that `lock`
+    /// continuously held and must not mutate `children`.
+    unsafe fn for_each_child_in_locked<T, Tag>(
+        children: &DoublyLinkedList<NonNull<T>, Tag, TrackingSize>,
+        mut func: impl FnMut(&RefPtr<T>) -> Result<(), Status>,
+    ) -> (LiveRefsArray<T>, Result<(), Status>)
+    where
+        T: HasRefCount
+            + Recyclable
+            + HasRefCountUpgradeable
+            + IsOpaqueRefCounted
+            + DoublyLinkedListContainable<T, Tag>,
+    {
+        let count = children.len();
+
+        if count == 0 {
+            return (LiveRefsArray::default(), Ok(()));
+        }
+
+        let Ok(mut refs) = LiveRefsArray::<T>::try_with_capacity(count) else {
+            return (LiveRefsArray::default(), Err(Status::NO_MEMORY));
+        };
+
+        let visit = |cref: RefPtr<T>| {
+            let result = func(&cref);
+            // As part of our contract with take_each_child_locked we must not
+            // destroy the `cref` we were given, as it might be the last reference to
+            // the object. Therefore we keep the reference alive in the `refs` array
+            // and pass the responsibility of releasing them outside the lock to the
+            // caller.
+            // SAFETY: `count` was read from `children.len()` (`TrackingSize`) under the `lock`
+            // that guards `children`, and `for_each_child_in_locked`'s safety contract requires
+            // `func` to keep that `lock` continuously held without mutating `children`, so
+            // `take_each_child_locked` invokes `visit` at most `count == refs.buf.len()` times and
+            // `refs.len < refs.buf.len()` holds on every call.
+            unsafe { refs.push_unchecked(cref) };
+            result
+        };
+        // SAFETY: The caller guarantees that `children` is projected from a held `lock`, and
+        // `visit` retains every `RefPtr` in `refs` without mutating `children`.
+        let result = unsafe { Self::take_each_child_locked(children, visit) };
+        (refs, result)
     }
 
     /// Calls the provided `func` on all live elements of `children`, which must be one of `jobs`
@@ -439,7 +727,7 @@ impl JobDispatcher {
     }
 
     /// Returns the maximum depth of the job tree below this job.
-    pub fn max_height(&self) -> u32 {
+    fn max_height(&self) -> u32 {
         self.state().max_height
     }
 
@@ -531,15 +819,7 @@ impl JobDispatcher {
             let _ = unsafe { guard.as_mut().procs_mut().erase(process) };
 
             // Aggregate runtime stats from exiting process.
-            let stats = process.get_task_runtime_stats();
-            // SAFETY: `guard` holds `self.state().lock` (`get_lock()`), which protects C++
-            // `exited_process_runtime_stats_`.
-            unsafe {
-                cpp_job_dispatcher_accumulate_exited_process_stats_locked(
-                    zr::ToMutPtr::to_mut_ptr(self),
-                    &stats,
-                );
-            }
+            *guard.as_mut().exited_process_runtime_stats_mut() += process.get_task_runtime_stats();
             let token_guard = guard.as_token_guard();
             self.update_signals_locked(&token_guard);
             should_die = self.is_ready_for_dead_transition_locked(&token_guard);
@@ -639,12 +919,9 @@ impl JobDispatcher {
                 ksync::lock!(let mut guard = current.state().lock_lock());
                 debug_assert_eq!(*guard.state(), State::Killing);
                 *guard.as_mut().state_mut() = State::Dead;
-                // SAFETY: `guard` holds `current.state().lock` (`get_lock()`), which protects C++
-                // `debug_exceptionates_`.
-                unsafe {
-                    cpp_job_dispatcher_shutdown_exceptionates_locked(zr::ToMutPtr::to_mut_ptr(
-                        current,
-                    ));
+                current.state().exceptionate.shutdown();
+                for debug_exceptionate in guard.debug_exceptionates().forward_iter() {
+                    debug_exceptionate.shutdown();
                 }
                 current.update_state_locked(guard.token(), 0, ZX_JOB_TERMINATED);
             }
@@ -680,6 +957,84 @@ impl JobDispatcher {
         }
 
         self.update_state_locked(guard.token(), clear, set);
+    }
+
+    /// Returns a copy of this job's policy.
+    ///
+    /// Must not be called with this job's lock held.
+    pub fn get_policy(&self) -> JobPolicy {
+        // This may be called on a child job from inside an `enumerate_children_recursive`
+        // callback, with the ancestors' (nestable) locks already held, so acquire our lock with
+        // its position in the tree as the lock order.
+        ksync::lock!(
+            let guard = self.state().lock_lock_policy_with::<CriticalMutexOrderedPolicy>(
+                self.lock_order()
+            )
+        );
+        *guard.policy()
+    }
+
+    /// Kills its lowest child job that has `kill_on_oom` set.
+    /// Returns false if no alive child job had `kill_on_oom` set.
+    pub fn kill_job_with_kill_on_oom(&self) -> bool {
+        // Get list of jobs with kill bit set.
+        let mut oom_jobs = OomBitJobArray::new();
+        self.collect_jobs_with_oom_bit(&mut oom_jobs);
+        if oom_jobs.is_empty() {
+            kprint::kprintln!("OOM: no jobs with kill_on_oom found");
+            return false;
+        }
+
+        // Sort `oom_jobs` in descending order by max height.
+        stable_sort_by(&mut oom_jobs, |a, b| b.max_height().cmp(&a.max_height()));
+
+        // Kill lowest to highest until we find something to kill.
+        for job in oom_jobs.iter().rev() {
+            if job.kill(ZX_TASK_RETCODE_OOM_KILL) {
+                let mut name = [0u8; ZX_MAX_NAME_LEN];
+                let status = job.get_name(&mut name);
+                debug_assert!(status.is_ok());
+                kprint::kprintln!("OOM: killing {:u} '{:s}'", job.get_koid(), &name[..]);
+                return true;
+            }
+        }
+
+        kprint::kprintln!("OOM: no job found to kill");
+        false
+    }
+
+    /// Collects all jobs with `kill_on_oom` set up to the maximum fixed size of an
+    /// [`OomBitJobArray`]. `RefPtr`s stored in `into` must be released once the corresponding job
+    /// lock has been released.
+    fn collect_jobs_with_oom_bit(&self, into: &mut OomBitJobArray) {
+        // As collect_jobs_with_oom_bit will recurse we need to give a lock order to the guard.
+        ksync::lock!(
+            let guard = self.state().lock_lock_policy_with::<CriticalMutexOrderedPolicy>(
+                self.lock_order()
+            )
+        );
+
+        if *guard.kill_on_oom() {
+            if into.is_full() {
+                kprint::kprintln!("OOM: skipping some jobs, exceeded max count");
+                return;
+            }
+
+            // SAFETY: `self` is either the job the caller holds a reference to or a child reached
+            // through its parent's `jobs` list while holding the parent's lock, which the child's
+            // destructor must acquire (in `remove_child_job`) before its memory is released.
+            let cref = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(core::ptr::from_ref(self)) };
+            let Some(cref) = cref else {
+                return;
+            };
+            // SAFETY: `into.is_full()` returned `false` above and `into` has not been modified
+            // since, so `into.count < OOM_BIT_JOB_ARRAY_SIZE`.
+            unsafe { into.push_unchecked(cref) };
+        }
+
+        for job in guard.jobs().forward_iter() {
+            job.collect_jobs_with_oom_bit(into);
+        }
     }
 
     /// Terminate the child processes and jobs. Returns `false` if the job is already
@@ -786,373 +1141,128 @@ impl JobDispatcher {
         self.kill(ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL);
     }
 
-    /// Returns whether this job currently has no child jobs or child processes.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `CanSetPolicy()` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock`, held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields.
-    pub(super) unsafe fn can_set_policy_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-    ) -> bool {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        // Can't set policy when there are active processes or jobs. This constraint ensures that a
-        // process's policy cannot change over its lifetime. Because a process's policy cannot
+    /// Returns whether the job that `guard` locks may have its policy changed.
+    fn can_set_policy_locked(guard: &JobDispatcherStateLockTokenGuard<'_, '_>) -> bool {
+        // Can't set policy when there are active processes or jobs. This constraint ensures that
+        // a process's policy cannot change over its lifetime.  Because a process's policy cannot
         // change, the risk of TOCTOU bugs is reduced and we are free to apply policy at the
         // ProcessDispatcher without having to walk up the tree to its containing job.
         guard.procs().is_empty() && guard.jobs().is_empty()
     }
 
-    /// Returns this job's return code under `token`.
+    /// Set basic policy. `mode` is either ZX_JOB_POL_RELATIVE or ZX_JOB_POL_ABSOLUTE and
+    /// `in_policy` is an array of policies.
     ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `GetInfo()` moves to Rust.
+    /// It is an error to set policy on a non-empty job, i.e. a job with one or more sub-jobs or
+    /// processes.
     ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock`, held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields.
-    pub(super) unsafe fn return_code_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-    ) -> i64 {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        *guard.return_code()
-    }
-
-    /// Returns whether this job is killing or dead under `token`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `GetInfo()` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock`, held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields.
-    pub(super) unsafe fn is_exited_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-    ) -> bool {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        *guard.state() == State::Dead || *guard.state() == State::Killing
-    }
-
-    /// Returns the number of entries in this job's child job list under `token`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `ForEachChildInLocked` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock`, held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields.
-    pub(super) unsafe fn job_count_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-    ) -> usize {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        guard.jobs().len()
-    }
-
-    /// Returns the number of entries in this job's child process list under `token`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `ForEachChildInLocked` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock`, held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields.
-    pub(super) unsafe fn process_count_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-    ) -> usize {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        guard.procs().len()
-    }
-
-    /// Upgrades each live child job of this job and passes ownership of its reference to `func`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `ForEachChildInLocked` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock` (held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields), and `func` must keep `self.state().lock` continuously
-    /// held, must not mutate `self.state().jobs`, and must retain each exported reference until
-    /// `self.state().lock` is released.
-    pub(super) unsafe fn take_each_child_job_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-        mut func: impl FnMut(*mut JobDispatcher) -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        // SAFETY: `guard` holds `self.state().lock`, and `func` keeps the lock held, does not
-        // mutate `jobs`, and retains each exported `RefPtr` until the lock is dropped.
-        unsafe {
-            Self::take_each_child_locked(guard.jobs(), |cref| {
-                func(RefPtr::into_raw(cref).cast_mut())
-            })
-        }
-    }
-
-    /// Upgrades each live child process of this job and passes ownership of its reference to
-    /// `func`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `ForEachChildInLocked` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock` (held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields), and `func` must keep `self.state().lock` continuously
-    /// held, must not mutate `self.state().procs`, and must retain each exported reference until
-    /// `self.state().lock` is released.
-    pub(super) unsafe fn take_each_child_process_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-        mut func: impl FnMut(*mut ProcessDispatcher) -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        // SAFETY: `guard` holds `self.state().lock`, and `func` keeps the lock held, does not
-        // mutate `procs`, and retains each exported `RefPtr` until the lock is dropped.
-        unsafe {
-            Self::take_each_child_locked(guard.procs(), |cref| {
-                func(RefPtr::into_raw(cref).cast_mut())
-            })
-        }
-    }
-
-    /// Visits each raw child job pointer in this job's child job list under `token`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `CollectJobsWithOOMBit()` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock` (held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields). `func` must keep `self.state().lock` continuously
-    /// held, must not mutate `self.state().jobs`, must not retain `child` past lock release, and
-    /// because `child` may have `ref_count == 0` (blocked on `self.state().lock` in its destructor
-    /// before member teardown), `func` must not increment `child`'s refcount directly and may only
-    /// promote `child` to a `RefPtr` via `MakeRefPtrUpgradeFromRaw` while holding
-    /// `self.state().lock`.
-    pub(super) unsafe fn for_each_raw_job_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-        mut func: impl FnMut(*mut JobDispatcher),
-    ) {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        for child in guard.jobs().forward_iter() {
-            func(zr::ToMutPtr::to_mut_ptr(child));
-        }
-    }
-
-    /// Visits each raw child process pointer in this job's child process list under `token`.
-    ///
-    /// TODO(https://fxbug.dev/542282806): Remove once `GetTaskRuntimeStats()` moves to Rust.
-    ///
-    /// # Safety
-    ///
-    /// `token` must belong to `self.state().lock` (held by the caller with no live mutable borrows
-    /// of `self.state()`'s guarded fields). `func` must keep `self.state().lock` continuously
-    /// held, must not mutate `self.state().procs`, must not retain `child` past lock release, and
-    /// because `child` may have `ref_count == 0` (blocked on `self.state().lock` in its destructor
-    /// before member teardown), `func` must not form a `RefPtr` or increment `child`'s refcount
-    /// directly.
-    pub(super) unsafe fn for_each_raw_process_locked_ffi(
-        &self,
-        token: &LockToken<'_, JobDispatcherStateLockClass>,
-        mut func: impl FnMut(*const ProcessDispatcher),
-    ) {
-        debug_assert!(self.state().lock.raw_mutex().is_held());
-        // SAFETY: Guaranteed by the caller.
-        let guard = unsafe { self.state().guard_lock(token) };
-        for proc in guard.procs().forward_iter() {
-            func(proc.as_ffi());
-        }
-    }
-
-    /// Sets basic policy (v1) on this job.
+    /// V1 flavor (on its way out)
+    #[inline(never)]
     pub fn set_basic_policy_v1(
         &self,
         mode: u32,
-        policy: &[zx_policy_basic_v1_t],
+        in_policy: &[zx_policy_basic_v1_t],
     ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `JobDispatcher` and `policy` points to `policy.len()` elements.
-        let status = unsafe {
-            cpp_job_dispatcher_set_basic_policy_v1(
-                zr::ToMutPtr::to_mut_ptr(self),
-                mode,
-                policy.as_ptr(),
-                policy.len(),
-            )
-        };
-        Status::ok(status)
+        let policy_init =
+            InlineArray::<zx_policy_basic_v2_t, POLICY_BASIC_INLINE_COUNT>::init_from_slice_with(
+                in_policy,
+                |input| zx_policy_basic_v2_t {
+                    condition: input.condition,
+                    action: input.policy,
+                    flags: ZX_POL_OVERRIDE_DENY,
+                },
+            );
+        stack_try_pin_init!(let policy = policy_init);
+        let policy = policy.map_err(|_| Status::NO_MEMORY)?.into_ref();
+
+        self.set_basic_policy_v2(mode, &policy)
     }
 
-    /// Sets basic policy (v2) on this job.
+    /// Set basic policy; see [`Self::set_basic_policy_v1`].
+    ///
+    /// V2 flavor (on its way in)
     pub fn set_basic_policy_v2(
         &self,
         mode: u32,
-        policy: &[zx_policy_basic_v2_t],
+        in_policy: &[zx_policy_basic_v2_t],
     ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `JobDispatcher` and `policy` points to `policy.len()` elements.
-        let status = unsafe {
-            cpp_job_dispatcher_set_basic_policy_v2(
-                zr::ToMutPtr::to_mut_ptr(self),
-                mode,
-                policy.as_ptr(),
-                policy.len(),
-            )
-        };
-        Status::ok(status)
-    }
+        ksync::lock!(let mut guard = self.state().lock_lock());
 
-    /// Sets timer slack policy on this job.
-    pub fn set_timer_slack_policy(&self, policy: &zx_policy_timer_slack_t) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `JobDispatcher` and `policy` points to a valid struct.
-        let status = unsafe {
-            cpp_job_dispatcher_set_timer_slack_policy(
-                zr::ToMutPtr::to_mut_ptr(self),
-                core::ptr::from_ref(policy),
-            )
-        };
-        Status::ok(status)
-    }
-
-    /// Sets whether this job should be killed during out-of-memory events.
-    pub fn set_kill_on_oom(&self, value: bool) {
-        // SAFETY: `self` is a valid `JobDispatcher` reference.
-        unsafe { cpp_job_dispatcher_set_kill_on_oom(zr::ToMutPtr::to_mut_ptr(self), value) }
-    }
-
-    /// Kills the lowest child job that has `kill_on_oom` set.
-    pub fn kill_job_with_kill_on_oom(&self) -> bool {
-        // SAFETY: `self` is a valid `JobDispatcher` reference.
-        unsafe { cpp_job_dispatcher_kill_job_with_kill_on_oom(zr::ToMutPtr::to_mut_ptr(self)) }
-    }
-
-    /// Returns information about the job.
-    pub fn get_info(&self) -> zx_types::zx_info_job_t {
-        let mut info = MaybeUninit::<zx_types::zx_info_job_t>::uninit();
-        // SAFETY: `self` is valid and `info` points to uninitialized stack memory.
-        unsafe {
-            cpp_job_dispatcher_get_info(core::ptr::from_ref(self), info.as_mut_ptr());
-            info.assume_init()
+        if !Self::can_set_policy_locked(&guard.as_token_guard()) {
+            return Err(Status::BAD_STATE);
         }
+        guard.as_mut().policy_mut().add_basic_policy(mode, in_policy)
     }
 
-    /// Returns aggregate runtime stats for this job and child processes.
-    pub fn get_runtime_stats(&self) -> zx_types::zx_info_task_runtime_t {
-        // SAFETY: `self` is a valid `JobDispatcher` reference.
-        unsafe { cpp_job_dispatcher_get_runtime_stats(core::ptr::from_ref(self)) }
-    }
-
-    /// Enumerates child jobs or child processes into user buffer and returns
-    /// `(actual_count, available_count)`.
-    pub fn enumerate_children(
-        &self,
-        user_koids: crate::user_copy::UserOutPtr<zx_types::zx_koid_t>,
-        max: usize,
-        is_jobs: bool,
-    ) -> Result<(usize, usize), Status> {
-        let mut count = 0usize;
-        let mut avail = 0usize;
-        // SAFETY: `self` is a valid `JobDispatcher` reference and `user_koids` is a user pointer.
-        let status = unsafe {
-            cpp_job_dispatcher_enumerate_children(
-                core::ptr::from_ref(self),
-                user_koids.as_ptr(),
-                max,
-                is_jobs,
-                &mut count,
-                &mut avail,
-            )
-        };
-        Status::ok(status)?;
-        Ok((count, avail))
-    }
-
-    /// Returns the job's normal `Exceptionate`.
-    #[inline]
-    pub fn exceptionate(&self) -> &Exceptionate {
-        // SAFETY: `self` is a valid `JobDispatcher`, which owns `exceptionate_` for its entire
-        // lifetime.
-        unsafe { &*cpp_job_dispatcher_exceptionate(zr::ToMutPtr::to_mut_ptr(self)) }
-    }
-
-    /// Creates a debug `Exceptionate` on this job backed by `channel_handle`.
-    pub fn create_debug_exceptionate(
-        &self,
-        mut channel_handle: KernelHandle<ChannelDispatcher>,
-        thread_rights: zx_rights_t,
-        process_rights: zx_rights_t,
-    ) -> Result<(), Status> {
-        // SAFETY: `self` and `channel_handle` are valid.
-        Status::ok(unsafe {
-            cpp_job_dispatcher_create_debug_exceptionate(
-                zr::ToMutPtr::to_mut_ptr(self),
-                &mut channel_handle,
-                thread_rights,
-                process_rights,
-            )
-        })
-    }
-
-    /// Looks up a direct child job of this job given its koid.
-    #[inline]
-    pub fn lookup_job_by_id(
-        &self,
-        koid: zx_types::zx_koid_t,
-    ) -> Option<fbl::RefPtr<JobDispatcher>> {
-        // SAFETY: `self` is a valid `JobDispatcher` reference.
-        let ptr =
-            unsafe { cpp_job_dispatcher_lookup_job_by_id(zr::ToMutPtr::to_mut_ptr(self), koid) };
-        // SAFETY: `ptr` is exported via `fbl::ExportToRawPtr` with an acquired refcount, or null.
-        unsafe { fbl::RefPtr::try_from_raw(ptr) }
-    }
-
-    /// Looks up a direct child process of this job given its koid.
-    #[inline]
-    pub fn lookup_process_by_id(
-        &self,
-        koid: zx_types::zx_koid_t,
-    ) -> Option<fbl::RefPtr<ProcessDispatcher>> {
-        // SAFETY: `self` is a valid `JobDispatcher` reference.
-        let ptr = unsafe {
-            cpp_job_dispatcher_lookup_process_by_id(zr::ToMutPtr::to_mut_ptr(self), koid)
-        };
-        // SAFETY: `ptr` is exported via `fbl::ExportToRawPtr` with an acquired refcount, or null.
-        unsafe { fbl::RefPtr::try_from_raw(ptr) }
-    }
-
-    /// Returns a copy of this job's policy.
+    /// Set timer slack policy.
     ///
-    /// Must not be called with this job's lock held.
-    #[inline]
-    pub fn get_policy(&self) -> JobPolicy {
-        let mut policy = MaybeUninit::<JobPolicy>::uninit();
-        // SAFETY: `self` is a valid `JobDispatcher` reference and `&raw mut policy` points to
-        // valid, aligned stack storage that `cpp_job_dispatcher_get_policy` unconditionally
-        // initializes before returning.
-        unsafe {
-            cpp_job_dispatcher_get_policy(core::ptr::from_ref(self), &raw mut policy);
-            policy.assume_init()
+    /// `policy.min_slack` must be >= 0.
+    ///
+    /// `policy.default_mode` must be one of ZX_TIMER_SLACK_CENTER, ZX_TIMER_SLACK_EARLY,
+    /// ZX_TIMER_SLACK_LATE.
+    ///
+    /// It is an error to set policy on a non-empty job, i.e. a job with one or more sub-jobs or
+    /// processes.
+    pub fn set_timer_slack_policy(&self, policy: &zx_policy_timer_slack_t) -> Result<(), Status> {
+        ksync::lock!(let mut guard = self.state().lock_lock());
+
+        if !Self::can_set_policy_locked(&guard.as_token_guard()) {
+            return Err(Status::BAD_STATE);
         }
+
+        // Is the policy valid?
+        if policy.min_slack < 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let new_mode = match policy.default_mode {
+            ZX_TIMER_SLACK_CENTER => SlackMode::Center,
+            ZX_TIMER_SLACK_EARLY => SlackMode::Early,
+            ZX_TIMER_SLACK_LATE => SlackMode::Late,
+            _ => return Err(Status::INVALID_ARGS),
+        };
+
+        let old_slack = guard.policy().get_timer_slack();
+        let new_amount = old_slack.amount().0.max(policy.min_slack);
+        let new_slack = TimerSlack::new(DurationUnknown(new_amount), new_mode);
+
+        guard.as_mut().policy_mut().set_timer_slack(new_slack);
+
+        Ok(())
+    }
+
+    /// Enumerates the direct (non recursive) children and invokes `je` methods on
+    /// each node. The `je` methods are invoked without the lock of this
+    /// JobDispatcher held, however a consistent atomic snapshot of children will
+    /// be given. Returns false if any methods of `je` return false; returns true
+    /// otherwise.
+    pub fn enumerate_children(&self, je: &mut dyn JobEnumerator) -> bool {
+        self.state().canary.assert();
+
+        // Snapshot references are returned out of the lock block so they drop after `guard`.
+        let (proc_refs, jobs_refs, result) = {
+            ksync::lock!(let guard = self.state().lock_lock());
+
+            // SAFETY: `guard` holds `lock`, from which `procs` is projected.
+            let (proc_refs, status) =
+                unsafe { Self::for_each_child_in_locked(guard.procs(), |_proc| Ok(())) };
+            if status.is_ok() {
+                // SAFETY: `guard` holds `lock`, from which `jobs` is projected.
+                let (jobs_refs, status) =
+                    unsafe { Self::for_each_child_in_locked(guard.jobs(), |_job| Ok(())) };
+                (proc_refs, jobs_refs, status)
+            } else {
+                (proc_refs, LiveRefsArray::new(), status)
+            }
+        };
+
+        // With the processes and jobs collected into their respective LiveRefsArrays, we can now
+        // invoke the JobEnumerator callbacks on them. We perform this here, outside the lock,
+        // instead of directly in the for_each_child_in_locked callbacks so that the callbacks are
+        // permitted to perform user copies, or generally do actions that are not permitted whilst
+        // locks are held.
+        proc_refs.iter().all(|process| je.on_process(process))
+            && jobs_refs.iter().all(|job| je.on_job(job))
+            && result.is_ok()
     }
 
     /// Recursively walks the job/process tree and invokes `je` methods on each
@@ -1161,71 +1271,299 @@ impl JobDispatcher {
     /// otherwise.
     ///
     /// Must not be called with this job's lock held.
-    pub fn enumerate_children_recursive<E: JobEnumerator>(&self, je: &mut E) -> bool {
-        let ctx_ptr: *mut c_void = core::ptr::from_mut(je).cast();
-        // SAFETY: `self` is a valid `JobDispatcher` reference, `ctx_ptr` points to a valid `E`
-        // that can be exclusively borrowed for each callback invocation, and the C++ recursive
-        // enumeration holds the parent job locks keeping each visited `JobDispatcher` and
-        // `ProcessDispatcher` alive for the duration of the callback.
-        unsafe {
-            cpp_job_dispatcher_enumerate_children_recursive(
-                zr::ToMutPtr::to_mut_ptr(self),
-                ctx_ptr,
-                Self::on_job_shim::<E>,
-                Self::on_process_shim::<E>,
-            )
+    pub fn enumerate_children_recursive(&self, je: &mut dyn JobEnumerator) -> bool {
+        self.state().canary.assert();
+
+        // Snapshot references are returned out of the lock block so they drop after `guard`.
+        let (proc_refs, jobs_refs, result) = {
+            // As enumerate_children_recursive will recurse we need to give a lock order to the
+            // guard.
+            ksync::lock!(
+                let guard = self.state().lock_lock_policy_with::<CriticalMutexOrderedPolicy>(
+                    self.lock_order()
+                )
+            );
+
+            // SAFETY: `guard` holds `lock`, from which `procs` is projected.
+            let (proc_refs, status) = unsafe {
+                Self::for_each_child_in_locked(guard.procs(), |proc| {
+                    if je.on_process(proc) { Ok(()) } else { Err(Status::STOP) }
+                })
+            };
+            if status.is_ok() {
+                // SAFETY: `guard` holds `lock`, from which `jobs` is projected.
+                let (jobs_refs, status) = unsafe {
+                    Self::for_each_child_in_locked(guard.jobs(), |job| {
+                        if !je.on_job(job) {
+                            return Err(Status::STOP);
+                        }
+                        // TODO(kulakowski): This recursive call can overflow the stack.
+                        if job.enumerate_children_recursive(je) {
+                            Ok(())
+                        } else {
+                            Err(Status::STOP)
+                        }
+                    })
+                };
+                (proc_refs, jobs_refs, status)
+            } else {
+                (proc_refs, LiveRefsArray::new(), status)
+            }
+        };
+
+        drop((proc_refs, jobs_refs));
+        result.is_ok()
+    }
+
+    /// Looks up a direct child process of this job given its koid.
+    pub fn lookup_process_by_id(&self, koid: zx_koid_t) -> Option<RefPtr<ProcessDispatcher>> {
+        self.state().canary.assert();
+
+        // Declared before the lock scope so that the references are released after the guard.
+        let proc_refs: LiveRefsArray<ProcessDispatcher>;
+
+        let mut found_proc = None;
+        {
+            ksync::lock!(let guard = self.state().lock_lock());
+
+            // SAFETY: `guard` holds `lock`, from which `procs` is projected.
+            let (refs, _result) = unsafe {
+                Self::for_each_child_in_locked(guard.procs(), |proc| {
+                    if proc.get_koid() == koid {
+                        found_proc = Some(proc.clone());
+                        return Err(Status::STOP);
+                    }
+                    Ok(())
+                })
+            };
+            proc_refs = refs;
+        }
+        drop(proc_refs);
+        found_proc // None if not found.
+    }
+
+    /// Looks up a direct child job of this job given its koid.
+    pub fn lookup_job_by_id(&self, koid: zx_koid_t) -> Option<RefPtr<JobDispatcher>> {
+        self.state().canary.assert();
+
+        // Declared before the lock scope so that the references are released after the guard.
+        let jobs_refs: LiveRefsArray<JobDispatcher>;
+
+        let mut found_job = None;
+        {
+            ksync::lock!(let guard = self.state().lock_lock());
+
+            // SAFETY: `guard` holds `lock`, from which `jobs` is projected.
+            let (refs, _result) = unsafe {
+                Self::for_each_child_in_locked(guard.jobs(), |job| {
+                    if job.get_koid() == koid {
+                        found_job = Some(job.clone());
+                        return Err(Status::STOP);
+                    }
+                    Ok(())
+                })
+            };
+            jobs_refs = refs;
+        }
+        drop(jobs_refs);
+        found_job // None if not found.
+    }
+
+    /// Copies the job name into `out_name`.
+    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        self.state().canary.assert();
+
+        self.state().name.get(out_name);
+        Ok(())
+    }
+
+    /// Sets the job name.
+    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+        self.state().canary.assert();
+
+        self.state().name.set(name);
+        Ok(())
+    }
+
+    /// Returns the job's normal `Exceptionate`.
+    ///
+    /// The exceptionate is only used by the threads under the current job, which keep the job
+    /// alive, so handing out a reference bounded by `self` is sufficient.
+    #[inline]
+    pub fn exceptionate(&self) -> &Exceptionate {
+        self.state().canary.assert();
+        &self.state().exceptionate
+    }
+
+    /// Prunes the current [`Exceptionate`]s in `debug_exceptionates` of any invalid channels,
+    /// moving removed entries into `pruned` so the caller can drop them after releasing the job
+    /// lock. Returns the new count of `debug_exceptionates` after all removals.
+    fn prune_debug_exceptionates_locked(
+        debug_exceptionates: Pin<&mut DoublyLinkedList<RefPtr<DebugExceptionate>>>,
+        mut pruned: Pin<&mut DoublyLinkedList<RefPtr<DebugExceptionate>>>,
+    ) -> usize {
+        let mut count = 0;
+        // Remove disconnected exceptionates and get the count.
+        let mut cursor = debug_exceptionates.cursor_front_mut();
+        while let Some(debug_exceptionate) = cursor.get() {
+            if !debug_exceptionate.has_valid_channel() {
+                if let Some(removed) = cursor.erase() {
+                    pruned.as_mut().push_back(removed);
+                }
+            } else {
+                cursor.move_next();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Enumerates over a snapshot of debug exceptionates. `func` will be called without the lock
+    /// held.
+    #[inline]
+    pub fn for_each_debug_exceptionate(
+        &self,
+        mut func: impl FnMut(&Exceptionate),
+    ) -> Result<(), Status> {
+        self.for_each_debug_exceptionate_dyn(&mut func)
+    }
+
+    /// Type-erased implementation of [`Self::for_each_debug_exceptionate`].
+    fn for_each_debug_exceptionate_dyn(
+        &self,
+        func: &mut dyn FnMut(&Exceptionate),
+    ) -> Result<(), Status> {
+        let mut snapshot =
+            InlineArray::<RefPtr<DebugExceptionate>, DEBUG_EXCEPTIONATE_INLINE_COUNT>::new();
+        let res = {
+            // MUST remain declared before `guard` so any disconnected `DebugExceptionate`s unlinked
+            // during pruning are dropped only after `guard` is released.
+            stack_pin_init!(let pruned = DoublyLinkedList::new());
+            {
+                ksync::lock!(let mut guard = self.state().lock_lock());
+                let count = Self::prune_debug_exceptionates_locked(
+                    guard.as_mut().debug_exceptionates_mut(),
+                    pruned.as_mut(),
+                );
+                if count == 0 {
+                    Ok(())
+                } else {
+                    // Perform the snapshot.
+                    let mut live = guard.debug_exceptionates().forward_iter();
+                    match InlineArray::try_new_with(count, || {
+                        let next = live.next();
+                        debug_assert!(next.is_some());
+                        // SAFETY: `count` is the exact number of entries remaining in
+                        // `debug_exceptionates` after pruning above while `guard` stayed
+                        // continuously held, so `try_new_with(count, ...)` invokes this closure at
+                        // most `count` times and `live.next()` yields `Some` on every call.
+                        RefPtr::from_ref(unsafe { next.unwrap_unchecked() })
+                    }) {
+                        Ok(items) => {
+                            // SAFETY: `snapshot` is still the empty `InlineArray::new()` (`count ==
+                            // 0`, inline storage), whose drop is a no-op; `ptr::write` avoids
+                            // emitting dead `InlineArray::drop` glue on this assignment.
+                            unsafe { core::ptr::write(&mut snapshot, items) };
+                            Ok(())
+                        }
+                        Err(_) => Err(Status::NO_MEMORY),
+                    }
+                }
+            }
+        };
+
+        for exceptionate in snapshot.iter() {
+            func(exceptionate);
+        }
+        drop(snapshot);
+        res
+    }
+
+    /// Create a new debug exceptionate. Possible errors are ZX_ERR_NO_MEMORY and
+    /// ZX_ERR_ALREADY_BOUND. Instead of returning an exceptionate, this function calls
+    /// `set_channel` directly because it needs to be protected by our lock.
+    pub fn create_debug_exceptionate(
+        &self,
+        channel_handle: KernelHandle<ChannelDispatcher>,
+        thread_rights: zx_rights_t,
+        process_rights: zx_rights_t,
+    ) -> Result<(), Status> {
+        // MUST remain declared before the lock block (and `unconsumed_channel` /
+        // `failed_exceptionate` are returned out of the block) so no `DebugExceptionate` or
+        // `ChannelDispatcher` handle is dropped while holding `self.state().lock`.
+        stack_pin_init!(let pruned = DoublyLinkedList::new());
+        let (res, unconsumed_channel, failed_exceptionate) = {
+            ksync::lock!(let mut guard = self.state().lock_lock());
+            // Remove disconnected exceptionates.
+            let count = Self::prune_debug_exceptionates_locked(
+                guard.as_mut().debug_exceptionates_mut(),
+                pruned.as_mut(),
+            );
+            if count >= ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize {
+                (Err(Status::ALREADY_BOUND), Some(channel_handle), None)
+            } else {
+                match DebugExceptionate::try_create(ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER) {
+                    Err(_) => (Err(Status::NO_MEMORY), Some(channel_handle), None),
+                    Ok(exceptionate) => {
+                        match exceptionate.set_channel(
+                            channel_handle,
+                            thread_rights,
+                            process_rights,
+                        ) {
+                            Err(status) => (Err(status), None, Some(exceptionate)),
+                            Ok(()) => {
+                                guard.as_mut().debug_exceptionates_mut().push_back(exceptionate);
+                                (Ok(()), None, None)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        drop((failed_exceptionate, unconsumed_channel));
+        res
+    }
+
+    /// Sets whether this job should be killed during out-of-memory events.
+    pub fn set_kill_on_oom(&self, value: bool) {
+        ksync::lock!(let mut guard = self.state().lock_lock());
+        *guard.as_mut().kill_on_oom_mut() = value;
+    }
+
+    /// Returns information about the job.
+    pub fn get_info(&self) -> zx_info_job_t {
+        self.state().canary.assert();
+
+        ksync::lock!(let guard = self.state().lock_lock());
+        zx_info_job_t {
+            return_code: *guard.return_code(),
+            exited: u8::from(*guard.state() == State::Dead || *guard.state() == State::Killing),
+            kill_on_oom: u8::from(*guard.kill_on_oom()),
+            debugger_attached: u8::from(!guard.debug_exceptionates().is_empty()),
+            padding1: Default::default(),
         }
     }
 
-    /// Enumerates the direct (non-recursive) children and invokes `je` methods on each node.
+    /// Aggregate the runtime for all processes that were previously running or are currently
+    /// running as children of this job.
     ///
-    /// The `je` methods are invoked without the lock of this `JobDispatcher` held, however a
-    /// consistent atomic snapshot of children will be given. Returns false if any methods of `je`
-    /// return false; returns true otherwise.
-    #[cfg(ktest)]
-    pub fn enumerate_direct_children<E: JobEnumerator>(&self, je: &mut E) -> bool {
-        use super::job_dispatcher_ffi::cpp_job_dispatcher_enumerate_direct_children;
-
-        let ctx_ptr: *mut c_void = core::ptr::from_mut(je).cast();
-        // SAFETY: `self` is a valid `JobDispatcher` reference, `ctx_ptr` points to a valid `E`
-        // that can be exclusively borrowed for each callback invocation, and the C++ direct
-        // enumeration holds a `LiveRefsArray` snapshot keeping each visited `JobDispatcher` and
-        // `ProcessDispatcher` alive for the duration of the callback.
-        unsafe {
-            cpp_job_dispatcher_enumerate_direct_children(
-                zr::ToMutPtr::to_mut_ptr(self),
-                ctx_ptr,
-                Self::on_job_shim::<E>,
-                Self::on_process_shim::<E>,
-            )
+    /// This includes runtime for threads that previously ran under those processes, but it does
+    /// not include runtime for child jobs.
+    fn get_task_runtime_stats(&self) -> TaskRuntimeStats {
+        self.state().canary.assert();
+        ksync::lock!(let guard = self.state().lock_lock());
+        // Sample the exited process runtime stats inside the lock to ensure consistency with
+        // destructing process dispatchers that are still in the process list.
+        let mut stats = *guard.exited_process_runtime_stats();
+        for proc in guard.procs().forward_iter() {
+            stats += proc.get_task_runtime_stats();
         }
+        stats
     }
 
-    /// # Safety
-    ///
-    /// `ctx` must point to a valid `E` that can be exclusively borrowed for the duration of the
-    /// callback, and `job` must point to a live `JobDispatcher` for the duration of the callback.
-    unsafe extern "C" fn on_job_shim<E: JobEnumerator>(
-        ctx: *mut c_void,
-        job: *mut JobDispatcher,
-    ) -> bool {
-        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
-        let (je, job) = unsafe { (&mut *ctx.cast::<E>(), &*job) };
-        je.on_job(job)
-    }
-
-    /// # Safety
-    ///
-    /// `ctx` must point to a valid `E` that can be exclusively borrowed for the duration of the
-    /// callback, and `proc` must point to a live `ProcessDispatcher` for the duration of the
-    /// callback.
-    unsafe extern "C" fn on_process_shim<E: JobEnumerator>(
-        ctx: *mut c_void,
-        proc: *mut ProcessDispatcher,
-    ) -> bool {
-        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
-        let (je, proc) = unsafe { (&mut *ctx.cast::<E>(), &*proc) };
-        je.on_process(proc)
+    /// Returns `self.get_task_runtime_stats()` converted to `zx_info_task_runtime_t`.
+    pub fn get_runtime_stats(&self) -> zx_info_task_runtime_t {
+        self.get_task_runtime_stats().into()
     }
 }
 
@@ -1233,9 +1571,16 @@ impl JobDispatcher {
 #[cfg(ktest)]
 #[unittest::suite(name = "job_dispatcher_tests")]
 mod job_dispatcher_tests {
+    use super::super::channel_dispatcher::ChannelDispatcher;
     use super::super::handle::KernelHandle;
-    use super::{JobDispatcher, JobEnumerator, ROOT_JOB_MAX_HEIGHT, ZX_JOB_NO_CHILDREN};
+    use super::{
+        DEBUG_EXCEPTIONATE_INLINE_COUNT, JobDispatcher, JobEnumerator, OOM_BIT_JOB_ARRAY_SIZE,
+        OomBitJobArray, POLICY_BASIC_INLINE_COUNT, ROOT_JOB_MAX_HEIGHT, ZX_JOB_NO_CHILDREN,
+        stable_sort_by,
+    };
     use crate::arch_rs::UserEntryState;
+    use crate::kernel::deadline::SlackMode;
+    use crate::kernel::task_runtime_stats::TaskRuntimeStats;
     use crate::object::{
         Dispatcher, ProcessDispatcher, ProcessState, ThreadDispatcher, get_root_job_dispatcher,
     };
@@ -1246,10 +1591,14 @@ mod job_dispatcher_tests {
     };
     use zx_status::Status;
     use zx_types::{
-        ZX_JOB_NO_JOBS, ZX_JOB_NO_PROCESSES, ZX_JOB_POL_RELATIVE, ZX_JOB_TERMINATED,
-        ZX_KOID_INVALID, ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_DENY, ZX_POL_NEW_EVENT,
-        ZX_POL_OVERRIDE_DENY, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL, ZX_TASK_TERMINATED,
-        ZX_THREAD_SUSPENDED, zx_koid_t, zx_policy_basic_v2_t, zx_rights_t, zx_signals_t,
+        ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT, ZX_JOB_NO_JOBS, ZX_JOB_NO_PROCESSES,
+        ZX_JOB_POL_ABSOLUTE, ZX_JOB_POL_RELATIVE, ZX_JOB_TERMINATED, ZX_KOID_INVALID,
+        ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_DENY, ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT,
+        ZX_POL_OVERRIDE_ALLOW, ZX_POL_OVERRIDE_DENY, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL,
+        ZX_TASK_RETCODE_OOM_KILL, ZX_TASK_TERMINATED, ZX_THREAD_SUSPENDED, ZX_TIMER_SLACK_CENTER,
+        ZX_TIMER_SLACK_EARLY, ZX_TIMER_SLACK_LATE, zx_info_task_runtime_t, zx_koid_t,
+        zx_policy_basic_v1_t, zx_policy_basic_v2_t, zx_policy_timer_slack_t, zx_rights_t,
+        zx_signals_t,
     };
 
     /// Upper bound on the number of tree nodes `test_job_enumerator` records. Arbitrary.
@@ -1284,7 +1633,7 @@ mod job_dispatcher_tests {
     }
 
     /// Creates, pre-suspends, and starts an initial thread in `process`, waiting until it has
-    /// parked in `THREAD_SUSPENDED`.
+    /// parked in `THREAD_SUSPENDED` so its runtime stats are stationary.
     fn start_suspended_thread(
         process: &RefPtr<ProcessDispatcher>,
         name: &[u8],
@@ -1292,13 +1641,20 @@ mod job_dispatcher_tests {
         let (thread_handle, _rights) =
             ThreadDispatcher::create(process.clone(), 0, name).expect("thread created");
         let thread = thread_handle.dispatcher();
-        // SAFETY: `thread` was just created above and has not started running, and `initialize`
-        // runs in normal test thread context (`lock_lock()` also enforces no active transaction).
+        // SAFETY: `thread` was just created above and has not started running, and no chain lock
+        // transaction is active on this test thread.
         unsafe { thread.initialize() }.expect("thread initialized");
         thread.suspend().expect("thread suspended");
         let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
         thread.start(entry, true).expect("thread started");
         wait_for_signals(thread, ZX_THREAD_SUSPENDED);
+        while {
+            let before = process.get_task_runtime_stats();
+            let _ = crate::kernel::thread::sleep_relative(
+                crate::platform_rs::timer::DurationMono::from_millis(1),
+            );
+            before != process.get_task_runtime_stats()
+        } {}
         thread_handle
     }
 
@@ -1580,6 +1936,502 @@ mod job_dispatcher_tests {
         expect_eq!(crit_info.exited, 1);
         expect_eq!(crit_info.return_code, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL);
     }
+
+    /// Policies can only be set on childless jobs and validate their arguments.
+    #[test]
+    fn test_set_policy() {
+        let job = make_job();
+        let slack = zx_policy_timer_slack_t {
+            min_slack: 1000,
+            default_mode: ZX_TIMER_SLACK_LATE,
+            _padding: [0; 4],
+        };
+        expect_err!(
+            job.set_timer_slack_policy(&zx_policy_timer_slack_t { min_slack: -1, ..slack }),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            job.set_timer_slack_policy(&zx_policy_timer_slack_t { default_mode: 7, ..slack }),
+            Status::INVALID_ARGS
+        );
+        expect_ok!(job.set_timer_slack_policy(&slack));
+        expect_eq!(job.get_policy().get_timer_slack().amount().0, 1000);
+        expect_true!(job.get_policy().get_timer_slack().mode() == SlackMode::Late);
+        // A smaller minimum does not shrink the inherited slack, but the mode is replaced.
+        expect_ok!(job.set_timer_slack_policy(&zx_policy_timer_slack_t {
+            min_slack: 10,
+            default_mode: ZX_TIMER_SLACK_CENTER,
+            _padding: [0; 4],
+        }));
+        expect_eq!(job.get_policy().get_timer_slack().amount().0, 1000);
+        expect_true!(job.get_policy().get_timer_slack().mode() == SlackMode::Center);
+        // A larger minimum raises the slack and switches to ZX_TIMER_SLACK_EARLY.
+        expect_ok!(job.set_timer_slack_policy(&zx_policy_timer_slack_t {
+            min_slack: 2000,
+            default_mode: ZX_TIMER_SLACK_EARLY,
+            _padding: [0; 4],
+        }));
+        expect_eq!(job.get_policy().get_timer_slack().amount().0, 2000);
+        expect_true!(job.get_policy().get_timer_slack().mode() == SlackMode::Early);
+
+        let basic_v1 =
+            [zx_policy_basic_v1_t { condition: ZX_POL_NEW_EVENT, policy: ZX_POL_ACTION_DENY };
+                POLICY_BASIC_INLINE_COUNT + 1];
+        expect_ok!(job.set_basic_policy_v1(ZX_JOB_POL_RELATIVE, &basic_v1[..1]));
+        expect_ok!(job.set_basic_policy_v1(ZX_JOB_POL_RELATIVE, &basic_v1));
+        expect_eq!(job.get_policy().query_basic_policy(ZX_POL_NEW_EVENT), ZX_POL_ACTION_DENY);
+
+        let basic = [zx_policy_basic_v2_t {
+            condition: ZX_POL_NEW_CHANNEL,
+            action: ZX_POL_ACTION_DENY,
+            flags: ZX_POL_OVERRIDE_DENY,
+        }];
+        expect_ok!(job.set_basic_policy_v2(ZX_JOB_POL_ABSOLUTE, &basic));
+        expect_eq!(job.get_policy().query_basic_policy(ZX_POL_NEW_CHANNEL), ZX_POL_ACTION_DENY);
+
+        // Once a child exists the policy is frozen.
+        let child = make_child(&job);
+        expect_err!(job.set_basic_policy_v2(ZX_JOB_POL_ABSOLUTE, &basic), Status::BAD_STATE);
+        expect_err!(job.set_timer_slack_policy(&slack), Status::BAD_STATE);
+        // The child inherited the parent's policy, and v1's ZX_POL_OVERRIDE_DENY prevents a child
+        // from overriding ZX_POL_NEW_EVENT.
+        expect_eq!(child.get_policy().get_timer_slack().amount().0, 2000);
+        expect_true!(child.get_policy().get_timer_slack().mode() == SlackMode::Early);
+        expect_eq!(child.get_policy().query_basic_policy(ZX_POL_NEW_CHANNEL), ZX_POL_ACTION_DENY);
+        expect_eq!(child.get_policy().query_basic_policy(ZX_POL_NEW_EVENT), ZX_POL_ACTION_DENY);
+        let override_attempt = [zx_policy_basic_v2_t {
+            condition: ZX_POL_NEW_EVENT,
+            action: 0,
+            flags: ZX_POL_OVERRIDE_ALLOW,
+        }];
+        expect_err!(
+            child.set_basic_policy_v2(ZX_JOB_POL_ABSOLUTE, &override_attempt),
+            Status::ALREADY_EXISTS
+        );
+        job.kill(0);
+    }
+
+    /// Direct children can be found by koid; other koids are not.
+    #[test]
+    fn test_lookup_by_id() {
+        let root = make_job();
+        let child = make_child(&root);
+        let grandchild = make_child(&child);
+        let (process, _rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root.clone(), b"lookup", 0), "created");
+
+        let found = root.lookup_job_by_id(child.get_koid());
+        expect_true!(found.is_some_and(|found| RefPtr::ptr_eq(&found, &child)));
+        expect_true!(root.lookup_job_by_id(grandchild.get_koid()).is_none());
+        expect_true!(root.lookup_job_by_id(process.dispatcher().get_koid()).is_none());
+
+        let found = root.lookup_process_by_id(process.dispatcher().get_koid());
+        expect_true!(found.is_some_and(|found| RefPtr::ptr_eq(&found, process.dispatcher())));
+        expect_true!(root.lookup_process_by_id(child.get_koid()).is_none());
+        expect_true!(child.lookup_process_by_id(process.dispatcher().get_koid()).is_none());
+
+        let proc_koid = process.dispatcher().get_koid();
+        let child_koid = child.get_koid();
+        process.dispatcher().kill(0);
+        expect_true!(root.lookup_process_by_id(proc_koid).is_none());
+        child.kill(0);
+        expect_true!(root.lookup_job_by_id(child_koid).is_none());
+        root.kill(0);
+    }
+
+    /// Debug exceptionates are bounded, counted while connected, and pruned once disconnected.
+    #[test]
+    fn test_debug_exceptionates() {
+        let job = make_job();
+        expect_eq!(job.get_info().debugger_attached, 0);
+
+        let mut peers = [const { None }; ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize];
+        for (idx, peer) in peers.iter_mut().enumerate() {
+            let (kernel_handle, user_handle, _rights) =
+                unwrap_ok!(ChannelDispatcher::create(), "channel");
+            expect_ok!(job.create_debug_exceptionate(kernel_handle, 0, 0));
+            *peer = Some(user_handle);
+            if idx + 1 == DEBUG_EXCEPTIONATE_INLINE_COUNT {
+                let mut inline_count = 0;
+                expect_ok!(job.for_each_debug_exceptionate(|exceptionate| {
+                    if exceptionate.has_valid_channel() {
+                        inline_count += 1;
+                    }
+                }));
+                expect_eq!(inline_count, DEBUG_EXCEPTIONATE_INLINE_COUNT);
+            }
+        }
+        expect_eq!(job.get_info().debugger_attached, 1);
+
+        let mut count = 0;
+        expect_ok!(job.for_each_debug_exceptionate(|exceptionate| {
+            if exceptionate.has_valid_channel() {
+                count += 1;
+            }
+        }));
+        expect_eq!(count, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize);
+
+        // The limit is enforced against live channels only.
+        let (kernel_handle, user_handle, _rights) =
+            unwrap_ok!(ChannelDispatcher::create(), "channel");
+        expect_err!(job.create_debug_exceptionate(kernel_handle, 0, 0), Status::ALREADY_BOUND);
+        drop(user_handle);
+
+        // Closing a peer disconnects its exceptionate, which the next walk prunes.
+        peers[0] = None;
+        count = 0;
+        expect_ok!(job.for_each_debug_exceptionate(|_exceptionate| count += 1));
+        expect_eq!(count, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize - 1);
+        let (kernel_handle, user_handle, _rights) =
+            unwrap_ok!(ChannelDispatcher::create(), "channel");
+        expect_ok!(job.create_debug_exceptionate(kernel_handle, 0, 0));
+        drop(user_handle);
+
+        // `for_each_debug_exceptionate` prunes the disconnected entry from above and invokes
+        // callbacks without holding the job lock, so `get_info()` can acquire it cleanly inside
+        // the callback.
+        let mut visited = 0;
+        let mut all_valid = true;
+        let mut attached_in_callback = 0;
+        expect_ok!(job.for_each_debug_exceptionate(|exceptionate| {
+            all_valid &= exceptionate.has_valid_channel();
+            if visited == 0 {
+                attached_in_callback = job.get_info().debugger_attached;
+            }
+            visited += 1;
+        }));
+        expect_true!(all_valid);
+        expect_eq!(attached_in_callback, 1);
+        expect_eq!(visited, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize - 1);
+
+        // With every peer closed, the next walk prunes all entries and clears `debugger_attached`.
+        drop(peers);
+        count = 0;
+        expect_ok!(job.for_each_debug_exceptionate(|_exceptionate| count += 1));
+        expect_eq!(count, 0);
+        expect_eq!(job.get_info().debugger_attached, 0);
+        job.kill(0);
+    }
+
+    /// Runtime stats sum active and exited direct child processes without double-counting.
+    #[test]
+    fn test_get_task_runtime_stats() {
+        let root = make_job();
+        let child_job = make_child(&root);
+        expect_true!(root.get_task_runtime_stats() == TaskRuntimeStats::default());
+
+        let (proc_a, _rights_a, _vmar_a, _vmar_rights_a) =
+            unwrap_ok!(ProcessDispatcher::create(root.clone(), b"stats-a", 0), "created");
+        let (proc_b, _rights_b, _vmar_b, _vmar_rights_b) =
+            unwrap_ok!(ProcessDispatcher::create(root.clone(), b"stats-b", 0), "created");
+        let (proc_c, _rights_c, _vmar_c, _vmar_rights_c) =
+            unwrap_ok!(ProcessDispatcher::create(child_job.clone(), b"stats-c", 0), "created");
+
+        let thread_a = start_suspended_thread(proc_a.dispatcher(), b"stats-a-t");
+        let thread_b = start_suspended_thread(proc_b.dispatcher(), b"stats-b-t");
+        let thread_c = start_suspended_thread(proc_c.dispatcher(), b"stats-c-t");
+
+        thread_a.dispatcher().add_page_fault_ticks(1_100_000);
+        thread_a.dispatcher().add_lock_contention_ticks(3_300_000);
+        thread_b.dispatcher().add_page_fault_ticks(2_500_000);
+        thread_b.dispatcher().add_lock_contention_ticks(7_700_000);
+        thread_c.dispatcher().add_page_fault_ticks(5_000_000);
+        thread_c.dispatcher().add_lock_contention_ticks(11_000_000);
+
+        let stats_a = proc_a.dispatcher().get_task_runtime_stats();
+        let stats_b = proc_b.dispatcher().get_task_runtime_stats();
+        let stats_c = proc_c.dispatcher().get_task_runtime_stats();
+        expect_eq!(stats_a.page_fault_ticks, 1_100_000);
+        expect_true!(stats_a.lock_contention_ticks >= 3_300_000);
+        expect_eq!(stats_b.page_fault_ticks, 2_500_000);
+        expect_true!(stats_b.lock_contention_ticks >= 7_700_000);
+        expect_eq!(stats_c.page_fault_ticks, 5_000_000);
+        expect_true!(stats_c.lock_contention_ticks >= 11_000_000);
+        expect_true!(child_job.get_task_runtime_stats() == stats_c);
+
+        let mut expected_before = stats_a;
+        expected_before += stats_b;
+        let before_exit = root.get_task_runtime_stats();
+        expect_true!(before_exit == expected_before);
+        expect_eq!(before_exit.page_fault_ticks, 3_600_000);
+        expect_true!(before_exit.lock_contention_ticks >= 11_000_000);
+
+        // Killing `proc_a` unlinks it and rolls its runtime stats into the parent job; repeating
+        // `remove_child_process` is a no-op and must not double-count, and `child_job`'s process
+        // stats remain excluded.
+        let proc_a_koid = proc_a.dispatcher().get_koid();
+        proc_a.dispatcher().kill(0);
+        wait_for_signals(proc_a.dispatcher(), ZX_TASK_TERMINATED);
+        while root.lookup_process_by_id(proc_a_koid).is_some() {
+            crate::kernel::thread::r#yield();
+        }
+
+        let mut expected_after = proc_a.dispatcher().get_task_runtime_stats();
+        expected_after += stats_b;
+        let after_a = root.get_task_runtime_stats();
+        expect_true!(after_a == expected_after);
+        expect_eq!(after_a.page_fault_ticks, before_exit.page_fault_ticks);
+        expect_true!(after_a.lock_contention_ticks >= before_exit.lock_contention_ticks);
+        expect_true!(after_a.cpu_ticks >= before_exit.cpu_ticks);
+        expect_true!(after_a.queue_ticks >= before_exit.queue_ticks);
+
+        // SAFETY: `root` is `proc_a`'s parent job.
+        unsafe { root.remove_child_process(proc_a.dispatcher()) };
+        expect_true!(root.get_task_runtime_stats() == after_a);
+
+        let expected_info = zx_info_task_runtime_t::from(after_a);
+        let actual_info = root.get_runtime_stats();
+        expect_true!(actual_info == expected_info);
+        expect_true!(actual_info.page_fault_time > 0);
+        expect_true!(actual_info.lock_contention_time > 0);
+
+        root.kill(0);
+        wait_for_signals(proc_b.dispatcher(), ZX_TASK_TERMINATED);
+        wait_for_signals(proc_c.dispatcher(), ZX_TASK_TERMINATED);
+        wait_for_signals(&child_job, ZX_JOB_TERMINATED);
+        wait_for_signals(&root, ZX_JOB_TERMINATED);
+    }
+
+    /// Recursive enumeration visits processes before child jobs and honors early-stop returns.
+    #[test]
+    fn test_enumerate_children_recursive() {
+        /// Records visited koids in callback order and stops at the configured koid.
+        struct EnumState {
+            /// Visited job koids in callback order.
+            jobs: [zx_koid_t; 8],
+            /// Number of entries written to `jobs`.
+            job_count: usize,
+            /// Visited process koids in callback order.
+            procs: [zx_koid_t; 8],
+            /// Number of entries written to `procs`.
+            proc_count: usize,
+            /// Job koid at which `on_job` returns `false` (`ZX_KOID_INVALID` to never stop).
+            stop_job_koid: zx_koid_t,
+            /// Process koid at which `on_process` returns `false` (`ZX_KOID_INVALID` to never
+            /// stop).
+            stop_proc_koid: zx_koid_t,
+            /// Set once a callback returns `false`.
+            stopped: bool,
+            /// Set if any callback runs after `stopped` became `true`.
+            called_after_stop: bool,
+        }
+
+        impl EnumState {
+            /// Creates a fresh `EnumState` configured with `stop_job_koid` and `stop_proc_koid`.
+            fn new(stop_job_koid: zx_koid_t, stop_proc_koid: zx_koid_t) -> Self {
+                Self {
+                    jobs: [ZX_KOID_INVALID; 8],
+                    job_count: 0,
+                    procs: [ZX_KOID_INVALID; 8],
+                    proc_count: 0,
+                    stop_job_koid,
+                    stop_proc_koid,
+                    stopped: false,
+                    called_after_stop: false,
+                }
+            }
+        }
+
+        impl JobEnumerator for EnumState {
+            fn on_job(&mut self, job: &JobDispatcher) -> bool {
+                if self.stopped {
+                    self.called_after_stop = true;
+                    return false;
+                }
+                self.jobs[self.job_count] = job.get_koid();
+                self.job_count += 1;
+                if job.get_koid() == self.stop_job_koid {
+                    self.stopped = true;
+                    return false;
+                }
+                true
+            }
+
+            fn on_process(&mut self, proc: &ProcessDispatcher) -> bool {
+                if self.stopped {
+                    self.called_after_stop = true;
+                    return false;
+                }
+                self.procs[self.proc_count] = proc.get_koid();
+                self.proc_count += 1;
+                if proc.get_koid() == self.stop_proc_koid {
+                    self.stopped = true;
+                    return false;
+                }
+                true
+            }
+        }
+
+        let root = make_job();
+        let (root_proc1, _r1, _v1, _vr1) =
+            unwrap_ok!(ProcessDispatcher::create(root.clone(), b"enum-p1", 0), "created");
+        let (root_proc2, _r2, _v2, _vr2) =
+            unwrap_ok!(ProcessDispatcher::create(root.clone(), b"enum-p2", 0), "created");
+        let child_job1 = make_child(&root);
+        let child_job2 = make_child(&root);
+        let (child1_proc, _r3, _v3, _vr3) =
+            unwrap_ok!(ProcessDispatcher::create(child_job1.clone(), b"enum-c1-p", 0), "created");
+        let grandchild_job = make_child(&child_job1);
+
+        let p1_koid = root_proc1.dispatcher().get_koid();
+        let p2_koid = root_proc2.dispatcher().get_koid();
+        let c1_p_koid = child1_proc.dispatcher().get_koid();
+        let j1_koid = child_job1.get_koid();
+        let j2_koid = child_job2.get_koid();
+        let gj_koid = grandchild_job.get_koid();
+
+        // Full walk visits processes before child jobs at each level and returns `true`.
+        let mut full = EnumState::new(ZX_KOID_INVALID, ZX_KOID_INVALID);
+        expect_true!(root.enumerate_children_recursive(&mut full));
+        expect_false!(full.called_after_stop);
+        expect_eq!(full.proc_count, 3);
+        expect_true!(full.procs[..3] == [p1_koid, p2_koid, c1_p_koid]);
+        expect_eq!(full.job_count, 3);
+        expect_true!(full.jobs[..3] == [j1_koid, gj_koid, j2_koid]);
+
+        // Returning `false` from `on_process` on a direct child stops before sibling processes and
+        // child jobs.
+        let mut stop_direct_proc = EnumState::new(ZX_KOID_INVALID, p1_koid);
+        expect_false!(root.enumerate_children_recursive(&mut stop_direct_proc));
+        expect_false!(stop_direct_proc.called_after_stop);
+        expect_eq!(stop_direct_proc.proc_count, 1);
+        expect_true!(stop_direct_proc.procs[..1] == [p1_koid]);
+        expect_eq!(stop_direct_proc.job_count, 0);
+
+        // Returning `false` from `on_process` inside a child job propagates out without visiting
+        // deeper jobs or remaining sibling jobs.
+        let mut stop_nested_proc = EnumState::new(ZX_KOID_INVALID, c1_p_koid);
+        expect_false!(root.enumerate_children_recursive(&mut stop_nested_proc));
+        expect_false!(stop_nested_proc.called_after_stop);
+        expect_eq!(stop_nested_proc.proc_count, 3);
+        expect_true!(stop_nested_proc.procs[..3] == [p1_koid, p2_koid, c1_p_koid]);
+        expect_eq!(stop_nested_proc.job_count, 1);
+        expect_true!(stop_nested_proc.jobs[..1] == [j1_koid]);
+
+        // Returning `false` from `on_job` skips recursing into that job and skips sibling jobs.
+        let mut stop_job = EnumState::new(j1_koid, ZX_KOID_INVALID);
+        expect_false!(root.enumerate_children_recursive(&mut stop_job));
+        expect_false!(stop_job.called_after_stop);
+        expect_eq!(stop_job.proc_count, 2);
+        expect_true!(stop_job.procs[..2] == [p1_koid, p2_koid]);
+        expect_eq!(stop_job.job_count, 1);
+        expect_true!(stop_job.jobs[..1] == [j1_koid]);
+
+        root.kill(0);
+        wait_for_signals(&root, ZX_JOB_TERMINATED);
+    }
+
+    /// `stable_sort_by` orders keys and preserves the relative order of equal keys.
+    #[test]
+    fn test_stable_sort_by() {
+        let mut empty: [(i32, usize); 0] = [];
+        stable_sort_by(&mut empty, |a, b| a.0.cmp(&b.0));
+
+        let mut single = [(42, 0usize)];
+        stable_sort_by(&mut single, |a, b| a.0.cmp(&b.0));
+        expect_true!(single == [(42, 0)]);
+
+        let mut reverse = [5, 4, 3, 2, 1];
+        stable_sort_by(&mut reverse, i32::cmp);
+        expect_true!(reverse == [1, 2, 3, 4, 5]);
+        stable_sort_by(&mut reverse, i32::cmp);
+        expect_true!(reverse == [1, 2, 3, 4, 5]);
+
+        let mut all_equal = [(7, 0usize), (7, 1), (7, 2), (7, 3)];
+        stable_sort_by(&mut all_equal, |a, b| b.0.cmp(&a.0));
+        expect_true!(all_equal == [(7, 0), (7, 1), (7, 2), (7, 3)]);
+
+        let mut items =
+            [(20, 0usize), (30, 1), (10, 2), (30, 3), (20, 4), (10, 5), (30, 6), (20, 7)];
+        stable_sort_by(&mut items, |a, b| b.0.cmp(&a.0));
+        expect_true!(
+            items == [(30, 1), (30, 3), (30, 6), (20, 0), (20, 4), (20, 7), (10, 2), (10, 5),]
+        );
+    }
+
+    /// `OomBitJobArray` caps overflow and drops initialized `RefPtr`s without leaking.
+    #[test]
+    fn test_oom_bit_job_array_capacity() {
+        /// Total OOM-marked jobs created to exceed `OOM_BIT_JOB_ARRAY_SIZE`.
+        const TOTAL_OOM_JOBS: usize = OOM_BIT_JOB_ARRAY_SIZE + 2;
+
+        let empty = OomBitJobArray::default();
+        expect_true!(empty.is_empty());
+        expect_false!(empty.is_full());
+        drop(empty);
+
+        let root = make_job();
+        let mut koids = [ZX_KOID_INVALID; TOTAL_OOM_JOBS];
+        let mut children: [Option<RefPtr<JobDispatcher>>; TOTAL_OOM_JOBS] =
+            [const { None }; TOTAL_OOM_JOBS];
+        for i in 0..TOTAL_OOM_JOBS {
+            let child = make_child(&root);
+            child.set_kill_on_oom(true);
+            koids[i] = child.get_koid();
+            children[i] = Some(child);
+        }
+
+        let mut oom_jobs = OomBitJobArray::new();
+        root.collect_jobs_with_oom_bit(&mut oom_jobs);
+        expect_eq!(oom_jobs.count, OOM_BIT_JOB_ARRAY_SIZE);
+        expect_eq!(oom_jobs.len(), OOM_BIT_JOB_ARRAY_SIZE);
+        expect_true!(oom_jobs.is_full());
+        for i in 0..OOM_BIT_JOB_ARRAY_SIZE {
+            expect_eq!(oom_jobs[i].get_koid(), koids[i]);
+        }
+
+        // Exercise `DerefMut` across all `OOM_BIT_JOB_ARRAY_SIZE` slots.
+        oom_jobs.reverse();
+        for i in 0..OOM_BIT_JOB_ARRAY_SIZE {
+            expect_eq!(oom_jobs[i].get_koid(), koids[OOM_BIT_JOB_ARRAY_SIZE - 1 - i]);
+        }
+
+        // Dropping the caller handles destroys the two overflow jobs immediately, while the
+        // `OOM_BIT_JOB_ARRAY_SIZE` collected jobs remain live until `oom_jobs` is dropped.
+        drop(children);
+        for &koid in &koids[OOM_BIT_JOB_ARRAY_SIZE..] {
+            expect_true!(root.lookup_job_by_id(koid).is_none());
+        }
+        for &koid in &koids[..OOM_BIT_JOB_ARRAY_SIZE] {
+            expect_true!(root.lookup_job_by_id(koid).is_some());
+        }
+        expect_eq!(root.poll_signals() & ZX_JOB_NO_JOBS, 0);
+
+        drop(oom_jobs);
+        for &koid in &koids[..OOM_BIT_JOB_ARRAY_SIZE] {
+            expect_true!(root.lookup_job_by_id(koid).is_none());
+        }
+        expect_eq!(root.poll_signals() & ZX_JOB_NO_JOBS, ZX_JOB_NO_JOBS);
+
+        // `kill_job_with_kill_on_oom` also handles hierarchies larger than
+        // `OOM_BIT_JOB_ARRAY_SIZE`, sorting a full `OomBitJobArray` to kill the deepest job first
+        // and draining the remaining jobs across subsequent calls.
+        let mut live_children: [Option<RefPtr<JobDispatcher>>; TOTAL_OOM_JOBS - 1] =
+            [const { None }; TOTAL_OOM_JOBS - 1];
+        for slot in &mut live_children {
+            let child = make_child(&root);
+            child.set_kill_on_oom(true);
+            *slot = Some(child);
+        }
+        let first_child = live_children[0].as_ref().expect("first child");
+        let deep_grandchild = make_child(first_child);
+        deep_grandchild.set_kill_on_oom(true);
+
+        expect_true!(root.kill_job_with_kill_on_oom());
+        expect_eq!(deep_grandchild.get_info().exited, 1);
+        expect_eq!(deep_grandchild.get_info().return_code, ZX_TASK_RETCODE_OOM_KILL);
+
+        for _ in 0..live_children.len() {
+            expect_true!(root.kill_job_with_kill_on_oom());
+        }
+        expect_false!(root.kill_job_with_kill_on_oom());
+        for child in live_children.iter().flatten() {
+            expect_eq!(child.get_info().exited, 1);
+            expect_eq!(child.get_info().return_code, ZX_TASK_RETCODE_OOM_KILL);
+        }
+
+        root.kill(0);
+    }
 }
 
 /// Tests for job OOM kill behavior.
@@ -1624,7 +2476,7 @@ mod job_tests {
             }
         }
         let mut walker = Walker { indent, buf };
-        root.enumerate_direct_children(&mut walker);
+        root.enumerate_children(&mut walker);
     }
 
     /// Fills `per_level_count[d]` with the number of jobs at depth `d` below (and including)
@@ -1649,7 +2501,7 @@ mod job_tests {
                 }
             }
             let mut walker = Walker { level, per_level_count };
-            node.enumerate_direct_children(&mut walker);
+            node.enumerate_children(&mut walker);
         }
 
         step(root, 0, per_level_count);

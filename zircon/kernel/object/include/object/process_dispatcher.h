@@ -15,16 +15,15 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
-#include <kernel/task_runtime_stats.h>
 #include <kernel/thread.h>
 #include <ktl/string_view.h>
 #include <object/dispatcher.h>
-#include <object/exceptionate.h>
 #include <object/handle.h>
 #include <object/handle_table.h>
 #include <object/shareable_process_state.h>
 #include <object/thread_dispatcher.h>
 
+class Exceptionate;
 class JobDispatcher;
 class ProcessDispatcher;
 class VmAddressRegionDispatcher;
@@ -57,14 +56,13 @@ zx_koid_t rust_process_dispatcher_get_related_koid(const ProcessDispatcher* proc
 zx_status_t rust_process_dispatcher_get_name(const ProcessDispatcher* process, char* out_name);
 zx_status_t rust_process_dispatcher_set_name(ProcessDispatcher* process, const char* name,
                                              size_t len);
-uint32_t rust_process_dispatcher_state(const ProcessDispatcher* process);
 JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
 void rust_process_dispatcher_kill(ProcessDispatcher* process, int64_t retcode);
-void rust_process_dispatcher_get_task_runtime_stats(
-    const ProcessDispatcher* process, ffi::Uninitialized<TaskRuntimeStats>* out_stats);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
 ProcessDispatcher* rust_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
+void rust_process_dispatcher_on_process_start_for_job_debugger(
+    ProcessDispatcher* process, ThreadDispatcher* thread, const arch_exception_context_t* context);
 }  // extern "C"
 
 // C++ shell of the process dispatcher. The process state and the methods operating on it live in
@@ -102,24 +100,9 @@ class ProcessDispatcher final : public Dispatcher {
 
   ~ProcessDispatcher() final;
 
-  // LINT.IfChange(ProcessState)
-  // State of the process (exposed in Rust as object::ProcessState).
-  enum class State : uint32_t {  // NOLINT(performance-enum-size)
-    INITIAL = 0,                 // initial state, no thread present in process
-    RUNNING = 1,                 // first thread has started and is running
-    DYING = 2,                   // process has delivered kill signal to all threads
-    DEAD = 3,  // all threads have entered DEAD state and potentially dropped refs on process
-  };
-  // LINT.ThenChange(
-  //   //zircon/kernel/object/process_dispatcher.rs:ProcessState,
-  //   //zircon/kernel/object/process_dispatcher_ffi.cc:ProcessState,
-  // )
-
   // Accessors.
   HandleTable& handle_table() { return shareable_state()->handle_table(); }
   const HandleTable& handle_table() const { return shareable_state()->handle_table(); }
-
-  State state() const { return static_cast<State>(rust_process_dispatcher_state(this)); }
 
   fbl::RefPtr<JobDispatcher> job() const;
 
@@ -132,13 +115,6 @@ class ProcessDispatcher final : public Dispatcher {
 
   void Kill(int64_t retcode) { rust_process_dispatcher_kill(this, retcode); }
 
-  // Get the runtime of all threads that previously ran or are currently running under this process.
-  TaskRuntimeStats GetTaskRuntimeStats() const TA_EXCL(get_lock()) {
-    ffi::Uninitialized<TaskRuntimeStats> stats;
-    rust_process_dispatcher_get_task_runtime_stats(this, &stats);
-    return stats.Get();
-  }
-
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 
   // Look up a process given its koid.
@@ -146,9 +122,6 @@ class ProcessDispatcher final : public Dispatcher {
   static fbl::RefPtr<ProcessDispatcher> LookupProcessById(zx_koid_t koid) {
     return fbl::ImportFromRawPtr(rust_process_dispatcher_lookup_process_by_id(koid));
   }
-
-  // Dispatch a user exception to job debugger exception channels.
-  void OnUserExceptionForJobDebugger(ThreadDispatcher* t, const arch_exception_context_t* context);
 
  protected:
   // Exposes the process dispatcher lock, which is supplied by the Rust ProcessDispatcherState's
@@ -173,7 +146,11 @@ class ProcessDispatcher final : public Dispatcher {
   // Thread lifecycle support.
   friend class ThreadDispatcher;
 
-  void OnProcessStartForJobDebugger(ThreadDispatcher* t, const arch_exception_context_t* context);
+  void OnProcessStartForJobDebugger(ThreadDispatcher* t, const arch_exception_context_t* context) {
+    DEBUG_ASSERT(t);
+    DEBUG_ASSERT(context);
+    rust_process_dispatcher_on_process_start_for_job_debugger(this, t, context);
+  }
 
   ShareableProcessState* shareable_state() const {
     return rust_process_dispatcher_shareable_state(this);

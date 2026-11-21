@@ -26,7 +26,8 @@ use super::singleton::get_root_job_dispatcher;
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
 use crate::arch_rs::{
-    USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_RESTRICTED_ASPACE_SIZE, UserEntryState,
+    ArchExceptionContext, USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_RESTRICTED_ASPACE_SIZE,
+    UserEntryState,
 };
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::TimerSlack;
@@ -61,12 +62,13 @@ use zx_types::{
     ZX_EXCP_POLICY_CODE_NEW_PROCESS, ZX_EXCP_POLICY_CODE_NEW_PROFILE,
     ZX_EXCP_POLICY_CODE_NEW_SAMPLER, ZX_EXCP_POLICY_CODE_NEW_SOCKET, ZX_EXCP_POLICY_CODE_NEW_TIMER,
     ZX_EXCP_POLICY_CODE_NEW_VMO, ZX_EXCP_POLICY_CODE_VMAR_WX, ZX_EXCP_POLICY_CODE_WRONG_OBJECT,
-    ZX_HANDLE_INVALID, ZX_INFO_PROCESS_FLAG_DEBUGGER_ATTACHED, ZX_INFO_PROCESS_FLAG_EXITED,
+    ZX_EXCP_PROCESS_STARTING, ZX_EXCP_USER, ZX_HANDLE_INVALID,
+    ZX_INFO_PROCESS_FLAG_DEBUGGER_ATTACHED, ZX_INFO_PROCESS_FLAG_EXITED,
     ZX_INFO_PROCESS_FLAG_STARTED, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_PROCESS, ZX_POL_ACTION_ALLOW,
     ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY, ZX_POL_ACTION_DENY_EXCEPTION,
     ZX_POL_ACTION_KILL, ZX_POL_MAX, ZX_PROCESS_SHARED, ZX_RIGHT_TRANSFER, ZX_TASK_TERMINATED,
-    zx_info_process_t, zx_info_task_runtime_t, zx_info_task_stats_t, zx_instant_mono_t, zx_koid_t,
-    zx_rights_t, zx_vaddr_t,
+    zx_excp_type_t, zx_info_process_t, zx_info_task_runtime_t, zx_info_task_stats_t,
+    zx_instant_mono_t, zx_koid_t, zx_rights_t, zx_vaddr_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -109,7 +111,6 @@ define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy",
 // `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
 impl HasRefCountUpgradeable for ProcessDispatcher {}
 
-// LINT.IfChange(ProcessState)
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,10 +124,6 @@ pub enum ProcessState {
     /// All threads have entered DEAD state and potentially dropped refs on process.
     Dead = 3,
 }
-// LINT.ThenChange(
-//   //zircon/kernel/object/include/object/process_dispatcher.h:ProcessState,
-//   //zircon/kernel/object/process_dispatcher_ffi.cc:ProcessState,
-// )
 
 zr::static_assert!(core::mem::size_of::<ProcessState>() == 4);
 zr::static_assert!(core::mem::align_of::<ProcessState>() == 4);
@@ -1632,6 +1629,94 @@ impl ProcessDispatcher {
     pub fn debug_exceptionate(&self) -> &Exceptionate {
         self.state().canary.assert();
         &self.state().debug_exceptionate
+    }
+
+    /// Dispatches `exception_type` on `t` to attached job debuggers up the ancestor job chain.
+    ///
+    /// # Safety
+    ///
+    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
+    ///   in a blocking-permitted context with interrupts enabled.
+    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
+    ///   or active `ChainLockTransaction` (required by
+    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
+    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
+    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    unsafe fn notify_job_debuggers(
+        &self,
+        t: &ThreadDispatcher,
+        exception_type: zx_excp_type_t,
+        context: &ArchExceptionContext,
+        context_desc: &str,
+    ) {
+        let mut job: Option<&JobDispatcher> = Some(self.job());
+        while let Some(j) = job {
+            if j.for_each_debug_exceptionate(|exceptionate| {
+                // SAFETY: Guaranteed by the caller per `# Safety`. `for_each_debug_exceptionate`
+                // releases `j`'s lock before invoking this callback, and
+                // `handle_single_shot_exception` releases all locks and exception context it
+                // acquires before returning, preserving these invariants across iterations.
+                unsafe {
+                    t.handle_single_shot_exception(exceptionate, exception_type, context);
+                }
+            })
+            .is_err()
+            {
+                kprint::kprintln!(
+                    "KERN: failed to allocate memory to notify {:s} in {:u}",
+                    context_desc,
+                    self.get_koid()
+                );
+                break;
+            }
+
+            job = j.parent().map(|parent| &**parent);
+        }
+    }
+
+    /// Notifies attached job debuggers that `t` is starting this process.
+    ///
+    /// # Safety
+    ///
+    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
+    ///   in a blocking-permitted context with interrupts enabled.
+    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
+    ///   or active `ChainLockTransaction` (required by
+    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
+    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
+    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    #[inline]
+    pub(super) unsafe fn on_process_start_for_job_debugger(
+        &self,
+        t: &ThreadDispatcher,
+        context: &ArchExceptionContext,
+    ) {
+        // SAFETY: Guaranteed by the caller per `# Safety`.
+        unsafe { self.notify_job_debuggers(t, ZX_EXCP_PROCESS_STARTING, context, "process starts") }
+    }
+
+    /// Dispatches a user exception to job debugger exception channels.
+    ///
+    /// # Safety
+    ///
+    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
+    ///   in a blocking-permitted context with interrupts enabled.
+    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
+    ///   or active `ChainLockTransaction` (required by
+    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
+    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
+    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    #[inline]
+    pub(super) unsafe fn on_user_exception_for_job_debugger(
+        &self,
+        t: &ThreadDispatcher,
+        context: &ArchExceptionContext,
+    ) {
+        // SAFETY: Guaranteed by the caller per `# Safety`.
+        unsafe { self.notify_job_debuggers(t, ZX_EXCP_USER, context, "user exception") }
     }
 
     /// Returns the memory attributed to this process's address spaces.

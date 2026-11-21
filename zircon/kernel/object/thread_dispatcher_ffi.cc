@@ -116,21 +116,6 @@ FFI_ALWAYS_INLINE int cpp_thread_start_routine_entry(void* thread) {
   return ThreadDispatcher::StartRoutine(thread);
 }
 
-zx_status_t cpp_sys_thread_raise_exception(uint32_t options, zx_excp_type_t type,
-                                           const zx_exception_context_t* user_context) {
-  if (options != ZX_EXCEPTION_TARGET_JOB_DEBUGGER || type != ZX_EXCP_USER || !user_context) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  arch_exception_context_t context = {};
-  context.user_synth_code = user_context->synth_code;
-  context.user_synth_data = user_context->synth_data;
-
-  auto thread = ThreadDispatcher::GetCurrent();
-  thread->process()->OnUserExceptionForJobDebugger(thread, &context);
-  return ZX_OK;
-}
-
 // TRANSITIONAL: while `core_thread_` remains a C++ field. The core thread spinlock already lives
 // in the Rust ThreadDispatcherState and is resolved back here so the clear happens under it.
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 
 use fbl::RefPtr;
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_exception_context_t, zx_excp_type_t, zx_koid_t, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, zx_excp_type_t, zx_koid_t, zx_status_t};
 
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
@@ -119,17 +119,6 @@ unsafe extern "C" {
         thread: *mut ThreadDispatcher,
         is_initial_thread: bool,
     );
-
-    /// Raises an exception for job debugger.
-    ///
-    /// # Safety
-    ///
-    /// `user_context` must point to a valid initialized `zx_exception_context_t`.
-    pub(crate) fn cpp_sys_thread_raise_exception(
-        options: u32,
-        exception_type: zx_excp_type_t,
-        user_context: &zx_exception_context_t,
-    ) -> zx_status_t;
 }
 
 // Exported FFI functions for C++ callers:
@@ -166,7 +155,8 @@ pub extern "C" fn rust_thread_dispatcher_get_related_koid(thread: &ThreadDispatc
 pub extern "C" fn rust_thread_dispatcher_get_process(
     thread: &ThreadDispatcher,
 ) -> *mut ProcessDispatcher {
-    thread.process() as *const ProcessDispatcher as *mut ProcessDispatcher
+    thread.assert_canary();
+    RefPtr::as_ptr(&thread.state().process).cast_mut()
 }
 
 /// Asserts that the thread dispatcher's canary is valid.
@@ -210,7 +200,7 @@ pub unsafe extern "C" fn rust_thread_dispatcher_set_blocked_reason(reason: u32) 
 pub extern "C" fn rust_thread_dispatcher_get_core_thread_lock(
     thread: &ThreadDispatcher,
 ) -> *mut core::ffi::c_void {
-    core::ptr::from_ref(thread.state().core_thread_lock.raw_mutex()).cast_mut().cast()
+    zr::ToMutPtr::to_mut_ptr(thread.state().core_thread_lock.raw_mutex()).cast()
 }
 
 /// Sends a single-shot exception over `exceptionate` and waits for the handler response.

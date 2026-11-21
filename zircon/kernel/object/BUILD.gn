@@ -70,7 +70,6 @@ source_set("object") {
   ]
   deps = [
     ":object-rs",
-    "//sdk/lib/fit",
     "//zircon/kernel/dev/iommu",
     "//zircon/kernel/hypervisor",
     "//zircon/kernel/lib/arch",
@@ -132,7 +131,6 @@ kernel_rust_mod("object-rs") {
     "exception_dispatcher.rs",
     "exception_dispatcher_ffi.rs",
     "exceptionate.rs",
-    "exceptionate_ffi.rs",
     "executor.rs",
     "fifo_dispatcher.rs",
     "fifo_dispatcher_ffi.rs",
@@ -154,7 +152,6 @@ kernel_rust_mod("object-rs") {
     "job_dispatcher.rs",
     "job_dispatcher_ffi.rs",
     "job_policy.rs",
-    "job_policy_ffi.rs",
     "log_dispatcher.rs",
     "log_dispatcher_ffi.rs",
     "mbuf.rs",

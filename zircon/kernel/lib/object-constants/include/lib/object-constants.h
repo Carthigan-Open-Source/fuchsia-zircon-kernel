@@ -68,10 +68,6 @@ constexpr size_t kExceptionDispatcherStateSize = 160 + kLockClassIdSize;
 constexpr size_t kExceptionDispatcherStateAlign = 8;
 constexpr size_t kExceptionDispatcherStateOffset = 48;
 
-// Size and alignment for Exceptionate.
-constexpr size_t kExceptionateStorageSize = 56 + kLockClassIdSize;
-constexpr size_t kExceptionateStorageAlign = 8;
-
 // Size, alignment, and offset for FifoDispatcherState.
 constexpr size_t kFifoDispatcherStateSize = 72;
 constexpr size_t kFifoDispatcherStateAlign = 8;
@@ -247,9 +243,10 @@ constexpr size_t kProcessDispatcherStateOffset = 48;
 // Size, alignment, and offset for JobDispatcherState.
 //
 // The offset covers the Dispatcher base only, so it does not vary with lockdep. The size does: the
-// Rust state holds one lockdep-instrumented lock (its own mutex), which grows by one lock class id
-// when lockdep is enabled. The base value is taken from the compiler, not computed by hand.
-constexpr size_t kJobDispatcherStateSize = 136 + kLockClassIdSize;
+// Rust state holds three lockdep-instrumented locks (its own mutex, the mutex inside the embedded
+// Exceptionate, and the spinlock inside the fbl::Name), and each grows by one lock class id when
+// lockdep is enabled. The base value is taken from the compiler, not computed by hand.
+constexpr size_t kJobDispatcherStateSize = 280 + (3 * kLockClassIdSize);
 constexpr size_t kJobDispatcherStateAlign = 8;
 constexpr size_t kJobDispatcherStateOffset = 48;
 

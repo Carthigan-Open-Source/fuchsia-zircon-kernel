@@ -9,8 +9,9 @@ use super::handle::KernelHandle;
 use super::handle_table::HandleTable;
 use super::job_dispatcher::JobDispatcher;
 use super::process_dispatcher::{ProcessDispatcher, ProcessDispatcherState, ShareableProcessState};
+use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
-use crate::kernel::task_runtime_stats::TaskRuntimeStats;
+use crate::arch_rs::ArchExceptionContext;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
 use core::mem::MaybeUninit;
 use fbl::RefPtr;
@@ -242,12 +243,6 @@ pub unsafe extern "C" fn rust_process_dispatcher_set_name(
     Status::result_into_raw(process.set_name(name))
 }
 
-/// Returns the process state as its `ProcessDispatcher::State` discriminant.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_state(process: &ProcessDispatcher) -> u32 {
-    process.process_state() as u32
-}
-
 /// Returns the process's job with an acquired reference count.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_process_dispatcher_job(process: &ProcessDispatcher) -> *mut JobDispatcher {
@@ -258,21 +253,6 @@ pub extern "C" fn rust_process_dispatcher_job(process: &ProcessDispatcher) -> *m
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_process_dispatcher_kill(process: &ProcessDispatcher, retcode: i64) {
     process.kill(retcode);
-}
-
-/// Writes the accumulated runtime stats of the process into `out_stats`.
-///
-/// # Safety
-///
-/// `out_stats` must point to valid uninitialized memory for `TaskRuntimeStats`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_get_task_runtime_stats(
-    process: &ProcessDispatcher,
-    out_stats: *mut MaybeUninit<TaskRuntimeStats>,
-) {
-    let stats = process.get_task_runtime_stats();
-    // SAFETY: The caller guarantees `out_stats` points to valid memory.
-    unsafe { (*out_stats).write(stats) };
 }
 
 /// Returns the process's debug `Exceptionate`.
@@ -298,4 +278,27 @@ pub extern "C" fn rust_process_dispatcher_lookup_process_by_id(
 ) -> *mut ProcessDispatcher {
     ProcessDispatcher::lookup_process_by_id(koid)
         .map_or(core::ptr::null_mut(), |proc| RefPtr::into_raw(proc).cast_mut())
+}
+
+/// Notifies attached job debuggers that `thread` is starting `process`.
+///
+/// # Safety
+///
+/// * `thread` must be the currently executing user thread (`thread.is_current()`) and belong to
+///   `process`, in a blocking-permitted context with interrupts enabled (required by
+///   [`ProcessDispatcher::on_process_start_for_job_debugger`]).
+/// * `thread`'s dispatcher lock (`thread.state().lock`) must not be held, nor any thread lock,
+///   spinlock, or active `ChainLockTransaction` (required by
+///   [`ProcessDispatcher::on_process_start_for_job_debugger`]).
+/// * `context` must describe `thread`, and if `context.frame` is non-null, it must point to a
+///   valid, initialized, writable `Iframe` for the duration of the call without conflicting Rust
+///   references (required by [`ProcessDispatcher::on_process_start_for_job_debugger`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_process_dispatcher_on_process_start_for_job_debugger(
+    process: &ProcessDispatcher,
+    thread: &ThreadDispatcher,
+    context: &ArchExceptionContext,
+) {
+    // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+    unsafe { process.on_process_start_for_job_debugger(thread, context) };
 }

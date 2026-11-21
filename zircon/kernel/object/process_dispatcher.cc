@@ -8,16 +8,13 @@
 
 #include <assert.h>
 #include <lib/object-constants.h>
-#include <stdio.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 
 #include <fbl/ref_ptr.h>
 #include <object/dispatcher.h>
-#include <object/exceptionate.h>
 #include <object/job_dispatcher.h>
-#include <object/thread_dispatcher.h>
 #include <object/vm_address_region_dispatcher.h>
 
 #define LOCAL_TRACE 0
@@ -30,7 +27,7 @@ ProcessDispatcher::~ProcessDispatcher() {
   LTRACE_ENTRY_OBJ;
 
   // Remove ourselves from the parent job's raw ref to us. Note that this might
-  // have been called when transitioning State::DEAD. The Job can handle double calls.
+  // have been called when transitioning to ProcessState::Dead. The Job can handle double calls.
   job()->RemoveChildProcess(this);
   rust_process_dispatcher_state_destroy(&opaque_storage_);
 
@@ -70,38 +67,4 @@ ProcessDispatcher::ProcessDispatcher(fbl::RefPtr<ShareableProcessState> shareabl
 
 fbl::RefPtr<JobDispatcher> ProcessDispatcher::job() const {
   return fbl::ImportFromRawPtr(rust_process_dispatcher_job(this));
-}
-
-// The job-debugger walks below stay in C++ while JobDispatcher::ForEachDebugExceptionate has no
-// Rust counterpart.
-// TODO(https://fxbug.dev/542282806): Move these to Rust along with JobDispatcher.
-
-void ProcessDispatcher::OnProcessStartForJobDebugger(ThreadDispatcher* t,
-                                                     const arch_exception_context_t* context) {
-  auto job = this->job();
-  while (job) {
-    if (job->ForEachDebugExceptionate([t, context](Exceptionate* exceptionate) {
-          t->HandleSingleShotException(exceptionate, ZX_EXCP_PROCESS_STARTING, *context);
-        }) != ZX_OK) {
-      printf("KERN: failed to allocate memory to notify process starts in %lu\n", get_koid());
-      break;
-    }
-
-    job = job->parent();
-  }
-}
-
-void ProcessDispatcher::OnUserExceptionForJobDebugger(ThreadDispatcher* t,
-                                                      const arch_exception_context_t* context) {
-  auto job = this->job();
-  while (job) {
-    if (job->ForEachDebugExceptionate([t, context](Exceptionate* exceptionate) {
-          t->HandleSingleShotException(exceptionate, ZX_EXCP_USER, *context);
-        }) != ZX_OK) {
-      printf("KERN: failed to allocate memory to notify user exception in %lu\n", get_koid());
-      break;
-    }
-
-    job = job->parent();
-  }
 }

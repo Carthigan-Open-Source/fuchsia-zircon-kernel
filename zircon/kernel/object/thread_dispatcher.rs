@@ -11,12 +11,11 @@ use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher_ffi::{
-    cpp_sys_thread_raise_exception, cpp_thread_dispatcher_alloc,
-    cpp_thread_dispatcher_get_core_thread, cpp_thread_dispatcher_lock_acquire,
-    cpp_thread_dispatcher_lock_release, cpp_thread_dispatcher_release_core_thread_observation,
-    cpp_thread_dispatcher_reset_core_thread, cpp_thread_dispatcher_set_core_thread,
-    cpp_thread_dispatcher_set_is_initial_thread, cpp_thread_dispatcher_set_user_entry,
-    cpp_thread_start_routine_entry,
+    cpp_thread_dispatcher_alloc, cpp_thread_dispatcher_get_core_thread,
+    cpp_thread_dispatcher_lock_acquire, cpp_thread_dispatcher_lock_release,
+    cpp_thread_dispatcher_release_core_thread_observation, cpp_thread_dispatcher_reset_core_thread,
+    cpp_thread_dispatcher_set_core_thread, cpp_thread_dispatcher_set_is_initial_thread,
+    cpp_thread_dispatcher_set_user_entry, cpp_thread_start_routine_entry,
 };
 use super::thread_state::{Exception, Lifecycle, ThreadState, lifecycle_to_string};
 #[cfg(target_arch = "aarch64")]
@@ -43,11 +42,13 @@ use kprint::kprintln;
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use zr::ToMutPtr;
 use zx_status::Status;
 use zx_types::{
-    ZX_ERR_INTERNAL_INTR_KILLED, ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED,
-    ZX_THREAD_TERMINATED, zx_duration_mono_ticks_t, zx_exception_context_t, zx_exception_report_t,
-    zx_excp_type_t, zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
+    ZX_ERR_INTERNAL_INTR_KILLED, ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_USER,
+    ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED, ZX_THREAD_TERMINATED,
+    zx_duration_mono_ticks_t, zx_exception_context_t, zx_exception_report_t, zx_excp_type_t,
+    zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
 };
 
 use crate::kernel::types::cpu_mask_t;
@@ -69,7 +70,7 @@ pub struct ThreadDispatcherState {
     canary: Canary<{ fbl::magic(b"THRD") }>,
 
     /// A ref pointer back to the parent process.
-    process: RefPtr<ProcessDispatcher>,
+    pub(super) process: RefPtr<ProcessDispatcher>,
 
     /// Thread lifecycle and exception state machine.
     #[guarded_by(lock)]
@@ -400,7 +401,7 @@ impl ThreadDispatcher {
         let handle =
             unsafe { KernelHandle::create(|out| cpp_thread_dispatcher_alloc(process_raw, out)) }?;
 
-        let user_thread = &**handle.dispatcher() as *const Self as *mut Self;
+        let user_thread = RefPtr::as_ptr(handle.dispatcher()).cast_mut();
 
         // The default profile for user mode threads is a fair profile with default
         // weight which is not inherited by default.
@@ -414,7 +415,7 @@ impl ThreadDispatcher {
         let core_thread = unsafe {
             crate::kernel::thread::create_with_profile(
                 name,
-                rust_thread_start_routine,
+                thread_start_routine,
                 user_thread.cast::<c_void>(),
                 &profile,
             )
@@ -498,7 +499,8 @@ impl ThreadDispatcher {
     /// Returns true if the thread is dying or dead. Threads never return to a previous state
     /// from dying/dead so once this is true it will never flip back to false.
     ///
-    /// The caller must not hold this thread's dispatcher lock.
+    /// Acquires this thread's dispatcher lock (panicking when debug assertions are enabled, or
+    /// deadlocking otherwise, if already held by the calling thread).
     pub fn is_dying_or_dead(&self) -> bool {
         self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
@@ -525,7 +527,8 @@ impl ThreadDispatcher {
     /// Threads never return to an Initial state after starting, so once this is
     /// true it will never flip back to false.
     ///
-    /// The caller must not hold this thread's dispatcher lock.
+    /// Acquires this thread's dispatcher lock (panicking when debug assertions are enabled, or
+    /// deadlocking otherwise, if already held by the calling thread).
     pub fn has_started(&self) -> bool {
         self.state().canary.assert();
         ksync::lock!(let guard = self.state().lock_lock());
@@ -566,7 +569,7 @@ impl ThreadDispatcher {
     ) -> Option<ThreadPtr> {
         // SAFETY: `self` is a valid `ThreadDispatcher`, and the caller guarantees `_token` was
         // obtained by locking `self.state().lock`, which guards `core_thread_`.
-        let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self as *const _) };
+        let core_thread = unsafe { cpp_thread_dispatcher_get_core_thread(self) };
         // SAFETY: A non-null `core_thread_` names the live kernel thread created for this
         // dispatcher, which outlives it.
         unsafe { ThreadPtr::from_raw(core_thread) }
@@ -668,11 +671,8 @@ impl ThreadDispatcher {
         // thread has not started yet), `guard` holds `self`'s state lock, and `entry` is a live
         // local.
         unsafe {
-            cpp_thread_dispatcher_set_user_entry(core::ptr::from_ref(self).cast_mut(), &entry);
-            cpp_thread_dispatcher_set_is_initial_thread(
-                core::ptr::from_ref(self).cast_mut(),
-                is_initial_thread,
-            );
+            cpp_thread_dispatcher_set_user_entry(self.to_mut_ptr(), &entry);
+            cpp_thread_dispatcher_set_is_initial_thread(self.to_mut_ptr(), is_initial_thread);
         };
 
         // update our suspend count to account for our parent state
@@ -1459,7 +1459,7 @@ impl ThreadDispatcher {
             // SAFETY: `self` is a valid pointer, and `guard` holds `self`'s state lock.
             unsafe {
                 self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dead);
-                cpp_thread_dispatcher_reset_core_thread(self as *const _ as *mut ThreadDispatcher);
+                cpp_thread_dispatcher_reset_core_thread(self.to_mut_ptr());
             }
         }
 
@@ -1749,16 +1749,55 @@ impl ThreadDispatcher {
         }
     }
 
-    /// Raises a user exception for the job debugger.
+    /// Raises a user exception for the job debugger on the current user thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a non-user thread, with interrupts or blocking disabled, or while
+    /// holding a spinlock, thread lock, the thread's dispatcher lock, or an active
+    /// `ChainLockTransaction`.
     pub fn raise_user_exception(
         options: u32,
         exception_type: zx_excp_type_t,
         user_context: &zx_exception_context_t,
     ) -> Result<(), Status> {
-        // SAFETY: `user_context` is a valid reference.
-        let status =
-            unsafe { cpp_sys_thread_raise_exception(options, exception_type, user_context) };
-        Status::ok(status)
+        if options != ZX_EXCEPTION_TARGET_JOB_DEBUGGER || exception_type != ZX_EXCP_USER {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Soundness requires running on a live user thread in a blocking-permitted context with
+        // interrupts enabled and no spinlock, thread lock, dispatcher lock, or active
+        // `ChainLockTransaction` held before dispatching through
+        // `on_user_exception_for_job_debugger`.
+        crate::kconcurrent::assert_no_transaction_active();
+        assert!(
+            !ints_disabled()
+                && !crate::arch_rs::blocking_disallowed()
+                && crate::arch_rs::ops::num_spinlocks_held() == 0
+        );
+
+        // TODO(https://fxbug.dev/42077468): Fill in the user registers once we have access.
+        let context = ArchExceptionContext {
+            user_synth_code: user_context.synth_code,
+            user_synth_data: user_context.synth_data,
+            ..ArchExceptionContext::default()
+        };
+
+        Self::with_current(|thread| {
+            assert!(!thread.state().lock.raw_mutex().is_held());
+            // SAFETY:
+            // * `Self::with_current` verifies in release builds that the current thread has a
+            //   non-null `user_thread`, so `thread` is the live currently executing user thread
+            //   (`thread.is_current()`) belonging to `thread.process()`.
+            // * `assert_no_transaction_active()` and the `assert!`s above verify in release builds
+            //   (including `lk_debuglevel = "0"`) that no `ChainLockTransaction` is active,
+            //   interrupts are enabled (ruling out any held `ChainLock`, including any thread
+            //   lock), blocking is permitted, no spinlocks are held, and `thread.state().lock` is
+            //   not held by the current thread.
+            // * `context` describes `thread` with a null `frame` pointer.
+            unsafe { thread.process().on_user_exception_for_job_debugger(thread, &context) };
+        });
+        Ok(())
     }
 
     /// Returns the thread's `Exceptionate`.
@@ -1799,7 +1838,7 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
     pub fn new(thread: Option<&'a ThreadDispatcher>) -> Self {
         let should_clear = if let Some(t) = thread {
             // SAFETY: `t` is a valid `ThreadDispatcher` reference.
-            unsafe { cpp_thread_dispatcher_lock_acquire(t as *const _ as *mut _) }
+            unsafe { cpp_thread_dispatcher_lock_acquire(t.to_mut_ptr()) }
         } else {
             false
         };
@@ -1828,7 +1867,7 @@ impl<'a> NullableThreadDispatcherGuard<'a> {
         if let Some(t) = self.thread.take() {
             // SAFETY: `t`'s lock was acquired by `Self::new` and has not yet been released.
             unsafe {
-                cpp_thread_dispatcher_lock_release(t as *const _ as *mut _, self.should_clear);
+                cpp_thread_dispatcher_lock_release(t.to_mut_ptr(), self.should_clear);
             }
         }
     }
@@ -1879,7 +1918,7 @@ impl CoreThreadObservation {
         // SAFETY: `self` is a valid `CoreThreadObservation` initialized by `Default` or
         // `cpp_thread_dispatcher_observe_core_thread`.
         unsafe {
-            cpp_thread_dispatcher_release_core_thread_observation(self as *mut Self);
+            cpp_thread_dispatcher_release_core_thread_observation(core::ptr::from_mut(self));
         }
     }
 }
@@ -1948,7 +1987,7 @@ zr::static_assert!(core::mem::align_of::<Blocked>() == 4);
 ///
 /// The body stays in C++ because it builds the architecture-specific iframe and performs the
 /// `arch_enter_uspace()` transition.
-extern "C" fn rust_thread_start_routine(arg: *mut c_void) -> i32 {
+extern "C" fn thread_start_routine(arg: *mut c_void) -> i32 {
     // SAFETY: `arg` is the `ThreadDispatcher` pointer handed to `create_with_profile`, and the
     // core thread cannot run before that dispatcher exists.
     unsafe { cpp_thread_start_routine_entry(arg) }
@@ -2673,9 +2712,7 @@ mod tests {
             if let Some(core_thread) = unsafe { thread.try_core_thread_locked(guard.token()) } {
                 // SAFETY: `thread` is valid and `guard` holds the state lock.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(
-                        core::ptr::from_ref(&**thread).cast_mut(),
-                    );
+                    cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(thread).cast_mut());
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it is
                 // safe.
@@ -2714,7 +2751,7 @@ mod tests {
             // accessor rather than by observing again.
             // SAFETY: `thread` is valid and `guard` holds the state lock.
             unsafe {
-                cpp_thread_dispatcher_reset_core_thread(core::ptr::from_ref(&**thread).cast_mut());
+                cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(thread).cast_mut());
             }
             // SAFETY: `token` was obtained by locking `thread`'s state lock.
             expect_true!(unsafe { thread.try_core_thread_locked(token) }.is_none());
@@ -2895,7 +2932,7 @@ mod tests {
             expect_true!(core_thread.is_some());
             // SAFETY: `disp` is valid and `guard` holds the state lock.
             unsafe {
-                cpp_thread_dispatcher_reset_core_thread(core::ptr::from_ref(&**disp).cast_mut());
+                cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(disp).cast_mut());
             }
             if let Some(core_thread) = core_thread {
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it
@@ -2984,9 +3021,7 @@ mod tests {
             if let Some(core_thread) = unsafe { disp.try_core_thread_locked(guard.token()) } {
                 // SAFETY: `disp` is valid and `guard` holds the state lock.
                 unsafe {
-                    cpp_thread_dispatcher_reset_core_thread(
-                        core::ptr::from_ref(&**disp).cast_mut(),
-                    );
+                    cpp_thread_dispatcher_reset_core_thread(RefPtr::as_ptr(disp).cast_mut());
                 }
                 // SAFETY: `core_thread` was initialized but never started, so forgetting it is
                 // safe.

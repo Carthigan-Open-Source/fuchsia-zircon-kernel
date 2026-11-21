@@ -30,8 +30,6 @@ mod exception;
 mod exception_dispatcher;
 mod exception_dispatcher_ffi;
 mod exceptionate;
-#[allow(improper_ctypes)]
-mod exceptionate_ffi;
 mod executor;
 mod fifo_dispatcher;
 #[allow(improper_ctypes)]
@@ -58,7 +56,6 @@ mod job_dispatcher;
 #[allow(improper_ctypes)]
 mod job_dispatcher_ffi;
 mod job_policy;
-mod job_policy_ffi;
 mod log_dispatcher;
 #[allow(improper_ctypes)]
 mod log_dispatcher_ffi;

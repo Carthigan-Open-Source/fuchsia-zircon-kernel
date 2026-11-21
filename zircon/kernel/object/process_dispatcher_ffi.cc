@@ -15,19 +15,6 @@
 #include <object/process_dispatcher.h>
 #include <object/shareable_process_state.h>
 
-// LINT.IfChange(ProcessState)
-// object::ProcessState crosses the FFI as a raw uint32_t (rust_process_dispatcher_state, consumed
-// by ProcessDispatcher::state()), and the state machine lives on the Rust side, so the C++ enum is
-// held to the Rust numbering here.
-static_assert(static_cast<uint32_t>(ProcessDispatcher::State::INITIAL) == 0);
-static_assert(static_cast<uint32_t>(ProcessDispatcher::State::RUNNING) == 1);
-static_assert(static_cast<uint32_t>(ProcessDispatcher::State::DYING) == 2);
-static_assert(static_cast<uint32_t>(ProcessDispatcher::State::DEAD) == 3);
-// LINT.ThenChange(
-//   //zircon/kernel/object/include/object/process_dispatcher.h:ProcessState,
-//   //zircon/kernel/object/process_dispatcher.rs:ProcessState,
-// )
-
 extern "C" {
 
 zx_status_t cpp_process_dispatcher_alloc(

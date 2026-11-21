@@ -27,12 +27,12 @@
 #include <ktl/atomic.h>
 #include <ktl/string_view.h>
 #include <object/dispatcher.h>
-#include <object/exceptionate.h>
 #include <object/futex_context.h>
 #include <object/handle.h>
 #include <vm/vm_address_region.h>
 
 class ExceptionDispatcher;
+class Exceptionate;
 class ProcessDispatcher;
 class ThreadDispatcher;
 
@@ -346,8 +346,6 @@ void cpp_thread_dispatcher_observe_core_thread(
     ThreadDispatcher* thread, ffi::Uninitialized<ThreadDispatcher::CoreThreadObservation>* out_obs);
 void cpp_thread_dispatcher_release_core_thread_observation(
     ThreadDispatcher::CoreThreadObservation* obs);
-zx_status_t cpp_sys_thread_raise_exception(uint32_t options, zx_excp_type_t type,
-                                           const zx_exception_context_t* user_context);
 }
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_THREAD_DISPATCHER_H_
