@@ -1057,7 +1057,7 @@ fn dump_process_address_space(id: zx_koid_t) {
         return;
     };
 
-    pd.dump_aspace(true);
+    pd.dump_aspace();
 }
 
 /// Prints (with the supplied prefix) the number of mapped, committed bytes for
@@ -1144,7 +1144,7 @@ fn dump_handle_rights_key_map() {
 fn dump_address_space(arg: &CmdArgs) {
     if "kernel".starts_with(arg.as_str()) {
         // The arg is a prefix of "kernel".
-        VmAspace::kernel_aspace().dump(true);
+        VmAspace::kernel_aspace().dump();
     } else {
         dump_process_address_space(arg.arg_uint);
     }

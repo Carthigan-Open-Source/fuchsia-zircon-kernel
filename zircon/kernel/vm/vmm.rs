@@ -373,9 +373,9 @@ mod console {
         let subcmd = args[1].as_str();
 
         if subcmd == "aspaces" {
-            VmAspace::dump_all_aspaces(true);
+            VmAspace::dump_all_aspaces();
         } else if subcmd == "kaspace" {
-            VmAspace::kernel_aspace().dump(true);
+            VmAspace::kernel_aspace().dump();
         } else if subcmd == "alloc_physical" {
             if args.len() < 4 {
                 return not_enough_args();

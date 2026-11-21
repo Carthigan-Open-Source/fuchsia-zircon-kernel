@@ -4950,7 +4950,7 @@ mod aspace_rs {
         // Set to true for debugging.
         if false {
             kprintln!("verify there are no test aspaces left around");
-            VmAspace::dump_all_aspaces(/*verbose*/ true);
+            VmAspace::dump_all_aspaces();
         }
     }
 }
