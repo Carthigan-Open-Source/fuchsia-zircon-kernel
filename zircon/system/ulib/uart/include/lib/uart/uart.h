@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef ZIRCON_SYSTEM_ULIB_UART_INCLUDE_LIB_UART_UART_H_
-#define ZIRCON_SYSTEM_ULIB_UART_INCLUDE_LIB_UART_UART_H_
+#ifndef LIB_UART_UART_H_
+#define LIB_UART_UART_H_
 
 #include <lib/arch/intrin.h>
 #include <lib/devicetree/devicetree.h>
@@ -552,7 +552,7 @@ class BasicIoProvider<zbi_dcfg_simple_pio_t, IoType> {
 // (or do not want to) use interrupts.
 class NullIrqProvider {
  public:
-  NullIrqProvider() = default;
+  constexpr NullIrqProvider() = default;
   ~NullIrqProvider() = default;
 
   // No copy, no move.
@@ -604,7 +604,7 @@ class KernelDriver {
   // or might never actually be set up because this instantiation gets
   // replaced with a different one before ever calling Init.
   template <typename... Args>
-  explicit KernelDriver(Args&&... args)
+  explicit constexpr KernelDriver(Args&&... args)
       : uart_(std::forward<Args>(args)...), io_(uart_.config(), uart_.io_slots()) {
     if constexpr (std::is_same_v<mock::Driver, uart_type>) {
       // Initialize the mock sync object with the mock driver.
@@ -778,4 +778,4 @@ void UnparseConfig(const zbi_dcfg_simple_pio_t& config, FILE* out);
 
 }  // namespace uart
 
-#endif  // ZIRCON_SYSTEM_ULIB_UART_INCLUDE_LIB_UART_UART_H_
+#endif  // LIB_UART_UART_H_

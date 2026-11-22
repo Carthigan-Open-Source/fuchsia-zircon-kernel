@@ -49,11 +49,11 @@ struct Driver {
 
   static bool TrySelect(const devicetree::PropertyDecoder& decoder) { return false; }
 
-  Driver() = default;
-  explicit Driver(const config_type& config) {}
+  constexpr Driver() = default;
+  explicit constexpr Driver(const config_type& config) {}
 
   template <std::derived_from<Driver> T>
-  explicit Driver(const Config<T>& tagged_config) {}
+  explicit constexpr Driver(const Config<T>& tagged_config) {}
 
   constexpr bool operator==(const Driver& other) const { return true; }
   constexpr bool operator!=(const Driver& other) const { return false; }

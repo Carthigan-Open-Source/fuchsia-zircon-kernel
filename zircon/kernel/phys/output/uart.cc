@@ -8,15 +8,16 @@
 
 #include <ktl/enforce.h>
 
-UartDriver& GetUartDriver() {
-  // This is function-local so it can be non-constinit.
-  static UartDriver uart;
-  return uart;
-}
+namespace {
+
+constinit UartDriver gUart;
+
+}  // namespace
+
+UartDriver& GetUartDriver() { return gUart; }
 
 UartDriver& SetUartDriver(const uart::all::Config<>& uart_config) {
-  UartDriver& uart = GetUartDriver();
-  uart = uart::all::MakeDriver(uart_config);
-  uart.Visit([](auto& driver) { driver.Init(); });
-  return uart;
+  gUart = uart::all::MakeDriver(uart_config);
+  gUart.Visit([](auto& driver) { driver.Init(); });
+  return gUart;
 }

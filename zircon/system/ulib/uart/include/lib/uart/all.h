@@ -270,7 +270,7 @@ class KernelDriver {
   using uart_type = UartDriver;
 
   // In default-constructed state, it's the null driver.
-  KernelDriver() = default;
+  constexpr KernelDriver() = default;
 
   // It can be copy-constructed from one of the supported uart::xyz::Driver
   // types to hand off the hardware state from a different instantiation.
