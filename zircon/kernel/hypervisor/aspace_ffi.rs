@@ -10,14 +10,8 @@ use fbl::RefPtr;
 use zx_status::Status;
 use zx_types::{zx_gpaddr_t, zx_paddr_t};
 
-use super::aspace::{GuestPhysicalAspace, GuestPtr};
+use super::aspace::GuestPhysicalAspace;
 use crate::kernel::types::PAddr;
-
-/// FFI entry point for `hypervisor::GuestPtr::reset`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_guest_ptr_reset(guest_ptr: &mut GuestPtr) {
-    guest_ptr.reset();
-}
 
 /// FFI entry point for `hypervisor::GuestPhysicalAspace::Create`.
 #[unsafe(no_mangle)]

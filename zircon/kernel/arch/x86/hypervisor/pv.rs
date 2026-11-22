@@ -17,7 +17,7 @@
 //! except for a temporary `&AtomicU32` when `version` is aligned.
 
 use core::arch::x86_64::_rdtsc;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use zr::static_assert;
@@ -32,7 +32,6 @@ use crate::platform_rs::timer::{current_boot_time, current_mono_time, ticks_per_
 ///
 /// System time is time since boot time, and boot time is some fixed point in the
 /// past.
-#[repr(C)]
 #[derive(Default)]
 pub struct PvClockState {
     is_stable: bool,
@@ -42,13 +41,6 @@ pub struct PvClockState {
     system_time: Option<NonNull<pv_clock_system_time>>,
     guest_ptr: GuestPtr,
 }
-
-static_assert!(offset_of!(PvClockState, is_stable) == 0);
-static_assert!(offset_of!(PvClockState, version) == 4);
-static_assert!(offset_of!(PvClockState, system_time) == 8);
-static_assert!(offset_of!(PvClockState, guest_ptr) == 16);
-static_assert!(size_of::<PvClockState>() == 56);
-static_assert!(align_of::<PvClockState>() == 8);
 
 impl PvClockState {
     /// Sets whether the clock is stable, which is reported to the guest.

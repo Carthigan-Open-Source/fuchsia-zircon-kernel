@@ -35,16 +35,12 @@ const GUEST_MMU_FLAGS: ArchMmuFlags =
 /// RAII object that holds a mapping of guest physical address space to the host
 /// kernel virtual address space. Can be used to map a frequently accessed
 /// portion of guest physical memory for faster access.
-#[repr(C)]
 #[derive(Default)]
 pub struct GuestPtr {
     mapping: Option<RefPtr<VmMapping>>,
     pinned_vmo: PinnedVmObject,
     offset: zx_vaddr_t,
 }
-
-static_assert!(size_of::<GuestPtr>() == 40);
-static_assert!(align_of::<GuestPtr>() == 8);
 
 impl GuestPtr {
     /// Creates a new `GuestPtr` from an active host `mapping`, `pinned_vmo`, and intra-page

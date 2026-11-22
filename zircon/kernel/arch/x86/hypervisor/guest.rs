@@ -5,15 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 //! Guests of the x86 hypervisor.
-//!
-//! The layout of `Guest` is asserted at compile time against the C++ `Guest` class declared in
-//! `<arch/hypervisor.h>`, using the definitions bindgen generates from the C++ header (the
-//! `guest_bindings` crate).
 
-use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
 use fbl::{Recyclable, RefPtr, UniquePtr};
-use guest_bindings as bindings;
 use id_allocator::IdAllocator;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
@@ -36,40 +30,8 @@ use crate::ksync_kernel::TrackedMutex;
 use crate::object::PortDispatcher;
 use crate::vm::vm_address_region::VmAddressRegion;
 
-/// Evaluates to `$f::<F>()`, where `F` is the type of the field `$field` of the struct `$ty`.
-macro_rules! field_type_property {
-    ($f:ident, $ty:ty, $field:ident) => {{
-        const fn pointee_property<T>(_: *const T) -> usize {
-            $f::<T>()
-        }
-        let uninit = core::mem::MaybeUninit::<$ty>::uninit();
-        // SAFETY: `uninit.as_ptr()` is a non-null, aligned pointer to a live local, so projecting
-        // to one of its fields stays in bounds. Only the field's address is computed; no reference
-        // is created and nothing is read.
-        pointee_property(unsafe { &raw const (*uninit.as_ptr()).$field })
-    }};
-}
-
-/// Asserts that the field `$field` of the Rust struct `$ty` has the same offset, size and
-/// alignment as the field `$cpp_field` of the bindgen-generated struct `$cpp_ty`.
-macro_rules! static_assert_field_layout {
-    ($ty:ty, $field:ident, $cpp_ty:ty, $cpp_field:ident) => {
-        static_assert!(offset_of!($ty, $field) == offset_of!($cpp_ty, $cpp_field));
-        static_assert!(
-            field_type_property!(size_of, $ty, $field)
-                == field_type_property!(size_of, $cpp_ty, $cpp_field)
-        );
-        static_assert!(
-            field_type_property!(align_of, $ty, $field)
-                == field_type_property!(align_of, $cpp_ty, $cpp_field)
-        );
-    };
-}
-
 /// Maximum VCPUs per guest.
 pub const MAX_GUEST_VCPUS: usize = 64;
-
-static_assert!(MAX_GUEST_VCPUS == bindings::Guest_kMaxGuestVcpus);
 
 /// VPIDs of a guest's VCPUs are allocated in the range [`MIN_VPID`, `MAX_VPID`). VPID 0 is
 /// reserved for the host.
@@ -78,16 +40,10 @@ const MAX_VPID: usize = MAX_GUEST_VCPUS + 1;
 const VPID_BITMAP_WORDS: usize = MAX_VPID.div_ceil(usize::BITS as usize);
 
 /// Allocates the VPIDs of a guest's VCPUs.
-///
-/// The C++ `VpidAllocator` in `<arch/hypervisor.h>` is a facade over this type.
-pub type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
+type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
 
 // `VpidAllocator::init` only fails if the largest VPID does not fit in a `u16`.
 static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
-
-// The C++ `VpidAllocator` facade stores the Rust `VpidAllocator` in place.
-static_assert!(size_of::<VpidAllocator>() == size_of::<bindings::VpidAllocator>());
-static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator>());
 
 /// Clears the bits for `msr` in the MSR bitmaps, so that guest reads and writes of `msr` do not
 /// cause VM exits.
@@ -121,13 +77,10 @@ unsafe fn ignore_msr(mut msr_bitmaps: *mut u8, msr: u32) {
 
 /// Represents a guest within the hypervisor.
 ///
-/// The C++ `Guest` in `<arch/hypervisor.h>` is a layout-compatible view of this type.
-///
 /// Dropping a guest frees the VMX state (`free_vmx_state`) before dropping its fields. The fields
 /// are independent of each other, so their drop order does not matter.
 #[pin_data(PinnedDrop)]
 #[derive(Recyclable)]
-#[repr(C)]
 pub struct Guest {
     gpa: GuestPhysicalAspace,
     #[pin]
@@ -136,13 +89,6 @@ pub struct Guest {
     vpid_allocator: VpidAllocator,
     msr_bitmaps_page: VmxPage,
 }
-
-static_assert!(size_of::<Guest>() == size_of::<bindings::Guest>());
-static_assert!(align_of::<Guest>() == align_of::<bindings::Guest>());
-static_assert_field_layout!(Guest, gpa, bindings::Guest, gpa_);
-static_assert_field_layout!(Guest, traps, bindings::Guest, traps_);
-static_assert_field_layout!(Guest, vpid_allocator, bindings::Guest, vpid_allocator_);
-static_assert_field_layout!(Guest, msr_bitmaps_page, bindings::Guest, msr_bitmaps_page_);
 
 impl Guest {
     fn init(gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
@@ -304,7 +250,7 @@ impl PinnedDrop for Guest {
 #[cfg(ktest)]
 #[unittest::suite(name = "x86_hypervisor_guest")]
 mod tests {
-    use super::Guest;
+    use super::{Guest, MAX_GUEST_VCPUS, MAX_VPID, VpidAllocator};
     use crate::kernel::deadline::{Deadline, DurationMono, TimerSlack};
     use crate::kernel::thread::{
         preempt_clear_timeslice_extension, preempt_set_pending, preempt_set_timeslice_extension,
@@ -318,8 +264,11 @@ mod tests {
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::ffi::c_void;
-    use pin_init::stack_pin_init;
-    use unittest::{expect_eq, expect_err, unwrap_ok};
+    use pin_init::{stack_pin_init, stack_try_pin_init};
+    use unittest::{
+        assert_ge, assert_le, expect_eq, expect_err, expect_false, expect_ok, unwrap_ok,
+        unwrap_some,
+    };
     use zx_status::Status;
     use zx_types::{ZX_GUEST_TRAP_MEM, zx_gpaddr_t, zx_packet_type_t, zx_port_packet_t};
 
@@ -332,6 +281,36 @@ mod tests {
     const X86_MMU_PG_U: u64 = 0x0004;
     /// PS   Page size (0=4k,1=4M)
     const X86_MMU_PG_PS: u64 = 0x0080;
+
+    /// Allocate and free VPIDs.
+    #[test]
+    fn vpid_allocator() {
+        stack_try_pin_init!(let allocator = VpidAllocator::init());
+        let allocator = unwrap_ok!(allocator);
+
+        // VPIDs are allocated from [1, MAX_GUEST_VCPUS], as VPID 0 is reserved for the host.
+        let mut allocated = [false; MAX_GUEST_VCPUS + 1];
+        for _ in 0..MAX_GUEST_VCPUS {
+            let vpid = unwrap_ok!(allocator.try_alloc());
+            assert_ge!(vpid, 1);
+            assert_le!(usize::from(vpid), MAX_GUEST_VCPUS);
+            expect_false!(allocated[usize::from(vpid)]);
+            allocated[usize::from(vpid)] = true;
+        }
+        expect_err!(allocator.try_alloc(), Status::NO_RESOURCES);
+
+        // VPID 0 is reserved for the host, so is never allocated and cannot be freed.
+        expect_err!(allocator.free(0), Status::INVALID_ARGS);
+        // Neither can a VPID beyond the maximum.
+        let beyond_max = unwrap_some!(u16::try_from(MAX_VPID).ok());
+        expect_err!(allocator.free(beyond_max), Status::INVALID_ARGS);
+
+        // A freed VPID can be allocated again, but not freed twice.
+        expect_ok!(allocator.free(1));
+        expect_err!(allocator.free(1), Status::INVALID_ARGS);
+        let vpid = unwrap_ok!(allocator.try_alloc());
+        expect_eq!(vpid, 1);
+    }
 
     /// Verifies that a VCPU runs guest code until the guest accesses a memory trap.
     #[test]

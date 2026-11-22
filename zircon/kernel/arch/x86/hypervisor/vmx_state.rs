@@ -6,15 +6,38 @@
 
 //! Register state saved and restored when entering and exiting a guest.
 //!
-//! TODO(https://fxbug.dev/576430432): Remove the C++ struct definitions in
-//! `<arch/x86/hypervisor/vmx_state.h>` once vcpu.cc is ported to Rust. These mirror the layouts of
-//! those C++ types, which `vmx.S` accesses at the offsets defined there.
+//! `vmx.S` accesses `VmxState` at the offsets defined in `<arch/x86/hypervisor/vmx_state.h>`.
 
-use core::mem::{align_of, offset_of, size_of};
-use guest_bindings as bindings;
+use core::mem::offset_of;
 use zr::static_assert;
 
 use crate::kernel::bits::bits_shift;
+
+// LINT.IfChange(vmx_state_offsets)
+const VS_RESUME: usize = 0;
+
+const HS_RSP: usize = VS_RESUME + 8;
+const HS_XCR0: usize = HS_RSP + 8;
+
+const GS_RAX: usize = HS_XCR0 + 8;
+const GS_RCX: usize = GS_RAX + 8;
+const GS_RDX: usize = GS_RCX + 8;
+const GS_RBX: usize = GS_RDX + 8;
+const GS_RBP: usize = GS_RBX + 8;
+const GS_RSI: usize = GS_RBP + 8;
+const GS_RDI: usize = GS_RSI + 8;
+const GS_R8: usize = GS_RDI + 8;
+const GS_R9: usize = GS_R8 + 8;
+const GS_R10: usize = GS_R9 + 8;
+const GS_R11: usize = GS_R10 + 8;
+const GS_R12: usize = GS_R11 + 8;
+const GS_R13: usize = GS_R12 + 8;
+const GS_R14: usize = GS_R13 + 8;
+const GS_R15: usize = GS_R14 + 8;
+const GS_CR2: usize = GS_R15 + 8;
+// LINT.ThenChange(
+//   //zircon/kernel/arch/x86/include/arch/x86/hypervisor/vmx_state.h:vmx_state_offsets
+// )
 
 /// Holds the register state used to restore a host.
 #[repr(C)]
@@ -104,13 +127,6 @@ pub struct VmxState {
     pub guest_state: GuestState,
 }
 
-static_assert!(size_of::<HostState>() == size_of::<bindings::HostState>());
-static_assert!(align_of::<HostState>() == align_of::<bindings::HostState>());
-static_assert!(size_of::<GuestState>() == size_of::<bindings::GuestState>());
-static_assert!(align_of::<GuestState>() == align_of::<bindings::GuestState>());
-static_assert!(size_of::<VmxState>() == size_of::<bindings::VmxState>());
-static_assert!(align_of::<VmxState>() == align_of::<bindings::VmxState>());
-
 /// Returns the offset of `$field` of `GuestState` within `VmxState`.
 macro_rules! gs_offset {
     ($field:ident) => {
@@ -118,30 +134,24 @@ macro_rules! gs_offset {
     };
 }
 
-static_assert!(offset_of!(VmxState, resume) == bindings::VS_RESUME as usize);
+static_assert!(offset_of!(VmxState, resume) == VS_RESUME);
 
-static_assert!(
-    offset_of!(VmxState, host_state) + offset_of!(HostState, rsp) == bindings::HS_RSP as usize
-);
-static_assert!(
-    offset_of!(VmxState, host_state) + offset_of!(HostState, xcr0) == bindings::HS_XCR0 as usize
-);
+static_assert!(offset_of!(VmxState, host_state) + offset_of!(HostState, rsp) == HS_RSP);
+static_assert!(offset_of!(VmxState, host_state) + offset_of!(HostState, xcr0) == HS_XCR0);
 
-static_assert!(gs_offset!(rax) == bindings::GS_RAX as usize);
-static_assert!(gs_offset!(rbx) == bindings::GS_RBX as usize);
-static_assert!(gs_offset!(rcx) == bindings::GS_RCX as usize);
-static_assert!(gs_offset!(rdx) == bindings::GS_RDX as usize);
-static_assert!(gs_offset!(rdi) == bindings::GS_RDI as usize);
-static_assert!(gs_offset!(rsi) == bindings::GS_RSI as usize);
-static_assert!(gs_offset!(rbp) == bindings::GS_RBP as usize);
-static_assert!(gs_offset!(r8) == bindings::GS_R8 as usize);
-static_assert!(gs_offset!(r9) == bindings::GS_R9 as usize);
-static_assert!(gs_offset!(r10) == bindings::GS_R10 as usize);
-static_assert!(gs_offset!(r11) == bindings::GS_R11 as usize);
-static_assert!(gs_offset!(r12) == bindings::GS_R12 as usize);
-static_assert!(gs_offset!(r13) == bindings::GS_R13 as usize);
-static_assert!(gs_offset!(r14) == bindings::GS_R14 as usize);
-static_assert!(gs_offset!(r15) == bindings::GS_R15 as usize);
-static_assert!(gs_offset!(cr2) == bindings::GS_CR2 as usize);
-static_assert!(offset_of!(GuestState, xcr0) == offset_of!(bindings::GuestState, xcr0));
-static_assert!(offset_of!(VmxState, guest_state) == offset_of!(bindings::VmxState, guest_state));
+static_assert!(gs_offset!(rax) == GS_RAX);
+static_assert!(gs_offset!(rbx) == GS_RBX);
+static_assert!(gs_offset!(rcx) == GS_RCX);
+static_assert!(gs_offset!(rdx) == GS_RDX);
+static_assert!(gs_offset!(rdi) == GS_RDI);
+static_assert!(gs_offset!(rsi) == GS_RSI);
+static_assert!(gs_offset!(rbp) == GS_RBP);
+static_assert!(gs_offset!(r8) == GS_R8);
+static_assert!(gs_offset!(r9) == GS_R9);
+static_assert!(gs_offset!(r10) == GS_R10);
+static_assert!(gs_offset!(r11) == GS_R11);
+static_assert!(gs_offset!(r12) == GS_R12);
+static_assert!(gs_offset!(r13) == GS_R13);
+static_assert!(gs_offset!(r14) == GS_R14);
+static_assert!(gs_offset!(r15) == GS_R15);
+static_assert!(gs_offset!(cr2) == GS_CR2);

@@ -9,7 +9,9 @@
 use crate::ksync_kernel::{KSpinlock, TrackedSpinlock};
 use core::convert::Infallible;
 use core::ffi::c_void;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::offset_of;
+#[cfg(not(target_arch = "x86_64"))]
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use fbl::{
     Recyclable, RefPtr, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
@@ -233,6 +235,7 @@ impl Trap {
 
     /// Returns the root heap allocation pointer for `self` without narrowing provenance through a
     /// shared reference.
+    #[cfg(not(target_arch = "x86_64"))]
     #[inline]
     pub(super) fn as_mut_ptr(&self) -> *mut Self {
         self.self_ptr.as_ptr()
@@ -331,7 +334,9 @@ impl LockClass for TrapMapLockClass {
 
 /// Contains all the traps within a guest.
 #[pin_data]
-#[repr(C)]
+// On architectures other than x86, the C++ `hypervisor::TrapMap` in `<hypervisor/trap_map.h>`
+// stores a `TrapMap` in place, so its layout must match the C++ storage.
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 pub struct TrapMap {
     #[pin]
     lock: KSpinlock<TrapMapLockClass>,
@@ -342,16 +347,13 @@ pub struct TrapMap {
     io_traps: KCell<TrapTree, TrapMapLockClass>,
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 static_assert!(offset_of!(TrapMap, lock) == 0);
+#[cfg(not(target_arch = "x86_64"))]
 static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<TrackedSpinlock>().next_multiple_of(8));
-#[cfg(target_arch = "x86_64")]
-static_assert!(
-    offset_of!(TrapMap, io_traps) == size_of::<TrackedSpinlock>().next_multiple_of(8) + 24
-);
-#[cfg(target_arch = "x86_64")]
-static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + 48);
 #[cfg(not(target_arch = "x86_64"))]
 static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + 24);
+#[cfg(not(target_arch = "x86_64"))]
 static_assert!(align_of::<TrapMap>() == 8);
 
 impl TrapMap {
@@ -394,8 +396,7 @@ impl TrapMap {
         ksync::lock!(let mut guard = self.lock.lock());
         // SAFETY: `guard` holds `self.lock`, which guards `traps`, and we hold exclusive mutable
         // access to its lock token. `traps` is a `#[pin]` field of `TrapMap`, which is only ever
-        // constructed in place via `TrapMap::new()` (`rust_trap_map_new`) and never moved, so the
-        // tree stays pinned.
+        // constructed in place via `TrapMap::new()` and never moved, so the tree stays pinned.
         let mut traps = unsafe { traps.get_pinned_mut_locked(guard.as_mut().token_mut()) };
         let mut iter = traps.upper_bound(&addr);
         // If `upper_bound()` does not return `end()`, check if the range intersects.

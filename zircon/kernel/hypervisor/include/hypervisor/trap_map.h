@@ -7,6 +7,10 @@
 #ifndef ZIRCON_KERNEL_HYPERVISOR_INCLUDE_HYPERVISOR_TRAP_MAP_H_
 #define ZIRCON_KERNEL_HYPERVISOR_INCLUDE_HYPERVISOR_TRAP_MAP_H_
 
+#ifdef ARCH_X86
+#error "<hypervisor/trap_map.h> is not available on x86, where only Rust code uses trap maps."
+#endif
+
 #include <lib/zx/result.h>
 #include <zircon/syscalls/port.h>
 
@@ -32,6 +36,9 @@ class Trap {
 };
 
 // Contains all the traps within a guest.
+//
+// This is a facade over the Rust `TrapMap` in trap_map.rs. It is not available on
+// x86, where only Rust code uses trap maps.
 class TrapMap {
  public:
   TrapMap();
@@ -46,11 +53,7 @@ class TrapMap {
  private:
   using LockType = DECLARE_SPINLOCK(TrapMap);
   static constexpr size_t kLockSize = (sizeof(LockType) + 7) & ~size_t{7};
-#ifdef ARCH_X86
-  static constexpr size_t kStorageSize = kLockSize + 48;
-#else
   static constexpr size_t kStorageSize = kLockSize + 24;
-#endif
 
   [[maybe_unused]] OpaqueStorage<kStorageSize, 8> storage_{};
 };

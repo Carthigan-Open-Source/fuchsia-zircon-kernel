@@ -113,7 +113,6 @@ type VcpuInterruptTracker = InterruptTracker<
 /// between the VCPU thread and the timer callback comes from `Timer::cancel` and
 /// `Timer::set_oneshot`.
 #[pin_data]
-#[repr(C)]
 pub struct LocalApicState {
     /// Timer for APIC timer.
     #[pin]
@@ -801,7 +800,9 @@ fn local_apic_maybe_interrupt(
 unsafe fn vmx_enter(vmx_state: *mut VmxState) -> Result<(), Status> {
     // Perform the low-level vmlaunch or vmresume, entering the guest,
     // and returning when the guest exits.
-    // SAFETY: Guaranteed by the caller.
+    // SAFETY: Guaranteed by the caller. `vmx_enter_asm` accesses `*vmx_state` at the offsets in
+    // `<arch/x86/hypervisor/vmx_state.h>`, which match the `#[repr(C)]` layout of `VmxState` as
+    // asserted in vmx_state.rs.
     let status = unsafe { vmx_enter_asm(vmx_state) };
 
     debug_assert!(ints_disabled());

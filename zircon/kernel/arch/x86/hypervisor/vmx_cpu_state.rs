@@ -7,17 +7,14 @@
 //! Per-CPU VMX state: enabling VMX operation on every CPU while any guest exists.
 
 use core::arch::asm;
-use core::mem::{align_of, offset_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use debug::dprintf;
-use guest_bindings as bindings;
 use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_paddr_t;
 
@@ -169,18 +166,8 @@ pub struct VmxRegion {
 }
 
 /// A page of memory used by VMX, such as a VMXON region, an MSR bitmap or a VMCS.
-///
-/// This mirrors the layout of the C++ `VmxPage` (and its `hypervisor::Page` base) in
-/// `<arch/hypervisor.h>`.
-#[repr(transparent)]
 #[derive(Default)]
 pub struct VmxPage(Page);
-
-static_assert!(size_of::<VmxPage>() == size_of::<bindings::VmxPage>());
-static_assert!(align_of::<VmxPage>() == align_of::<bindings::VmxPage>());
-static_assert!(offset_of!(bindings::VmxPage, _base) == 0);
-static_assert!(size_of::<Page>() == size_of::<bindings::hypervisor_Page>());
-static_assert!(align_of::<Page>() == align_of::<bindings::hypervisor_Page>());
 
 impl VmxPage {
     /// Allocates a page suitable for VMX, and fills it with `fill`.

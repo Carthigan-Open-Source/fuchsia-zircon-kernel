@@ -20,4 +20,6 @@ pub mod page;
 mod page_ffi;
 pub mod state_invalidator;
 pub mod trap_map;
+// On x86, no C++ code uses trap maps.
+#[cfg(not(target_arch = "x86_64"))]
 mod trap_map_ffi;

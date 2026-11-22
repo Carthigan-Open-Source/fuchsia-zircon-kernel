@@ -11,12 +11,14 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("hypervisor") {
   public_deps = [ ":headers" ]
 
-  sources = [ "trap_map_ffi.cc" ]
+  sources = []
 
-  # On x86, guests and VCPUs are implemented in Rust (arch/x86/hypervisor/).
+  # On x86, guests and VCPUs are implemented in Rust, and no C++ code uses
+  # trap maps.
   if (current_cpu != "x64") {
     sources += [
       "guest_ffi.cc",
+      "trap_map_ffi.cc",
       "vcpu_ffi.cc",
     ]
   }
@@ -44,8 +46,10 @@ kernel_rust_mod("hypervisor-rs") {
     "page_ffi.rs",
     "state_invalidator.rs",
     "trap_map.rs",
-    "trap_map_ffi.rs",
   ]
+  if (current_cpu != "x64") {
+    sources += [ "trap_map_ffi.rs" ]
+  }
   deps = [
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",

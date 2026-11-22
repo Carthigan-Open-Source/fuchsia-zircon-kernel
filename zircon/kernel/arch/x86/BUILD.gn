@@ -221,15 +221,8 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/x86/apic.h has #include <dev/interrupt.h>.
     # <arch/x86/apic.h> has #include <dev/interrupt.h>.
     "//zircon/kernel/dev/interrupt:headers",
-
-    # <arch/x86/hypervisor.h> has #include <hypervisor/aspace.h>.
-    "//zircon/kernel/hypervisor:headers",
-
-    # <arch/hypervisor.h> has #include <lib/object-constants.h>.
-    "//zircon/kernel/lib/object-constants:headers",
 
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
@@ -242,6 +235,9 @@ library_headers("headers") {
 
     # <arch/x86.h> has #include <lib/arch/intrin.h>.
     "//zircon/kernel/lib/arch:headers",
+
+    # <arch/aspace.h> has #include <vm/arch_vm_aspace.h>.
+    "//zircon/kernel/vm:headers",
   ]
 }
 

@@ -4,7 +4,6 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("hypervisor") {
@@ -15,61 +14,9 @@ source_set("hypervisor") {
   ]
 }
 
-kernel_bindgen_crate("guest-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "//zircon/kernel/arch/x86/include/arch/hypervisor.h" ]
-  non_rust_deps = [
-    "//zircon/kernel/arch/x86:headers",
-    "//zircon/kernel/hypervisor:headers",
-  ]
-  cpp = true
-
-  notice_year = 2026
-
-  # Layout contract only: the Rust `Guest`, `GuestState`, `HostState`,
-  # `VmxPage` and `VmxState` assert their size, alignment and field offsets
-  # against the C++ types of the same name. The remaining field types of `Guest`
-  # are opaque C++ facades over Rust types, so only their sizes and alignments
-  # are taken from C++.
-  type_allowlist = [
-    "Guest",
-    "GuestState",
-    "HostState",
-    "VmxPage",
-    "VmxState",
-    "VpidAllocator",
-    "hypervisor::Page",
-    "hypervisor::GuestPhysicalAspace",
-    "hypervisor::TrapMap",
-  ]
-  opaque_types = [
-    "VpidAllocator",
-    "hypervisor::Page",
-    "hypervisor::GuestPhysicalAspace",
-    "hypervisor::TrapMap",
-  ]
-
-  # bindgen still emits nested types of allowlisted opaque classes.
-  type_blocklist = [ "hypervisor::TrapMap_LockType" ]
-  function_blocklist = [ ".*" ]
-  var_allowlist = [
-    "Guest_kMaxGuestVcpus",
-
-    # Offsets used by vmx.S, checked against the Rust `VmxState` in
-    # vmx_state.rs.
-    "GS_.*",
-    "HS_.*",
-    "VS_RESUME",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [ "#![no_std]" ]
-}
-
 kernel_rust_mod("hypervisor-rs") {
   sources = [
     "guest.rs",
-    "guest_ffi.rs",
     "invalidate.rs",
     "invalidate_ffi.rs",
     "mod.rs",
@@ -82,7 +29,6 @@ kernel_rust_mod("hypervisor-rs") {
     "vmx_state.rs",
   ]
   deps = [
-    ":guest-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
@@ -102,16 +48,6 @@ kernel_rust_mod("hypervisor-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "vmx_test.cc" ]
-  deps = [
-    "//zircon/kernel/hypervisor:headers",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 group("kernel-tests") {
   testonly = true
-  deps = [ ":tests" ]
 }

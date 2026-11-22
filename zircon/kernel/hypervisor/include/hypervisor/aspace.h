@@ -18,12 +18,10 @@
 #include <vm/vm_object.h>
 
 namespace hypervisor {
-class GuestPtr;
 class GuestPhysicalAspace;
 }  // namespace hypervisor
 
 extern "C" {
-void rust_guest_ptr_reset(hypervisor::GuestPtr* guest_ptr);
 zx_status_t rust_guest_physical_aspace_create(hypervisor::GuestPhysicalAspace* out);
 void rust_guest_physical_aspace_destroy(hypervisor::GuestPhysicalAspace* gpa);
 size_t rust_guest_physical_aspace_size(const hypervisor::GuestPhysicalAspace* gpa);
@@ -39,33 +37,6 @@ zx_status_t rust_guest_physical_aspace_page_fault(const hypervisor::GuestPhysica
 }  // extern "C"
 
 namespace hypervisor {
-
-// RAII object that holds a mapping of guest physical address space to the host
-// kernel virtual address space. Can be used to map a frequently accessed
-// portion of guest physical memory for faster access.
-class GuestPtr {
- public:
-  GuestPtr() = default;
-  GuestPtr(GuestPtr&& other) noexcept : storage_(ktl::exchange(other.storage_, {})) {}
-  GuestPtr& operator=(GuestPtr&& other) noexcept {
-    if (this != &other) {
-      reset();
-      storage_ = ktl::exchange(other.storage_, {});
-    }
-    return *this;
-  }
-  ~GuestPtr() { reset(); }
-
-  GuestPtr(const GuestPtr&) = delete;
-  GuestPtr& operator=(const GuestPtr&) = delete;
-
-  void reset() { rust_guest_ptr_reset(this); }
-
- private:
-  [[maybe_unused]] OpaqueStorage<40, 8> storage_{};
-};
-static_assert(sizeof(GuestPtr) == 40);
-static_assert(alignof(GuestPtr) == 8);
 
 class GuestPhysicalAspace {
  public:
