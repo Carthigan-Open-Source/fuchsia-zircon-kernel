@@ -32,26 +32,7 @@
 #include <ktl/utility.h>
 #include <platform/timer.h>
 
-struct RunQueueIterator {
-  Thread* current;
-};
-static_assert(sizeof(RunQueueIterator) == 8 && alignof(RunQueueIterator) == 8);
-
 extern "C" {
-void rust_kernel_run_queue_insert(void* rq, Thread* thread);
-Thread* rust_kernel_run_queue_erase(void* rq, Thread* thread);
-Thread* rust_kernel_run_queue_find_earliest_eligible_thread(const void* rq, SchedTime eligible_time,
-                                                            bool (*predicate)(const Thread*,
-                                                                              const void*),
-                                                            const void* context);
-size_t rust_kernel_run_queue_size(const void* rq);
-bool rust_kernel_run_queue_is_empty(const void* rq);
-Thread* rust_kernel_run_queue_front(const void* rq);
-RunQueueIterator rust_kernel_run_queue_iterator_create(const void* rq);
-bool rust_kernel_run_queue_iterator_is_valid(const RunQueueIterator* iter);
-Thread* rust_kernel_run_queue_iterator_get(const RunQueueIterator* iter);
-void rust_kernel_run_queue_iterator_next(RunQueueIterator* iter);
-Thread* rust_kernel_run_queue_root(const void* rq);
 void rust_kernel_run_queue_init(void* rq);
 void rust_kernel_run_queue_destroy(void* rq);
 }

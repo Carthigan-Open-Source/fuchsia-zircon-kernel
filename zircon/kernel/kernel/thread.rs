@@ -3077,14 +3077,27 @@ impl Thread {
     /// Raw pointer to the [`scheduler::SchedulerState`] storage of this thread for unit tests.
     ///
     /// Never dereference this pointer into a whole-struct `&scheduler::SchedulerState` or
-    /// `&mut scheduler::SchedulerState` on a live/scheduled thread: `SchedulerState` has split
-    /// lock guardianship (`Thread::lock` vs. `Scheduler::queue_lock_` vs. lock-free `curr_cpu` and
-    /// `last_cpu` reads). Forming a whole-struct reference or mutating fields directly is only
-    /// sound on an unscheduled, unqueued test-only `Thread` when no other references to its
-    /// `SchedulerState` or any of its fields exist.
+    /// `&mut scheduler::SchedulerState` on a live/scheduled or `thread_list`-published thread:
+    /// `SchedulerState` has split lock guardianship (`Thread::lock` vs. `Scheduler::queue_lock_`
+    /// vs. lock-free `curr_cpu` and `last_cpu` reads). Forming a whole-struct reference is only
+    /// sound on an unscheduled, unqueued, unpublished test-only `Thread` when no other references
+    /// to its `SchedulerState` or any of its fields exist. Threads created via
+    /// [`create_with_priority`] are already published on the global `thread_list` (where
+    /// concurrent walkers such as `Thread::dump_all` may acquire `Thread::lock` and read
+    /// `Thread`-locked fields as well as `time_slice_ns` and `time_slice_used_ns` via
+    /// `dump_thread_full_raw`), so on such unstarted, unqueued test threads only raw-pointer field
+    /// projections to `queue_lock_`-guarded fields not read by `thread_list` walkers (such as
+    /// `start_time`, `finish_time`, and `subtree_invariants`) or `Thread`-locked fields with
+    /// `Thread::lock` held are free of concurrent `thread_list` readers.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// For any valid `&Thread`, the returned `*mut scheduler::SchedulerState` is non-null,
+    /// properly aligned for `scheduler::SchedulerState`, and points to `self`'s initialized
+    /// `scheduler::SchedulerState` storage for as long as `self` remains alive.
     #[cfg(ktest)]
     #[inline]
-    pub(super) fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
+    pub fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
         self.scheduler_state.get().cast::<scheduler::SchedulerState>()
     }
 

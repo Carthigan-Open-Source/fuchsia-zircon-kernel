@@ -89,7 +89,6 @@ if (toolchain_environment == "kernel") {
       "lock_dep_tests.cc",
       "range_check_tests.cc",
       "relaxed_atomic_tests.cc",
-      "scheduler_run_queue_tests.cc",
       "variant_tests.cc",
     ]
     deps = [
@@ -138,6 +137,7 @@ if (toolchain_environment == "kernel") {
       "mutex_spin_time_tests.rs",
       "owned_wait_queue_topology.rs",
       "pi_tests.rs",
+      "scheduler_run_queue_tests.rs",
       "sleep_tests.rs",
       "spinner.rs",
       "string_tests.rs",

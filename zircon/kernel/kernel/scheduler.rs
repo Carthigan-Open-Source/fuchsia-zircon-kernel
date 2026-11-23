@@ -8201,10 +8201,13 @@ fn accept_all(_: *mut Thread) -> bool {
 /// invalidating the thread pointer in the process.
 ///
 /// # Safety
-/// The caller must hold the owning `Scheduler`'s `queue_lock_`, ensuring that
-/// `run_queue` is valid, not concurrently mutated, and that all `Thread` nodes
-/// in `run_queue` remain valid and associated with this scheduler for the
-/// duration of this call.
+/// The caller must hold the owning `Scheduler`'s `queue_lock_` (or have
+/// exclusive access to a standalone `RunQueue` and the `queue_lock_`-guarded
+/// fields (`start_time`, `finish_time`, and `subtree_invariants`) of its
+/// enqueued threads, e.g. in unit tests), ensuring that `run_queue` is valid
+/// and not concurrently mutated, and that all `Thread` nodes in `run_queue`
+/// remain valid and unmutated in their `RunQueue` links and queue-locked
+/// `SchedulerState` fields for the duration of this call.
 pub unsafe fn find_earliest_eligible_thread(
     run_queue: &RunQueue,
     eligible_time: SchedTime,
@@ -8215,10 +8218,17 @@ pub unsafe fn find_earliest_eligible_thread(
     if !front_cursor.is_valid() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `front_cursor` is valid and `queue_lock_` is held, so its `Thread`
-    // and `SchedulerState` are valid for shared access.
-    let front_state = unsafe { &*Thread::scheduler_state_raw(front_cursor.as_raw_ptr()) };
-    if front_state.start_time > eligible_time {
+    // SAFETY:
+    // - `Thread::scheduler_state_raw`: `front_cursor` is valid (`is_valid()`), and per `# Safety`
+    //   every `Thread` in `run_queue` is valid for the duration of this call, so
+    //   `front_cursor.as_raw_ptr()` points to a live `Thread` and the returned
+    //   `*mut SchedulerState` is non-null, aligned, and points to its initialized `SchedulerState`.
+    // - `(*...).start_time`: `start_time` is synchronized per `# Safety`, and projecting via a
+    //   raw pointer avoids forming `&SchedulerState` while thread-locked fields may be mutated
+    //   concurrently under `Thread::lock`.
+    let front_start_time =
+        unsafe { (*Thread::scheduler_state_raw(front_cursor.as_raw_ptr())).start_time };
+    if front_start_time > eligible_time {
         return core::ptr::null_mut();
     }
 
@@ -8233,16 +8243,31 @@ pub unsafe fn find_earliest_eligible_thread(
     // along the search path, tracked by `path`.
     while let Some(curr_node) = node {
         let thread_ptr = curr_node.as_raw_ptr();
-        // SAFETY: `curr_node` is a valid cursor in `run_queue` under `queue_lock_`.
-        let node_state = unsafe { &*Thread::scheduler_state_raw(thread_ptr) };
+        // SAFETY:
+        // - `Thread::scheduler_state_raw`: `curr_node` is a valid cursor in `run_queue`, so by
+        //   `# Safety` `thread_ptr` points to a live `Thread` and `state` is non-null, aligned, and
+        //   points to its initialized `SchedulerState`.
+        // - `(*state).start_time` / `(*state).finish_time`: both fields are synchronized per
+        //   `# Safety`, and projecting via raw pointers avoids forming `&SchedulerState`.
+        let (node_start_time, node_finish_time) = unsafe {
+            let state = Thread::scheduler_state_raw(thread_ptr);
+            ((*state).start_time, (*state).finish_time)
+        };
 
-        if node_state.start_time <= eligible_time {
+        if node_start_time <= eligible_time {
             let path_needs_update = match path {
                 None => true,
                 Some(p) => {
-                    // SAFETY: `p` is a valid cursor in `run_queue` under `queue_lock_`.
-                    let p_state = unsafe { &*Thread::scheduler_state_raw(p.as_raw_ptr()) };
-                    p_state.finish_time > node_state.finish_time
+                    // SAFETY:
+                    // - `Thread::scheduler_state_raw`: `p` is a valid cursor in `run_queue`, so by
+                    //   `# Safety` `p.as_raw_ptr()` points to a live `Thread` and the returned
+                    //   `*mut SchedulerState` is non-null, aligned, and points to its initialized
+                    //   `SchedulerState`.
+                    // - `(*...).finish_time`: `finish_time` is synchronized per `# Safety`, and
+                    //   projecting via a raw pointer avoids forming `&SchedulerState`.
+                    let p_finish_time =
+                        unsafe { (*Thread::scheduler_state_raw(p.as_raw_ptr())).finish_time };
+                    p_finish_time > node_finish_time
                 }
             };
             if path_needs_update {
@@ -8251,15 +8276,36 @@ pub unsafe fn find_earliest_eligible_thread(
 
             let left = Some(curr_node.left()).filter(|c| c.is_valid());
             if let Some(l) = left {
-                // SAFETY: `l` is a valid cursor in `run_queue` under `queue_lock_`.
-                let l_state = unsafe { &*Thread::scheduler_state_raw(l.as_raw_ptr()) };
                 let subtree_needs_update = match subtree {
                     None => true,
                     Some(s) => {
-                        // SAFETY: `s` is a valid cursor in `run_queue` under `queue_lock_`.
-                        let s_state = unsafe { &*Thread::scheduler_state_raw(s.as_raw_ptr()) };
-                        s_state.subtree_invariants.min_finish_time
-                            > l_state.subtree_invariants.min_finish_time
+                        // SAFETY:
+                        // - `Thread::scheduler_state_raw`: `s` is a valid cursor in `run_queue`, so
+                        //   by `# Safety` `s.as_raw_ptr()` points to a live `Thread` and the
+                        //   returned `*mut SchedulerState` is non-null, aligned, and points to its
+                        //   initialized `SchedulerState`.
+                        // - `(*...).subtree_invariants.min_finish_time`: `subtree_invariants` is
+                        //   synchronized per `# Safety`, and projecting via a raw pointer avoids
+                        //   forming `&SchedulerState`.
+                        let s_min_finish = unsafe {
+                            (*Thread::scheduler_state_raw(s.as_raw_ptr()))
+                                .subtree_invariants
+                                .min_finish_time
+                        };
+                        // SAFETY:
+                        // - `Thread::scheduler_state_raw`: `l` is a valid cursor in `run_queue`, so
+                        //   by `# Safety` `l.as_raw_ptr()` points to a live `Thread` and the
+                        //   returned `*mut SchedulerState` is non-null, aligned, and points to its
+                        //   initialized `SchedulerState`.
+                        // - `(*...).subtree_invariants.min_finish_time`: `subtree_invariants` is
+                        //   synchronized per `# Safety`, and projecting via a raw pointer avoids
+                        //   forming `&SchedulerState`.
+                        let l_min_finish = unsafe {
+                            (*Thread::scheduler_state_raw(l.as_raw_ptr()))
+                                .subtree_invariants
+                                .min_finish_time
+                        };
+                        s_min_finish > l_min_finish
                     }
                 };
                 if subtree_needs_update {
@@ -8283,15 +8329,26 @@ pub unsafe fn find_earliest_eligible_thread(
         };
     };
 
-    // SAFETY: `s` is a valid cursor in `run_queue` under `queue_lock_`.
-    let s_state = unsafe { &*Thread::scheduler_state_raw(s.as_raw_ptr()) };
-    let subtree_min_finish_time = s_state.subtree_invariants.min_finish_time;
+    // SAFETY:
+    // - `Thread::scheduler_state_raw`: `s` is a valid cursor in `run_queue`, so by `# Safety`
+    //   `s.as_raw_ptr()` points to a live `Thread` and the returned `*mut SchedulerState` is
+    //   non-null, aligned, and points to its initialized `SchedulerState`.
+    // - `(*...).subtree_invariants.min_finish_time`: `subtree_invariants` is synchronized per
+    //   `# Safety`, and projecting via a raw pointer avoids forming `&SchedulerState`.
+    let subtree_min_finish_time = unsafe {
+        (*Thread::scheduler_state_raw(s.as_raw_ptr())).subtree_invariants.min_finish_time
+    };
 
     if let Some(p) = path {
-        // SAFETY: `p` is a valid cursor in `run_queue` under `queue_lock_`.
-        let p_state = unsafe { &*Thread::scheduler_state_raw(p.as_raw_ptr()) };
         let p_ptr = p.as_raw_ptr();
-        if subtree_min_finish_time >= p_state.finish_time && predicate(p_ptr) {
+        // SAFETY:
+        // - `Thread::scheduler_state_raw`: `p` is a valid cursor in `run_queue`, so by `# Safety`
+        //   `p_ptr` points to a live `Thread` and the returned `*mut SchedulerState` is non-null,
+        //   aligned, and points to its initialized `SchedulerState`.
+        // - `(*...).finish_time`: `finish_time` is synchronized per `# Safety`, and projecting via
+        //   a raw pointer avoids forming `&SchedulerState`.
+        let p_finish_time = unsafe { (*Thread::scheduler_state_raw(p_ptr)).finish_time };
+        if subtree_min_finish_time >= p_finish_time && predicate(p_ptr) {
             return p_ptr;
         }
     }
@@ -8301,10 +8358,19 @@ pub unsafe fn find_earliest_eligible_thread(
     let mut node = Some(s);
     while let Some(curr_node) = node {
         let curr_ptr = curr_node.as_raw_ptr();
-        // SAFETY: `curr_node` is a valid cursor in `run_queue` under `queue_lock_`.
-        let curr_state = unsafe { &*Thread::scheduler_state_raw(curr_ptr) };
+        // SAFETY:
+        // - `Thread::scheduler_state_raw`: `curr_node` is a valid cursor in `run_queue`, so by
+        //   `# Safety` `curr_ptr` points to a live `Thread` and `state` is non-null, aligned, and
+        //   points to its initialized `SchedulerState`.
+        // - `(*state).finish_time` / `(*state).subtree_invariants.min_finish_time`: both fields are
+        //   synchronized per `# Safety`, and projecting via raw pointers avoids forming
+        //   `&SchedulerState`.
+        let (curr_finish_time, curr_min_finish_time) = unsafe {
+            let state = Thread::scheduler_state_raw(curr_ptr);
+            ((*state).finish_time, (*state).subtree_invariants.min_finish_time)
+        };
 
-        if subtree_min_finish_time == curr_state.finish_time && predicate(curr_ptr) {
+        if subtree_min_finish_time == curr_finish_time && predicate(curr_ptr) {
             return curr_ptr;
         }
 
@@ -8312,10 +8378,20 @@ pub unsafe fn find_earliest_eligible_thread(
         let go_left = match left {
             None => false,
             Some(l) => {
-                // SAFETY: `l` is a valid cursor in `run_queue` under `queue_lock_`.
-                let l_state = unsafe { &*Thread::scheduler_state_raw(l.as_raw_ptr()) };
-                curr_state.subtree_invariants.min_finish_time
-                    == l_state.subtree_invariants.min_finish_time
+                // SAFETY:
+                // - `Thread::scheduler_state_raw`: `l` is a valid cursor in `run_queue`, so by
+                //   `# Safety` `l.as_raw_ptr()` points to a live `Thread` and the returned
+                //   `*mut SchedulerState` is non-null, aligned, and points to its initialized
+                //   `SchedulerState`.
+                // - `(*...).subtree_invariants.min_finish_time`: `subtree_invariants` is
+                //   synchronized per `# Safety`, and projecting via a raw pointer avoids forming
+                //   `&SchedulerState`.
+                let l_min_finish_time = unsafe {
+                    (*Thread::scheduler_state_raw(l.as_raw_ptr()))
+                        .subtree_invariants
+                        .min_finish_time
+                };
+                curr_min_finish_time == l_min_finish_time
             }
         };
 
@@ -8327,189 +8403,6 @@ pub unsafe fn find_earliest_eligible_thread(
     }
 
     core::ptr::null_mut()
-}
-
-/// Inserts a thread into the run queue.
-///
-/// # Safety
-/// - `rq` must satisfy the requirements of `pin_run_queue`: it points to a valid `RunQueue` that
-///   stays pinned until `rust_kernel_run_queue_destroy`, and the caller has exclusive access to it
-///   for the duration of the call (e.g. holds the owning `Scheduler`'s `queue_lock_`).
-/// - `thread` must point to a valid `Thread` that is not currently in any container, and must
-///   remain valid and at the same address while it is linked into `rq`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_insert(rq: *mut RunQueue, thread: *mut Thread) {
-    // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` that stays pinned until
-    // `rust_kernel_run_queue_destroy`, and that it has exclusive access to it for this call.
-    let rq = unsafe { pin_run_queue(rq) };
-    // SAFETY: The caller guarantees `thread` is valid, not currently in any container, and stays
-    // valid and in place while linked into `rq`.
-    unsafe { rq.insert_raw(thread) };
-}
-
-/// Erases a thread from the run queue.
-///
-/// # Safety
-/// - `rq` must satisfy the requirements of `pin_run_queue`: it points to a valid `RunQueue` that
-///   stays pinned until `rust_kernel_run_queue_destroy`, and the caller has exclusive access to it
-///   for the duration of the call (e.g. holds the owning `Scheduler`'s `queue_lock_`).
-/// - `thread` must point to a valid `Thread` that is currently in `rq`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_erase(
-    rq: *mut RunQueue,
-    thread: *mut Thread,
-) -> *mut Thread {
-    // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` that stays pinned until
-    // `rust_kernel_run_queue_destroy`, and that it has exclusive access to it for this call.
-    let rq = unsafe { pin_run_queue(rq) };
-    // SAFETY: The caller guarantees `thread` is valid and currently in `rq`.
-    unsafe { rq.erase_raw(thread) }.unwrap_or(core::ptr::null_mut())
-}
-
-/// Finds the earliest eligible thread in the run queue matching the predicate,
-/// or any eligible thread if `predicate` is `None`.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`, and that if
-/// `predicate` is `Some`, the function and `context` pointer are valid and safe
-/// to invoke for any thread in `rq`. The caller must hold the scheduler's `queue_lock_`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_find_earliest_eligible_thread(
-    rq: *const RunQueue,
-    eligible_time: SchedTime,
-    predicate: Option<unsafe extern "C" fn(*const Thread, *const core::ffi::c_void) -> bool>,
-    context: *const core::ffi::c_void,
-) -> *mut Thread {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    match predicate {
-        Some(pred) => {
-            let rust_predicate = |thread: *mut Thread| {
-                // SAFETY: The caller guarantees `pred` and `context` are valid to invoke.
-                unsafe { pred(thread, context) }
-            };
-            // SAFETY: The caller holds `queue_lock_` for `rq`.
-            unsafe { find_earliest_eligible_thread(rq, eligible_time, rust_predicate) }
-        }
-        None => {
-            // SAFETY: The caller holds `queue_lock_` for `rq`.
-            unsafe { find_earliest_eligible_thread(rq, eligible_time, accept_all) }
-        }
-    }
-}
-
-/// Returns the number of threads in the run queue.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`.
-/// The caller must hold the appropriate queue locks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_size(rq: *const RunQueue) -> usize {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    rq.len()
-}
-
-/// Returns true if the run queue is empty.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`.
-/// The caller must hold the appropriate queue locks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_is_empty(rq: *const RunQueue) -> bool {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    rq.is_empty()
-}
-
-/// Returns the front thread in the run queue, or null if empty.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`.
-/// The caller must hold the appropriate queue locks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_front(rq: *const RunQueue) -> *mut Thread {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    let front = rq.front_cursor().as_raw_ptr();
-    if fbl::is_sentinel_ptr(front) { core::ptr::null_mut() } else { front }
-}
-
-#[repr(C)]
-pub struct RunQueueIterator {
-    current: *mut Thread,
-}
-
-// RunQueueIterator layout assertions
-zr::static_assert!(core::mem::size_of::<RunQueueIterator>() == 8);
-zr::static_assert!(core::mem::align_of::<RunQueueIterator>() == 8);
-
-/// Creates a run queue iterator positioned at the front.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`.
-/// The caller must hold the appropriate queue locks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_iterator_create(
-    rq: *const RunQueue,
-) -> RunQueueIterator {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    let front = rq.front_cursor().as_raw_ptr();
-    let current = if fbl::is_sentinel_ptr(front) { core::ptr::null_mut() } else { front };
-    RunQueueIterator { current }
-}
-
-/// Returns true if the iterator is valid (not at the end).
-///
-/// # Safety
-/// The caller must ensure that `iter` points to a valid `RunQueueIterator`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_iterator_is_valid(
-    iter: *const RunQueueIterator,
-) -> bool {
-    // SAFETY: The caller guarantees `iter` points to a valid `RunQueueIterator`.
-    let iter = unsafe { &*iter };
-    !iter.current.is_null()
-}
-
-/// Returns the current thread pointer, or null if invalid.
-///
-/// # Safety
-/// The caller must ensure that `iter` points to a valid `RunQueueIterator`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_iterator_get(
-    iter: *const RunQueueIterator,
-) -> *mut Thread {
-    // SAFETY: The caller guarantees `iter` points to a valid `RunQueueIterator`.
-    unsafe { (*iter).current }
-}
-
-/// Advances the iterator to the next element.
-///
-/// # Safety
-/// The caller must ensure that `iter` points to a valid `RunQueueIterator`,
-/// that the owning scheduler's `queue_lock_` is held, and that if `iter` is
-/// valid, `iter.current` is still enqueued in the `RunQueue`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_iterator_next(iter: *mut RunQueueIterator) {
-    // SAFETY: The caller guarantees `iter` is valid, `queue_lock_` is held, and
-    // `iter.current` is either null or a valid enqueued `Thread`.
-    let iter = unsafe { &mut *iter };
-    unsafe { RunQueue::successor_raw(&mut iter.current) };
-}
-
-/// Returns the root thread in the run queue, or null if empty.
-///
-/// # Safety
-/// The caller must ensure that `rq` points to a valid `RunQueue`.
-/// The caller must hold the appropriate queue locks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_kernel_run_queue_root(rq: *const RunQueue) -> *mut Thread {
-    // SAFETY: The caller guarantees `rq` is valid and holds `queue_lock_`.
-    let rq = unsafe { &*rq };
-    let root = rq.root_cursor().as_raw_ptr();
-    if fbl::is_sentinel_ptr(root) { core::ptr::null_mut() } else { root }
 }
 
 /// Initializes a run queue in-place.
@@ -10157,11 +10050,16 @@ impl Scheduler {
             // After the current thread has been potentially removed from this
             // scheduler, clear or prune the bandwidth demand cache and re-evaluate the
             // current power level.
-            // SAFETY: `self`'s `queue_lock_` is held.
+            // SAFETY:
+            // - `self`'s `queue_lock_` is held by the caller, satisfying the `# Safety`
+            //   preconditions of `critical_deadline_queue()` and `deadline_queue()`.
+            // - `self.state` holds initialized `RunQueue` fields, and `queue_lock_` prevents
+            //   concurrent mutation or `&mut RunQueue` aliasing while dereferencing those
+            //   pointers to `&RunQueue` for `is_empty()`.
             let clear_cache = unsafe {
                 next_is_idle
-                    && rust_kernel_run_queue_is_empty(self.critical_deadline_queue())
-                    && rust_kernel_run_queue_is_empty(self.deadline_queue())
+                    && (*self.critical_deadline_queue()).is_empty()
+                    && (*self.deadline_queue()).is_empty()
             };
             // SAFETY: `self`'s `queue_lock_` is held exclusively, synchronizing access
             // to `bandwidth_reservation_cache`.
@@ -13521,12 +13419,19 @@ impl Scheduler {
         };
 
         loop {
-            // SAFETY: `this` is valid, interrupts are disabled, and `queue_lock_` is not
-            // currently held. `_queue_guard` holds `this`'s `queue_lock_` throughout the
-            // scan and `QueueDisposition::Stolen` dequeue; `hard_affinity`, `start_time`,
-            // and `finish_time` are stable under `queue_lock_` for enqueued `Ready`
-            // threads, and projecting them via raw pointers avoids forming
-            // `&SchedulerState` without holding `consider`'s thread lock.
+            // SAFETY:
+            // - `QueueLockGuard::acquire(this)` / `(*this).*`: `this` is valid, interrupts are
+            //   disabled, `queue_lock_` is not currently held, and `_queue_guard` holds `this`'s
+            //   `queue_lock_` throughout the scan and `QueueDisposition::Stolen` dequeue.
+            // - `&*run_queue`: `run_queue` points to an initialized `RunQueue` in `this`
+            //   synchronized by `_queue_guard`, with no live `&mut RunQueue` during the
+            //   `front_cursor()` scan (the shared borrow ends before
+            //   `pin_run_queue(run_queue).erase_raw(found)`).
+            // - `Thread::scheduler_state_raw` / `Thread::scheduler_queue_state_raw` /
+            //   `pin_run_queue` / `erase_raw` / `remove`: `hard_affinity`, `start_time`, and
+            //   `finish_time` are stable under `queue_lock_` for enqueued `Ready` threads, and
+            //   projecting them via raw pointers avoids forming `&SchedulerState` without holding
+            //   `consider`'s thread lock.
             let next_to_migrate = unsafe {
                 let _queue_guard = QueueLockGuard::acquire(this);
                 let dequeue_now =
@@ -13537,10 +13442,10 @@ impl Scheduler {
                                           trace_tag: &'static ktrace_rs::InternedString|
                  -> Option<DequeueResult> {
                     let mut found: *mut Thread = core::ptr::null_mut();
-                    let mut iter = rust_kernel_run_queue_iterator_create(run_queue);
-                    while rust_kernel_run_queue_iterator_is_valid(&iter) {
-                        let consider = rust_kernel_run_queue_iterator_get(&iter);
-                        rust_kernel_run_queue_iterator_next(&mut iter);
+                    let mut cursor = (&*run_queue).front_cursor();
+                    while cursor.is_valid() {
+                        let consider = cursor.as_raw_ptr();
+                        cursor.move_next();
 
                         // Leave threads hard-pinned exclusively to `current_cpu` queued
                         // here until `current_cpu` returns online; migrate all others.
@@ -14900,8 +14805,17 @@ impl Scheduler {
                 }
 
                 if !queue_state_only {
-                    // SAFETY: `_guard` holds `queue_lock_`, synchronizing access to
-                    // `active_thread` and the three run queues.
+                    // SAFETY:
+                    // - `_guard` holds `queue_lock_`, synchronizing access to `active_thread` and
+                    //   the three run queues (`critical_deadline_run_queue`, `deadline_run_queue`,
+                    //   and `fair_run_queue`) and ensuring no `&mut RunQueue` exists during the
+                    //   iteration.
+                    // - `self.state.get()` and `&*run_queue`: `self.state` holds initialized
+                    //   `RunQueue` fields, so `&*run_queue` forms a valid shared reference for
+                    //   `front_cursor()`.
+                    // - `assert_in_scheduler` and `dump_thread`: `active_thread` (if non-null) and
+                    //   each `thread` yielded by `front_cursor()` are valid `Thread`s belonging to
+                    //   `self`, and neither call mutates the run queues or releases `queue_lock_`.
                     unsafe {
                         let state = self.state.get();
                         let active_thread = (*state).active_thread;
@@ -14914,12 +14828,12 @@ impl Scheduler {
                             &raw const (*state).deadline_run_queue,
                             &raw const (*state).fair_run_queue,
                         ] {
-                            let mut iter = rust_kernel_run_queue_iterator_create(run_queue);
-                            while rust_kernel_run_queue_iterator_is_valid(&iter) {
-                                let thread = rust_kernel_run_queue_iterator_get(&iter);
+                            let mut cursor = (&*run_queue).front_cursor();
+                            while cursor.is_valid() {
+                                let thread = cursor.as_raw_ptr();
                                 self.assert_in_scheduler(thread);
                                 self.dump_thread(output_target, thread, false);
-                                rust_kernel_run_queue_iterator_next(&mut iter);
+                                cursor.move_next();
                             }
                         }
                     }
@@ -15622,8 +15536,10 @@ impl Scheduler {
         // SAFETY: `sched` is valid, interrupts are disabled, and `queue_lock_` is not held.
         let _guard = unsafe { QueueLockGuard::acquire(sched) };
         // SAFETY: `_guard` holds `queue_lock_`, which synchronizes the starvation state,
-        // `active_thread`, the fair run queue, and the scheduler state of the active thread,
-        // whose fields are read through raw pointers as in `dump_thread`.
+        // `active_thread`, the fair run queue (making `(*sched).fair_run_queue()` and
+        // `(*(*sched).fair_run_queue()).len()` sound with no `&mut RunQueue` aliasing), and the
+        // scheduler state of the active thread, whose fields are read through raw pointers as in
+        // `dump_thread`.
         unsafe {
             let state = (*sched).fair_starvation_state();
             let now = crate::platform_rs::timer::current_mono_time().0;
@@ -15643,7 +15559,7 @@ impl Scheduler {
                     == SchedDiscipline::Deadline;
             let running = running_is_deadline
                 .then(|| (running_tid, now - (*active_state).last_started_running.raw_value()));
-            let fair_queued = rust_kernel_run_queue_size((*sched).fair_run_queue());
+            let fair_queued = (*(*sched).fair_run_queue()).len();
             let relief_ns = fair_starvation_ms_to_ns(
                 boot_options::BootOptions::get().lockup_detector_fair_starvation_relief_ms,
             );
@@ -15704,8 +15620,9 @@ impl Scheduler {
             // SAFETY: `sched` is valid, interrupts are disabled, and `queue_lock_` is not held.
             let _guard = unsafe { QueueLockGuard::acquire(sched) };
             // SAFETY: `_guard` holds `queue_lock_`, which synchronizes `active_thread`, the fair
-            // run queue, and the threads associated with this scheduler. Each entry is filled in
-            // place.
+            // run queue (allowing `&(*state).fair_run_queue` with no `&mut RunQueue` aliasing
+            // during `front_cursor()` and `len()`), and the threads associated with this scheduler.
+            // Each entry is filled in place.
             unsafe {
                 let state = (*sched).state.get();
                 let active_thread = (*state).active_thread;
@@ -15713,20 +15630,18 @@ impl Scheduler {
                     (*sched).fill_fair_starvation_thread_info(&mut dump.running, active_thread);
                     dump.has_running = true;
                 }
-                let fair_queue = &raw const (*state).fair_run_queue;
-                let mut iter = rust_kernel_run_queue_iterator_create(fair_queue);
-                while dump.queued_len < FAIR_STARVATION_MAX_DUMPED_THREADS
-                    && rust_kernel_run_queue_iterator_is_valid(&iter)
-                {
+                let fair_queue = &(*state).fair_run_queue;
+                let mut cursor = fair_queue.front_cursor();
+                while dump.queued_len < FAIR_STARVATION_MAX_DUMPED_THREADS && cursor.is_valid() {
                     let index = dump.queued_len;
                     (*sched).fill_fair_starvation_thread_info(
                         &mut dump.queued[index],
-                        rust_kernel_run_queue_iterator_get(&iter),
+                        cursor.as_raw_ptr(),
                     );
                     dump.queued_len += 1;
-                    rust_kernel_run_queue_iterator_next(&mut iter);
+                    cursor.move_next();
                 }
-                dump.queued_total = rust_kernel_run_queue_size(fair_queue);
+                dump.queued_total = fair_queue.len();
             }
         }
         let _ = dump.write_to(&mut writer);

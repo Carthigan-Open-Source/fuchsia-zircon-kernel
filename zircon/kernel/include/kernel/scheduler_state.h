@@ -271,8 +271,6 @@ class SchedulerState {
   void set_state(thread_state state) { state_ = state; }
 
  private:
-  // Allow tests to observe/modify our state.
-  friend class SchedulerRunQueueTestHelper;
   friend Thread;
 
   // The start time of the thread's current bandwidth request. This is the
