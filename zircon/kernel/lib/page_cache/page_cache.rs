@@ -14,19 +14,15 @@ use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::page_state::VmPageState;
 use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::pmm::{self, ALLOC_FLAG_CAN_WAIT};
-use core::ffi::c_int;
 use core::ops::Deref;
 use core::pin::Pin;
 use ksync::{KCell, KMutex};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 use zx_status::Status;
 
-unsafe extern "C" {
-    fn rand_r(seed: *mut usize) -> c_int;
-}
-
 const TRACE_ENABLED: bool = false;
-const RAND_MAX: c_int = 0x7fff_ffff;
 
 define_kcounter!(PAGE_CACHE_HIT_PAGES, "cache.page.hit", Sum);
 define_kcounter!(PAGE_CACHE_MISS_PAGES, "cache.page.missed", Sum);
@@ -127,7 +123,7 @@ pub type AvailablePages = usize;
 
 // `#[repr(C)]` preserves field order so the fast-path fields (`cache_lock`, `available_pages`, and
 // `free_list`, 48 bytes total) stay together in the first 64-byte cache line, while slow-path
-// `fill_lock` and `random_should_wait_state` sit in the second cache line.
+// `fill_lock` and `random_should_wait_rng` sit in the second cache line.
 #[ksync::guarded]
 #[repr(C)]
 struct CpuCache {
@@ -142,7 +138,7 @@ struct CpuCache {
     #[mutex]
     fill_lock: KMutex<TrackedMutex>,
     #[guarded_by(cache_lock)]
-    random_should_wait_state: Option<usize>,
+    random_should_wait_rng: Option<SmallRng>,
 }
 
 zr::static_assert!(core::mem::align_of::<CpuCache>() == MAX_CACHE_LINE);
@@ -156,7 +152,7 @@ impl CpuCache {
             available_pages: 0.into(),
             free_list <- KCell::pin_init(PageList::new()),
             fill_lock <- KMutex::init(),
-            random_should_wait_state: None.into(),
+            random_should_wait_rng: None.into(),
         })
     }
 }
@@ -200,11 +196,11 @@ impl PageCache {
     pub fn seed_random_should_wait(&self) {
         assert!(!self.per_cpu_caches.is_empty());
         for entry in self.per_cpu_caches.iter() {
-            ksync::lock!(let mut guard = entry.lock_cache_lock());
-            let mut seed = [0u8; size_of::<usize>()];
+            let mut seed = [0u8; 32];
             global_prng::draw(&mut seed);
-            *guard.as_mut().fields_mut().random_should_wait_state =
-                Some(usize::from_ne_bytes(seed));
+            let rng = SmallRng::from_seed(seed);
+            ksync::lock!(let mut guard = entry.lock_cache_lock());
+            *guard.as_mut().fields_mut().random_should_wait_rng = Some(rng);
         }
     }
 
@@ -281,10 +277,8 @@ impl PageCache {
             // If the allocation is waitable, check if user wants random should waits,
             // and if so randomly error 10% of allocation requests.
             if (alloc_flags & ALLOC_FLAG_CAN_WAIT) != 0
-                && let Some(seed) = fields.random_should_wait_state.as_mut()
-                // SAFETY: `seed` is a valid mutable pointer to the per-CPU PRNG state
-                // guarded by `cache_lock`.
-                && unsafe { rand_r(seed) } < (RAND_MAX / 10)
+                && let Some(rng) = fields.random_should_wait_rng.as_mut()
+                && rng.random_ratio(1, 10)
             {
                 core::hint::cold_path();
                 return Err(Status::SHOULD_WAIT);
