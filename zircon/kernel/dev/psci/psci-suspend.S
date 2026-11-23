@@ -170,6 +170,11 @@
   msr sp_el0, x12
   mov sp, x11
   msr osdlr_el1, x10
+  // Powering the core back up is a cold reset, which sets the OS lock. While
+  // it is set, breakpoint, watchpoint and software step exceptions are
+  // disabled. The kernel runs with it clear (see |arm64_cpu_early_init|, which
+  // this path skips), so clear it again.
+  msr oslar_el1, xzr
   msr cpacr_el1, x9
   tbz x9, #16, 0f
   isb

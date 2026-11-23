@@ -154,3 +154,18 @@ layout!({
         let ss @ 0; // Software step
     }
 });
+
+/// [arm/sysreg]/oslsr_el1: OS Lock Status Register
+pub const OSLSR_EL1: SysReg<spec::OSLSR_EL1, OsLockStatusRegister> = SysReg::new();
+
+layout!({
+    /// The layout of [`OSLSR_EL1`].
+    pub struct OsLockStatusRegister(u64);
+    {
+        let __ @ 63..4;
+        let oslm1 @ 3; // OSLM[1], OS lock model
+        let ntt @ 2; // Not 32-bit access
+        let oslk @ 1; // OS lock status
+        let oslm0 @ 0; // OSLM[0], OS lock model
+    }
+});

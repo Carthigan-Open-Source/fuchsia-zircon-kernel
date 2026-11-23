@@ -1971,25 +1971,27 @@ mod tests {
 
             #[cfg(target_arch = "aarch64")]
             {
-                // Kernel code runs with PSTATE.PAN set (when FEAT_PAN is implemented), but PAN is
-                // not preserved across a CPU power-down, so make sure it was restored on every CPU
-                // that may have powered down. PSTATE.PAN is not saved and restored per-thread, so
-                // if a CPU had resumed with PAN clear, the threads it switches to would observe it
-                // clear as well. Run on each CPU and check.
-                if crate::arch_rs::arm64::arm64_mmu_features_pan() {
-                    // SAFETY: Called from normal thread context with no spinlocks held.
-                    let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
-                    let _restore = zr::defer(move || {
-                        // SAFETY: Restores the original CPU affinity on unwind.
-                        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
-                    });
-                    for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
-                        if (active_before & cpu_num_to_mask(cpu)) == 0 {
-                            continue;
-                        }
-                        // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
-                        let _ =
-                            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+                // Some state the kernel sets at boot is lost when a CPU powers down, so make sure
+                // the resume path restored it on every CPU that may have powered down. Run on each
+                // CPU and check:
+                // - PSTATE.PAN is set (when FEAT_PAN is implemented). It is not saved and restored
+                //   per-thread, so if a CPU had resumed with PAN clear, the threads it switches to
+                //   would observe it clear as well.
+                // - The OS lock is clear. A cold reset sets it, and while set it disables
+                //   breakpoint, watchpoint and software step exceptions.
+                // SAFETY: Called from normal thread context with no spinlocks held.
+                let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+                let _restore = zr::defer(move || {
+                    // SAFETY: Restores the original CPU affinity on unwind.
+                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+                });
+                for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
+                    if (active_before & cpu_num_to_mask(cpu)) == 0 {
+                        continue;
+                    }
+                    // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
+                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+                    if crate::arch_rs::arm64::arm64_mmu_features_pan() {
                         // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
                         // every online CPU, and kernel code executes at EL1 or higher
                         // (`CurrentEL.EL >= 1`).
@@ -1999,6 +2001,11 @@ mod tests {
                         }
                         expect_ne!(0u64, pan);
                     }
+                    let os_lock = libarch::arm64::OSLSR_EL1.read().oslk();
+                    if os_lock {
+                        kprintln!("The OS lock is set on CPU {}", cpu);
+                    }
+                    expect_false!(os_lock);
                 }
             }
         }
