@@ -49,9 +49,8 @@ closed protocol Eventpair {
     ///
     /// ## Errors
     ///
-    /// `ZX_ERR_INVALID_ARGS`  *out0* or *out1* is an invalid pointer or NULL.
-    ///
-    /// `ZX_ERR_NOT_SUPPORTED`  *options* has an unsupported flag set (i.e., is not 0).
+    /// `ZX_ERR_INVALID_ARGS`  *out0* or *out1* is an invalid pointer or NULL, or
+    /// *options* is nonzero.
     ///
     /// `ZX_ERR_NO_MEMORY`  Failure due to lack of memory.
     /// There is no good way for userspace to handle this (unlikely) error.

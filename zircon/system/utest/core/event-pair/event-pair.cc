@@ -66,7 +66,9 @@ TEST(EventPairTest, KoidsAreCorrect) {
 TEST(EventPairTest, CheckNoFlagsSupported) {
   zx::eventpair eventpair_0, eventpair_1;
 
-  ASSERT_STATUS(ZX_ERR_NOT_SUPPORTED, zx::eventpair::create(1, &eventpair_0, &eventpair_1));
+  ASSERT_STATUS(ZX_ERR_INVALID_ARGS, zx::eventpair::create(1, &eventpair_0, &eventpair_1));
+  ASSERT_STATUS(ZX_ERR_INVALID_ARGS,
+                zx::eventpair::create(0x80000000u, &eventpair_0, &eventpair_1));
 
   EXPECT_EQ(eventpair_0.get(), ZX_HANDLE_INVALID);
   EXPECT_EQ(eventpair_1.get(), ZX_HANDLE_INVALID);
