@@ -34,7 +34,9 @@ use crate::pdev_power::{
 use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
-use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
+use crate::platform_rs::power::{
+    PlatformAllowDomainPowerDown, PlatformHaltAction, ZirconCrashReason,
+};
 use crate::top::main::lk_init_secondary_cpus;
 use crate::vm::pmm;
 use crate::{debuglog_rs as debuglog, persistent_debuglog_rs as persistent_debuglog, topology};
@@ -147,17 +149,19 @@ pub fn platform_halt_cpu() -> ! {
     panic!("power_cpu_off returned {:?}\n", status);
 }
 
-/// Whether this platform supports `platform_suspend_cpu`.
+/// Whether this platform supports [`platform_suspend_cpu`].
 pub fn platform_supports_suspend_cpu() -> bool {
     false
 }
 
 /// Suspending a CPU is not supported on this platform.
-pub fn platform_suspend_cpu(_allow_domain_power_down: bool) -> Result<(), Status> {
+pub fn platform_suspend_cpu(
+    _allow_domain_power_down: PlatformAllowDomainPowerDown,
+) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 
-/// Whether this platform supports `platform_suspend_system`.
+/// Whether this platform supports [`platform_suspend_system`].
 pub fn platform_supports_suspend_system() -> bool {
     false
 }

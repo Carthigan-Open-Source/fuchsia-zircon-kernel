@@ -14,6 +14,8 @@ pub mod halt_helper;
 pub mod halt_token;
 pub mod mapped_crashlog;
 pub mod power;
+#[cfg(ktest)]
+mod suspend_tests;
 pub mod timer;
 
 #[cfg(target_arch = "aarch64")]

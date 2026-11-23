@@ -8,7 +8,6 @@
 
 #include <assert.h>
 #include <lib/arch/riscv64/paging-traits.h>
-#include <platform.h>
 #include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
@@ -18,6 +17,7 @@
 #include <arch/ops.h>
 #include <arch/riscv64.h>
 #include <arch/riscv64/mmu.h>
+#include <dev/power.h>
 #include <hwreg/array.h>
 #include <kernel/thread.h>
 #include <ktl/type_traits.h>

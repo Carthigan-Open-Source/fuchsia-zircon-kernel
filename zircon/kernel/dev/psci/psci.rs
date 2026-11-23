@@ -739,12 +739,17 @@ pub enum CpuPoweredDown {
 ///
 /// # Safety
 ///
-/// Prior to calling, interrupts must be disabled, preemption must be disabled, and the caller must
-/// be pinned to the calling CPU.
+/// Prior to calling, interrupts and preemption must be disabled.
 ///
 /// The calling thread must be a kernel-only thread. Because this routine saves only the minimum
 /// required register state, it is an error to call this function on a thread that has a "user
-/// half" (ThreadDispatcher).
+/// half" (`ThreadDispatcher`). On `arm64`, a power-down resume resets `TTBR0_EL1` to the root lower
+/// page table rather than restoring any attached user `VmAspace`, and context switches skip
+/// reloading `TTBR0_EL1` when switching to the same `VmAspace` or between a unified `VmAspace` and
+/// its paired restricted `VmAspace` (`old_ttbr == ttbr`), so neither the caller nor any thread on
+/// the calling CPU using that `VmAspace` (or its paired unified/restricted `VmAspace`) may perform
+/// any `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
 pub unsafe fn psci_cpu_suspend(power_state: u32) -> Result<CpuPoweredDown, Status> {
     ltrace_entry!();
 
@@ -838,7 +843,13 @@ pub unsafe fn psci_cpu_suspend(power_state: u32) -> Result<CpuPoweredDown, Statu
 ///
 /// The calling thread must be a kernel-only thread. Because this routine saves only the minimum
 /// required register state, it is an error to call this function on a thread that has a "user
-/// half" (ThreadDispatcher).
+/// half" (`ThreadDispatcher`). On `arm64`, a power-down resume resets `TTBR0_EL1` to the root lower
+/// page table rather than restoring any attached user `VmAspace`, and context switches skip
+/// reloading `TTBR0_EL1` when switching to the same `VmAspace` or between a unified `VmAspace` and
+/// its paired restricted `VmAspace` (`old_ttbr == ttbr`), so neither the caller nor any thread on
+/// the calling CPU using that `VmAspace` (or its paired unified/restricted `VmAspace`) may perform
+/// any `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
 pub unsafe fn psci_system_suspend() -> Result<(), Status> {
     ltrace_entry!();
 

@@ -47,26 +47,14 @@ library_headers("headers") {
   headers = [ "platform/uart.h" ]
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "suspend_tests.cc" ]
-  deps = [
-    ":platform",
-    "//zircon/kernel/lib/debuglog",
-    "//zircon/kernel/lib/io",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 group("kernel-tests") {
   testonly = true
-  deps = [ ":tests" ]
   if (current_cpu == "arm64") {
-    deps += [ "generic-arm:kernel-tests" ]
+    deps = [ "generic-arm:kernel-tests" ]
   } else if (current_cpu == "riscv64") {
-    deps += [ "generic-riscv64:kernel-tests" ]
+    deps = [ "generic-riscv64:kernel-tests" ]
   } else if (current_cpu == "x64") {
-    deps += [ "pc:kernel-tests" ]
+    deps = [ "pc:kernel-tests" ]
   }
 }
 
@@ -90,6 +78,7 @@ kernel_rust_mod("platform-rs") {
     "mapped_crashlog.rs",
     "platform.rs",
     "power.rs",
+    "suspend_tests.rs",
     "timer.rs",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]

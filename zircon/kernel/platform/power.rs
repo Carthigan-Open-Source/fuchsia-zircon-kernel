@@ -107,13 +107,12 @@ impl TryFrom<u32> for ZirconCrashReason {
 
 /// Specifies whether a CPU suspend operation is limited to the calling CPU or may power down the
 /// encapsulating power domain.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformAllowDomainPowerDown {
     /// Only suspend the calling CPU.
-    No = 0,
+    No,
     /// Allow powering down the encapsulating power domain as well.
-    Yes = 1,
+    Yes,
 }
 
 /// Whether [`platform_panic_start_with_option`] should halt other CPUs.
@@ -143,12 +142,6 @@ pub fn platform_supports_suspend_cpu() -> bool {
     }
 }
 
-/// FFI trampoline for [`platform_supports_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
-    platform_supports_suspend_cpu()
-}
-
 /// Suspends the calling CPU.
 ///
 /// On success, the CPU will enter an implementation-defined suspend state.
@@ -172,7 +165,7 @@ pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
 ///
 /// TODO(https://fxbug.dev/417558115): Consider checking the state of the secondary CPUs in order to
 /// determine which power state value to use so that we can eliminate the need to return
-/// `ZX_ERR_ACCESS_DENIED` or `ZX_ERR_INVALID_ARGS` in "normal" situations.
+/// `Status::ACCESS_DENIED` or `Status::INVALID_ARGS` in "normal" situations.
 ///
 /// TODO(https://fxbug.dev/417558115): Currently, the caller is responsible for determining if
 /// pausing/resuming the monotonic clock is necessary and then actually doing it. More thought needs
@@ -182,8 +175,16 @@ pub extern "C" fn rust_platform_supports_suspend_cpu() -> bool {
 ///
 /// # Safety
 ///
-/// Must be called on a kernel-only thread pinned to the calling CPU with both interrupts and
-/// preemption disabled and a wakeup interrupt source configured.
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, and
+/// that the calling thread is a kernel-only thread (no `ThreadDispatcher` / user half, because
+/// this routine saves only the minimum required register state). On `arm64`, a power-down resume
+/// resets `TTBR0_EL1` to the root lower page table rather than restoring any attached user
+/// `VmAspace`, and context switches skip reloading `TTBR0_EL1` when switching to the same
+/// `VmAspace` or between a unified `VmAspace` and its paired restricted `VmAspace`
+/// (`old_ttbr == ttbr`), so neither the caller nor any thread on the calling CPU using that
+/// `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
 #[inline]
 pub unsafe fn platform_suspend_cpu(
     allow_domain: PlatformAllowDomainPowerDown,
@@ -192,37 +193,16 @@ pub unsafe fn platform_suspend_cpu(
     {
         // SAFETY: The caller upholds this function's `# Safety` section, which is the same contract
         // as `generic_arm::platform_suspend_cpu`.
-        unsafe {
-            crate::generic_arm::platform_suspend_cpu(
-                allow_domain == PlatformAllowDomainPowerDown::Yes,
-            )
-        }
+        unsafe { crate::generic_arm::platform_suspend_cpu(allow_domain) }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        crate::platform_pc::power::platform_suspend_cpu(
-            allow_domain == PlatformAllowDomainPowerDown::Yes,
-        )
+        crate::platform_pc::power::platform_suspend_cpu(allow_domain)
     }
     #[cfg(target_arch = "riscv64")]
     {
-        crate::generic_riscv64::platform::platform_suspend_cpu(
-            allow_domain == PlatformAllowDomainPowerDown::Yes,
-        )
+        crate::generic_riscv64::platform::platform_suspend_cpu(allow_domain)
     }
-}
-
-/// FFI trampoline for [`platform_suspend_cpu`].
-///
-/// # Safety
-///
-/// As for [`platform_suspend_cpu`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_suspend_cpu(
-    allow_domain: PlatformAllowDomainPowerDown,
-) -> Result<(), Status> {
-    // SAFETY: Caller upholds `platform_suspend_cpu`'s preconditions.
-    unsafe { platform_suspend_cpu(allow_domain) }
 }
 
 /// Returns `true` iff this platform supports [`platform_suspend_system`].
@@ -242,12 +222,6 @@ pub fn platform_supports_suspend_system() -> bool {
     }
 }
 
-/// FFI trampoline for [`platform_supports_suspend_system`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
-    platform_supports_suspend_system()
-}
-
 /// Suspends the entire system from the boot CPU after all secondary CPUs have been powered off.
 ///
 /// Prior to calling this function, it's critical to set up some kind of interrupt that will wake
@@ -263,15 +237,23 @@ pub extern "C" fn rust_platform_supports_suspend_system() -> bool {
 ///
 /// # Safety
 ///
-/// Must be called on the kernel-only boot CPU (`curr_cpu_num() == BOOT_CPU_ID`) idle/power thread
-/// with interrupts and preemption disabled and at least one wakeup source configured.
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, the
+/// caller is running on the boot CPU (`curr_cpu_num() == BOOT_CPU_ID`), and the calling thread is
+/// a kernel-only thread (no `ThreadDispatcher` / user half, because this routine saves only the
+/// minimum required register state). On `arm64`, a power-down resume resets `TTBR0_EL1` to the
+/// root lower page table rather than restoring any attached user `VmAspace`, and context switches
+/// skip reloading `TTBR0_EL1` when switching to the same `VmAspace` or between a unified
+/// `VmAspace` and its paired restricted `VmAspace` (`old_ttbr == ttbr`), so neither the caller nor
+/// any thread on the calling CPU using that `VmAspace` (or its paired unified/restricted
+/// `VmAspace`) may perform any `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is
+/// reloaded by switching to a `VmAspace` with a different root page table (or none).
 #[inline]
 pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: The caller upholds this function's `# Safety` section, which covers the boot CPU,
-        // kernel-only thread, interrupt, preemption and wakeup source requirements of
-        // `generic_arm::platform_suspend_system`.
+        // kernel-only thread (including `TTBR0_EL1` / user `VmAspace`), interrupt, and preemption
+        // requirements of `generic_arm::platform_suspend_system`.
         unsafe { crate::generic_arm::platform_suspend_system() }
     }
     #[cfg(target_arch = "x86_64")]
@@ -282,17 +264,6 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     {
         crate::generic_riscv64::platform::platform_suspend_system()
     }
-}
-
-/// FFI trampoline for [`platform_suspend_system`].
-///
-/// # Safety
-///
-/// As for [`platform_suspend_system`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_platform_suspend_system() -> Result<(), Status> {
-    // SAFETY: Caller upholds `platform_suspend_system`'s preconditions.
-    unsafe { platform_suspend_system() }
 }
 
 /// Queries the current power state of `cpu_id` from the platform layer.

@@ -4,17 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <platform.h>
+#include <stdint.h>
 #include <zircon/boot/crash-reason.h>
 
-#include <arch/regs.h>
 #include <dev/power.h>
-#include <kernel/ffi.h>
-
-static_assert(sizeof(PlatformAllowDomainPowerDown) == sizeof(uint8_t));
-static_assert(alignof(PlatformAllowDomainPowerDown) == alignof(uint8_t));
-static_assert(static_cast<uint8_t>(PlatformAllowDomainPowerDown::No) == 0);
-static_assert(static_cast<uint8_t>(PlatformAllowDomainPowerDown::Yes) == 1);
 
 static_assert(sizeof(zircon_crash_reason_t) == sizeof(uint32_t));
 static_assert(alignof(zircon_crash_reason_t) == alignof(uint32_t));

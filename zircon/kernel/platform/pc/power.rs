@@ -18,7 +18,9 @@ use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::types::AtomicCpuMask;
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::efi_bootbyte_set_reason;
-use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
+use crate::platform_rs::power::{
+    PlatformAllowDomainPowerDown, PlatformHaltAction, ZirconCrashReason,
+};
 use core::sync::atomic::{AtomicBool, Ordering};
 use kprint::kprint;
 use zx_status::Status;
@@ -127,7 +129,7 @@ pub fn platform_supports_suspend_cpu() -> bool {
 }
 
 /// Suspends the calling CPU.
-pub fn platform_suspend_cpu(_allow_domain: bool) -> Result<(), Status> {
+pub fn platform_suspend_cpu(_allow_domain: PlatformAllowDomainPowerDown) -> Result<(), Status> {
     Err(Status::NOT_SUPPORTED)
 }
 

@@ -803,8 +803,8 @@ impl IdlePowerThread {
                     if cpu_num == BOOT_CPU_ID && SYSTEM_SUSPEND_REQUESTED.load(Ordering::Relaxed) {
                         // `suspend_system` has taken all other CPUs offline. Suspend the whole
                         // system.
-                        // SAFETY: Called on the kernel-only boot CPU idle/power thread with
-                        // interrupts and preemption disabled after secondary CPUs powered off.
+                        // SAFETY: Called on the kernel-only boot CPU idle/power thread (no user
+                        // `VmAspace` attached) with interrupts and preemption disabled.
                         if let Err(err) = unsafe { platform_suspend_system() } {
                             core::hint::cold_path();
                             // Retrying is unlikely to help (e.g. another CPU was unexpectedly
@@ -820,8 +820,8 @@ impl IdlePowerThread {
                             SYSTEM_SUSPEND_REQUESTED.store(false, Ordering::Relaxed);
                         }
                     } else if platform_supports_suspend_cpu() {
-                        // SAFETY: Called on a kernel-only idle/power thread pinned to this CPU
-                        // with interrupts and preemption disabled.
+                        // SAFETY: Called on a kernel-only idle/power thread pinned to this CPU (no
+                        // user `VmAspace` attached) with interrupts and preemption disabled.
                         let status =
                             unsafe { platform_suspend_cpu(PlatformAllowDomainPowerDown::Yes) };
                         debug_assert!(

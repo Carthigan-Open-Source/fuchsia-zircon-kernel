@@ -5,9 +5,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `<platform.h>` entry points for the generic arm64 platform: early init and the persistent
-//! RAM carve-up, CPU and system suspend through PSCI, CPU topology and secondary CPU bring-up, the
-//! resource ranges, and the panic and halt paths.
+//! Platform support for the generic arm64 platform: early init and the persistent RAM carve-up,
+//! CPU and system suspend through PSCI, CPU topology and secondary CPU bring-up, the resource
+//! ranges, and the panic and halt paths.
 
 use crate::arch_rs::arm64::{
     MPIDR_EL1_RAW, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
@@ -48,7 +48,9 @@ use crate::persistent_debuglog_rs::{
 use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
-use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
+use crate::platform_rs::power::{
+    PlatformAllowDomainPowerDown, PlatformHaltAction, ZirconCrashReason,
+};
 use crate::platform_rs::timer::{
     DurationMono, current_boot_time, current_mono_time, timer_current_boot_ticks,
 };
@@ -216,20 +218,33 @@ pub fn platform_supports_suspend_system() -> bool {
 
 // TODO(https://fxbug.dev/417558115): Expand to include a deadline parameter
 // that's used to wake the CPU based on the boot time clock.
-/// Suspends the calling CPU. If `allow_domain` is set, the power domain encapsulating the calling
-/// CPU may also be suspended and powered down.
+/// Suspends the calling CPU. If `allow_domain` is [`PlatformAllowDomainPowerDown::Yes`], the power
+/// domain encapsulating the calling CPU may also be suspended and powered down.
+///
+/// When [`platform_supports_suspend_cpu`] is `true`, set up an interrupt that will wake the CPU and
+/// resume execution before calling.
 ///
 /// # Safety
 ///
-/// Interrupts and preemption must be disabled, the caller must be pinned to the calling CPU, the
-/// calling thread must be a kernel-only thread, and some interrupt that will wake the CPU and
-/// resume execution must be set up, as `platform_suspend_cpu` in `<platform.h>` requires.
-pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, and
+/// that the calling thread is a kernel-only thread (no `ThreadDispatcher` / user half, because
+/// this routine saves only the minimum required register state). On `arm64`, a power-down resume
+/// resets `TTBR0_EL1` to the root lower page table rather than restoring any attached user
+/// `VmAspace`, and context switches skip reloading `TTBR0_EL1` when switching to the same
+/// `VmAspace` or between a unified `VmAspace` and its paired restricted `VmAspace`
+/// (`old_ttbr == ttbr`), so neither the caller nor any thread on the calling CPU using that
+/// `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
+#[inline(never)]
+pub unsafe fn platform_suspend_cpu(
+    allow_domain: PlatformAllowDomainPowerDown,
+) -> Result<(), Status> {
     ltracef!(
         "platform_suspend_cpu cpu-{} current_boot_time={} allow_domain={}\n",
         arch_curr_cpu_num(),
         current_boot_time().0,
-        u32::from(allow_domain)
+        u32::from(allow_domain == PlatformAllowDomainPowerDown::Yes)
     );
 
     // TODO(https://fxbug.dev/458140022): Once we have figured out the cause of "negative time" we
@@ -262,15 +277,18 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
     // Power-domain idle states use OS-initiated coordination (`CONTROL_REGION` only passes
     // `last_to_enter = true` on the last CPU), so only request them when OSI mode was enabled; see
     // `platform_init`.
-    let max_scope = if psci_get_suspend_mode() == PsciSuspendMode::OsInitiated && allow_domain {
+    let max_scope = if psci_get_suspend_mode() == PsciSuspendMode::OsInitiated
+        && allow_domain == PlatformAllowDomainPowerDown::Yes
+    {
         PsciCpuSuspendMaxScope::CpuAndMore
     } else {
         PsciCpuSuspendMaxScope::CpuOnly
     };
 
     if cpu_might_power_down {
-        // SAFETY: The caller has interrupts and preemption disabled (preventing migration), and
-        // `lockup_init` ran on the boot CPU before `platform_init` set `CPU_SUSPEND_SUPPORTED`.
+        // SAFETY: Interrupts and preemption are disabled on this CPU, which runs threads so its
+        // `PerCpu` is installed, and `lockup_init` ran on the boot CPU before `platform_init` set
+        // `CPU_SUSPEND_SUPPORTED` (checked above).
         unsafe { lockup_percpu_shutdown() };
         let _ = platform_suspend_timer_curr_cpu();
         // SAFETY: CPU suspend is enabled only by `platform_init`, which runs after
@@ -293,9 +311,9 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
             arch_curr_cpu_num(),
             current_boot_time().0
         );
-        // The following call may not return for an arbitrartily long time.
-        // SAFETY: The caller meets the interrupt, preemption, pinning and kernel-only thread
-        // requirements, which are `psci_cpu_suspend`'s too.
+        // The following call may not return for an arbitrarily long time.
+        // SAFETY: The caller meets the interrupt, preemption, and kernel-only thread (including
+        // `TTBR0_EL1` / user `VmAspace`) requirements, which are `psci_cpu_suspend`'s too.
         result = unsafe { psci_cpu_suspend(power_state) };
         ltracef!(
             "psci_cpu_suspend for cpu-{}, status {}\n",
@@ -336,9 +354,10 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
             "platform_resume_timer_curr_cpu: {}",
             Status::result_into_raw(status)
         );
-        // SAFETY: The caller is pinned to this CPU, which runs threads, so its `percpu` is
-        // installed. `lockup_init` ran on the boot CPU before `platform_init` set
-        // `CPU_SUSPEND_SUPPORTED`, which is checked above.
+        // SAFETY: Interrupts and preemption are disabled on this CPU, which runs threads so its
+        // `PerCpu` is installed, `lockup_percpu_shutdown` above stopped heartbeats on this CPU, and
+        // `lockup_init`, the platform timer, and the global PRNG were initialized before
+        // `platform_init` set `CPU_SUSPEND_SUPPORTED` (checked above).
         unsafe { lockup_percpu_init() };
     } else {
         // If the requested power state isn't a "power down" power state, then make
@@ -357,11 +376,23 @@ pub unsafe fn platform_suspend_cpu(allow_domain: bool) -> Result<(), Status> {
 
 /// Suspends the entire system from the boot CPU after all secondary CPUs have been powered off.
 ///
+/// When [`platform_supports_suspend_system`] is `true`, set up an interrupt that will wake the boot
+/// CPU and resume execution before calling.
+///
 /// # Safety
 ///
-/// Interrupts and preemption must be disabled, the caller must be running on the boot CPU, the
-/// calling thread must be a kernel-only thread, and some interrupt that will wake the boot CPU and
-/// resume execution must be set up, as `platform_suspend_system` in `<platform.h>` requires.
+/// The caller must ensure interrupts and preemption are disabled for the duration of the call, the
+/// caller is running on the boot CPU, and the calling thread is a kernel-only thread (no
+/// `ThreadDispatcher` / user half, because this routine saves only the minimum required register
+/// state). On `arm64`, a power-down resume resets `TTBR0_EL1` to the root lower page table rather
+/// than restoring any attached user `VmAspace`, and context switches skip reloading `TTBR0_EL1`
+/// when switching to the same `VmAspace` or between a unified `VmAspace` and its paired
+/// restricted `VmAspace` (`old_ttbr == ttbr`), so neither the caller nor any thread on the calling
+/// CPU using that `VmAspace` (or its paired unified/restricted `VmAspace`) may perform any
+/// `TTBR0_EL1`-translated (lower-half) access until `TTBR0_EL1` is reloaded by switching to a
+/// `VmAspace` with a different root page table (or none).
+#[cold]
+#[inline(never)]
 pub unsafe fn platform_suspend_system() -> Result<(), Status> {
     ltracef!(
         "platform_suspend_system cpu-{} current_boot_time={}\n",
@@ -417,8 +448,8 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
         }
     }
 
-    // SAFETY: The caller is pinned to the boot CPU by having interrupts and preemption disabled,
-    // and `lockup_init` ran on the boot CPU before `platform_init` set `SYSTEM_SUSPEND_SUPPORTED`.
+    // SAFETY: Interrupts and preemption are disabled on the boot CPU, and `lockup_init` and the
+    // boot CPU's `PerCpu` were initialized before `platform_init` set `SYSTEM_SUSPEND_SUPPORTED`.
     unsafe { lockup_percpu_shutdown() };
     let _ = platform_suspend_timer_curr_cpu();
     // SAFETY: System suspend is enabled only by `platform_init`, which runs after
@@ -431,8 +462,9 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
         current_boot_time().0
     );
     // The following call may not return for an arbitrarily long time.
-    // SAFETY: The caller meets the interrupt, preemption, boot CPU and kernel-only thread
-    // requirements, and the loop above confirmed that every other CPU is off.
+    // SAFETY: The caller meets the interrupt, preemption, boot CPU, and kernel-only thread
+    // (including `TTBR0_EL1` / user `VmAspace`) requirements, and the loop above confirmed that
+    // every other CPU is off.
     let suspend_status = unsafe { psci_system_suspend() };
     ltracef!(
         "psci_system_suspend for cpu-{}, status {}\n",
@@ -471,9 +503,10 @@ pub unsafe fn platform_suspend_system() -> Result<(), Status> {
         "platform_resume_timer_curr_cpu: {}",
         Status::result_into_raw(status)
     );
-    // SAFETY: The caller is pinned to the boot CPU by having interrupts and preemption disabled,
-    // and the boot CPU's `percpu` is installed. `lockup_init` ran on the boot CPU before
-    // `platform_init` set `SYSTEM_SUSPEND_SUPPORTED`, which is checked above.
+    // SAFETY: Interrupts and preemption are disabled on the boot CPU, the boot CPU's `PerCpu` is
+    // installed, `lockup_percpu_shutdown` above stopped heartbeats on this CPU, and `lockup_init`,
+    // the platform timer, and the global PRNG were initialized before `platform_init` set
+    // `SYSTEM_SUSPEND_SUPPORTED` (checked above).
     unsafe { lockup_percpu_init() };
 
     ltracef!(
