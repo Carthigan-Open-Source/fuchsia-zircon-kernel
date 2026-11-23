@@ -114,11 +114,14 @@ pub unsafe extern "C" fn wrapper_{{ $syscallName }}(
             return result.into_raw_return();
         }
 {{- range $userOutHandles }}
-        result = UserOutPtr::<zx_handle_t>::sanitize(arg_{{ LowerCaseWithUnderscores . }})
-            .copy_to_user(&out_handle_{{ LowerCaseWithUnderscores . }}.raw_value());
-        if result.is_err() {
+        if let Err(err) = UserOutPtr::<zx_handle_t>::sanitize(arg_{{ LowerCaseWithUnderscores . }})
+            .copy_to_user(&out_handle_{{ LowerCaseWithUnderscores . }}.raw_value())
+        {
             core::hint::cold_path();
             thread::signal_policy_exception(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0);
+            if result.is_ok() {
+                result = Err(err);
+            }
         }
 {{- end }}
 {{- end }}

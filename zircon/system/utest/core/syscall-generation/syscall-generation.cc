@@ -153,6 +153,40 @@ TEST(SyscallGenerationTest, HandleCopyoutFailure) {
   exception_handler.join();
 }
 
+TEST(SyscallGenerationTest, MultiHandleCopyoutFailure) {
+  zx::channel exception_channel;
+  ASSERT_OK(zx::thread::self()->create_exception_channel(0, &exception_channel));
+
+  // Bad first pointer, good second pointer: earlier failure must not be masked by later success.
+  {
+    zx_handle_t h1 = ZX_HANDLE_INVALID;
+    std::thread exception_handler(CatchLeakedHandleException, &exception_channel);
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, zx_channel_create(0, nullptr, &h1));
+    exception_handler.join();
+    ASSERT_FALSE(CURRENT_TEST_HAS_FATAL_FAILURE());
+    EXPECT_NE(ZX_HANDLE_INVALID, h1);
+    EXPECT_OK(zx_handle_close(h1));
+  }
+
+  // Good first pointer, bad second pointer.
+  {
+    zx_handle_t h0 = ZX_HANDLE_INVALID;
+    std::thread exception_handler(CatchLeakedHandleException, &exception_channel);
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, zx_channel_create(0, &h0, nullptr));
+    exception_handler.join();
+    ASSERT_FALSE(CURRENT_TEST_HAS_FATAL_FAILURE());
+    EXPECT_NE(ZX_HANDLE_INVALID, h0);
+    EXPECT_OK(zx_handle_close(h0));
+  }
+
+  // Both pointers bad: returns ZX_ERR_INVALID_ARGS and signals a policy exception.
+  {
+    std::thread exception_handler(CatchLeakedHandleException, &exception_channel);
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, zx_channel_create(0, nullptr, nullptr));
+    exception_handler.join();
+  }
+}
+
 // zx_syscall_test_widening_* take four args of 64-bit, 32-bit, 16-bit, and
 // 8-bit types, respectively.  The actual calling convention will use a 64-bit
 // register for each of these arguments, with varying definitions per machine

@@ -815,7 +815,7 @@ mod tests {
         instrumentation::fault_user_addr(OUT1_ADDR as usize);
         // SAFETY: The stubbed `do_syscall` has no execution context requirements.
         let result = unsafe { wrapper_channel_create(0, OUT0_ADDR, OUT1_ADDR, PC) };
-        // The status of the last copy-out is returned.
+        // The first copy-out error is returned.
         assert_eq!(result.status, raw_return(Status::INVALID_ARGS));
         let events = instrumentation::take_events();
         assert_eq!(
@@ -832,15 +832,13 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_returns_the_status_of_the_last_handle_copy_out() {
+    fn wrapper_preserves_copy_out_error_when_later_handle_succeeds() {
         reset();
         instrumentation::fault_user_addr(OUT0_ADDR as usize);
         // SAFETY: The stubbed `do_syscall` has no execution context requirements.
         let result = unsafe { wrapper_channel_create(0, OUT0_ADDR, OUT1_ADDR, PC) };
-        // The generated wrapper copies out each handle in turn, so a failed copy-out of an
-        // earlier handle is signaled but not reported through the return value if a later
-        // copy-out succeeds.
-        assert_eq!(result.status, raw_return_ok());
+        // A failed copy-out of an earlier handle must not be masked by a later success.
+        assert_eq!(result.status, raw_return(Status::INVALID_ARGS));
         let events = instrumentation::take_events();
         assert_eq!(
             events[3..],
@@ -848,6 +846,24 @@ mod tests {
                 Event::CopyToUser { addr: OUT0_ADDR as usize, value: CREATED_HANDLES[0].into() },
                 Event::SignalPolicyException { code: ZX_EXCP_POLICY_CODE_HANDLE_LEAK, data: 0 },
                 Event::CopyToUser { addr: OUT1_ADDR as usize, value: CREATED_HANDLES[1].into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapper_returns_copy_out_error_when_later_handle_fails() {
+        reset();
+        instrumentation::fault_user_addr(OUT1_ADDR as usize);
+        // SAFETY: The stubbed `do_syscall` has no execution context requirements.
+        let result = unsafe { wrapper_channel_create(0, OUT0_ADDR, OUT1_ADDR, PC) };
+        assert_eq!(result.status, raw_return(Status::INVALID_ARGS));
+        let events = instrumentation::take_events();
+        assert_eq!(
+            events[3..],
+            [
+                Event::CopyToUser { addr: OUT0_ADDR as usize, value: CREATED_HANDLES[0].into() },
+                Event::CopyToUser { addr: OUT1_ADDR as usize, value: CREATED_HANDLES[1].into() },
+                Event::SignalPolicyException { code: ZX_EXCP_POLICY_CODE_HANDLE_LEAK, data: 0 },
             ]
         );
     }

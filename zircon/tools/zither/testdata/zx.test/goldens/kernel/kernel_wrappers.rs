@@ -104,17 +104,23 @@ pub unsafe extern "C" fn wrapper_channel_create(
             core::hint::cold_path();
             return result.into_raw_return();
         }
-        result = UserOutPtr::<zx_handle_t>::sanitize(arg_out0)
-            .copy_to_user(&out_handle_out0.raw_value());
-        if result.is_err() {
+        if let Err(err) =
+            UserOutPtr::<zx_handle_t>::sanitize(arg_out0).copy_to_user(&out_handle_out0.raw_value())
+        {
             core::hint::cold_path();
             thread::signal_policy_exception(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0);
+            if result.is_ok() {
+                result = Err(err);
+            }
         }
-        result = UserOutPtr::<zx_handle_t>::sanitize(arg_out1)
-            .copy_to_user(&out_handle_out1.raw_value());
-        if result.is_err() {
+        if let Err(err) =
+            UserOutPtr::<zx_handle_t>::sanitize(arg_out1).copy_to_user(&out_handle_out1.raw_value())
+        {
             core::hint::cold_path();
             thread::signal_policy_exception(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0);
+            if result.is_ok() {
+                result = Err(err);
+            }
         }
         result.into_raw_return()
     };
