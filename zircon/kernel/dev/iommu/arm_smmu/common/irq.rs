@@ -9,31 +9,21 @@
 use crate::arm_smmu::common::{InterruptPolarity, InterruptTriggerMode};
 
 /// ZBI ARM SMMU IRQ flag indicating rising-edge trigger (`ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE: u32 = 1 << 0;
+pub const ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE: u32 = zbi::ArmSmmuIrqFlags::RISING_EDGE.bits();
 
 /// ZBI ARM SMMU IRQ flag indicating falling-edge trigger (`ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE: u32 = 1 << 1;
+pub const ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE: u32 = zbi::ArmSmmuIrqFlags::FALLING_EDGE.bits();
 
 /// ZBI ARM SMMU IRQ flag indicating active-high level polarity
 /// (`ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH: u32 = 1 << 2;
+pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH: u32 = zbi::ArmSmmuIrqFlags::ACTIVE_HIGH.bits();
 
 /// ZBI ARM SMMU IRQ flag indicating active-low level polarity
 /// (`ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW: u32 = 1 << 3;
+pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW: u32 = zbi::ArmSmmuIrqFlags::ACTIVE_LOW.bits();
 
 /// ZBI IRQ descriptor for an ARM SMMU interrupt line.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ZbiDcfgArmSmmuIrq {
-    /// Interrupt number (GIC SPI/PPI).
-    pub num: u32,
-    /// Interrupt configuration flags (`ZBI_ARM_SMMU_IRQ_FLAGS_*`).
-    pub flags: u32,
-}
-
-zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuIrq>() == 8);
-zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuIrq>() == 4);
+pub type ZbiDcfgArmSmmuIrq = zbi::DcfgArmSmmuIrq;
 
 /// Parsed IRQ definition for an SMMU interrupt line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,7 +38,7 @@ impl IrqDef {
     /// Constructs an [`IrqDef`] from a [`ZbiDcfgArmSmmuIrq`].
     #[inline]
     pub const fn from_zbi(irq: ZbiDcfgArmSmmuIrq) -> Self {
-        Self { num: irq.num, flags: irq.flags }
+        Self { num: irq.num, flags: irq.flags.bits() }
     }
 
     /// Returns `true` if exactly one valid trigger/polarity bit is set in `self.flags`.

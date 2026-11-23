@@ -320,7 +320,7 @@ static RETAINED_SUSPEND_STATES: BootInitCell<RetainedCpuSuspendStates> =
 fn state() -> PsciState {
     // SAFETY: `PSCI_STATE` is statically initialized to `PsciState::DEFAULT` and written at most
     // once by `psci_init` on the boot CPU with interrupts disabled before secondary CPUs start
-    // (`lk_main -> platform_early_init -> PlatformDriverHandoffEarly -> PsciInit -> rust_psci_init
+    // (`lk_main -> driver_handoff_early -> generic_arm::dev_init::platform_driver_handoff_early
     // -> psci_init`). `psci_init` builds its state on the stack and performs a single store without
     // calling `state()`, and no reference to `PSCI_STATE` is ever formed, so no write can race
     // with or alias this by-value read.
@@ -1088,7 +1088,7 @@ static PSCI_OPS: PdevPowerOps = PdevPowerOps {
 ///
 /// Must be called at most once, on the boot CPU with interrupts disabled, before any secondary CPU
 /// is started.
-unsafe fn psci_init(
+pub unsafe fn psci_init(
     config: &DcfgArmPsciDriver,
     psci_cpu_suspend_config: &[DcfgArmPsciCpuSuspendState],
 ) {

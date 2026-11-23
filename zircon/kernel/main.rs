@@ -194,7 +194,7 @@ pub mod vm;
 pub mod platform_pc;
 
 #[cfg(target_arch = "aarch64")]
-#[path = "platform/generic-arm/platform.rs"]
+#[path = "platform/generic-arm/mod.rs"]
 pub mod generic_arm;
 
 #[cfg(target_arch = "riscv64")]

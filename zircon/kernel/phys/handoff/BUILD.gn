@@ -104,6 +104,28 @@ rustc_bindgen("handoff-rs.bindgen") {
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
     "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
   ]
+  if (current_cpu == "arm64") {
+    # Provided by //sdk/rust/zbi (generated from the same FIDL definitions as
+    # <lib/zbi-format/driver-config.h>).
+    type_blocklist += [
+      "zbi_cpu_energy_model_domain_t",
+      "zbi_cpu_energy_model_opp_t",
+      "zbi_dcfg_amlogic_hdcp_driver_t",
+      "zbi_dcfg_amlogic_rng_driver_t",
+      "zbi_dcfg_arm_generic_timer_driver_t",
+      "zbi_dcfg_arm_generic_timer_mmio_driver_t",
+      "zbi_dcfg_arm_generic_timer_mmio_frame_t",
+      "zbi_dcfg_arm_gic_v2_driver_t",
+      "zbi_dcfg_arm_gic_v3_driver_t",
+      "zbi_dcfg_arm_psci_cpu_suspend_state_t",
+      "zbi_dcfg_arm_psci_driver_t",
+      "zbi_dcfg_arm_smmu_irq_t",
+      "zbi_dcfg_arm_smmu_v2_driver_t",
+      "zbi_dcfg_generic32_watchdog_action_t",
+      "zbi_dcfg_generic32_watchdog_t",
+      "zbi_dcfg_qcom_rng_t",
+    ]
+  }
 
   # This is a ktl::string_view that only physboot uses.
   var_blocklist = [ "ZirconAbiSpec::kDebugBootSpinVariable" ]
@@ -131,6 +153,17 @@ rustc_bindgen("handoff-rs.bindgen") {
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use stdbind::Optional as stdbind_optional;",
   ]
+  if (current_cpu == "arm64") {
+    raw_lines += [
+      "use zbi::DcfgAmlogicHdcpDriver as zbi_dcfg_amlogic_hdcp_driver_t;",
+      "use zbi::DcfgAmlogicRngDriver as zbi_dcfg_amlogic_rng_driver_t;",
+      "use zbi::DcfgArmGenericTimerDriver as zbi_dcfg_arm_generic_timer_driver_t;",
+      "use zbi::DcfgArmGenericTimerMmioDriver as zbi_dcfg_arm_generic_timer_mmio_driver_t;",
+      "use zbi::DcfgArmPsciDriver as zbi_dcfg_arm_psci_driver_t;",
+      "use zbi::DcfgGeneric32Watchdog as zbi_dcfg_generic32_watchdog_t;",
+      "use zbi::DcfgQcomRng as zbi_dcfg_qcom_rng_t;",
+    ]
+  }
 
   replacements = [
     # PhysVmObject::Name is zero-initialized on construction (`Name name{};`).
@@ -182,4 +215,7 @@ kernel_rust_crate("handoff-rs") {
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/arch:arch-rs",
   ]
+  if (current_cpu == "arm64") {
+    deps += [ "//sdk/rust/zbi" ]
+  }
 }

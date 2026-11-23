@@ -35,6 +35,7 @@ kernel_rust_mod("arm_smmu_rs") {
     "v2/utils.rs",
   ]
   deps = [
+    "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",

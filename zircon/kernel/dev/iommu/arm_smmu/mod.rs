@@ -18,3 +18,24 @@ pub(crate) mod common;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;
 pub(crate) mod v2;
+
+/// Validates `"kernel.arm-smmu-mode"` and creates, initializes, and registers all [`v2::SmmuV2`]
+/// instances described by `v2_configs`.
+pub fn init(v2_configs: &[v2::ZbiDcfgArmSmmuV2Driver]) {
+    if v2_configs.is_empty() {
+        return;
+    }
+
+    common::warn_on_invalid_boot_options();
+
+    for config in v2_configs {
+        if let Err(status) = v2::SmmuV2::create(config) {
+            debug::dprintf!(
+                INFO,
+                "WARNING - Failed to construct ARM SMMU @ {:#010x} result {}\n",
+                config.mmio_phys,
+                status.into_raw()
+            );
+        }
+    }
+}

@@ -6,7 +6,7 @@
 
 //! C FFI entrypoint for ARM SMMU initialization and boot option validation.
 
-use super::{common, v2};
+use super::v2;
 
 /// Validates `"kernel.arm-smmu-mode"` and creates, initializes, and registers all
 /// [`v2::SmmuV2`] instances described by `(v2_configs, v2_count)`.
@@ -27,20 +27,5 @@ pub unsafe extern "C" fn rust_arm_smmu_init(
     // SAFETY: Validated non-null and aligned above when `v2_count > 0`; caller guarantees the
     // pointed-to array contains `v2_count` valid, initialized elements for the call duration.
     let v2_slice = unsafe { zr::slice_from_raw_parts(v2_configs, v2_count) };
-    if v2_slice.is_empty() {
-        return;
-    }
-
-    common::warn_on_invalid_boot_options();
-
-    for config in v2_slice {
-        if let Err(status) = v2::SmmuV2::create(config) {
-            debug::dprintf!(
-                INFO,
-                "WARNING - Failed to construct ARM SMMU @ {:#010x} result {}\n",
-                config.mmio_phys,
-                status.into_raw()
-            );
-        }
-    }
+    super::init(v2_slice);
 }

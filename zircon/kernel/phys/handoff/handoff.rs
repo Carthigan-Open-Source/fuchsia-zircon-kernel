@@ -14,6 +14,7 @@ mod sys {
 }
 
 pub use libarch::EarlyTicks;
+pub use stdbind::Optional;
 pub use sys::*;
 
 use core::ffi::{CStr, c_char};
@@ -44,6 +45,28 @@ unsafe extern "C" {
     fn cpp_phys_mapping_permissions_readable(perms: &PhysMapping_Permissions) -> bool;
     fn cpp_phys_mapping_permissions_writable(perms: &PhysMapping_Permissions) -> bool;
     fn cpp_phys_mapping_permissions_executable(perms: &PhysMapping_Permissions) -> bool;
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn cpp_arch_handoff_gic_v2_driver(
+        arch_handoff: &ArchPhysHandoff,
+    ) -> *const zbi::DcfgArmGicV2Driver;
+    fn cpp_arch_handoff_gic_v3_driver(
+        arch_handoff: &ArchPhysHandoff,
+    ) -> *const zbi::DcfgArmGicV3Driver;
+    fn cpp_arch_handoff_psci_cpu_suspend_driver(
+        arch_handoff: &ArchPhysHandoff,
+        count: &mut usize,
+    ) -> *const zbi::DcfgArmPsciCpuSuspendState;
+    fn cpp_arch_handoff_arm_smmu_drivers(
+        arch_handoff: &ArchPhysHandoff,
+        count: &mut usize,
+    ) -> *const zbi::DcfgArmSmmuV2Driver;
+    fn cpp_arch_handoff_iris_power_driver(
+        arch_handoff: &ArchPhysHandoff,
+        count: &mut usize,
+    ) -> *const zbi::CpuEnergyModelDomain;
 }
 
 impl BootConstants {
@@ -269,5 +292,87 @@ impl PhysHandoff {
         // remains mapped.
         unsafe { cpp_phys_handoff_temporary_vmar(self).as_ref() }
             .expect("PhysHandoff::temporary_vmar is non-null")
+    }
+}
+
+/// The ARM GIC driver configuration handed off from physboot, if any.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug)]
+pub enum ArmGicDriver<'a> {
+    /// GICv2 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V2`).
+    V2(&'a zbi::DcfgArmGicV2Driver),
+    /// GICv3 driver configuration (`ZBI_KERNEL_DRIVER_ARM_GIC_V3`).
+    V3(&'a zbi::DcfgArmGicV3Driver),
+}
+
+#[cfg(target_arch = "aarch64")]
+impl ArchPhysHandoff {
+    /// Returns the handed-off ARM GIC driver configuration, if any.
+    #[inline]
+    pub fn gic_driver(&self) -> Option<ArmGicDriver<'_>> {
+        // SAFETY: `self` is a valid `ArchPhysHandoff` and `gic_driver` (`std::variant`) is stored
+        // inline inside `ArchPhysHandoff`, so any non-null pointer returned by
+        // `cpp_arch_handoff_gic_v{2,3}_driver` is valid and aligned for the lifetime of `self`.
+        unsafe {
+            if let Some(v2) = cpp_arch_handoff_gic_v2_driver(self).as_ref() {
+                Some(ArmGicDriver::V2(v2))
+            } else {
+                cpp_arch_handoff_gic_v3_driver(self).as_ref().map(ArmGicDriver::V3)
+            }
+        }
+    }
+
+    /// Returns the handed-off PSCI CPU suspend state configurations.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a valid `ArchPhysHandoff` initialized by `physboot`, and temporary hand-off
+    /// memory backing `self.psci_cpu_suspend_driver` must remain mapped for the lifetime of the
+    /// returned slice.
+    #[inline]
+    pub unsafe fn psci_cpu_suspend_driver(&self) -> &[zbi::DcfgArmPsciCpuSuspendState] {
+        let mut count = 0;
+        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` and temporary hand-off
+        // memory remains mapped.
+        unsafe {
+            zr::slice_from_raw_parts(
+                cpp_arch_handoff_psci_cpu_suspend_driver(self, &mut count),
+                count,
+            )
+        }
+    }
+
+    /// Returns the handed-off ARM SMMUv2 driver configurations.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a valid `ArchPhysHandoff` initialized by `physboot`, and temporary hand-off
+    /// memory backing `self.arm_smmu_drivers` must remain mapped for the lifetime of the returned
+    /// slice.
+    #[inline]
+    pub unsafe fn arm_smmu_drivers(&self) -> &[zbi::DcfgArmSmmuV2Driver] {
+        let mut count = 0;
+        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` and temporary hand-off
+        // memory remains mapped.
+        unsafe {
+            zr::slice_from_raw_parts(cpp_arch_handoff_arm_smmu_drivers(self, &mut count), count)
+        }
+    }
+
+    /// Returns the handed-off Iris power CPU energy model domains.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a valid `ArchPhysHandoff` initialized by `physboot`, and temporary hand-off
+    /// memory backing `self.iris_power_driver` must remain mapped for the lifetime of the returned
+    /// slice.
+    #[inline]
+    pub unsafe fn iris_power_driver(&self) -> &[zbi::CpuEnergyModelDomain] {
+        let mut count = 0;
+        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` and temporary hand-off
+        // memory remains mapped.
+        unsafe {
+            zr::slice_from_raw_parts(cpp_arch_handoff_iris_power_driver(self, &mut count), count)
+        }
     }
 }

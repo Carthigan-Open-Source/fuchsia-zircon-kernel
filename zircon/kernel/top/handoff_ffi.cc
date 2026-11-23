@@ -13,6 +13,7 @@
 
 #include <memory>
 #include <span>
+#include <variant>
 
 #include <arch/kernel_aspace.h>
 #include <kernel/ffi.h>
@@ -241,5 +242,46 @@ FFI_ALWAYS_INLINE const crypto::EntropyPool* cpp_phys_handoff_entropy_pool() {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_phys_handoff_reset_entropy_pool() { gPhysHandoff->entropy_pool.reset(); }
+
+#ifdef __aarch64__
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const zbi_dcfg_arm_gic_v2_driver_t* cpp_arch_handoff_gic_v2_driver(
+    const ArchPhysHandoff& arch_handoff) {
+  return std::get_if<zbi_dcfg_arm_gic_v2_driver_t>(&arch_handoff.gic_driver);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const zbi_dcfg_arm_gic_v3_driver_t* cpp_arch_handoff_gic_v3_driver(
+    const ArchPhysHandoff& arch_handoff) {
+  return std::get_if<zbi_dcfg_arm_gic_v3_driver_t>(&arch_handoff.gic_driver);
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const zbi_dcfg_arm_psci_cpu_suspend_state_t*
+cpp_arch_handoff_psci_cpu_suspend_driver(const ArchPhysHandoff& arch_handoff, size_t* count) {
+  std::span<const zbi_dcfg_arm_psci_cpu_suspend_state_t> states =
+      arch_handoff.psci_cpu_suspend_driver.get();
+  *count = states.size();
+  return states.data();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const zbi_dcfg_arm_smmu_v2_driver_t* cpp_arch_handoff_arm_smmu_drivers(
+    const ArchPhysHandoff& arch_handoff, size_t* count) {
+  std::span<const zbi_dcfg_arm_smmu_v2_driver_t> drivers = arch_handoff.arm_smmu_drivers.get();
+  *count = drivers.size();
+  return drivers.data();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const zbi_cpu_energy_model_domain_t* cpp_arch_handoff_iris_power_driver(
+    const ArchPhysHandoff& arch_handoff, size_t* count) {
+  std::span<const zbi_cpu_energy_model_domain_t> domains = arch_handoff.iris_power_driver.get();
+  *count = domains.size();
+  return domains.data();
+}
+
+#endif  // __aarch64__
 
 }  // extern "C"

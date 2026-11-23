@@ -51,51 +51,13 @@ use crate::arm_smmu::v2::utils::{
 };
 
 /// Maximum number of IRQ descriptors in [`ZbiDcfgArmSmmuV2Driver::irqs`].
-pub const ZBI_ARM_SMMU_MAX_IRQS: usize = 128;
+pub const ZBI_ARM_SMMU_MAX_IRQS: usize = zbi::KERNEL_DRIVER_SMMU_MAX_IRQS as usize;
 
 /// Maximum number of handoff SMR entries in [`ZbiDcfgArmSmmuV2Driver::handoff_smrs`].
-pub const ZBI_ARM_SMMU_MAX_HANDOFF_SMRS: usize = 16;
+pub const ZBI_ARM_SMMU_MAX_HANDOFF_SMRS: usize = zbi::KERNEL_DRIVER_SMMU_MAX_HANDOFF_SMRS as usize;
 
 /// ZBI driver configuration payload for an ARM SMMUv2 instance.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct ZbiDcfgArmSmmuV2Driver {
-    /// Base physical address of the SMMU address space (Global Register Space 0).
-    pub mmio_phys: u64,
-    /// Number of context banks that a driver should limit itself to using (`0` for no override).
-    pub num_context_banks_override: u32,
-    /// Number of stream match registers that a driver should limit itself to using (`0` for no
-    /// override).
-    pub num_smr_override: u32,
-    /// Total number of valid entries in `irqs`.
-    pub irq_cnt: u32,
-    /// Number of global fault interrupt entries at the start of `irqs`.
-    pub global_irq_cnt: u32,
-    /// Interrupt descriptors (`[0, global_irq_cnt)` global, `[global_irq_cnt, irq_cnt)` context).
-    pub irqs: [ZbiDcfgArmSmmuIrq; ZBI_ARM_SMMU_MAX_IRQS],
-    /// Number of valid entries in `handoff_smrs`.
-    pub handoff_smr_cnt: u32,
-    /// Stream ID ranges (`(MASK << 16) | ID`) handed off from the bootloader.
-    pub handoff_smrs: [u32; ZBI_ARM_SMMU_MAX_HANDOFF_SMRS],
-}
-
-zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV2Driver>() == 1120);
-zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuV2Driver>() == 8);
-
-impl Default for ZbiDcfgArmSmmuV2Driver {
-    fn default() -> Self {
-        Self {
-            mmio_phys: 0,
-            num_context_banks_override: 0,
-            num_smr_override: 0,
-            irq_cnt: 0,
-            global_irq_cnt: 0,
-            irqs: [ZbiDcfgArmSmmuIrq::default(); ZBI_ARM_SMMU_MAX_IRQS],
-            handoff_smr_cnt: 0,
-            handoff_smrs: [0; ZBI_ARM_SMMU_MAX_HANDOFF_SMRS],
-        }
-    }
-}
+pub type ZbiDcfgArmSmmuV2Driver = zbi::DcfgArmSmmuV2Driver;
 
 /// IOMMU descriptor for fetching an ARM SMMUv2 instance via `zx_iommu_create`.
 #[repr(C)]
