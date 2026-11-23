@@ -262,10 +262,6 @@ impl InterruptControllerOps for Plic {
     }
 }
 
-unsafe extern "C" {
-    fn root_resource_filter_add_deny_region(base: usize, size: usize, kind: u32);
-}
-
 /// Initializes the PLIC driver early in the boot sequence.
 pub fn plic_init_early(_config: &DcfgRiscvPlicDriver) {}
 
@@ -330,13 +326,11 @@ pub fn plic_init_post_vm(config: &DcfgRiscvPlicDriver) {
 pub fn plic_init_late(config: &DcfgRiscvPlicDriver) {
     // Register the MMIO region we have already mapped after the fact to allow the resource
     // manager to initialize after the PostVM hook.
-    unsafe {
-        root_resource_filter_add_deny_region(
-            config.mmio_phys as usize,
-            config.size_bytes as usize,
-            zx_types::ZX_RSRC_KIND_MMIO,
-        );
-    }
+    crate::root_resource_filter::root_resource_filter_add_deny_region(
+        config.mmio_phys as usize,
+        config.size_bytes as usize,
+        zx_types::ZX_RSRC_KIND_MMIO,
+    );
 }
 
 /// RISC-V PLIC driver kernel tests.

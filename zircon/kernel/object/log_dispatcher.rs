@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::counters::define_kcounter;
-use crate::debuglog_rs::{DlogReader, PersistLog, dlog_record_t, dlog_write};
+use crate::debuglog_rs::{DlogReader, DlogRecord, PersistLog, dlog_write};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
@@ -166,7 +166,7 @@ impl LogDispatcher {
     }
 
     /// Reads a record from debuglog.
-    pub fn read(&self, record: &mut dlog_record_t) -> Result<(), Status> {
+    pub fn read(&self, record: &mut DlogRecord) -> Result<(), Status> {
         if (self.state().flags() & ZX_LOG_FLAG_READABLE) == 0 {
             return Err(Status::BAD_STATE);
         }

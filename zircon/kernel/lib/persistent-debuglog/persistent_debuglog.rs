@@ -7,7 +7,6 @@
 use core::cell::UnsafeCell;
 #[cfg(console_enabled)]
 use core::ffi::c_int;
-use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -881,39 +880,6 @@ pub fn persistent_dlog_get_recovered_log() -> Option<&'static [u8]> {
     GLOBAL_PERSISTENT_DEBUGLOG.recovered_log()
 }
 
-/// FFI entry point for C++ `persistent_dlog_init_early()`.
-///
-/// # Safety
-/// Same as [`persistent_dlog_init_early`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_persistent_dlog_init_early() {
-    // SAFETY: Our caller upholds the same preconditions.
-    unsafe { persistent_dlog_init_early() };
-}
-
-/// FFI entry point for C++ `persistent_dlog_set_location(void* vaddr, size_t len)`.
-///
-/// # Safety
-/// - Must be called on a single CPU, before `LK_INIT_LEVEL_HEAP`.
-/// - If `vaddr` is non-null and `len > size_of::<LogHeader>()`, `vaddr` must point to a
-///   persistent RAM mapping that is valid for reads and writes of `len` bytes for the rest of
-///   the kernel's lifetime.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_persistent_dlog_set_location(vaddr: *mut c_void, len: usize) {
-    // SAFETY: `set_location` requires a single CPU before `init_heap`. Our caller guarantees a
-    // single CPU before `LK_INIT_LEVEL_HEAP`, and `init_heap` only runs from the
-    // `LK_INIT_LEVEL_HEAP` hook. Our caller also guarantees the `vaddr` and `len` requirement.
-    unsafe {
-        GLOBAL_PERSISTENT_DEBUGLOG.set_location(vaddr.cast::<u8>(), len);
-    }
-}
-
-/// FFI entry point for C++ `persistent_dlog_invalidate()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_persistent_dlog_invalidate() {
-    persistent_dlog_invalidate();
-}
-
 /// Recovers and activates any persistent debuglog whose size exceeded the static recovery buffer
 /// during ZBI handoff. Runs at `LK_INIT_LEVEL_HEAP`, before secondary CPUs start.
 fn persistent_dlog_init_heap(_level: init::LkInitLevel) {
@@ -925,36 +891,6 @@ fn persistent_dlog_init_heap(_level: init::LkInitLevel) {
 }
 
 init::lk_init_hook!(persistent_dlog_heap, persistent_dlog_init_heap, init::LK_INIT_LEVEL_HEAP);
-
-/// FFI entry point for C++ `persistent_dlog_get_recovered_log()`.
-///
-/// # Safety
-/// If `out_len` is non-null, it must point to a writable `usize`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_persistent_dlog_get_recovered_log(
-    out_len: *mut usize,
-) -> *const c_char {
-    match persistent_dlog_get_recovered_log() {
-        Some(bytes) => {
-            if let Some(out_len_ptr) = NonNull::new(out_len) {
-                // SAFETY: Caller guarantees `out_len` is writable when non-null.
-                unsafe {
-                    out_len_ptr.as_ptr().write(bytes.len());
-                }
-            }
-            bytes.as_ptr().cast::<c_char>()
-        }
-        None => {
-            if let Some(out_len_ptr) = NonNull::new(out_len) {
-                // SAFETY: Caller guarantees `out_len` is writable when non-null.
-                unsafe {
-                    out_len_ptr.as_ptr().write(0);
-                }
-            }
-            core::ptr::null()
-        }
-    }
-}
 
 /// Console command entry point for `"pdlog"`.
 ///

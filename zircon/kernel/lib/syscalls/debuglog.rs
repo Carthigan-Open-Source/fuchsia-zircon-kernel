@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::debuglog_rs::{DLOG_MAX_DATA, dlog_record_t};
+use crate::debuglog_rs::{DLOG_MAX_DATA, DlogRecord};
 use crate::object::{HandleValue, LogDispatcher, ProcessDispatcher, validate_resource_kind_base};
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use debug::ltracef;
@@ -75,11 +75,11 @@ pub fn sys_debuglog_write(
     Ok(())
 }
 
-// Converts a dlog_record_t into a zx_log_record_t and copies it out to user memory.
+// Converts a DlogRecord into a zx_log_record_t and copies it out to user memory.
 //
 // Copies at most |len| bytes to |dst|.
 fn copy_out_log_record(
-    internal_record: &dlog_record_t,
+    internal_record: &DlogRecord,
     dst: UserOutPtr<u8>,
     mut len: usize,
 ) -> Result<usize, Status> {
@@ -139,7 +139,7 @@ pub fn sys_debuglog_read(
         up.handle_table().get_dispatcher_with_rights::<LogDispatcher>(up, log_handle, ZX_RIGHT_READ)
     })?;
 
-    let mut record = dlog_record_t::default();
+    let mut record = DlogRecord::default();
     log.read(&mut record)?;
 
     let copied = copy_out_log_record(&record, ptr, len)?;

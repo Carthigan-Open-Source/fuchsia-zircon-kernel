@@ -136,7 +136,6 @@ pub const LVT_TIMER_MODE_RESERVED: u32 = 3 << 17;
 pub const LVT_MASKED: u32 = 1 << 16;
 
 unsafe extern "C" {
-    fn root_resource_filter_add_deny_region(paddr: usize, len: usize, kind: u32);
     fn platform_handle_apic_timer_tick();
 }
 
@@ -219,14 +218,11 @@ pub extern "C" fn apic_vm_init() {
 
     // Whether we chose to map the old MMIO region or not, make sure we put the
     // registers on the system-wide MMIO deny list.
-    // SAFETY: Calling C FFI to add APIC physical base to root resource deny list.
-    unsafe {
-        root_resource_filter_add_deny_region(
-            APIC_PHYS_BASE,
-            page::SIZE,
-            zx_types::ZX_RSRC_KIND_MMIO,
-        );
-    }
+    crate::root_resource_filter::root_resource_filter_add_deny_region(
+        APIC_PHYS_BASE,
+        page::SIZE,
+        zx_types::ZX_RSRC_KIND_MMIO,
+    );
 }
 
 /// Initializes the current processor's local APIC.  Should be called after

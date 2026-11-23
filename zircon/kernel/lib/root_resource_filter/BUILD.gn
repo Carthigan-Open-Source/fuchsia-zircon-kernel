@@ -4,12 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "lib/root_resource_filter.h" ]
-}
 
 kernel_rust_mod("root_resource_filter_rs") {
   output_name = "root_resource_filter"
@@ -28,8 +23,6 @@ kernel_rust_mod("root_resource_filter_rs") {
 }
 
 static_library("root_resource_filter") {
-  public_deps = [ ":headers" ]
-
   sources = [ "root_resource_filter_ffi.cc" ]
   deps = [
     ":root_resource_filter_rs",

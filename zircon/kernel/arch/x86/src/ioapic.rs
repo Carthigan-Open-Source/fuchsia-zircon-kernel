@@ -106,7 +106,6 @@ unsafe impl Sync for IoApicState {}
 static IO_APIC_STATE: LazyInit<IoApicState> = LazyInit::uninit();
 
 unsafe extern "C" {
-    fn root_resource_filter_add_deny_region(paddr: usize, len: usize, kind: u32);
     fn cpp_arch_ints_disabled() -> bool;
 }
 
@@ -258,15 +257,11 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         if !found_existing {
             // Make sure that user mode cannot ever gain access to these registers using
             // zx_vmo_alloc_physical and the root resource.
-            // SAFETY: `paddr_page_base` is the physical base page of the IO APIC MMIO register region,
-            // which is valid for physical access.
-            unsafe {
-                root_resource_filter_add_deny_region(
-                    paddr_page_base,
-                    page::SIZE,
-                    zx_types::ZX_RSRC_KIND_MMIO,
-                );
-            }
+            crate::root_resource_filter::root_resource_filter_add_deny_region(
+                paddr_page_base,
+                page::SIZE,
+                zx_types::ZX_RSRC_KIND_MMIO,
+            );
 
             let kernel_aspace = VmAspace::kernel_aspace();
 

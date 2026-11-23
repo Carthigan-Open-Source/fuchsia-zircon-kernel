@@ -4,22 +4,10 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-library_headers("headers") {
-  headers = [
-    "lib/debuglog.h",
-    "lib/debuglog_types.h",
-  ]
-}
-
-source_set("debuglog") {
-  public_deps = [ ":headers" ]
-
-  sources = [ "debuglog_ffi.cc" ]
-  deps = [ ":debuglog-rs" ]
+group("debuglog") {
+  public_deps = [ ":debuglog-rs" ]
 }
 
 group("tests") {
@@ -38,32 +26,9 @@ group("boot_tests") {
   testonly = true
 }
 
-kernel_bindgen_crate("debuglog-types") {
-  cpp = true
-  headers = [ "include/lib/debuglog_types.h" ]
-
-  non_rust_deps = [ ":headers" ]
-  deps = [ "//third_party/rust_crates:zerocopy" ]
-
-  additional_bindgen_flags = [
-    "--with-derive-default",
-    "--with-derive-custom-struct=dlog_.*=zerocopy::FromBytes,zerocopy::IntoBytes,zerocopy::KnownLayout,zerocopy::Immutable",
-  ]
-
-  notice_year = 2026
-
-  type_allowlist = [ "dlog_.*" ]
-  var_allowlist = [ "DLOG_.*" ]
-
-  expect_lints = [ "non_camel_case_types" ]
-
-  raw_lines = [ "#![no_std]" ]
-}
-
 kernel_rust_mod("debuglog-rs") {
   sources = [ "debuglog.rs" ]
   deps = [
-    ":debuglog-types",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kprint",

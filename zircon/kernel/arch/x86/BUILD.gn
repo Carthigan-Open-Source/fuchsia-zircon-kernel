@@ -522,6 +522,7 @@ kernel_rust_mod("arch-x86-rs") {
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/root_resource_filter:root_resource_filter_rs",
     "//zircon/kernel/lib/topology:topology_rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/bitmap/rust:bitmap",

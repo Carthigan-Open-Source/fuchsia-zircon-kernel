@@ -314,10 +314,9 @@ variant("kernel_config") {
   rustenv += [
     "SMP_MAX_CPUS=${smp_max_cpus}",
 
-    # C++ gets these as MIN_CRASHLOG_SIZE and TARGET_PERSISTENT_DEBUGLOG_SIZE
-    # from the //zircon/kernel/lib/crashlog and
-    # //zircon/kernel/lib/persistent-debuglog header configs.  Rust reads them
-    # with env!().
+    # C++ gets MIN_CRASHLOG_SIZE from the //zircon/kernel/lib/crashlog header
+    # config.  Rust reads both MIN_CRASHLOG_SIZE and
+    # TARGET_PERSISTENT_DEBUGLOG_SIZE with env!().
     "MIN_CRASHLOG_SIZE=${min_crashlog_size}",
     "TARGET_PERSISTENT_DEBUGLOG_SIZE=${target_persistent_debuglog_size}",
   ]

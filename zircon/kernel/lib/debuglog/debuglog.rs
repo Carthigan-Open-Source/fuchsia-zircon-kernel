@@ -18,7 +18,7 @@ use ksync::{ExclusiveLockPolicy, KCell, KMutex, guarded};
 use lazy_init::{LazyInit, NoCheck};
 use libc::stdio::StringFile;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
-use zerocopy::{FromZeros, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 use zx_status::Status;
 
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
@@ -42,9 +42,45 @@ use crate::platform_rs::debug::{
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_boot_time, zx_msec, zx_sec};
 use crate::top::boot_constants::{bypass_debuglog, kernel_debug_ident};
 
-pub use debuglog_types::{dlog_header_t, dlog_record_t};
-pub const DLOG_MAX_RECORD: usize = debuglog_types::DLOG_MAX_RECORD;
-pub const DLOG_MAX_DATA: usize = debuglog_types::DLOG_MAX_DATA;
+/// Internal debuglog record header stored in the FIFO ring buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct DlogHeader {
+    /// When inside a debuglog, `preamble` contains both the record's true size
+    /// (`dlog_hdr_get_readlen`) and the record's size when padded out to live in the
+    /// FIFO (`dlog_hdr_get_fifolen`).
+    ///
+    /// After being read out of a debuglog, `preamble` is 0.
+    preamble: u32,
+    pub datalen: u16,
+    pub severity: u8,
+    pub flags: u8,
+    pub timestamp: zx_types::zx_instant_boot_t,
+    pub pid: u64,
+    pub tid: u64,
+    /// Each log record is assigned a sequence number at the time it enters the
+    /// debuglog. A record's sequence number will be exactly one greater than the
+    /// record that preceded it. The purpose of `sequence` is to enable debuglog
+    /// readers to detect dropped messages.
+    pub sequence: u64,
+}
+
+pub const DLOG_MAX_RECORD: usize = 256;
+pub const DLOG_MAX_DATA: usize = DLOG_MAX_RECORD - size_of::<DlogHeader>();
+
+/// Internal debuglog record read out of the FIFO ring buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct DlogRecord {
+    pub hdr: DlogHeader,
+    pub data: [u8; DLOG_MAX_DATA],
+}
+
+impl Default for DlogRecord {
+    fn default() -> Self {
+        Self::new_zeroed()
+    }
+}
 
 /// Severity Levels
 pub const DEBUGLOG_TRACE: u32 = zx_types::DEBUGLOG_TRACE as u32;
@@ -54,12 +90,13 @@ pub const DEBUGLOG_WARNING: u32 = zx_types::DEBUGLOG_WARNING as u32;
 pub const DEBUGLOG_ERROR: u32 = zx_types::DEBUGLOG_ERROR as u32;
 pub const DEBUGLOG_FATAL: u32 = zx_types::DEBUGLOG_FATAL as u32;
 
-zr::static_assert!(size_of::<dlog_record_t>() == DLOG_MAX_RECORD);
+zr::static_assert!(core::mem::offset_of!(DlogHeader, preamble) == 0);
+zr::static_assert!(size_of::<DlogRecord>() == DLOG_MAX_RECORD);
 
 const DLOG_SIZE: usize = 128 * 1024;
 const DLOG_MASK: usize = DLOG_SIZE - 1;
 
-/// Make sure that when `dlog_header_t` is in the fifo, it's 4 byte aligned and that the first 4
+/// Make sure that when `DlogHeader` is in the fifo, it's 4 byte aligned and that the first 4
 /// bytes (the `preamble` field) don't wrap.
 const DLOG_HEADER_FIFO_ALIGNMENT: usize = 4;
 
@@ -160,7 +197,7 @@ impl ThreadState {
 /// 3) A flag computed during `read_record` indicating whether or not the data
 ///    region of this record ends with a newline or not.
 struct Record<'a> {
-    hdr: dlog_header_t,
+    hdr: DlogHeader,
     region1: &'a [u8],
     region2: &'a [u8],
     ends_with_newline: bool,
@@ -168,12 +205,7 @@ struct Record<'a> {
 
 impl Record<'_> {
     fn new() -> Self {
-        Self {
-            hdr: dlog_header_t::new_zeroed(),
-            region1: &[],
-            region2: &[],
-            ends_with_newline: false,
-        }
+        Self { hdr: DlogHeader::new_zeroed(), region1: &[], region2: &[], ends_with_newline: false }
     }
 }
 
@@ -205,7 +237,7 @@ struct PersistHook {
 }
 
 /// The debuglog maintains a circular buffer of debuglog records,
-/// consisting of a common header (`dlog_header_t`) followed by up
+/// consisting of a common header (`DlogHeader`) followed by up
 /// to 224 bytes of textual log message. Records are aligned on
 /// `u32` boundaries, so the header word which indicates the
 /// true size of the record and the space it takes in the fifo
@@ -302,7 +334,7 @@ pub struct DLog {
     #[pin]
     dumper_drained_event: AutounsignalEvent,
 
-    /// This array contains `dlog_header_t` objects so make sure it's properly aligned.
+    /// This array contains `DlogHeader` objects so make sure it's properly aligned.
     #[pin]
     #[guarded_by(lock)]
     data: DlogData,
@@ -599,14 +631,14 @@ impl DLog {
         // Our size "on the wire" must be a multiple of DLOG_HEADER_FIFO_ALIGNMENT, so
         // we know that worst case there will be room for a header preamble skipping
         // the last n bytes when the fifo wraps
-        let wiresize = size_of::<dlog_header_t>() + dlog_align(len);
+        let wiresize = size_of::<DlogHeader>() + dlog_align(len);
 
         // Prepare the record header before taking the lock
-        let mut preamble = dlog_hdr_set(wiresize, size_of::<dlog_header_t>() + len);
+        let mut preamble = dlog_hdr_set(wiresize, size_of::<DlogHeader>() + len);
         if persist == PersistLog::No {
             preamble |= DLOG_PREAMBLE_SKIP_PERSIST;
         }
-        let mut hdr = dlog_header_t {
+        let mut hdr = DlogHeader {
             preamble,
             datalen: len as u16,
             severity: severity as u8,
@@ -688,7 +720,7 @@ impl DLog {
                 );
                 let fifolen = dlog_hdr_get_fifolen(preamble);
                 let used = fields.head.wrapping_sub(*fields.tail);
-                if fifolen < size_of::<dlog_header_t>()
+                if fifolen < size_of::<DlogHeader>()
                     || fifolen > DLOG_MAX_RECORD
                     || (fifolen & (DLOG_HEADER_FIFO_ALIGNMENT - 1)) != 0
                     || fifolen > used
@@ -743,7 +775,7 @@ impl DLog {
     // Kept out of line so `write_with_persist` does not reserve the 352-byte render buffer on its
     // stack frame when persistent debuglog is inactive.
     #[inline(never)]
-    fn format_and_persist_record(&self, hdr: &dlog_header_t, bytes: &[u8]) {
+    fn format_and_persist_record(&self, hdr: &DlogHeader, bytes: &[u8]) {
         let mut pdlog_buf = [0u8; RENDERED_LOG_BUF_SIZE];
         let mut pdlog_file = StringFile::new(&mut pdlog_buf);
         let hdr_len = Self::format_header(Some(pdlog_file.available_region()), hdr);
@@ -765,7 +797,7 @@ impl DLog {
 
         let mut start_offset = None;
         let mut offset = 0;
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         loop {
             let skip_record = {
                 ksync::lock!(let mut guard = self.lock_lock(ksync::source_tag!()));
@@ -888,7 +920,7 @@ impl DLog {
     ///    return value will be an indication of the *amount of the target buffer
     ///    which was consumed*. It will never exceed the length of the target
     ///    buffer.
-    fn format_header(target: Option<&mut [u8]>, hdr: &dlog_header_t) -> usize {
+    fn format_header(target: Option<&mut [u8]>, hdr: &DlogHeader) -> usize {
         let mut buf = [0u8; 64];
         let rendered = kformat!(
             &mut buf,
@@ -910,14 +942,14 @@ impl DLog {
 
     /// A small helper alias for `format_header` which helps to make it a bit more
     /// clear at the callsite what operation is being performed.
-    fn measure_rendered_header(hdr: &dlog_header_t) -> usize {
+    fn measure_rendered_header(hdr: &DlogHeader) -> usize {
         Self::format_header(None, hdr)
     }
 
     /// Attempt to read `target.len()` bytes from an absolute location in the
     /// debuglog buffer given by `offset`, storing the result in `target`
     /// and dealing with any wrapping of the ring buffer in the process. Note that
-    /// this method is not specific to reading a `dlog_header_t`, or a record's
+    /// this method is not specific to reading a `DlogHeader`, or a record's
     /// payload. It simply attempts to read a contiguous sequence of bytes from
     /// the buffer, and automatically deals with the ring buffer wrapping for the
     /// user at the same time.
@@ -981,7 +1013,7 @@ impl DLog {
 
         // Perform consistency checks of the lengths.
         let readlen = dlog_hdr_get_readlen(ret.hdr.preamble);
-        let hdr_sz = size_of::<dlog_header_t>();
+        let hdr_sz = size_of::<DlogHeader>();
         if (readlen < hdr_sz)
             || (readlen > DLOG_MAX_RECORD)
             || ((readlen - hdr_sz) != ret.hdr.datalen as usize)
@@ -1135,7 +1167,7 @@ impl DLog {
         // assembly buffer with room for log text plus header text
         let mut tmp = [0u8; RENDERED_LOG_BUF_SIZE];
 
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         pin_init::stack_pin_init!(let reader = DlogReader::new());
         let reader = reader.into_ref();
         /// # Safety
@@ -1357,11 +1389,7 @@ impl DlogReader {
     /// Read one record out of the log and store it in `record`.
     ///
     /// Upon success, returns `Ok(actual)` with the record's size.
-    pub fn read(
-        self: Pin<&Self>,
-        _flags: u32,
-        record: &mut dlog_record_t,
-    ) -> Result<usize, Status> {
+    pub fn read(self: Pin<&Self>, _flags: u32, record: &mut DlogRecord) -> Result<usize, Status> {
         let mut status = Err(Status::SHOULD_WAIT);
         // Acquire pairs with the Release stores in `initialize` and `disconnect`.
         let log_ptr = self.log.load(Ordering::Acquire);
@@ -1406,7 +1434,7 @@ impl DlogReader {
 
                 // Perform consistency checks of the lengths.
                 let readlen = dlog_hdr_get_readlen(record.hdr.preamble);
-                let hdr_sz = size_of::<dlog_header_t>();
+                let hdr_sz = size_of::<DlogHeader>();
                 if (readlen < hdr_sz)
                     || (readlen > DLOG_MAX_RECORD)
                     || ((readlen - hdr_sz) != record.hdr.datalen as usize)
@@ -1515,7 +1543,7 @@ fn dlog() -> &'static DLog {
 ///
 /// Must be called at most once during single-threaded early boot before any other `dlog_*`
 /// functions are called.
-unsafe fn dlog_init_early() {
+pub unsafe fn dlog_init_early() {
     // Construct the debuglog. Done here so we can construct it manually before
     // the global constructors are run.
     // SAFETY: Caller guarantees this is called once during single-threaded early boot; `DLOG` is
@@ -1698,22 +1726,6 @@ init::lk_init_hook!(
 );
 init::lk_init_hook!(debuglog, debuglog_init, init::LK_INIT_LEVEL_PLATFORM);
 
-// C++ FFI trampoline.
-// TODO(https://fxbug.dev/576429701): Remove this FFI entry point once `top/main.rs` calls
-// `crate::debuglog_rs::dlog_init_early()` directly instead of `extern "C" { fn dlog_init_early(); }`.
-
-/// FFI entry point for `dlog_init_early()`.
-///
-/// # Safety
-///
-/// Must be called at most once during single-threaded early boot before any other `dlog_*`
-/// functions are called.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_dlog_init_early() {
-    // SAFETY: Upheld by the caller.
-    unsafe { dlog_init_early() };
-}
-
 #[cfg(ktest)]
 /// Debuglog test
 #[unittest::suite(name = "debuglog_tests")]
@@ -1806,14 +1818,14 @@ mod tests {
 
         let _ = log.write(DEBUGLOG_WARNING, 0, msg);
 
-        // log.data[0] is not necessarily aligned as a dlog_header_t would be so copy rather than
+        // log.data[0] is not necessarily aligned as a DlogHeader would be so copy rather than
         // access them directly.
-        let mut header = dlog_header_t::new_zeroed();
-        zr::static_assert!(DLOG_SIZE >= size_of::<dlog_header_t>());
+        let mut header = DlogHeader::new_zeroed();
+        zr::static_assert!(DLOG_SIZE >= size_of::<DlogHeader>());
         {
             ksync::lock!(let guard = log.lock_lock(ksync::source_tag!()));
             let data = &guard.data().0;
-            header.as_mut_bytes().copy_from_slice(&data[..size_of::<dlog_header_t>()]);
+            header.as_mut_bytes().copy_from_slice(&data[..size_of::<DlogHeader>()]);
 
             unittest::expect_eq!(DEBUGLOG_WARNING as u8, header.severity);
             unittest::expect_eq!(0, header.flags);
@@ -1821,8 +1833,7 @@ mod tests {
             unittest::expect_ne!(ZX_KOID_INVALID, header.tid);
             unittest::assert_eq!(12, header.datalen);
 
-            let msg_bytes =
-                &data[size_of::<dlog_header_t>()..size_of::<dlog_header_t>() + msg.len()];
+            let msg_bytes = &data[size_of::<DlogHeader>()..size_of::<DlogHeader>() + msg.len()];
             unittest::expect_true!(msg == msg_bytes);
         }
     }
@@ -1837,8 +1848,7 @@ mod tests {
         let msg = b"Hello World\0";
         // An unaligned length somewhere in the middle of msg.
         const TRUNCATE_TARGET: usize = DLOG_HEADER_FIFO_ALIGNMENT + 1;
-        const PAD: usize =
-            dlog_align_trunc(DLOG_SIZE - size_of::<dlog_header_t>() - TRUNCATE_TARGET);
+        const PAD: usize = dlog_align_trunc(DLOG_SIZE - size_of::<DlogHeader>() - TRUNCATE_TARGET);
 
         // We need to trigger some writes, but we don't care what we write, so we just need a
         // buffer large enough to be copied from. Doesn't much matter what's in it.
@@ -1846,13 +1856,13 @@ mod tests {
 
         let mut to_write = PAD;
         while to_write != 0 {
-            let mut write = to_write - size_of::<dlog_header_t>();
+            let mut write = to_write - size_of::<DlogHeader>();
             if write > DLOG_MAX_DATA {
                 write = DLOG_MAX_DATA;
             }
 
             let _ = log.write(DEBUGLOG_WARNING, 0, &ignored_buffer[..write]);
-            to_write -= write + size_of::<dlog_header_t>();
+            to_write -= write + size_of::<DlogHeader>();
         }
 
         {
@@ -1861,14 +1871,14 @@ mod tests {
         }
         let _ = log.write(DEBUGLOG_WARNING, 0, msg);
 
-        // log.data[PAD] is not necessarily aligned as a dlog_header_t would be so copy rather than
+        // log.data[PAD] is not necessarily aligned as a DlogHeader would be so copy rather than
         // access them directly.
-        let mut header = dlog_header_t::new_zeroed();
-        zr::static_assert!(DLOG_SIZE - PAD >= size_of::<dlog_header_t>());
+        let mut header = DlogHeader::new_zeroed();
+        zr::static_assert!(DLOG_SIZE - PAD >= size_of::<DlogHeader>());
         {
             ksync::lock!(let guard = log.lock_lock(ksync::source_tag!()));
             let data = &guard.data().0;
-            header.as_mut_bytes().copy_from_slice(&data[PAD..PAD + size_of::<dlog_header_t>()]);
+            header.as_mut_bytes().copy_from_slice(&data[PAD..PAD + size_of::<DlogHeader>()]);
 
             unittest::expect_eq!(DEBUGLOG_WARNING as u8, header.severity);
             unittest::expect_eq!(0, header.flags);
@@ -1876,9 +1886,9 @@ mod tests {
             unittest::expect_ne!(ZX_KOID_INVALID, header.tid);
             unittest::assert_eq!(msg.len() as u16, header.datalen);
 
-            const TRUNCATED_SIZE: usize = DLOG_SIZE - PAD - size_of::<dlog_header_t>();
-            let msg_bytes = &data[PAD + size_of::<dlog_header_t>()
-                ..PAD + size_of::<dlog_header_t>() + TRUNCATED_SIZE];
+            const TRUNCATED_SIZE: usize = DLOG_SIZE - PAD - size_of::<DlogHeader>();
+            let msg_bytes = &data
+                [PAD + size_of::<DlogHeader>()..PAD + size_of::<DlogHeader>() + TRUNCATED_SIZE];
 
             unittest::expect_true!(&msg[..TRUNCATED_SIZE] == msg_bytes);
             unittest::expect_true!(msg[8..] == data[..msg.len() - TRUNCATED_SIZE]);
@@ -1902,11 +1912,11 @@ mod tests {
         // SAFETY: `log` outlives `reader` and is disconnected before drop.
         unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log)) };
         let _disconnect = zr::defer(|| reader.disconnect());
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         let res = reader.read(0, &mut rec);
         unittest::assert_ok!(res.map(|_| ()));
         let got = res.unwrap();
-        unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+        unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
         unittest::expect_eq!(0u32, rec.hdr.preamble);
         // Sequence should start at 0.
         unittest::expect_eq!(0u64, rec.hdr.sequence);
@@ -1940,11 +1950,11 @@ mod tests {
         let _ = log.write(DEBUGLOG_WARNING, 0, msg);
         num_written += 1;
 
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         let res = reader.read(0, &mut rec);
         unittest::assert_ok!(res.map(|_| ()));
         let got = res.unwrap();
-        unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+        unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
 
         unittest::expect_eq!(DEBUGLOG_WARNING as u8, rec.hdr.severity);
         unittest::expect_eq!(0u32, rec.hdr.preamble);
@@ -1959,7 +1969,7 @@ mod tests {
         while i < DLOG_SIZE {
             let _ = log.write(DEBUGLOG_WARNING, 0, msg);
             num_written += 1;
-            i += size_of::<dlog_header_t>() + msg.len();
+            i += size_of::<DlogHeader>() + msg.len();
         }
 
         let mut num_read: u64 = 0;
@@ -1968,7 +1978,7 @@ mod tests {
         let mut res = reader.read(0, &mut rec);
         while let Ok(got) = res {
             num_read += 1;
-            unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+            unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
             unittest::expect_eq!(DEBUGLOG_WARNING as u8, rec.hdr.severity);
             unittest::expect_eq!(0u32, rec.hdr.preamble);
             unittest::expect_eq!(0, rec.hdr.flags);
@@ -2013,7 +2023,7 @@ mod tests {
 
         // This is the size of the header.
         let min_output_size = {
-            let empty_hdr = dlog_header_t::new_zeroed();
+            let empty_hdr = DlogHeader::new_zeroed();
             DLog::format_header(None, &empty_hdr)
         };
 
@@ -2075,7 +2085,7 @@ mod tests {
         unittest::assert_true!(drop_log.is_ok());
         let drop_log = drop_log.unwrap();
         let msg_after_drop = b"After drop\n";
-        let record_size = dlog_align(size_of::<dlog_header_t>() + msg_after_drop.len());
+        let record_size = dlog_align(size_of::<DlogHeader>() + msg_after_drop.len());
         let overflow_writes = (DLOG_SIZE / record_size) + 1;
         for _ in 0..overflow_writes {
             unittest::assert_ok!(drop_log.log.write(DEBUGLOG_INFO, 0, msg_after_drop));
@@ -2128,7 +2138,7 @@ mod tests {
         // newline.
         let msg = b"Message!";
         let min_rendered_size = {
-            let empty_hdr = dlog_header_t::new_zeroed();
+            let empty_hdr = DlogHeader::new_zeroed();
             DLog::format_header(None, &empty_hdr) + msg.len() + 1
         };
 
@@ -2200,7 +2210,7 @@ mod tests {
         // Figure out how many instances of our message _should_ fit in the dlog
         // buffer, then add that many, forcing the log to wrap in the process. Note
         // that records are always padded out to a 4 bytes boundary.
-        let record_size = (msg.len() + size_of::<dlog_header_t>() + 0x3) & !0x3;
+        let record_size = (msg.len() + size_of::<DlogHeader>() + 0x3) & !0x3;
         let record_count = DLOG_SIZE / record_size;
         for _ in 0..record_count {
             unittest::assert_ok!(log.write(DEBUGLOG_WARNING, 0, msg));
@@ -2230,7 +2240,7 @@ mod tests {
             0x1d, 0x1e, 0x1f, 0x20,
         ];
         const PAYLOAD_SIZE: usize = PAYLOAD_DATA.len();
-        const TOTAL_RECORD_SIZE: usize = size_of::<dlog_header_t>() + PAYLOAD_SIZE;
+        const TOTAL_RECORD_SIZE: usize = size_of::<DlogHeader>() + PAYLOAD_SIZE;
 
         const TEST_SEVERITY: u8 = 0xba;
         const TEST_FLAGS: u8 = 0xad;
@@ -2245,7 +2255,7 @@ mod tests {
             0,                                                  // Start of the buffer
             DLOG_SIZE - TOTAL_RECORD_SIZE,                      // Aligned with end
             DLOG_SIZE - TOTAL_RECORD_SIZE + (PAYLOAD_SIZE / 2), // Splitting the payload
-            DLOG_SIZE - (size_of::<dlog_header_t>() / 2),       // Splitting the header
+            DLOG_SIZE - (size_of::<DlogHeader>() / 2),          // Splitting the header
         ];
 
         for offset in OFFSETS {
@@ -2282,7 +2292,7 @@ mod tests {
             unittest::expect_eq!(offset + TOTAL_RECORD_SIZE, *guard.head());
 
             // Reassemble the header from the offset and make sure it looks right.
-            let mut hdr = dlog_header_t::new_zeroed();
+            let mut hdr = DlogHeader::new_zeroed();
             let _ = log.reassemble_from_offset(&guard, offset, hdr.as_mut_bytes());
 
             unittest::expect_eq!(dlog_hdr_get_fifolen(hdr.preamble), TOTAL_RECORD_SIZE);
@@ -2333,7 +2343,7 @@ mod tests {
             // `read_record` rejects each with `Status::INTERNAL`.
             for bad_preamble in [
                 dlog_hdr_set(TOTAL_RECORD_SIZE ^ 1, TOTAL_RECORD_SIZE),
-                dlog_hdr_set(size_of::<dlog_header_t>() - 4, size_of::<dlog_header_t>() - 4),
+                dlog_hdr_set(size_of::<DlogHeader>() - 4, size_of::<DlogHeader>() - 4),
                 dlog_hdr_set(DLOG_MAX_RECORD + 4, DLOG_MAX_RECORD + 4),
                 dlog_hdr_set(TOTAL_RECORD_SIZE + 4, TOTAL_RECORD_SIZE + 4),
             ] {
@@ -2357,13 +2367,13 @@ mod tests {
                 // SAFETY: `log` outlives `reader` and is disconnected before drop.
                 unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log)) };
                 let _disconnect = zr::defer(|| reader.disconnect());
-                let mut rec = dlog_record_t::new_zeroed();
+                let mut rec = DlogRecord::new_zeroed();
                 unittest::expect_err!(reader.read(0, &mut rec).map(|_| ()), Status::INTERNAL);
                 unittest::expect_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
             });
 
             // Verify that `DLog::write` snaps `tail` to `head` when discarding an existing tail
-            // record whose preamble is corrupt (`fifolen == 0 < size_of::<dlog_header_t>()`).
+            // record whose preamble is corrupt (`fifolen == 0 < size_of::<DlogHeader>()`).
             {
                 let mut fields = guard.as_mut().fields_mut();
                 *fields.tail = offset;
@@ -2401,7 +2411,7 @@ mod tests {
         // See that there is only one message in the DLog.
         pin_init::stack_pin_init!(let reader = DlogReader::new());
         let reader = reader.into_ref();
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::BAD_STATE);
         // SAFETY: `log` outlives `reader` and is disconnected before drop.
         unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log)) };
@@ -2409,7 +2419,7 @@ mod tests {
         let res = reader.read(0, &mut rec);
         unittest::assert_ok!(res.map(|_| ()));
         let got = res.unwrap();
-        unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+        unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
         reader.disconnect();
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::BAD_STATE);
@@ -2439,11 +2449,11 @@ mod tests {
         // SAFETY: `log` outlives `reader` and is disconnected before drop.
         unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log)) };
         let _disconnect = zr::defer(|| reader.disconnect());
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         let res = reader.read(0, &mut rec);
         unittest::assert_ok!(res.map(|_| ()));
         let got = res.unwrap();
-        unittest::assert_eq!(size_of::<dlog_header_t>() + msg.len(), got);
+        unittest::assert_eq!(size_of::<DlogHeader>() + msg.len(), got);
         unittest::assert_err!(reader.read(0, &mut rec).map(|_| ()), Status::SHOULD_WAIT);
     }
 
@@ -2540,7 +2550,7 @@ mod tests {
         unittest::assert_true!(log.is_ok());
         let log = log.unwrap();
 
-        let empty_hdr = dlog_header_t::new_zeroed();
+        let empty_hdr = DlogHeader::new_zeroed();
         let min_hdr_size = DLog::format_header(None, &empty_hdr);
 
         // Records without a trailing newline get formatted with a header and trailing newline.
@@ -2657,7 +2667,7 @@ mod tests {
         {
             ksync::lock!(let mut guard = wrap_log.log.lock_lock(ksync::source_tag!()));
             let fields = guard.as_mut().fields_mut();
-            let wrap_start = DLOG_SIZE - size_of::<dlog_header_t>() - 8;
+            let wrap_start = DLOG_SIZE - size_of::<DlogHeader>() - 8;
             *fields.head = wrap_start;
             *fields.tail = wrap_start;
         }
@@ -2676,7 +2686,7 @@ mod tests {
         // SAFETY: `log` outlives `reader` and is disconnected before drop.
         unsafe { reader.initialize(None, core::ptr::null_mut(), Some(&log.log)) };
         let _disconnect = zr::defer(|| reader.disconnect());
-        let mut rec = dlog_record_t::new_zeroed();
+        let mut rec = DlogRecord::new_zeroed();
         unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));
         unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));
         unittest::assert_ok!(reader.read(0, &mut rec).map(|_| ()));

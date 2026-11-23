@@ -17,7 +17,6 @@ static_library("console") {
   defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
   deps = [
     "//zircon/kernel/lib/boot-options:headers",
-    "//zircon/kernel/lib/debuglog:headers",
     "//zircon/kernel/lib/init",
   ]
 }

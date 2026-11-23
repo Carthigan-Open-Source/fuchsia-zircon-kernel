@@ -70,7 +70,6 @@ define_kcounter!(TIMELINE_THREADING, "boot.timeline.threading", Sum);
 define_kcounter!(TIMELINE_INIT, "boot.timeline.init", Sum);
 
 unsafe extern "C" {
-    fn dlog_init_early();
     fn topology_init();
 }
 
@@ -169,7 +168,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
         crate::jtrace::jtrace_set_after_thread_init_early();
 
         // bring the debuglog up early so we can safely printf
-        dlog_init_early();
+        crate::debuglog_rs::dlog_init_early();
 
         // deal with any static constructors
         call_constructors();

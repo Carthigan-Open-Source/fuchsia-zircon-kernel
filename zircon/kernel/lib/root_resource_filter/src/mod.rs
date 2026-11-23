@@ -197,8 +197,6 @@ impl RootResourceFilter {
     }
 }
 
-// C ABI exports matching include/lib/root_resource_filter.h
-
 /// Called by platform specific code to add a range to a specific resource type's
 /// deny list. Must be called after global .ctors, heap initialization, and
 /// after blocking is permitted. Once added to the deny list, resource ranges
@@ -209,12 +207,7 @@ impl RootResourceFilter {
 ///
 /// In the case of MMIO, automatic page rounding will be applied, as we cannot
 /// restrict access to only part of a page of MMIO.
-#[unsafe(no_mangle)]
-pub extern "C" fn root_resource_filter_add_deny_region(
-    base: usize,
-    size: usize,
-    kind: zx_rsrc_kind_t,
-) {
+pub fn root_resource_filter_add_deny_region(base: usize, size: usize, kind: zx_rsrc_kind_t) {
     // We only enforce deny regions for MMIO right now. In the future, if someone
     // wants to limit other regions as well (perhaps the I/O port space for x64),
     // they need to come back here and add another RegionAllocator instance to

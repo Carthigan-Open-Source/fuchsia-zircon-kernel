@@ -16,6 +16,7 @@ kernel_rust_mod("plic-rs") {
     "//src/lib/regio",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/root_resource_filter:root_resource_filter_rs",
   ]
 }
 

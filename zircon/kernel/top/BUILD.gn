@@ -93,6 +93,7 @@ kernel_rust_mod("top_rust") {
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/debuglog:debuglog-rs",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/libc:rust",
