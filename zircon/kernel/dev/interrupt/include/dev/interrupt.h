@@ -12,7 +12,6 @@
 #include <zircon/types.h>
 
 #include <kernel/cpu.h>
-#include <kernel/mp.h>
 
 __BEGIN_CDECLS
 
@@ -144,12 +143,6 @@ constexpr uint32_t INTERRUPT_VALID_KERNEL = (1u << 0);
 bool is_valid_interrupt(interrupt_vector_t vector, uint32_t flags);
 
 interrupt_vector_t remap_interrupt(interrupt_vector_t vector);
-
-// sends an inter-processor interrupt
-zx_status_t interrupt_send_ipi(cpu_mask_t target, mp_ipi ipi);
-
-// performs per-cpu initialization for the interrupt controller
-void interrupt_init_percpu();
 
 // A structure which holds the state of a block of IRQs allocated by the
 // platform to be used for delivering MSI or MSI-X interrupts.

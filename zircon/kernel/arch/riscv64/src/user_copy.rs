@@ -49,8 +49,7 @@ fn current_thread_data_fault_resume_ptr() -> *mut u64 {
 /// `dst` must be valid for writes of `len` bytes. `src` is user-supplied and is
 /// only required to be a user-half address: a fault while reading it is caught
 /// and reported as an error rather than trapping.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_copy_from_user(
+pub unsafe fn arch_copy_from_user(
     dst: *mut core::ffi::c_void,
     src: *const core::ffi::c_void,
     len: usize,

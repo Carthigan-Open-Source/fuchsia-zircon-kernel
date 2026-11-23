@@ -11,7 +11,6 @@
 
 class MpUnplugEvent : protected Event {
  public:
-  explicit constexpr MpUnplugEvent(bool initial = false) : MpUnplugEvent(initial, Flags::NONE) {}
   ~MpUnplugEvent() = default;
 
   MpUnplugEvent(const MpUnplugEvent&) = delete;

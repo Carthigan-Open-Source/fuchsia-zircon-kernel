@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/intrin.h>
-#include <platform.h>
 #include <sys/types.h>
 #include <zircon/types.h>
 
@@ -40,7 +39,6 @@ void cpp_arch_enable_ints();
 interrupt_saved_state_t cpp_arch_interrupt_save();
 void cpp_arch_interrupt_restore(interrupt_saved_state_t state);
 uint32_t cpp_arch_max_num_cpus();
-void* cpp_arch_get_current_thread();
 void cpp_arch_set_current_thread(void* thread);
 void cpp_arch_set_restricted_flag(bool in_restricted);
 bool cpp_with_frame_pointers();
@@ -60,7 +58,6 @@ FFI_ALWAYS_INLINE void cpp_arch_interrupt_restore(interrupt_saved_state_t state)
   arch_interrupt_restore(state);
 }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_max_num_cpus() { return arch_max_num_cpus(); }
-FFI_ALWAYS_INLINE void* cpp_arch_get_current_thread() { return arch_get_current_thread(); }
 FFI_ALWAYS_INLINE void cpp_arch_set_current_thread(void* thread) {
   arch_set_current_thread(static_cast<Thread*>(thread));
 }

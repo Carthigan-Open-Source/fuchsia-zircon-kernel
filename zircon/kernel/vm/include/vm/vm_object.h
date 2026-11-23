@@ -7,10 +7,8 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_
 
-#include <align.h>
 #include <lib/fit/function.h>
 #include <lib/page/size.h>
-#include <lib/user_copy/user_iovec.h>
 #include <lib/user_copy/user_ptr.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>

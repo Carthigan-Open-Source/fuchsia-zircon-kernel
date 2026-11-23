@@ -8,7 +8,6 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_LOCKDEP_H_
 
 #include <lockdep/guard.h>
-#include <lockdep/guard_multiple.h>
 #include <lockdep/lockdep.h>
 
 // Bring some lockdep types into global namespace for the kernel.
@@ -19,7 +18,6 @@ using lockdep::AliasedLock;
 using lockdep::AssertHeld;
 using lockdep::AssertOrderedLock;
 using lockdep::Guard;
-using lockdep::GuardMultiple;
 using lockdep::Lock;
 using lockdep::NullGuard;
 

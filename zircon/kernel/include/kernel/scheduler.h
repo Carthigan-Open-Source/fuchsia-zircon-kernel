@@ -6,7 +6,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 
-#include <debug.h>
 #include <lib/power-management/bandwidth-reservation-cache.h>
 #include <lib/power-management/energy-model.h>
 #include <lib/power-management/power-level-controller.h>
@@ -15,7 +14,6 @@
 #include <lib/relaxed_atomic.h>
 #include <lib/sched/affine.h>
 #include <lib/zircon-internal/macros.h>
-#include <platform.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -30,7 +28,6 @@
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
-#include <platform/timer.h>
 
 extern "C" {
 void rust_kernel_run_queue_init(void* rq);
@@ -78,30 +75,12 @@ class Scheduler {
   // The default period for fair tasks when period expansion is not in effect.
   static constexpr SchedDuration kDefaultFairPeriod = SchedDefaultFairPeriod;
 
-  // The minimum fair utilization before period expansion is needed.
-  static constexpr SchedUtilization kMinFairUtilization = kMinimumFairCapacity / kDefaultFairPeriod;
-
   // Reciprocal of the default fair period to minimize runtime divisions in fair
   // utilization calculations.
   static constexpr SchedUtilization kReciprocalDefaultFairPeriod = 1 / kDefaultFairPeriod;
 
   // Ensure that the min fair utilization is in the range (0, 1].
   static_assert(0 < kMinimumFairCapacity && kMinimumFairCapacity <= kDefaultFairPeriod);
-
-  // The per-CPU deadline utilization limit to attempt to honor when selecting a
-  // CPU to place a task. It is up to userspace to ensure that the total set of
-  // deadline tasks can honor this limit. Even if userspace ensures the total
-  // set of deadline utilizations is within the total available processor
-  // resources, when total utilization is high enough it may not be possible to
-  // honor this limit due to the bin packing problem.
-  static constexpr SchedUtilization kCpuUtilizationLimit{1};
-
-  // The maximum deadline utilization permitted for a single thread. This limit
-  // is applied when scaling the utilization of a deadline task to the relative
-  // performance of a candidate target processor -- placing a task on a
-  // processor that would cause the scaled thread utilization to exceed this
-  // value is avoided if possible.
-  static constexpr SchedUtilization kThreadUtilizationMax{1};
 
   Scheduler() = default;
   ~Scheduler() = default;
@@ -200,10 +179,7 @@ class Scheduler {
   static void AssertLayout() TA_NO_THREAD_SAFETY_ANALYSIS {
     static_assert(kMinimumFairCapacity.raw_value() == 1'000'000);
     static_assert(kDefaultFairPeriod.raw_value() == 10'000'000);
-    static_assert(kMinFairUtilization.raw_value() == 214'748'364);
     static_assert(kReciprocalDefaultFairPeriod.raw_value() == 214);
-    static_assert(kCpuUtilizationLimit.raw_value() == (1LL << 31));
-    static_assert(kThreadUtilizationMax.raw_value() == (1LL << 31));
     static_assert(sizeof(Affine) == 24);
     static_assert(alignof(Affine) == 8);
     static_assert(ktl::is_standard_layout_v<RustSchedulerState>);
@@ -278,22 +254,6 @@ class Scheduler {
   }
 
  public:
-  struct SchedMonoTimeAndBootTicks {
-    SchedTime mono_time;
-    zx_instant_boot_ticks_t boot_ticks;
-  };
-
-  // Returns the current monotonic time / boot ticks using coherent samples of
-  // the respective timelines.
-  // TODO(eieio): Look into making this non-static and requiring the queue lock
-  // of the respective scheduler to ensure this is always called with the queue
-  // lock held.
-  static SchedMonoTimeAndBootTicks CurrentMonoTimeAndBootTicks() {
-    InstantMonoTimeAndBootTicks mono_time_and_boot_ticks = current_mono_time_and_boot_ticks();
-    return {.mono_time = SchedTime{mono_time_and_boot_ticks.mono_time},
-            .boot_ticks = mono_time_and_boot_ticks.boot_ticks};
-  }
-
   // Returns the Scheduler instance for the current CPU.
   static Scheduler* Get();
 
@@ -448,7 +408,6 @@ class Scheduler {
 extern "C" {
 void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
 const void* cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
-void cpp_current_mono_time_and_boot_ticks(Scheduler::SchedMonoTimeAndBootTicks* out);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_status_t cpp_scheduler_update_power_level(
     uint32_t domain_id, uint64_t controller_id, power_management::ControlInterface interface,

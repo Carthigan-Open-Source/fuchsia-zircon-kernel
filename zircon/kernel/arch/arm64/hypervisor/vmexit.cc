@@ -9,7 +9,6 @@
 #include <lib/arch/arm64/feature.h>
 #include <lib/arch/cache.h>
 #include <lib/page/size.h>
-#include <platform.h>
 #include <trace.h>
 #include <zircon/syscalls/hypervisor.h>
 #include <zircon/syscalls/port.h>

@@ -15,8 +15,6 @@
 
 using mp_sync_task_t = void (*)(void* context);
 
-enum class mp_ipi : uint8_t { GENERIC, RESCHEDULE, INTERRUPT, HALT };
-
 // When sending inter processor interrupts (IPIs), apis will take a combination of
 // this enum and a bitmask. If mp_ipi_target::MASK is used, the mask argument will
 // contain a bitmap of every cpu that should receive the IPI. The other targets

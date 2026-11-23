@@ -18,10 +18,8 @@
 #include <hypervisor/aspace.h>
 #include <hypervisor/cpu.h>
 #include <hypervisor/ktrace.h>
-#include <kernel/event.h>
 #include <kernel/stats.h>
 #include <ktl/utility.h>
-#include <platform/timer.h>
 #include <vm/physmap.h>
 #include <vm/pmm.h>
 

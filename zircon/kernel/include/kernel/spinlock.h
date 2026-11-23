@@ -41,10 +41,10 @@ using SpinLock = SpinLockBase<SpinLockOptions::None>;
 //
 // Example usage:
 //
-// DECLARE_SINGLETON_SPINLOCK_WITH_TYPE(MonitoredSpinLock) gLock;
+// DECLARE_SPINLOCK_WITH_TYPE(MyType, MonitoredSpinLock) lock;
 // ...
 // {
-//   Guard<MonitoredSpinLock, IrqSave> guard{gLock::Get(), SOURCE_TAG};
+//   Guard<MonitoredSpinLock, IrqSave> guard{&lock, SOURCE_TAG};
 //   ...
 // }
 //
@@ -59,9 +59,6 @@ extern "C" {
 void rust_spinlock_acquire(SpinLock& lock);
 // |name| must be a non-null C string with static lifetime.
 void rust_monitored_spinlock_acquire(MonitoredSpinLock& lock, const char* name) __NONNULL((2));
-// Return false when the lock is acquired, and true when the lock is not acquired.
-// |name| must be a non-null C string with static lifetime.
-bool rust_monitored_spinlock_try_acquire(MonitoredSpinLock& lock, const char* name) __NONNULL((2));
 void rust_spinlock_release(SpinLock* lock) __NONNULL((1));
 void rust_monitored_spinlock_release(MonitoredSpinLock* lock) __NONNULL((1));
 }  // extern "C"
@@ -91,22 +88,6 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   void Acquire(const char* name) TA_ACQ() {
     static_assert(kIsMonitored, "spinlock is unmonitored, use Acquire() instead");
     rust_monitored_spinlock_acquire(*this, name);
-  }
-
-  // Attempt to acquire the spinlock without waiting.
-  //
-  // Interrupts must already be disabled.
-  //
-  // Returns false when the lock is acquired, and true when the lock is not
-  // acquired.
-  //
-  // TryAcquire operations are not permitted to fail spuriously, even on
-  // architectures with weak memory ordering.  If a TryAcquire operation fails,
-  // it must be because the lock was actually observed to be held by another
-  // thread during the attempt.
-  bool TryAcquire(const char* name) TA_TRY_ACQ(false) {
-    static_assert(kIsMonitored, "spinlock is unmonitored");
-    return rust_monitored_spinlock_try_acquire(*this, name);
   }
 
   // Release the spinlock
@@ -188,15 +169,6 @@ static_assert(alignof(MonitoredSpinLock) == alignof(SpinLock));
 #define DECLARE_SPINLOCK(containing_type, ...) \
   DECLARE_SPINLOCK_WITH_TYPE(containing_type, SpinLock, ##__VA_ARGS__)
 
-// Declares a singleton of type |spinlock_type| with the name |name|.
-//
-// Example usage:
-//
-//  DECLARE_SINGLETON_SPINLOCK_WITH_TYPE(MyGlobalLock, SpinLock [, LockFlags]);
-//
-#define DECLARE_SINGLETON_SPINLOCK_WITH_TYPE(name, spinlock_type, ...) \
-  LOCK_DEP_SINGLETON_LOCK(name, spinlock_type, ##__VA_ARGS__)
-
 //
 // Configure lockdep flags and wrappers for SpinLock and MonitoredSpinLock.
 //
@@ -210,28 +182,6 @@ struct NoIrqSave {};
 
 // Option tag for acquiring a SpinLock WITH saving irq state.
 struct IrqSave {};
-
-// Lock policy for acquiring a SpinLock WITHOUT saving irq state.
-template <typename LockType>
-struct NoIrqSavePolicy {
-  // No extra state required when not saving irq state.
-  struct State {};
-
-  // The lock list and validation is made atomic by interrupt disable before locking.
-  using ValidationGuard = lockdep::NullValidationGuard;
-
-  static void PreValidate(LockType* lock, State*) {}
-  static bool Acquire(LockType* lock, State*) TA_ACQ(lock) {
-    lock->Acquire();
-    return true;
-  }
-  static void Release(LockType* lock, State*) TA_REL(lock) { lock->Release(); }
-  static void AssertHeld(const LockType& lock) TA_ASSERT(lock) { lock.AssertHeld(); }
-};
-
-// Configure Guard<SpinLock, NoIrqSave> to use the above policy to acquire and
-// release a SpinLock.
-LOCK_DEP_POLICY_OPTION(SpinLock, NoIrqSave, NoIrqSavePolicy<SpinLock>);
 
 // Lock policy for acquiring a MonitoredSpinLock WITHOUT saving irq state.
 struct NoIrqSaveMonitoredPolicy {

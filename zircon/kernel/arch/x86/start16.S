@@ -6,7 +6,6 @@
 
 // This file provides real-mode entry points for secondary CPU initialization.
 
-#include <asm.h>
 #include <lib/arch/asm.h>
 #include <arch/x86/mmu.h>
 #include <arch/x86/bootstrap16.h>

@@ -8,8 +8,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_TIMER_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_TIMER_H_
 
-// Unused here; kept because many files rely on it (and on ktl/span.h) transitively.
-#include <string-file.h>
 #include <zircon/types.h>
 
 #include <fbl/canary.h>

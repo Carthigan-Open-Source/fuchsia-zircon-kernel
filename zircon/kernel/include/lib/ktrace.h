@@ -118,16 +118,11 @@ extern "C" KTraceState GLOBAL_KTRACE_STATE;
 // the current thread.
 //
 // Arguments:
+// - constexpr_enabled: Compile-time predicate enabling the event.
 // - category: Filter category for the event. Expects a string literal.
 // - label: Label for the event. Expects a string literal.
 // - ...: List of parenthesized argument tuples.
 //
-#define KTRACE_BEGIN_SCOPE(category, label, ...)                                                \
-  FXT_BEGIN_SCOPE(true, true, KTrace::CategoryEnabled, KTrace::Timestamp, KTrace::EmitComplete, \
-                  category, FXT_INTERN_STRING(label), KTrace::Context::Thread, ##__VA_ARGS__)
-
-// Similar to KTRACE_BEGIN_SCOPE, but checks the given constexpr_condition to determine whether the
-// event is enabled at compile time.
 #define KTRACE_BEGIN_SCOPE_ENABLE(constexpr_enabled, category, label, ...)             \
   FXT_BEGIN_SCOPE(constexpr_enabled, true, KTrace::CategoryEnabled, KTrace::Timestamp, \
                   KTrace::EmitComplete, category, FXT_INTERN_STRING(label),            \
@@ -168,31 +163,6 @@ extern "C" KTraceState GLOBAL_KTRACE_STATE;
                    FXT_INTERN_STRING(label), KTrace::Timestamp(), KTrace::Context::Thread, \
                    KTrace::Unused{}, ##__VA_ARGS__)
 
-// Similar to KTRACE_DURATION_BEGIN, but checks the given constexpr_condition to determine whether
-// the event is enabled at compile time.
-#define KTRACE_DURATION_BEGIN_ENABLE(constexpr_enabled, category, label, ...)             \
-  FXT_EVENT_COMMON(constexpr_enabled, KTrace::CategoryEnabled, KTrace::EmitDurationBegin, \
-                   category, FXT_INTERN_STRING(label), KTrace::Timestamp(),               \
-                   KTrace::Context::Thread, KTrace::Unused{}, ##__VA_ARGS__)
-
-//
-// ## DURATION_END
-//
-
-// Writes a duration end event associated with the current thread when the given constexpr_enabled
-// condition is true at compile time and the given category is enabled.
-//
-// Arguments:
-// - constexpr_enabled: Compile-time predicate enabling the event.
-// - category: Filter category for the event. Expects a string literal.
-// - label: Label for the event. Expects a string literal.
-// - ...: List of parenthesized argument tuples.
-//
-#define KTRACE_DURATION_END_ENABLE(constexpr_enabled, category, label, ...)                       \
-  FXT_EVENT_COMMON(constexpr_enabled, KTrace::CategoryEnabled, KTrace::EmitDurationEnd, category, \
-                   FXT_INTERN_STRING(label), KTrace::Timestamp(), KTrace::Context::Thread,        \
-                   KTrace::Unused{}, ##__VA_ARGS__)
-
 //
 // ## COMPLETE
 //
@@ -212,50 +182,11 @@ extern "C" KTraceState GLOBAL_KTRACE_STATE;
                    KTrace::Context::Thread, ##__VA_ARGS__)
 
 //
-// ## FLOW_BEGIN
-//
-
-// Writes a flow begin event associated with the current thread when the given constexpr_enabled
-// condition is true at compile time and the given category is enabled.
-//
-// Arguments:
-// - constexpr_enabled: Compile-time predicate enabling the event.
-// - category: Filter category for the event. Expects a string literal.
-// - label: Label for the event. Expects a string literal.
-// - flow_id: Flow id for the event. Must be convertible to uint64_t.
-// - ...: List of parenthesized argument tuples.
-//
-#define KTRACE_FLOW_BEGIN_ENABLE(constexpr_enabled, category, label, flow_id, ...)              \
-  FXT_EVENT_COMMON(constexpr_enabled, KTrace::CategoryEnabled, KTrace::EmitFlowBegin, category, \
-                   FXT_INTERN_STRING(label), KTrace::Timestamp(), KTrace::Context::Thread,      \
-                   flow_id, ##__VA_ARGS__)
-
-//
-// ## FLOW_END
-//
-
-// Writes a flow end event associated with the current thread when the given constexpr_enabled
-// condition is true at compile time and the given category is enabled.
-//
-// Arguments:
-// - constexpr_enabled: Compile-time predicate enabling the event.
-// - category: Filter category for the event. Expects a string literal.
-// - label: Label for the event. Expects a string literal.
-// - flow_id: Flow id for the event. Must be convertible to uint64_t.
-// - ...: List of parenthesized argument tuples.
-//
-#define KTRACE_FLOW_END_ENABLE(constexpr_enabled, category, label, flow_id, ...)              \
-  FXT_EVENT_COMMON(constexpr_enabled, KTrace::CategoryEnabled, KTrace::EmitFlowEnd, category, \
-                   FXT_INTERN_STRING(label), KTrace::Timestamp(), KTrace::Context::Thread,    \
-                   flow_id, ##__VA_ARGS__)
-
-//
 // # Kernel tracing state and low level API
 //
 
 namespace ktrace {
 
-using fxt::Pointer;
 using fxt::Scope;
 
 }  // namespace ktrace
@@ -382,48 +313,6 @@ class KTrace {
           fxt::WriteDurationBeginEventRecord(
               &GetInstance(), timestamp, ThreadRefFromContext(context),
               fxt::StringRef{category.label()}, label, unpacked_args...);
-        },
-        args);
-  }
-
-  template <fxt::RefType name_type, typename... Ts>
-  static void EmitDurationEnd(const fxt::InternedCategory& category,
-                              const fxt::StringRef<name_type>& label, uint64_t timestamp,
-                              Context context, Unused, const ktl::tuple<Ts...> args) {
-    InterruptDisableGuard guard;
-    ktl::apply(
-        [&](const Ts&... unpacked_args) {
-          fxt::WriteDurationEndEventRecord(&GetInstance(), timestamp, ThreadRefFromContext(context),
-                                           fxt::StringRef{category.label()}, label,
-                                           unpacked_args...);
-        },
-        args);
-  }
-
-  template <fxt::RefType name_type, typename... Ts>
-  static void EmitFlowBegin(const fxt::InternedCategory& category,
-                            const fxt::StringRef<name_type>& label, uint64_t timestamp,
-                            Context context, uint64_t flow_id, const ktl::tuple<Ts...>& args) {
-    InterruptDisableGuard guard;
-    ktl::apply(
-        [&](const Ts&... unpacked_args) {
-          fxt::WriteFlowBeginEventRecord(&GetInstance(), timestamp, ThreadRefFromContext(context),
-                                         fxt::StringRef{category.label()}, label, flow_id,
-                                         unpacked_args...);
-        },
-        args);
-  }
-
-  template <fxt::RefType name_type, typename... Ts>
-  static void EmitFlowEnd(const fxt::InternedCategory& category,
-                          const fxt::StringRef<name_type>& label, uint64_t timestamp,
-                          Context context, uint64_t flow_id, const ktl::tuple<Ts...>& args) {
-    InterruptDisableGuard guard;
-    ktl::apply(
-        [&](const Ts&... unpacked_args) {
-          fxt::WriteFlowEndEventRecord(&GetInstance(), timestamp, ThreadRefFromContext(context),
-                                       fxt::StringRef{category.label()}, label, flow_id,
-                                       unpacked_args...);
         },
         args);
   }

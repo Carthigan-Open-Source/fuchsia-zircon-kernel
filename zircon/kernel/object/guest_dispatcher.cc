@@ -8,8 +8,6 @@
 
 #include <lib/object-constants.h>
 
-#include <kernel/ffi.h>
-
 GuestDispatcher::GuestDispatcher(Guest* guest) : Dispatcher(0u) {
   DISPATCHER_VERIFY_OFFSET(GuestDispatcher, kGuestDispatcherStateOffset);
   rust_guest_dispatcher_state_init(&opaque_storage_, this, guest);

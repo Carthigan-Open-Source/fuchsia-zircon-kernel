@@ -570,8 +570,7 @@ pub unsafe extern "C" fn remap_interrupt(vector: InterruptVector) -> InterruptVe
 /// # Safety
 ///
 /// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn interrupt_send_ipi(target: cpu_mask_t, ipi: MpIpi) -> Result<(), Status> {
+pub unsafe fn interrupt_send_ipi(target: cpu_mask_t, ipi: MpIpi) -> Result<(), Status> {
     get_driver().send_ipi(target, ipi)
 }
 
@@ -585,8 +584,7 @@ fn interrupt_init_percpu_early(_level: init::LkInitLevel) {
 /// # Safety
 ///
 /// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn interrupt_init_percpu() {
+pub unsafe fn interrupt_init_percpu() {
     get_driver().init_percpu();
 }
 

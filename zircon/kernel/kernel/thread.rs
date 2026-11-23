@@ -109,8 +109,6 @@ pub type ContextSwitchFn = zr::SendInlineFnMut<'static, fn(), THREAD_CALLBACK_IN
 /// Raw C callback signature passed across FFI from `Thread::SetMigrateFn[Locked]`.
 pub type RawMigrateFn =
     unsafe extern "C" fn(ctx: *mut c_void, thread: *mut Thread, stage: MigrateStage);
-/// Raw C callback signature passed across FFI from `Thread::SetContextSwitchFn[Locked]`.
-pub type RawContextSwitchFn = unsafe extern "C" fn(ctx: *mut c_void);
 
 /// FFI-safe inline storage for a Rust-owned [`Option<T>`] callback inside `#[repr(C)] struct
 /// Thread`.
@@ -184,7 +182,7 @@ impl CppCallbackCtx {
     }
 }
 
-// SAFETY: C++ callers of `rust_thread_set_{migrate,context_switch}_fn[_locked]` guarantee that
+// SAFETY: C++ callers of `rust_thread_set_migrate_fn[_locked]` guarantee that
 // the packed context value is safe to send across CPUs and invoke under the owning `Thread`'s lock.
 unsafe impl Send for CppCallbackCtx {}
 
@@ -202,27 +200,6 @@ unsafe fn wrap_cpp_migrate_fn(func: Option<RawMigrateFn>, ctx: *mut c_void) -> O
         MigrateFn::new(move |thread: &Thread, stage: MigrateStage| {
             // SAFETY: Upheld by the C++ caller of `rust_thread_set_migrate_fn[_locked]`.
             unsafe { f(ctx.as_ptr(), ptr::from_ref(thread).cast_mut(), stage) };
-        })
-    })
-}
-
-/// Wraps a C++ `(func, ctx)` context-switch callback pair into an owned [`ContextSwitchFn`].
-///
-/// # Safety
-///
-/// If `func` is `Some(f)`, `f(ctx)` must be sound to invoke whenever the scheduler calls the
-/// context-switch callback with the thread's lock held and interrupts disabled, and `ctx` must
-/// remain valid until the callback is cleared or the thread is destroyed.
-#[inline]
-unsafe fn wrap_cpp_context_switch_fn(
-    func: Option<RawContextSwitchFn>,
-    ctx: *mut c_void,
-) -> Option<ContextSwitchFn> {
-    func.map(|f| {
-        let ctx = CppCallbackCtx(ctx);
-        ContextSwitchFn::new(move || {
-            // SAFETY: Upheld by the C++ caller of `rust_thread_set_context_switch_fn[_locked]`.
-            unsafe { f(ctx.as_ptr()) };
         })
     })
 }
@@ -9987,12 +9964,6 @@ pub extern "C" fn rust_thread_set_vcpu(thread: &Thread, value: bool) {
     thread.set_vcpu(value);
 }
 
-/// Forwards C++ `Thread::name`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_name(thread: &Thread) -> *const c_char {
-    thread.name.as_ptr().cast::<c_char>()
-}
-
 /// Forwards C++ `Thread::CheckKillOrSuspendSignal`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_check_kill_or_suspend_signal(thread: &Thread) -> zx_status_t {
@@ -10056,19 +10027,6 @@ pub unsafe extern "C" fn rust_thread_resume(thread: *mut Thread) {
     let thread = unsafe { thread_ptr_from_ffi(thread) };
     // SAFETY: Forwarded from the C++ caller.
     unsafe { thread.resume() };
-}
-
-/// Forwards C++ `Thread::DetachAndResume`.
-///
-/// # Safety
-///
-/// Callers must uphold the [`ThreadPtr::detach_and_resume`] preconditions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_detach_and_resume(thread: *mut Thread) -> zx_status_t {
-    // SAFETY: C++ passes `this`, which is never null.
-    let thread = unsafe { thread_ptr_from_ffi(thread) };
-    // SAFETY: Forwarded from the C++ caller.
-    Status::result_into_raw(unsafe { thread.detach_and_resume() })
 }
 
 /// Forwards C++ `Thread::Join`, storing the return code through `out_retcode` (if non-null) on
@@ -10184,12 +10142,6 @@ pub unsafe extern "C" fn rust_thread_current_soft_fault_in_range(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_current_yield() {
     r#yield();
-}
-
-/// Forwards C++ `Thread::Current::Sleep`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_current_sleep(deadline: InstantMono) -> zx_status_t {
-    Status::result_into_raw(sleep(deadline))
 }
 
 /// Forwards C++ `Thread::Current::SleepRelative`.
@@ -10324,37 +10276,6 @@ pub unsafe extern "C" fn rust_thread_set_migrate_fn_locked(
     }
 }
 
-/// Forwards C++ `Thread::SetContextSwitchFnLocked`.
-///
-/// # Safety
-///
-/// - The caller must hold `thread`'s lock (`TA_REQ(get_lock())`) in an active
-///   `ChainLockTransaction`, with no conflicting [`ChainLockProof`] for `thread` live across this
-///   call.
-/// - Any previously installed context-switch callback on `thread` must be safe to drop while
-///   holding `thread`'s lock with interrupts disabled (trivially satisfied for `None` or
-///   C++-registered callbacks).
-/// - If `func` is `Some(f)`, `f(ctx)` must be sound to invoke whenever the scheduler calls the
-///   context-switch callback with `thread`'s lock held and interrupts disabled, and `ctx` must
-///   remain valid until the callback is cleared or the thread is joined/destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_context_switch_fn_locked(
-    thread: &Thread,
-    func: Option<RawContextSwitchFn>,
-    ctx: *mut c_void,
-) {
-    // SAFETY: The caller holds `thread`'s lock (`TA_REQ`) in an active `ChainLockTransaction`
-    // (debug-asserted below), no conflicting `ChainLockProof` is live, and any replaced callback
-    // is safe to drop while locked.
-    unsafe {
-        let token = ChainLockTransaction::assert_active();
-        thread.lock().assert_held(&token);
-        let cb = wrap_cpp_context_switch_fn(func, ctx);
-        let old = ChainLockProof::assume_held_unchecked(thread).set_context_switch_fn_locked(cb);
-        drop(old);
-    }
-}
-
 /// Forwards C++ `ktrace_report_live_threads`.
 ///
 /// # Safety
@@ -10448,25 +10369,6 @@ pub unsafe extern "C" fn rust_preemption_state_preempt_reenable_slow(
     unsafe { preemption_state.preempt_reenable_slow(old_state) };
 }
 
-/// Slow path for C++ `PreemptionState::PreemptReenableDelayFlush`.
-///
-/// # Safety
-/// `preemption_state` is the current thread's `PreemptionState`, interrupts are disabled and
-/// blocking is disallowed, the call pairs with a prior unmatched `PreemptDisable` on the current
-/// thread, the caller has already decremented the preempt disable count once (observing
-/// `old_state` with `PreemptionState::eager_resched_disable_count_of(old_state) == 0 &&
-/// PreemptionState::preempt_disable_count_of(old_state) == 1` and `old_state != 1`, or an
-/// underflow with `PreemptionState::preempt_disable_count_of(old_state) == 0`), and the call does
-/// not drop preemption back to enabled while any `PreemptDisabledToken` is live.
-#[cold]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_preemption_state_preempt_reenable_delay_flush_slow(
-    preemption_state: &PreemptionState,
-    old_state: u32,
-) -> bool {
-    preemption_state.preempt_reenable_delay_flush_slow(old_state)
-}
-
 /// Slow path for C++ `PreemptionState::EagerReschedReenable`.
 ///
 /// # Safety
@@ -10487,39 +10389,6 @@ pub unsafe extern "C" fn rust_preemption_state_eager_resched_reenable_slow(
     // SAFETY: The caller guarantees this is the current thread's state and the slow-path
     // preconditions of `eager_resched_reenable_slow`.
     unsafe { preemption_state.eager_resched_reenable_slow(old_state) };
-}
-
-/// Forwards C++ `PreemptionState::SetTimesliceExtension`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_preemption_state_set_timeslice_extension(
-    preemption_state: &PreemptionState,
-    extension_duration: zx_types::zx_duration_mono_t,
-) -> bool {
-    preemption_state.set_timeslice_extension(extension_duration)
-}
-
-/// Forwards C++ `PreemptionState::ClearTimesliceExtension`.
-///
-/// # Safety
-/// `preemption_state` is the current thread's `PreemptionState`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_preemption_state_clear_timeslice_extension(
-    preemption_state: &PreemptionState,
-) {
-    // SAFETY: The caller guarantees this is the current thread's state.
-    unsafe { preemption_state.clear_timeslice_extension() };
-}
-
-/// Forwards C++ `PreemptionState::PreemptSetPending`.
-///
-/// Interrupts and preemption must be disabled and blocking disallowed (interrupt-handler
-/// context), as `debug_assert!`ed by [`PreemptionState::preempt_set_pending`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_preemption_state_preempt_set_pending(
-    preemption_state: &PreemptionState,
-    reschedule_mask: crate::kernel::types::cpu_mask_t,
-) {
-    preemption_state.preempt_set_pending(reschedule_mask);
 }
 
 /// Unit tests for Thread.
@@ -11079,10 +10948,7 @@ mod tests {
         expect_true!(ptr_buf == expected);
         // SAFETY: `current_ptr` points to the live current thread.
         expect_true!(unsafe { Thread::name_copy_ptr(current_ptr) }.as_bytes() == b"short");
-        expect_eq!(super::rust_thread_name(current).addr(), current.name.as_ptr().addr());
-        // SAFETY: The buffer is NUL-terminated and nothing else writes the test thread's name.
-        let cstr = unsafe { CStr::from_ptr(super::rust_thread_name(current).cast()) };
-        expect_true!(cstr.to_bytes() == b"short");
+        expect_true!(current.name().as_bytes() == b"short");
 
         let exact = [b'a'; ZX_MAX_NAME_LEN - 1];
         current.set_name(&exact);
@@ -11098,9 +10964,7 @@ mod tests {
         expected[ZX_MAX_NAME_LEN - 1] = 0;
         current.name_bytes(&mut buf);
         expect_true!(buf == expected);
-        // SAFETY: As above.
-        let cstr = unsafe { CStr::from_ptr(super::rust_thread_name(current).cast()) };
-        expect_eq!(cstr.to_bytes().len(), ZX_MAX_NAME_LEN - 1);
+        expect_eq!(current.name().as_bytes().len(), ZX_MAX_NAME_LEN - 1);
 
         // Embedded NUL bytes and non-UTF-8 bytes are copied verbatim into the buffer.
         current.set_name(b"ab\0cd");
@@ -11109,9 +10973,6 @@ mod tests {
         current.name_bytes(&mut buf);
         expect_true!(buf == expected);
         expect_true!(current.name().as_bytes() == b"ab");
-        // SAFETY: As above.
-        let cstr = unsafe { CStr::from_ptr(super::rust_thread_name(current).cast()) };
-        expect_true!(cstr.to_bytes() == b"ab");
 
         current.set_name(b"a\xffb");
         let mut expected = [0u8; ZX_MAX_NAME_LEN];
@@ -11124,9 +10985,6 @@ mod tests {
         current.name_bytes(&mut buf);
         expect_true!(buf == [0u8; ZX_MAX_NAME_LEN]);
         expect_true!(current.name().as_bytes().is_empty());
-        // SAFETY: As above.
-        let cstr = unsafe { CStr::from_ptr(super::rust_thread_name(current).cast()) };
-        expect_true!(cstr.to_bytes().is_empty());
 
         // `ThreadPtr::{set_name, name}` delegates to the underlying `Thread` buffer.
         // SAFETY: Threading is initialized during ktests and `thread_ptr` is the live current

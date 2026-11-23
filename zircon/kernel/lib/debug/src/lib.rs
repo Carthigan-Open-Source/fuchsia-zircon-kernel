@@ -19,10 +19,7 @@ pub mod ltrace;
 /// Banner which starts every `DRIVER OOPS` message (`tefmocheck` looks for this in logs).
 // LINT.IfChange
 pub const DRIVER_OOPS_BANNER: &str = "\nDRIVER OOPS\n";
-// LINT.ThenChange(
-//   //zircon/kernel/include/debug.h,
-//   //tools/testing/tefmocheck/string_in_log_check.go,
-// )
+// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml)
 
 /// Banner which starts every `DRIVER WARNING` message.
 pub const DRIVER_WARN_BANNER: &str = "\nDRIVER WARNING\n";
@@ -109,8 +106,6 @@ macro_rules! kernel_oops {
 /// Formats a message prefixed with [`DRIVER_OOPS_BANNER`] into a stack buffer and emits it in a
 /// single console write so concurrent CPUs cannot interleave output between the banner and message
 /// body.
-///
-/// Equivalent to C++ `DRIVER_OOPS` in `<debug.h>`.
 #[macro_export]
 macro_rules! driver_oops {
     ($($arg:tt)*) => {

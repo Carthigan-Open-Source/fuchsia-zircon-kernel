@@ -9,8 +9,6 @@
 
 #include <zircon/compiler.h>
 
-#include <kernel/ffi.h>
-
 __BEGIN_CDECLS
 
 void rust_ppb_config_set_loaning_enabled(bool enabled);

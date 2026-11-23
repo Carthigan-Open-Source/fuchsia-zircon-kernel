@@ -34,27 +34,6 @@ unsafe extern "C" {
     ) -> X64CopyToFromUserRet;
 }
 
-/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`
-/// (`arch_copy_from_user`).
-///
-/// # Safety
-///
-/// The caller must ensure that `%gs.base` is initialized with a valid `current_thread`, blocking
-/// is allowed, no spinlocks or tracked locks are held, and `dst` points to at least `len` bytes of
-/// writable kernel memory without concurrent conflicting accesses.
-// TODO(https://fxbug.dev/540178114): Remove once all C++ callers are ported to Rust.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_copy_from_user(
-    dst: *mut c_void,
-    src: *const c_void,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: Caller guarantees valid kernel `dst`, initialized `%gs.base` with a valid
-    // `current_thread`, and blocking context.
-    Status::result_into_raw(unsafe { user_copy::arch_copy_from_user(dst, src, len) })
-}
-
 /// Copies `len` bytes from kernel memory at `src` into user memory at `dst` (`arch_copy_to_user`).
 ///
 /// # Safety

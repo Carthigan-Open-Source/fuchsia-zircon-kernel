@@ -6,7 +6,6 @@
 
 #include <debug.h>
 #include <lib/boot-options/boot-options.h>
-#include <lib/fit/defer.h>
 #include <lib/fxt/fields.h>
 #include <lib/fxt/interned_category.h>
 #include <lib/fxt/interned_string.h>

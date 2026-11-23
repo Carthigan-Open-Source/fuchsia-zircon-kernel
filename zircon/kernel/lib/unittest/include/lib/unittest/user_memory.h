@@ -64,14 +64,6 @@ class UserMemory {
   }
 
   template <typename T>
-  T get(size_t i = 0) {
-    T value;
-    zx_status_t status = user_in<T>().element_offset(i).copy_from_user(&value);
-    ASSERT(status == ZX_OK);
-    return value;
-  }
-
-  template <typename T>
   user_out_ptr<T> user_out() {
     return make_user_out_ptr(reinterpret_cast<T*>(base()));
   }

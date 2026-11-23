@@ -97,15 +97,6 @@ inline zx_ticks_t timer_get_boot_ticks_offset() {
   return internal::boot_ticks_offset.load(ktl::memory_order_relaxed);
 }
 
-// Monotonic time and boot ticks representing same instant in both timelines.
-// This is primarily useful for lining up samples of monotonic time with
-// corresponding trace events, which use boot ticks, so that computed and
-// visualized intervals are accurate.
-struct InstantMonoTimeAndBootTicks {
-  zx_instant_mono_t mono_time;
-  zx_instant_boot_ticks_t boot_ticks;
-};
-
 namespace affine {
 class Ratio;  // Fwd decl.
 }  // namespace affine
@@ -115,7 +106,6 @@ class Ratio;  // Fwd decl.
 extern "C" {
 zx_instant_mono_t rust_current_mono_time();
 zx_instant_boot_t rust_current_boot_time();
-InstantMonoTimeAndBootTicks rust_current_mono_time_and_boot_ticks();
 zx_ticks_t rust_ticks_per_second();
 const affine::Ratio* rust_timer_get_ticks_to_time_ratio();
 }  // extern "C"
@@ -125,12 +115,6 @@ inline zx_instant_mono_t current_mono_time() { return rust_current_mono_time(); 
 
 // Current boot time in nanoseconds.
 inline zx_instant_boot_t current_boot_time() { return rust_current_boot_time(); }
-
-// Current monotonic time in nanoseconds and boot ticks, derived from a coherent
-// observation of the offsets and raw ticks.
-inline InstantMonoTimeAndBootTicks current_mono_time_and_boot_ticks() {
-  return rust_current_mono_time_and_boot_ticks();
-}
 
 // High-precision timer ticks per second.
 inline zx_ticks_t ticks_per_second() { return rust_ticks_per_second(); }
@@ -355,24 +339,5 @@ inline void timer_unpause_monotonic() {
 inline bool timer_is_monotonic_paused() {
   return internal::mono_ticks_modifier.load(ktl::memory_order_relaxed) > 0;
 }
-
-extern "C" {
-
-zx_instant_mono_ticks_t cpp_timer_current_mono_ticks();
-zx_instant_mono_ticks_t cpp_timer_current_mono_ticks_synchronized_after_and_before_stores();
-zx_instant_boot_ticks_t cpp_timer_current_boot_ticks();
-zx_ticks_t cpp_timer_get_mono_ticks_offset();
-zx_ticks_t cpp_timer_get_boot_ticks_offset();
-CurrentTicksObservation cpp_timer_current_mono_and_boot_ticks();
-void cpp_timer_set_initial_ticks(uint64_t ticks);
-// Returns false if the monotonic clock is paused. Otherwise, stores the result of
-// |timer_convert_mono_to_raw_ticks| in |out_raw_ticks| and returns true.
-bool cpp_timer_convert_mono_to_raw_ticks(zx_instant_mono_ticks_t mono_ticks,
-                                         zx_ticks_t* out_raw_ticks);
-void cpp_timer_pause_monotonic();
-void cpp_timer_unpause_monotonic();
-bool cpp_timer_is_monotonic_paused();
-
-}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_INCLUDE_PLATFORM_TIMER_H_

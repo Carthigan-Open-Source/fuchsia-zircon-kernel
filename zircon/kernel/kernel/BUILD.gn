@@ -16,7 +16,6 @@ source_set("kernel") {
   sources = [
     "koid_ffi.cc",
     "mp_ffi.cc",
-    "restricted_ffi.cc",
     "scheduler.cc",
     "scheduler_ffi.cc",
     "thread_ffi.cc",
@@ -186,7 +185,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
 
   notice_year = 2026
   type_allowlist = [
-    "ResourceOwnership",
     "Interruptible",
     "WaitQueueCollection",
     "WaitQueueCollection::ThreadState",
@@ -202,14 +200,9 @@ kernel_bindgen_crate("wait-queue-bindings") {
     "SchedulerState::WaitQueueInheritedSchedulerState",
     "SchedulerState_WaitQueueInheritedSchedulerState",
   ]
-  rustified_enum = [
-    "ResourceOwnership",
-    "Interruptible",
-  ]
+  rustified_enum = [ "Interruptible" ]
   type_blocklist = [
-    "Deadline",
     "Thread",
-    "Timer",
     "WaitQueueCollection_BlockedThreadTreeTraits",
     "WaitQueueCollection_PrimaryKey",
     "WaitQueueCollection_Key",
@@ -235,9 +228,7 @@ kernel_bindgen_crate("wait-queue-bindings") {
     "#![no_std]",
     "pub use zx_types::{zx_duration_mono_t as SchedDuration, zx_instant_mono_t, zx_status_t};",
     "pub use zx_types::zx_instant_mono_t as WaitQueueCollection_PrimaryKey;",
-    "pub type Deadline = core::ffi::c_void;",
     "pub type Thread = core::ffi::c_void;",
-    "pub type Timer = core::ffi::c_void;",
   ]
 }
 
@@ -249,16 +240,10 @@ kernel_bindgen_crate("mp-unplug-event-bindings") {
 
   notice_year = 2026
 
-  # Layout contract only: the opaque `MpUnplugEvent` and
-  # `AutounsignalMpUnplugEvent` types wrapped by `zircon/kernel/kernel/mp.rs`.
-  type_allowlist = [
-    "MpUnplugEvent",
-    "AutounsignalMpUnplugEvent",
-  ]
-  opaque_types = [
-    "MpUnplugEvent",
-    "AutounsignalMpUnplugEvent",
-  ]
+  # Layout contract only: the opaque `AutounsignalMpUnplugEvent` type wrapped
+  # by `zircon/kernel/kernel/mp.rs`.
+  type_allowlist = [ "AutounsignalMpUnplugEvent" ]
+  opaque_types = [ "AutounsignalMpUnplugEvent" ]
   function_blocklist = [ ".*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
@@ -276,10 +261,7 @@ kernel_bindgen_crate("mutex-bindings") {
   # size, alignment, and constants against the C++ `Mutex` and `CriticalMutex`
   # facades.
   function_blocklist = [ ".*" ]
-  var_allowlist = [
-    "Mutex_SPIN_MAX_DURATION",
-    "Mutex_DEFAULT_TIMESLICE_EXTENSION",
-  ]
+  var_allowlist = [ "Mutex_SPIN_MAX_DURATION" ]
   type_allowlist = [
     "Mutex",
     "CriticalMutex",

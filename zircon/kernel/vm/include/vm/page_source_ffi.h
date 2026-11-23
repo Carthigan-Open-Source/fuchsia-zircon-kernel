@@ -10,7 +10,6 @@
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
-#include <kernel/ffi.h>
 #include <vm/page.h>
 #include <vm/page_source.h>
 

@@ -10,8 +10,6 @@
 
 #include <limits.h>
 #include <stdint.h>
-#include <sys/types.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <fbl/canary.h>

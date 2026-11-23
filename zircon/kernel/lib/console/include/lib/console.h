@@ -16,9 +16,6 @@
 #include <zircon/types.h>
 
 #include <fbl/macros.h>
-#include <kernel/mutex.h>
-#include <kernel/spinlock.h>
-#include <kernel/timer.h>
 
 struct cmd_args {
   const char* str;

@@ -9,13 +9,11 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <lib/counters.h>
-#include <platform.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 #include <zircon/types.h>
 
-#include <arch/exception.h>
 #include <arch/regs.h>
 #include <arch/vm.h>
 #include <fbl/algorithm.h>

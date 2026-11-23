@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_PAGE_TABLES_INCLUDE_ARCH_X86_PAGE_TABLES_PAGE_TABLES_H_
 #define ZIRCON_KERNEL_ARCH_X86_PAGE_TABLES_INCLUDE_ARCH_X86_PAGE_TABLES_PAGE_TABLES_H_
 
-#include <align.h>
 #include <lib/arch/x86/boot-cpuid.h>
 #include <lib/fit/defer.h>
 #include <lib/page/size.h>

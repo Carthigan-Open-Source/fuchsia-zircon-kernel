@@ -2500,7 +2500,6 @@ zr::static_assert!(core::mem::align_of::<RunQueue>() == 8);
 
 /// A coherent pair of corresponding time/ticks values in the monotonic and
 /// boot timelines.
-#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SchedMonoTimeAndBootTicks {
     pub mono_time: SchedTime,
@@ -2524,8 +2523,6 @@ pub struct SchedulerPowerStateSnapshot {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn cpp_current_mono_time_and_boot_ticks(out: *mut SchedMonoTimeAndBootTicks);
-
     fn cpp_scheduler_lock_queue(sched: *mut Scheduler);
     fn cpp_scheduler_unlock_queue(sched: *mut Scheduler);
     fn cpp_scheduler_lock_queue_irq_save(sched: *mut Scheduler) -> u64;
@@ -8743,10 +8740,7 @@ where
 
         // Sample the current time after acquiring the queue lock to avoid large
         // skews under contention.
-        let mut now =
-            SchedMonoTimeAndBootTicks { mono_time: SchedTime::from_raw(0), boot_ticks: 0 };
-        // SAFETY: `now` is a valid mutable stack variable.
-        unsafe { cpp_current_mono_time_and_boot_ticks(&mut now) };
+        let now = sample_mono_time_and_boot_ticks();
 
         // Keep track of the original disposition. See SchedulerQueueState for
         // more details on how the disposition and thread state indicate which
@@ -9974,11 +9968,11 @@ unsafe fn pi_split_owq_owq(
 /// keeps a direct call boundary matching main's register/stack pressure.
 #[inline(never)]
 fn sample_mono_time_and_boot_ticks() -> SchedMonoTimeAndBootTicks {
-    let mut now_ticks =
-        SchedMonoTimeAndBootTicks { mono_time: SchedTime::from_raw(0), boot_ticks: 0 };
-    // SAFETY: `now_ticks` is a valid mutable stack variable.
-    unsafe { cpp_current_mono_time_and_boot_ticks(&mut now_ticks) };
-    now_ticks
+    let s = crate::platform_rs::timer::current_mono_time_and_boot_ticks();
+    SchedMonoTimeAndBootTicks {
+        mono_time: SchedTime::from_raw(s.mono_time.0),
+        boot_ticks: s.boot_ticks.0,
+    }
 }
 
 /// Sample the current monotonic time out of line for `Scheduler::reschedule_common`.

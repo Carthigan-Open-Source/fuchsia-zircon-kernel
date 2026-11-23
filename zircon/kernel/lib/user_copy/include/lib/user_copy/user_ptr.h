@@ -199,14 +199,6 @@ class user_ptr {
     return copy_array_to_user_capture_faults(src, count, 0);
   }
 
-  // Copies a single T from user memory. T must not be |void|.
-  [[nodiscard]] zx_status_t copy_from_user(typename ktl::remove_const<T>::type* dst) const {
-    static_assert(!ktl::is_void<T>::value, "Type cannot be void. Use .reinterpret<>().");
-    static_assert(is_copy_allowed<T>::value, "Type must be ABI-safe.");
-    static_assert(Policy & kIn, "Can only copy from user for kIn or kInOut user_ptr.");
-    return arch_copy_from_user(dst, ptr_, sizeof(T));
-  }
-
   // Copies a single T from user memory. T must not be |void|. Captures permission and translation
   // faults. Access faults (on architectures that have them) will be handled transparently.
   //
@@ -218,27 +210,6 @@ class user_ptr {
     static_assert(is_copy_allowed<T>::value, "Type must be ABI-safe.");
     static_assert(Policy & kIn, "Can only copy from user for kIn or kInOut user_ptr.");
     return arch_copy_from_user_capture_faults(dst, ptr_, sizeof(T));
-  }
-
-  // Copies a sub-array of T from user memory. Note: This takes a count not a size. T cannot be
-  // |void|.
-  [[nodiscard]] zx_status_t copy_array_from_user(typename ktl::remove_const<T>::type* dst,
-                                                 size_t count, size_t offset) const {
-    static_assert(!ktl::is_void<T>::value, "Type cannot be void. Use .reinterpret<>().");
-    static_assert(is_copy_allowed<T>::value, "Type must be ABI-safe.");
-    static_assert(Policy & kIn, "Can only copy from user for kIn or kInOut user_ptr.");
-    size_t len;
-    if (mul_overflow(count, sizeof(T), &len)) {
-      return ZX_ERR_INVALID_ARGS;
-    }
-    return arch_copy_from_user(dst, ptr_ + offset, len);
-  }
-
-  // Copies an array of T from user memory. Note: This takes a count not a size. T cannot be
-  // |void|.
-  [[nodiscard]] zx_status_t copy_array_from_user(typename ktl::remove_const<T>::type* dst,
-                                                 size_t count) const {
-    return copy_array_from_user(dst, count, 0);
   }
 
   // Copies an array of T from user memory. Note: This takes a count not a size. T cannot be

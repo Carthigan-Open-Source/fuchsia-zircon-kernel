@@ -25,7 +25,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
 #include <kernel/deadline.h>
-#include <kernel/event.h>
 #include <kernel/percpu.h>
 #include <kernel/scheduler.h>
 #include <kernel/spinlock.h>

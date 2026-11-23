@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <bits.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/unittest/unittest.h>
 #include <zircon/errors.h>

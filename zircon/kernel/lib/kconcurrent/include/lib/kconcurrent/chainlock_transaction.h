@@ -13,7 +13,6 @@
 #include <lib/zircon-internal/thread_annotations.h>
 
 #include <arch/arch_interrupt.h>
-#include <arch/mp.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
 #include <kernel/percpu.h>

@@ -15,7 +15,6 @@
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
-#include <kernel/thread.h>
 #include <ktl/string_view.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>

@@ -8,8 +8,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
 
-#include <align.h>
-#include <arch.h>
 #include <lib/ktrace.h>
 #include <stdint.h>
 #include <stdlib.h>

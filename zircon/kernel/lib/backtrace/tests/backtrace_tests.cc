@@ -8,7 +8,6 @@
 #include <lib/unittest/unittest.h>
 #include <string-file.h>
 
-#include <kernel/thread.h>
 #include <ktl/span.h>
 
 #include <ktl/enforce.h>

@@ -33,15 +33,11 @@ class TimerSlack {
   // Not intended to be used for timers/events that originate on behalf of usermode.
   static constexpr const TimerSlack& none() { return none_; }
 
-  constexpr zx_duration_t amount() const { return amount_; }
-
-  constexpr slack_mode mode() const { return mode_; }
-
  private:
   static const TimerSlack none_;
 
   zx_duration_t amount_;
-  slack_mode mode_;
+  [[maybe_unused]] slack_mode mode_;
 };
 
 inline constexpr TimerSlack TimerSlack::none_{0, TIMER_SLACK_CENTER};

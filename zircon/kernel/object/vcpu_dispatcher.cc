@@ -8,8 +8,6 @@
 
 #include <lib/object-constants.h>
 
-#include <kernel/ffi.h>
-
 VcpuDispatcher::VcpuDispatcher(GuestDispatcher* guest_dispatcher, Vcpu* vcpu) : Dispatcher(0u) {
   DISPATCHER_VERIFY_OFFSET(VcpuDispatcher, kVcpuDispatcherStateOffset);
   rust_vcpu_dispatcher_state_init(&opaque_storage_, this, guest_dispatcher, vcpu);

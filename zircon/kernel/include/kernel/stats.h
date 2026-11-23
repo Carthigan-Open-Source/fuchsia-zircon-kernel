@@ -7,7 +7,6 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_STATS_H_
 
 #include <sys/types.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 // per cpu guest statistics

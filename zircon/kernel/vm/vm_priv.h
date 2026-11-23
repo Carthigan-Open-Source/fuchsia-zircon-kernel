@@ -12,7 +12,6 @@
 #include <sys/types.h>
 
 #include <kernel/mutex.h>
-#include <kernel/range_check.h>
 #include <vm/vm.h>
 #include <vm/vm_aspace.h>
 

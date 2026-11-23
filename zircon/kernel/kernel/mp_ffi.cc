@@ -16,14 +16,9 @@
 #include <ktl/enforce.h>
 
 static_assert(sizeof(mp_ipi_target) == 1, "mp_ipi_target size mismatch");
-static_assert(sizeof(mp_ipi) == 1, "mp_ipi size mismatch");
 static_assert(static_cast<uint8_t>(mp_ipi_target::MASK) == 0);
 static_assert(static_cast<uint8_t>(mp_ipi_target::ALL) == 1);
 static_assert(static_cast<uint8_t>(mp_ipi_target::ALL_BUT_LOCAL) == 2);
-static_assert(static_cast<uint8_t>(mp_ipi::GENERIC) == 0);
-static_assert(static_cast<uint8_t>(mp_ipi::RESCHEDULE) == 1);
-static_assert(static_cast<uint8_t>(mp_ipi::INTERRUPT) == 2);
-static_assert(static_cast<uint8_t>(mp_ipi::HALT) == 3);
 
 extern "C" {
 

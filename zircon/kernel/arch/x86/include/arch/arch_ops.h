@@ -52,12 +52,6 @@ uint32_t arch_icache_line_size();
 
 constexpr uint32_t arch_vm_features() { return 0; }
 
-// Log architecture-specific data for process creation.
-// This can only be called after the process has been created and before
-// it is running. Alas we can't use zx_koid_t here as the arch layer is at a
-// lower level than zircon.
-void arch_trace_process_create(uint64_t pid, paddr_t pt_phys);
-
 #endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ARCH_OPS_H_

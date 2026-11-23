@@ -9,8 +9,6 @@
 #include <align.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/types.h>
-#include <zircon/compiler.h>
 
 #include <arch/mp_unplug_event.h>
 #include <arch/ops.h>

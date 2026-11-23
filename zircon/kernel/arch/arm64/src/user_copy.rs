@@ -124,8 +124,7 @@ unsafe fn arm64_user_copy_pan_wrapped(
 ///
 /// `dst` is valid for writes of `len` bytes. The caller must be able to block, and must hold no
 /// spinlock and no lock that lockdep tracks: a page fault on `src` may block.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_copy_from_user(
+pub unsafe fn arch_copy_from_user(
     dst: *mut c_void,
     mut src: *const c_void,
     mut len: usize,

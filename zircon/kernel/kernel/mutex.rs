@@ -1505,9 +1505,6 @@ impl Mutex {
 }
 
 static_assert!(Mutex::SPIN_MAX_DURATION.into_nanos() == bindings::Mutex_SPIN_MAX_DURATION);
-static_assert!(
-    Mutex::DEFAULT_TIMESLICE_EXTENSION.into_nanos() == bindings::Mutex_DEFAULT_TIMESLICE_EXTENSION
-);
 
 // The low bit of `val` holds `STATE_FLAG_CONTESTED`, so it must always be clear in a `Thread`
 // pointer.

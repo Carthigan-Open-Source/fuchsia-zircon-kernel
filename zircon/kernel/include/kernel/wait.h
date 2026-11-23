@@ -13,24 +13,11 @@
 
 #include <fbl/canary.h>
 #include <fbl/intrusive_wavl_tree.h>
-#include <fbl/macros.h>
 #include <kernel/scheduler_state.h>
 #include <ktl/utility.h>
 
 struct Thread;
-class WaitQueueCollection;
 class WaitQueueBase;
-class WaitQueue;
-
-// When blocking this enum indicates the kind of resource ownership that is being waited for
-// that is causing the block.
-enum class ResourceOwnership {
-  // Blocking is either not for any particular resource, or it is to wait for
-  // exclusive access to a resource.
-  Normal,
-  // Blocking is happening whilst waiting for shared read access to a resource.
-  Reader,
-};
 
 // Whether a block or a sleep can be interrupted.
 enum class Interruptible : bool { No, Yes };
@@ -63,12 +50,6 @@ class WaitQueueCollection {
     ThreadState& operator=(const ThreadState&) = delete;
 
    private:
-    // WaitQueues, WaitQueueCollections, and their List types, can
-    // directly manipulate the contents of the per-thread state, for now.
-    friend class Scheduler;
-    friend class WaitQueue;
-    friend class WaitQueueBase;
-    friend class WaitQueueCollection;
     friend struct WaitQueueCollection::BlockedThreadTreeTraits;
 
     // If blocked, a pointer to the WaitQueue the Thread is on.
@@ -83,13 +64,13 @@ class WaitQueueCollection {
     PrimaryKey blocked_threads_tree_sort_key_ = kPrimaryKeyZero;
 
     // The minimum relative deadline of this node's subtree, if any.
-    SchedDuration subtree_min_deadline_{SchedDuration::Max()};
+    [[maybe_unused]] SchedDuration subtree_min_deadline_{SchedDuration::Max()};
 
     // Return code if woken up abnormally from suspend, sleep, or block.
-    zx_status_t blocked_status_ = ZX_OK;
+    [[maybe_unused]] zx_status_t blocked_status_ = ZX_OK;
 
     // Are we allowed to be interrupted on the current thing we're blocked/sleeping on?
-    Interruptible interruptible_ = Interruptible::No;
+    [[maybe_unused]] Interruptible interruptible_ = Interruptible::No;
 
     // Storage used by an OwnedWaitQueue, but held within a thread
     // instance, while that thread is blocked in the wait queue.

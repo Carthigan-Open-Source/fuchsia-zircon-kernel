@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <align.h>
 #include <assert.h>
-#include <bits.h>
 #include <debug.h>
 #include <inttypes.h>
 #include <lib/arch/riscv64/feature.h>
@@ -20,7 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <trace.h>
 #include <zircon/errors.h>
 
 #include <arch/aspace.h>

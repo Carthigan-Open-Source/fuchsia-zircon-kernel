@@ -59,30 +59,6 @@ pub enum ResourceOwnership {
     /// Blocking is happening whilst waiting for shared read access to a resource.
     Reader,
 }
-static_assert!(ResourceOwnership::Normal as i32 == bindings::ResourceOwnership::Normal as i32);
-static_assert!(ResourceOwnership::Reader as i32 == bindings::ResourceOwnership::Reader as i32);
-static_assert!(size_of::<ResourceOwnership>() == size_of::<bindings::ResourceOwnership>());
-static_assert!(align_of::<ResourceOwnership>() == align_of::<bindings::ResourceOwnership>());
-
-impl From<ResourceOwnership> for bindings::ResourceOwnership {
-    #[inline]
-    fn from(r: ResourceOwnership) -> Self {
-        match r {
-            ResourceOwnership::Normal => Self::Normal,
-            ResourceOwnership::Reader => Self::Reader,
-        }
-    }
-}
-
-impl From<bindings::ResourceOwnership> for ResourceOwnership {
-    #[inline]
-    fn from(r: bindings::ResourceOwnership) -> Self {
-        match r {
-            bindings::ResourceOwnership::Normal => Self::Normal,
-            bindings::ResourceOwnership::Reader => Self::Reader,
-        }
-    }
-}
 
 /// Whether a block or a sleep can be interrupted.
 #[repr(u8)]

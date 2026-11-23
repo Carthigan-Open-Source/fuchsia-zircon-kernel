@@ -10,7 +10,6 @@
 #include <lib/uart/uart.h>
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zircon-internal/thread_annotations.h>
-#include <platform.h>
 #include <stdio.h>
 #include <string-file.h>
 

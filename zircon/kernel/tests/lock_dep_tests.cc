@@ -21,6 +21,7 @@
 #include <lockdep/guard.h>
 #include <lockdep/guard_multiple.h>
 #include <lockdep/lockdep.h>
+#include <platform/timer.h>
 
 #include "tests.h"
 

@@ -9,7 +9,6 @@
 
 #include <lib/special-sections/special-sections.h>
 
-#include <arch/ops.h>
 #include <kernel/percpu.h>
 #include <ktl/algorithm.h>
 #include <ktl/atomic.h>

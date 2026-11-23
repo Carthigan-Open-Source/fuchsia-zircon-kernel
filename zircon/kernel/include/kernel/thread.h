@@ -8,8 +8,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 
-#include <arch.h>
-#include <debug.h>
 #include <lib/backtrace.h>
 #include <lib/concurrent/capability_token.h>
 #include <lib/fxt/thread_ref.h>
@@ -23,11 +21,9 @@
 #include <zircon/types.h>
 
 #include <arch/arch_thread.h>
-#include <arch/ops.h>
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/intrusive_single_list.h>
-#include <fbl/macros.h>
 #include <fbl/null_lock.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/cpu.h>
@@ -92,27 +88,17 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 
 // thread priority
 #define NUM_PRIORITIES (32)
-#define LOWEST_PRIORITY (0)
-#define HIGHEST_PRIORITY (NUM_PRIORITIES - 1)
-#define LOW_PRIORITY (NUM_PRIORITIES / 4)
 #define DEFAULT_PRIORITY (NUM_PRIORITIES / 2)
 
 class PreemptionState;
 
-// Rust implementations of PreemptionState's slow paths and cold methods (see kernel/thread.rs).
+// Rust implementations of PreemptionState's slow paths (see kernel/thread.rs).
 // The Rust mirror holds only relaxed atomics, so every entry point takes a shared reference.
 extern "C" {
 [[gnu::cold]] void rust_preemption_state_preempt_reenable_slow(
     const PreemptionState& preemption_state, uint32_t old_state);
-[[nodiscard, gnu::cold]] bool rust_preemption_state_preempt_reenable_delay_flush_slow(
-    const PreemptionState& preemption_state, uint32_t old_state);
 [[gnu::cold]] void rust_preemption_state_eager_resched_reenable_slow(
     const PreemptionState& preemption_state, uint32_t old_state);
-bool rust_preemption_state_set_timeslice_extension(const PreemptionState& preemption_state,
-                                                   zx_duration_mono_t extension_duration);
-void rust_preemption_state_clear_timeslice_extension(const PreemptionState& preemption_state);
-void rust_preemption_state_preempt_set_pending(const PreemptionState& preemption_state,
-                                               cpu_mask_t reschedule_mask);
 }  // extern "C"
 
 class PreemptionState {
@@ -142,10 +128,9 @@ class PreemptionState {
   }
 
   // TODO(https://fxbug.dev/537458631): PreemptDisable, PreemptReenable,
-  // PreemptReenableDelayFlush, EagerReschedDisable, and EagerReschedReenable
-  // duplicate the Rust fast path on purpose because release kernels do not use
-  // cross-language LTO; they can be removed once kernel LTO is on by default or
-  // the C++ callers are gone.
+  // EagerReschedDisable, and EagerReschedReenable duplicate the Rust fast path
+  // on purpose because release kernels do not use cross-language LTO; they can
+  // be removed once kernel LTO is on by default or the C++ callers are gone.
   // LINT.IfChange(PreemptionStateFastPaths)
 
   // PreemptDisable() increments the preempt disable counter for the current
@@ -191,60 +176,6 @@ class PreemptionState {
     rust_preemption_state_preempt_reenable_slow(*this, old_state);
   }
 
-  void PreemptDisableAnnotated() TA_ACQ(preempt_disabled_token) {
-    preempt_disabled_token.Acquire();
-    PreemptDisable();
-  }
-
-  void PreemptReenableAnnotated() TA_REL(preempt_disabled_token) {
-    preempt_disabled_token.Release();
-    PreemptReenable();
-  }
-
-  // PreemptReenableDelayFlush() decrements the preempt disable counter, but
-  // deliberately does _not_ flush any pending local preemption operation.
-  // Instead, if local preemption has become enabled again after the count
-  // drops, and the local pending bit is set, the method will clear the bit and
-  // return true.  Otherwise, it will return false.
-  //
-  // This method may only be called when interrupts are disabled and blocking is
-  // not allowed.
-  //
-  // Callers of this method are "taking" ownership of the responsibility to
-  // ensure that preemption on the local CPU takes place in the near future
-  // after the call if the method returns true.
-  //
-  // Use of this method is strongly discouraged outside of top-level interrupt
-  // glue and early threading setup.
-  //
-  // TODO(johngro): Consider replacing the bool return type with a move-only
-  // RAII type which wraps the bool, and ensures that preemption event _must_
-  // happen, either by having the user call a method on the object to manually
-  // force the preemption event, or when the object destructs.
-  [[nodiscard]] bool PreemptReenableDelayFlush() {
-    DEBUG_ASSERT(arch_ints_disabled());
-    DEBUG_ASSERT(arch_blocking_disallowed());
-
-    const uint32_t old_state = state_.fetch_sub(1);
-
-    // First, check for the expected situation of dropping the preempt count to zero
-    // with a zero eager resched disable count and no timeslice extension.
-    if (likely(old_state == 1)) {
-      const cpu_mask_t local_mask = cpu_num_to_mask(arch_curr_cpu_num());
-      const cpu_mask_t prev_mask = preempts_pending_.fetch_and(~local_mask);
-      return (local_mask & prev_mask) != 0;
-    }
-    // Are either of the counters non-zero?  Only take the early return when the preempt
-    // disable count was at least one: the underflow case (count already zero) must fall
-    // through to the slow path, which asserts on it.
-    if (PreemptDisableCount(old_state) != 0 &&
-        (old_state & (kPreemptDisableMask | kEagerReschedDisableMask)) > 1) {
-      // We've got a non-zero count in one of the counters.
-      return false;
-    }
-    return rust_preemption_state_preempt_reenable_delay_flush_slow(*this, old_state);
-  }
-
   // EagerReschedDisable() increments the eager resched disable counter for the
   // current thread. When early resched disable is non-zero, issuing local and
   // remote preemptions is disabled, including from interrupt handlers. During
@@ -283,48 +214,6 @@ class PreemptionState {
     rust_preemption_state_eager_resched_reenable_slow(*this, old_state);
   }
   // LINT.ThenChange(//zircon/kernel/kernel/thread.rs:PreemptionStateFastPaths)
-
-  void EagerReschedDisableAnnotated() TA_ACQ(preempt_disabled_token) {
-    preempt_disabled_token.Acquire();
-    EagerReschedDisable();
-  }
-
-  void EagerReschedReenableAnnotated() TA_REL(preempt_disabled_token) {
-    preempt_disabled_token.Release();
-    EagerReschedReenable();
-  }
-
-  // Sets a timeslice extension if one is not already set.
-  //
-  // This method should only be called in normal thread context.
-  //
-  // Returns false if a timeslice extension was already present or if the
-  // supplied duration is <= 0.
-  //
-  // Note: It OK to call this from a context where preemption is (hard)
-  // disabled.  If preemption is requested while the preempt disable count is
-  // non-zero and a timeslice extension is in place, the extension will be
-  // activated, but preemption will not occur until the count has dropped to
-  // zero and the extension has expired or has been clear.
-  bool SetTimesliceExtension(zx_duration_mono_t extension_duration) {
-    return rust_preemption_state_set_timeslice_extension(*this, extension_duration);
-  }
-
-  // Unconditionally clears any timeslice extension.
-  //
-  // This method must be called in normal thread context because it may trigger
-  // local preemption.
-  void ClearTimesliceExtension() { rust_preemption_state_clear_timeslice_extension(*this); }
-
-  // PreemptSetPending() marks a pending preemption for the given CPUs.
-  //
-  // This is similar to Reschedule(), except that it may only be used inside an
-  // interrupt handler while interrupts and preemption are disabled, between
-  // PreemptDisable() and PreemptReenable(). It is similar to Reschedule(),
-  // except that it does not need to be called with thread's lock held.
-  void PreemptSetPending(cpu_mask_t reschedule_mask = cpu_num_to_mask(arch_curr_cpu_num())) {
-    rust_preemption_state_preempt_set_pending(*this, reschedule_mask);
-  }
 
  private:
   friend concurrent::CapabilityToken<PreemptionState>;
@@ -486,12 +375,11 @@ enum class ThreadMigrateStage : uint8_t {
 
 extern "C" {
 
-// Rust implementations of the Thread flags and name accessors and of
+// Rust implementations of the Thread flags accessors and of
 // CheckKillOrSuspendSignal. The C++ methods of the same name below are thin
 // forwarders to these; none of them takes a lock.
 bool rust_thread_vcpu(const Thread* thread);
 void rust_thread_set_vcpu(const Thread* thread, bool value);
-const char* rust_thread_name(const Thread* thread);
 zx_status_t rust_thread_check_kill_or_suspend_signal(const Thread* thread);
 
 // Rust implementations of Thread and Thread::Current methods. The C++ methods of the same name
@@ -502,7 +390,6 @@ Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
                                const SchedulerState::BaseProfile& profile,
                                thread_trampoline_routine alt_trampoline);
 void rust_thread_resume(Thread* thread);
-zx_status_t rust_thread_detach_and_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
 void rust_thread_secondary_cpu_init_early(Thread* thread);
@@ -512,7 +399,6 @@ cpu_num_t rust_thread_last_cpu(const Thread* thread);
 cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
 void rust_thread_current_yield();
-zx_status_t rust_thread_current_sleep(zx_instant_mono_t deadline);
 zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
 void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
@@ -523,7 +409,6 @@ void rust_thread_set_migrate_fn(Thread* thread,
                                 void* ctx);
 void rust_thread_set_migrate_fn_locked(
     Thread* thread, void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage), void* ctx);
-void rust_thread_set_context_switch_fn_locked(Thread* thread, void (*func)(void* ctx), void* ctx);
 
 }  // extern "C"
 
@@ -569,9 +454,6 @@ struct Thread : public ChainLockable {
   // Called to mark a thread as schedulable.
   void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
   void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
-  zx_status_t DetachAndResume() TA_EXCL(chainlock_transaction_token) {
-    return rust_thread_detach_and_resume(this);
-  }
   // Waits |deadline| time for a thread to complete execution then releases its memory.
   zx_status_t Join(int* retcode, zx_instant_mono_t deadline) TA_EXCL(chainlock_transaction_token) {
     return rust_thread_join(this, retcode, deadline);
@@ -624,15 +506,6 @@ struct Thread : public ChainLockable {
     rust_thread_set_migrate_fn_locked(this, fn.func, fn.ctx);
   }
 
-  // The context switch function will be invoked when a thread is context
-  // switched to or away from. This will be called when a thread is about to be
-  // run on a CPU, after it's stopped from running on a CPU, or about to exit.
-  template <typename F>
-  void SetContextSwitchFnLocked(F&& context_switch_fn) TA_REQ(get_lock()) {
-    CppCallback<> fn(ktl::forward<F>(context_switch_fn));
-    rust_thread_set_context_switch_fn_locked(this, fn.func, fn.ctx);
-  }
-
   // Last cpu this thread was running on, or INVALID_CPU if it has never run.
   cpu_num_t LastCpu() const TA_EXCL(get_lock()) { return rust_thread_last_cpu(this); }
   cpu_num_t LastCpuLocked() const TA_REQ_SHARED(get_lock()) {
@@ -647,10 +520,6 @@ struct Thread : public ChainLockable {
     // Scheduler routines to be used by regular kernel code.
     static void Yield() { rust_thread_current_yield(); }
 
-    // Wait until the deadline has occurred (non-interruptible).
-    static zx_status_t Sleep(zx_instant_mono_t deadline) {
-      return rust_thread_current_sleep(deadline);
-    }
     // Non-interruptible relative delay version of Sleep.
     static zx_status_t SleepRelative(zx_duration_mono_t delay) {
       return rust_thread_current_sleep_relative(delay);
@@ -689,14 +558,6 @@ struct Thread : public ChainLockable {
     }
   };  // struct Current;
 
-  // Traits for the temporary unblock list, used to batch-unblock threads.
-  struct UnblockListTrait {
-    static fbl::DoublyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
-      return thread.unblock_list_node_;
-    }
-  };
-  using UnblockList = fbl::DoublyLinkedListCustomTraits<Thread*, UnblockListTrait>;
-
   // Traits for the save state list, used to run the Save stage of migration functions.
   struct SaveStateListTrait {
     static fbl::SinglyLinkedListNodeState<Thread*>& node_state(Thread& thread) {
@@ -723,12 +584,8 @@ struct Thread : public ChainLockable {
   void set_vcpu(bool value) { rust_thread_set_vcpu(this, value); }
 
   PreemptionState& preemption_state() { return preemption_state_; }
-  const PreemptionState& preemption_state() const { return preemption_state_; }
 
   SchedulerState& scheduler_state() TA_REQ(get_lock()) { return scheduler_state_; }
-  const SchedulerState& scheduler_state() const TA_REQ_SHARED(get_lock()) {
-    return scheduler_state_;
-  }
 #ifdef UNITTESTS_ENABLED
   void* rust_ktrace_override() const { return rust_ktrace_override_; }
 #endif
@@ -743,10 +600,8 @@ struct Thread : public ChainLockable {
   RestrictedState* restricted_state() { return restricted_state_; }
 
   arch_thread& arch() { return arch_; }
-  const arch_thread& arch() const { return arch_; }
 
   KernelStack& stack() { return stack_; }
-  const KernelStack& stack() const { return stack_; }
 
   // Rules for the aspace_ member.
   //
@@ -782,28 +637,6 @@ struct Thread : public ChainLockable {
   //    exit (destroying its aspace in the process) until after it has context
   //    switched for the last time.
 
-  // Returns the currently active address space, which is the address space currently hosting
-  // page tables for the thread.
-  //
-  // The active address space should be used only when context switching. It should not be used for
-  // resolving faults, as it may be a unified aspace that does not keep track of its own mappings.
-  //
-  // Kernel-only thread -- This will return nullptr, unless a caller has explicitly set aspace_
-  // using Rust `thread::current_switch_aspace`, which is done by a few kernel unittests.
-  //
-  // User thread -- If the thread is in Restricted Mode, this will return the restricted aspace.
-  // Otherwise, it will return the process's normal aspace.
-  //
-  // Note, the normal aspace is, by definition, the aspace that's active when a thread is in Normal
-  // Mode.  All threads not in Restricted Mode are said to be in Normal Mode.  See
-  // `ProcessDispatcher::normal_aspace()` for more information.
-  VmAspace* active_aspace() { return aspace_; }
-  const VmAspace* active_aspace() const { return aspace_; }
-
-  const char* name() const { return rust_thread_name(this); }
-
-  Linebuffer& linebuffer() { return linebuffer_; }
-
   using Canary = fbl::Canary<fbl::magic("thrd")>;
 
  private:
@@ -820,7 +653,6 @@ struct Thread : public ChainLockable {
     RawFn func = nullptr;
     void* ctx = nullptr;
 
-    constexpr CppCallback() = default;
     constexpr explicit CppCallback(nullptr_t) {}
 
     template <typename F, typename Decayed = ktl::decay_t<F>,
@@ -875,7 +707,7 @@ struct Thread : public ChainLockable {
 
   // The current address space this thread is associated with.
   // This can be null if this is a kernel thread.
-  // See the comments near active_aspace() for more details.
+  // See the "Rules for the aspace_ member" comment above for more details.
   RelaxedAtomic<VmAspace*> aspace_{nullptr};
 
 #ifdef UNITTESTS_ENABLED

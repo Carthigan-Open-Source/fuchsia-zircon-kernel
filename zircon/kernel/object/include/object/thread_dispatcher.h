@@ -9,7 +9,6 @@
 
 #include <arch.h>
 #include <lib/object-constants.h>
-#include <platform.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
 #include <zircon/syscalls/debug.h>
@@ -21,7 +20,6 @@
 #include <fbl/intrusive_double_list.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <kernel/event.h>
 #include <kernel/ffi.h>
 #include <kernel/thread.h>
 #include <ktl/atomic.h>

@@ -21,7 +21,6 @@
 
 /* debug print levels */
 #define CRITICAL 0
-#define ALWAYS 0
 #define INFO 1
 #define SPEW 2
 
@@ -41,8 +40,6 @@ void panic(const char *fmt, ...) __PRINTFLIKE(1, 2) __NO_RETURN __NO_INLINE;
 
 #define PANIC_UNIMPLEMENTED panic("%s unimplemented\n", __PRETTY_FUNCTION__)
 
-void __stack_chk_fail(void) __NO_RETURN;
-
 // A printf-like macro which prepend's the user's message with the special
 // "ZIRCON KERNEL OOPS" tag.  zbi_test bots look for tags like this and consider
 // their presence to indicate test failures, even if the higher level test
@@ -53,17 +50,8 @@ void __stack_chk_fail(void) __NO_RETURN;
 // LINT.IfChange
 #define KERNEL_OOPS(fmt, ...) printf("\nZIRCON KERNEL OOPS\n" fmt, ##__VA_ARGS__)
 // LINT.ThenChange(
-//   //zircon/kernel/lib/debug/lib.rs,
-//   //tools/testing/tefmocheck/string_in_log_check.go,
-// )
-
-// Similar to KERNEL_OOPS, except used for egregious driver circumstances
-// detected by the kernel.
-// LINT.IfChange
-#define DRIVER_OOPS(fmt, ...) printf("\nDRIVER OOPS\n" fmt, ##__VA_ARGS__)
-// LINT.ThenChange(
 //   //zircon/kernel/lib/debug/src/lib.rs,
-//   //tools/testing/tefmocheck/string_in_log_check.go,
+//   //tools/testing/tefmocheck/check-configs.yaml,
 // )
 
 __END_CDECLS

@@ -10,8 +10,6 @@
 #include <stdint.h>
 #include <zircon/compiler.h>
 
-#include <kernel/ffi.h>
-
 __BEGIN_CDECLS
 
 uint32_t rust_riscv64_feature_cbom_size();

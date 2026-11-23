@@ -97,20 +97,6 @@
 
 #else  // __cplusplus
 
-#define ASSERT(x)                          \
-  do {                                     \
-    if (unlikely(!(x))) {                  \
-      assert_fail(__FILE__, __LINE__, #x); \
-    }                                      \
-  } while (0)
-
-#define ASSERT_MSG(x, msg, msgargs...)                         \
-  do {                                                         \
-    if (unlikely(!(x))) {                                      \
-      assert_fail_msg(__FILE__, __LINE__, #x, msg, ##msgargs); \
-    }                                                          \
-  } while (0)
-
 #define DEBUG_ASSERT(x)                               \
   do {                                                \
     if (DEBUG_ASSERT_IMPLEMENTED && unlikely(!(x))) { \

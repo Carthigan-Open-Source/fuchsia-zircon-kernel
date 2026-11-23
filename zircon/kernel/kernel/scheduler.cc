@@ -10,22 +10,14 @@
 #include <debug.h>
 #include <inttypes.h>
 #include <lib/zircon-internal/macros.h>
-#include <platform.h>
-#include <stdio.h>
-#include <string.h>
 #include <zircon/errors.h>
-#include <zircon/time.h>
 #include <zircon/types.h>
 
-#include <arch/interrupt.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
-#include <kernel/mp.h>
 #include <kernel/percpu.h>
-#include <kernel/scheduler_state.h>
-#include <kernel/thread.h>
 #include <ktl/utility.h>
 
 #include <ktl/enforce.h>
@@ -139,10 +131,4 @@ FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_power_state_post_update_request(
   }
   sched->queue_lock_.lock().Acquire(SOURCE_TAG);
   return cpus_to_reschedule_mask;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_current_mono_time_and_boot_ticks(
-    Scheduler::SchedMonoTimeAndBootTicks* out) {
-  *out = Scheduler::CurrentMonoTimeAndBootTicks();
 }

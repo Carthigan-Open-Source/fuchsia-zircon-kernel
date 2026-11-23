@@ -9,7 +9,6 @@
 #include <new>
 
 #include <hypervisor/trap_map.h>
-#include <kernel/ffi.h>
 
 extern "C" {
 

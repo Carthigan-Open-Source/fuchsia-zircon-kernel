@@ -6,7 +6,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 
-#include <assert.h>
 #include <lib/power-management/types.h>
 #include <lib/sched/time.h>
 #include <stddef.h>
@@ -24,8 +23,6 @@ struct Thread;
 #ifndef SCHEDULER_EXTRA_INVARIANT_VALIDATION
 #define SCHEDULER_EXTRA_INVARIANT_VALIDATION false
 #endif
-
-inline constexpr bool kSchedulerExtraInvariantValidation = SCHEDULER_EXTRA_INVARIANT_VALIDATION;
 
 enum thread_state : uint8_t {
   THREAD_INITIAL = 0,
@@ -212,25 +209,6 @@ class SchedulerState {
   struct WaitQueueInheritedSchedulerState {
    public:
     WaitQueueInheritedSchedulerState() = default;
-    ~WaitQueueInheritedSchedulerState() { AssertIsReset(); }
-
-    void AssertDynamicParametersAreReset() const {
-      if constexpr (kSchedulerExtraInvariantValidation) {
-        ASSERT(ipvs.uncapped_utilization == SchedUtilization{0});
-        ASSERT(ipvs.min_deadline == SchedDuration::Max());
-        ASSERT(start_time == SchedTime{0});
-        ASSERT(finish_time == SchedTime{0});
-        ASSERT(time_slice_ns == SchedDuration{0});
-        ASSERT(time_slice_used_ns == SchedDuration{0});
-      }
-    }
-
-    void AssertIsReset() const {
-      if constexpr (kSchedulerExtraInvariantValidation) {
-        ASSERT(ipvs.total_weight == SchedWeight{0});
-        AssertDynamicParametersAreReset();
-      }
-    }
 
     static void AssertLayout() {
       static_assert(sizeof(WaitQueueInheritedSchedulerState) == 64);
@@ -261,14 +239,7 @@ class SchedulerState {
   SchedulerState(const SchedulerState&) = delete;
   SchedulerState& operator=(const SchedulerState&) = delete;
 
-  SchedTime finish_time() const { return finish_time_; }
-  cpu_mask_t hard_affinity() const { return hard_affinity_; }
-
-  cpu_num_t curr_cpu() const { return curr_cpu_; }
-  cpu_num_t last_cpu() const { return last_cpu_; }
-
   thread_state state() const { return state_; }
-  void set_state(thread_state state) { state_ = state; }
 
  private:
   friend Thread;
@@ -361,14 +332,14 @@ class SchedulerState {
   [[maybe_unused]] uint64_t flow_id_{0};
 
   // The current CPU the thread is READY or RUNNING on, INVALID_CPU otherwise.
-  cpu_num_t curr_cpu_{INVALID_CPU};
+  [[maybe_unused]] cpu_num_t curr_cpu_{INVALID_CPU};
 
   // The last CPU the thread ran on. INVALID_CPU before it first runs.
-  cpu_num_t last_cpu_{INVALID_CPU};
+  [[maybe_unused]] cpu_num_t last_cpu_{INVALID_CPU};
 
   // The set of CPUs the thread is permitted to run on. The thread is never
   // assigned to CPUs outside of this set.
-  cpu_mask_t hard_affinity_{CPU_MASK_ALL};
+  [[maybe_unused]] cpu_mask_t hard_affinity_{CPU_MASK_ALL};
 
   // The set of CPUs the thread should run on if possible. The thread may be
   // assigned to CPUs outside of this set if necessary.

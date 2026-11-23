@@ -19,8 +19,6 @@
 #include <hypervisor/page.h>
 #include <hypervisor/trap_map.h>
 #include <kernel/auto_preempt_disabler.h>
-#include <kernel/event.h>
-#include <kernel/spinlock.h>
 #include <ktl/unique_ptr.h>
 
 static constexpr uint8_t kNumGroups = 2;

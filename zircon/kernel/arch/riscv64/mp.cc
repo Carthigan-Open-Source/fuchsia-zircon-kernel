@@ -14,7 +14,6 @@
 #include <zircon/types.h>
 
 #include <arch/mp.h>
-#include <arch/ops.h>
 #include <arch/riscv64.h>
 #include <arch/riscv64/mmu.h>
 #include <hwreg/array.h>

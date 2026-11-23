@@ -12,7 +12,6 @@ library_headers("headers") {
   headers = [
     "lib/user_copy/internal.h",
     "lib/user_copy/user_ptr.h",
-    "lib/user_copy/user_iovec.h",
   ]
   public_deps = [
     # <lib/user_copy/user_ptr.h> has #include <ktl/type_traits.h>.

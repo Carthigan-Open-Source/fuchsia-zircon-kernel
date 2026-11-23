@@ -9,7 +9,6 @@
 #include <lib/object-constants.h>
 
 #include <fbl/alloc_checker.h>
-#include <kernel/ffi.h>
 #include <ktl/utility.h>
 
 #include <ktl/enforce.h>

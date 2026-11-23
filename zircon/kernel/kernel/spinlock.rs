@@ -161,7 +161,7 @@ pub type SpinLock = SpinLockBase<{ SpinLockOptions::NONE }>;
 /// }
 /// ```
 ///
-/// When used from C++ (`DECLARE_SINGLETON_SPINLOCK_WITH_TYPE` and `Guard<MonitoredSpinLock,
+/// When used from C++ (`DECLARE_SPINLOCK_WITH_TYPE` and `Guard<MonitoredSpinLock,
 /// IrqSave>`), the last argument passed to `Guard`'s constructor should be a `const char*`
 /// C-string with static lifetime (such as `SOURCE_TAG`) that describes the critical section
 /// protected by the guard.
@@ -473,28 +473,15 @@ impl MonitoredSpinLock {
     /// As for [`SpinLock::try_acquire`].
     #[inline]
     pub unsafe fn try_acquire(&self, name: SourceTag) -> TryAcquireResult {
-        // SAFETY: `name` wraps a static NUL-terminated C string, and the caller upholds the rest
-        // of `try_acquire_raw`'s contract.
-        unsafe { self.try_acquire_raw(NonNull::from(name.as_cstr()).cast()) }
-    }
-
-    /// [`Self::try_acquire`] for the C++ trampoline, which only has a raw pointer to `name`.
-    ///
-    /// # Safety
-    ///
-    /// As for [`SpinLock::try_acquire`]; additionally, `name` must point to a NUL-terminated C
-    /// string with static lifetime.
-    #[inline]
-    unsafe fn try_acquire_raw(&self, name: NonNull<c_char>) -> TryAcquireResult {
         let cpu = curr_cpu_num();
         // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), and the remaining
         // requirements are forwarded from the caller.
         let result = unsafe { self.try_acquire_internal_on_cpu(cpu) };
         if result.is_acquired() {
-            // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), the caller guarantees
-            // `name` is a static NUL-terminated C string, and the lock was acquired so the
-            // matching `release` balances this with `lockup_end`.
-            unsafe { lockup_begin_raw_on_cpu(cpu, name) };
+            // SAFETY: `cpu == curr_cpu_num()` (interrupts are disabled), `name` wraps a static
+            // NUL-terminated C string, and the lock was acquired so the matching `release`
+            // balances this with `lockup_end`.
+            unsafe { lockup_begin_raw_on_cpu(cpu, NonNull::from(name.as_cstr()).cast()) };
         }
         result
     }
@@ -944,22 +931,6 @@ pub unsafe extern "C" fn rust_monitored_spinlock_acquire(
 ) {
     // SAFETY: The caller upholds `acquire_raw`'s contract.
     unsafe { lock.acquire_raw(name) };
-}
-
-/// FFI trampoline for [`MonitoredSpinLock::try_acquire`]. Returns false when the lock is
-/// acquired, and true when the lock is not acquired.
-///
-/// # Safety
-///
-/// As for [`MonitoredSpinLock::try_acquire`]; additionally, `name` must point to a NUL-terminated
-/// C string with static lifetime.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_monitored_spinlock_try_acquire(
-    lock: &MonitoredSpinLock,
-    name: NonNull<c_char>,
-) -> bool {
-    // SAFETY: The caller upholds `try_acquire_raw`'s contract.
-    !unsafe { lock.try_acquire_raw(name) }.is_acquired()
 }
 
 /// FFI trampoline for [`SpinLockBase::release_raw`] on a [`SpinLock`].
