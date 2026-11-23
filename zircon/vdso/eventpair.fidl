@@ -33,8 +33,8 @@ closed protocol Eventpair {
     /// `ZX_EVENTPAIR_PEER_CLOSED` signal will be asserted on the opposing object.
     ///
     /// The newly-created handles will have the `ZX_RIGHT_TRANSFER`,
-    /// `ZX_RIGHT_DUPLICATE`, `ZX_RIGHT_READ`, `ZX_RIGHT_WRITE`, `ZX_RIGHT_SIGNAL`,
-    /// and `ZX_RIGHT_SIGNAL_PEER` rights.
+    /// `ZX_RIGHT_DUPLICATE`, `ZX_RIGHT_WAIT`, `ZX_RIGHT_INSPECT`,
+    /// `ZX_RIGHT_SIGNAL`, and `ZX_RIGHT_SIGNAL_PEER` rights.
     ///
     /// Currently, no options are supported, so *options* must be set to 0.
     ///
