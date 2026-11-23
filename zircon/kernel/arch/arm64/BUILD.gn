@@ -390,6 +390,7 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/ktrace:ktrace-rs",
       "//zircon/kernel/lib/libc:rust",
       "//zircon/kernel/lib/page:page-rs",
+      "//zircon/kernel/lib/page_cache:page_cache-rs",
       "//zircon/kernel/lib/user_copy",
       "//zircon/kernel/phys/handoff:handoff-rs",
       "//zircon/system/ulib/fbl/rust:fbl",

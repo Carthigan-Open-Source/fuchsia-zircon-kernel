@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-mod page_cache_ffi;
-
 use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE, curr_cpu_num};
 use crate::counters::define_kcounter;
 use crate::crypto::global_prng;
@@ -20,9 +18,12 @@ use core::ffi::c_int;
 use core::ops::Deref;
 use core::pin::Pin;
 use ksync::{KCell, KMutex};
-use page_cache_ffi::rand_r;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zx_status::Status;
+
+unsafe extern "C" {
+    fn rand_r(seed: *mut usize) -> c_int;
+}
 
 const TRACE_ENABLED: bool = false;
 const RAND_MAX: c_int = 0x7fff_ffff;
@@ -55,7 +56,6 @@ fn count_free_pages(page_count: usize) {
 
 /// An RAII wrapper around `VmPageDoublyLinkedList` that automatically frees remaining pages
 /// back to the PMM upon destruction.
-#[repr(transparent)]
 #[pin_data(PinnedDrop)]
 pub struct PageList {
     #[pin]
@@ -166,17 +166,10 @@ impl CpuCache {
 ///
 /// TODO(https://fxbug.dev/42147478): Add support for KASAN.
 /// TODO(https://fxbug.dev/42147480): Flush page caches when CPUs go offline.
-#[repr(C)]
-#[derive(Default)]
 pub struct PageCache {
     reserve_pages: usize,
-    per_cpu_caches: Option<fbl::Array<CpuCache>>,
+    per_cpu_caches: Pin<fbl::Array<CpuCache>>,
 }
-
-zr::static_assert!(core::mem::size_of::<PageCache>() == 24);
-zr::static_assert!(core::mem::align_of::<PageCache>() == 8);
-zr::static_assert!(core::mem::offset_of!(PageCache, reserve_pages) == 0);
-zr::static_assert!(core::mem::offset_of!(PageCache, per_cpu_caches) == 8);
 
 // SAFETY: `PageCache` internally synchronizes all mutable per-CPU cache access
 // via `CpuCache`'s `fill_lock` and `cache_lock`.
@@ -191,21 +184,10 @@ impl PageCache {
         let cpu_count = PerCpu::processor_count();
         debug_assert!(cpu_count != 0);
 
-        let mut entries = fbl::Array::<CpuCache>::try_new_uninit_slice(cpu_count)
+        let entries = fbl::Array::<CpuCache>::try_new_pin_init(cpu_count, CpuCache::init)
             .map_err(|_| Status::NO_MEMORY)?;
-        for item in entries.iter_mut() {
-            let init = CpuCache::init();
-            // SAFETY: `item.as_mut_ptr()` is a valid, writable pointer to uninitialized
-            // memory in `entries`, and `entries` remains pinned on the heap for the
-            // lifetime of `PageCache`.
-            unsafe {
-                let _ = init.__pinned_init(item.as_mut_ptr());
-            }
-        }
-        // SAFETY: All elements in `entries` were initialized in the loop above.
-        let entries = unsafe { entries.assume_init() };
         debug_assert!((entries.as_ptr() as usize) & (MAX_CACHE_LINE - 1) == 0);
-        Ok(Self { reserve_pages, per_cpu_caches: Some(entries) })
+        Ok(Self { reserve_pages, per_cpu_caches: entries })
     }
 
     /// Returns the number of reserve pages per CPU configured for this cache.
@@ -216,9 +198,8 @@ impl PageCache {
     /// Seeds the per-CPU PRNG state used to randomly return `Status::SHOULD_WAIT`
     /// on waitable allocations.
     pub fn seed_random_should_wait(&self) {
-        let per_cpu_caches = self.per_cpu_caches.as_deref().unwrap_or(&[]);
-        assert!(!per_cpu_caches.is_empty());
-        for entry in per_cpu_caches.iter() {
+        assert!(!self.per_cpu_caches.is_empty());
+        for entry in self.per_cpu_caches.iter() {
             ksync::lock!(let mut guard = entry.lock_cache_lock());
             let mut seed = [0u8; size_of::<usize>()];
             global_prng::draw(&mut seed);
@@ -252,12 +233,11 @@ impl PageCache {
             "alloc_flags" => alloc_flags
         );
         debug_assert!(current_memory_allocation_state_is_enabled());
-        let per_cpu_caches = self.per_cpu_caches.as_deref().unwrap_or(&[]);
-        debug_assert!(!per_cpu_caches.is_empty());
+        debug_assert!(!self.per_cpu_caches.is_empty());
 
         let _preempt_disable = AutoPreemptDisabler::new();
         let current_cpu = curr_cpu_num() as usize;
-        self.allocate_entry(&per_cpu_caches[current_cpu], page_count, alloc_flags, out_pages)
+        self.allocate_entry(&self.per_cpu_caches[current_cpu], page_count, alloc_flags, out_pages)
     }
 
     /// Frees pages back to the page cache. Excess pages are returned to the PMM.
@@ -265,8 +245,7 @@ impl PageCache {
         let mut page_list = pages.list_mut();
         let _trace =
             crate::ktrace_rs::begin_scope_cond!(TRACE_ENABLED, "kernel:sched", "PageCache::Free");
-        let per_cpu_caches = self.per_cpu_caches.as_deref().unwrap_or(&[]);
-        debug_assert!(!per_cpu_caches.is_empty());
+        debug_assert!(!self.per_cpu_caches.is_empty());
 
         if !page_list.is_empty() {
             {
@@ -275,7 +254,7 @@ impl PageCache {
                 // pages being freed outside of this local preemption disablement.
                 let _preempt_disable = AutoPreemptDisabler::new();
                 let current_cpu = curr_cpu_num() as usize;
-                self.free_entry(&per_cpu_caches[current_cpu], page_list.as_mut());
+                self.free_entry(&self.per_cpu_caches[current_cpu], page_list.as_mut());
             }
             if !page_list.is_empty() {
                 // SAFETY: Remaining pages in `page_list` are valid allocated PMM pages
