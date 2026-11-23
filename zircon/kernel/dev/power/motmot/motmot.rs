@@ -14,31 +14,41 @@
 #[cfg(ktest)]
 use unittest as _;
 
+use crate::arch_rs::arm64::smccc::arm_smccc_smc;
+use crate::arch_rs::arm64::wfi;
+use crate::arch_rs::disable_ints;
 use crate::pdev_power::{PdevPowerOps, PowerRebootFlags, pdev_register_power};
 use crate::psci::psci_cpu_on;
 use debug::dprintf;
 use zx_status::Status;
 
 // The base physical address of the PMU
-const PMU_ALIVE_BASE: usize = 0x1746_0000;
+const PMU_ALIVE_BASE: u64 = 0x1746_0000;
 
 // PMU docs, section 1.6.176
-const SYSTEM_CONFIGURATION_REG: usize = PMU_ALIVE_BASE + 0x3a00;
+const SYSTEM_CONFIGURATION_REG: u64 = PMU_ALIVE_BASE + 0x3a00;
 const SWRESET_SYSTEM: u32 = 1 << 1;
 
 // PMU docs, section 1.6.312
-const PAD_CTRL_PWR_HOLD_REG: usize = PMU_ALIVE_BASE + 0x3e9c;
+const PAD_CTRL_PWR_HOLD_REG: u64 = PMU_ALIVE_BASE + 0x3e9c;
 const PS_HOLD_CTRL_DATA: u32 = 1 << 8;
 
-unsafe extern "C" {
-    fn cpp_motmot_modify_register_via_smc(phys_addr: usize, mask: u32, val: u32) -> u64;
-    fn cpp_motmot_cpu_off_wfi_loop() -> !;
-}
+const SMC_CMD_PRIV_REG: u32 = 0x8200_0504;
+const PRIV_REG_OPTION_RMW: u64 = 2;
 
 /// Modifies PMU registers via ARM SMC calls.
-fn modify_register_via_smc(phys_addr: usize, mask: u32, val: u32) -> u64 {
-    // SAFETY: Invokes SMC command to modify PMU registers.
-    unsafe { cpp_motmot_modify_register_via_smc(phys_addr, mask, val) }
+fn modify_register_via_smc(phys_addr: u64, mask: u32, val: u32) -> u64 {
+    arm_smccc_smc(
+        SMC_CMD_PRIV_REG,
+        phys_addr,
+        PRIV_REG_OPTION_RMW,
+        u64::from(mask),
+        u64::from(val),
+        0,
+        0,
+        0,
+    )
+    .x0
 }
 
 /// Reboots the Motmot platform via PMU SWRESET SMC call.
@@ -66,9 +76,9 @@ extern "C" fn motmot_shutdown() -> Result<(), Status> {
 
 /// Powers off the calling CPU core by looping on WFI with interrupts disabled.
 extern "C" fn motmot_cpu_off() -> Result<(), Status> {
-    // SAFETY: Disables interrupts and loops on WFI to halt the CPU core.
-    unsafe {
-        cpp_motmot_cpu_off_wfi_loop();
+    disable_ints();
+    loop {
+        wfi();
     }
 }
 

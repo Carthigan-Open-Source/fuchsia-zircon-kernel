@@ -4,12 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "pdev/power.h" ]
-}
 
 kernel_rust_mod("power-rs") {
   output_name = "pdev_power"
@@ -33,6 +28,8 @@ kernel_rust_mod("power-rs") {
 
 source_set("power") {
   sources = [ "power_ffi.cc" ]
-  public_deps = [ ":headers" ]
-  deps = [ ":power-rs" ]
+  deps = [
+    ":power-rs",
+    "//zircon/system/public",
+  ]
 }

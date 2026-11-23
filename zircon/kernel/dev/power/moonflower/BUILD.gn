@@ -8,10 +8,7 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
-  headers = [
-    "dev/power/moonflower/init.h",
-    "dev/power/moonflower/moonflower_ffi.h",
-  ]
+  headers = [ "dev/power/moonflower/init.h" ]
 }
 
 kernel_rust_mod("moonflower-rs") {
@@ -28,17 +25,9 @@ kernel_rust_mod("moonflower-rs") {
 }
 
 source_set("moonflower") {
-  sources = [ "moonflower_ffi.cc" ]
   public_deps = [ ":headers" ]
   deps = [
     ":moonflower-rs",
     "//zircon/kernel/dev/pdev/power",
-    "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/counters",
-    "//zircon/kernel/lib/debuglog",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/power-management",
-    "//zircon/kernel/phys/handoff",
-    "//zircon/system/ulib/ddk-platform-defs",
   ]
 }

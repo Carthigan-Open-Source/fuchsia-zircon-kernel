@@ -11,6 +11,7 @@
 // Implements platform power lifecycle operations (reboot, shutdown, CPU on/off)
 // and hardware Operating Performance Point (OPP) frequency scaling for the Moonflower SoC.
 
+use crate::arch_rs::arm64::smccc::arm_smccc_smc;
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
     ActivePowerLevelConfig, ControlInterface, IdlePowerStateConfig, PdevPowerOps, PowerCpuState,
@@ -41,8 +42,13 @@ enum MoonflowerDownloadMode {
     MiniDump = 0x20,
 }
 
-const MOONFLOWER_DOWNLOAD_MODE_ADDR: usize = 0x003d_3000;
+const MOONFLOWER_DOWNLOAD_MODE_ADDR: u64 = 0x003d_3000;
 const VENDOR_SPECIFIC_WARM_RESET_TYPE: u32 = 0x8000_0000;
+
+const TZ_CONFIG_HW_FOR_RAM_DUMP_FUNC_ID: u32 = 0xc200_0109;
+const TZ_CONFIG_HW_FOR_RAM_DUMP_PARAM_ID: u64 = 0x2;
+const TZ_IO_ACCESS_WRITE_FUNC_ID: u32 = 0xc200_0502;
+const TZ_IO_ACCESS_WRITE_PARAM_ID: u64 = 0x2;
 
 const POWER_DOMAIN_COUNT: usize = 1;
 const DOMAIN_ID: u32 = 0;
@@ -55,18 +61,21 @@ const OPP_BANK_SIZE: usize = 0x1000;
 
 static OPP_REG_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 
-unsafe extern "C" {
-    fn cpp_moonflower_tz_config_hw_for_ram_dump(
-        disable_wd_dbg: u64,
-        boot_partition_sel: u64,
-    ) -> i64;
-    fn cpp_moonflower_tz_io_write(paddr: usize, val: u32) -> i64;
-}
-
 /// Configures hardware for reboot/shutdown via Qualcomm TZ SMC call.
 fn configure_hw_for_shutdown() {
-    // SAFETY: Invokes Qualcomm TZ SMC for RAM dump hardware configuration.
-    let r = unsafe { cpp_moonflower_tz_config_hw_for_ram_dump(1, 0) };
+    const DISABLE_WATCHDOG_DEBUG: u64 = 1;
+    const BOOT_PARTITION_SELECT: u64 = 0;
+    let r = arm_smccc_smc(
+        TZ_CONFIG_HW_FOR_RAM_DUMP_FUNC_ID,
+        TZ_CONFIG_HW_FOR_RAM_DUMP_PARAM_ID,
+        DISABLE_WATCHDOG_DEBUG,
+        BOOT_PARTITION_SELECT,
+        0,
+        0,
+        0,
+        0,
+    )
+    .x0 as i64;
     if r != 0 {
         dprintf!(INFO, "POWER: Failed to configure moonflower for shutdown/reboot: {}\n", r);
     }
@@ -75,8 +84,17 @@ fn configure_hw_for_shutdown() {
 /// Sets the RAM dump download mode via Qualcomm TZ SMC call.
 fn set_download_mode(mode: MoonflowerDownloadMode) {
     let val = mode as u32;
-    // SAFETY: Invokes Qualcomm TZ SMC to write download mode.
-    let r = unsafe { cpp_moonflower_tz_io_write(MOONFLOWER_DOWNLOAD_MODE_ADDR, val) };
+    let r = arm_smccc_smc(
+        TZ_IO_ACCESS_WRITE_FUNC_ID,
+        TZ_IO_ACCESS_WRITE_PARAM_ID,
+        MOONFLOWER_DOWNLOAD_MODE_ADDR,
+        u64::from(val),
+        0,
+        0,
+        0,
+        0,
+    )
+    .x0 as i64;
     if r != 0 {
         dprintf!(INFO, "POWER: Failed to set moonflower download mode to {:#x}: {}\n", val, r);
     }

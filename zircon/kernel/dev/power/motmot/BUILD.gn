@@ -8,10 +8,7 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
-  headers = [
-    "dev/power/motmot/init.h",
-    "dev/power/motmot/motmot_ffi.h",
-  ]
+  headers = [ "dev/power/motmot/init.h" ]
 }
 
 kernel_rust_mod("motmot-rs") {
@@ -27,11 +24,9 @@ kernel_rust_mod("motmot-rs") {
 }
 
 source_set("motmot") {
-  sources = [ "motmot_ffi.cc" ]
   public_deps = [ ":headers" ]
   deps = [
     ":motmot-rs",
     "//zircon/kernel/dev/pdev/power",
-    "//zircon/kernel/lib/arch",
   ]
 }
