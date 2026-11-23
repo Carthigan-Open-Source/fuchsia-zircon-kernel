@@ -4,13 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/interrupt/arm_gicv3_init.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
-}
 
 kernel_rust_mod("gicv3-rs") {
   output_name = "gicv3"
@@ -39,9 +33,7 @@ kernel_rust_mod("gicv3-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("v3") {
-  sources = []
-  public_deps = [ ":headers" ]
+group("v3") {
   deps = [
     ":gicv3-rs",
     "//zircon/kernel/dev/interrupt",

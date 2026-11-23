@@ -4,13 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/hw_watchdog/generic32/init.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
-}
 
 kernel_rust_mod("generic32-rs") {
   output_name = "generic32"
@@ -30,8 +24,7 @@ kernel_rust_mod("generic32-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("generic32") {
-  public_deps = [ ":headers" ]
+group("generic32") {
   deps = [
     ":generic32-rs",
     "//zircon/kernel/dev/pdev/hw_watchdog",

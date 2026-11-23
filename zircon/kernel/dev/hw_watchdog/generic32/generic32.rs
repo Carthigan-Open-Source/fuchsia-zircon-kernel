@@ -329,14 +329,8 @@ impl crate::pdev_watchdog::WatchdogOps for GenericWatchdog32 {
 ///
 /// # Safety
 ///
-/// If non-null, `config` must point to a valid `DcfgGeneric32Watchdog` structure, and this
-/// function must be called at most once during single-threaded early boot before secondary CPUs
-/// start.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn generic_32bit_watchdog_early_init(config: *const DcfgGeneric32Watchdog) {
-    if config.is_null() {
-        return;
-    }
+/// Must be called at most once during single-threaded early boot before secondary CPUs start.
+pub unsafe fn generic_32bit_watchdog_early_init(config: &DcfgGeneric32Watchdog) {
     // SAFETY: The caller guarantees one-time invocation during single-threaded early boot.
     let _ = unsafe {
         Pin::static_ref(&G_WATCHDOG).init_pin(pin_init::pin_init!(GenericWatchdog32 {
@@ -346,11 +340,9 @@ pub unsafe extern "C" fn generic_32bit_watchdog_early_init(config: *const DcfgGe
     };
     let is_ok = {
         ksync::lock!(let mut guard = G_WATCHDOG.lock_lock());
-        // SAFETY: `config` is non-null and guaranteed by the caller to point to a valid
-        // `DcfgGeneric32Watchdog`.
         let inner = guard.as_mut().fields_mut().inner;
         inner.owner = Some(&G_WATCHDOG);
-        inner.init_early(unsafe { &*config });
+        inner.init_early(config);
         inner.early_init_result.is_ok()
     };
     if is_ok {
@@ -361,19 +353,10 @@ pub unsafe extern "C" fn generic_32bit_watchdog_early_init(config: *const DcfgGe
 }
 
 /// Post-VM initialization routine for the generic 32-bit watchdog driver.
-///
-/// # Safety
-///
-/// `config` must be a valid pointer to a `DcfgGeneric32Watchdog` structure if accessed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn generic_32bit_watchdog_init_post_vm(
-    _config: *const DcfgGeneric32Watchdog,
-) {
-}
+pub fn generic_32bit_watchdog_init_post_vm(_config: &DcfgGeneric32Watchdog) {}
 
 /// Late multi-threaded initialization routine for the generic 32-bit watchdog driver.
-#[unsafe(no_mangle)]
-pub extern "C" fn generic_32bit_watchdog_late_init() {
+pub fn generic_32bit_watchdog_late_init() {
     ksync::lock!(let mut guard = G_WATCHDOG.lock_lock());
     guard.as_mut().fields_mut().inner.init();
 }
@@ -486,15 +469,9 @@ mod tests {
         assert_eq!(mock_dis, 4);
     }
 
-    /// Tests global boot handoff null safety and `WatchdogOps` trait implementation.
+    /// Tests `WatchdogOps` trait implementation on a local `GenericWatchdog32` instance.
     #[test]
-    fn test_generic32_thunks_and_handoff_apis() {
-        // SAFETY: Testing global C-ABI initialization functions with null pointers, which should safely early-return as no-ops.
-        unsafe {
-            generic_32bit_watchdog_early_init(core::ptr::null());
-            generic_32bit_watchdog_init_post_vm(core::ptr::null());
-        }
-
+    fn test_generic32_watchdog_ops() {
         // Verify trait methods on a local `GenericWatchdog32` instance.
         let initializer = pin_init::pin_init!(GenericWatchdog32 {
             inner: ksync::KCell::new(GenericWatchdog32Inner::new()),

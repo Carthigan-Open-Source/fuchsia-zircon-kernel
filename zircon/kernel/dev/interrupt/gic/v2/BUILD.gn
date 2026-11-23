@@ -8,11 +8,7 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
-  headers = [
-    "dev/interrupt/arm_gicv2_init.h",
-    "dev/interrupt/arm_gicv2_regs.h",
-  ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
+  headers = [ "dev/interrupt/arm_gicv2_regs.h" ]
 }
 
 kernel_rust_mod("gicv2-rs") {

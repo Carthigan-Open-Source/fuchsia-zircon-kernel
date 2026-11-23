@@ -17,7 +17,6 @@
 #include <arch/hypervisor.h>
 #include <dev/interrupt/arm_gic_hw_interface.h>
 #include <dev/psci.h>
-#include <dev/timer/arm_generic.h>
 #include <hypervisor/ktrace.h>
 #include <kernel/stats.h>
 #include <vm/fault.h>

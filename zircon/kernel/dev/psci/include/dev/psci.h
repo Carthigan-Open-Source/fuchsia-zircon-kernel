@@ -50,25 +50,4 @@
 #define PSCI_DISABLED -8
 #define PSCI_INVALID_ADDRESS -9
 
-#ifndef __ASSEMBLER__
-
-#include <lib/zbi-format/driver-config.h>
-#include <stddef.h>
-
-#include <ktl/span.h>
-
-// The driver is implemented in Rust (psci.rs).
-extern "C" void rust_psci_init(const zbi_dcfg_arm_psci_driver_t& config,
-                               const zbi_dcfg_arm_psci_cpu_suspend_state_t* psci_cpu_suspend_config,
-                               size_t psci_cpu_suspend_config_count);
-
-// Initializes the PSCI driver.
-inline void PsciInit(
-    const zbi_dcfg_arm_psci_driver_t& config,
-    ktl::span<const zbi_dcfg_arm_psci_cpu_suspend_state_t> psci_cpu_suspend_config) {
-  rust_psci_init(config, psci_cpu_suspend_config.data(), psci_cpu_suspend_config.size());
-}
-
-#endif  // !__ASSEMBLER__
-
 #endif  // ZIRCON_KERNEL_DEV_PSCI_INCLUDE_DEV_PSCI_H_

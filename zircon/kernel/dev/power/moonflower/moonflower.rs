@@ -215,8 +215,7 @@ static MOONFLOWER_POWER_OPS: PdevPowerOps = PdevPowerOps {
 };
 
 /// Early initialization hook for Moonflower power management and OPP register bank.
-#[unsafe(no_mangle)]
-pub extern "C" fn moonflower_power_init_early() {
+pub fn moonflower_power_init_early() {
     dprintf!(INFO, "POWER: registering moonflower power hooks\n");
     // Retrieves the mapped virtual address for the OPP peripheral block.
     let vaddr = crate::arch_rs::arm64::periph_paddr_to_vaddr(OPP_REG_PHYS_BASE)
@@ -235,8 +234,7 @@ pub extern "C" fn moonflower_power_init_early() {
 }
 
 /// Initializes Moonflower power domain and energy model for the kernel scheduler.
-#[unsafe(no_mangle)]
-pub extern "C" fn moonflower_power_init() {
+pub fn moonflower_power_init() {
     if !power_management_rppm_enabled() {
         dprintf!(INFO, "POWER: Moonflower energy model registration disabled by boot option\n");
         return;

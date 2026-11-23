@@ -4,13 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/timer/armv7_mmio_timer.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
-}
 
 kernel_rust_mod("armv7-mmio-timer-rs") {
   output_name = "armv7_mmio_timer"
@@ -37,7 +31,6 @@ kernel_rust_mod("armv7-mmio-timer-rs") {
   ]
 }
 
-source_set("armv7_mmio_timer") {
-  public_deps = [ ":headers" ]
+group("armv7_mmio_timer") {
   deps = [ ":armv7-mmio-timer-rs" ]
 }

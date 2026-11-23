@@ -4,13 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/timer/arm_generic.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
-}
 
 kernel_rust_mod("arm_generic_rs") {
   sources = [ "arm_generic_timer.rs" ]
@@ -33,14 +27,6 @@ kernel_rust_mod("arm_generic_rs") {
   ]
 }
 
-source_set("arm_generic") {
-  sources = [
-    "arm_generic_timer.cc",
-    "arm_generic_timer_ffi.h",
-  ]
-  public_deps = [ ":headers" ]
-  deps = [
-    ":arm_generic_rs",
-    "//zircon/kernel/lib/arch",
-  ]
+group("arm_generic") {
+  deps = [ ":arm_generic_rs" ]
 }

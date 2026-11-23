@@ -43,8 +43,7 @@ use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Keep the layout of the configuration struct shared with C++ in sync; the C++ side asserts
-// the same values in <dev/interrupt/arm_gicv2_init.h>.
+// Layout assertions matching `zbi_dcfg_arm_gic_v2_driver_t` in `abi_type_validator.cc`.
 zr::static_assert!(core::mem::size_of::<DcfgArmGicV2Driver>() == 56);
 zr::static_assert!(core::mem::align_of::<DcfgArmGicV2Driver>() == 8);
 
@@ -81,7 +80,7 @@ fn gicc_offset() -> usize {
 fn gic_bank() -> MmioBank<u32, RwSafe> {
     let base = GIC_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv2 base pointer is null");
-    // SAFETY: `GIC_BASE` is mapped in `rust_arm_gicv2_init_post_vm` before any register access
+    // SAFETY: `GIC_BASE` is mapped in `arm_gicv2_init_post_vm` before any register access
     // and the mapping remains valid for the lifetime of the kernel.
     let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
     MmioBank::new(ptr, GIC_MMIO_SIZE.load(Ordering::Relaxed) as usize)
@@ -693,8 +692,7 @@ unsafe fn map_region(phys_base: u64, size: usize, name: &[u8]) -> Result<*mut c_
 /// # Safety
 ///
 /// Must only be called once during early single-threaded boot, before multiple CPUs are active.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv2_init_early(config: &DcfgArmGicV2Driver) {
+pub unsafe fn arm_gicv2_init_early(config: &DcfgArmGicV2Driver) {
     assert!(config.mmio_phys != 0);
 
     // SAFETY: Called once during early single-threaded boot, before the MSI allocators can be
@@ -720,8 +718,7 @@ pub unsafe extern "C" fn rust_arm_gicv2_init_early(config: &DcfgArmGicV2Driver) 
 ///
 /// Must only be called once during boot, after the VM system is ready and before secondary CPUs
 /// are brought up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
+pub unsafe fn arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
     // Compute the total size of the mmio region by finding the farthest offset and adding its size,
     // assuming all of the space between is part of the same mmio interface.
     let mut max_offset: u64 = 0;
@@ -866,9 +863,8 @@ pub unsafe extern "C" fn rust_arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver
 ///
 /// # Safety
 ///
-/// Must only be called after `rust_arm_gicv2_init_early`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv2_init_late(_config: &DcfgArmGicV2Driver) {
+/// Must only be called after `arm_gicv2_init_early`.
+pub unsafe fn arm_gicv2_init_late(_config: &DcfgArmGicV2Driver) {
     let mmio_phys = MMIO_PHYS.load(Ordering::Relaxed);
     assert!(mmio_phys != 0);
 

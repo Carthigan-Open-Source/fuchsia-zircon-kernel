@@ -27,7 +27,7 @@ const LOCAL_TRACE: u32 = 0;
 
 /// The 32 and 64 bit MSI target allocators.
 ///
-/// Constructed in `rust_arm_gicv2_init_early`; `arm_gicv2m_msi_init` sizes them with `init`.
+/// Constructed in `arm_gicv2_init_early`; `arm_gicv2m_msi_init` sizes them with `init`.
 static S_32BIT_TARGETS: LazyInit<Pow2RangeAllocator<TrackedMutex>> = LazyInit::uninit();
 static S_64BIT_TARGETS: LazyInit<Pow2RangeAllocator<TrackedMutex>> = LazyInit::uninit();
 
@@ -40,7 +40,7 @@ static S_MSI_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Must only be called once during early single-threaded boot before multiple CPUs or threads
 /// are active.
 pub(super) unsafe fn init_allocators() {
-    // SAFETY: Forwarded from `rust_arm_gicv2_init_early`, which carries the same contract, so
+    // SAFETY: Forwarded from `arm_gicv2_init_early`, which carries the same contract, so
     // initialization cannot race with any other access to the allocators.
     unsafe {
         let Ok(()) = Pin::static_ref(&S_32BIT_TARGETS).init_pin(Pow2RangeAllocator::new());

@@ -4,12 +4,10 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 kernel_rust_mod("arm_smmu_rs") {
   sources = [
-    "arm_smmu_ffi.rs",
     "common/constants.rs",
     "common/device_aspace.rs",
     "common/env.rs",
@@ -53,12 +51,6 @@ kernel_rust_mod("arm_smmu_rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("arm_smmu") {
-  public_deps = [ ":headers" ]
+group("arm_smmu") {
   deps = [ ":arm_smmu_rs" ]
-}
-
-library_headers("headers") {
-  headers = [ "dev/arm_smmu/init.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
 }

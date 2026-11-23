@@ -82,7 +82,7 @@ fn hdmitx_writereg(top: [Reg32; 2], dwc: [Reg32; 2], addr: u32, data: u32) {
 /// Must only be called during platform device initialization. The physical addresses in
 /// `config` must be the Amlogic S912 PRESET, HIU and HDMITX register blocks (each 4-byte
 /// aligned), covered by the peripheral memory map.
-unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
+pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     assert!(config.preset_phys != 0);
     assert!(config.hiu_phys != 0);
     assert!(config.hdmitx_phys != 0);
@@ -180,17 +180,6 @@ unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     hdmitx_writereg(top, dwc, HDMITX_DWC_A_OESSWCFG, 0x40);
 
     let _ = arm_smccc_smc(0x82000012, 0, 0, 0, 0, 0, 0, 0);
-}
-
-/// C-ABI entry point invoked during platform driver handoff.
-///
-/// # Safety
-///
-/// Same as [`amlogic_s912_hdcp_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn AmlogicS912HdcpInit(config: &DcfgAmlogicHdcpDriver) {
-    // SAFETY: The caller upholds the requirements of `amlogic_s912_hdcp_init`.
-    unsafe { amlogic_s912_hdcp_init(config) };
 }
 
 /// Amlogic S912 HDCP register helper unit tests.

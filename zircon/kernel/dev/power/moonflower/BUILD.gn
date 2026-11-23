@@ -4,12 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/power/moonflower/init.h" ]
-}
 
 kernel_rust_mod("moonflower-rs") {
   output_name = "power_moonflower"
@@ -24,8 +19,7 @@ kernel_rust_mod("moonflower-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("moonflower") {
-  public_deps = [ ":headers" ]
+group("moonflower") {
   deps = [
     ":moonflower-rs",
     "//zircon/kernel/dev/pdev/power",

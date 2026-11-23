@@ -4,13 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/hdcp/amlogic_s912/init.h" ]
-  public_deps = [ "//sdk/lib/zbi-format" ]
-}
 
 kernel_rust_mod("amlogic_s912-rs") {
   sources = [ "hdcp.rs" ]
@@ -22,7 +16,6 @@ kernel_rust_mod("amlogic_s912-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("amlogic_s912") {
-  public_deps = [ ":headers" ]
+group("amlogic_s912") {
   deps = [ ":amlogic_s912-rs" ]
 }

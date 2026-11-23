@@ -1193,30 +1193,6 @@ pub unsafe fn psci_init(
     pdev_register_power(&PSCI_OPS);
 }
 
-/// The `PsciInit` entry point of `<dev/psci.h>`: initializes the PSCI driver with `config` and the
-/// `psci_cpu_suspend_config_count` entries at `psci_cpu_suspend_config`.
-///
-/// # Safety
-///
-/// If `psci_cpu_suspend_config_count` is non-zero, `psci_cpu_suspend_config` must be non-null,
-/// aligned, and point to `psci_cpu_suspend_config_count` consecutive initialized entries in one
-/// allocation, valid for reads for the duration of the call. The caller must also meet the
-/// requirements of [`psci_init`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_psci_init(
-    config: &DcfgArmPsciDriver,
-    psci_cpu_suspend_config: *const DcfgArmPsciCpuSuspendState,
-    psci_cpu_suspend_config_count: usize,
-) {
-    // SAFETY: The caller guarantees that, if `psci_cpu_suspend_config_count` is non-zero,
-    // `psci_cpu_suspend_config` is non-null, aligned, and points to that many initialized entries
-    // in one allocation that outlive the call.
-    let psci_cpu_suspend_config =
-        unsafe { zr::slice_from_raw_parts(psci_cpu_suspend_config, psci_cpu_suspend_config_count) };
-    // SAFETY: The caller meets the requirements of `psci_init`.
-    unsafe { psci_init(config, psci_cpu_suspend_config) };
-}
-
 #[cfg(console_enabled)]
 mod console {
     use super::*;

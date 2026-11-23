@@ -10,10 +10,6 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
   headers = [ "dev/psci.h" ]
-  public_deps = [
-    "//sdk/lib/zbi-format",
-    "//zircon/kernel/lib/ktl:headers",
-  ]
 }
 
 kernel_bindgen_crate("psci-bindings") {

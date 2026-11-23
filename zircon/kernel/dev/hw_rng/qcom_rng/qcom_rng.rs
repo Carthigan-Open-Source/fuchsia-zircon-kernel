@@ -139,7 +139,7 @@ static DRIVER: QcomRng = QcomRng;
 /// Must be called at most once during boot initialization, ordered against `hw_rng_*` calls as
 /// [`hw_rng_register`] requires. `config.mmio_phys` must be the physical address of the Qualcomm
 /// hardware RNG register bank in the peripheral memory map.
-unsafe fn qcom_rng_init(config: &DcfgQcomRng) {
+pub unsafe fn qcom_rng_init(config: &DcfgQcomRng) {
     // Check that the HWRNG unit has been handed off ready for use, otherwise complain and move on.
     if !config.flags.contains(QcomRngFlags::ENABLED) {
         kprint!("QCOM HWRNG: Handed off disabled.\n");
@@ -156,17 +156,6 @@ unsafe fn qcom_rng_init(config: &DcfgQcomRng) {
         config.mmio_phys,
         config.flags.bits()
     );
-}
-
-/// C-ABI entry point invoked during platform driver handoff.
-///
-/// # Safety
-///
-/// Same as [`qcom_rng_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn QcomRngInit(config: &DcfgQcomRng) {
-    // SAFETY: The caller upholds `qcom_rng_init`'s requirements.
-    unsafe { qcom_rng_init(config) };
 }
 
 /// Qualcomm HW RNG kernel unit tests.

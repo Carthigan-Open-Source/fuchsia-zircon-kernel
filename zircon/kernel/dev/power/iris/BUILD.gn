@@ -4,12 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "dev/power/iris/init.h" ]
-}
 
 kernel_rust_mod("iris-rs") {
   output_name = "power_iris"
@@ -29,8 +24,7 @@ kernel_rust_mod("iris-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("iris") {
-  public_deps = [ ":headers" ]
+group("iris") {
   deps = [
     ":iris-rs",
     "//zircon/kernel/dev/pdev/power",

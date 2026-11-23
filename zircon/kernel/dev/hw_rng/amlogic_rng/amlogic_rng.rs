@@ -103,7 +103,7 @@ static DRIVER: AmlogicRng = AmlogicRng;
 /// Must be called at most once during boot initialization, ordered against `hw_rng_*` calls as
 /// [`hw_rng_register`] requires. The physical addresses in `config` must correspond to valid Amlogic
 /// hardware RNG registers in the peripheral memory map.
-unsafe fn amlogic_rng_init(config: &DcfgAmlogicRngDriver) {
+pub unsafe fn amlogic_rng_init(config: &DcfgAmlogicRngDriver) {
     assert!(config.rng_data_phys != 0);
     assert!(config.rng_status_phys != 0);
 
@@ -135,15 +135,4 @@ unsafe fn amlogic_rng_init(config: &DcfgAmlogicRngDriver) {
 
     // SAFETY: The caller upholds `hw_rng_register`'s one-time, synchronized registration contract.
     unsafe { hw_rng_register(&DRIVER) };
-}
-
-/// C-ABI entry point invoked during platform driver handoff.
-///
-/// # Safety
-///
-/// Same as [`amlogic_rng_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn AmlogicRngInit(config: &DcfgAmlogicRngDriver) {
-    // SAFETY: The caller upholds `amlogic_rng_init`'s requirements.
-    unsafe { amlogic_rng_init(config) };
 }

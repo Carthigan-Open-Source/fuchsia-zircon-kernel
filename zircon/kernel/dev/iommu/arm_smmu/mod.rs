@@ -13,7 +13,6 @@
 //!   register definitions.
 //! - [`unit_tests`]: Native Rust component unit tests for the in-kernel `#[ktest]` suite.
 
-mod arm_smmu_ffi;
 pub(crate) mod common;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;

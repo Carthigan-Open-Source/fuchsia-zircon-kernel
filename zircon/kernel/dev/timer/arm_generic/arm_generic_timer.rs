@@ -828,31 +828,6 @@ init::lk_init_hook!(
     init::LK_INIT_LEVEL_SMP_READY
 );
 
-// C FFI entrypoints for callers in C++.
-
-/// FFI entry point for [`arm_generic_timer_init`].
-///
-/// # Safety
-///
-/// See [`arm_generic_timer_init`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_generic_timer_init(config: &DcfgArmGenericTimerDriver) {
-    // SAFETY: The C++ caller upholds the one-time boot-CPU contract.
-    unsafe { arm_generic_timer_init(config) };
-}
-
-/// FFI entry point for [`arm_generic_timer_init_post_vm`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_arm_generic_timer_init_post_vm(config: &DcfgArmGenericTimerDriver) {
-    arm_generic_timer_init_post_vm(config);
-}
-
-/// FFI entry point for [`arm_use_phys_timer_in_vdso`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_arm_use_phys_timer_in_vdso() -> bool {
-    arm_use_phys_timer_in_vdso()
-}
-
 /// Tests for ARM tick count and current time
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_clock")]

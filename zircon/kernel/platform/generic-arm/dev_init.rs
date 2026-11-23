@@ -6,15 +6,11 @@
 
 //! Dispatch of the physboot driver handoff to the platform's drivers.
 
-use crate::amlogic_rng::AmlogicRngInit;
-use crate::amlogic_s912_hdcp::AmlogicS912HdcpInit;
+use crate::amlogic_rng::amlogic_rng_init;
+use crate::amlogic_s912_hdcp::amlogic_s912_hdcp_init;
 use crate::arm_generic_timer::{arm_generic_timer_init, arm_generic_timer_init_post_vm};
-use crate::arm_gicv2::{
-    rust_arm_gicv2_init_early, rust_arm_gicv2_init_late, rust_arm_gicv2_init_post_vm,
-};
-use crate::arm_gicv3::{
-    rust_arm_gicv3_init_early, rust_arm_gicv3_init_late, rust_arm_gicv3_init_post_vm,
-};
+use crate::arm_gicv2::{arm_gicv2_init_early, arm_gicv2_init_late, arm_gicv2_init_post_vm};
+use crate::arm_gicv3::{arm_gicv3_init_early, arm_gicv3_init_late, arm_gicv3_init_post_vm};
 use crate::arm_smmu;
 use crate::armv7_mmio_timer::Armv7MmioTimer;
 use crate::generic32::{
@@ -25,7 +21,7 @@ use crate::power_iris::{iris_power_init, iris_power_init_early};
 use crate::power_moonflower::{moonflower_power_init, moonflower_power_init_early};
 use crate::power_motmot::motmot_power_init_early;
 use crate::psci::psci_init;
-use crate::qcom_rng::QcomRngInit;
+use crate::qcom_rng::qcom_rng_init;
 use handoff::{ArchPhysHandoff, ArmGicDriver, Optional};
 
 /// Early driver initialization from the handoff: GIC, generic 32-bit watchdog, ARM generic timer,
@@ -42,18 +38,17 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
     match arch_handoff.gic_driver() {
         Some(ArmGicDriver::V2(config)) => {
             // SAFETY: The caller upholds the one-time early single-threaded boot contract.
-            unsafe { rust_arm_gicv2_init_early(config) };
+            unsafe { arm_gicv2_init_early(config) };
         }
         Some(ArmGicDriver::V3(config)) => {
             // SAFETY: The caller upholds the one-time early single-threaded boot contract.
-            unsafe { rust_arm_gicv3_init_early(config) };
+            unsafe { arm_gicv3_init_early(config) };
         }
         None => {}
     }
 
     if let Optional::Some(config) = &arch_handoff.generic32_watchdog_driver {
-        // SAFETY: `config` is a valid reference inside `arch_handoff`, and the caller upholds the
-        // one-time single-threaded early boot contract.
+        // SAFETY: The caller upholds the one-time single-threaded early boot contract.
         unsafe { generic_32bit_watchdog_early_init(config) };
     }
 
@@ -99,11 +94,11 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
     match arch_handoff.gic_driver() {
         Some(ArmGicDriver::V2(config)) => {
             // SAFETY: The caller upholds the one-time post-VM boot contract.
-            unsafe { rust_arm_gicv2_init_post_vm(config) };
+            unsafe { arm_gicv2_init_post_vm(config) };
         }
         Some(ArmGicDriver::V3(config)) => {
             // SAFETY: The caller upholds the one-time post-VM boot contract.
-            unsafe { rust_arm_gicv3_init_post_vm(config) };
+            unsafe { arm_gicv3_init_post_vm(config) };
         }
         None => {}
     }
@@ -113,8 +108,7 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
     }
 
     if let Optional::Some(config) = &arch_handoff.generic32_watchdog_driver {
-        // SAFETY: `config` is a valid reference inside `arch_handoff`.
-        unsafe { generic_32bit_watchdog_init_post_vm(config) };
+        generic_32bit_watchdog_init_post_vm(config);
     }
 }
 
@@ -137,12 +131,12 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
         Some(ArmGicDriver::V2(config)) => {
             // SAFETY: Caller guarantees `platform_driver_handoff_early` ran with the same
             // `arch_handoff`, so early GICv2 initialization completed.
-            unsafe { rust_arm_gicv2_init_late(config) };
+            unsafe { arm_gicv2_init_late(config) };
         }
         Some(ArmGicDriver::V3(config)) => {
             // SAFETY: Caller guarantees `platform_driver_handoff_early` ran with the same
             // `arch_handoff`, so early GICv3 initialization completed.
-            unsafe { rust_arm_gicv3_init_late(config) };
+            unsafe { arm_gicv3_init_late(config) };
         }
         None => {}
     }
@@ -161,19 +155,19 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
     if let Optional::Some(config) = &arch_handoff.amlogic_hdcp_driver {
         // SAFETY: Caller upholds the late boot contract and guarantees `arch_handoff` supplies
         // valid peripheral addresses in the peripheral memory map.
-        unsafe { AmlogicS912HdcpInit(config) };
+        unsafe { amlogic_s912_hdcp_init(config) };
     }
 
     if let Optional::Some(config) = &arch_handoff.amlogic_rng_driver {
         // SAFETY: Caller upholds the one-time late boot contract, `hw_rng_*` ordering
         // preconditions, and valid peripheral addresses in `arch_handoff`.
-        unsafe { AmlogicRngInit(config) };
+        unsafe { amlogic_rng_init(config) };
     }
 
     if let Optional::Some(config) = &arch_handoff.qcom_rng_driver {
         // SAFETY: Caller upholds the one-time late boot contract, `hw_rng_*` ordering
         // preconditions, and valid peripheral addresses in `arch_handoff`.
-        unsafe { QcomRngInit(config) };
+        unsafe { qcom_rng_init(config) };
     }
 
     if matches!(arch_handoff.generic32_watchdog_driver, Optional::Some(_)) {
@@ -188,7 +182,6 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
     // mapped.
     let iris_power_driver = unsafe { arch_handoff.iris_power_driver() };
     if !iris_power_driver.is_empty() {
-        // SAFETY: `iris_power_driver` is a valid non-empty slice of initialized domain configs.
-        unsafe { iris_power_init(iris_power_driver.as_ptr(), iris_power_driver.len()) };
+        iris_power_init(iris_power_driver);
     }
 }

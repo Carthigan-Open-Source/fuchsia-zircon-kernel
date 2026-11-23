@@ -29,7 +29,7 @@ const MAX_VALID_MSI_SPI: u32 = 1020;
 /// Maximum number of GICv2m register frames the driver tracks.
 ///
 /// `arm_gicv2m_init` copies the frames into fixed size storage of this length. The sole caller,
-/// `rust_arm_gicv2_init_post_vm`, describes exactly one frame.
+/// `arm_gicv2_init_post_vm`, describes exactly one frame.
 const MAX_REG_FRAMES: usize = 1;
 
 static G_REG_FRAMES: [AtomicU64; MAX_REG_FRAMES] = [const { AtomicU64::new(0) }; MAX_REG_FRAMES];

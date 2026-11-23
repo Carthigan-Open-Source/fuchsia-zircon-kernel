@@ -921,9 +921,3 @@ impl Armv7MmioTimer {
         &self.vct_timer
     }
 }
-
-/// Initializes all ARMv7 MMIO timers described by `config`.
-#[unsafe(no_mangle)]
-pub extern "C" fn Armv7MmioTimerInit(config: &DcfgArmGenericTimerMmioDriver) {
-    Armv7MmioTimer::init(config);
-}

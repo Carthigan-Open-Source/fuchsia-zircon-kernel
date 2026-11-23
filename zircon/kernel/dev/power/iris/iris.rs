@@ -347,8 +347,7 @@ static IRIS_POWER_OPS: PdevPowerOps = PdevPowerOps {
 };
 
 /// Early initialization hook for Iris power management and OPP register bank.
-#[unsafe(no_mangle)]
-pub extern "C" fn iris_power_init_early() {
+pub fn iris_power_init_early() {
     dprintf!(INFO, "POWER: registering iris power hooks\n");
     // Retrieves the mapped virtual address for the OPP peripheral block.
     let vaddr = crate::arch_rs::arm64::periph_paddr_to_vaddr(OPP_REG_PHYS_BASE)
@@ -648,33 +647,22 @@ fn build_domain_energy_model<'a>(
 
 /// Initializes Iris power domains and energy models for the kernel scheduler.
 ///
-/// Both the `kernel.power.rppm` boot option and a valid, populated `domains` array
+/// Both the `kernel.power.rppm` boot option and a valid, populated `domains` slice
 /// in the ZBI must be present to enable OPP control on Iris.
-///
-/// # Safety
-///
-/// If `domains` is non-null and `domain_count` > 0, caller must ensure `domains` points
-/// to a valid array of `domain_count` initialized `zbi::CpuEnergyModelDomain` structs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn iris_power_init(
-    domains: *const zbi::CpuEnergyModelDomain,
-    domain_count: usize,
-) {
+pub fn iris_power_init(domains: &[zbi::CpuEnergyModelDomain]) {
     if !power_management_rppm_enabled() {
         dprintf!(INFO, "POWER: Iris energy model registration disabled by boot option\n");
         return;
     }
 
-    if domains.is_null() || domain_count == 0 {
+    if domains.is_empty() {
         dprintf!(INFO, "POWER: Iris energy model not supplied in ZBI, skipping registration\n");
         return;
     }
 
-    // SAFETY: Pointer and count are guaranteed valid by caller if non-null and non-zero.
-    let domain_slice = unsafe { core::slice::from_raw_parts(domains, domain_count) };
     // EnergyModel rejects domains without active levels, and one invalid domain fails
     // registration for every domain, so validate all of them up front.
-    if !zbi_domains_complete(domain_slice) {
+    if !zbi_domains_complete(domains) {
         dprintf!(
             INFO,
             "POWER: Iris energy model in ZBI is empty or incomplete, skipping registration\n"
@@ -726,7 +714,7 @@ pub unsafe extern "C" fn iris_power_init(
     {
         let Some(allocated_model) = build_domain_energy_model(
             domain_index,
-            &domain_slice[domain_index],
+            &domains[domain_index],
             DOMAIN_CPU_MASKS[domain_index],
             psci_states,
             allow_domain_states,
@@ -943,17 +931,11 @@ mod tests {
         }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
     }; 4];
 
-    /// Tests that passing a null or empty config to `iris_power_init` returns gracefully.
+    /// Tests that passing an empty or incomplete config to `iris_power_init` returns gracefully.
     #[test]
-    fn test_iris_power_init_null_or_empty_config() {
-        // SAFETY: Testing null pointer handling.
-        unsafe {
-            super::iris_power_init(core::ptr::null(), 0);
-        }
-        // SAFETY: Pointer and length are valid for call duration.
-        unsafe {
-            super::iris_power_init(EMPTY_DOMAINS.as_ptr(), EMPTY_DOMAINS.len());
-        }
+    fn test_iris_power_init_empty_or_incomplete_config() {
+        super::iris_power_init(&[]);
+        super::iris_power_init(&EMPTY_DOMAINS);
     }
 
     /// Tests `zbi_domains_complete` across domain counts and per-domain `opp_count` values.

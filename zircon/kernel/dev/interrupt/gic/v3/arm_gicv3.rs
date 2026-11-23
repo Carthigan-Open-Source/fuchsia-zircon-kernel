@@ -54,8 +54,7 @@ use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Keep the layout of the configuration struct shared with C++ in sync; the C++ side asserts
-// the same values in <dev/interrupt/arm_gicv3_init.h>.
+// Layout assertions matching `zbi_dcfg_arm_gic_v3_driver_t` in `abi_type_validator.cc`.
 zr::static_assert!(core::mem::size_of::<DcfgArmGicV3Driver>() == 48);
 zr::static_assert!(core::mem::align_of::<DcfgArmGicV3Driver>() == 8);
 
@@ -141,7 +140,7 @@ crate::ksync_kernel::declare_singleton_spinlock!(
 static LPI_HANDLERS: KCell<[InterruptHandler; MAX_LPIS as usize], GicLpiHandlerLock> =
     KCell::new([InterruptHandler::DEFAULT; MAX_LPIS as usize]);
 
-/// The LPI range allocator. Constructed in `rust_arm_gicv3_init_early`; `gic_init_its` sizes it
+/// The LPI range allocator. Constructed in `arm_gicv3_init_early`; `gic_init_its` sizes it
 /// with `init`.
 static LPI_ALLOC: LazyInit<Pow2RangeAllocator<TrackedMutex>> = LazyInit::uninit();
 
@@ -186,7 +185,7 @@ fn reserved_user_sgis() -> u32 {
 // 1. Kernel IPIs (INTIDs 0-7):
 //    Reserved exclusively for kernel inter-processor interrupts (Generic,
 //    Reschedule, Interrupt, Halt). These vectors can only be registered during
-//    early kernel initialization (via `rust_arm_gicv3_init_post_vm` with
+//    early kernel initialization (via `arm_gicv3_init_post_vm` with
 //    `INTERRUPT_VALID_KERNEL`) and are strictly prohibited from userspace
 //    allocation.
 //
@@ -1893,8 +1892,7 @@ extern "C" fn sgi_halt_handler(_: *mut c_void) {
 /// # Safety
 ///
 /// Must only be called once during early single-threaded boot, before multiple CPUs are active.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv3_init_early(config: &DcfgArmGicV3Driver) {
+pub unsafe fn arm_gicv3_init_early(config: &DcfgArmGicV3Driver) {
     assert!(config.mmio_phys != 0);
 
     GIC_MMIO_PHYS.store(config.mmio_phys, Ordering::Relaxed);
@@ -1922,8 +1920,7 @@ pub unsafe extern "C" fn rust_arm_gicv3_init_early(config: &DcfgArmGicV3Driver) 
 ///
 /// Must only be called once during boot, after the VM system is ready and before secondary CPUs
 /// are brought up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
+pub unsafe fn arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
     if gic_init().is_err() {
         if config.optional != 0 {
             // failed to detect gic v3 but it's marked optional. continue
@@ -1994,9 +1991,8 @@ pub unsafe extern "C" fn rust_arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver
 ///
 /// # Safety
 ///
-/// Must only be called after `rust_arm_gicv3_init_early`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arm_gicv3_init_late(_config: &DcfgArmGicV3Driver) {
+/// Must only be called after `arm_gicv3_init_early`.
+pub unsafe fn arm_gicv3_init_late(_config: &DcfgArmGicV3Driver) {
     let gic_mmio_phys = GIC_MMIO_PHYS.load(Ordering::Relaxed);
     assert!(gic_mmio_phys != 0);
 

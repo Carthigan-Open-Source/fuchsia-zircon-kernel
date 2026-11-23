@@ -102,8 +102,7 @@ static MOTMOT_POWER_OPS: PdevPowerOps = PdevPowerOps {
 };
 
 /// Early initialization hook for Motmot power management.
-#[unsafe(no_mangle)]
-pub extern "C" fn motmot_power_init_early() {
+pub fn motmot_power_init_early() {
     dprintf!(INFO, "POWER: registering motmot power hooks\n");
     pdev_register_power(&MOTMOT_POWER_OPS);
 }
