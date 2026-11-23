@@ -4,7 +4,12 @@
 
 #include <lib/core-test-utils.h>
 #include <lib/standalone-test/standalone.h>
+#include <lib/zbi-format/board.h>
+#include <lib/zbi-format/zbi.h>
+#include <lib/zbitl/view.h>
+#include <lib/zbitl/vmo.h>
 #include <lib/zx/vmo.h>
+#include <string.h>
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/object.h>
@@ -13,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <zxtest/zxtest.h>
 
@@ -28,6 +34,9 @@ constexpr std::string_view kCaviumMidr = "Cavium CN99XX";
 #else
 constexpr std::string_view kCaviumMidr{};
 #endif
+
+// `board_name` in the `ZBI_TYPE_PLATFORM_ID` item of Iris boot ZBIs.
+constexpr std::string_view kIrisBoardName = "iris";
 
 // Returns std::nullopt if no midr.txt was present (as distinguished from the
 // empty string, which indicates that it was present and empty).
@@ -62,6 +71,34 @@ std::optional<std::string> ReadMidrTxt() {
   return midr->starts_with(kCaviumMidr);
 }
 
+// Returns whether the `ZBI_TYPE_PLATFORM_ID` item in the boot ZBI identifies
+// the board as Iris. `core-test-utils` is also linked into hosted core-test
+// binaries, which have no "zbi" VMO and so are never considered to be on Iris.
+bool CheckIsIris() {
+  zx::unowned_vmo zbi_vmo = standalone::GetVmo("zbi");
+  if (!zbi_vmo->is_valid()) {
+    return false;
+  }
+
+  // As in the kernel, the last `ZBI_TYPE_PLATFORM_ID` item wins.
+  bool is_iris = false;
+  zbitl::View zbi(std::move(zbi_vmo));
+  for (auto [header, payload] : zbi) {
+    if (header->type != ZBI_TYPE_PLATFORM_ID || header->length < sizeof(zbi_platform_id_t)) {
+      continue;
+    }
+    zbi_platform_id_t platform_id = {};
+    if (zbi.storage()->read(&platform_id, payload, sizeof(platform_id)) != ZX_OK) {
+      continue;
+    }
+    std::string_view board_name(platform_id.board_name,
+                                strnlen(platform_id.board_name, sizeof(platform_id.board_name)));
+    is_iris = board_name == kIrisBoardName;
+  }
+  zbi.ignore_error();
+  return is_iris;
+}
+
 }  // namespace
 
 // Returns std::nullopt if skipping should not occur, or else will return the
@@ -78,6 +115,15 @@ std::optional<std::string_view> SkipBug363254896() {
     return "We are on a Cavium, so skipping per https://fxbug.dev/363254896\n";
   }
 #endif
+  return std::nullopt;
+}
+
+std::optional<std::string_view> SkipSuspendOnIris() {
+  static const bool is_iris = CheckIsIris();
+  if (is_iris) {
+    return "Standalone hardware suspend is not supported on Iris; skipping per "
+           "https://fxbug.dev/585556915 and https://fxbug.dev/585679939";
+  }
   return std::nullopt;
 }
 

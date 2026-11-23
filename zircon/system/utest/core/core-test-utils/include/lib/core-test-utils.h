@@ -16,6 +16,12 @@ namespace core_test_utils {
 // message that should be passed to ZXTEST_SKIP().
 std::optional<std::string_view> SkipBug363254896();
 
+// Returns a skip reason for ZXTEST_SKIP() when running on Iris, where
+// standalone hardware suspend tests lack userspace CPM coordination
+// (https://fxbug.dev/585556915) and an always-on wakeup timer
+// (https://fxbug.dev/585679939), or std::nullopt otherwise.
+std::optional<std::string_view> SkipSuspendOnIris();
+
 // Retrieves the lowest non-canonical address on x86-64.
 // This function asserts that the VMAR info query succeeds.
 void X86LowestNonCanonicalAddr(uintptr_t& out);

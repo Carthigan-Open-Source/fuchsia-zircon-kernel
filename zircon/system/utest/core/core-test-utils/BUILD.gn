@@ -14,6 +14,8 @@ source_set("core-test-utils") {
   sources = [ "core-test-utils.cc" ]
   public_deps = [ ":headers" ]
   deps = [
+    "//sdk/lib/zbi-format",
+    "//src/lib/zbitl",
     "//src/zircon/testing/standalone-test:headers",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",

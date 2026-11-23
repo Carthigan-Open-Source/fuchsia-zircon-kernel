@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/core-test-utils.h>
 #include <lib/fit/defer.h>
 #include <lib/standalone-test/standalone.h>
 #include <lib/sync/completion.h>
@@ -26,7 +27,9 @@
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -166,6 +169,9 @@ TEST(SystemSuspend, DeepOption) {
 
 TEST(SystemSuspend, SuspendAndResumeByTimer) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   const zx::result resource_result = GetSystemCpuResource();
   ASSERT_OK(resource_result.status_value());
@@ -219,6 +225,9 @@ TEST(SystemSuspend, DeepSuspendAndResumeByTimer) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
   NEEDS_NEXT_SKIP(zx_debug_suspend);
   NEEDS_NEXT_SKIP(zx_debug_resume);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   const zx::result resource_result = GetSystemCpuResource();
   ASSERT_OK(resource_result.status_value());
@@ -261,6 +270,9 @@ TEST(SystemSuspend, DeepSuspendAndResumeByTimer) {
 
 TEST(SystemSuspend, ConcurrentSuspend) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   const zx::result resource_result = GetSystemCpuResource();
   ASSERT_OK(resource_result.status_value());
@@ -322,6 +334,9 @@ TEST(SystemSuspend, ConcurrentSuspend) {
 // This is a regression test for https://fxbug.dev/368687980
 TEST(SystemSuspend, FailureToEnterSuspendRegressionTest) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   const zx::result resource_result = GetSystemCpuResource();
   ASSERT_OK(resource_result.status_value());
@@ -366,6 +381,9 @@ TEST(SystemSuspend, FailureToEnterSuspendRegressionTest) {
 // This is a regression test for https://fxbug.dev/511517231
 TEST(SystemSuspend, VirtualWakeEventRacingWithSuspendOpPanicRepro) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   const zx::result resource_result = GetSystemCpuResource();
   ASSERT_OK(resource_result.status_value());

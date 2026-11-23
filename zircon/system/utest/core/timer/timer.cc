@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <assert.h>
+#include <lib/core-test-utils.h>
 #include <lib/standalone-test/standalone.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/object.h>
@@ -17,6 +18,9 @@
 #include <zircon/syscalls-next.h>
 #include <zircon/syscalls/port.h>
 #include <zircon/syscalls/resource.h>
+
+#include <optional>
+#include <string_view>
 
 #include <zxtest/zxtest.h>
 
@@ -236,6 +240,9 @@ void CheckCoalescing(uint32_t mode) {
 // should test that timers on the monotonic timeline do not elapse during periods of suspension.
 TEST(Timer, BootTimersElapseDuringSuspend) {
   NEEDS_NEXT_SKIP(zx_system_suspend_enter);
+  if (std::optional<std::string_view> skip = core_test_utils::SkipSuspendOnIris(); skip) {
+    ZXTEST_SKIP(*skip);
+  }
 
   // This test verifies that boot timers fire during periods of suspension by:
   // 1. Setting a boot timer to elapse in 5 seconds.

@@ -15,5 +15,6 @@ source_set("system-suspend") {
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
+    "//zircon/system/utest/core/core-test-utils",
   ]
 }

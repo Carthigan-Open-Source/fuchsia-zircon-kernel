@@ -1835,10 +1835,43 @@ crate::console::static_command!(
 #[unittest::suite(name = "idle_power_thread_rust")]
 mod tests {
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
+    use core::ffi::CStr;
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
     use unittest::{expect_eq, expect_false, expect_ge, expect_le, expect_true, unwrap_ok};
     use zx_types::ZX_TIME_INFINITE_PAST;
+
+    unsafe extern "C" {
+        /// Copies the `ZBI_TYPE_PLATFORM_ID` payload that physboot handed off into `out` and
+        /// returns `true`, or returns `false` if none was handed off.
+        fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
+    }
+
+    /// Whether physboot identified the board as Iris via `ZBI_TYPE_PLATFORM_ID`.
+    ///
+    /// The physboot hand-off is torn down before kernel unit tests run, so the answer is latched
+    /// by `latch_is_iris_platform` at `LK_INIT_LEVEL_EARLIEST`. `Relaxed` accesses are sufficient:
+    /// the flag is written once on the boot CPU before secondary CPUs start and guards no other
+    /// state.
+    static IS_IRIS_PLATFORM: AtomicBool = AtomicBool::new(false);
+
+    /// Latches [`IS_IRIS_PLATFORM`] from physboot's `ZBI_TYPE_PLATFORM_ID` hand-off item.
+    fn latch_is_iris_platform(_level: init::LkInitLevel) {
+        let mut platform_id = zbi::PlatformId { vid: 0, pid: 0, board_name: [0; 32] };
+        // SAFETY: `platform_id` is a live local that the callee fills in when it returns true, and
+        // `LK_INIT_LEVEL_EARLIEST` hooks run after `post_handoff_bootstrap` sets `gPhysHandoff` and
+        // before `end_handoff` clears it.
+        let is_iris = unsafe { cpp_phys_handoff_platform_id(&mut platform_id) }
+            && CStr::from_bytes_until_nul(&platform_id.board_name)
+                .is_ok_and(|name| name == c"iris");
+        IS_IRIS_PLATFORM.store(is_iris, Ordering::Relaxed);
+    }
+
+    init::lk_init_hook!(
+        idle_power_thread_test_platform_id,
+        latch_is_iris_platform,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
 
     /// Verifies that `IdlePowerThread::suspend_system` serializes against `mp::HotplugLock`.
     #[test]
@@ -1935,6 +1968,17 @@ mod tests {
 
         #[cfg(not(target_arch = "riscv64"))]
         {
+            if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+                // Entering `PSCI64_SYSTEM_SUSPEND` in a standalone ZBI test on Iris without
+                // userspace powering down `LPB_STATE_AMBIENT_SUSPEND_OFF_BITS` causes CPM firmware
+                // panic `0xc00c` (https://fxbug.dev/585556915).
+                kprintln!(
+                    "skipping test on Iris without userspace suspend coordination \
+                     (https://fxbug.dev/585556915)"
+                );
+                return true;
+            }
+
             // System mode requires that the platform be able to confirm that CPUs have powered
             // off.
             if platform_get_cpu_state(BOOT_CPU_ID) == Err(Status::NOT_SUPPORTED) {
