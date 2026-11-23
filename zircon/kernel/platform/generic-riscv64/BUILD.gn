@@ -34,13 +34,11 @@ kernel_rust_mod("generic-riscv64-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("generic-riscv64") {
-  sources = [ "generic_riscv64_ffi.cc" ]
+group("generic-riscv64") {
   deps = [
     ":generic-riscv64-rs",
     "//zircon/kernel/dev/interrupt/plic",
     "//zircon/kernel/dev/pdev/power",
-    "//zircon/kernel/lib/topology",
     "//zircon/kernel/phys/handoff",
     "//zircon/kernel/platform:headers",
   ]

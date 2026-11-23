@@ -469,16 +469,17 @@ impl PerCpu {
     /// Called once by the boot processor after heap init to initialize the percpu data for the
     /// secondary processors.
     ///
+    /// # Panics
+    ///
+    /// Panics if `CpuDistanceMap::initialize` has not completed.
+    ///
     /// # Safety
     ///
     /// Must only be called once on the boot processor (`cpu_num == 0`) with interrupts disabled
-    /// (`lk_main` before `thread::current_become_idle()`) after `PerCpu::initialize_boot`, kernel
-    /// heap initialization, and `CpuDistanceMap::Initialize` (plus any
-    /// `CpuDistanceMap::set_distance_threshold` calls) have succeeded with no concurrent mutation
-    /// of the global distance map, and before any secondary processors are started.
+    /// (`lk_main` before `thread::current_become_idle()`) after `PerCpu::initialize_boot` and
+    /// kernel heap initialization have completed, and before any secondary processors are started.
     pub unsafe fn initialize_secondaries_begin() {
-        // SAFETY: Caller guarantees `CpuDistanceMap::Initialize` has succeeded.
-        let processor_count = unsafe { CpuDistanceMap::get() }.cpu_count();
+        let processor_count = CpuDistanceMap::get().cpu_count();
         assert!(processor_count > 0 && processor_count <= SMP_MAX_CPUS);
 
         let index_size = size_of::<*mut Self>() * processor_count;
@@ -569,9 +570,8 @@ impl PerCpu {
 
         // Determine the clusters before initializing the CPU search sets.
         // SAFETY: `initialize_secondaries_begin` runs at most once on CPU 0 with interrupts
-        // disabled after `CpuDistanceMap::Initialize` and any `set_distance_threshold` calls have
-        // succeeded with no concurrent map mutation, and before any calls to
-        // `CpuSearchSet::initialize`, `cluster`, or `dump_clusters`.
+        // disabled and before any calls to `CpuSearchSet::initialize`, `cluster`, or
+        // `dump_clusters`.
         unsafe {
             CpuSearchSet::auto_cluster(processor_count);
         }
@@ -582,11 +582,10 @@ impl PerCpu {
         for i in 0..(processor_count as cpu_num_t) {
             // SAFETY: `i < processor_count` indexes an initialized `PerCpu` in `index_ptr`.
             let cpu = unsafe { &**index_ptr.add(i as usize) };
-            // SAFETY: Called on CPU 0 with interrupts disabled after `CpuDistanceMap`
-            // initialization (and `set_distance_threshold`), `set_perf_scale`, and `auto_cluster`
-            // have completed with no concurrent mutations. Secondary CPUs have not started,
-            // interrupts are disabled (preventing re-entrant IRQ access), and no `const_iterator`
-            // slice is live on `cpu.search_set`.
+            // SAFETY: Called on CPU 0 with interrupts disabled after `set_perf_scale` and
+            // `auto_cluster` have completed with no concurrent mutations. Secondary CPUs have not
+            // started, interrupts are disabled (preventing re-entrant IRQ access), and no
+            // `const_iterator` slice is live on `cpu.search_set`.
             unsafe {
                 cpu.search_set.initialize(i, processor_count);
             }

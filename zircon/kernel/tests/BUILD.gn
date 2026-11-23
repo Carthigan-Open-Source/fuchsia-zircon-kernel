@@ -83,7 +83,6 @@ if (toolchain_environment == "kernel") {
       "abi_type_validator.cc",
       "alloc_checker_tests.cc",
       "arch_rs_tests.cc",
-      "cpu_search_tests.cc",
       "heap_tests.cc",
       "interrupt_disable_tests.cc",
       "ksync_tests.cc",

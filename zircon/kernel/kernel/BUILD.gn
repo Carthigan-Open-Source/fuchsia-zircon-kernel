@@ -14,8 +14,6 @@ source_set("kernel") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "cpu_distance_map.cc",
-    "cpu_distance_map_ffi.cc",
     "koid_ffi.cc",
     "mp_ffi.cc",
     "restricted_ffi.cc",

@@ -22,6 +22,7 @@ use crate::jtrace::{
     IS_PERSISTENT as JTRACE_IS_PERSISTENT,
     TARGET_PERSISTENT_BUFFER_SIZE as JTRACE_TARGET_PERSISTENT_BUFFER_SIZE,
 };
+use crate::kernel::cpu_distance_map::{CpuDistanceMap, Distance};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, SMP_MAX_CPUS};
 use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::types::cpu_num_t;
@@ -693,6 +694,30 @@ pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), S
 #[unsafe(no_mangle)]
 pub extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_cpu_unplug(cpu_id)
+}
+
+/// Sets up the CPU distance map from the system topology.
+///
+/// # Safety
+///
+/// Must be called once, on the boot CPU, after `init_topology` has run, before any secondary CPU
+/// has started and before anything else uses the CPU distance map.
+// SAFETY: Exported symbol matches `extern "C" fn topology_init()` in `top/main.rs` and is the
+// sole definition on riscv64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn topology_init() {
+    // Setup the CPU distance map with the already initialized topology.
+    let processor_count = topology::get_system_topology().processor_count();
+    if let Some(mut map) = CpuDistanceMap::create(processor_count, |_from_id, _to_id| 0) {
+        const DISTANCE_THRESHOLD: Distance = 2;
+        map.set_distance_threshold(DISTANCE_THRESHOLD);
+        map.dump();
+        // SAFETY: The caller runs this once, on the boot CPU, before any secondary CPU has started
+        // and before anything else uses the map.
+        unsafe { CpuDistanceMap::initialize(map) };
+    } else {
+        dprintf!(CRITICAL, "Failed to create distance map!\n");
+    }
 }
 
 /// Tests for the generic RISC-V 64 platform.

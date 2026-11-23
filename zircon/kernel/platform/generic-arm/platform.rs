@@ -1120,13 +1120,13 @@ pub unsafe extern "C" fn topology_init() {
 
         affinity_distance.max(cluster_distance)
     };
-    // SAFETY: The caller runs this once, on the boot CPU, before any secondary CPU has started and
-    // before anything else uses the map.
-    unsafe { CpuDistanceMap::initialize(processor_count, distance) };
-
-    // SAFETY: The map was initialized above, and no secondary CPU has started.
-    unsafe { CpuDistanceMap::set_distance_threshold(DISTANCE_THRESHOLD) };
-
-    // SAFETY: As for `CpuDistanceMap::set_distance_threshold` above.
-    unsafe { CpuDistanceMap::dump() };
+    if let Some(mut map) = CpuDistanceMap::create(processor_count, distance) {
+        map.set_distance_threshold(DISTANCE_THRESHOLD);
+        map.dump();
+        // SAFETY: The caller runs this once, on the boot CPU, before any secondary CPU has started
+        // and before anything else uses the map.
+        unsafe { CpuDistanceMap::initialize(map) };
+    } else {
+        dprintf!(CRITICAL, "Failed to create distance map!\n");
+    }
 }

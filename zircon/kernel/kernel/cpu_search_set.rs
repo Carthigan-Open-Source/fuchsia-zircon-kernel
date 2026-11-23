@@ -242,8 +242,8 @@ impl CpuSearchSetInner {
                 return perf_scales[a.cpu as usize].cmp(&perf_scales[b.cpu as usize]);
             }
 
-            let distance_a = map.distance((this_cpu, a.cpu));
-            let distance_b = map.distance((this_cpu, b.cpu));
+            let distance_a = map.distance(this_cpu, a.cpu);
+            let distance_b = map.distance(this_cpu, b.cpu);
             if distance_a != distance_b {
                 return distance_a.cmp(&distance_b);
             }
@@ -417,17 +417,17 @@ impl CpuSearchSet {
     /// Called once at percpu secondary init to compute the logical clusters from
     /// the topology-derived distance map.
     ///
+    /// # Panics
+    ///
+    /// Panics if [`CpuDistanceMap::initialize`] has not completed.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that `CpuDistanceMap::Initialize` (and any
-    /// `CpuDistanceMap::set_distance_threshold` calls) succeeded and happened-before this call with
-    /// no concurrent mutation of the global distance map, and that [`Self::auto_cluster`] is called
-    /// at most once and happens-before any calls to [`Self::initialize`], [`Self::cluster`], or
+    /// The caller must ensure that [`Self::auto_cluster`] is called at most once and
+    /// happens-before any calls to [`Self::initialize`], [`Self::cluster`], or
     /// [`Self::dump_clusters`].
     pub unsafe fn auto_cluster(cpu_count: usize) {
-        // SAFETY: The caller guarantees `CpuDistanceMap::Initialize` succeeded and happened-before
-        // this call with no concurrent mutation of the global distance map.
-        let map = unsafe { CpuDistanceMap::get() };
+        let map = CpuDistanceMap::get();
         let cluster_set = Self::do_auto_cluster(cpu_count, map);
         // SAFETY: The caller guarantees `auto_cluster` is called at most once and happens-before
         // any calls to `initialize`, `cluster`, or `dump_clusters`.
@@ -445,7 +445,7 @@ impl CpuSearchSet {
         let distance_threshold = map.distance_threshold();
         for i in 0..(cpu_count as cpu_num_t) {
             for j in (i + 1)..(cpu_count as cpu_num_t) {
-                if map.distance((i, j)) < distance_threshold {
+                if map.distance(i, j) < distance_threshold {
                     cluster_map.union_sets(i, j);
                 }
             }
@@ -488,23 +488,20 @@ impl CpuSearchSet {
     ///
     /// # Panics
     ///
-    /// Panics if `(this_cpu as usize) >= cpu_count` or `cpu_count > SMP_MAX_CPUS`.
+    /// Panics if [`CpuDistanceMap::initialize`] or [`Self::auto_cluster`] has not completed, or if
+    /// `(this_cpu as usize) >= cpu_count` or `cpu_count > SMP_MAX_CPUS`.
     ///
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - `CpuDistanceMap::Initialize` (and any `CpuDistanceMap::set_distance_threshold` calls),
-    ///   [`Self::set_perf_scale`] calls, and [`Self::auto_cluster`] have completed and
-    ///   happened-before this call with no concurrent mutation of the global distance map or
-    ///   performance scales.
+    /// - [`Self::set_perf_scale`] calls and [`Self::auto_cluster`] have completed and
+    ///   happened-before this call with no concurrent mutation of the performance scales.
     /// - All prior accesses to `self` happened-before this call, no concurrent or re-entrant (e.g.,
     ///   interrupt-handler) reads or writes to `self` and no live slice returned by
     ///   [`Self::const_iterator`] on `self` exist during this call, and this call happens-before
     ///   all subsequent accesses to `self`.
     pub unsafe fn initialize(&self, this_cpu: cpu_num_t, cpu_count: usize) {
-        // SAFETY: The caller guarantees `CpuDistanceMap::Initialize` succeeded and happened-before
-        // this call with no concurrent mutation of the global distance map.
-        let map = unsafe { CpuDistanceMap::get() };
+        let map = CpuDistanceMap::get();
         // SAFETY: `PERF_SCALES` is only mutated via `unsafe fn set_perf_scale`, and the caller
         // guarantees all `set_perf_scale` calls completed and happened-before this call with no
         // concurrent writes.
@@ -556,7 +553,7 @@ mod tests {
     };
 
     use super::{CpuSearchSet, SMP_MAX_CPUS, cpu_num_t};
-    use crate::kernel::cpu_distance_map::{CpuDistanceMap, TestCpuDistanceMap};
+    use crate::kernel::cpu_distance_map::CpuDistanceMap;
     use crate::kernel::types::{cpu_mask_t, cpu_num_to_mask};
 
     const DEFAULT_PERF_SCALES: [i64; SMP_MAX_CPUS] = [0; SMP_MAX_CPUS];
@@ -621,22 +618,21 @@ mod tests {
         let mut search_set = unwrap_some!(new_search_set());
 
         let cpu_count: usize = 1;
-        let mut map = unwrap_some!(TestCpuDistanceMap::create(cpu_count, |_, _| 1));
+        let mut map = unwrap_some!(CpuDistanceMap::create(cpu_count, |_, _| 1));
 
         let distance_threshold: u32 = 2;
         map.set_distance_threshold(distance_threshold);
-        let map: &CpuDistanceMap = &map;
 
         let cpu0: cpu_num_t = 0;
 
         // A cluster set for one CPU should contain one cluster with CPU 0 in it.
-        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, map);
+        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, &map);
         assert_eq!(1, cluster_set.clusters.len());
         expect_eq!(0, cluster_set.clusters[0].id);
         assert_eq!(cpu_count, cluster_set.clusters[0].members.len());
         expect_eq!(cpu0, cluster_set.clusters[0].members[0]);
 
-        search_set.do_initialize(cpu0, cpu_count, &cluster_set, map, false, &DEFAULT_PERF_SCALES);
+        search_set.do_initialize(cpu0, cpu_count, &cluster_set, &map, false, &DEFAULT_PERF_SCALES);
         expect_true!(check_all_cpus_present(&search_set, cpu_count));
         expect_true!(check_search_order(&search_set, &[0]));
     }
@@ -647,18 +643,17 @@ mod tests {
         let mut search_set = unwrap_some!(new_search_set());
 
         let cpu_count: usize = 2;
-        let mut map = unwrap_some!(TestCpuDistanceMap::create(cpu_count, |_, _| 1));
+        let mut map = unwrap_some!(CpuDistanceMap::create(cpu_count, |_, _| 1));
 
         let distance_threshold: u32 = 2;
         map.set_distance_threshold(distance_threshold);
-        let map: &CpuDistanceMap = &map;
 
         let cpu0: cpu_num_t = 0;
         let cpu1: cpu_num_t = 1;
 
         // A cluster set for two unit distance CPUs should contain one cluster with
         // CPU 0 and 1 in it.
-        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, map);
+        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, &map);
         assert_eq!(1, cluster_set.clusters.len());
         expect_eq!(0, cluster_set.clusters[0].id);
         assert_eq!(cpu_count, cluster_set.clusters[0].members.len());
@@ -671,7 +666,7 @@ mod tests {
                 cpu0,
                 cpu_count,
                 &cluster_set,
-                map,
+                &map,
                 false,
                 &DEFAULT_PERF_SCALES,
             );
@@ -685,7 +680,7 @@ mod tests {
                 cpu1,
                 cpu_count,
                 &cluster_set,
-                map,
+                &map,
                 false,
                 &DEFAULT_PERF_SCALES,
             );
@@ -700,13 +695,12 @@ mod tests {
         let mut search_set = unwrap_some!(new_search_set());
 
         let cpu_count: usize = 4;
-        let mut map = unwrap_some!(TestCpuDistanceMap::create(cpu_count, |i, j| {
+        let mut map = unwrap_some!(CpuDistanceMap::create(cpu_count, |i, j| {
             if (i == 0 && j == 1) || (i == 2 && j == 3) { 1 } else { 2 }
         }));
 
         let distance_threshold: u32 = 2;
         map.set_distance_threshold(distance_threshold);
-        let map: &CpuDistanceMap = &map;
 
         let cpu0: cpu_num_t = 0;
         let cpu1: cpu_num_t = 1;
@@ -715,7 +709,7 @@ mod tests {
 
         // A cluster set for two sets of two equidistant CPUs should contain two
         // clusters with pairs CPU 0/1 and 2/3.
-        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, map);
+        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, &map);
         assert_eq!(2, cluster_set.clusters.len());
         expect_eq!(0, cluster_set.clusters[0].id);
         expect_eq!(1, cluster_set.clusters[1].id);
@@ -731,7 +725,7 @@ mod tests {
                 cpu,
                 cpu_count,
                 &cluster_set,
-                map,
+                &map,
                 false,
                 &DEFAULT_PERF_SCALES,
             );
@@ -747,7 +741,7 @@ mod tests {
         perf_scales[1] = 200;
         perf_scales[2] = 100;
         perf_scales[3] = 100;
-        search_set.do_initialize(cpu0, cpu_count, &cluster_set, map, true, &perf_scales);
+        search_set.do_initialize(cpu0, cpu_count, &cluster_set, &map, true, &perf_scales);
         expect_true!(check_all_cpus_present(&search_set, cpu_count));
         expect_true!(check_search_order(&search_set, &[2, 3, 0, 1]));
     }
@@ -758,18 +752,17 @@ mod tests {
         let mut search_set = unwrap_some!(new_search_set());
 
         let cpu_count: usize = SMP_MAX_CPUS;
-        let mut map = unwrap_some!(TestCpuDistanceMap::create(cpu_count, |_, _| 1));
+        let mut map = unwrap_some!(CpuDistanceMap::create(cpu_count, |_, _| 1));
 
         let distance_threshold: u32 = 2;
         map.set_distance_threshold(distance_threshold);
-        let map: &CpuDistanceMap = &map;
 
         let cpu0: cpu_num_t = 0;
         let cpu_max: cpu_num_t = (cpu_count - 1) as cpu_num_t;
 
         // A cluster set for `SMP_MAX_CPUS` equidistant CPUs should contain one cluster with
         // all CPUs in it.
-        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, map);
+        let cluster_set = CpuSearchSet::do_auto_cluster(cpu_count, &map);
         assert_eq!(1, cluster_set.clusters.len());
         expect_eq!(0, cluster_set.clusters[0].id);
         assert_eq!(cpu_count, cluster_set.clusters[0].members.len());
@@ -782,7 +775,7 @@ mod tests {
                 cpu0,
                 cpu_count,
                 &cluster_set,
-                map,
+                &map,
                 false,
                 &DEFAULT_PERF_SCALES,
             );
@@ -796,7 +789,7 @@ mod tests {
                 cpu_max,
                 cpu_count,
                 &cluster_set,
-                map,
+                &map,
                 false,
                 &DEFAULT_PERF_SCALES,
             );

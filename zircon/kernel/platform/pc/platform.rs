@@ -207,16 +207,25 @@ fn traverse_topology(_level: init::LkInitLevel) {
                 if smp_data.apic_ids.push_back(apic_id).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate apic_ids table, disabling SMP!\n");
                     smp_data.apic_ids = fbl::Vector::new();
-                    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`,
-                    // before anything uses the map, and this path returns right after.
-                    unsafe { CpuDistanceMap::initialize(1, |_, _| 0) };
+                    if let Some(map) = CpuDistanceMap::create(1, |_, _| 0) {
+                        // SAFETY: `traverse_topology` runs once on the BSP at
+                        // `LK_INIT_LEVEL_TOPOLOGY`, before secondary CPUs start or anything uses
+                        // the map, and this path returns right after.
+                        unsafe { CpuDistanceMap::initialize(map) };
+                    } else {
+                        dprintf!(CRITICAL, "Failed to create distance map!\n");
+                    }
                     return;
                 }
                 if logical_ids.push_back(index as cpu_num_t).is_err() {
                     dprintf!(CRITICAL, "Failed to allocate logical_ids table, disabling SMP!\n");
                     smp_data.apic_ids = fbl::Vector::new();
-                    // SAFETY: As for the `apic_ids` failure above.
-                    unsafe { CpuDistanceMap::initialize(1, |_, _| 0) };
+                    if let Some(map) = CpuDistanceMap::create(1, |_, _| 0) {
+                        // SAFETY: As for the `apic_ids` failure above.
+                        unsafe { CpuDistanceMap::initialize(map) };
+                    } else {
+                        dprintf!(CRITICAL, "Failed to create distance map!\n");
+                    }
                     return;
                 }
             }
@@ -310,20 +319,20 @@ fn traverse_topology(_level: init::LkInitLevel) {
         lowest_sharing_level = core::cmp::min(lowest_sharing_level, 4);
         4
     };
-    // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`, before anything
-    // uses the map.
-    unsafe { CpuDistanceMap::initialize(cpu_count, distance) };
-
-    // Set the point at which we should consider scheduling to be distant. Set it
-    // one past the point a which we started seeing some sharing at the cache, die,
-    // or socket level.
-    // Limitations: does not handle asymmetric topologies, such as hybrid cpus
-    // with dissimilar cpu clusters.
-    let distance_threshold: u32 = lowest_sharing_level + 1;
-    // SAFETY: `CpuDistanceMap` was initialized above, and the BSP has not started any other CPU.
-    unsafe {
-        CpuDistanceMap::set_distance_threshold(distance_threshold);
-        CpuDistanceMap::dump();
+    if let Some(mut map) = CpuDistanceMap::create(cpu_count, distance) {
+        // Set the point at which we should consider scheduling to be distant. Set it
+        // one past the point a which we started seeing some sharing at the cache, die,
+        // or socket level.
+        // Limitations: does not handle asymmetric topologies, such as hybrid cpus
+        // with dissimilar cpu clusters.
+        let distance_threshold: u32 = lowest_sharing_level + 1;
+        map.set_distance_threshold(distance_threshold);
+        map.dump();
+        // SAFETY: `traverse_topology` runs once on the BSP at `LK_INIT_LEVEL_TOPOLOGY`, before
+        // secondary CPUs start or anything uses the map.
+        unsafe { CpuDistanceMap::initialize(map) };
+    } else {
+        dprintf!(CRITICAL, "Failed to create distance map!\n");
     }
 }
 
