@@ -11,10 +11,7 @@ import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("counters") {
-  visibility = [
-    "//zircon/kernel/*",
-    "//zircon/system/ulib/kcounter/*",
-  ]
+  visibility = [ "//zircon/kernel/*" ]
 
   public_deps = [ ":headers" ]
 

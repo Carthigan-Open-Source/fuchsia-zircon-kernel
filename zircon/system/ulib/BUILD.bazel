@@ -23,6 +23,8 @@ test_suite(
         "//zircon/system/ulib/id_allocator/test:tests",
         "//zircon/system/ulib/image-format/test:tests",
         "//zircon/system/ulib/inspect/tests",
+        "//zircon/system/ulib/kcounter:tests",
+        "//zircon/system/ulib/kernel-debug:tests",
         "//zircon/system/ulib/mmio-ptr/test:tests",
         "//zircon/system/ulib/mock-function/test:mock-function-test-pkg",
         "//zircon/system/ulib/perftest/test:tests",

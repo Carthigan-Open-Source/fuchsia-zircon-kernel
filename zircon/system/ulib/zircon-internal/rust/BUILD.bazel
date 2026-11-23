@@ -29,11 +29,13 @@ rustc_library(
     visibility = ["//:__subpackages__"],
 )
 
+# @bazel2gn:skip
 rustc_test(
     name = "zircon_internal_lib_test",
     crate = ":zircon-internal",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "zircon-internal-rust-test-pkg",
     package_name = "zircon-internal-rust-test",

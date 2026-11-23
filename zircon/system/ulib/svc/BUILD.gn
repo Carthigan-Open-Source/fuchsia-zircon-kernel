@@ -42,7 +42,6 @@ zx_library("svc") {
     "//src/bringup/bin/console/*",
     "//src/bringup/bin/critical-services/*",
     "//src/bringup/bin/device-name-provider/*",
-    "//src/bringup/bin/kernel_debug_broker/*",
     "//src/bringup/bin/paver/*",
     "//src/bringup/bin/sysinfo/*",
     "//src/bringup/bin/sysmem/*",
@@ -66,8 +65,6 @@ zx_library("svc") {
     "//src/sys/component_manager/tests/rights/*",
     "//src/sys/component_manager/tests/security_policy/capability_allowlist/*",
     "//src/virtualization/packages/*",
-    "//zircon/system/ulib/kcounter/*",
-    "//zircon/system/ulib/kernel-debug/*",
     "//zircon/system/ulib/ktrace/*",
     "//zircon/system/ulib/profile/*",
   ]

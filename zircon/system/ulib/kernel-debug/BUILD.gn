@@ -1,4 +1,4 @@
-# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
@@ -27,16 +27,20 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-zx_library("kernel-debug") {
-  sources = [ "kernel-debug.cc" ]
-  public = [ "include/lib/kernel-debug/kernel-debug.h" ]
-  deps = [
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
-    "//zircon/system/ulib/zircon-internal",
-    "//zircon/system/ulib/zx",
-  ]
-  includes = [ "include" ]
-  visibility = [ "//*" ]
-  public_deps = [ "//zircon/system/ulib/svc" ]
-  sdk = "source"
+if (is_fuchsia) {
+  rustc_library("kernel-debug") {
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    visibility = [
+      ":*",
+      "//src/bringup/bin/kernel_debug_broker:*",
+    ]
+    deps = [
+      "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+      "//sdk/rust/zx",
+      "//src/lib/fidl/rust/fidl",
+      "//third_party/rust_crates:futures",
+      "//zircon/system/ulib/zircon-internal/rust:zircon-internal",
+    ]
+  }
 }
