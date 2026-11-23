@@ -9,18 +9,12 @@ use fbl::RefPtr;
 use zx_status::Status;
 
 /// An RAII wrapper around a `VmObject` that is pinned.
-///
-/// Matches the memory layout of the C++ `PinnedVmObject` class.
-#[repr(C)]
 #[derive(Default)]
 pub struct PinnedVmObject {
     vmo: Option<RefPtr<VmObject>>,
     offset: usize,
     size: usize,
 }
-
-zr::static_assert!(core::mem::size_of::<PinnedVmObject>() == 24);
-zr::static_assert!(core::mem::align_of::<PinnedVmObject>() == 8);
 
 impl PinnedVmObject {
     /// Creates an empty, unpinned `PinnedVmObject`.
