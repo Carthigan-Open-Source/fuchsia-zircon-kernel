@@ -7196,7 +7196,7 @@ pub unsafe fn current_exit(retcode: i32) -> ! {
     // It should not be possible to get to this point without needing to drop our
     // locks and queue a DPC to clean ourselves up.
     assert!(queue_free_dpc);
-    extern "C" fn free_dpc_callback(dpc: &Dpc) {
+    fn free_dpc_callback(dpc: &Dpc) {
         // SAFETY: Only passed to `Dpc::new` below for the detached exiting `current_thread`
         // (already unlinked from global lists, so nothing else may free it), and invoked by the
         // DPC worker thread on its local copy of `dpc`.

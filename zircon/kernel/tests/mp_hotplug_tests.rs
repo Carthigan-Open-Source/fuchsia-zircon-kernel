@@ -197,7 +197,7 @@ mod mp_hotplug_tests {
         /// Must run in normal thread context after `LK_INIT_LEVEL_THREADING` where blocking is
         /// permitted.
         unsafe extern "C" fn entry(_arg: *mut c_void) -> i32 {
-            extern "C" fn signal_event(dpc: &Dpc) {
+            fn signal_event(dpc: &Dpc) {
                 let event_ptr = dpc.arg::<Event>().unwrap().as_ptr();
                 // SAFETY: `event_ptr` points to the stack-pinned `event` in `entry`, which stays
                 // live until `wait_infinite` returns after `signal_worker` releases `wait.lock()`

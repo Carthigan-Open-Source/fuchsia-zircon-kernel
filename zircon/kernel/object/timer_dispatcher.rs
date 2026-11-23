@@ -6,6 +6,7 @@
 
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
+use core::ptr::NonNull;
 use fbl::{Canary, HasRefCount};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -16,14 +17,13 @@ use zx_types::{
 };
 
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
+use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
 use crate::kernel::timer::Timer;
 use crate::platform_rs::timer::{
     DurationUnknown, InstantUnknown, current_boot_time, current_mono_time,
 };
 
-use super::timer_dispatcher_ffi::{
-    cpp_timer_dispatcher_create, cpp_timer_dispatcher_init_dpc, timer_irq_callback,
-};
+use super::timer_dispatcher_ffi::cpp_timer_dispatcher_create;
 use super::{DispatcherOps, KernelHandle};
 
 use object_constants_rs as object_constants;
@@ -34,14 +34,38 @@ zr::static_assert_size_and_align!(
     object_constants::kTimerDispatcherStateAlign,
 );
 
-zr::define_opaque_storage_ffi! {
-    struct DpcStorage(
-        object_constants::kDpcStorageSize,
-        object_constants::kDpcStorageAlign,
-        8, // Matches object_constants::kDpcStorageAlign.
-        cpp_timer_dispatcher_init_dpc,
-        dispatcher: *const TimerDispatcher,
-    );
+/// Timer IRQ callback that enqueues the timer's low-latency DPC.
+///
+/// # Safety
+///
+/// `arg` must point to the `Dpc` embedded inside a pinned, live `TimerDispatcherState` whose
+/// enclosing `TimerDispatcher` holds an active reference count covering the callback and
+/// subsequent DPC execution.
+unsafe extern "C" fn timer_irq_callback(
+    _timer: *mut Timer,
+    _now: zx_time_t,
+    arg: *mut core::ffi::c_void,
+) {
+    // We are in IRQ context and cannot touch the timer state_tracker, so we
+    // schedule a DPC to do so. TODO(cpu): figure out ways to reduce the lag.
+    // SAFETY: `arg` points to the pinned `Dpc` inside `TimerDispatcherState`, kept alive by
+    // the reference count acquired in `TimerDispatcher::set()`.
+    let dpc = unsafe { &*arg.cast::<Dpc>() };
+    // SAFETY: `dpc` remains pinned and alive until `dpc_callback` releases the reference
+    // count, and the timer only fires once per arm/restart cycle.
+    let _ = unsafe { DpcRunner::enqueue(dpc, QueueType::LowLatency) };
+}
+
+fn dpc_callback(dpc: &Dpc) {
+    let disp_ptr = dpc.arg::<TimerDispatcher>().expect("TimerDispatcher DPC missing arg");
+    // SAFETY: `TimerDispatcher::set()` acquired a reference count via `fbl::RefPtr::add_ref`
+    // before arming the timer, and `dpc` was initialized with the enclosing `TimerDispatcher`
+    // pointer.
+    let disp = unsafe { fbl::RefPtr::from_raw(disp_ptr.as_ptr()) };
+    match disp.on_timer_fired() {
+        OnTimerFiredAction::ReleaseRef => {}
+        OnTimerFiredAction::RetainRef => core::mem::forget(disp),
+    }
 }
 
 define_kcounter!(DISPATCHER_TIMER_CREATE_COUNT, "dispatcher.timer.create", Sum);
@@ -56,7 +80,7 @@ pub struct TimerDispatcherState {
     clock_id: zx_clock_t,
 
     #[pin]
-    dpc: DpcStorage,
+    dpc: Dpc,
 
     #[guarded_by(lock)]
     deadline: zx_time_t,
@@ -86,7 +110,7 @@ impl TimerDispatcherState {
             canary: Canary::new(),
             options,
             clock_id,
-            dpc <- unsafe { DpcStorage::init(dispatcher) },
+            dpc: Dpc::new(dpc_callback, NonNull::new(dispatcher.cast_mut())),
             deadline: 0.into(),
             slack_amount: 0.into(),
             cancel_pending: false.into(),
@@ -115,7 +139,7 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
 
 #[must_use = "The return value indicates whether the reference should be released or retained"]
 #[derive(Debug, PartialEq, Eq)]
-pub enum OnTimerFiredAction {
+enum OnTimerFiredAction {
     /// Release the reference count (the timer callback is done).
     ReleaseRef,
     /// Retain the reference count (the timer was restarted and reused the reference).
@@ -183,7 +207,7 @@ impl TimerDispatcher {
 
         // We need to ref-up because the timer and the dpc don't understand
         // refcounted objects. The reference is released either when the RefPtr
-        // in rust_timer_dispatcher_on_timer_fired drops or in the complicated
+        // in dpc_callback drops or in the complicated
         // cancellation path above.
         fbl::RefPtr::add_ref(self);
 
@@ -200,7 +224,7 @@ impl TimerDispatcher {
     }
 
     /// Timer callback.
-    pub fn on_timer_fired(&self) -> OnTimerFiredAction {
+    fn on_timer_fired(&self) -> OnTimerFiredAction {
         self.state().canary.assert();
 
         ksync::lock!(let mut guard = self.state().lock_lock());
@@ -269,7 +293,7 @@ impl TimerDispatcher {
         let slack = TimerSlack::new(DurationUnknown(*fields.slack_amount), slack_mode);
         let slack_deadline = Deadline::new(InstantUnknown(*fields.deadline), slack);
 
-        let dpc_ptr = self.state().dpc.as_void_ptr();
+        let dpc_ptr = core::ptr::from_ref(&self.state().dpc).cast_mut().cast();
 
         // SAFETY: `timer_irq_callback` is a valid callback that queues the DPC using `dpc_ptr`.
         // The `TimerDispatcher` (`self`) is guaranteed to remain alive for the duration of the

@@ -8,34 +8,11 @@
 
 #include <zircon/errors.h>
 
-#include <new>
-
 #include <fbl/alloc_checker.h>
-#include <kernel/dpc.h>
 #include <kernel/ffi.h>
 #include <ktl/utility.h>
 
 #include <ktl/enforce.h>
-
-static_assert(sizeof(Dpc) == kDpcStorageSize, "Dpc size mismatch");
-static_assert(alignof(Dpc) == kDpcStorageAlign, "Dpc alignment mismatch");
-
-void timer_irq_callback(Timer* timer, zx_time_t now, void* arg) {
-  // We are in IRQ context and cannot touch the timer state_tracker, so we
-  // schedule a DPC to do so. TODO(cpu): figure out ways to reduce the lag.
-  auto dpc = reinterpret_cast<Dpc*>(arg);
-  DpcRunner::Enqueue(*dpc, DpcRunner::QueueType::LowLatency);
-}
-
-static void dpc_callback(Dpc* d) {
-  rust_timer_dispatcher_on_timer_fired(d->arg<TimerDispatcher>());
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_timer_dispatcher_init_dpc(void* dpc_storage,
-                                                     const TimerDispatcher* disp) {
-  new (dpc_storage) Dpc(&dpc_callback, const_cast<TimerDispatcher*>(disp));
-}
 
 zx_status_t cpp_timer_dispatcher_create(
     uint32_t options, zx_clock_t clock_id,

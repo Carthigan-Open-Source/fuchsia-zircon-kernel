@@ -12,7 +12,6 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <kernel/timer.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
 
@@ -23,15 +22,12 @@ extern "C" {
 zx_status_t cpp_timer_dispatcher_create(
     uint32_t options, zx_clock_t clock_id,
     ffi::Uninitialized<KernelHandle<TimerDispatcher>>* handle_out);
-void cpp_timer_dispatcher_init_dpc(void* dpc_storage, const TimerDispatcher* disp);
-void timer_irq_callback(Timer* timer, zx_time_t now, void* arg);
 
 void rust_timer_dispatcher_state_init(void* state, void* disp, uint32_t options,
                                       zx_clock_t clock_id);
 void rust_timer_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_timer_dispatcher_state_get_lock(const void* state);
 void rust_timer_dispatcher_on_zero_handles(const TimerDispatcher* disp);
-void rust_timer_dispatcher_on_timer_fired(const TimerDispatcher* disp);
 
 }  // extern "C"
 

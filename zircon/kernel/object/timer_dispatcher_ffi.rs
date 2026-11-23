@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::handle::KernelHandle;
-use super::timer_dispatcher::{OnTimerFiredAction, TimerDispatcher, TimerDispatcherState};
+use super::timer_dispatcher::{TimerDispatcher, TimerDispatcherState};
 use core::mem::MaybeUninit;
 use zx_types::{zx_clock_t, zx_status_t};
 
@@ -16,17 +16,6 @@ unsafe extern "C" {
         clock_id: zx_clock_t,
         handle_out: *mut MaybeUninit<KernelHandle<TimerDispatcher>>,
     ) -> zx_status_t;
-
-    pub(crate) fn cpp_timer_dispatcher_init_dpc(
-        dpc_storage: *mut core::ffi::c_void,
-        disp: *const TimerDispatcher,
-    );
-
-    pub(crate) fn timer_irq_callback(
-        timer: *mut crate::kernel::timer::Timer,
-        now: i64,
-        arg: *mut core::ffi::c_void,
-    );
 }
 
 // Trampolines from C++ into Rust TimerDispatcher / TimerDispatcherState
@@ -56,16 +45,4 @@ pub unsafe extern "C" fn rust_timer_dispatcher_state_init(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_timer_dispatcher_on_zero_handles(disp: &TimerDispatcher) {
     disp.on_zero_handles();
-}
-
-/// # Safety
-///
-/// `disp` must be a valid pointer to an initialized `TimerDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_dispatcher_on_timer_fired(disp: *const TimerDispatcher) {
-    let disp = unsafe { fbl::RefPtr::from_raw(disp) };
-    match disp.on_timer_fired() {
-        OnTimerFiredAction::ReleaseRef => {}
-        OnTimerFiredAction::RetainRef => core::mem::forget(disp),
-    }
 }

@@ -26,7 +26,7 @@ use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, S
 use ksync::{KMutex, LockToken, PhantomMutex};
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::ZX_MAX_NAME_LEN;
 
 const DPC_THREAD_PRIORITY: i32 = HIGH_PRIORITY;
 
@@ -46,7 +46,7 @@ const PROFILE_LOW_LATENCY_DEADLINE: DurationMono = DurationMono::from_micros(300
 crate::ksync_kernel::declare_singleton_spinlock!(DpcLock);
 
 /// Callback function signature for a [`Dpc`].
-pub type DpcFunc = extern "C" fn(&Dpc);
+pub type DpcFunc = fn(&Dpc);
 
 /// Deferred Procedure Call item that can be queued on a [`DpcRunner`].
 ///
@@ -54,22 +54,12 @@ pub type DpcFunc = extern "C" fn(&Dpc);
 /// A `Dpc` may not execute on the original current CPU if it is hotunplugged/offlined.
 /// `Dpc`s may block, though this may starve other queued work.
 #[derive(Debug, DoublyLinkedListContainable)]
-#[repr(C)]
 pub struct Dpc {
     #[dll_node]
     node: DoublyLinkedListNode<Dpc>,
     func: DpcFunc,
     arg: Option<NonNull<c_void>>,
 }
-
-zr::static_assert_size_and_align!(
-    Dpc,
-    object_constants_rs::kDpcStorageSize,
-    object_constants_rs::kDpcStorageAlign,
-);
-zr::static_assert!(offset_of!(Dpc, node) == 0);
-zr::static_assert!(offset_of!(Dpc, func) == 16);
-zr::static_assert!(offset_of!(Dpc, arg) == 24);
 
 impl Dpc {
     /// Creates a new `Dpc` with the given callback function `func` and optional argument `arg`.
@@ -106,16 +96,12 @@ impl Dpc {
 /// https://fxbug.dev/395669867.
 ///
 /// [`QueueType::General`] `Dpc`s are serviced by a thread with a default scheduler profile.
-#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueType(pub u32);
-
-#[allow(non_upper_case_globals)]
-impl QueueType {
+pub enum QueueType {
     /// General DPC queue serviced by a thread with a default scheduler profile.
-    pub const General: Self = Self(0);
+    General,
     /// Low-latency DPC queue serviced by a thread with a deadline scheduler profile.
-    pub const LowLatency: Self = Self(1);
+    LowLatency,
 }
 
 /// `DpcQueue` encapsulates a list of `Dpc` tasks and a thread that pops tasks off the list and
@@ -538,17 +524,10 @@ impl DpcRunner {
 
             // Select the queue.
             let runner = &PerCpu::get_current().dpc_runner;
-            match queue_type {
-                QueueType::General => {
-                    queue = &runner.queue_general;
-                }
-                QueueType::LowLatency => {
-                    queue = &runner.queue_low_latency;
-                }
-                other => {
-                    panic!("unknown QueueType {}", other.0);
-                }
-            }
+            queue = match queue_type {
+                QueueType::General => &runner.queue_general,
+                QueueType::LowLatency => &runner.queue_low_latency,
+            };
 
             // Put this Dpc at the tail of the list. Signal the worker outside the lock.
             // SAFETY: We checked `!dpc.in_container()` under `DpcLock`, and the caller guarantees
@@ -571,19 +550,6 @@ fn dpc_init(_level: init::LkInitLevel) {
 }
 
 init::lk_init_hook!(dpc, dpc_init, init::LK_INIT_LEVEL_THREADING);
-
-// FFI entry point for C++ callers in `<kernel/dpc.h>`.
-
-/// Enqueues `dpc` onto the current CPU's `DpcRunner` in queue `queue_type`.
-///
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`DpcRunner::enqueue`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dpc_runner_enqueue(dpc: &Dpc, queue_type: QueueType) -> zx_status_t {
-    // SAFETY: The caller upholds the safety requirements of `DpcRunner::enqueue`.
-    Status::result_into_raw(unsafe { DpcRunner::enqueue(dpc, queue_type) })
-}
 
 #[cfg(ktest)]
 /// Tests of DPCs.
@@ -621,7 +587,7 @@ mod dpc_tests {
                 })
             }
 
-            extern "C" fn signal_event(dpc: &Dpc) {
+            fn signal_event(dpc: &Dpc) {
                 // SAFETY: `dpc` was initialized with `Some(this)` pointing to its enclosing
                 // `Context`, which remains alive until `event.wait_infinite()` returns.
                 let context = unsafe { dpc.arg::<Context>().unwrap().as_ref() };
@@ -686,7 +652,7 @@ mod dpc_tests {
         // and the DPC worker.
         let _preempt_disable = AutoPreemptDisabler::new();
 
-        extern "C" fn increment(d: &Dpc) {
+        fn increment(d: &Dpc) {
             // SAFETY: `d` was initialized with a valid pointer to `actual_count` on the stack,
             // which outlives the flush DPC below.
             unsafe { d.arg::<AtomicU64>().unwrap().as_ref() }.fetch_add(1, Ordering::SeqCst);
@@ -712,7 +678,7 @@ mod dpc_tests {
         }
 
         // There might still be one DPC queued up for execution. Wait for it to "flush" the queue.
-        extern "C" fn flush(d: &Dpc) {
+        fn flush(d: &Dpc) {
             // SAFETY: `d` was initialized with a valid pointer to `event_flush` on the stack,
             // which outlives `event_flush.wait(...)`.
             unsafe { d.arg::<Event>().unwrap().as_ref() }.signal();

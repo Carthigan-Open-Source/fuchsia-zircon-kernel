@@ -164,10 +164,6 @@ constexpr size_t kTimerDispatcherStateSize = 200;
 constexpr size_t kTimerDispatcherStateAlign = 8;
 constexpr size_t kTimerDispatcherStateOffset = 48;
 
-// Size and alignment for DpcStorage (Dpc).
-constexpr size_t kDpcStorageSize = 32;
-constexpr size_t kDpcStorageAlign = 8;
-
 // Size, alignment, and field offsets for SignalObserver. Both C++ (Dispatcher) and Rust
 // access fields directly, so each offset is asserted on both sides.
 constexpr size_t kSignalObserverSize = 32;
