@@ -45,7 +45,6 @@ source_set("vm") {
     "//zircon/kernel/lib/btree",
     "//zircon/kernel/lib/console",
     "//zircon/kernel/lib/counters",
-    "//zircon/kernel/lib/dump",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/ktl",

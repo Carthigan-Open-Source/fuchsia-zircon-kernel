@@ -4,18 +4,11 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_library.gni")
 import("//zircon/kernel/kernel_test_deps.gni")
 
-library_headers("dump_headers") {
-  headers = [ "lib/dump/depth_printer.h" ]
-  public_deps = [ "//zircon/system/ulib/zircon-internal" ]
-}
-
-source_set("dump") {
-  sources = [ "dump.cc" ]
-  public_deps = [ ":dump_headers" ]
+group("dump") {
+  public_deps = [ ":dump-rs" ]
 }
 
 kernel_test_deps("dump-rs.test_deps") {
