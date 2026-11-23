@@ -7,8 +7,6 @@
 #include <stdint.h>
 #include <zircon/boot/crash-reason.h>
 
-#include <dev/power.h>
-
 static_assert(sizeof(zircon_crash_reason_t) == sizeof(uint32_t));
 static_assert(alignof(zircon_crash_reason_t) == alignof(uint32_t));
 static_assert(static_cast<uint32_t>(ZirconCrashReason::Invalid) == 0);
@@ -18,15 +16,3 @@ static_assert(static_cast<uint32_t>(ZirconCrashReason::Oom) == 3);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::Panic) == 4);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::SoftwareWatchdog) == 5);
 static_assert(static_cast<uint32_t>(ZirconCrashReason::UserspaceRootJobTermination) == 6);
-
-static_assert(sizeof(power_cpu_state) == sizeof(uint32_t));
-static_assert(static_cast<uint32_t>(power_cpu_state::ON) == 0);
-static_assert(static_cast<uint32_t>(power_cpu_state::OFF) == 1);
-static_assert(static_cast<uint32_t>(power_cpu_state::ON_PENDING) == 2);
-static_assert(static_cast<uint32_t>(power_cpu_state::STARTED) == 3);
-static_assert(static_cast<uint32_t>(power_cpu_state::STOPPED) == 4);
-static_assert(static_cast<uint32_t>(power_cpu_state::START_PENDING) == 5);
-static_assert(static_cast<uint32_t>(power_cpu_state::STOP_PENDING) == 6);
-static_assert(static_cast<uint32_t>(power_cpu_state::SUSPENDED) == 7);
-static_assert(static_cast<uint32_t>(power_cpu_state::SUSPEND_PENDING) == 8);
-static_assert(static_cast<uint32_t>(power_cpu_state::RESUME_PENDING) == 9);

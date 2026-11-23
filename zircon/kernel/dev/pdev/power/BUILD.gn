@@ -26,10 +26,6 @@ kernel_rust_mod("power-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("power") {
-  sources = [ "power_ffi.cc" ]
-  deps = [
-    ":power-rs",
-    "//zircon/system/public",
-  ]
+group("power") {
+  deps = [ ":power-rs" ]
 }

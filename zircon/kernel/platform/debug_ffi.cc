@@ -25,7 +25,6 @@
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <lockdep/guard.h>
-#include <platform/debug.h>
 #include <platform/uart.h>
 
 extern "C" {
@@ -54,6 +53,20 @@ static_assert(sizeof(UartDriverKind) == 4);
 static_assert(alignof(UartDriverKind) == 4);
 static_assert(sizeof(UartDriverInfo) == 32);
 static_assert(alignof(UartDriverInfo) == 8);
+
+bool cpp_uart_enabled();
+void cpp_uart_set_driver(const void* serial);
+size_t cpp_uart_unparse(char* buf, size_t len);
+void cpp_uart_get_driver_info(UartDriverInfo* out);
+void cpp_uart_init_interrupt(uint32_t uart_irq);
+void cpp_uart_interrupt();
+void cpp_uart_enable_rx_interrupt();
+bool cpp_uart_tx_drained(bool lockless);
+void cpp_uart_prepare_for_suspend();
+void cpp_uart_wakeup_from_suspend();
+bool cpp_uart_read(uint8_t* out_c);
+void cpp_uart_write(const char* str, size_t len, bool blocking);
+void cpp_uart_pputc(char c);
 
 }  // extern "C"
 

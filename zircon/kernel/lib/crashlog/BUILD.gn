@@ -4,12 +4,9 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("params.gni")
 
 group("crashlog") {
-  public_deps = [ ":headers" ]
   deps = [ ":crashlog-rs" ]
 }
 
@@ -35,16 +32,6 @@ kernel_rust_mod("crashlog-rs") {
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
-}
-
-library_headers("headers") {
-  headers = [ "lib/crashlog.h" ]
-  public_configs = [ ":config" ]
-}
-
-config("config") {
-  visibility = [ ":*" ]
-  defines = [ "MIN_CRASHLOG_SIZE=$min_crashlog_size" ]
 }
 
 group("tests") {

@@ -25,6 +25,7 @@
 #include <kernel/thread.h>
 #include <ktl/atomic.h>
 #include <ktl/tuple.h>
+#include <ktl/unique_ptr.h>
 #include <platform/timer.h>
 
 // LINT.IfChange(KTraceState)

@@ -25,7 +25,7 @@ const STATE_VMO_SIZE: usize = page::SIZE;
 /// Encapsulates a thread's restricted mode state, including VMO backing and mapping.
 ///
 /// The definition of `RestrictedState` lives completely on the Rust side. Instances are allocated
-/// in Rust via `RestrictedState::create`, destroyed via `Drop` / `rust_restricted_state_destroy`,
+/// in Rust via `RestrictedState::create`, destroyed via `Drop` when the owning `Thread` is dropped,
 /// and referenced from C++ as an opaque handle pointer.
 pub struct RestrictedState {
     in_restricted: bool,
@@ -210,29 +210,11 @@ impl Drop for RestrictedState {
     }
 }
 
-/// Destroy a `RestrictedState` created by `RestrictedState::create`.
-///
-/// # Safety
-///
-/// Caller must pass a pointer returned by `RestrictedState::create` exactly once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_restricted_state_destroy(ptr: *mut RestrictedState) {
-    if !ptr.is_null() {
-        // SAFETY: ptr was created by Box::into_raw in RestrictedState::create and passed once.
-        unsafe {
-            let _ = Box::from_raw(ptr);
-        }
-    }
-}
-
 /// Restricted state kernel unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "restricted_state_tests")]
 mod tests {
-    use super::{
-        NonNull, RestrictedState, rust_restricted_state_destroy, zx_exception_report_t,
-        zx_restricted_state_t,
-    };
+    use super::{NonNull, RestrictedState, zx_exception_report_t, zx_restricted_state_t};
 
     /// Verifies creation of RestrictedState and basic field accessors and mutators.
     #[test]
@@ -271,10 +253,10 @@ mod tests {
         unittest::expect_true!(rs.exception_report_raw_ptr() == report_ptr.as_ptr());
     }
 
-    /// Test FFI lifecycle routines (destroy, in_restricted).
+    /// Test raw pointer `in_restricted_ptr` inspection and `Box` lifecycle.
     #[test]
-    fn test_restricted_state_ffi_lifecycle() {
-        let raw_ptr = Box::into_raw(RestrictedState::create(None).unwrap());
+    fn test_restricted_state_ptr_lifecycle() {
+        let raw_ptr = super::Box::into_raw(RestrictedState::create(None).unwrap());
         unittest::expect_false!(raw_ptr.is_null());
 
         // SAFETY: raw_ptr points to a valid, initialized RestrictedState returned by create.
@@ -282,9 +264,9 @@ mod tests {
             unittest::expect_false!(RestrictedState::in_restricted_ptr(raw_ptr));
         }
 
-        // SAFETY: raw_ptr was returned by rust_restricted_state_create and has not been destroyed.
+        // SAFETY: raw_ptr was created by Box::into_raw above and has not been destroyed.
         unsafe {
-            rust_restricted_state_destroy(raw_ptr);
+            drop(super::Box::from_raw(raw_ptr));
         }
     }
 }

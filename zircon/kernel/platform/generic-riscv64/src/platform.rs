@@ -61,9 +61,7 @@ const LOCAL_TRACE: u32 = 0;
 // TODO(https://fxbug.dev/42079665): Remove this hack once boot shim detects cpus via device tree.
 const ENABLE_SBI_TOPOLOGY_DETECT_FALLBACK: bool = true;
 
-// The build's persistent RAM configuration, as C++ sees it through
-// <kernel/persistent_ram.h>, <lib/crashlog.h>, <lib/persistent-debuglog.h>
-// and <kernel/jtrace_config.h>.  The static assertions are theirs.
+// Build-time persistent RAM configuration (`crashlog`, `persistent-debuglog`, and `jtrace`).
 const PERSISTENT_RAM_ALLOCATION_GRANULARITY: usize =
     zr::parse_usize(env!("PERSISTENT_RAM_ALLOCATION_GRANULARITY"))
         .expect("PERSISTENT_RAM_ALLOCATION_GRANULARITY invalid");

@@ -26,6 +26,7 @@
 #include <ktl/atomic.h>
 #include <ktl/iterator.h>
 #include <ktl/limits.h>
+#include <ktl/unique_ptr.h>
 #include <lk/init.h>
 #include <vm/fault.h>
 #include <vm/vm_aspace.h>

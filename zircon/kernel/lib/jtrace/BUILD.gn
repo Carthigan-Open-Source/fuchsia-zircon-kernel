@@ -4,59 +4,11 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
-import("//build/rust/rustc_bindgen.gni")
 import("//zircon/kernel/kernel_rust_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-source_set("jtrace") {
-  public_deps = [ ":headers" ]
+group("jtrace") {
   deps = [ ":jtrace-rs" ]
-}
-
-rustc_bindgen("jtrace-bindings.bindgen") {
-  visibility = [ ":*" ]
-  output_name = "jtrace_bindings.rs"
-  headers = [ "include/lib/jtrace/jtrace.h" ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/ktl:headers",
-    "//zircon/system/ulib/fbl:headers",
-  ]
-  cpp = true
-
-  notice_year = "2026"
-  type_allowlist = [
-    "cpu_num_t",
-    "jtrace::TraceBufferType",
-    "jtrace::UseLargeEntries",
-    "jtrace::IsPersistent",
-    "jtrace::UseMonoTimestamps",
-    "jtrace::SmallEntry",
-    "jtrace::LargeEntry",
-    "jtrace::internal::FileFuncLineInfo",
-  ]
-  type_blocklist = [
-    "zx_ticks_t",
-    "zx_koid_t",
-  ]
-  function_blocklist = [ ".*" ]
-  rustified_enum = [
-    "jtrace::TraceBufferType",
-    "jtrace::UseLargeEntries",
-    "jtrace::IsPersistent",
-    "jtrace::UseMonoTimestamps",
-  ]
-  std_derives = [
-    "partialeq",
-    "eq",
-  ]
-  additional_bindgen_flags = [
-    "--no-recursive-allowlist",
-    "--with-derive-custom-struct=jtrace_(Small|Large)Entry=Debug,Copy,Clone,PartialEq,Eq",
-  ]
-
-  raw_lines = [ "use zx_types::{zx_koid_t, zx_ticks_t};" ]
 }
 
 kernel_rust_crate("jtrace-bindings") {
@@ -64,17 +16,11 @@ kernel_rust_crate("jtrace-bindings") {
     ":*",
     "//zircon/kernel/*",
   ]
-  _bindgen_outputs = get_target_outputs(":jtrace-bindings.bindgen")
   source_root = "jtrace_types.rs"
-  sources = [ "jtrace_types.rs" ] + _bindgen_outputs
-  inputs = _bindgen_outputs
-  rustenv = [ "JTRACE_BINDINGS_RS=" +
-              rebase_path(_bindgen_outputs[0], root_build_dir) ]
+  sources = [ "jtrace_types.rs" ]
   deps = [
-    ":jtrace-bindings.bindgen",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
-    "//zircon/kernel/bin/rustenv_path",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
 }
@@ -82,7 +28,6 @@ kernel_rust_crate("jtrace-bindings") {
 kernel_rust_mod("jtrace-rs") {
   sources = [
     "jtrace.rs",
-    "jtrace_ffi.rs",
     "jtrace_internal.rs",
     "jtrace_tests.rs",
   ]
@@ -102,13 +47,6 @@ kernel_rust_mod("jtrace-rs") {
     "//src/lib/kalloc",
     "//zircon/kernel/lib/unittest:unittest-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
-  ]
-}
-
-library_headers("headers") {
-  headers = [
-    "lib/jtrace/jtrace.h",
-    "lib/jtrace/jtrace_ffi.h",
   ]
 }
 

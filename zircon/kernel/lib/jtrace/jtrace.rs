@@ -6,7 +6,6 @@
 
 //! Jump trace (`jtrace`) ring-buffer recorder, hooks, and console command.
 
-mod jtrace_ffi;
 mod jtrace_internal;
 #[cfg(ktest)]
 mod jtrace_tests;

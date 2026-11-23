@@ -17,7 +17,6 @@
 #include <arch/ops.h>
 #include <arch/riscv64.h>
 #include <arch/riscv64/mmu.h>
-#include <dev/power.h>
 #include <hwreg/array.h>
 #include <kernel/thread.h>
 #include <ktl/type_traits.h>
@@ -31,6 +30,8 @@
 #include <ktl/enforce.h>
 
 #define LOCAL_TRACE 0
+
+extern "C" zx_status_t rust_power_cpu_on(uint64_t hw_cpu_id, paddr_t entry, uint64_t context);
 
 // total number of detected cpus, accessed via arch_max_num_cpus()
 uint riscv64_num_cpus = 1;
@@ -251,7 +252,7 @@ zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id) {
   // Tell SBI to start the secondary CPU.
   dprintf(INFO, "RISCV: Start CPU %u hart ID %u context {{{data:%#lx}}} entry {{{pc:%#lx}}}\n",
           cpu_num, hart_id, context, entry_paddr);
-  zx_status_t status = power_cpu_on(hart_id, entry_paddr, context);
+  zx_status_t status = rust_power_cpu_on(hart_id, entry_paddr, context);
   if (status != ZX_OK) [[unlikely]] {
     KERNEL_OOPS("RISCV: Cannot start secondary CPU %u, hart ID %u: error %d\n", cpu_num, hart_id,
                 status);

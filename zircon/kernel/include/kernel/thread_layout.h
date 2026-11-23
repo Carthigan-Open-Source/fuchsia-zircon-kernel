@@ -111,7 +111,7 @@ struct ThreadLinebufferLayout {
 // LINT.IfChange(ThreadLayout)
 struct ThreadLayout {
   // Members that Rust models as plain pointers / integers must be exactly that wide.
-  static_assert(sizeof(RestrictedStatePtr) == sizeof(void*));
+  static_assert(sizeof(decltype(Thread::restricted_state_)) == sizeof(void*));
   static_assert(sizeof(fbl::RefPtr<ThreadDispatcher>) == sizeof(void*));
   static_assert(alignof(fbl::RefPtr<ThreadDispatcher>) == alignof(void*));
   static_assert(sizeof(decltype(Thread::owned_wait_queues_)) == sizeof(void*));

@@ -180,6 +180,7 @@ pub fn pdev_register_power(ops: &'static PdevPowerOps) {
 /// # Safety
 ///
 /// If non-null, `ops` must point to a valid `PdevPowerOps` table for the duration of the test.
+#[cfg(ktest)]
 pub unsafe fn pdev_swap_power_for_test(ops: *const PdevPowerOps) -> *const PdevPowerOps {
     let target_ptr = if ops.is_null() { core::ptr::addr_of!(DEFAULT_OPS) } else { ops };
     POWER_OPS.swap(target_ptr, Ordering::AcqRel)

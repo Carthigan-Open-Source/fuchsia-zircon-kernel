@@ -34,7 +34,6 @@
 #include <kernel/ffi.h>
 #include <kernel/koid.h>
 #include <kernel/preempt_disabled_token.h>
-#include <kernel/restricted_state.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/spinlock.h>
 #include <kernel/wait.h>
@@ -46,6 +45,7 @@
 
 class ThreadDispatcher;
 class VmAspace;
+struct RestrictedState;
 struct Thread;
 
 // These forward declarations are needed so that Thread can friend
@@ -740,7 +740,7 @@ struct Thread : public ChainLockable {
     return wait_queue_state_;
   }
 
-  RestrictedState* restricted_state() { return restricted_state_.get(); }
+  RestrictedState* restricted_state() { return restricted_state_; }
 
   arch_thread& arch() { return arch_; }
   const arch_thread& arch() const { return arch_; }
@@ -865,8 +865,8 @@ struct Thread : public ChainLockable {
   PreemptionState preemption_state_;
   MemoryAllocationState memory_allocation_state_;
 
-  // Must only be accessed by "this" thread.
-  RestrictedStatePtr restricted_state_;
+  // Must only be accessed by "this" thread; allocated and dropped in Rust.
+  RestrictedState* restricted_state_{nullptr};
 
 #if WITH_LOCK_DEP
   // state for runtime lock validation when in thread context
