@@ -9,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 # LINT.IfChange
 fx_cc_library(
     name = "perftest",
-    testonly = True,
     srcs = [
         "results.cc",
         "runner.cc",

@@ -12,7 +12,6 @@ zx_library("perftest") {
     "perftest/results.h",
     "perftest/runner.h",
   ]
-  testonly = true
   sources = [
     "results.cc",
     "runner.cc",
