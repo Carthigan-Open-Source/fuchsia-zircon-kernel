@@ -14,6 +14,7 @@ import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
 _kernel_executable_deps = [
   # main.rs always mounts the kernel's ksync raw lock implementations.
   "//zircon/kernel/lib/ksync:ksync-rs",
+  "//zircon/kernel/lib/mmu_rcu:mmu_rcu_rs",
   "//zircon/kernel/lib/syscalls:syscalls-rs",
 
   # main.rs always compiles lib/userabi, and its public_configs

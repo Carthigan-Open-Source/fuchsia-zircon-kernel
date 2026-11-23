@@ -4,19 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "lib/mmu_rcu/simple_generational_rcu.h" ]
-  public_deps = [
-    # For <lib/arch/intrin.h>
-    "//zircon/kernel/lib/arch",
-
-    # For <ktl/atomic.h>
-    "//zircon/kernel/lib/ktl",
-  ]
-}
 
 kernel_rust_mod("mmu_rcu_rs") {
   sources = [ "src/mod.rs" ]
@@ -27,9 +15,8 @@ kernel_rust_mod("mmu_rcu_rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("mmu_rcu") {
-  public_deps = [ ":headers" ]
-  deps = [ ":mmu_rcu_rs" ]
+group("mmu_rcu") {
+  public_deps = [ ":mmu_rcu_rs" ]
 }
 
 group("tests") {

@@ -11,8 +11,8 @@ Additional CDSChecker models and background can be found in //zircon/system/ulib
 
 ## Simple Generational RCU Model
 
-The `simple_generational.cc` file is a model for the `rcu::SimpleGenerational` primitive defined in
-`simple_generational_rcu.h`. The model simulates two parallel readers and two successive writes to
+The `simple_generational.cc` file is a model for the `SimpleGenerational` primitive defined in
+`src/mod.rs`. The model simulates two parallel readers and two successive writes to
 fully exercise all relevant paths.
 
 ### Memory Order Limitations

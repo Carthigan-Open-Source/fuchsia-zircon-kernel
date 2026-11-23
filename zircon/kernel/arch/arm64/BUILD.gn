@@ -389,6 +389,7 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/init:init_rust",
       "//zircon/kernel/lib/ktrace:ktrace-rs",
       "//zircon/kernel/lib/libc:rust",
+      "//zircon/kernel/lib/mmu_rcu:mmu_rcu_rs",
       "//zircon/kernel/lib/page:page-rs",
       "//zircon/kernel/lib/page_cache:page_cache-rs",
       "//zircon/kernel/lib/user_copy",
