@@ -23,7 +23,7 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, offset_of};
+use core::mem::ManuallyDrop;
 use core::ops;
 use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
@@ -54,7 +54,6 @@ use crate::platform_rs::timer::{
 /// Runtime stats of a thread, process, or job.
 ///
 /// Not safe for concurrent use by multiple threads.
-#[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TaskRuntimeStats {
     /// The total duration (in ticks) spent running on a CPU.
@@ -69,12 +68,6 @@ pub struct TaskRuntimeStats {
     /// The total duration (in ticks) spent contended on kernel locks.
     pub lock_contention_ticks: zx_duration_mono_ticks_t,
 }
-
-zr::static_assert_size_and_align!(TaskRuntimeStats, 32, 8);
-zr::static_assert!(offset_of!(TaskRuntimeStats, cpu_ticks) == 0);
-zr::static_assert!(offset_of!(TaskRuntimeStats, queue_ticks) == 8);
-zr::static_assert!(offset_of!(TaskRuntimeStats, page_fault_ticks) == 16);
-zr::static_assert!(offset_of!(TaskRuntimeStats, lock_contention_ticks) == 24);
 
 impl ops::AddAssign<&TaskRuntimeStats> for TaskRuntimeStats {
     /// Adds another `TaskRuntimeStats` to this one, saturating each tick count at
@@ -653,25 +646,6 @@ impl Default for ThreadRuntimeStats {
     #[inline]
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Converts `stats` into a `zx_info_task_runtime_t` written to `out`.
-///
-/// # Safety
-///
-/// `stats` must be a valid reference, and `out` must point to valid writable storage for a
-/// `zx_info_task_runtime_t`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_task_runtime_stats_to_info(
-    stats: &TaskRuntimeStats,
-    out: *mut zx_info_task_runtime_t,
-) {
-    let info = zx_info_task_runtime_t::from(*stats);
-    // SAFETY: Caller guarantees `out` points to valid writable storage for a
-    // `zx_info_task_runtime_t`.
-    unsafe {
-        out.write(info);
     }
 }
 
