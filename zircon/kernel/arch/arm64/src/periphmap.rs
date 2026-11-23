@@ -344,17 +344,28 @@ fn mod_periph(phys: usize, val: u64, width: AccessWidth) -> Result<(), Status> {
         return Err(Status::INVALID_ARGS);
     }
 
-    // Translate address
-    let vaddr = Phys2Virt::map(phys as u64);
-    if vaddr.is_none() {
-        kprint!("Physical addr {:016x} in not in the peripheral mappings!\n", phys);
-    }
+    // Translate the address, checking that the whole write lies in a single mapping. `phys` is
+    // aligned, so its last byte cannot overflow.
+    let phys_end_addr = phys + (opt.byte_width as usize - 1);
+    let start_ndx = Phys2Virt::lookup_ndx(phys as u64);
+    let end_ndx = Phys2Virt::lookup_ndx(phys_end_addr as u64);
+    let ndx = match (start_ndx, end_ndx) {
+        (Some(start_ndx), Some(end_ndx)) if start_ndx == end_ndx => start_ndx,
+        _ => {
+            kprint!(
+                "Physical range [{:016x}, {:016x}] is not contained in a single mapping!\n",
+                phys,
+                phys_end_addr
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+    };
+    let vaddr = Phys2Virt::translate(&periph_ranges()[ndx], phys as u64) as usize;
 
     // Perform the write, then report what we did.
-    let vaddr = vaddr.expect("phys is not in the peripheral mappings") as usize;
-    // SAFETY: `vaddr` is the translation of `phys` through the range that holds it. A mapping
-    // keeps the offset within a page, so `vaddr` is `byte_width`-aligned like `phys`, and the
-    // aligned access stays inside that mapped page.
+    // SAFETY: `vaddr` is the translation of `phys` through the one range that holds all of the
+    // write's bytes, so it is a mapped (non-null) MMIO address. A mapping keeps the offset within a
+    // page, so `vaddr` has the `byte_width` alignment checked above.
     unsafe { (opt.wr)(vaddr, val) };
     kprint!("Wrote");
     (opt.print)(val);

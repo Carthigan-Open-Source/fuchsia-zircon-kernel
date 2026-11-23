@@ -21,7 +21,7 @@ use libarch::arm64::{
     IdAa64IsaR0Sm3, IdAa64IsaR0Sm4, IdAa64IsaR0Ts, IdAa64IsaR1Dpb, IdAa64IsaR1I8mm,
     IdAa64IsaR2Mops, IdAa64Pfr0El, IdAa64Pfr0Fp, IdAa64Pfr0Sve, IdAa64Zfr0Aes, IdAa64Zfr0Bf16,
     IdAa64Zfr0BitPerm, IdAa64Zfr0F32mm, IdAa64Zfr0I8mm, IdAa64Zfr0Sha3, IdAa64Zfr0Sm4,
-    IdAa64Zfr0SveVer, L1ICachePolicy, MIDR_EL1, MainIdRegister, MemoryModelFeatureRegister0,
+    IdAa64Zfr0SveVer, L1ICachePolicy, MIDR_EL1, MainIdRegister,
     MultiprocessorAffinityRegister as Mpidr,
 };
 use libc::stdio::FILE;
@@ -730,12 +730,10 @@ pub(super) unsafe fn arm64_feature_init() {
 
         // Check the size of the VMID.
         match mmfr1.try_vmid_bits() {
-            Err(_) => {
-                // The value printed is ID_AA64MMFR0_EL1's ASID field.
+            Err(invalid) => {
                 kprint!(
                     "ARM: warning, unrecognized VMID width value ({:u}) in ID_AA64MMFR1_EL1\n",
-                    (mmfr0.bits() & MemoryModelFeatureRegister0::ASID_BITS_MASK)
-                        >> MemoryModelFeatureRegister0::ASID_BITS_SHIFT
+                    invalid.0
                 );
                 // default to 8 bits
                 mmu_features.vmid_width = arm64_asid_width::ASID_8;
@@ -947,12 +945,11 @@ pub(super) unsafe fn arm64_feature_debug(full: bool) {
             i32::from(cache_features.dic)
         );
         dprintf!(INFO, "ARM icache type: {}\n", if cache_features.pipt { "PIPT" } else { "VIPT" });
-        // The width printed is the ASID width.
-        debug_assert!(mmu_features.asid_width != arm64_asid_width::UNKNOWN);
+        debug_assert!(mmu_features.vmid_width != arm64_asid_width::UNKNOWN);
         dprintf!(
             INFO,
             "ARM VMID width {}\n",
-            if mmu_features.asid_width == arm64_asid_width::ASID_16 { "16" } else { "8" }
+            if mmu_features.vmid_width == arm64_asid_width::ASID_16 { "16" } else { "8" }
         );
         dprintf!(
             INFO,
