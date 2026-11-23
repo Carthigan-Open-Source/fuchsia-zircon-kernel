@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
 load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library_zx")
 load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 
@@ -20,6 +21,56 @@ exports_files(
     visibility = ["//zircon/system/ulib/trace-engine/test:__pkg__"],
 )
 
+# Header-only source package for use by trace-provider:handler,
+# which is engine-agnostic.
+idk_cc_source_library(
+    name = "trace-engine-headersonly",
+    srcs = ["include/lib/trace-engine/buffer_internal.h"],
+    hdrs = [
+        "include/lib/trace-engine/context.h",
+        "include/lib/trace-engine/fields.h",
+        "include/lib/trace-engine/handler.h",
+        "include/lib/trace-engine/instrumentation.h",
+        "include/lib/trace-engine/types.h",
+    ],
+    api_area = "Diagnostics",
+    category = "partner",
+    idk_name = "trace-engine-headersonly",
+    public_configs = [":trace_engine_include"],  # For bazel2gn conversion only.
+    stable = True,
+    visibility = [
+        "//zircon/system/ulib/trace:__pkg__",
+        "//zircon/system/ulib/trace-provider:__pkg__",
+        "//zircon/system/ulib/trace-reader:__pkg__",
+        "//zircon/system/ulib/trace-vthread:__pkg__",
+    ],
+    deps = [
+        # <trace-engine/handler.h> has #include <lib/async/dispatcher.h>.
+        "//sdk/lib/async",
+    ],
+)
+
+# We build trace-engine in two different ways:
+#
+# 1) Shared library
+#      Most users should use this version. The trace-engine library keeps a fair amount of state:
+#    buffer management, the current state of the trace, several caches etc. If we distribute tracing
+#    only as a static library, each shared library that includes tracing will get its own copy of
+#    the tracing state. When we start a trace, only the trace-engine linked directly into the main
+#    executable would start.
+#
+#      Distributing a shared library ensures that the dynamic linker will load the library once, and
+#    each library that uses tracing will point to the same trace-engine state.
+#
+#      While most in tree components don't extensively use shared libraries that include tracing, the
+#    main exception is drivers. The driver host is capable of tracing, and multiple drivers, which
+#    are also capable of tracing, can be dynamically loaded into a single driver host. When a driver
+#    host starts tracing, we need to ensure the included drivers also start tracing.
+#
+# In the toolchain that matches Bazel's build configuration, use the
+# Bazel-built library. See //build/bazel/bazel_shared_library.gni.
+# TODO(https://fxbug.dev/570694755): Verify whether trace-engine should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+# @bazel2gn:raw_attribute:bazel_target = ":trace-engine_gn_outputs"
 idk_cc_shared_library_zx(
     name = "trace-engine",
     srcs = [
@@ -58,6 +109,7 @@ idk_cc_shared_library_zx(
         "//src/graphics:__subpackages__",
         "//src/lib/ddk:__pkg__",
         "//src/lib/trace/rust:__pkg__",
+        "//src/memory/attribution/monitor:__pkg__",
         "//src/performance:__subpackages__",
         "//src/storage:__subpackages__",
         "//src/zircon:__subpackages__",
@@ -71,11 +123,29 @@ idk_cc_shared_library_zx(
     ],
 )
 
-# Header-only source package for use by trace-provider:handler,
-# which is engine-agnostic.
-idk_cc_source_library(
-    name = "trace-engine-headersonly",
-    srcs = ["include/lib/trace-engine/buffer_internal.h"],
+# 2) Static library
+#       We produce a static library version of trace-engine for (currently) one special case: magma.
+#     Unlike components which get packaged and run with the shared libraries they were built with,
+#     the vulkan icds get loaded at runtime into an application with mostly-arbitrary library
+#     versions. Since there's no guarantee of the trace-engine abi in this environment, magma
+#     instead statically links against the trace-engine libraries so that it can safely trace with a
+#     known implementation of trace-engine.
+# TODO(https://fxbug.dev/570694755): Verify whether trace-engine-static should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_static_library_zx(
+    name = "trace-engine-static",
+    srcs = [
+        "buffer.cc",
+        "buffer.h",
+        "context.cc",
+        "context_api.cc",
+        "context_impl.h",
+        "engine.cc",
+        "hash_table.h",
+        "include/lib/trace-engine/buffer_internal.h",
+        "nonce.cc",
+        "rolling_buffer.cc",
+        "rolling_buffer.h",
+    ],
     hdrs = [
         "include/lib/trace-engine/context.h",
         "include/lib/trace-engine/fields.h",
@@ -83,17 +153,17 @@ idk_cc_source_library(
         "include/lib/trace-engine/instrumentation.h",
         "include/lib/trace-engine/types.h",
     ],
-    api_area = "Diagnostics",
-    category = "partner",
-    idk_name = "trace-engine-headersonly",
-    stable = True,
-    visibility = [
-        "//zircon/system/ulib/trace:__pkg__",
-        "//zircon/system/ulib/trace-provider:__pkg__",
-        "//zircon/system/ulib/trace-reader:__pkg__",
-        "//zircon/system/ulib/trace-vthread:__pkg__",
+    defines = ["STATIC_LIBRARY"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//zircon/system/ulib/zx",
     ],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
+        ":trace-engine-headersonly",
+
         # <trace-engine/handler.h> has #include <lib/async/dispatcher.h>.
         "//sdk/lib/async",
     ],
@@ -101,9 +171,6 @@ idk_cc_source_library(
 
 # Header-only source package for use by exported trace-reader package.
 # This code also runs on the host.
-# //zircon/system/ulib/trace-engine is not yet bazel2gn-synced; keep synced
-# manually with BUILD.gn until the package is migrated.
-# @bazel2gn:skip
 fx_cc_source_library_zx(
     name = "trace-engine-headers-for-reader",
     hdrs = [
