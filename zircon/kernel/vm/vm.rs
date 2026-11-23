@@ -248,12 +248,6 @@ pub fn vm_using_virtual_heap() -> bool {
     unsafe { *USING_VIRTUAL_HEAP.get_unchecked() }
 }
 
-/// C++ FFI entry point for [`vm_using_virtual_heap`].
-#[unsafe(export_name = "vm_using_virtual_heap")]
-extern "C" fn rust_vm_using_virtual_heap() -> bool {
-    vm_using_virtual_heap()
-}
-
 /// Request the heap dimensions.
 ///
 /// Must not be called before `vm_init_preheap` has completed. Panics if the virtual heap is not
@@ -266,12 +260,6 @@ pub fn vm_get_kernel_heap_base() -> usize {
     unsafe { KERNEL_HEAP_VMAR.get_unchecked() }.base().0
 }
 
-/// C++ FFI entry point for [`vm_get_kernel_heap_base`].
-#[unsafe(export_name = "vm_get_kernel_heap_base")]
-extern "C" fn rust_vm_get_kernel_heap_base() -> usize {
-    vm_get_kernel_heap_base()
-}
-
 /// Request the heap dimensions.
 ///
 /// Must not be called before `vm_init_preheap` has completed. Panics if the virtual heap is not
@@ -282,12 +270,6 @@ pub fn vm_get_kernel_heap_size() -> usize {
     // SAFETY: `USING_VIRTUAL_HEAP` is only initialized to `true` in `vm_init_preheap` after
     // `KERNEL_HEAP_VMAR` has been initialized, and `KERNEL_HEAP_VMAR` is never destroyed.
     unsafe { KERNEL_HEAP_VMAR.get_unchecked() }.size()
-}
-
-/// C++ FFI entry point for [`vm_get_kernel_heap_size`].
-#[unsafe(export_name = "vm_get_kernel_heap_size")]
-extern "C" fn rust_vm_get_kernel_heap_size() -> usize {
-    vm_get_kernel_heap_size()
 }
 
 /// Initializes basic VM data structures and reserves the kernel virtual heap VMAR prior to heap

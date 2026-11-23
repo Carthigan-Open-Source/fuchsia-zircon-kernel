@@ -81,13 +81,6 @@ __BEGIN_CDECLS
 // return a pointer to the zero page
 __CONST vm_page_t* vm_get_zero_page();
 
-// Whether the virtual heap is enabled.
-__CONST bool vm_using_virtual_heap();
-
-// Request the heap dimensions.
-__CONST vaddr_t vm_get_kernel_heap_base();
-__CONST size_t vm_get_kernel_heap_size();
-
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
