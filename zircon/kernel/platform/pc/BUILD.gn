@@ -8,21 +8,10 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("pc") {
-  public_deps = [ ":headers" ]
-
   deps = [
     ":platform_pc",
     "//zircon/kernel/dev/hw_rng/intel_rng",
   ]
-}
-
-library_headers("headers") {
-  headers = [
-    "platform/pc.h",
-    "platform/pc/timer.h",
-  ]
-
-  public_deps = [ "//zircon/kernel/arch/x86:headers" ]
 }
 
 group("kernel-tests") {
