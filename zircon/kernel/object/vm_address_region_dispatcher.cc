@@ -40,19 +40,3 @@ VmAddressRegionDispatcher::VmAddressRegionDispatcher(fbl::RefPtr<VmAddressRegion
 IMPLEMENT_DISPATCHER_RUST_STATE(VmAddressRegionDispatcher,
                                 rust_vm_address_region_dispatcher_state_get_lock,
                                 rust_vm_address_region_dispatcher_state_destroy)
-
-zx_status_t VmAddressRegionDispatcher::Create(fbl::RefPtr<VmAddressRegion> vmar,
-                                              arch_mmu_flags_t base_arch_mmu_flags,
-                                              KernelHandle<VmAddressRegionDispatcher>* handle,
-                                              zx_rights_t* rights) {
-  ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>> uninit_handle;
-  ffi::Uninitialized<zx_rights_t> uninit_rights;
-  zx_status_t status = rust_vmar_dispatcher_create(fbl::ExportToRawPtr(&vmar), base_arch_mmu_flags,
-                                                   &uninit_handle, &uninit_rights);
-  if (status != ZX_OK) {
-    return status;
-  }
-  *handle = ktl::move(uninit_handle.Get());
-  *rights = uninit_rights.Get();
-  return ZX_OK;
-}

@@ -59,8 +59,6 @@ zx_signals_t cpp_dispatcher_poll_signals(const Dispatcher* disp);
 
 template <typename T>
 struct DispatchTag;
-template <typename T>
-struct CanaryTag;
 
 // We suppress -Winvalid-offsetof because Dispatcher has virtual functions,
 // making its subclasses a non-standard-layout class. While offsetof on
@@ -107,20 +105,8 @@ struct CanaryTag;
     static constexpr zx_obj_type_t ID = E; \
   };
 
-#define DECLARE_SOLO_DISPTAG(T, M)                   \
-  class T;                                           \
-  template <>                                        \
-  struct CanaryTag<T> {                              \
-    static constexpr uint32_t magic = fbl::magic(M); \
-  };
-
-DECLARE_SOLO_DISPTAG(ProcessDispatcher, "PROC")
 DECLARE_DISPTAG(VmObjectDispatcher, ZX_OBJ_TYPE_VMO)
-DECLARE_DISPTAG(ChannelDispatcher, ZX_OBJ_TYPE_CHANNEL)
-DECLARE_DISPTAG(SocketDispatcher, ZX_OBJ_TYPE_SOCKET)
-DECLARE_DISPTAG(IoBufferDispatcher, ZX_OBJ_TYPE_IOB)
 
-#undef DECLARE_SOLO_DISPTAG
 #undef DECLARE_DISPTAG
 
 extern "C" {
@@ -413,44 +399,6 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
 
   // Used to store this dispatcher on the dispatcher deleter list.
   fbl::SinglyLinkedListNodeState<Dispatcher*> deleter_ll_;
-};
-
-// SoloDispatchers stand alone. Since they have no peer to coordinate with, they
-// directly contain their state lock. This is a CRTP template type to permit
-// the lock validator to distinguish between locks in different subclasses of
-// SoloDispatcher.
-template <typename Self, zx_rights_t def_rights, zx_signals_t extra_signals = 0u,
-          lockdep::LockFlags Flags = lockdep::LockFlagsNone>
-class SoloDispatcher : public Dispatcher {
- public:
-  static constexpr zx_rights_t default_rights() { return def_rights; }
-
-  // At construction, the object is asserting |signals|.
-  explicit SoloDispatcher(zx_signals_t signals = 0u) : Dispatcher(signals) {}
-
-  // Related koid is overridden by subclasses, like thread and process.
-  zx_koid_t get_related_koid() const override { return ZX_KOID_INVALID; }
-  bool is_waitable() const final { return default_rights() & ZX_RIGHT_WAIT; }
-
-  zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
-    return UserSignalSelfSolo(this, clear_mask, set_mask, extra_signals);
-  }
-
-  zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) final {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
- protected:
-  Lock<CriticalMutex>* get_lock() const final { return &lock_; }
-
-  const fbl::Canary<CanaryTag<Self>::magic> canary_;
-
-  // This is a CriticalMutex to avoid lock thrash caused by a thread becoming
-  // preempted while holding the lock.  The critical sections guarded by this
-  // lock are typically short, but may be quite long in the worst case.  Using
-  // CriticalMutex here allows us to avoid thrash in common case while
-  // preserving system responsiveness in the worst case.
-  mutable DECLARE_CRITICAL_MUTEX(SoloDispatcher, Flags) lock_;
 };
 
 // DownCastDispatcher checks if a const Dispatcher* points to a

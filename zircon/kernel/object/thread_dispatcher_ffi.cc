@@ -14,21 +14,6 @@
 static_assert(sizeof(ThreadDispatcher::CoreThreadObservation) == 2 * sizeof(uintptr_t));
 static_assert(alignof(ThreadDispatcher::CoreThreadObservation) == alignof(uintptr_t));
 
-// The blocked reason crosses the FFI as a raw uint32_t in both directions (SetBlockedReason and
-// rust_thread_dispatcher_set_blocked_reason), and the mapping to zx_thread_state_t lives on the
-// Rust side, so the C++ enum is held to the Rust numbering here.
-// LINT.IfChange(thread_blocked)
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::NONE) == 0);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::EXCEPTION) == 1);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::SLEEPING) == 2);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::FUTEX) == 3);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::PORT) == 4);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::CHANNEL) == 5);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::WAIT_ONE) == 6);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::WAIT_MANY) == 7);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::INTERRUPT) == 8);
-static_assert(static_cast<uint32_t>(ThreadDispatcher::Blocked::PAGER) == 9);
-// LINT.ThenChange(//zircon/kernel/object/thread_dispatcher.rs:Blocked)
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

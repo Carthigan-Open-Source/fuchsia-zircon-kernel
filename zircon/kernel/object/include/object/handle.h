@@ -7,54 +7,11 @@
 #ifndef ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_HANDLE_H_
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_HANDLE_H_
 
-#include <zircon/types.h>
-
-#include <fbl/macros.h>
 #include <fbl/ref_ptr.h>
-#include <ktl/unique_ptr.h>
 #include <ktl/utility.h>
 
 class Dispatcher;
 class Handle;
-
-template <typename T>
-class KernelHandle;
-
-extern "C" {
-Handle* rust_handle_make(Dispatcher* dispatcher, zx_rights_t rights);
-void rust_handle_destroy(Handle* handle);
-}
-
-// Callable object for destroying uniquely owned handles.
-struct HandleDestroyer {
-  void operator()(Handle*);
-};
-
-// HandleOwner wraps a Handle in a unique_ptr that has single
-// ownership of the Handle and deletes it whenever it falls out of scope.
-using HandleOwner = ktl::unique_ptr<Handle, HandleDestroyer>;
-
-// A Handle is how a specific process refers to a specific Dispatcher.
-class Handle final {
- public:
-  // Handle should never be created by anything other than Make.
-  static HandleOwner Make(KernelHandle<Dispatcher> kernel_handle, zx_rights_t rights);
-
- private:
-  DISALLOW_COPY_ASSIGN_AND_MOVE(Handle);
-
-  // Handle should never be destroyed by anything other than rust_handle_destroy.
-  ~Handle() = default;
-};
-
-// This can't be defined directly in the HandleDestroyer struct definition
-// because Handle is an incomplete type at that point.
-inline void HandleDestroyer::operator()(Handle* handle) {
-  // ktl::unique_ptr only calls its deleter when the pointer is non-null.
-  // Still, we double check.
-  DEBUG_ASSERT(handle != nullptr);
-  rust_handle_destroy(handle);
-}
 
 // A minimal wrapper around a Dispatcher which is owned by the kernel.
 //
@@ -62,7 +19,7 @@ inline void HandleDestroyer::operator()(Handle* handle) {
 //   1. Create a KernelHandle on the stack (cannot fail)
 //   2. Move the RefPtr<Dispatcher> into the KernelHandle (cannot fail)
 //   3. When ready to give the handle to a process, upgrade the KernelHandle
-//      to a full HandleOwner via Handle::Make() (can fail)
+//      to a HandleOwner on the Rust side (can fail)
 //
 // This sequence ensures that the Dispatcher's on_zero_handles() method is
 // called even if errors occur during or before HandleOwner creation, which
@@ -115,5 +72,10 @@ class KernelHandle {
 
   fbl::RefPtr<T> dispatcher_;
 };
+
+// KernelHandle<Dispatcher> is passed by pointer across the FFI boundary and mirrored by the Rust
+// `KernelHandle<Dispatcher>` in handle.rs.
+static_assert(sizeof(KernelHandle<Dispatcher>) == 8);
+static_assert(alignof(KernelHandle<Dispatcher>) == 8);
 
 #endif  // ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_HANDLE_H_

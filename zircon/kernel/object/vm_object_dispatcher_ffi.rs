@@ -12,7 +12,7 @@ use core::ffi::c_char;
 use core::mem::MaybeUninit;
 use fbl::RefPtr;
 use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, ZX_OK, zx_rights_t, zx_status_t};
+use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
@@ -58,36 +58,6 @@ pub unsafe extern "C" fn rust_vm_object_dispatcher_state_init(
             VmObjectDispatcherState::init(dispatcher, vmo, stream_size_mgr, initial_mutability),
             state,
         );
-    }
-}
-
-/// Creates a `VmObjectDispatcher` from C++.
-///
-/// # Safety
-///
-/// `raw_vmo` must be a valid non-null `VmObject` pointer with ownership of one `RefPtr` count
-/// transferred. `out_handle` and `out_rights` must point to valid uninitialized memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_object_dispatcher_create(
-    raw_vmo: *mut VmObject,
-    stream_size: u64,
-    initial_mutability: InitialMutability,
-    out_handle: *mut MaybeUninit<KernelHandle<VmObjectDispatcher>>,
-    out_rights: *mut MaybeUninit<zx_rights_t>,
-) -> zx_status_t {
-    // SAFETY: Caller transfers ownership of one `RefPtr` reference count in `raw_vmo`.
-    let vmo = unsafe { RefPtr::from_raw(raw_vmo) };
-    match VmObjectDispatcher::create(&vmo, stream_size, initial_mutability) {
-        Ok((handle, rights)) => {
-            // SAFETY: Caller guarantees `out_handle` and `out_rights` point to valid
-            // uninitialized memory.
-            unsafe {
-                (*out_handle).write(handle);
-                (*out_rights).write(rights);
-            }
-            ZX_OK
-        }
-        Err(status) => status.into_raw(),
     }
 }
 

@@ -10122,17 +10122,6 @@ pub unsafe extern "C" fn rust_thread_secondary_cpu_init_early(thread: *mut Threa
     unsafe { secondary_cpu_init_early(thread) };
 }
 
-/// Forwards C++ `ThreadDispatcher::GetCurrent`.
-///
-/// # Safety
-///
-/// The calling CPU must have a valid, initialized current [`Thread`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_user_thread() -> *mut crate::object::ThreadDispatcher {
-    // SAFETY: Forwarded from C++ caller in thread context.
-    unsafe { current_user_thread() }
-}
-
 /// Forwards C++ `Thread::SetCpuAffinity`.
 ///
 /// # Safety

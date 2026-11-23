@@ -26,7 +26,6 @@
 class Exceptionate;
 class JobDispatcher;
 class ProcessDispatcher;
-class VmAddressRegionDispatcher;
 
 // These are declared ahead of the class because ProcessDispatcher befriends
 // cpp_process_dispatcher_alloc, and a friend declaration requires the declaration it names to
@@ -45,19 +44,12 @@ void rust_process_dispatcher_state_init(void* state, const ProcessDispatcher* di
                                         const char* name_ptr, size_t name_len, uint32_t flags);
 void rust_process_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_process_dispatcher_state_get_lock(const void* state);
-zx_status_t rust_process_dispatcher_create(
-    JobDispatcher* job, const char* name_ptr, size_t name_len, uint32_t flags,
-    ffi::Uninitialized<KernelHandle<ProcessDispatcher>>* out_handle,
-    ffi::Uninitialized<zx_rights_t>* out_rights,
-    ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* out_vmar_handle,
-    ffi::Uninitialized<zx_rights_t>* out_vmar_rights);
 void rust_process_dispatcher_on_zero_handles(ProcessDispatcher* process);
 zx_koid_t rust_process_dispatcher_get_related_koid(const ProcessDispatcher* process);
 zx_status_t rust_process_dispatcher_get_name(const ProcessDispatcher* process, char* out_name);
 zx_status_t rust_process_dispatcher_set_name(ProcessDispatcher* process, const char* name,
                                              size_t len);
 JobDispatcher* rust_process_dispatcher_job(const ProcessDispatcher* process);
-void rust_process_dispatcher_kill(ProcessDispatcher* process, int64_t retcode);
 Exceptionate* rust_process_dispatcher_debug_exceptionate(ProcessDispatcher* process);
 ShareableProcessState* rust_process_dispatcher_shareable_state(const ProcessDispatcher* process);
 ProcessDispatcher* rust_process_dispatcher_lookup_process_by_id(zx_koid_t koid);
@@ -70,17 +62,6 @@ void rust_process_dispatcher_on_process_start_for_job_debugger(
 // the C++ callers that remain.
 class ProcessDispatcher final : public Dispatcher {
  public:
-  static zx_status_t Create(fbl::RefPtr<JobDispatcher> job, ktl::string_view name, uint32_t flags,
-                            KernelHandle<ProcessDispatcher>* handle, zx_rights_t* rights,
-                            KernelHandle<VmAddressRegionDispatcher>* root_vmar_handle,
-                            zx_rights_t* root_vmar_rights);
-
-  static ProcessDispatcher* GetCurrent() {
-    ThreadDispatcher* current = ThreadDispatcher::GetCurrent();
-    DEBUG_ASSERT(current);
-    return current->process();
-  }
-
   // Dispatcher implementation
   zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_PROCESS; }
   void on_zero_handles() final { rust_process_dispatcher_on_zero_handles(this); }
@@ -112,8 +93,6 @@ class ProcessDispatcher final : public Dispatcher {
   [[nodiscard]] zx_status_t set_name(const char* name, size_t len) final {
     return rust_process_dispatcher_set_name(this, name, len);
   }
-
-  void Kill(int64_t retcode) { rust_process_dispatcher_kill(this, retcode); }
 
   Exceptionate* debug_exceptionate() { return rust_process_dispatcher_debug_exceptionate(this); }
 

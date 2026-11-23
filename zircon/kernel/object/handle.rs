@@ -929,47 +929,6 @@ impl<'a> core::borrow::Borrow<Handle> for &HandleRef<'a> {
     }
 }
 
-// C-compatible FFI exported symbols.
-
-/// Allocates and creates a new `Handle` pointing to `dispatcher` with the specified `rights`.
-///
-/// # Safety
-/// `dispatcher` must be a valid, non-null pointer to an initialized `Dispatcher` or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_make(
-    dispatcher: *const Dispatcher,
-    rights: zx_rights_t,
-) -> *mut Handle {
-    if dispatcher.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: dispatcher is a valid non-null raw pointer.
-    let disp_ref = unsafe { &*dispatcher };
-    let Some((addr, base_value)) = HandleTableArena::alloc(disp_ref, "new") else {
-        return core::ptr::null_mut();
-    };
-    HANDLE_COUNT_MADE.add(1);
-    HANDLE_COUNT_LIVE.add(1);
-    // SAFETY: Ownership of the dispatcher reference count is transferred by C++ caller upon
-    // non-null return.
-    let ref_ptr = unsafe { RefPtr::from_raw(dispatcher) };
-    // SAFETY: `addr` is an allocated slot from `HandleTableArena`.
-    unsafe { Handle::init_slot(addr, ref_ptr, rights, base_value).as_ptr() }
-}
-
-/// Destroys a handle and returns its memory to the handle table arena.
-///
-/// # Safety
-/// `handle` must be a valid pointer to an allocated `Handle` or null. Must not be called
-/// more than once for the same handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_destroy(handle: *mut Handle) {
-    // SAFETY: `handle` is either null or a valid pointer to an allocated `Handle`.
-    if let Some(owner) = unsafe { HandleOwner::from_raw(handle) } {
-        drop(owner);
-    }
-}
-
 /// Tests for Handle and KernelHandle.
 #[cfg(ktest)]
 #[unittest::suite(name = "handle")]

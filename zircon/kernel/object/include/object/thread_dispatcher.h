@@ -64,51 +64,18 @@ zx_status_t rust_thread_dispatcher_set_name(const ThreadDispatcher* thread, cons
                                             size_t len);
 zx_status_t rust_thread_dispatcher_get_name(const ThreadDispatcher* thread,
                                             char (*out_name)[ZX_MAX_NAME_LEN]);
-void rust_thread_dispatcher_kill(const ThreadDispatcher* thread);
-zx_status_t rust_thread_dispatcher_suspend(const ThreadDispatcher* thread);
-void rust_thread_dispatcher_resume(const ThreadDispatcher* thread);
 bool rust_thread_dispatcher_handle_single_shot_exception(
     ThreadDispatcher* thread, Exceptionate* exceptionate, zx_excp_type_t exception_type,
     const arch_exception_context_t* arch_context);
 
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
-
-uint32_t rust_thread_dispatcher_set_blocked_reason(uint32_t reason);
 }
 
 class ThreadDispatcher final : public Dispatcher {
  public:
-  // When in a blocking syscall, or blocked in an exception, the blocking reason.
-  // There is one of these for each syscall marked "blocking".
-  // See //zircon/vdso.
-  enum class Blocked : uint32_t {
-    // Not blocked.
-    NONE,
-    // The thread is blocked in an exception.
-    EXCEPTION,
-    // The thread is sleeping (zx_nanosleep).
-    SLEEPING,
-    // zx_futex_wait
-    FUTEX,
-    // zx_port_wait
-    PORT,
-    // zx_channel_call
-    CHANNEL,
-    // zx_object_wait_one
-    WAIT_ONE,
-    // zx_object_wait_many
-    WAIT_MANY,
-    // zx_interrupt_wait
-    INTERRUPT,
-    // pager
-    PAGER,
-  };
-
   using EntryState = UserEntryState;
 
   ~ThreadDispatcher();
-
-  static ThreadDispatcher* GetCurrent() { return rust_thread_current_user_thread(); }
 
   // Asserts that the Rust ThreadDispatcherState's canary is valid.
   void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
@@ -133,13 +100,6 @@ class ThreadDispatcher final : public Dispatcher {
   // Sets whether or not this is the initial thread in its process.
   // Should only be called by ProcessDispatcher upon adding the initialized thread.
   void set_is_initial_thread(bool is_initial_thread) { is_initial_thread_ = is_initial_thread; }
-
-  void Kill() { rust_thread_dispatcher_kill(this); }
-
-  // Suspends the thread.
-  // Returns ZX_OK on success, or ZX_ERR_BAD_STATE iff the thread is dying or dead.
-  zx_status_t Suspend() { return rust_thread_dispatcher_suspend(this); }
-  void Resume() { rust_thread_dispatcher_resume(this); }
 
   // accessors
   ProcessDispatcher* process() const { return rust_thread_dispatcher_get_process(this); }
@@ -173,25 +133,6 @@ class ThreadDispatcher final : public Dispatcher {
                                  const arch_exception_context_t& context) TA_EXCL(get_lock()) {
     return rust_thread_dispatcher_handle_single_shot_exception(this, exceptionate, exception_type,
                                                                &context);
-  }
-
-  // Blocking syscalls, once they commit to a path that will likely block the
-  // thread, use this helper class to properly set/restore |blocked_reason_|.
-  class AutoBlocked final {
-   public:
-    explicit AutoBlocked(Blocked reason)
-        : prev_reason_(ThreadDispatcher::SetBlockedReason(reason)) {
-      DEBUG_ASSERT(reason != Blocked::NONE);
-    }
-    ~AutoBlocked() { ThreadDispatcher::SetBlockedReason(prev_reason_); }
-
-   private:
-    const Blocked prev_reason_;
-  };
-
-  static Blocked SetBlockedReason(Blocked reason) {
-    return static_cast<Blocked>(
-        rust_thread_dispatcher_set_blocked_reason(static_cast<uint32_t>(reason)));
   }
 
   class CoreThreadObservation {

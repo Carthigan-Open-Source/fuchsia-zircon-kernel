@@ -47,20 +47,3 @@ VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
 
 IMPLEMENT_DISPATCHER_RUST_STATE(VmObjectDispatcher, rust_vm_object_dispatcher_state_get_lock,
                                 rust_vm_object_dispatcher_state_destroy)
-
-zx_status_t VmObjectDispatcher::Create(fbl::RefPtr<VmObject> vmo, uint64_t stream_size,
-                                       InitialMutability initial_mutability,
-                                       KernelHandle<VmObjectDispatcher>* handle,
-                                       zx_rights_t* rights) {
-  ffi::Uninitialized<KernelHandle<VmObjectDispatcher>> uninit_handle;
-  ffi::Uninitialized<zx_rights_t> uninit_rights;
-  zx_status_t status = rust_vm_object_dispatcher_create(fbl::ExportToRawPtr(&vmo), stream_size,
-                                                        std::to_underlying(initial_mutability),
-                                                        &uninit_handle, &uninit_rights);
-  if (status != ZX_OK) {
-    return status;
-  }
-  *handle = ktl::move(uninit_handle.Get());
-  *rights = uninit_rights.Get();
-  return ZX_OK;
-}

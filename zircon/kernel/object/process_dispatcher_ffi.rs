@@ -10,13 +10,12 @@ use super::handle_table::HandleTable;
 use super::job_dispatcher::JobDispatcher;
 use super::process_dispatcher::{ProcessDispatcher, ProcessDispatcherState, ShareableProcessState};
 use super::thread_dispatcher::ThreadDispatcher;
-use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
 use crate::arch_rs::ArchExceptionContext;
 use crate::vm::vm_aspace::{ShareOpt, VmAspace};
 use core::mem::MaybeUninit;
 use fbl::RefPtr;
 use zx_status::Status;
-use zx_types::{zx_koid_t, zx_rights_t, zx_status_t, zx_vaddr_t};
+use zx_types::{zx_koid_t, zx_status_t, zx_vaddr_t};
 
 unsafe extern "C" {
     /// Allocates and constructs a `ProcessDispatcher`, initializing `out_handle` with a
@@ -162,42 +161,6 @@ pub unsafe extern "C" fn rust_process_dispatcher_state_init(
     }
 }
 
-/// Creates a new `ProcessDispatcher` and its root VMAR dispatcher.
-///
-/// # Safety
-///
-/// `job` must carry an acquired reference count. `name_ptr` must point to `name_len` readable
-/// bytes. All out pointers must point to valid uninitialized memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_process_dispatcher_create(
-    job: *mut JobDispatcher,
-    name_ptr: *const core::ffi::c_char,
-    name_len: usize,
-    flags: u32,
-    out_handle: *mut MaybeUninit<KernelHandle<ProcessDispatcher>>,
-    out_rights: *mut MaybeUninit<zx_rights_t>,
-    out_vmar_handle: *mut MaybeUninit<KernelHandle<VmAddressRegionDispatcher>>,
-    out_vmar_rights: *mut MaybeUninit<zx_rights_t>,
-) -> zx_status_t {
-    // SAFETY: The caller transferred a reference count on `job` and guarantees `name_ptr` is
-    // readable for `name_len` bytes whenever `name_len > 0`.
-    let (job, name) =
-        unsafe { (RefPtr::from_raw(job), zr::slice_from_raw_parts(name_ptr.cast(), name_len)) };
-    match ProcessDispatcher::create(job, name, flags) {
-        Ok((handle, rights, vmar_handle, vmar_rights)) => {
-            // SAFETY: The caller guarantees all out pointers are valid for writes.
-            unsafe {
-                (*out_handle).write(handle);
-                (*out_rights).write(rights);
-                (*out_vmar_handle).write(vmar_handle);
-                (*out_vmar_rights).write(vmar_rights);
-            }
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
 /// Runs the shutdown sequence for a process whose last handle closed before it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_process_dispatcher_on_zero_handles(process: &ProcessDispatcher) {
@@ -247,12 +210,6 @@ pub unsafe extern "C" fn rust_process_dispatcher_set_name(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_process_dispatcher_job(process: &ProcessDispatcher) -> *mut JobDispatcher {
     RefPtr::into_raw(process.job().clone()).cast_mut()
-}
-
-/// Kills the process with `retcode`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_process_dispatcher_kill(process: &ProcessDispatcher, retcode: i64) {
-    process.kill(retcode);
 }
 
 /// Returns the process's debug `Exceptionate`.

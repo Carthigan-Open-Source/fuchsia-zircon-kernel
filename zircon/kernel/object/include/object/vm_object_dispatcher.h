@@ -34,10 +34,6 @@ void rust_vm_object_dispatcher_state_init(void* state, const VmObjectDispatcher*
 void rust_vm_object_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_vm_object_dispatcher_state_get_lock(const void* state);
 
-zx_status_t rust_vm_object_dispatcher_create(
-    VmObject* raw_vmo, uint64_t stream_size, uint32_t initial_mutability,
-    ffi::Uninitialized<KernelHandle<VmObjectDispatcher>>* out_handle,
-    ffi::Uninitialized<zx_rights_t>* out_rights);
 const fbl::RefPtr<VmObject>* rust_vm_object_dispatcher_get_vmo(const VmObjectDispatcher* disp);
 void rust_vm_object_dispatcher_on_zero_child(VmObjectDispatcher* disp);
 void rust_vm_object_dispatcher_on_zero_handles(VmObjectDispatcher* disp);
@@ -56,9 +52,6 @@ class VmObjectDispatcher final : public Dispatcher, public VmObjectChildObserver
   };
   // LINT.ThenChange(//zircon/kernel/object/vm_object_dispatcher.rs:InitialMutability)
 
-  static zx_status_t Create(fbl::RefPtr<VmObject> vmo, uint64_t stream_size,
-                            InitialMutability initial_mutability,
-                            KernelHandle<VmObjectDispatcher>* handle, zx_rights_t* rights);
   ~VmObjectDispatcher() final;
 
   // VmObjectChildObserver implementation.

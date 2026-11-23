@@ -28,17 +28,10 @@ void rust_vm_address_region_dispatcher_state_init(void* state,
                                                   arch_mmu_flags_t base_arch_mmu_flags);
 void rust_vm_address_region_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_vm_address_region_dispatcher_state_get_lock(const void* state);
-zx_status_t rust_vmar_dispatcher_create(
-    VmAddressRegion* vmar_raw, arch_mmu_flags_t base_arch_mmu_flags,
-    ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* handle_out,
-    ffi::Uninitialized<zx_rights_t>* rights_out);
 }
 
 class VmAddressRegionDispatcher final : public Dispatcher {
  public:
-  static zx_status_t Create(fbl::RefPtr<VmAddressRegion> vmar, arch_mmu_flags_t base_arch_mmu_flags,
-                            KernelHandle<VmAddressRegionDispatcher>* handle, zx_rights_t* rights);
-
   ~VmAddressRegionDispatcher() final;
 
   zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_VMAR; }

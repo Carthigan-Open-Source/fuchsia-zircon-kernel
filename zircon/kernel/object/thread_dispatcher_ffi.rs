@@ -14,9 +14,7 @@ use zx_types::{ZX_MAX_NAME_LEN, zx_excp_type_t, zx_koid_t, zx_status_t};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
-use super::thread_dispatcher::{
-    Blocked, CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState,
-};
+use super::thread_dispatcher::{CoreThreadObservation, ThreadDispatcher, ThreadDispatcherState};
 use crate::arch_rs::{ArchExceptionContext, UserEntryState};
 use crate::kernel::thread::Thread;
 
@@ -163,36 +161,6 @@ pub extern "C" fn rust_thread_dispatcher_get_process(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_dispatcher_assert_canary(thread: &ThreadDispatcher) {
     thread.assert_canary();
-}
-
-/// Kills this thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_kill(thread: &ThreadDispatcher) {
-    thread.kill();
-}
-
-/// Suspends this thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_suspend(thread: &ThreadDispatcher) -> zx_status_t {
-    Status::result_into_raw(thread.suspend())
-}
-
-/// Resumes this thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_dispatcher_resume(thread: &ThreadDispatcher) {
-    thread.resume();
-}
-
-/// Sets the blocked reason of the current thread and returns the previous one.
-///
-/// # Safety
-///
-/// The calling thread must be a user thread, so that `Thread::Current::Get()->user_thread()` is
-/// its live `ThreadDispatcher`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_dispatcher_set_blocked_reason(reason: u32) -> u32 {
-    let reason = Blocked::from_raw(reason).expect("invalid ThreadDispatcher::Blocked");
-    ThreadDispatcher::set_blocked_reason(reason).0
 }
 
 /// Returns a pointer to the thread's core thread spinlock, as a C++ `Lock<SpinLock>`.

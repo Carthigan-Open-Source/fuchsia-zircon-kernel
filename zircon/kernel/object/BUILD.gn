@@ -30,7 +30,6 @@ source_set("object") {
     "fifo_dispatcher_ffi.cc",
     "guest_dispatcher.cc",
     "guest_dispatcher_ffi.cc",
-    "handle.cc",
     "interrupt_dispatcher_ffi.cc",
     "io_buffer_dispatcher.cc",
     "io_buffer_dispatcher_ffi.cc",

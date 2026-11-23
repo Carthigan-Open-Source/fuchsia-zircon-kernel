@@ -506,7 +506,6 @@ zx_status_t rust_thread_detach_and_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
 void rust_thread_secondary_cpu_init_early(Thread* thread);
-ThreadDispatcher* rust_thread_current_user_thread();
 cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
 cpu_num_t rust_thread_last_cpu(const Thread* thread);

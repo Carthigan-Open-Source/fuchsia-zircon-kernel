@@ -1930,33 +1930,35 @@ impl Drop for CoreThreadObservation {
     }
 }
 
-/// The reason a thread is currently blocked, matching C++ `ThreadDispatcher::Blocked`.
-///
-/// The values cross the FFI as raw `u32`s; the `static_assert`s in `thread_dispatcher_ffi.cc`
-/// hold the C++ enum to this numbering.
-// LINT.IfChange(Blocked)
+/// When in a blocking syscall, or blocked in an exception, the blocking reason.
+/// There is one of these for each syscall marked "blocking".
+/// See `//zircon/vdso`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Blocked(pub u32);
+pub struct Blocked(u32);
 
 impl Blocked {
+    /// Not blocked.
     pub const NONE: Self = Self(0);
+    /// The thread is blocked in an exception.
     pub const EXCEPTION: Self = Self(1);
+    /// The thread is sleeping (`zx_nanosleep`).
     pub const SLEEPING: Self = Self(2);
+    /// `zx_futex_wait`.
     pub const FUTEX: Self = Self(3);
+    /// `zx_port_wait`.
     pub const PORT: Self = Self(4);
+    /// `zx_channel_call`.
     pub const CHANNEL: Self = Self(5);
+    /// `zx_object_wait_one`.
     pub const WAIT_ONE: Self = Self(6);
+    /// `zx_object_wait_many`.
     pub const WAIT_MANY: Self = Self(7);
+    /// `zx_interrupt_wait`.
     pub const INTERRUPT: Self = Self(8);
+    /// Pager.
     pub const PAGER: Self = Self(9);
-
-    /// Returns the blocked reason `raw` names, or `None` if it is not a valid discriminant.
-    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
-        if raw <= Self::PAGER.0 { Some(Self(raw)) } else { None }
-    }
 }
-// LINT.ThenChange(//zircon/kernel/object/thread_dispatcher_ffi.cc:thread_blocked)
 
 /// RAII helper that sets the current thread's `blocked_reason` and restores it on drop.
 pub struct AutoBlocked {
