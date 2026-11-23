@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
@@ -23,8 +24,12 @@ test_suite(
     visibility = ["//zircon/system/ulib:__pkg__"],
 )
 
-fx_cc_test_binary(
-    name = "image-format-test",
+# Shared test sources compiled once against the header-only API. Each test
+# binary links this library with one implementation of
+# <lib/image-format/image_format.h>.
+fx_cc_library(
+    name = "test-common",
+    testonly = True,
     srcs = [
         "image-format-coverage-golden-color-spaces.inc",
         "image-format-coverage-golden-constraints.inc",
@@ -35,13 +40,23 @@ fx_cc_test_binary(
         "image-format-test.cc",
         "intel-image-formats.cc",
     ],
-    deps = [
+    implementation_deps = [
         "//sdk/lib/fdio",
         "//sdk/lib/zbi-format",
         "//zircon/system/ulib/fbl",
-        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/image-format:api",
         "//zircon/system/ulib/sysmem-version",
         "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
+)
+
+# Tests the C++ implementation.
+fx_cc_test_binary(
+    name = "image-format-test",
+    deps = [
+        ":test-common",
+        "//zircon/system/ulib/image-format",
     ],
 )
 
@@ -53,13 +68,14 @@ fx_packaged_binary(
 )
 
 # The coverage tests write per-case dumps and replacement goldens (on mismatch)
-# to /custom_artifacts (see update-coverage-goldens.py), so the manifest uses
-# that storage capability.
+# to /custom_artifacts (see update-coverage-goldens.py), so the manifest
+# includes meta/image-format-test.shard.cml for that storage capability.
 fx_component_manifest(
     name = "image-format-test-manifest",
     testonly = True,
     component_name = "image-format-test",
     includes = [
+        "meta/image-format-test.shard.cml",
         "//sdk/lib/syslog:use.shard",
         "//src/sys/test_runners/gtest:zxtest.shard.cml",
     ],

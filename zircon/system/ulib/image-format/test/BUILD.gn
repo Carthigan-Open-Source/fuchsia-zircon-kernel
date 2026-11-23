@@ -2,9 +2,57 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/components.gni")
+import("//build/test.gni")
+
 group("test") {
   testonly = true
-  deps = [ ":image-format-test-package" ]
+  deps = [
+    ":image-format-rust-backed-no-std-test-package",
+    ":image-format-rust-backed-test-package",
+    ":image-format-test-package",
+  ]
+}
+
+# The shared tests (:test-common below), built against a GN-only Rust-backed
+# implementation of <lib/image-format/image_format.h>, in a test package of the
+# same name.
+#
+# The coverage tests write per-case dumps and replacement goldens (on mismatch)
+# to /custom_artifacts (see update-coverage-goldens.py), so each manifest
+# includes meta/image-format-test.shard.cml for that storage capability.
+#
+# Parameters
+#
+#   image_format_lib
+#     The image-format implementation to test.
+template("rust_backed_image_format_test") {
+  _test_target = target_name
+
+  test(_test_target) {
+    output_name = _test_target
+    deps = [
+      ":test-common",
+      invoker.image_format_lib,
+    ]
+  }
+
+  fuchsia_unittest_package("$target_name-package") {
+    package_name = _test_target
+    manifest = "meta/$_test_target.cml"
+    deps = [ ":$_test_target" ]
+  }
+}
+
+# Tests the Rust implementation, via the C++ API, with the std FFI library.
+rust_backed_image_format_test("image-format-rust-backed-test") {
+  image_format_lib = "//zircon/system/ulib/image-format/rust-backed"
+}
+
+# Tests the Rust implementation, via the C++ API, with the no_std FFI library.
+rust_backed_image_format_test("image-format-rust-backed-no-std-test") {
+  image_format_lib =
+      "//zircon/system/ulib/image-format/rust-backed:rust-backed-no-std"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -32,7 +80,8 @@ group("test") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-cc_test_executable("image-format-test") {
+source_set("test-common") {
+  testonly = true
   sources = [
     "image-format-coverage-golden-color-spaces.inc",
     "image-format-coverage-golden-constraints.inc",
@@ -47,9 +96,16 @@ cc_test_executable("image-format-test") {
     "//sdk/lib/fdio",
     "//sdk/lib/zbi-format",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/image-format",
+    "//zircon/system/ulib/image-format:api",
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/zxtest",
+  ]
+}
+
+cc_test_executable("image-format-test") {
+  deps = [
+    ":test-common",
+    "//zircon/system/ulib/image-format",
   ]
   testonly = true
   emit_tool_path = false

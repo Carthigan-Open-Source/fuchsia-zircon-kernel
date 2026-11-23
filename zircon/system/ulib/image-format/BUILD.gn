@@ -4,7 +4,12 @@
 
 group("tests") {
   testonly = true
-  deps = [ "test" ]
+  deps = [
+    "rust/core:tests",
+    "rust/ffi:tests",
+    "rust/fidl:tests",
+    "test",
+  ]
 }
 
 config("api.config") {

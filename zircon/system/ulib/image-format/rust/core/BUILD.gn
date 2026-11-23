@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/rust/rustc_library.gni")
+
+rustc_library("core") {
+  name = "image_format_core"
+  edition = "2024"
+  with_unit_tests = true
+  visibility = [
+    ":*",
+    "//zircon/system/ulib/image-format/rust/*",
+  ]
+  sources = [
+    "src/checked.rs",
+    "src/constraints.rs",
+    "src/error.rs",
+    "src/format_sets/afbc.rs",
+    "src/format_sets/arm_te_linear.rs",
+    "src/format_sets/arm_transaction_elimination.rs",
+    "src/format_sets/goldfish.rs",
+    "src/format_sets/intel_tiled.rs",
+    "src/format_sets/linear.rs",
+    "src/format_sets/mod.rs",
+    "src/format_sets/pvric.rs",
+    "src/image_layout.rs",
+    "src/lib.rs",
+    "src/pixel_format.rs",
+    "src/types.rs",
+  ]
+
+  # This crate is no_std and has no dependencies (not even the FIDL bindings, or
+  # the zbi crate, whose dependencies are built with std), so that it can be
+  # linked into contexts without Rust std, such as hermetic C/C++ static
+  # libraries.
+}
+
+fuchsia_unittest_package("image-format-core-tests") {
+  deps = [ ":core_test" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":image-format-core-tests" ]
+}

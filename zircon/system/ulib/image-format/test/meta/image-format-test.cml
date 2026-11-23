@@ -2,17 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [
-        "//sdk/lib/syslog/use.shard.cml",
-        "//src/sys/test_runners/gtest/zxtest.shard.cml",
-    ],
+    include: [ "//zircon/system/ulib/image-format/test/meta/image-format-test.shard.cml" ],
     program: {
         binary: "bin/image-format-test",
     },
-    use: [
-        {
-            storage: "custom_artifacts",
-            path: "/custom_artifacts",
-        },
-    ],
 }
