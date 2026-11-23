@@ -56,26 +56,6 @@ define_kcounter!(CACHE_SLAB_ALLOCATED, "cache.slab.allocated", Sum);
 define_kcounter!(CACHE_OBJECT_FREED, "cache.object.freed", Sum);
 define_kcounter!(CACHE_SLAB_FREED, "cache.slab.freed", Sum);
 
-fn count_object_allocation() {
-    CACHE_OBJECT_ALLOCATED.add(1);
-}
-
-fn count_slab_allocation() {
-    CACHE_SLAB_ALLOCATED.add(1);
-}
-
-fn count_object_free() {
-    CACHE_OBJECT_FREED.add(1);
-}
-
-fn count_slab_free() {
-    CACHE_SLAB_FREED.add(1);
-}
-
-fn get_processor_count() -> usize {
-    KernelPerCpu::processor_count()
-}
-
 /// Trait for slab allocators (potentially carrying per-instance state) backing an `ObjectCache`.
 ///
 /// # Safety
@@ -274,22 +254,22 @@ impl DefaultAllocator {
 
     /// Increments the object allocation counter.
     pub fn count_object_allocation() {
-        count_object_allocation();
+        CACHE_OBJECT_ALLOCATED.add(1);
     }
 
     /// Increments the object free counter.
     pub fn count_object_free() {
-        count_object_free();
+        CACHE_OBJECT_FREED.add(1);
     }
 
     /// Increments the slab allocation counter.
     pub fn count_slab_allocation() {
-        count_slab_allocation();
+        CACHE_SLAB_ALLOCATED.add(1);
     }
 
     /// Increments the slab free counter.
     pub fn count_slab_free() {
-        count_slab_free();
+        CACHE_SLAB_FREED.add(1);
     }
 }
 
@@ -487,8 +467,7 @@ unsafe impl<T, A: SlabAllocator> MutPtr for UniquePtr<T, A> {}
 /// Marker trait for types whose [`fbl::Recyclable::recycle`] implementation returns the object to
 /// an `ObjectCache<Self, Single, A>`.
 ///
-/// This is the Rust equivalent of C++ `object_cache::Deletable<T, Allocator>`. Use
-/// [`impl_object_cache_deletable!`] to implement both [`fbl::Recyclable`] and
+/// Use [`impl_object_cache_deletable!`] to implement both [`fbl::Recyclable`] and
 /// `ObjectCacheDeletable<A>` for a type.
 ///
 /// # Safety
@@ -502,8 +481,6 @@ pub unsafe trait ObjectCacheDeletable<A: SlabAllocator = DefaultAllocator>:
 
 /// Implements [`fbl::Recyclable`] and [`ObjectCacheDeletable`] for a type allocated from an
 /// `ObjectCache` so it can be held in `fbl::RefPtr<T>`.
-///
-/// This is the Rust equivalent of C++ `object_cache::Deletable<T, Allocator>`.
 #[macro_export]
 macro_rules! impl_object_cache_deletable {
     ($ty:ty) => {
@@ -1472,7 +1449,7 @@ impl<T, A: SlabAllocator> ObjectCache<T, PerCpu, A> {
         reserve_slabs: usize,
         mut factory: impl FnMut() -> A,
     ) -> Result<Self, Status> {
-        let processor_count = get_processor_count();
+        let processor_count = KernelPerCpu::processor_count();
         let cpu_caches = Array::try_new_pin_init(processor_count, || {
             ObjectCache::<T, Single, A>::new_with(reserve_slabs, factory())
         })
