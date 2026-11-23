@@ -288,6 +288,10 @@ pub mod console_tests_rust;
 pub mod control_region_tests;
 
 #[cfg(ktest)]
+#[path = "lib/fbl/tests/kernel.rs"]
+pub mod fbl_name_tests;
+
+#[cfg(ktest)]
 #[path = "lib/io/tests/io_tests.rs"]
 pub mod io_tests;
 

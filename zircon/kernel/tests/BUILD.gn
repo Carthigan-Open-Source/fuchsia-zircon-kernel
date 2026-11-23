@@ -87,7 +87,6 @@ if (toolchain_environment == "kernel") {
       "interrupt_disable_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
-      "range_check_tests.cc",
       "relaxed_atomic_tests.cc",
       "variant_tests.cc",
     ]

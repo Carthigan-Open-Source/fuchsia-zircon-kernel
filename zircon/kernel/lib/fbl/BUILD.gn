@@ -60,20 +60,16 @@ kernel_rust_mod("name_tests_rust") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("kernel-tests") {
+group("kernel-tests") {
   testonly = true
   visibility = [
     ":*",
     "//zircon/kernel/lib:kernel-tests",
   ]
-  sources = [ "name_tests.cc" ]
 
   deps = [
     ":gparena",
-    ":headers",
     ":name_tests_rust",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
   ]
 }
 
