@@ -5,8 +5,12 @@
 #include <lib/image-format/image_format.h>
 #include <lib/sysmem-version/sysmem-version.h>
 #include <lib/zbi-format/graphics.h>
+#include <zircon/assert.h>
 
+#include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include <zxtest/zxtest.h>
 
@@ -3347,4 +3351,291 @@ TEST(ImageFormat, RowBytesMinDivisor) {
   };
   EXPECT_EQ(1u, ImageFormatRowBytesMinDivisor(v1_goldfish));
 }
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+namespace {
+
+// Minimal HLCPP-shaped mock matching `fuchsia::images2::ImageFormat` table observer/getter
+// signatures (`fuchsia.images2` HLCPP bindings are not linked into this Zircon test target).
+struct FakeHlcppRectU {
+  uint32_t x{};
+  uint32_t y{};
+  uint32_t width{};
+  uint32_t height{};
+};
+
+struct FakeHlcppSizeU {
+  uint32_t width{};
+  uint32_t height{};
+};
+
+class FakeHlcppImageFormat final {
+ public:
+  FakeHlcppImageFormat() = default;
+  FakeHlcppImageFormat(const FakeHlcppImageFormat&) = delete;
+  FakeHlcppImageFormat& operator=(const FakeHlcppImageFormat&) = delete;
+  FakeHlcppImageFormat(FakeHlcppImageFormat&&) = default;
+  FakeHlcppImageFormat& operator=(FakeHlcppImageFormat&&) = default;
+
+  bool has_display_rect() const { return display_rect_.has_value(); }
+  const FakeHlcppRectU& display_rect() const {
+    ZX_ASSERT(display_rect_.has_value());
+    return *display_rect_;
+  }
+  FakeHlcppImageFormat& set_display_rect(FakeHlcppRectU value) {
+    display_rect_ = value;
+    return *this;
+  }
+  void clear_display_rect() { display_rect_.reset(); }
+
+  bool has_valid_size() const { return valid_size_.has_value(); }
+  const FakeHlcppSizeU& valid_size() const {
+    ZX_ASSERT(valid_size_.has_value());
+    return *valid_size_;
+  }
+  FakeHlcppImageFormat& set_valid_size(FakeHlcppSizeU value) {
+    valid_size_ = value;
+    return *this;
+  }
+  void clear_valid_size() { valid_size_.reset(); }
+
+  bool has_size() const { return size_.has_value(); }
+  const FakeHlcppSizeU& size() const {
+    ZX_ASSERT(size_.has_value());
+    return *size_;
+  }
+  FakeHlcppImageFormat& set_size(FakeHlcppSizeU value) {
+    size_ = value;
+    return *this;
+  }
+  void clear_size() { size_.reset(); }
+
+ private:
+  std::optional<FakeHlcppRectU> display_rect_;
+  std::optional<FakeHlcppSizeU> valid_size_;
+  std::optional<FakeHlcppSizeU> size_;
+};
+
+// Incomplete duck-typed structs missing required accessors; must be SFINAE-excluded.
+class PartialFakeImageFormat final {
+ public:
+  bool has_display_rect() const { return has_display_rect_; }
+  const FakeHlcppRectU& display_rect() const { return display_rect_; }
+
+ private:
+  bool has_display_rect_ = false;
+  FakeHlcppRectU display_rect_{};
+};
+
+class PartialFakeImageFormatNoDisplayRect final {
+ public:
+  bool has_valid_size() const { return has_valid_size_; }
+  const FakeHlcppSizeU& valid_size() const { return valid_size_; }
+  bool has_size() const { return has_size_; }
+  const FakeHlcppSizeU& size() const { return size_; }
+
+ private:
+  bool has_valid_size_ = false;
+  FakeHlcppSizeU valid_size_{};
+  bool has_size_ = false;
+  FakeHlcppSizeU size_{};
+};
+
+class PartialFakeImageFormatNoValidSize final {
+ public:
+  bool has_display_rect() const { return has_display_rect_; }
+  const FakeHlcppRectU& display_rect() const { return display_rect_; }
+  bool has_size() const { return has_size_; }
+  const FakeHlcppSizeU& size() const { return size_; }
+
+ private:
+  bool has_display_rect_ = false;
+  FakeHlcppRectU display_rect_{};
+  bool has_size_ = false;
+  FakeHlcppSizeU size_{};
+};
+
+template <typename T, typename = void>
+struct CanCallImageFormatDisplayRect : std::false_type {};
+
+template <typename T>
+struct CanCallImageFormatDisplayRect<
+    T, std::void_t<decltype(ImageFormatDisplayRect(std::declval<const T&>()))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct CanCallImageFormatDisplaySize : std::false_type {};
+
+template <typename T>
+struct CanCallImageFormatDisplaySize<
+    T, std::void_t<decltype(ImageFormatDisplaySize(std::declval<const T&>()))>> : std::true_type {};
+
+struct CallDisplayRectFn {
+  template <typename T>
+  auto operator()(T&& v) const -> decltype(ImageFormatDisplayRect(std::forward<T>(v))) {
+    return ImageFormatDisplayRect(std::forward<T>(v));
+  }
+};
+
+struct CallDisplaySizeFn {
+  template <typename T>
+  auto operator()(T&& v) const -> decltype(ImageFormatDisplaySize(std::forward<T>(v))) {
+    return ImageFormatDisplaySize(std::forward<T>(v));
+  }
+};
+
+static_assert(!std::is_copy_constructible_v<FakeHlcppImageFormat>);
+static_assert(!std::is_copy_assignable_v<FakeHlcppImageFormat>);
+
+static_assert(CanCallImageFormatDisplayRect<fuchsia_images2::ImageFormat>::value);
+static_assert(CanCallImageFormatDisplaySize<fuchsia_images2::ImageFormat>::value);
+static_assert(CanCallImageFormatDisplayRect<fuchsia_images2::wire::ImageFormat>::value);
+static_assert(CanCallImageFormatDisplaySize<fuchsia_images2::wire::ImageFormat>::value);
+static_assert(CanCallImageFormatDisplayRect<FakeHlcppImageFormat>::value);
+static_assert(CanCallImageFormatDisplaySize<FakeHlcppImageFormat>::value);
+
+static_assert(std::is_invocable_r_v<fuchsia_math::RectU, CallDisplayRectFn,
+                                    const fuchsia_images2::ImageFormat&>);
+static_assert(std::is_invocable_r_v<fuchsia_math::SizeU, CallDisplaySizeFn,
+                                    const fuchsia_images2::ImageFormat&>);
+static_assert(std::is_invocable_r_v<fuchsia_math::wire::RectU, CallDisplayRectFn,
+                                    const fuchsia_images2::wire::ImageFormat&>);
+static_assert(std::is_invocable_r_v<fuchsia_math::wire::SizeU, CallDisplaySizeFn,
+                                    const fuchsia_images2::wire::ImageFormat&>);
+static_assert(
+    std::is_invocable_r_v<FakeHlcppRectU, CallDisplayRectFn, const FakeHlcppImageFormat&>);
+static_assert(
+    std::is_invocable_r_v<FakeHlcppSizeU, CallDisplaySizeFn, const FakeHlcppImageFormat&>);
+
+static_assert(!CanCallImageFormatDisplayRect<int>::value);
+static_assert(!CanCallImageFormatDisplaySize<int>::value);
+static_assert(!CanCallImageFormatDisplayRect<fuchsia_images2::PixelFormat>::value);
+static_assert(!CanCallImageFormatDisplaySize<fuchsia_images2::PixelFormat>::value);
+static_assert(!CanCallImageFormatDisplayRect<fuchsia_sysmem::wire::ImageFormat2>::value);
+static_assert(!CanCallImageFormatDisplaySize<fuchsia_sysmem::wire::ImageFormat2>::value);
+static_assert(!CanCallImageFormatDisplayRect<std::optional<fuchsia_images2::ImageFormat>>::value);
+static_assert(!CanCallImageFormatDisplaySize<std::optional<fuchsia_images2::ImageFormat>>::value);
+static_assert(!CanCallImageFormatDisplayRect<PartialFakeImageFormat>::value);
+static_assert(!CanCallImageFormatDisplaySize<PartialFakeImageFormat>::value);
+static_assert(!CanCallImageFormatDisplayRect<PartialFakeImageFormatNoDisplayRect>::value);
+static_assert(!CanCallImageFormatDisplaySize<PartialFakeImageFormatNoDisplayRect>::value);
+static_assert(!CanCallImageFormatDisplayRect<PartialFakeImageFormatNoValidSize>::value);
+static_assert(!CanCallImageFormatDisplaySize<PartialFakeImageFormatNoValidSize>::value);
+
+static_assert(!std::is_invocable_v<CallDisplayRectFn, int>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, int>);
+static_assert(!std::is_invocable_v<CallDisplayRectFn, fuchsia_images2::PixelFormat>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, fuchsia_images2::PixelFormat>);
+static_assert(!std::is_invocable_v<CallDisplayRectFn, const fuchsia_sysmem::wire::ImageFormat2&>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, const fuchsia_sysmem::wire::ImageFormat2&>);
+static_assert(!std::is_invocable_v<CallDisplayRectFn, const PartialFakeImageFormat&>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, const PartialFakeImageFormat&>);
+static_assert(!std::is_invocable_v<CallDisplayRectFn, const PartialFakeImageFormatNoDisplayRect&>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, const PartialFakeImageFormatNoDisplayRect&>);
+static_assert(!std::is_invocable_v<CallDisplayRectFn, const PartialFakeImageFormatNoValidSize&>);
+static_assert(!std::is_invocable_v<CallDisplaySizeFn, const PartialFakeImageFormatNoValidSize&>);
+
+}  // namespace
+
+TEST(ImageFormat, DisplayRectAndSizeFallback) {
+  auto expect_all_bindings =
+      [](const char* label, const fuchsia_images2::ImageFormat& natural_format,
+         const FakeHlcppImageFormat& hlcpp_format, uint32_t expected_x, uint32_t expected_y,
+         uint32_t expected_width, uint32_t expected_height) {
+        SCOPED_TRACE(label);
+        const auto natural_rect = ImageFormatDisplayRect(natural_format);
+        EXPECT_EQ(expected_x, natural_rect.x());
+        EXPECT_EQ(expected_y, natural_rect.y());
+        EXPECT_EQ(expected_width, natural_rect.width());
+        EXPECT_EQ(expected_height, natural_rect.height());
+        const auto natural_size = ImageFormatDisplaySize(natural_format);
+        EXPECT_EQ(expected_width, natural_size.width());
+        EXPECT_EQ(expected_height, natural_size.height());
+
+        fidl::Arena arena;
+        const auto wire_format = fidl::ToWire(arena, natural_format);
+        const auto wire_rect = ImageFormatDisplayRect(wire_format);
+        EXPECT_EQ(expected_x, wire_rect.x);
+        EXPECT_EQ(expected_y, wire_rect.y);
+        EXPECT_EQ(expected_width, wire_rect.width);
+        EXPECT_EQ(expected_height, wire_rect.height);
+        const auto wire_size = ImageFormatDisplaySize(wire_format);
+        EXPECT_EQ(expected_width, wire_size.width);
+        EXPECT_EQ(expected_height, wire_size.height);
+
+        const auto hlcpp_rect = ImageFormatDisplayRect(hlcpp_format);
+        EXPECT_EQ(expected_x, hlcpp_rect.x);
+        EXPECT_EQ(expected_y, hlcpp_rect.y);
+        EXPECT_EQ(expected_width, hlcpp_rect.width);
+        EXPECT_EQ(expected_height, hlcpp_rect.height);
+        const auto [hlcpp_width, hlcpp_height] = ImageFormatDisplaySize(hlcpp_format);
+        EXPECT_EQ(expected_width, hlcpp_width);
+        EXPECT_EQ(expected_height, hlcpp_height);
+      };
+
+  fuchsia_images2::ImageFormat natural_format;
+  FakeHlcppImageFormat hlcpp_format;
+
+  // 1. Empty fallback: neither `display_rect`, `valid_size`, nor `size` set -> (0, 0, 0, 0).
+  expect_all_bindings("empty fallback", natural_format, hlcpp_format, 0u, 0u, 0u, 0u);
+  {
+    fuchsia_images2::wire::ImageFormat default_wire_format;
+    EXPECT_EQ(0u, ImageFormatDisplayRect(default_wire_format).x);
+    EXPECT_EQ(0u, ImageFormatDisplayRect(default_wire_format).y);
+    EXPECT_EQ(0u, ImageFormatDisplayRect(default_wire_format).width);
+    EXPECT_EQ(0u, ImageFormatDisplayRect(default_wire_format).height);
+    EXPECT_EQ(0u, ImageFormatDisplaySize(default_wire_format).width);
+    EXPECT_EQ(0u, ImageFormatDisplaySize(default_wire_format).height);
+  }
+
+  // 2. `size` fallback when `valid_size` and `display_rect` are unset.
+  natural_format.size() = {1920u, 1088u};
+  hlcpp_format.set_size({.width = 1920u, .height = 1088u});
+  expect_all_bindings("size only", natural_format, hlcpp_format, 0u, 0u, 1920u, 1088u);
+
+  // 3. `valid_size` fallback takes precedence over `size` (and works when `size` is unset).
+  natural_format.valid_size() = {1912u, 1084u};
+  hlcpp_format.set_valid_size({.width = 1912u, .height = 1084u});
+  expect_all_bindings("valid_size overrides size", natural_format, hlcpp_format, 0u, 0u, 1912u,
+                      1084u);
+
+  natural_format.size().reset();
+  hlcpp_format.clear_size();
+  expect_all_bindings("valid_size only", natural_format, hlcpp_format, 0u, 0u, 1912u, 1084u);
+
+  // 4. `display_rect` (including non-zero `x`/`y`) takes precedence over `valid_size` and `size`
+  //    (and works when `valid_size` and `size` are unset).
+  natural_format.size() = {1920u, 1088u};
+  hlcpp_format.set_size({.width = 1920u, .height = 1088u});
+  natural_format.display_rect() = {4u, 8u, 1900u, 1080u};
+  hlcpp_format.set_display_rect({.x = 4u, .y = 8u, .width = 1900u, .height = 1080u});
+  expect_all_bindings("display_rect overrides valid_size and size", natural_format, hlcpp_format,
+                      4u, 8u, 1900u, 1080u);
+
+  natural_format.valid_size().reset();
+  natural_format.size().reset();
+  hlcpp_format.clear_valid_size();
+  hlcpp_format.clear_size();
+  expect_all_bindings("display_rect only", natural_format, hlcpp_format, 4u, 8u, 1900u, 1080u);
+
+  // 5. Explicit zero dimensions take precedence over lower-priority non-zero fields (presence,
+  //    not non-zero dimensions, controls fallback).
+  natural_format.display_rect().reset();
+  hlcpp_format.clear_display_rect();
+  natural_format.size() = {1920u, 1088u};
+  hlcpp_format.set_size({.width = 1920u, .height = 1088u});
+  natural_format.valid_size() = {0u, 0u};
+  hlcpp_format.set_valid_size({.width = 0u, .height = 0u});
+  expect_all_bindings("valid_size zero overrides non-zero size", natural_format, hlcpp_format, 0u,
+                      0u, 0u, 0u);
+
+  natural_format.valid_size() = {1912u, 1084u};
+  hlcpp_format.set_valid_size({.width = 1912u, .height = 1084u});
+  natural_format.display_rect() = {0u, 0u, 0u, 0u};
+  hlcpp_format.set_display_rect({.x = 0u, .y = 0u, .width = 0u, .height = 0u});
+  expect_all_bindings("display_rect zero overrides non-zero valid_size and size", natural_format,
+                      hlcpp_format, 0u, 0u, 0u, 0u);
+}
+
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)

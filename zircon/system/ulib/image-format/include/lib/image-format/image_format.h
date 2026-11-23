@@ -6,6 +6,7 @@
 #define LIB_IMAGE_FORMAT_IMAGE_FORMAT_H_
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.math/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #if defined(FIDL_ALLOW_DEPRECATED_C_BINDINGS)
@@ -14,6 +15,11 @@
 #include <lib/fpromise/result.h>
 #include <lib/sysmem-version/sysmem-version.h>
 #include <zircon/availability.h>
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+#include <type_traits>
+#include <utility>
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(32)
 #include <safemath/safe_math.h>
@@ -247,5 +253,118 @@ bool ImageFormatCompatibleWithProtectedMemory(
 // and single-plane.
 bool ImageFormatIsNonTiledSinglePlane(const PixelFormatAndModifier& pixel_format_and_modifier);
 #endif
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+// Returns the effective display rectangle or size for `image_format`, using `display_rect` if
+// present, else `(0, 0, valid_size.width, valid_size.height)` if `valid_size` is present, else
+// `(0, 0, size.width, size.height)` if `size` is present, else `(0, 0, 0, 0)`.
+//
+// Note: `ImageFormatDisplaySize` returns `(display_rect.width, display_rect.height)` when
+// `display_rect` is present without checking `display_rect.x == 0 && display_rect.y == 0`. Callers
+// that do not support non-zero display origins should check `display_rect` or call
+// `ImageFormatDisplayRect`.
+fuchsia_math::RectU ImageFormatDisplayRect(const fuchsia_images2::ImageFormat& image_format);
+fuchsia_math::wire::RectU ImageFormatDisplayRect(
+    const fuchsia_images2::wire::ImageFormat& image_format);
+fuchsia_math::SizeU ImageFormatDisplaySize(const fuchsia_images2::ImageFormat& image_format);
+fuchsia_math::wire::SizeU ImageFormatDisplaySize(
+    const fuchsia_images2::wire::ImageFormat& image_format);
+
+// SFINAE traits allowing callers with HLCPP `fuchsia::images2::ImageFormat` to use
+// `ImageFormatDisplayRect` and `ImageFormatDisplaySize` without adding
+// `<fuchsia/images2/cpp/fidl.h>` to `//zircon/system/ulib/image-format`'s `public_deps`.
+//
+// Why this is worth the template complexity here:
+// 1. `//zircon/system/ulib/image-format` is an SDK source library (`sdk = "source"`) whose
+//    `public_deps` use the new C++ (natural/wire) FIDL bindings and intentionally avoid pulling
+//    deprecated HLCPP FIDL bindings (`fuchsia.images2_hlcpp` / `fuchsia.math_hlcpp`) into this
+//    library's public dependency graph and every transitive dependee.
+// 2. Many existing media/codec callers (`CodecImpl`, hardware/software video codecs, and test
+//    harnesses) still use HLCPP `fuchsia::images2::ImageFormat` (via
+//    `fuchsia::media::FormatDetails`).
+// 3. Providing SFINAE-constrained template overloads lets all three C++ bindings (natural
+//    `fuchsia_images2::ImageFormat`, wire `fuchsia_images2::wire::ImageFormat`, and HLCPP
+//    `fuchsia::images2::ImageFormat`) share the same `ImageFormatDisplayRect` and
+//    `ImageFormatDisplaySize` helper call and fallback order (`display_rect` -> `valid_size` ->
+//    `size` -> `(0, 0, 0, 0)`) without duplicating fallback logic at HLCPP call sites or
+//    pulling full HLCPP-to-natural table conversions into callers.
+namespace image_format_internal {
+
+template <typename T, typename = void>
+struct IsHLCPPImageFormat : std::false_type {};
+
+template <typename T>
+struct IsHLCPPImageFormat<
+    T, std::void_t<decltype(static_cast<bool>(std::declval<const T&>().has_display_rect())),
+                   decltype(std::declval<const T&>().display_rect().x),
+                   decltype(std::declval<const T&>().display_rect().y),
+                   decltype(std::declval<const T&>().display_rect().width),
+                   decltype(std::declval<const T&>().display_rect().height),
+                   decltype(static_cast<bool>(std::declval<const T&>().has_valid_size())),
+                   decltype(std::declval<const T&>().valid_size().width),
+                   decltype(std::declval<const T&>().valid_size().height),
+                   decltype(static_cast<bool>(std::declval<const T&>().has_size())),
+                   decltype(std::declval<const T&>().size().width),
+                   decltype(std::declval<const T&>().size().height)>>
+    : std::bool_constant<
+          !std::is_same_v<std::remove_cvref_t<T>, fuchsia_images2::ImageFormat> &&
+          !std::is_same_v<std::remove_cvref_t<T>, fuchsia_images2::wire::ImageFormat>> {};
+
+template <typename T, bool = IsHLCPPImageFormat<T>::value>
+struct HLCPPDisplayRectTrait {};
+
+template <typename T>
+struct HLCPPDisplayRectTrait<T, true> {
+  using Type = std::decay_t<decltype(std::declval<const T&>().display_rect())>;
+};
+
+template <typename T>
+using HLCPPDisplayRectType = HLCPPDisplayRectTrait<T>::Type;
+
+template <typename T, bool = IsHLCPPImageFormat<T>::value>
+struct HLCPPDisplaySizeTrait {};
+
+template <typename T>
+struct HLCPPDisplaySizeTrait<T, true> {
+  using Type = std::decay_t<decltype(std::declval<const T&>().size())>;
+};
+
+template <typename T>
+using HLCPPDisplaySizeType = HLCPPDisplaySizeTrait<T>::Type;
+
+}  // namespace image_format_internal
+
+// Overloads accepting HLCPP `fuchsia::images2::ImageFormat` and returning
+// `fuchsia::math::RectU` or `fuchsia::math::SizeU`. Semantics match the non-template overloads
+// above (`display_rect` -> `valid_size` -> `size` -> `(0, 0, 0, 0)` fallback precedence, and
+// `ImageFormatDisplaySize` does not check `display_rect.x == 0 && display_rect.y == 0`).
+template <typename HLCPPImageFormat>
+image_format_internal::HLCPPDisplayRectType<HLCPPImageFormat> ImageFormatDisplayRect(
+    const HLCPPImageFormat& image_format) {
+  using RectU = image_format_internal::HLCPPDisplayRectType<HLCPPImageFormat>;
+  if (image_format.has_display_rect()) {
+    return image_format.display_rect();
+  }
+  if (image_format.has_valid_size()) {
+    const auto& valid_size = image_format.valid_size();
+    return RectU{.x = 0, .y = 0, .width = valid_size.width, .height = valid_size.height};
+  }
+  if (image_format.has_size()) {
+    const auto& size = image_format.size();
+    return RectU{.x = 0, .y = 0, .width = size.width, .height = size.height};
+  }
+  return RectU{.x = 0, .y = 0, .width = 0, .height = 0};
+}
+
+template <typename HLCPPImageFormat>
+image_format_internal::HLCPPDisplaySizeType<HLCPPImageFormat> ImageFormatDisplaySize(
+    const HLCPPImageFormat& image_format) {
+  using SizeU = image_format_internal::HLCPPDisplaySizeType<HLCPPImageFormat>;
+  const auto rect = ImageFormatDisplayRect(image_format);
+  return SizeU{.width = rect.width, .height = rect.height};
+}
+
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 
 #endif  // LIB_IMAGE_FORMAT_IMAGE_FORMAT_H_

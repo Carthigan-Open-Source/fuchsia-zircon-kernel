@@ -24,6 +24,7 @@ fx_cc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
         "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/lib/fit-promise",

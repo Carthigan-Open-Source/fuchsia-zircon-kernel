@@ -2321,3 +2321,56 @@ bool ImageFormatIsNonTiledSinglePlane(const PixelFormatAndModifier& pixel_format
   return false;
 }
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(30)
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
+fuchsia_math::RectU ImageFormatDisplayRect(const fuchsia_images2::ImageFormat& image_format) {
+  if (image_format.display_rect().has_value()) {
+    return *image_format.display_rect();
+  }
+  if (image_format.valid_size().has_value()) {
+    return fuchsia_math::RectU(0, 0, image_format.valid_size()->width(),
+                               image_format.valid_size()->height());
+  }
+  if (image_format.size().has_value()) {
+    return fuchsia_math::RectU(0, 0, image_format.size()->width(), image_format.size()->height());
+  }
+  return fuchsia_math::RectU(0, 0, 0, 0);
+}
+
+fuchsia_math::wire::RectU ImageFormatDisplayRect(
+    const fuchsia_images2::wire::ImageFormat& image_format) {
+  if (image_format.has_display_rect()) {
+    return image_format.display_rect();
+  }
+  if (image_format.has_valid_size()) {
+    return fuchsia_math::wire::RectU{
+        .x = 0,
+        .y = 0,
+        .width = image_format.valid_size().width,
+        .height = image_format.valid_size().height,
+    };
+  }
+  if (image_format.has_size()) {
+    return fuchsia_math::wire::RectU{
+        .x = 0,
+        .y = 0,
+        .width = image_format.size().width,
+        .height = image_format.size().height,
+    };
+  }
+  return fuchsia_math::wire::RectU{.x = 0, .y = 0, .width = 0, .height = 0};
+}
+
+fuchsia_math::SizeU ImageFormatDisplaySize(const fuchsia_images2::ImageFormat& image_format) {
+  auto rect = ImageFormatDisplayRect(image_format);
+  return fuchsia_math::SizeU(rect.width(), rect.height());
+}
+
+fuchsia_math::wire::SizeU ImageFormatDisplaySize(
+    const fuchsia_images2::wire::ImageFormat& image_format) {
+  auto rect = ImageFormatDisplayRect(image_format);
+  return fuchsia_math::wire::SizeU{.width = rect.width, .height = rect.height};
+}
+
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
