@@ -28,7 +28,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":fbl-gmock-test_host_test",
         ":fbl_host_test",

@@ -6,7 +6,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//zircon/system/utest/cleanup:cleanup-test",
         "//zircon/system/utest/compiler:compiler-test",
