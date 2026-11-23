@@ -78,7 +78,6 @@ source_set("object") {
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/kconcurrent",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/ktrace",
     "//zircon/kernel/lib/object-constants",
     "//zircon/kernel/lib/page",
     "//zircon/system/ulib/pretty",

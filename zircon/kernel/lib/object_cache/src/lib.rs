@@ -22,8 +22,6 @@
 //! it have been freed. Active slabs are marked as orphans when the cache is dropped, and each
 //! orphan slab frees itself back to the global allocator once its last allocated object is freed.
 
-mod ffi;
-
 use crate::arch_rs::curr_cpu_num;
 use crate::counters::define_kcounter;
 use crate::kernel::percpu::PerCpu as KernelPerCpu;

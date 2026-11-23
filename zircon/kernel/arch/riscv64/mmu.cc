@@ -16,7 +16,6 @@
 #include <lib/counters.h>
 #include <lib/fit/defer.h>
 #include <lib/heap.h>
-#include <lib/ktrace.h>
 #include <lib/page/size.h>
 #include <stdlib.h>
 #include <string.h>
