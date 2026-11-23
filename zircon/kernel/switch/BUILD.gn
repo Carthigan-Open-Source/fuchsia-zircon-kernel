@@ -396,7 +396,6 @@ config("scheduler") {
   defines = [
     "SCHEDULER_EXTRA_INVARIANT_VALIDATION=$scheduler_extra_invariant_validation",
     "SCHEDULER_LOCK_SPIN_TRACING_ENABLED=$scheduler_lock_spin_tracing_enabled",
-    "WAIT_QUEUE_DEPTH_TRACING_ENABLED=$wait_queue_depth_tracing_enabled",
   ]
   rustflags = [ "--cfg=scheduler_tracing_level=\"$scheduler_tracing_level\"" ]
   if (scheduler_queue_tracing_enabled) {

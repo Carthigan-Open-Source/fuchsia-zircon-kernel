@@ -87,9 +87,21 @@ pub fn alloc_page(flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
 /// allocated, non-loaned (`!page.is_loaned()`) PMM page that has not already
 /// been freed and is not in any page queue.
 pub unsafe fn free_page(page: VmPagePtr) {
+    // SAFETY: Caller guarantees exclusive ownership of a valid allocated, non-loaned PMM page.
+    unsafe { free_page_with_delay(page, PmmOptDelayReuse::Default) };
+}
+
+/// Frees a single physical page back to the PMM with an explicit `delay_reuse` policy.
+///
+/// # Safety
+///
+/// Caller must transfer exclusive ownership of `page`, which must be a valid
+/// allocated, non-loaned (`!page.is_loaned()`) PMM page that has not already
+/// been freed and is not in any page queue.
+pub unsafe fn free_page_with_delay(page: VmPagePtr, delay_reuse: PmmOptDelayReuse) {
     vm_ktrace_duration!(3, "pmm_free_page");
     // SAFETY: Caller guarantees exclusive ownership of a valid allocated, non-loaned PMM page.
-    unsafe { node().free_page(page, PmmOptDelayReuse::Default) };
+    unsafe { node().free_page(page, delay_reuse) };
 }
 
 /// Frees every page on `list` back to the PMM, emptying the list.  The PMM lock
@@ -101,12 +113,28 @@ pub unsafe fn free_page(page: VmPagePtr) {
 /// which must be a valid allocated, non-loaned (`!page.is_loaned()`) PMM page
 /// that has not already been freed.
 pub unsafe fn free_list(list: Pin<&mut VmPageDoublyLinkedList>) {
+    // SAFETY: The caller guarantees exclusive ownership of valid allocated, non-loaned pages.
+    unsafe { free_list_with_delay(list, PmmOptDelayReuse::Default) };
+}
+
+/// Frees every page on `list` back to the PMM with an explicit `delay_reuse` policy, emptying the
+/// list.  The PMM lock is taken once for the whole list rather than once per page.
+///
+/// # Safety
+///
+/// Caller must transfer exclusive ownership of every page on `list`, each of
+/// which must be a valid allocated, non-loaned (`!page.is_loaned()`) PMM page
+/// that has not already been freed.
+pub unsafe fn free_list_with_delay(
+    list: Pin<&mut VmPageDoublyLinkedList>,
+    delay_reuse: PmmOptDelayReuse,
+) {
     if list.is_empty() {
         return;
     }
     vm_ktrace_duration!(3, "pmm_free");
     // SAFETY: The caller guarantees exclusive ownership of valid allocated, non-loaned pages.
-    unsafe { node().free_list(list, PmmOptDelayReuse::Default) };
+    unsafe { node().free_list(list, delay_reuse) };
 }
 
 /// Converts a physical address to a `VmPagePtr`.
@@ -392,6 +420,57 @@ unsafe extern "C" fn pmm_get_arena_info(
         Ok(_) => zx_types::ZX_OK,
         Err(status) => status.into_raw(),
     }
+}
+
+/// # Safety
+///
+/// `out_page` must be non-null, properly aligned, and valid for writes. If `out_pa` is non-null,
+/// it must be properly aligned, valid for writes, and disjoint from `*out_page`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_alloc_page(
+    alloc_flags: u32,
+    out_page: *mut *mut vm_page_t,
+    out_pa: *mut u64,
+) -> zx_status_t {
+    match alloc_page(alloc_flags) {
+        Ok((page, paddr)) => {
+            // SAFETY: The caller guarantees `out_page` is non-null, aligned, and valid for writes.
+            unsafe { *out_page = page.as_ffi() };
+            if !out_pa.is_null() {
+                // SAFETY: The caller guarantees that when `out_pa` is non-null, it is aligned,
+                // valid for writes, and disjoint from `*out_page`.
+                unsafe { *out_pa = paddr.0 as u64 };
+            }
+            zx_types::ZX_OK
+        }
+        Err(status) => status.into_raw(),
+    }
+}
+
+/// # Safety
+///
+/// `list` must be non-null, properly aligned, and point to a valid, initialized, pinned page list
+/// to which the caller has exclusive access, and the caller must transfer exclusive ownership of
+/// every page on `list` (each a valid allocated, non-loaned PMM page).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_free(list: *mut VmPageDoublyLinkedList, delay_reuse: bool) {
+    let delay = if delay_reuse { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default };
+    // SAFETY: The caller guarantees that `list` is valid, exclusively accessed, and pinned, and
+    // transfers exclusive ownership of valid allocated, non-loaned pages on `list`.
+    unsafe { free_list_with_delay(Pin::new_unchecked(&mut *list), delay) };
+}
+
+/// # Safety
+///
+/// `page` must be non-null and point to a valid allocated, non-loaned PMM page that is not in any
+/// page queue, and the caller must transfer exclusive ownership of `page`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_pmm_free_page(page: *mut vm_page_t, delay_reuse: bool) {
+    let delay = if delay_reuse { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default };
+    // SAFETY: The caller guarantees that `page` is non-null and points to a valid page.
+    let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
+    // SAFETY: The caller transfers exclusive ownership of a valid allocated, non-loaned PMM page.
+    unsafe { free_page_with_delay(page, delay) };
 }
 
 /// # Safety

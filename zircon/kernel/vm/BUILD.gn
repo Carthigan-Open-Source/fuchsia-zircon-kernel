@@ -22,7 +22,6 @@ source_set("vm") {
     "page_source_ffi.cc",
     "physical_page_provider.cc",
     "physmap_ffi.cc",
-    "pmm.cc",
     "pmm_node.cc",
     "scanner.cc",
     "vm_address_region_ffi.cc",

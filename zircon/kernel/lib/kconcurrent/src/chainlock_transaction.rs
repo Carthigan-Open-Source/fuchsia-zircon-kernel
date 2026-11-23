@@ -28,9 +28,9 @@ use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
 };
 use crate::kernel::types::cpu_num_to_mask;
-use crate::ktrace_rs::InstantBootTicks;
+use crate::ktrace_rs::{InstantBootTicks, InternedString};
 use crate::platform_rs::timer::{
-    DurationMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
+    DurationMonoTicks, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
 };
 
 use super::chainlock::{
@@ -59,6 +59,31 @@ fn update_contention_counters(contention_ticks: DurationMonoTicks) {
     CHAINLOCK_CONTENTION_NS_MAX.max(contention_ns);
 }
 
+#[inline]
+fn record_finalized_contention(
+    contention_start_ticks: i64,
+    callsite_info: CallsiteInfo,
+    backoff_count_fn: impl FnOnce() -> u64,
+) {
+    // Note: `get_current_ticks()` returns monotonic ticks (`InstantMonoTicks`), which is
+    // intentionally wrapped here as `InstantBootTicks` to match C++
+    // `ChainLockTransaction::GetCurrentTicks()` / `OnFinalized()`.
+    ktrace_macro::complete!(
+        "kernel:sched",
+        "lock_spin",
+        InstantBootTicks(contention_start_ticks),
+        "lock_id" => callsite_info.line_number,
+        "lock_class" => callsite_info
+            .label
+            .unwrap_or_else(|| ktrace_macro::resolve_string!("<unnamed>")),
+        "lock_type" => ktrace_macro::resolve_string!("ChainLockTransaction"),
+        "backoff_count" => backoff_count_fn(),
+    );
+    update_contention_counters(DurationMonoTicks(
+        timer_current_mono_ticks().0.saturating_sub(contention_start_ticks),
+    ));
+}
+
 /// FFI entry point called by C++ `ChainLockTransaction::OnBackoff()`.
 // SAFETY:
 // - `rust_chainlock_on_backoff` is a globally unique symbol name in the kernel image, declared
@@ -70,16 +95,38 @@ pub extern "C" fn rust_chainlock_on_backoff(backoff_count: u64) {
     on_backoff_counters(backoff_count);
 }
 
-/// FFI entry point called by C++ `ChainLockTransaction::UpdateContentionCounters()`.
+/// FFI entry point called by C++ `ChainLockTransaction::OnFinalized()`.
+///
+/// # Safety
+///
+/// `label` must either be null or point to a valid, aligned [`InternedString`] with `'static`
+/// storage duration in the `__fxt_interned_string_table` linker section.
 // SAFETY:
-// - `rust_chainlock_update_contention_counters` is a globally unique symbol name in the kernel
-//   image, declared only in `zircon/kernel/lib/kconcurrent/chainlock_transaction.cc`.
-// - `DurationMonoTicks` is `#[repr(transparent)]` over `i64`, so the `extern "C"
-//   fn(DurationMonoTicks)` signature has the exact same C ABI as the C++ `extern "C" void
-//   rust_chainlock_update_contention_counters(zx_duration_mono_ticks_t)` (`int64_t`) declaration.
+// - `rust_chainlock_on_finalized` is a globally unique symbol name in the kernel image, declared
+//   only in `zircon/kernel/lib/kconcurrent/chainlock_transaction.cc`.
+// - `InstantMonoTicks` is `#[repr(transparent)]` over `i64` and `InternedString` is
+//   `#[repr(transparent)]` over `*const u8` (matching `fxt::InternedString`'s single `const char*`
+//   field, verified by `static_assert` in `chainlock_transaction.cc`), so the `extern "C"`
+//   signature matches the C++ declaration.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_chainlock_update_contention_counters(contention_ticks: DurationMonoTicks) {
-    update_contention_counters(contention_ticks);
+pub unsafe extern "C" fn rust_chainlock_on_finalized(
+    contention_start_ticks: InstantMonoTicks,
+    label: *const InternedString,
+    line_number: u32,
+    backoff_count: u64,
+) {
+    let label = if label.is_null() {
+        None
+    } else {
+        // SAFETY: By `# Safety`, a non-null `label` points to a valid, aligned `'static`
+        // `InternedString` in `__fxt_interned_string_table`.
+        Some(unsafe { &*label })
+    };
+    record_finalized_contention(
+        contention_start_ticks.0,
+        CallsiteInfo { label, line_number },
+        || backoff_count,
+    );
 }
 
 /// Contention state of a kernel [`ChainLock`]: the mask of CPUs that backed off on the lock and
@@ -233,32 +280,16 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 
     #[inline]
     fn on_finalized(contention_start_ticks: i64, callsite_info: CallsiteInfo) {
-        // Note: `get_current_ticks()` returns monotonic ticks (`InstantMonoTicks`), which is
-        // intentionally wrapped here as `InstantBootTicks` to match C++
-        // `ChainLockTransaction::GetCurrentTicks()` / `OnFinalized()`.
-        ktrace_macro::complete!(
-            "kernel:sched",
-            "lock_spin",
-            InstantBootTicks(contention_start_ticks),
-            "lock_id" => callsite_info.line_number,
-            "lock_class" => callsite_info
-                .label
-                .unwrap_or_else(|| ktrace_macro::resolve_string!("<unnamed>")),
-            "lock_type" => ktrace_macro::resolve_string!("ChainLockTransaction"),
-            "backoff_count" => {
-                assert!(ints_disabled());
-                let active = ChainLockTransaction::active()
-                    .expect("on_finalized called without active transaction");
-                // SAFETY: `ints_disabled()` is asserted above and `active` was obtained from
-                // `ChainLockTransaction::active()`, which by `PerCpu::active_cl_transaction`'s
-                // safety invariant points to a valid, initialized, stack-pinned
-                // `ChainLockTransaction` on the current CPU with no mutable aliases.
-                unsafe { active.as_ref().backoff_count() }
-            },
-        );
-        update_contention_counters(DurationMonoTicks(
-            timer_current_mono_ticks().0.saturating_sub(contention_start_ticks),
-        ));
+        record_finalized_contention(contention_start_ticks, callsite_info, || {
+            assert!(ints_disabled());
+            let active = ChainLockTransaction::active()
+                .expect("on_finalized called without active transaction");
+            // SAFETY: `ints_disabled()` is asserted above and `active` was obtained from
+            // `ChainLockTransaction::active()`, which by `PerCpu::active_cl_transaction`'s
+            // safety invariant points to a valid, initialized, stack-pinned
+            // `ChainLockTransaction` on the current CPU with no mutable aliases.
+            unsafe { active.as_ref().backoff_count() }
+        });
     }
 
     #[inline]

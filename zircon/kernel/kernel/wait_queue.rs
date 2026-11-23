@@ -543,18 +543,17 @@ impl PinnedDrop for ThreadState {
     }
 }
 
-/// Mirrors the C++ `WAIT_QUEUE_DEPTH_TRACING_ENABLED` macro (`wait_queue_depth_tracing_enabled`
-/// in GN).
+/// Whether wait-queue depth ktrace probes are enabled (`wait_queue_depth_tracing_enabled` in GN).
 pub(crate) const WAIT_QUEUE_DEPTH_TRACING_ENABLED: bool = cfg!(wait_queue_depth_tracing_enabled);
-
-unsafe extern "C" {
-    fn cpp_wq_trace_depth(collection: *const WaitQueueCollection, depth: u32);
-}
 
 fn wq_trace_depth(collection: *const WaitQueueCollection, depth: u32) {
     if WAIT_QUEUE_DEPTH_TRACING_ENABLED {
-        // SAFETY: The shim only records the pointer value and `depth` in a trace record.
-        unsafe { cpp_wq_trace_depth(collection, depth) };
+        crate::ktrace_rs::cpu_instant!(
+            "kernel:probe",
+            "wq_depth",
+            "arg0" => collection.addr() as u64,
+            "arg1" => u64::from(depth),
+        );
     }
 }
 

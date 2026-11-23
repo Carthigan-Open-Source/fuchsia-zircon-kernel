@@ -65,6 +65,10 @@ void pmm_asan_poison_all_free_pages();
 // virtual to physical for kernel addresses.
 paddr_t vaddr_to_paddr(const void* va);
 
+zx_status_t rust_pmm_alloc_page(uint32_t alloc_flags, vm_page_t** page, paddr_t* pa) __NONNULL((2));
+void rust_pmm_free(VmPageDoublyLinkedList* list, bool delay_reuse) __NONNULL((1));
+void rust_pmm_free_page(vm_page_t* page, bool delay_reuse) __NONNULL((1));
+
 __END_CDECLS
 
 // Pmm class exists purely to serve as a way to provide a public accessor of the global PmmNode,
@@ -77,21 +81,33 @@ class Pmm {
 };
 
 // Allocate a single page of physical memory.
-zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p) __NONNULL((2));
-zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p, paddr_t* pa) __NONNULL((2, 3));
+inline zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p) __NONNULL((2));
+inline zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p) {
+  return rust_pmm_alloc_page(alloc_flags, p, nullptr);
+}
+inline zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p, paddr_t* pa) __NONNULL((2, 3));
+inline zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p, paddr_t* pa) {
+  return rust_pmm_alloc_page(alloc_flags, p, pa);
+}
 
 // Free a list of physical pages. This list must not contained loaned pages returned from
 // PmmNode::AllocLoanedPage.
 //
 // |delay_reuse| specifies whether reuse of the pages (i.e. reallocation) should be delayed or not.
-void pmm_free(VmPageDoublyLinkedList* list,
-              PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default) __NONNULL((1));
+inline void pmm_free(VmPageDoublyLinkedList* list,
+                     PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default) __NONNULL((1));
+inline void pmm_free(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse) {
+  rust_pmm_free(list, delay_reuse == PmmOptDelayReuse::Yes);
+}
 
 // Free a single page. This page must not be a loaned page returned from PmmNode::AllocLoanedPage.
 //
 // See |pmm_free| for meaning of the |delay_reuse| parameter.
-void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default)
+inline void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default)
     __NONNULL((1));
+inline void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse) {
+  rust_pmm_free_page(page, delay_reuse == PmmOptDelayReuse::Yes);
+}
 
 // Return the PageQueues.
 inline PageQueues* pmm_page_queues() { return Pmm::Node().GetPageQueues(); }

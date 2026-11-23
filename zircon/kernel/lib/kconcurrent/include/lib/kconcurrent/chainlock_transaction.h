@@ -9,7 +9,6 @@
 #include <lib/arch/intrin.h>
 #include <lib/concurrent/chainlock_transaction.h>
 #include <lib/kconcurrent/chainlock.h>
-#include <lib/ktrace.h>
 #include <lib/zircon-internal/thread_annotations.h>
 
 #include <arch/arch_interrupt.h>
@@ -113,15 +112,6 @@ inline void ChainLockTransaction::WaitForConflictResolution(percpu* percpu) {
   } else {
     arch::Yield();
   }
-}
-
-inline void ChainLockTransaction::OnFinalized(zx_instant_mono_ticks_t contention_start_ticks,
-                                              CallsiteInfo callsite_info) {
-  KTRACE_COMPLETE("kernel:sched", "lock_spin", contention_start_ticks,
-                  ("lock_id", callsite_info.line_number), ("lock_class", *callsite_info.label),
-                  ("lock_type", "ChainLockTransaction"_intern),
-                  ("backoff_count", Active()->backoff_count()));
-  UpdateContentionCounters(current_mono_ticks() - contention_start_ticks);
 }
 
 template <>

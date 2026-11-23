@@ -232,6 +232,12 @@ pub fn ktrace_vcpu(block_op: VcpuBlockOp, meta: VcpuMeta) {
     }
 }
 
+/// Records a VCPU entry ktrace duration begin event.
+#[inline]
+pub fn ktrace_vcpu_enter() {
+    duration_begin!("kernel:arch", "vcpu");
+}
+
 /// Records a VCPU exit ktrace duration end event.
 pub fn ktrace_vcpu_exit(exit: VcpuExit, exit_address: u64) {
     if let Some(&exit_type) = exit_strings::VCPU_EXIT.get(exit as usize) {

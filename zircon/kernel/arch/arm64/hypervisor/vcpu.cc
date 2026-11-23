@@ -7,7 +7,6 @@
 #include <bits.h>
 #include <lib/fit/defer.h>
 #include <lib/kconcurrent/chainlock_transaction.h>
-#include <lib/ktrace.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls/hypervisor.h>
 
@@ -326,7 +325,7 @@ zx::result<> Vcpu::Enter(zx_port_packet_t& packet) {
         return zx::error(ZX_ERR_CANCELED);
       }
 
-      KTRACE_DURATION_BEGIN("kernel:arch", "vcpu");
+      ktrace_vcpu_enter();
 
       GUEST_STATS_INC(vm_entries);
       status = arm64_el2_enter(vttbr, el2_state_.get(), hcr_);

@@ -62,10 +62,13 @@ static_assert(sizeof(VcpuBlockOp) == sizeof(uint8_t));
 
 extern "C" {
 void rust_ktrace_vcpu(VcpuBlockOp block_op, VcpuMeta meta);
+void rust_ktrace_vcpu_enter();
 void rust_ktrace_vcpu_exit(VcpuExit exit, uint64_t exit_address);
 }
 
 inline void ktrace_vcpu(VcpuBlockOp block_op, VcpuMeta meta) { rust_ktrace_vcpu(block_op, meta); }
+
+inline void ktrace_vcpu_enter() { rust_ktrace_vcpu_enter(); }
 
 inline void ktrace_vcpu_exit(VcpuExit exit, uint64_t exit_address) {
   rust_ktrace_vcpu_exit(exit, exit_address);

@@ -87,7 +87,7 @@ use crate::arch_rs::x86::x86::{
 };
 use crate::arch_rs::{blocking_disallowed, curr_cpu_num, ints_disabled};
 use crate::hypervisor::interrupt_tracker::InterruptTracker;
-use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_exit};
+use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_enter, ktrace_vcpu_exit};
 use crate::kconcurrent::{
     ChainLockProof, NO_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
 };
@@ -97,7 +97,6 @@ use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::{ContextSwitchFn, MigrateFn, MigrateStage, Thread, current_get};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::PAddr;
-use crate::ktrace_rs::duration_begin;
 
 /// Tracks the pending interrupts of a VCPU.
 type VcpuInterruptTracker = InterruptTracker<
@@ -1448,7 +1447,7 @@ impl Vcpu {
                 mds_buff_overwrite();
             }
 
-            duration_begin!("kernel:arch", "vcpu");
+            ktrace_vcpu_enter();
 
             guest_stats_inc!(vm_entries);
             // SAFETY: `vmcs` disables interrupts, and the VMCS of the VCPU, which `vmcs_init` and

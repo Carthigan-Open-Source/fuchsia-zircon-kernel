@@ -26,14 +26,6 @@
 // Evaluates to true if tracing is enabled for the given level.
 #define VM_KTRACE_LEVEL_ENABLED(level) ((VM_TRACING_LEVEL) >= (level))
 
-#define VM_MAKE_UNIQUE_TOKEN3(a, b) a##b
-#define VM_MAKE_UNIQUE_TOKEN2(a, b) VM_MAKE_UNIQUE_TOKEN3(a, b)
-#define VM_MAKE_UNIQUE_TOKEN(a) VM_MAKE_UNIQUE_TOKEN2(a, __LINE__)
-
-#define VM_KTRACE_DURATION(level, string, args...) \
-  ktrace::Scope VM_MAKE_UNIQUE_TOKEN(_duration_) = \
-      KTRACE_BEGIN_SCOPE_ENABLE(VM_KTRACE_LEVEL_ENABLED(level), "kernel:vm", string, ##args)
-
 #define VM_KTRACE_INSTANT(level, string, args...) \
   KTRACE_INSTANT_ENABLE(VM_KTRACE_LEVEL_ENABLED(level), "kernel:vm", string, ##args)
 

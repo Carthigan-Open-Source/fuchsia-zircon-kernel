@@ -133,10 +133,8 @@ class ChainLockTransaction
   // Gets the current monotonic ticks.
   static zx_instant_mono_ticks_t GetCurrentTicks();
 
-  // Emits a trace event for the given contention information.
+  // Emits a trace event and updates contention counters for the given contention information.
   static void OnFinalized(zx_instant_mono_t contention_start_ticks, CallsiteInfo callsite_info);
-
-  static void UpdateContentionCounters(zx_duration_mono_ticks_t contention_ticks);
 
   uint64_t conflict_id_{0};
 };
