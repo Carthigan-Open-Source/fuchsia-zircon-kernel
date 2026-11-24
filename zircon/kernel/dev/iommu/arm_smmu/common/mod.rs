@@ -33,6 +33,8 @@ pub(crate) use constants::{
 pub(crate) use device_aspace::{
     DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, MappedPin, MappingAllocation, TlbInvalidator,
 };
+#[cfg(ktest)]
+pub(crate) use env::DRIVER_TEST_OOPS_BANNER;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use env::SmmuPage;
 pub(crate) use env::{

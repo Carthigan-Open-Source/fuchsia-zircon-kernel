@@ -11,7 +11,6 @@ use core::convert::Infallible;
 use core::ffi::c_void;
 use core::fmt::Write as _;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use fbl::{
     Array, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
@@ -25,8 +24,6 @@ use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
-#[cfg(ktest)]
-use crate::arm_smmu::common::PAGE_SIZE_USIZE;
 #[allow(unused_imports)]
 pub(crate) use crate::arm_smmu::common::irq::{
     IrqDef, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW,
@@ -36,6 +33,8 @@ use crate::arm_smmu::common::{
     ArmSmmuMode, DRIVER_OOPS_BANNER, EscapedName, SmmuEnv, SmmuNoIrqSavePolicy, SmmuRawMutex,
     SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
 };
+#[cfg(ktest)]
+use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{
@@ -268,10 +267,7 @@ pub(crate) struct SmmuInitState {
     /// Mask of valid Stream ID bits (`((1 << NUMSIDB) - 1) | (((1 << NUMSIDB) - 1) << 16)`).
     pub(crate) valid_stream_id_mask: u32,
     /// Number of context banks and stream match register groups actually used by this driver.
-    /// `num_cbs` uses an atomic so it can be reduced to `context_irq_cnt` after IRQ registration
-    /// and `lockdown` without creating an exclusive `&mut SmmuInitState` reference while IRQ
-    /// handlers are registered.
-    pub(crate) num_cbs: AtomicU32,
+    pub(crate) num_cbs: u32,
     pub(crate) num_smrgs: u32,
     /// Virtual address bases of the Global 0, Global 1, and Context Bank 0 register spaces.
     pub(in crate::arm_smmu) gr0_base: SmmuMmio,
@@ -512,10 +508,9 @@ impl SmmuV2 {
 
     #[inline]
     pub(crate) fn init_state(&self) -> &SmmuInitState {
-        // SAFETY: Non-atomic fields of `init_state` are either initialized before `self` is
-        // allocated or mutated inside `init()` while holding `self.lock` before any interrupt
-        // handlers are registered or `self` is published to `INSTANCES`. Post-registration updates
-        // to `num_cbs` use atomic operations.
+        // SAFETY: `init_state` is initialized before `self` is allocated and only mutated inside
+        // `init()` while holding `self.lock` before any interrupt handlers are registered or
+        // `self` is published to `INSTANCES`.
         unsafe { &*self.init_state.get() }
     }
 
@@ -570,11 +565,7 @@ impl SmmuV2 {
     /// Returns the effective number of Context Banks managed by this SMMU.
     #[inline]
     pub(crate) fn num_cbs(&self) -> u32 {
-        // `Relaxed` suffices: `num_cbs` is only written during `init()` before `self` is published
-        // under `SmmuV2InstanceLock` (and before any context IRQ is unmasked), so lock
-        // release/acquire already orders all post-init reads; `AtomicU32` only avoids
-        // `&mut SmmuInitState` after IRQ handlers are registered.
-        self.init_state().num_cbs.load(Ordering::Relaxed)
+        self.init_state().num_cbs
     }
 
     /// Returns the `GR0` MMIO bank handle.
@@ -686,6 +677,14 @@ impl SmmuV2 {
         .map_err(|_| Status::NO_MEMORY)
     }
 
+    /// Number of fake SMRGs in unit-test `SmmuV2` instances.
+    #[cfg(ktest)]
+    pub(super) const TEST_NUM_SMRGS: u32 = 6;
+
+    /// Number of fake Context Banks in unit-test `SmmuV2` instances.
+    #[cfg(ktest)]
+    pub(super) const TEST_NUM_CBS: u32 = 6;
+
     /// Creates an unregistered `SmmuV2` backed by an owned fake MMIO register buffer (`GR0`,
     /// `GR1`, and 6 `CB` pages) for in-kernel unit tests without touching peripheral maps or
     /// hardware interrupt controllers.
@@ -693,11 +692,21 @@ impl SmmuV2 {
     pub(in crate::arm_smmu) fn create_for_unit_test(
         op_mode: ArmSmmuMode,
     ) -> Result<RefPtr<Self>, Status> {
-        const TEST_PHYS_REG_BASE: u64 = 0x0900_0000;
-        const TEST_NUM_SMRGS: u32 = 6;
-        const TEST_NUM_CBS: u32 = 6;
+        Self::create_for_unit_test_with_params(op_mode, 0x0900_0000, Self::TEST_NUM_CBS, false)
+    }
+
+    /// Creates a unit-test `SmmuV2` with custom `phys_reg_base`, `num_cbs` (`<= TEST_NUM_CBS`),
+    /// and optional registration in `INSTANCES`.
+    #[cfg(ktest)]
+    pub(in crate::arm_smmu) fn create_for_unit_test_with_params(
+        op_mode: ArmSmmuMode,
+        phys_reg_base: u64,
+        num_cbs: u32,
+        register_instance: bool,
+    ) -> Result<RefPtr<Self>, Status> {
+        assert!(num_cbs <= Self::TEST_NUM_CBS);
         // `GR0` + `GR1` + `CB0..CB5` packed back-to-back as independent `SmmuMmio` banks.
-        const TEST_REG_PAGES: usize = 2 + (TEST_NUM_CBS as usize);
+        const TEST_REG_PAGES: usize = 2 + (SmmuV2::TEST_NUM_CBS as usize);
         const UNIT_TEST_FAKE_REG_WORDS: usize =
             TEST_REG_PAGES * (PAGE_SIZE_USIZE / core::mem::size_of::<u64>());
 
@@ -720,18 +729,22 @@ impl SmmuV2 {
                 SmmuMmio::with_size(base_vaddr + PAGE_SIZE_USIZE, PAGE_SIZE_USIZE),
                 SmmuMmio::with_size(
                     base_vaddr + 2 * PAGE_SIZE_USIZE,
-                    (TEST_NUM_CBS as usize) * PAGE_SIZE_USIZE,
+                    (Self::TEST_NUM_CBS as usize) * PAGE_SIZE_USIZE,
                 ),
             )
         };
 
-        let (name_buf, name_len) = Self::format_smmu_name(TEST_PHYS_REG_BASE);
+        let (name_buf, name_len) = Self::format_smmu_name(phys_reg_base);
         let mut idr0 = Idr0::from_value(0);
         // Stage-1 translation + stream matching, 15-bit StreamIDs, 1 global fault IRQ.
-        idr0.set_s1ts(1).set_sms(1).set_numsmrg(TEST_NUM_SMRGS).set_numsidb(15).set_numirpt(1);
+        idr0.set_s1ts(1)
+            .set_sms(1)
+            .set_numsmrg(Self::TEST_NUM_SMRGS)
+            .set_numsidb(15)
+            .set_numirpt(1);
         let mut idr1 = Idr1::from_value(0);
         // 4 KiB register pages (`pagesize = 0`), `2^(1 + 1) = 4` global pages (`numpagendxb = 1`).
-        idr1.set_pagesize(0).set_numpagendxb(1).set_numcb(TEST_NUM_CBS);
+        idr1.set_pagesize(0).set_numpagendxb(1).set_numcb(Self::TEST_NUM_CBS);
         let mut idr2 = Idr2::from_value(0);
         // 48-bit input/output address sizes (`5` per SMMUv2 Table 9-5) and VMSAv8-64 4 KiB granule.
         idr2.set_ias(5).set_oas(5).set_ptfsv8_4kb(1);
@@ -747,26 +760,39 @@ impl SmmuV2 {
             idr2,
             idr7,
             valid_stream_id_mask: SmrValue::FULL_VALID_MASK,
-            num_cbs: AtomicU32::new(TEST_NUM_CBS),
-            num_smrgs: TEST_NUM_SMRGS,
+            num_cbs,
+            num_smrgs: Self::TEST_NUM_SMRGS,
             gr0_base,
             gr1_base,
             cb0_base,
             unit_test_regs: core::ptr::NonNull::new(raw_regs),
         };
-        let instance = Self::allocate_empty(TEST_PHYS_REG_BASE, init_state)?;
+        let instance = Self::allocate_empty(phys_reg_base, init_state)?;
         free_raw_regs.cancel();
         {
             ksync::lock!(let mut guard = instance.lock_lock());
-            guard.as_mut().available_smrgs_mut().set_lowest_n_bits(TEST_NUM_SMRGS);
-            guard.as_mut().available_cbs_mut().set_lowest_n_bits(TEST_NUM_CBS);
+            guard.as_mut().available_smrgs_mut().set_lowest_n_bits(Self::TEST_NUM_SMRGS);
+            guard.as_mut().available_cbs_mut().set_lowest_n_bits(num_cbs);
             let params = instance.controller_params(&guard);
-            for i in 0..TEST_NUM_SMRGS {
+            let page_sz = instance.reg_page_size();
+            for i in 0..Self::TEST_NUM_SMRGS {
                 StreamMatchRegGroup::disable_at(&params, i);
             }
-            for i in 0..TEST_NUM_CBS {
-                ContextBank::disable_at(&params, i);
+            for i in 0..Self::TEST_NUM_CBS {
+                ContextBank::disable_for_lockdown_at(
+                    gr1_base,
+                    cb0_base.sub_bank(page_sz * (i as usize), page_sz),
+                    i,
+                );
             }
+        }
+
+        if register_instance {
+            ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
+            if Self::find_instance(instance_guard.as_mut().token_mut(), phys_reg_base).is_some() {
+                return Err(Status::ALREADY_BOUND);
+            }
+            INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
         }
 
         Ok(instance)
@@ -797,16 +823,9 @@ impl SmmuV2 {
             return Err(Status::INVALID_ARGS);
         };
 
-        // TODO(johngro): Currently the user-mode driver framework is creating two
-        // IOMMUs for systems with an SMMU. One of them is a StubIommu instance with
-        // an ID equal to the SMMU HW's base address. The other is a real SMMU
-        // instance, but it gets created using an address with the LSB set in it.
-        //
-        // This is not correct. They should simply be attempting to create a single
-        // SMMU using the base address specified in the device tree. If the SMMU is
-        // disabled in the kernel, we will automatically create a Stub for them.
-        // Otherwise, we will give them a handle to the real SMMU hardware, provided
-        // that no other handle is currently bound to it.
+        // Keep masking the low 3 bits (`& !7u64`) until all board DML/devicetree configurations
+        // have migrated off the legacy `base_address | 1` workaround that sets the LSB to
+        // distinguish an SMMU IOMMU descriptor from a stub IOMMU at the same base address.
         let register_base = u64::from_ne_bytes(bytes) & !7u64;
 
         ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
@@ -1075,9 +1094,11 @@ impl SmmuV2 {
         // based on how many are still available to us after the secure side of things
         // has taken theirs, as well as the artificial limit which might be passed to
         // us by configuration.
-        let mut num_cbs = idr1.numcb();
-        if config.num_context_banks_override != 0 && config.num_context_banks_override < num_cbs {
-            num_cbs = config.num_context_banks_override;
+        let mut total_os_cbs = idr1.numcb();
+        if config.num_context_banks_override != 0
+            && config.num_context_banks_override < total_os_cbs
+        {
+            total_os_cbs = config.num_context_banks_override;
         }
 
         let mut num_smrgs = idr0.numsmrg();
@@ -1196,23 +1217,8 @@ impl SmmuV2 {
             return Err(Status::NOT_SUPPORTED);
         }
 
-        // SAFETY: `self` has not been published yet and we hold `self.lock`.
-        unsafe {
-            let st = &mut *self.init_state.get();
-            st.op_mode = op_mode;
-            st.valid_stream_id_mask = valid_stream_id_mask;
-            st.num_cbs = AtomicU32::new(num_cbs);
-            st.num_smrgs = num_smrgs;
-            st.gr0_base = gr0_base;
-            st.gr1_base = gr1_base;
-            st.cb0_base = cb0_base;
-        }
-
-        // Allocate storage for our global and context interrupts based on the values
-        // passed to us, and make copies of the configuration.
-        //
-        // A configuration whose IRQ counts are inconsistent is rejected. So far the SMMU has
-        // only been read (IDR0, IDR1, IDR2, IDR7, CR0 and CR2): nothing has been written, no
+        // Validate IRQ counts before mutating state or allocating IRQ storage. So far the SMMU
+        // has only been read (IDR0, IDR1, IDR2, IDR7, CR0 and CR2): nothing has been written, no
         // interrupt is configured, and there is no lockdown or TLB invalidation, so the SMMU
         // stays exactly as the bootloader left it, as it does for every other configuration
         // rejected above (unsupported version, no stream matching, and so on). In particular,
@@ -1231,13 +1237,33 @@ impl SmmuV2 {
         let global_irqs = &all_irqs[..config.global_irq_cnt as usize];
         let context_irqs = &all_irqs[config.global_irq_cnt as usize..];
 
-        self.allocate_global_irqs(global_irqs)?;
-        self.allocate_context_irqs(context_irqs, idr1.numcb())?;
+        // If the number of OS-owned context banks exceeds the number of context bank interrupts we
+        // were given, clamp `num_cbs` upfront before registering interrupts or adopting handoff
+        // SMRGs so no adopted or allocated BTI can ever hold a context bank index `>= num_cbs()`
+        // without an interrupt vector behind it. (Withheld banks in `[num_cbs, total_os_cbs)` are
+        // still locked down below.)
+        let num_cbs = if op_mode == ArmSmmuMode::Disabled {
+            total_os_cbs
+        } else {
+            total_os_cbs.min(context_irqs.len() as u32)
+        };
 
-        // Set up our "available" bit masks. At this point, all SMRGs and CBs in the
-        // system are considered to be "available", however right after this we might
-        // end up reserving some of them because they were flagged as "Early init"
-        // contexts.
+        // SAFETY: `self` has not been published yet, no interrupt handlers are registered yet, and
+        // we hold `self.lock`.
+        unsafe {
+            let st = &mut *self.init_state.get();
+            st.op_mode = op_mode;
+            st.valid_stream_id_mask = valid_stream_id_mask;
+            st.num_cbs = num_cbs;
+            st.num_smrgs = num_smrgs;
+            st.gr0_base = gr0_base;
+            st.gr1_base = gr1_base;
+            st.cb0_base = cb0_base;
+        }
+
+        // Set up our "available" bit masks. At this point, all usable SMRGs and CBs in the
+        // system are considered to be "available", however right after this we might end up
+        // reserving some of them because they were flagged as "Early init" contexts.
         guard.as_mut().available_smrgs_mut().set_lowest_n_bits(self.num_smrgs());
         guard.as_mut().available_cbs_mut().set_lowest_n_bits(self.num_cbs());
 
@@ -1247,6 +1273,11 @@ impl SmmuV2 {
             return Ok(());
         }
 
+        // Allocate storage for our global and context interrupts based on the values
+        // passed to us, and make copies of the configuration.
+        self.allocate_global_irqs(global_irqs)?;
+        self.allocate_context_irqs(context_irqs, idr1.numcb())?;
+
         // Reserve our registers so that they cannot be accessed by user mode.
         SmmuEnv::root_resource_filter_add_deny_region(
             self.phys_reg_base,
@@ -1254,8 +1285,18 @@ impl SmmuV2 {
             ZX_RSRC_KIND_MMIO,
         );
 
-        // If we are not disabled, make sure our configuration registers are set up as
-        // we want them to be.
+        // Remember whether the SMMU arrived from reset with `CLIENTPD == 1` (`Disabled`). When the
+        // bootloader already enabled the SMMU (`CLIENTPD == 0`), clear any stale global fault
+        // syndrome/status first and write `sCR0` with `CLIENTPD = 0` (`Enabled`) so `USFCFG = 1`
+        // prevents a transient bypass window as `lockdown` clears each valid `SMR`. When
+        // `CLIENTPD == 1`, write `sCR0` while keeping `CLIENTPD = 1` (`Disabled`, with
+        // `GFIE = GCFGFIE = 0`) until `lockdown` has initialized every `SMR`/bank and
+        // `invalidate_all_tlb_entries` has cleaned the UNPREDICTABLE post-reset TLBs
+        // (IHI 0062D.c section 2.5.2).
+        let was_disabled_at_entry = cr0.clientpd() == ClientPd::Disabled;
+        if !was_disabled_at_entry {
+            Self::clear_global_fault_regs(&gr0_base);
+        }
         cr0.set_vmid16en(0) // 8-bit VMIDs
             .set_smcfcfg(1) // Raise a fault when there are stream-match conflicts.
             .set_fb(0) // Disable force broadcast of TLB/cache maintenance ops.
@@ -1268,14 +1309,17 @@ impl SmmuV2 {
             .set_gcfgfre(1) // Abort transactions during global config faults (not RAZ/WI).
             .set_exidenable(ExidEnable::Disabled) // Do not use extended IDs (we checked this above)
             .set_gfie(0) // Disable global fault interrupts (enabled below)
-            .set_gfre(1) // Abort transactions during global faults (not RAZ/WI).
+            .set_gfre(1); // Abort transactions during global faults (not RAZ/WI).
+        if !was_disabled_at_entry {
             // Accesses are subject to translation, access ctrl, and attr-gen.
-            .set_clientpd(ClientPd::Enabled)
-            .write_to(&gr0_base);
+            cr0.set_clientpd(ClientPd::Enabled);
+        }
+        cr0.write_to(&gr0_base);
 
         cr2.set_exsmrgenable(0) // Extended SMRGs are disabled.
             .set_compindexenable(0) // Disabled compressed StreamID matching (eg; use the SMRs)
             .write_to(&gr0_base);
+        SmmuEnv::device_memory_barrier();
 
         // Register all of our interrupts. If anything goes wrong after this, be sure
         // to give them all back.
@@ -1287,106 +1331,114 @@ impl SmmuV2 {
         // associated stream match register groups and context banks so that they are
         // not automatically locked down, or claimed by user-mode.
         //
-        // The count comes from the bootloader, so it is clamped to the size of the array: only
-        // stream IDs which are really in the configuration can exempt an SMRG from lockdown.
-        let handoff_cnt = (config.handoff_smr_cnt as usize).min(config.handoff_smrs.len());
-        let handoff_stream_ids = &config.handoff_smrs[..handoff_cnt];
-        for &sid in handoff_stream_ids {
-            if (sid & !valid_stream_id_mask) != 0 {
-                dprintf!(
-                    INFO,
-                    "WARNING: {} is ignoring invalid early init stream ID {:#010x}\n",
-                    self.name(),
-                    sid
-                );
-                continue;
-            }
-
-            let early_stream_ids = SmrValue::from_raw(sid, valid_stream_id_mask);
-            for i in 0..self.num_smrgs() {
-                // A group adopted for an earlier entry of the list stays valid in hardware, and
-                // a later entry may name the same stream IDs, or others it also matches. It is
-                // already ours; adopting it twice would claim it twice.
-                if !guard.available_smrgs().test_bit(i) {
+        // When `CLIENTPD == 1` on entry (`was_disabled_at_entry`), client transactions were
+        // bypassing the SMMU globally and `SMMU_SMRn.VALID` resets to an architecturally UNKNOWN
+        // value (IHI 0062D.c section 9.6.22), so no active bootloader SMRG handoff can exist and
+        // scanning `SMMU_SMRn` could adopt random post-reset register garbage.
+        if !was_disabled_at_entry {
+            // The count comes from the bootloader, so it is clamped to the size of the array: only
+            // stream IDs which are really in the configuration can exempt an SMRG from lockdown.
+            let handoff_cnt = (config.handoff_smr_cnt as usize).min(config.handoff_smrs.len());
+            let handoff_stream_ids = &config.handoff_smrs[..handoff_cnt];
+            for &sid in handoff_stream_ids {
+                if (sid & !valid_stream_id_mask) != 0 {
+                    dprintf!(
+                        INFO,
+                        "WARNING: {} is ignoring invalid early init stream ID {:#010x}\n",
+                        self.name(),
+                        sid
+                    );
                     continue;
                 }
-                let smr = Smr::read_at(&gr0_base, i);
 
-                // When attempting to decide whether or not to adopt an SMRG, we compute
-                // the intersection of the SMR mask/value with each member of the
-                // early-init vector passed to us by config. Theoretically, this lets a
-                // configuration specify multiple SIDs to adopt using only a single entry.
-                //
-                // That said, there are many possible misconfigurations for which proper
-                // behavior is not well defined. For example, if pre-existing hardware
-                // has a set of SID `[0x1, 0x3]`, and the global set of SIDs to adopt
-                // includes `[0x1, 0x4, 0x5]`, then we have encountered an SMRG where one
-                // of its SIDs is supposed to be adopted, and another is not.
-                //
-                // For now, we do our best with our intersection test. There is no
-                // particularly clear guidance on how this is formally supposed to work.
-                // Furthermore, we assume that if there is something incorrect about this
-                // approach, that it will become apparent early in platform bringup, and
-                // someone can come back here to tweak the code to handle the newly
-                // discovered quirk.
-                let reg_stream_ids = SmrValue::from_smr_reg(smr, valid_stream_id_mask);
-                if smr.valid() != 0 && early_stream_ids.intersects(reg_stream_ids) {
-                    match self.adopt_smrg(&mut guard, i, reg_stream_ids) {
-                        Ok(()) => {
-                            dprintf!(
-                                INFO,
-                                "{} : Locked SMRG {} (MASK {:#06x}, ID {:#06x}) which intersects \
-                                 early-init stream ID (MASK {:#06x}, ID {:#06x})\n",
-                                self.name(),
-                                i,
-                                smr.mask(),
-                                smr.id(),
-                                early_stream_ids.mask(),
-                                early_stream_ids.id()
-                            );
-                        }
-                        Err(status) => {
-                            dprintf!(
-                                INFO,
-                                "{} : ERROR - Failed to lock SMRG {} (MASK {:#06x}, ID {:#06x}) \
-                                 (err = {})\n",
-                                self.name(),
-                                i,
-                                smr.mask(),
-                                smr.id(),
-                                status.into_raw()
-                            );
+                let early_stream_ids = SmrValue::from_raw(sid, valid_stream_id_mask);
+                for i in 0..self.num_smrgs() {
+                    // A group adopted for an earlier entry of the list stays valid in hardware, and
+                    // a later entry may name the same stream IDs, or others it also matches. It is
+                    // already ours; adopting it twice would claim it twice.
+                    if !guard.available_smrgs().test_bit(i) {
+                        continue;
+                    }
+                    let smr = Smr::read_at(&gr0_base, i);
+
+                    // When attempting to decide whether or not to adopt an SMRG, we compute
+                    // the intersection of the SMR mask/value with each member of the
+                    // early-init vector passed to us by config. Theoretically, this lets a
+                    // configuration specify multiple SIDs to adopt using only a single entry.
+                    //
+                    // That said, there are many possible misconfigurations for which proper
+                    // behavior is not well defined. For example, if pre-existing hardware
+                    // has a set of SID `[0x1, 0x3]`, and the global set of SIDs to adopt
+                    // includes `[0x1, 0x4, 0x5]`, then we have encountered an SMRG where one
+                    // of its SIDs is supposed to be adopted, and another is not.
+                    //
+                    // For now, we do our best with our intersection test. There is no
+                    // particularly clear guidance on how this is formally supposed to work.
+                    // Furthermore, we assume that if there is something incorrect about this
+                    // approach, that it will become apparent early in platform bringup, and
+                    // someone can come back here to tweak the code to handle the newly
+                    // discovered quirk.
+                    let reg_stream_ids = SmrValue::from_smr_reg(smr, valid_stream_id_mask);
+                    if smr.valid() != 0 && early_stream_ids.intersects(reg_stream_ids) {
+                        match self.adopt_smrg(&mut guard, i, reg_stream_ids) {
+                            Ok(()) => {
+                                dprintf!(
+                                    INFO,
+                                    "{} : Locked SMRG {} (MASK {:#06x}, ID {:#06x}) which \
+                                     intersects early-init stream ID (MASK {:#06x}, ID {:#06x})\n",
+                                    self.name(),
+                                    i,
+                                    smr.mask(),
+                                    smr.id(),
+                                    early_stream_ids.mask(),
+                                    early_stream_ids.id()
+                                );
+                            }
+                            Err(status) => {
+                                dprintf!(
+                                    INFO,
+                                    "{} : ERROR - Failed to lock SMRG {} (MASK {:#06x}, \
+                                     ID {:#06x}) (err = {})\n",
+                                    self.name(),
+                                    i,
+                                    smr.mask(),
+                                    smr.id(),
+                                    status.into_raw()
+                                );
+                            }
                         }
                     }
                 }
             }
+        } else if config.handoff_smr_cnt != 0 {
+            dprintf!(
+                INFO,
+                "WARNING: {} arrived disabled (CLIENTPD == 1); ignoring its {} early init stream \
+                 ID(s)\n",
+                self.name(),
+                config.handoff_smr_cnt
+            );
         }
 
-        // Now, lock-down any contexts which were not adopted.
-        self.lockdown(&guard);
-
-        // If the number of context banks we have is larger than the number of
-        // context bank interrupts we were given, artificially limit the number of
-        // context banks we will make available and use. We don't want to use any
-        // context banks that we don't have interrupts for.
-        let context_irq_cnt = context_irqs.len() as u32;
-        if self.num_cbs() > context_irq_cnt {
-            for i in context_irq_cnt..self.num_cbs() {
-                guard.as_mut().available_cbs_mut().clear_bit(i);
-            }
-            // `Relaxed` suffices: written while holding `self.lock` before `self` is published
-            // under `SmmuV2InstanceLock` or any context IRQ is unmasked; `AtomicU32` only avoids
-            // forming `&mut SmmuInitState` after IRQ handlers are registered.
-            self.init_state().num_cbs.store(context_irq_cnt, Ordering::Relaxed);
-        }
+        // Now, lock-down any contexts which were not adopted (including any banks in
+        // `[self.num_cbs(), total_os_cbs)` that were withheld above for lacking an interrupt).
+        self.lockdown(&guard, total_os_cbs, !was_disabled_at_entry);
 
         // Now that everything has been either locked down or adopted, globally
         // invalidate all of the non-secure, non-hypervisor TLB entries, providing us
         // a well defined starting state for the TLB cache.
         self.invalidate_all_tlb_entries();
 
-        // Finally, enable global interrupts.
-        let mut unmask_err: Option<Status> = None;
+        if was_disabled_at_entry {
+            // Clear any UNKNOWN post-reset global fault syndrome/status before enabling client
+            // translation now that all SMRGs, context banks, and TLBs are clean.
+            Self::clear_global_fault_regs(&gr0_base);
+            cr0.set_clientpd(ClientPd::Enabled).write_to(&gr0_base);
+            SmmuEnv::device_memory_barrier();
+        }
+
+        // Finally, enable global interrupts. Log and continue if unmasking an individual global
+        // interrupt line fails so `init` cannot fail after adopting handoff BTIs.
         {
             ksync::lock!(let irq_guard = self.lock_irq_lock());
             for vec in irq_guard.global_irqs().iter() {
@@ -1395,22 +1447,17 @@ impl SmmuV2 {
                 {
                     dprintf!(
                         INFO,
-                        "{} : Failed to unmask global IRQ {:#04x}\n",
+                        "{} : WARNING - Failed to unmask global IRQ {:#04x} (err {})\n",
                         self.name(),
-                        vec.irq_def.num
+                        vec.irq_def.num,
+                        status.into_raw()
                     );
-                    unmask_err = Some(status);
-                    break;
                 }
             }
 
             // Enable global fault interrupts while holding `irq_lock`.
-            if unmask_err.is_none() {
-                cr0.set_gcfgfie(1).set_gfie(1).write_to(&gr0_base);
-            }
-        }
-        if let Some(status) = unmask_err {
-            return Err(status);
+            cr0.set_gcfgfie(1).set_gfie(1).write_to(&gr0_base);
+            SmmuEnv::device_memory_barrier();
         }
 
         // Success. Cancel any cleanup operations and we are done.
@@ -1841,7 +1888,24 @@ impl SmmuV2 {
         }
     }
 
-    fn print_common_context_irq_fault_details(
+    /// Clears global fault syndrome (`SMMU_sGFAR`, `SMMU_sGFSYNR0`, `SMMU_sGFSYNR1`) and W1C
+    /// status (`SMMU_sGFSR`) registers in `gr0_base` (IHI 0062D.c Table 9-2 and section 9.6.15).
+    fn clear_global_fault_regs(gr0_base: &SmmuMmio) {
+        Gfar::from_value(0).write_to(gr0_base);
+        Gfsynr0::from_value(0).write_to(gr0_base);
+        Gfsynr1::from_value(0).write_to(gr0_base);
+        Gfsr::from_value(Gfsr::CLEAR_ALL).write_to(gr0_base);
+    }
+
+    fn driver_oops_banner(&self) -> &'static str {
+        #[cfg(ktest)]
+        if self.init_state().unit_test_regs.is_some() {
+            return DRIVER_TEST_OOPS_BANNER;
+        }
+        DRIVER_OOPS_BANNER
+    }
+
+    pub(super) fn print_common_context_irq_fault_details(
         &self,
         cb_ndx: u32,
         bti_name: Option<EscapedName<'_>>,
@@ -1889,7 +1953,7 @@ impl SmmuV2 {
             let _ = writeln!(
                 f,
                 "{}{} \"{}\" fault has occurred in context bank {}{}. (FSR = {:#010x})",
-                DRIVER_OOPS_BANNER,
+                self.driver_oops_banner(),
                 if fsr.multi() != 0 { "More than one" } else { "A" },
                 fault_name,
                 cb_ndx,
@@ -1942,14 +2006,23 @@ impl SmmuV2 {
         Fsr::from_value(fsr.reg_value() & Fsr::CLEAR_ALL).write_to(&cb_base);
     }
 
-    fn lockdown(&self, guard: &SmmuV2LockGuard<'_>) {
+    pub(super) fn lockdown(
+        &self,
+        guard: &SmmuV2LockGuard<'_>,
+        total_os_cbs: u32,
+        read_previous: bool,
+    ) {
         let gr0_base = self.gr0_base();
         let gr1_base = self.gr1_base();
+        let reg_page_sz = self.reg_page_size();
+        let cb0_base = self.cb0_base();
         let params = self.controller_params(guard);
 
         // Go over all of the stream match register groups and make sure that they are
-        // all disabled. If we find any enabled SMRs, print some details about the
-        // fact that they were enabled as we disabled them.
+        // all disabled. When `read_previous` is true (`CLIENTPD == 0` at entry), print
+        // details about any previously enabled SMRs before disabling them; when the
+        // SMMU arrived disabled from reset (`CLIENTPD == 1`), `SMMU_SMRn.VALID` is
+        // architecturally UNKNOWN, so skip reading/logging prior SMR state.
         for i in 0..self.num_smrgs() {
             // Skip any SMRGs which were adopted during early-init.
             if !guard.available_smrgs().test_bit(i) {
@@ -1957,57 +2030,67 @@ impl SmmuV2 {
                 continue;
             }
 
-            let smr = Smr::read_at(&gr0_base, i);
-            let s2cr = S2cr::read_at(&gr0_base, i);
+            if read_previous {
+                let smr = Smr::read_at(&gr0_base, i);
+                let s2cr = S2cr::read_at(&gr0_base, i);
 
-            if smr.valid() != 0 {
-                // Figure out what mode this group is operating in so we can report it.
-                let mut tag1 = arm_s2cr_type_to_string(s2cr.s2cr_type());
-                let mut tag2 = "";
+                if smr.valid() != 0 {
+                    // Figure out what mode this group is operating in so we can report it.
+                    let mut tag1 = arm_s2cr_type_to_string(s2cr.s2cr_type());
+                    let mut tag2 = "";
 
-                // If we are in translation mode, examine the configured context bank to
-                // figure out how it was configured instead of simply saying "Translation".
-                if s2cr.s2cr_type() == S2crType::Translation {
-                    let cb_ndx = S2crTranslation::from_value(s2cr.reg_value()).cbndx();
-                    if cb_ndx < self.num_cbs() {
-                        tag1 =
-                            arm_cbar_type_to_string(Cbar::read_at(&gr1_base, cb_ndx).cbar_type());
-                        let cb_base = self.get_cb_base(cb_ndx);
+                    // If we are in translation mode, examine the configured context bank to
+                    // figure out how it was configured instead of simply saying "Translation".
+                    if s2cr.s2cr_type() == S2crType::Translation {
+                        let cb_ndx = S2crTranslation::from_value(s2cr.reg_value()).cbndx();
+                        if cb_ndx < total_os_cbs {
+                            tag1 = arm_cbar_type_to_string(
+                                Cbar::read_at(&gr1_base, cb_ndx).cbar_type(),
+                            );
+                            let cb_base =
+                                cb0_base.sub_bank(reg_page_sz * (cb_ndx as usize), reg_page_sz);
 
-                        // We know that this is the stage 1 version of SCTLR because we know
-                        // that this context bank was not adopted, and because we never
-                        // currently configure a context bank for stage 2 translation.
-                        tag2 = if Sctlr::read_from(&cb_base).m() != 0 {
-                            " - S1 Translate Enabled"
+                            // We know that this is the stage 1 version of SCTLR because we know
+                            // that this context bank was not adopted, and because we never
+                            // currently configure a context bank for stage 2 translation.
+                            tag2 = if Sctlr::read_from(&cb_base).m() != 0 {
+                                " - S1 Translate Enabled"
+                            } else {
+                                " - S1 Translate Disabled"
+                            };
                         } else {
-                            " - S1 Translate Disabled"
-                        };
-                    } else {
-                        tag1 = "Translate (invalid context bank)";
+                            tag1 = "Translate (invalid context bank)";
+                        }
                     }
-                }
 
-                dprintf!(INFO, "{} : Lockdown\n", self.name());
-                dprintf!(INFO, "SMRG : {}\n", i);
-                dprintf!(INFO, "SMR  : ID {:#06x} MASK {:#06x}\n", smr.id(), smr.mask());
-                dprintf!(INFO, "Mode : {}{}\n", tag1, tag2);
+                    dprintf!(INFO, "{} : Lockdown\n", self.name());
+                    dprintf!(INFO, "SMRG : {}\n", i);
+                    dprintf!(INFO, "SMR  : ID {:#06x} MASK {:#06x}\n", smr.id(), smr.mask());
+                    dprintf!(INFO, "Mode : {}{}\n", tag1, tag2);
+                }
             }
 
             StreamMatchRegGroup::disable_at(&params, i);
         }
 
         // Go over all of our context banks which have not been claimed (adopted) and
-        // disable them so that any transaction which might happen to reach it will be
-        // denied.
-        for i in 0..self.num_cbs() {
-            // Skip any Context Banks which were adopted during early-init.
-            if !guard.available_cbs().test_bit(i) {
+        // disable them so that any transaction which might happen to reach them will be
+        // denied. Include banks in `[self.num_cbs(), total_os_cbs)` that were withheld
+        // for lacking a context interrupt: they are still ours and must be locked down.
+        // Skip per-bank `TLBIASID` + `TLBSYNC` waits here because `init` immediately
+        // follows `lockdown` with a single global `invalidate_all_tlb_entries()`.
+        for i in 0..total_os_cbs {
+            if i < self.num_cbs() && !guard.available_cbs().test_bit(i) {
                 dprintf!(INFO, "{} : Lockdown skipping locked CB {}\n", self.name(), i);
                 continue;
             }
-
-            ContextBank::disable_at(&params, i);
+            ContextBank::disable_for_lockdown_at(
+                gr1_base,
+                cb0_base.sub_bank(reg_page_sz * (i as usize), reg_page_sz),
+                i,
+            );
         }
+        SmmuEnv::device_memory_barrier();
     }
 
     fn invalidate_all_tlb_entries(&self) {
@@ -2236,7 +2319,7 @@ impl SmmuV2 {
     /// 2) If the SMRG state references a `ContextBank` which has already been adopted by a
     ///    different adopted SMRG, the newly adopted SMRG will be added to the existing `SmmuV2Bti`
     ///    which was created to contain the pre-existing SMRG(s)/`ContextBank` state.
-    fn adopt_smrg(
+    pub(super) fn adopt_smrg(
         &self,
         guard: &mut Pin<&mut SmmuV2LockGuard<'_>>,
         smrg_ndx: u32,

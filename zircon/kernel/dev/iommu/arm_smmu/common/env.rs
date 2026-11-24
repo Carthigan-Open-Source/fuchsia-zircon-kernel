@@ -33,6 +33,11 @@ pub type SmmuNoIrqSavePolicy = crate::ksync_kernel::NoIrqSavePolicy;
 
 pub use debug::DRIVER_OOPS_BANNER;
 
+/// Banner used instead of [`DRIVER_OOPS_BANNER`] for expected fault reports from in-kernel
+/// unit-test SMMU instances, so CI `tefmocheck` does not flag them as real `DRIVER OOPS` errors.
+#[cfg(ktest)]
+pub const DRIVER_TEST_OOPS_BANNER: &str = "\nDRIVER (TEST) OOPS\n";
+
 /// Non-null handle to a physical page descriptor (`VmPage` in kernel, mock `vm_page_t` on host).
 #[cfg_attr(is_kernel, repr(transparent))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,12 +503,18 @@ impl SmmuEnv {
     /// and suppresses it in host test builds so CI `tefmocheck` does not flag expected negative
     /// tests.
     ///
-    /// `report` must start with [`DRIVER_OOPS_BANNER`]. Callers render the entire report into a
+    /// `report` must start with [`DRIVER_OOPS_BANNER`] (or [`DRIVER_TEST_OOPS_BANNER`] for
+    /// unit-test SMMU instances under `cfg(ktest)`). Callers render the entire report into a
     /// buffer first instead of using `dprintf!` directly: `dprintf!` issues a separate console
     /// write for every literal fragment and argument of its format string, which would allow a
     /// multi-line report to be interleaved with output from other CPUs.
     #[inline]
     pub fn print_driver_oops_report(report: &str) {
+        #[cfg(ktest)]
+        debug_assert!(
+            report.starts_with(DRIVER_OOPS_BANNER) || report.starts_with(DRIVER_TEST_OOPS_BANNER)
+        );
+        #[cfg(not(ktest))]
         debug_assert!(report.starts_with(DRIVER_OOPS_BANNER));
         #[cfg(is_kernel)]
         {

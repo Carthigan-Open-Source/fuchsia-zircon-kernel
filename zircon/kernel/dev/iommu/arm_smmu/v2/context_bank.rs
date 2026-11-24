@@ -70,11 +70,13 @@ use crate::arm_smmu::common::{
     ArmSmmuMode, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE, SmmuEnv, TlbInvalidator,
 };
-use crate::arm_smmu::v2::registers::gr1::{Cba2r, Cba2rVa64, Cbar, CbarS1TS2Bypass, CbarType};
+use crate::arm_smmu::v2::registers::gr1::{
+    Cba2r, Cba2rVa64, Cbar, CbarS1TS2Bypass, CbarType, Cbfrsynra,
+};
 use crate::arm_smmu::v2::registers::s1cbr::{
-    Sctlr, Tcr, Tcr2, Tcr32Bit, Tcr64Bit, TcrExt32Bit, TcrTg0, TcrTg1, Tlbiasid, TlbivaAArch64,
-    Tlbstatus, Tlbsync, Ttbr0_32Bit, Ttbr0_64Bit, Ttbr0Ext32Bit, Ttbr1_32Bit, Ttbr1_64Bit,
-    Ttbr1Ext32Bit,
+    Far, Fsr, Fsynr0, Sctlr, Tcr, Tcr2, Tcr32Bit, Tcr64Bit, TcrExt32Bit, TcrTg0, TcrTg1, Tlbiasid,
+    TlbivaAArch64, Tlbstatus, Tlbsync, Ttbr0_32Bit, Ttbr0_64Bit, Ttbr0Ext32Bit, Ttbr1_32Bit,
+    Ttbr1_64Bit, Ttbr1Ext32Bit,
 };
 use crate::arm_smmu::v2::registers::{SmmuMmio, s2cbr};
 use crate::arm_smmu::v2::utils::{
@@ -576,8 +578,9 @@ impl ContextBank {
                 debug_assert!(t0sz < 8);
                 debug_assert!(t1sz < 8);
 
-                // TODO(johngro): this is true for S1 translation, figure out what it is for S2
-                // translation.
+                // Stage-1 AArch32 Long-descriptor addressing always uses a 32-bit input address
+                // space; stage-2 AArch32 signed `T0SZ` is decoded directly in
+                // `adopt_register_state`.
                 const MAX_ADDR_BITS: u64 = 32;
                 const MAX_ADDR: u64 = (1u64 << MAX_ADDR_BITS) - 1;
 
@@ -671,15 +674,29 @@ impl ContextBank {
     /// by `SmmuV2Bti::context_bank` (`#[guarded_by(lock)]`) or exclusively held during
     /// `SmmuV2::init` before BTI publication, so obtaining `&mut self` requires holding the owning
     /// lock (passing only `smmu_name` for diagnostic logging).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is in [`BtiMode::Adopted`] or [`BtiMode::Shutdown`], if `target_mode` is
+    /// [`BtiMode::Adopted`] or [`BtiMode::Invalid`], or if transitioning directly between
+    /// [`BtiMode::Translation`] and [`BtiMode::Bypass`].
     pub(crate) fn set_mode(&mut self, smmu_name: &str, target_mode: BtiMode) {
         // Upper levels should ensure that we never call this method for:
         //
         // 1) Adopted context banks.
         // 2) Context banks which have already shut down.
-        // 3) To attempt to move from non-faulting mode -> a different non-faulting mode.
-        debug_assert!(self.mode != BtiMode::Adopted);
-        debug_assert!(self.mode != BtiMode::Shutdown);
-        debug_assert!(
+        // 3) Invalid target modes (`Adopted` or `Invalid`).
+        // 4) To attempt to move from non-faulting mode -> a different non-faulting mode.
+        assert!(self.mode != BtiMode::Adopted);
+        assert!(self.mode != BtiMode::Shutdown);
+        assert!(
+            !matches!(target_mode, BtiMode::Adopted | BtiMode::Invalid),
+            "{} : Invalid target mode ({}) for context bank {}.",
+            smmu_name,
+            bti_mode_to_string(target_mode),
+            self.cb_ndx
+        );
+        assert!(
             !((self.mode == BtiMode::Translation && target_mode == BtiMode::Bypass)
                 || (self.mode == BtiMode::Bypass && target_mode == BtiMode::Translation))
         );
@@ -812,6 +829,9 @@ impl ContextBank {
                 Tcr64Bit::read_from(&self.cb_base).set_epd0(0).set_epd1(1).write_to(&self.cb_base);
                 Sctlr::from_value(0)
                     .set_m(1) // - MMU Enabled
+                    // - Process subsequent valid transactions independently of a pending fault IRQ
+                    //   on hardware implementing hit-under-fault (IHI 0062D.c section 3.7.1).
+                    .set_hupcf(1)
                     //.set_e(0)     // - Translation tables are expected to use little endian.
                     //.set_cfcfg(0) // - Terminate transactions when a fault occurs.
                     //.set_cfre(0)  // - Do not return an ABORT during a fault. Just RAZ/WI instead.
@@ -831,6 +851,8 @@ impl ContextBank {
 
                 Sctlr::from_value(0)
                     //.set_m(0)     // - MMU Disabled
+                    // - Process subsequent transactions independently of a pending fault.
+                    .set_hupcf(1)
                     //.set_e(0)     // - Translation tables are expected to use little endian.
                     //.set_cfcfg(0) // - Terminate transactions when a fault occurs.
                     //.set_cfre(0)  // - Do not return an ABORT during a fault. Just RAZ/WI instead.
@@ -839,40 +861,60 @@ impl ContextBank {
                     .write_to(&self.cb_base);
             }
 
-            // We should never be in any of these cases.
             BtiMode::Adopted | BtiMode::Invalid => {
-                debug_assert!(
-                    false,
-                    "{} : Invalid target mode ({}) for context bank {}.\n",
-                    smmu_name,
-                    bti_mode_to_string(target_mode),
-                    self.cb_ndx
-                );
-                return;
+                unreachable!("validated at entry to ContextBank::set_mode");
             }
         }
 
         self.mode = target_mode;
     }
 
-    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`, and
-    /// purges any TLB entries tagged with its assigned ASID.
-    fn disable_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32) {
-        // Make sure we are configured to use a 64-bit translation table. This will determine the
-        // format of the TCR, which we are about to configure.
+    /// Clears latched fault syndrome (`SMMU_CBFRSYNRAn`, `SMMU_CBn_FAR`, `SMMU_CBn_FSYNR0`) and
+    /// fault status (`SMMU_CBn_FSR`) registers for context bank `cb_ndx`.
+    fn clear_fault_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32) {
+        Cbfrsynra::from_value(0).write_at(&gr1_base, cb_ndx);
+        Far::from_value(0).write_to(&cb_base);
+        Fsynr0::from_value(0).write_to(&cb_base);
+        Fsr::from_value(Fsr::CLEAR_ALL).write_to(&cb_base);
+    }
+
+    /// Clears any pre-existing fault syndrome and status registers on an adopted context bank
+    /// before enabling its context fault interrupt (`SCTLR.CFIE = 1`).
+    pub(crate) fn clear_fault_regs_for_adopt(&mut self) {
+        if Cbar::read_at(&self.gr1_base, self.cb_ndx).cbar_type() == CbarType::S2Translation {
+            s2cbr::Ipafar::from_value(0).write_to(&self.cb_base);
+        }
+        Self::clear_fault_regs(self.gr1_base, self.cb_base, self.cb_ndx);
+        SmmuEnv::device_memory_barrier();
+    }
+
+    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`
+    /// without issuing a per-bank TLB invalidation or clearing fault status.
+    fn disable_regs_no_tlbi(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32) {
+        // Make sure we are configured as an AArch64 Stage-1 context (`CBA2R.VA64 = 1`,
+        // `CBAR.TYPE = S1TS2Bypass`, clearing `MONC` and `VMID16`) before writing Stage-1
+        // `TCR` and `TCR2`: `SMMU_CBn` decodes according to `CBAR.TYPE` and `CBA2R.VA64` (for
+        // example, `SMMU_CBn_TCR2` at offset `0x010` is Stage-1-only and reserved in a Stage-2
+        // context bank; IHI 0062D.c Tables 16-2 and 17-2).
         //
-        // Why is it OK to potentially change the TCR format when it might be in use? Generally
+        // Why is it OK to potentially change the bank format when it might be in use? Generally
         // speaking, it probably isn't. That said, there are two cases to consider here. This code
         // is running after initialization, or during initialization.
         //
-        // If this is happening after initialization, then we are already in VA64 mode as this is
-        // what we always configure. So, after-init, this is a no-op.
+        // If this is happening after initialization, then we are already in Stage-1 VA64 mode as
+        // this is what we always configure. So, after-init, this is a no-op.
         //
         // During initialization, we follow a specific sequence for initializing the hardware. The
         // first thing we will do is disable all of the SMRGs, meaning that none of them refer to
         // any context banks. With no context banks in use, we should be free to go through
         // transient configuration states which would otherwise be invalid.
-        Cba2r::read_at(&gr1_base, cb_ndx).set_va64(Cba2rVa64::Va64).write_at(&gr1_base, cb_ndx);
+        Cba2r::read_at(&gr1_base, cb_ndx)
+            .set_va64(Cba2rVa64::Va64)
+            .set_monc(0)
+            .set_vmid16(0)
+            .write_at(&gr1_base, cb_ndx);
+        Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1_base, cb_ndx);
+        SmmuEnv::device_memory_barrier();
 
         // Unconditionally disable page table walking for both TTBRs. If any transaction makes it
         // to this context bank, we want it to fail, and we definitely do not want it touching
@@ -893,9 +935,9 @@ impl ContextBank {
         // AArch64 context because `CBA2R.VA64` was set just above.
         SmmuEnv::device_memory_barrier();
 
-        // And explicitly _enable_ the MMU. When the MMU is enabled, but both TTBRs are disabled,
-        // translation is being demanded, but no translation table walks can take place,
-        // guaranteeing a fault even if we failed to configure this CB for S1TS2Fault.
+        // And explicitly _enable_ the MMU. Since `CBAR` was configured for `S1TS2Bypass` and both
+        // TTBRs were disabled above, translation is demanded with no valid walks possible,
+        // resulting in a Stage-1 translation fault for every transaction.
         //
         // TODO(johngro): Research what the UCI bit _specifically_ controls, and decide if we
         // should be enabling it here, enabling it later, or leaving it disabled at all times.
@@ -912,10 +954,6 @@ impl ContextBank {
             //.set_uwxn(0)  // - Disabled Unprivileged Writeable Execute Never
             .write_to(&cb_base);
 
-        // Configure for S1TS2Bypass. Since we have disabled the TTBRs but enabled the MMU, this
-        // should result in a Stage 1 fault for every transaction.
-        Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1_base, cb_ndx);
-
         // Zero out the TTBR address fields and set their ASIDs to a value we will never use
         // (0xFFFF). We've already disabled the TTBRs at the TCR level of things, but this will
         // ensure that no matter what, we never manage to have a transaction hit the TLB cache
@@ -928,19 +966,43 @@ impl ContextBank {
             .set_base_address(0)
             .set_asid(UNUSED_ASID as u64)
             .write_to(&cb_base);
+    }
+
+    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`,
+    /// purges any TLB entries tagged with its assigned ASID, and clears any latched fault status.
+    fn disable_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32) {
+        Self::disable_regs_no_tlbi(gr1_base, cb_base, cb_ndx);
 
         // Purge any TLB entries which _might_ still be around using our assigned ASID. This will
         // call `SmmuEnv::device_memory_barrier` (which issues a `dsb sy` instruction on ARM) as a
         // side effect.
         Self::tlb_invalidate_by_asid_at(Self::asid_for_cb_ndx(cb_ndx), &cb_base);
+
+        // Clear any latched fault syndrome and fault status bits (`Fsr::CLEAR_ALL`) so a disabled
+        // or released bank does not retain an asserted fault interrupt condition or leak prior
+        // fault addresses/stream IDs across reuse.
+        Self::clear_fault_regs(gr1_base, cb_base, cb_ndx);
     }
 
     /// Static helper that validates `cb_ndx` is available in `smmu` and disables its hardware
-    /// registers.
+    /// registers (including per-ASID TLB invalidation and fault-register clearing).
+    #[cfg(ktest)]
     pub(in crate::arm_smmu) fn disable_at<S: SmmuController>(smmu: &S, cb_ndx: u32) {
         debug_assert!(cb_ndx < smmu.num_cbs());
         debug_assert!(smmu.available_cbs().test_bit(cb_ndx));
         Self::disable_regs(smmu.gr1_base(), smmu.get_cb_base(cb_ndx), cb_ndx);
+    }
+
+    /// Disables the hardware registers and clears any latched fault syndrome/status of context bank
+    /// `cb_ndx` during boot-time lockdown without issuing a per-bank `TLBIASID` + `TLBSYNC`
+    /// sequence (caller follows `lockdown` with a global `TLBIALLNSNH` + `TLBGSYNC`).
+    pub(in crate::arm_smmu) fn disable_for_lockdown_at(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+    ) {
+        Self::disable_regs_no_tlbi(gr1_base, cb_base, cb_ndx);
+        Self::clear_fault_regs(gr1_base, cb_base, cb_ndx);
     }
 
     /// Adopts the pre-existing hardware state of this Context Bank from `smmu`.
@@ -1042,7 +1104,12 @@ impl ContextBank {
                     AddrMode::Ext32Bit => {
                         let tcr = s2cbr::TcrExt32Bit::read_from(&self.cb_base);
                         self.ttbrs[0].granule_size_bits = 12; // Extended 32-bit always uses 4KB.
-                        self.decode_ttbr_regions(tcr.t0sz(), 0);
+                        // Stage-2 AArch32 `SMMU_CBn_TCR.T0SZ` (`[3:0]`, IHI 0062D.c section 17.3.8)
+                        // is a 4-bit signed two's-complement offset (`-8..=7`) giving region size
+                        // `2^(32 - T0SZ)` (`25..=40` bits), and stage-2 banks have no `TTBR1`.
+                        let signed_t0sz = tcr.signed_t0sz();
+                        self.ttbrs[0].first_valid_addr = 0;
+                        self.ttbrs[0].last_valid_addr = (1u64 << ((32 - signed_t0sz) as u32)) - 1;
                     }
                     AddrMode::Mode32Bit | AddrMode::Invalid => {
                         dprintf!(

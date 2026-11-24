@@ -369,8 +369,10 @@ pub fn test_stream_match_reg_group() -> bool {
     adopted_bypass.disable();
     drop(adopted_bypass);
 
-    // `disable_at` static helper.
+    // `disable_at` static helper (preset `S2CR[3]` to `Bypass` first so the read-back proves
+    // `disable_at` actually overwrote `S2CR[3]` with `S2crType::Fault`).
     gr0::Smr::from_value(0).set_valid(1).set_id(0x55).write_at(&gr0_base, 3);
+    gr0::S2cr::from_value(0).set_s2cr_type(S2crType::Bypass).write_at(&gr0_base, 3);
     StreamMatchRegGroup::disable_at(&smmu, 3);
     check_eq!(gr0::Smr::read_at(&gr0_base, 3).valid(), 0);
     check_eq!(gr0::S2cr::read_at(&gr0_base, 3).s2cr_type(), S2crType::Fault);
@@ -485,15 +487,33 @@ pub fn test_context_bank() -> bool {
     check_eq!(ContextBank::create_and_lockdown(&smmu, 4).err(), Some(Status::INVALID_ARGS));
     check_eq!(ContextBank::create_and_lockdown(&smmu, 3).err(), Some(Status::ALREADY_BOUND));
 
+    // Pre-populate stale Stage-2 `CBAR`, `CBA2R.MONC`/`VMID16`, and fault status/syndrome on CB #1
+    // to verify `create_and_lockdown` rewrites `CBA2R`/`CBAR` and clears fault registers.
+    let cb1_base = smmu.get_cb_base(1);
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 1);
+    gr1::Cba2r::from_value(0).set_monc(1).set_vmid16(0x1234).write_at(&gr1_base, 1);
+    gr1::Cbfrsynra::from_value(0xdead_beef).write_at(&gr1_base, 1);
+    s1cbr::Far::from_value(0xcafe_babe_1234_5678).write_to(&cb1_base);
+    s1cbr::Fsynr0::from_value(0x00ff_0573).write_to(&cb1_base);
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
+
     let Ok(cb) = ContextBank::create_and_lockdown(&smmu, 1) else {
         return false;
     };
     let mut cb = TestCb(cb, smmu.name);
-    let cb1_base = smmu.get_cb_base(1);
     check_eq!(cb.cb_ndx(), 1);
     check_eq!(cb.asid(), ContextBank::UPPER_ASID_BITS | 1);
+    check_eq!(gr1::Cbar::read_at(&gr1_base, 1).cbar_type(), CbarType::S1TS2Bypass);
+    check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).va64(), Cba2rVa64::Va64);
+    check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).monc(), 0);
+    check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).vmid16(), 0);
+    check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
     check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb1_base).asid(), UNUSED_ASID as u64);
     check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb1_base).asid(), UNUSED_ASID as u64);
+    check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 1).reg_value(), 0);
+    check_eq!(s1cbr::Far::read_from(&cb1_base).faddr(), 0);
+    check_eq!(s1cbr::Fsynr0::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
 
     // Transition to `BtiMode::Fault`, then `BtiMode::Bypass`, then back to `BtiMode::Fault`.
     cb.set_mode(smmu.name, BtiMode::Fault);
@@ -501,6 +521,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(cb.addr_mode(), AddrMode::Mode64Bit);
     check_eq!(cb.aspace_size(), 0);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
+    check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd0(), 1);
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd1(), 1);
 
@@ -509,9 +530,18 @@ pub fn test_context_bank() -> bool {
     check_eq!(cb.aspace_size(), 1u64 << 48);
     check_eq!(gr1::Cbar::read_at(&gr1_base, 1).cbar_type(), CbarType::S1TS2Bypass);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 0);
+    check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
 
+    gr1::Cbfrsynra::from_value(0x0055).write_at(&gr1_base, 1);
+    s1cbr::Far::from_value(0xfeed_face_0000).write_to(&cb1_base);
+    s1cbr::Fsynr0::from_value(0x13).write_to(&cb1_base);
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
     cb.set_mode(smmu.name, BtiMode::Fault);
     check_eq!(cb.mode(), BtiMode::Fault);
+    check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 1).reg_value(), 0);
+    check_eq!(s1cbr::Far::read_from(&cb1_base).faddr(), 0);
+    check_eq!(s1cbr::Fsynr0::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
 
     // Attach a `DeviceAspace` and transition to `BtiMode::Translation`.
     let Ok(aspace) = DeviceAspace::create(0x1000, (1u64 << 48) - 0x1000, 0) else {
@@ -529,6 +559,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd0(), 0);
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd1(), 1);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
+    check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
 
     // Fault interrupt toggling (`SCTLR.CFIE`).
     cb.enable_fault_interrupt();
@@ -556,11 +587,19 @@ pub fn test_context_bank() -> bool {
     aspace.free_translation_tables(&mut inval_op);
     check_eq!(s1cbr::Tlbiasid::read_from(&cb1_base).asid(), cb.asid() as u32);
 
-    // Shut down `cb` cleanly.
+    // Shut down `cb` cleanly and verify latched fault syndrome/status registers are cleared.
+    gr1::Cbfrsynra::from_value(0x0077).write_at(&gr1_base, 1);
+    s1cbr::Far::from_value(0x1122_3344_5566_7788).write_to(&cb1_base);
+    s1cbr::Fsynr0::from_value(0x31).write_to(&cb1_base);
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
     cb.set_mode(smmu.name, BtiMode::Shutdown);
     check_eq!(cb.mode(), BtiMode::Shutdown);
     check!(cb.gr1_base().is_null());
     check!(cb.cb_base().is_null());
+    check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 1).reg_value(), 0);
+    check_eq!(s1cbr::Far::read_from(&cb1_base).faddr(), 0);
+    check_eq!(s1cbr::Fsynr0::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
     drop(cb);
 
     // Test `ContextBank::create_and_adopt` across:
@@ -639,9 +678,69 @@ pub fn test_context_bank() -> bool {
     adopted_32.set_mode(smmu.name, BtiMode::Shutdown);
     drop(adopted_32);
 
-    // `ContextBank::disable_at` static helper.
+    // (d) Stage-2 Ext32Bit translation (`CBAR.TYPE = S2Translation`, `VA64 = 0`, `TCR.EAE = 1`,
+    //     4-bit signed `T0SZ = 0b1000` = `-8` -> 40-bit IPA space).
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 2);
+    gr1::Cba2r::from_value(0).set_va64(Cba2rVa64::Va32).write_at(&gr1_base, 2);
+    s2cbr::TcrExt32Bit::from_value(0).set_eae(1).set_t0sz(0b1000).write_to(&cb2_base);
+    s2cbr::Ttbr0::from_value(0).set_base_addr_from_value(0x9abc_0000).write_to(&cb2_base);
+    s2cbr::Sctlr::from_value(0).set_m(1).write_to(&cb2_base);
+
+    let Ok(adopted_s2_ext32) = ContextBank::create_and_adopt(&smmu, 2) else {
+        return false;
+    };
+    let mut adopted_s2_ext32 = TestCb(adopted_s2_ext32, smmu.name);
+    check_eq!(adopted_s2_ext32.mode(), BtiMode::Adopted);
+    check_eq!(adopted_s2_ext32.addr_mode(), AddrMode::Ext32Bit);
+    check!(adopted_s2_ext32.ttbrs()[0].enabled);
+    check!(!adopted_s2_ext32.ttbrs()[1].enabled);
+    check_eq!(adopted_s2_ext32.ttbrs()[0].first_valid_addr, 0);
+    check_eq!(adopted_s2_ext32.ttbrs()[0].last_valid_addr, (1u64 << 40) - 1);
+    check_eq!(adopted_s2_ext32.ttbrs()[0].ttbr_paddr, 0x9abc_0000);
+    adopted_s2_ext32.force_mode_for_test(BtiMode::Fault);
+    adopted_s2_ext32.set_mode(smmu.name, BtiMode::Shutdown);
+    drop(adopted_s2_ext32);
+
+    // (e) Stage-2 Ext32Bit translation with positive 4-bit signed `T0SZ = 0b0111` (`+7` -> 25-bit
+    //     IPA space).
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 2);
+    gr1::Cba2r::from_value(0).set_va64(Cba2rVa64::Va32).write_at(&gr1_base, 2);
+    s2cbr::TcrExt32Bit::from_value(0).set_eae(1).set_t0sz(0b0111).write_to(&cb2_base);
+    s2cbr::Ttbr0::from_value(0).set_base_addr_from_value(0xdef0_0000).write_to(&cb2_base);
+    s2cbr::Sctlr::from_value(0).set_m(1).write_to(&cb2_base);
+
+    let Ok(adopted_s2_pos) = ContextBank::create_and_adopt(&smmu, 2) else {
+        return false;
+    };
+    let mut adopted_s2_pos = TestCb(adopted_s2_pos, smmu.name);
+    check_eq!(adopted_s2_pos.ttbrs()[0].first_valid_addr, 0);
+    check_eq!(adopted_s2_pos.ttbrs()[0].last_valid_addr, (1u64 << 25) - 1);
+    check_eq!(adopted_s2_pos.ttbrs()[0].ttbr_paddr, 0xdef0_0000);
+    adopted_s2_pos.force_mode_for_test(BtiMode::Fault);
+    adopted_s2_pos.set_mode(smmu.name, BtiMode::Shutdown);
+    drop(adopted_s2_pos);
+
+    // `ContextBank::disable_for_lockdown_at` skips per-bank `TLBIASID` while clearing fault regs,
+    // whereas `ContextBank::disable_at` also issues `TLBIASID`.
+    let cb0_page = smmu.get_cb_base(0);
+    s1cbr::Tlbiasid::from_value(0).write_to(&cb0_page);
+    gr1::Cbfrsynra::from_value(0x0099).write_at(&gr1_base, 0);
+    s1cbr::Far::from_value(0xabcd_0000).write_to(&cb0_page);
+    s1cbr::Fsynr0::from_value(0x55).write_to(&cb0_page);
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb0_page);
+    ContextBank::disable_for_lockdown_at(gr1_base, cb0_page, 0);
+    check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), 0);
+    check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_page).asid(), UNUSED_ASID as u64);
+    check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 0).reg_value(), 0);
+    check_eq!(s1cbr::Far::read_from(&cb0_page).faddr(), 0);
+    check_eq!(s1cbr::Fsynr0::read_from(&cb0_page).reg_value(), 0);
+    check_eq!(s1cbr::Fsr::read_from(&cb0_page).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb0_page);
     ContextBank::disable_at(&smmu, 0);
-    check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_base).asid(), UNUSED_ASID as u64);
+    check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), ContextBank::asid_for_cb_ndx(0) as u32);
+    check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_page).asid(), UNUSED_ASID as u64);
+    check_eq!(s1cbr::Fsr::read_from(&cb0_page).reg_value(), s1cbr::Fsr::CLEAR_ALL);
 
     true
 }
@@ -808,6 +907,13 @@ pub fn test_registers_and_bitfields() -> bool {
         gr0::Smr::FIELDS.iter().any(|f| f.name == "VALID" && f.msb == 31 && f.lsb == 31);
     check!(has_rsvdz_field);
     check!(has_valid_field);
+
+    check_eq!(gr0::Gfsr::CLEAR_ALL, 0x8000_01ff);
+    check_eq!(s1cbr::Fsr::CLEAR_ALL, 0x8000_01fe);
+    check_eq!(s2cbr::TcrExt32Bit::from_value(0b1000).signed_t0sz(), -8);
+    check_eq!(s2cbr::TcrExt32Bit::from_value(0b1111).signed_t0sz(), -1);
+    check_eq!(s2cbr::TcrExt32Bit::from_value(0b0000).signed_t0sz(), 0);
+    check_eq!(s2cbr::TcrExt32Bit::from_value(0b0111).signed_t0sz(), 7);
 
     // Exercise `dump_reg` formatting for both 32-bit (`Cr0`) and 64-bit (`Ttbr0_64Bit`) registers.
     super::console::dump_reg(
@@ -1222,6 +1328,216 @@ pub fn test_smmu_bti_orphan_and_quarantine_end_of_life() -> bool {
     true
 }
 
+/// RAII wrapper around a registered unit-test [`SmmuV2`] that removes it from `INSTANCES` and
+/// tears down any remaining BTIs on drop.
+#[cfg(ktest)]
+struct TestRegisteredSmmu(Option<RefPtr<SmmuV2>>);
+
+#[cfg(ktest)]
+impl core::ops::Deref for TestRegisteredSmmu {
+    type Target = SmmuV2;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("TestRegisteredSmmu must hold an SmmuV2 while live")
+    }
+}
+
+#[cfg(ktest)]
+impl Drop for TestRegisteredSmmu {
+    fn drop(&mut self) {
+        if let Some(smmu) = self.0.take() {
+            SmmuV2::destroy_for_test(smmu);
+        }
+    }
+}
+
+/// Tests SMMUv2 hardening behaviors:
+/// 1. `SmmuV2::create_bti` rejects `ArmSmmuMode::Disabled` upfront with `Status::BAD_STATE`.
+/// 2. `SmmuV2::adopt_smrg` clears stale fault registers (`clear_fault_regs_for_adopt`, including
+///    Stage-2 `Ipafar`) before enabling `SCTLR.CFIE`, and runtime faults on `Adopted` BTIs keep
+///    `BtiMode::Adopted` / `SMRn.VALID` while clearing `SCTLR.CFIE` and acknowledging `FSR` masked
+///    by `Fsr::CLEAR_ALL`.
+/// 3. Clamped `num_cbs` (`num_cbs < TEST_NUM_CBS`) rejects adopting withheld banks (`>= num_cbs`)
+///    with `Status::OUT_OF_RANGE`, while `SmmuV2::lockdown` still locks down withheld OS banks
+///    without per-bank `TLBIASID` writes.
+/// 4. `SmmuV2::fetch` masks the low 3 bits (`& !7u64`) for legacy `base_address | 1` board
+///    descriptors while still rejecting mismatched addresses (`base | 8`).
+#[cfg(ktest)]
+pub fn test_smmu_v2_hardening() -> bool {
+    use crate::arm_smmu::common::SmmuEnv;
+
+    dprintf!(INFO, "[Backend: Rust->Rust] SmmuV2Hardening\n");
+
+    // 1. `Disabled` mode `create_bti` fails upfront with `Status::BAD_STATE` even for out-of-range
+    //    `bus_txn_id`.
+    {
+        let Ok(smmu) = SmmuV2::create_for_unit_test(ArmSmmuMode::Disabled) else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+        check_eq!(smmu.create_bti(0x0010).err(), Some(Status::BAD_STATE));
+        check_eq!(smmu.create_bti(1u64 << 40).err(), Some(Status::BAD_STATE));
+    }
+
+    // 2. Adopted BTI `clear_fault_regs_for_adopt` (Stage-1 and Stage-2 `Ipafar`) and runtime fault
+    //    handling with masked `Fsr::CLEAR_ALL` acknowledgment.
+    {
+        let Ok(smmu) = SmmuV2::create_for_unit_test(ArmSmmuMode::Enforced) else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+        let gr0_base = smmu.gr0_base();
+        let gr1_base = smmu.gr1_base();
+        let cb1_base = smmu.get_cb_base(1);
+        let cb2_base = smmu.get_cb_base(2);
+
+        // Stage-1 adopted bank (`SMRG[0]` -> `CB[1]`, `M = 1, EPD0 = 1, EPD1 = 1`) with pre-latched
+        // stale fault registers.
+        gr0::Smr::from_value(0).set_valid(1).set_id(0x0042).write_at(&gr0_base, 0);
+        gr0::S2crType0::from_value(0)
+            .set_s2cr_type(S2crType::Translation)
+            .set_cbndx(1)
+            .write_at(&gr0_base, 0);
+        gr1::Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1_base, 1);
+        gr1::Cba2r::from_value(0).set_va64(Cba2rVa64::Va64).write_at(&gr1_base, 1);
+        s1cbr::Tcr64Bit::from_value(0).set_epd0(1).set_epd1(1).write_to(&cb1_base);
+        s1cbr::Sctlr::from_value(0).set_m(1).set_cfie(0).write_to(&cb1_base);
+        gr1::Cbfrsynra::from_value(0x0042).write_at(&gr1_base, 1);
+        s1cbr::Far::from_value(0xdead_0000).write_to(&cb1_base);
+        s1cbr::Fsynr0::from_value(0x11).write_to(&cb1_base);
+        s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
+
+        // Stage-2 adopted bank (`SMRG[1]` -> `CB[2]`, `M = 0`) with pre-latched `Ipafar`.
+        gr0::Smr::from_value(0).set_valid(1).set_id(0x0043).write_at(&gr0_base, 1);
+        gr0::S2crType0::from_value(0)
+            .set_s2cr_type(S2crType::Translation)
+            .set_cbndx(2)
+            .write_at(&gr0_base, 1);
+        gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 2);
+        s2cbr::Sctlr::from_value(0).set_m(0).set_cfie(0).write_to(&cb2_base);
+        s2cbr::Ipafar::from_value(0xfeed_face_0000).write_to(&cb2_base);
+
+        let adopted_bti = {
+            ksync::lock!(let mut guard = smmu.lock_lock());
+            check!(smmu.adopt_smrg(&mut guard, 0, SmrValue::new(0x0042, 0)).is_ok());
+            check!(smmu.adopt_smrg(&mut guard, 1, SmrValue::new(0x0043, 0)).is_ok());
+            let Some(bti) = guard.bti_list().front().map(RefPtr::from_ref) else {
+                return false;
+            };
+            bti
+        };
+
+        check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 1).reg_value(), 0);
+        check_eq!(s1cbr::Far::read_from(&cb1_base).faddr(), 0);
+        check_eq!(s1cbr::Fsynr0::read_from(&cb1_base).reg_value(), 0);
+        check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+        check_eq!(s1cbr::Sctlr::read_from(&cb1_base).cfie(), 1);
+        check_eq!(s2cbr::Ipafar::read_from(&cb2_base).faddr(), 0);
+
+        // Simulate a runtime fault on adopted `CB[1]` with `SS`, `Format`, and reserved bits set in
+        // `FSR`: `print_common_context_irq_fault_details` + `handle_fault_locked` must mask the W1C
+        // ack with `Fsr::CLEAR_ALL`, clear `SCTLR.CFIE`, and preserve `BtiMode::Adopted` and
+        // `SMR[0]`.
+        gr1::Cbfrsynra::from_value(0x0042).write_at(&gr1_base, 1);
+        s1cbr::Far::from_value(0xbeef_1000).write_to(&cb1_base);
+        s1cbr::Fsynr0::from_value(0x13).write_to(&cb1_base);
+        s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
+        {
+            ksync::lock!(let mut bti_guard = adopted_bti.lock_lock());
+            smmu.print_common_context_irq_fault_details(1, None);
+            adopted_bti.handle_fault_locked(&mut bti_guard);
+            check_eq!(*bti_guard.mode(), BtiMode::Adopted);
+        }
+        check_eq!(gr0::Smr::read_at(&gr0_base, 0).valid(), 1);
+        check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
+        check_eq!(s1cbr::Sctlr::read_from(&cb1_base).cfie(), 0);
+        check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+    }
+
+    // 3. Clamped `num_cbs` (`2 < TEST_NUM_CBS = 6`) rejects adopting withheld bank `3`, while
+    //    `lockdown(..., TEST_NUM_CBS, false)` locks down withheld bank `4` without per-bank TLBI.
+    {
+        let Ok(smmu) =
+            SmmuV2::create_for_unit_test_with_params(ArmSmmuMode::Enforced, 0x0910_0000, 2, false)
+        else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+        check_eq!(smmu.num_cbs(), 2);
+
+        let gr0_base = smmu.gr0_base();
+        let gr1_base = smmu.gr1_base();
+        let page_sz = smmu.reg_page_size();
+        let cb4_base = smmu.cb0_base().sub_bank(4 * page_sz, page_sz);
+
+        gr0::Smr::from_value(0).set_valid(1).set_id(0x0050).write_at(&gr0_base, 0);
+        gr0::S2crType0::from_value(0)
+            .set_s2cr_type(S2crType::Translation)
+            .set_cbndx(3)
+            .write_at(&gr0_base, 0);
+        gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 4);
+        s1cbr::Sctlr::from_value(0).write_to(&cb4_base);
+        s1cbr::Ttbr0_64Bit::from_value(0).set_base_addr_from_value(0x1234_0000).write_to(&cb4_base);
+        s1cbr::Fsr::from_value(u32::MAX).write_to(&cb4_base);
+        s1cbr::Tlbiasid::from_value(0).write_to(&cb4_base);
+
+        {
+            ksync::lock!(let mut guard = smmu.lock_lock());
+            check_eq!(
+                smmu.adopt_smrg(&mut guard, 0, SmrValue::new(0x0050, 0)).err(),
+                Some(Status::OUT_OF_RANGE)
+            );
+            smmu.lockdown(&guard, SmmuV2::TEST_NUM_CBS, false);
+        }
+
+        check_eq!(gr1::Cbar::read_at(&gr1_base, 4).cbar_type(), CbarType::S1TS2Bypass);
+        check_eq!(s1cbr::Sctlr::read_from(&cb4_base).m(), 1);
+        check_eq!(s1cbr::Sctlr::read_from(&cb4_base).hupcf(), 1);
+        check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb4_base).asid(), UNUSED_ASID as u64);
+        check_eq!(s1cbr::Fsr::read_from(&cb4_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+        check_eq!(s1cbr::Tlbiasid::read_from(&cb4_base).asid(), 0);
+    }
+
+    // 4. `SmmuV2::fetch` masks `& !7u64` (so `base | 1` matches `base`), while non-masked offsets
+    //    (`base | 8`) do not match.
+    {
+        const TEST_FETCH_BASE: u64 = 0x09fe_0000;
+        let Ok(smmu) = SmmuV2::create_for_unit_test_with_params(
+            ArmSmmuMode::Passthru,
+            TEST_FETCH_BASE,
+            2,
+            true,
+        ) else {
+            return false;
+        };
+        let _smmu = TestRegisteredSmmu(Some(smmu));
+
+        let mismatched_res = SmmuV2::fetch(&(TEST_FETCH_BASE | 8).to_ne_bytes());
+        if SmmuEnv::boot_option_smmu_mode(None) == ArmSmmuMode::Disabled {
+            check!(matches!(mismatched_res, Ok(None)));
+        } else {
+            check_eq!(mismatched_res.err(), Some(Status::NOT_FOUND));
+        }
+
+        let Ok(Some(bound_lsb)) = SmmuV2::fetch(&(TEST_FETCH_BASE | 1).to_ne_bytes()) else {
+            return false;
+        };
+        let second_res = SmmuV2::fetch(&TEST_FETCH_BASE.to_ne_bytes());
+        bound_lsb.unbind_user_mode();
+        drop(bound_lsb);
+        check_eq!(second_res.err(), Some(Status::ALREADY_BOUND));
+
+        let Ok(Some(bound)) = SmmuV2::fetch(&TEST_FETCH_BASE.to_ne_bytes()) else {
+            return false;
+        };
+        let third_res = SmmuV2::fetch(&(TEST_FETCH_BASE | 1).to_ne_bytes());
+        bound.unbind_user_mode();
+        drop(bound);
+        check_eq!(third_res.err(), Some(Status::ALREADY_BOUND));
+    }
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v2` suite of the SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v2")]
@@ -1254,5 +1570,11 @@ mod ktest_suite {
     #[test]
     fn smmu_bti_orphan_and_quarantine_end_of_life() {
         unittest::assert_true!(super::test_smmu_bti_orphan_and_quarantine_end_of_life());
+    }
+
+    /// Tests SMMUv2 hardening behaviors.
+    #[test]
+    fn smmu_v2_hardening() {
+        unittest::assert_true!(super::test_smmu_v2_hardening());
     }
 }
