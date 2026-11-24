@@ -1947,9 +1947,6 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
     return;
   }
 
-  // Merge any cursors into the remaining child.
-  TreeWalkCursor::MergeToChild(cur_cursor_list_, root_cursor_list_, this, &sibling.locked());
-
   DropChildLocked(removed);
   if (!MergeContentWithChildLocked()) {
     // Merge failed, leave the hidden parent. It will get cleaned up once the child goes away, there
@@ -2123,6 +2120,11 @@ bool VmCowPages::MergeContentWithChildLocked() {
 
   // If the merge was successful then clear out any remaining markers etc that might have remained.
   page_list_locked().Clear();
+
+  // Merge any cursors into the remaining child only after the merge is guaranteed to succeed, and
+  // before updating the child's parent_offset_locked() (which MergeToChild reads to adjust each
+  // cursor's cumulative_parent_offset_).
+  TreeWalkCursor::MergeToChild(cur_cursor_list_, root_cursor_list_, this, &child);
 
   // Adjust the child's offset and limit so it will still see the correct range after it replaces
   // this node. The limit must be adjusted before the offset.

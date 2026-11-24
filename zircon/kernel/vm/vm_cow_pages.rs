@@ -2676,8 +2676,11 @@ impl<'a> LookupCursor<'a> {
     /// Helper for generating a read request for the given maximal range.
     fn read_request(&self, max_request_pages: u64, page_request: Pin<&PageRequest>) -> Status {
         let (owner, owner_token) = self.owner_info.owner.locked_or(self.target, &self.token);
-        // The owner must have a page_source to be doing a read request.
+        // The owner must have a page_source to be doing a read request, and the caller must hold
+        // its `paged_vmo_lock` (via a `DeferredOps`) to serialize against shrinking resizes on the
+        // root.
         let page_source = owner.page_source().expect("read_request requires a page source");
+        debug_assert!(page_source.paged_vmo_lock_is_held());
         // The cursor should be explicitly empty as read requests are only for complete content
         // absence.
         debug_assert!(self.cursor_is_empty());
@@ -2714,6 +2717,7 @@ impl<'a> LookupCursor<'a> {
         // request absent pages. If already requesting a single page then can avoid the page list
         // operation.
         let owner_offset = self.owner_info.owner_offset;
+        debug_assert!(owner_offset + request_size <= owner.size_locked(owner_token));
         if request_size > (::page::SIZE as u64) {
             let _ = owner.page_list_locked(owner_token).for_every_page_in_range(
                 owner_offset,
@@ -7060,14 +7064,26 @@ impl VmCowPages {
                 if self.children_list_len_locked(token) != 0 {
                     // The only scenario where we can have children is if this is a pager backed
                     // hierarchy, in which case the DeferredOps constructed at the top of this
-                    // function holds the pager hierarchy lock, which is held over all resize
-                    // operations. Due to this lock being held we know that, even once the VMO lock
-                    // is dropped, no resize operation to reenlarge can occur till after we have
-                    // completed updating the child limits.
-                    // In the present state, with our size reduced but child parent_limit not
-                    // updated, the children will just walk up to us, see that the offset is beyond
-                    // our size, and substitute a zero page. Once the child parent_limits are
-                    // updated they will instead not walk up to us, and substitute a zero page.
+                    // function holds the pager hierarchy lock (`paged_vmo_lock`), which is held
+                    // over all resize, clone, fault, and read/write operations in the hierarchy.
+                    // Due to this lock being held we know that, even once the VMO lock is dropped,
+                    // no resize operation to reenlarge can occur until after we have completed
+                    // updating the child limits.
+                    //
+                    // In the window before child `parent_limit`s are updated, a child lookup can
+                    // still walk up to us beyond our new size. Lookups do not check an ancestor's
+                    // size, so if we are the page-source root an empty slot here would generate a
+                    // page request instead of providing a zero page. However, any lookup that can
+                    // generate a page request or mutate content (e.g. page faults, reads, writes,
+                    // commits, clone creation) must first construct a DeferredOps, acquiring the
+                    // same `paged_vmo_lock`, and so cannot run until our child limits are updated.
+                    // Lookups that do not take that lock (e.g. `lookup_readable_locked`,
+                    // `page_would_read_zero_locked`, and `PromoteRangeForReclamation` via
+                    // `maybe_page`) only inspect existing content and never generate page requests.
+                    // Because `release_owned_pages_locked` above already released our pages beyond
+                    // the new size and trimmed our own `parent_limit` to at most the new size,
+                    // those lookups observe no content past the new size, the same as once child
+                    // `parent_limit`s are updated.
                     assert!(self.root_has_page_source());
                     update_child_limits = true;
                 }
