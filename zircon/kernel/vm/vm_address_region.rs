@@ -3346,39 +3346,24 @@ pub(crate) mod region_list {
         }
     }
 
-    /// Request the region to the left of the given region.
+    /// Returns the regions immediately before and after `region`.
     ///
     /// # Safety
     ///
     /// `region` is a child of `vmar`.
-    pub(in crate::vm) unsafe fn left_of<'a>(
+    pub(in crate::vm) unsafe fn neighbours_of<'a>(
         vmar: &'a VmAddressRegion,
         _token: &'a LockToken<'_, VmAspaceLockClass>,
         region: &RegionOrMappingCommon,
-    ) -> Option<VmAddressRegionOrMapping<'a>> {
+    ) -> (Option<VmAddressRegionOrMapping<'a>>, Option<VmAddressRegionOrMapping<'a>>) {
         // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
-        let mut it = unsafe { find_raw(vmar, region.base()) };
-        debug_assert!(it.is_valid());
-        // SAFETY: `it` points to `region`, so it is not before the first item.
-        unsafe { it.prev() };
-        it.get()
-    }
-
-    /// Request the region to the right of the given region.
-    ///
-    /// # Safety
-    ///
-    /// `region` is a child of `vmar`.
-    pub(in crate::vm) unsafe fn right_of<'a>(
-        vmar: &'a VmAddressRegion,
-        _token: &'a LockToken<'_, VmAspaceLockClass>,
-        region: &RegionOrMappingCommon,
-    ) -> Option<VmAddressRegionOrMapping<'a>> {
-        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
-        let mut it = unsafe { find_raw(vmar, region.base()) };
-        debug_assert!(it.is_valid());
-        it.next();
-        it.get()
+        let mut right = unsafe { find_raw(vmar, region.base()) };
+        debug_assert!(right.is_valid());
+        let mut left = right.clone();
+        // SAFETY: `left` points to `region`, so it is not before the first item.
+        unsafe { left.prev() };
+        right.next();
+        (left.get(), right.get())
     }
 
     /// Returns whether the region list is empty.

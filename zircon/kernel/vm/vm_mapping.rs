@@ -2535,11 +2535,9 @@ impl VmMapping {
 
         // Find our two merge candidates.
         // SAFETY: `this` is a child of `parent`.
-        let left = unsafe { region_list::left_of(parent, aspace_token, this) }
-            .and_then(VmAddressRegionOrMapping::as_vm_mapping);
-        // SAFETY: `this` is a child of `parent`.
-        let mut right = unsafe { region_list::right_of(parent, aspace_token, this) }
-            .and_then(VmAddressRegionOrMapping::as_vm_mapping);
+        let (left, right) = unsafe { region_list::neighbours_of(parent, aspace_token, this) };
+        let left = left.and_then(VmAddressRegionOrMapping::as_vm_mapping);
+        let mut right = right.and_then(VmAddressRegionOrMapping::as_vm_mapping);
 
         // Attempt to merge with each candidate. Any successful merge will produce a new mapping and
         // invalidate this.
