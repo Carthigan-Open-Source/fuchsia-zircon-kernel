@@ -4812,10 +4812,13 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// space or has entered the [`ThreadStateKind::Death`] state (`Thread::GetAspaceRefLocked`).
     #[inline]
     pub fn get_aspace_ref_locked(&self) -> Option<fbl::RefPtr<VmAspace>> {
-        // `Relaxed` ordering suffices because holding `self.owner()`'s lock (`self`) while checking
-        // `self.state() != ThreadStateKind::Death` synchronizes with `Thread::Current::Exit`
-        // clearing `aspace` and transitioning the thread to `Death` under the thread lock.
-        let cur_aspace = self.owner().aspace.load(Ordering::Relaxed);
+        // Holding `self.owner()`'s lock (`self`) while checking
+        // `self.state() != ThreadStateKind::Death` synchronizes with `current_exit` transitioning
+        // the thread to `Death` under the thread lock.
+        // `Acquire` pairs with the `Release` store in `switch_aspace_raw`, which is made without
+        // the thread lock; the store made under the lock (`Self::switch_aspace`) is ordered by
+        // the lock.
+        let cur_aspace = self.owner().aspace.load(Ordering::Acquire);
         if cur_aspace.is_null() || self.state() == ThreadStateKind::Death {
             return None;
         }
@@ -4823,7 +4826,9 @@ impl<'p> ChainLockProof<'p, Thread> {
         // SAFETY: Per rule #1 for `aspace` in `Thread::get_aspace_ref`, holding `self.owner()`'s
         // lock while `self.state() != ThreadStateKind::Death` guarantees that `cur_aspace` points
         // to a live, ref-counted `VmAspace` (`VmAspace: Recyclable`, kept alive by the thread's
-        // process or static storage) for the duration of this call.
+        // process or static storage) for the duration of this call. The `Acquire` load, or the
+        // thread lock for a store made under it, makes the initialization of `*cur_aspace` happen
+        // before this call, whose reference count increment is `Relaxed`.
         Some(unsafe { VmAspace::clone_from_ptr(cur_aspace) })
     }
 
@@ -9686,21 +9691,27 @@ pub unsafe fn current_clear_aspace() -> *mut VmAspace {
 ///
 /// `thread` must be the calling CPU's valid, initialized current [`Thread`], `aspace` must be null
 /// or remain valid while attached to `thread`, and any replaced address space must remain valid
-/// until any hardware MMU switch or reschedule away from it completes.
+/// until any hardware MMU switch or reschedule away from it completes and as rule #1 on
+/// [`Thread::get_aspace_ref`] requires (owned by the thread's process until `Death`, or static):
+/// a reader on another CPU may have loaded it before the switch and not yet taken a reference.
 #[inline(always)]
 unsafe fn switch_aspace_raw(thread: *mut Thread, aspace: *mut VmAspace) -> *mut VmAspace {
     debug_assert!(!thread.is_null());
-    // `Relaxed` ordering suffices: `(*thread).aspace` is only mutated by the current thread (so no
-    // concurrent writers exist, and atomic load/store avoids data races without holding `thread`'s
-    // lock or the scheduler lock). Cross-CPU readers (`Thread::get_aspace_ref`, `dump_thread_raw`)
-    // may load it concurrently via `Relaxed` atomic load; callers must ensure any attached
-    // `VmAspace` remains valid while attached and until any hardware MMU switch or reschedule
-    // completes.
+    // `(*thread).aspace` is only mutated by the current thread (so no concurrent writers exist, and
+    // atomic load/store avoids data races without holding `thread`'s lock or the scheduler lock),
+    // so the load is `Relaxed`. Cross-CPU readers (`ChainLockProof::get_aspace_ref_locked`, called
+    // by `Thread::get_aspace_ref`, and `dump_thread_full_raw`) may load it concurrently. The store
+    // is `Release` because it is made without `thread`'s lock: it makes the initialization of
+    // `*aspace` visible to the `Acquire` load in `ChainLockProof::get_aspace_ref_locked` on
+    // another CPU. It orders initialization, not reclamation: a reader may have loaded the old
+    // pointer and not yet taken a reference, so callers must keep any detached `VmAspace` alive as
+    // rule #1 on `Thread::get_aspace_ref` requires, not only until any hardware MMU switch or
+    // reschedule completes.
     // SAFETY: Caller guarantees `thread` is the live current `Thread`; raw field projection avoids
     // forming `&Thread`.
     unsafe {
         let old = (*thread).aspace.load(Ordering::Relaxed);
-        (*thread).aspace.store(aspace, Ordering::Relaxed);
+        (*thread).aspace.store(aspace, Ordering::Release);
         old
     }
 }
