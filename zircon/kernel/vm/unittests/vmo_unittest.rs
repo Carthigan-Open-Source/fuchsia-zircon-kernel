@@ -14,8 +14,8 @@ mod vmo_rs {
     use crate::user_copy::UserInOutPtr;
     use crate::user_memory::UserMemory;
     use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-        ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
+        ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
+        ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
     };
     use crate::vm::attribution::{AttributionCounts, FractionalBytes};
     use crate::vm::compressor::VmCompressor;
@@ -58,8 +58,8 @@ mod vmo_rs {
     use rand::RngExt as _;
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ge, assert_le, assert_lt, assert_ok,
-        assert_true, expect_eq, expect_false, expect_gt, expect_le, expect_ne, expect_ok,
-        expect_true, subtest, unwrap_ok, unwrap_some,
+        assert_true, expect_eq, expect_err, expect_false, expect_gt, expect_le, expect_ne,
+        expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::ZX_KOID_KERNEL;
@@ -6305,6 +6305,380 @@ mod vmo_rs {
                     Status::result_into_raw(res.map(|_| ()))
                 );
             }
+        }
+    }
+
+    /// Checks deferred range updates on a hidden node are not skipped by a racing merge.
+    #[test]
+    fn vmo_deferred_range_update_hidden_merge_test() {
+        // Regression test for https://fxbug.dev/588571433. A child range update deferred on a
+        // hidden node must still reach the mappings of the children of that node, even if, between
+        // the hidden node lock being dropped and the deferred update running, a sibling is closed
+        // such that the hidden node would normally be merged into its remaining child.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const VMO_SIZE: u64 = 2 * PAGE_SIZE;
+        const DATA: u64 = 0x1122334455667788;
+
+        // When `nested` is true the remaining child of the hidden parent is itself another hidden
+        // node, with the mapped VMO as one of its children.
+        let test_with_nesting = subtest!(|nested: bool| {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+
+            // Create the hierarchy hidden_parent -> [vmo, sibling], with offset 0 owned by
+            // `hidden_parent`.
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                VMO_SIZE,
+                false,
+            ));
+            let vmo_cow = unwrap_some!(vmo.debug_get_cow_pages());
+            let hidden_parent = unwrap_some!(vmo_cow.debug_get_parent());
+            assert_true!(hidden_parent.debug_is_page(0));
+
+            // Optionally insert a real second hidden node by first committing offset `PAGE_SIZE`
+            // directly in `vmo` so `create_clone` cannot attach to `hidden_parent`, producing
+            // hidden_parent -> [sibling, nested_hidden -> [vmo, nested_child]] while keeping
+            // offset 0 in `hidden_parent`.
+            let (_nested_child, direct_child) = if nested {
+                expect_ok!(vmo.write(PAGE_SIZE, &DATA.to_ne_bytes()));
+                let nested_child = unwrap_ok!(vmo.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Full,
+                    0,
+                    VMO_SIZE,
+                    false,
+                ));
+                let nested_hidden = unwrap_some!(vmo_cow.debug_get_parent());
+                assert_true!(!ptr::eq(&*nested_hidden, &*hidden_parent));
+                assert_true!(
+                    nested_hidden.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+                );
+                assert_true!(nested_hidden.debug_is_empty(0));
+                assert_true!(nested_hidden.debug_is_page(PAGE_SIZE));
+                (Some(nested_child), nested_hidden)
+            } else {
+                (None, vmo_cow.clone())
+            };
+            assert_true!(
+                direct_child.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+
+            // Map `vmo` and fault in a read-only mapping of the page owned by `hidden_parent`.
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                // Record a deferred child range update on `hidden_parent` in the same way that
+                // operations such as zero page deduplication or compression do, and drop the lock
+                // before the update runs.
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
+                // Closing the sibling would ordinarily merge `hidden_parent` into `direct_child`,
+                // which must not cause the deferred range update to skip `vmo`.
+                drop(sibling);
+            }
+
+            // The merge must have been skipped, leaving `hidden_parent` in place.
+            expect_true!(
+                direct_child.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+            // The deferred range update must have removed the mapping in `vmo`.
+            expect_err!(
+                user_memory.aspace().arch_aspace().query(user_memory.base()),
+                Status::NOT_FOUND
+            );
+            // Content should be unchanged when faulted back in.
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+            let read_bytes = unwrap_ok!(vmo.read(0, &mut buf));
+            expect_eq!(DATA, u64::from_ne_bytes(unwrap_some!(read_bytes.try_into().ok())));
+        });
+
+        expect_true!(test_with_nesting(false));
+        expect_true!(test_with_nesting(true));
+    }
+
+    /// Checks a hidden node that skipped its merge can be destroyed with leftover markers.
+    #[test]
+    fn vmo_deferred_range_update_hidden_merge_marker_test() {
+        // A hidden node that skips merging due to a pending range update is left with a single
+        // child, and is later destroyed when that child goes away, instead of having its page list
+        // cleared by the merge. Markers in hidden nodes are not precisely share counted, so this
+        // destruction must tolerate leftover markers in the same way a merge does.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let zero: u64 = 0;
+        expect_ok!(vmo.write(0, &zero.to_ne_bytes()));
+
+        // Create the hierarchy hidden_parent -> [vmo, sibling] and dedup the page in the hidden
+        // parent to a zero marker.
+        let sibling = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let hidden_parent =
+            unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+        let page = unwrap_some!(hidden_parent.debug_get_page(0));
+        assert_true!(hidden_parent.dedup_zero_page(page, 0));
+        assert_true!(hidden_parent.debug_is_marker(0));
+
+        // Cloning `vmo` again attaches `clone` directly to `hidden_parent` (3 children) and
+        // increments the marker's share count for `clone`, even though `clone` receives no
+        // `ParentContent` marker for it and therefore does not decrement the share count when
+        // dropped; dropping `clone` removes it without merging, returning `hidden_parent` to 2
+        // children with an over-counted marker.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        drop(clone);
+
+        // Close the sibling with a deferred range update pending on `hidden_parent`, causing it to
+        // skip the merge and remain with `vmo` as its only child.
+        {
+            stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+            {
+                ksync::lock!(let guard = hidden_parent.lock());
+                hidden_parent.range_change_update_locked(
+                    guard.token(),
+                    VmCowRange::new(0, PAGE_SIZE),
+                    RangeChangeOp::Unmap,
+                    Some(deferred.as_mut()),
+                );
+            }
+            drop(sibling);
+        }
+        expect_true!(
+            unwrap_some!(vmo.debug_get_cow_pages())
+                .debug_get_parent()
+                .is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+        );
+
+        // Closing `vmo` dead transitions `hidden_parent`, which is then destroyed when the last
+        // reference is dropped.
+        drop(vmo);
+        drop(hidden_parent);
+    }
+
+    /// Checks child migration and zero-marker forks unmap while parent range update is pending.
+    #[test]
+    fn vmo_deferred_range_update_hidden_migrate_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1122334455667788;
+        const NEW_DATA: u64 = 0x8877665544332211;
+
+        // Part 1: Migrating a page from a hidden parent with a pending child range update (e.g.,
+        // after decompressing a temporary reference while `ReclaimPageForCompression`'s deferred
+        // unmap has not yet run) must synchronously unmap the child's mappings.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::UnmapAndHarvest,
+                        Some(deferred.as_mut()),
+                    );
+                }
+                // Dropping `sibling` skips the merge and drops the page's share count to 0.
+                drop(sibling);
+
+                // Writing `vmo` migrates the sole-owned page from `hidden_parent` into `vmo` while
+                // `deferred` has not yet run. The migration must unmap `vmo` immediately, because
+                // once `vmo` owns the page `RangeChangeUpdateCowChildren` on `hidden_parent` will
+                // skip it.
+                expect_ok!(vmo.write(0, &NEW_DATA.to_ne_bytes()));
+                expect_err!(
+                    user_memory.aspace().arch_aspace().query(user_memory.base()),
+                    Status::NOT_FOUND
+                );
+            }
+
+            expect_eq!(NEW_DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+        }
+
+        // Part 2: Forking or committing a zero marker from a hidden parent with a pending child
+        // range update (e.g., during a concurrent `DedupZeroPage`) must perform a full unmap
+        // instead of `UnmapZeroPage`.
+        let test_zero_marker = subtest!(|write_fault: bool| {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let zero: u64 = 0;
+            expect_ok!(vmo.write(0, &zero.to_ne_bytes()));
+            let _sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+            let page = unwrap_some!(hidden_parent.debug_get_page(0));
+            assert_true!(hidden_parent.dedup_zero_page(page, 0));
+            assert_true!(hidden_parent.debug_is_marker(0));
+
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0
+            ));
+            expect_eq!(0u64, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_ok!(user_memory.aspace().arch_aspace().query(user_memory.base()).map(|_| ()));
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
+                if write_fault {
+                    // Exercises `fork_marker_locked` with `CurrentlyFaulting` active.
+                    expect_ok!(user_memory.put(NEW_DATA, 0));
+                    expect_eq!(NEW_DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+                } else {
+                    // Exercises `target_allocate_copy_page_as_result` with the zero page.
+                    expect_ok!(vmo.commit_range(0, PAGE_SIZE));
+                    expect_err!(
+                        user_memory.aspace().arch_aspace().query(user_memory.base()),
+                        Status::NOT_FOUND
+                    );
+                }
+            }
+        });
+
+        expect_true!(test_zero_marker(true));
+        expect_true!(test_zero_marker(false));
+    }
+
+    /// Checks set_mapping_cache_policy rejects VMOs that still have a hidden cow parent.
+    #[test]
+    fn vmo_set_cache_policy_retained_hidden_parent_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1122334455667788;
+
+        // Case 1: Retained single-child hidden parent after a skipped merge.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+            let sibling = unwrap_ok!(vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let hidden_parent =
+                unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+            {
+                stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
+                {
+                    ksync::lock!(let guard = hidden_parent.lock());
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
+                drop(sibling);
+            }
+            assert_true!(
+                unwrap_some!(vmo.debug_get_cow_pages())
+                    .debug_get_parent()
+                    .is_some_and(|p| ptr::eq(&*p, &*hidden_parent))
+            );
+
+            // SAFETY: `vmo` has no future mappings.
+            expect_err!(
+                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                Status::BAD_STATE
+            );
+            // SAFETY: `vmo` has no future mappings.
+            expect_err!(
+                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) },
+                Status::BAD_STATE
+            );
+        }
+
+        // Case 2: Sibling clones sharing a hidden parent after their original parent closes.
+        {
+            let root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            expect_ok!(root.write(0, &DATA.to_ne_bytes()));
+            let clone1 = unwrap_ok!(root.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            let _clone2 = unwrap_ok!(root.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::Full,
+                0,
+                PAGE_SIZE,
+                false,
+            ));
+            drop(root);
+
+            // SAFETY: `clone1` has no future mappings.
+            expect_err!(
+                unsafe { clone1.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                Status::BAD_STATE
+            );
         }
     }
 

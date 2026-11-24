@@ -1825,6 +1825,14 @@ zx_status_t VmObjectPaged::SetMappingCachePolicy(const arch_mmu_flags_t cache_po
     return ZX_ERR_BAD_STATE;
   }
 
+  // Forbid if the underlying VmCowPages still has a parent or children. Even if |children_list_|
+  // is empty and |parent_| is null, |cow_pages_| can still have a hidden parent (e.g., when a
+  // hidden parent merge was skipped due to a pending child range update or OOM, or when siblings
+  // still share a hidden parent after their original parent closed).
+  if (cow_pages_locked()->has_parent_locked() || !cow_pages_locked()->has_no_children_locked()) {
+    return ZX_ERR_BAD_STATE;
+  }
+
   // It does not make sense for a pager-backed or discardable VMO to be uncached.
   if (is_user_pager_backed() || is_discardable()) {
     DEBUG_ASSERT(GetMappingCachePolicyLocked() == ARCH_MMU_FLAG_CACHED);

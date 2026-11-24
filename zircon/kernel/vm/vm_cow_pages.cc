@@ -984,8 +984,10 @@ void VmCowPages::DeadTransitionRootLocked() {
     DEBUG_ASSERT(page_list_locked().IsEmpty());
   } else {
     // Hidden nodes might have markers left in them (due to markers not being ref counted), but all
-    // pages and references should have been cleaned up when its children went away.
+    // pages and references should have been cleaned up when its children went away. Clear out any
+    // such markers, as would have happened if this node had been merged with its child.
     DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
+    page_list_locked().Clear();
   }
 
   // Unlike DeadTransitionLocked where RemoveChildLocked cleans up any cursors, here we have no
@@ -1030,8 +1032,10 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
     DEBUG_ASSERT(page_list_locked().IsEmpty());
   } else {
     // Hidden nodes might have markers left in them (due to markers not being ref counted), but all
-    // pages and references should have been cleaned up when its children went away.
+    // pages and references should have been cleaned up when its children went away. Clear out any
+    // such markers, as would have happened if this node had been merged with its child.
     DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
+    page_list_locked().Clear();
   }
 
   DEBUG_ASSERT(parent_locked());
@@ -1058,6 +1062,7 @@ VmCowPages::~VmCowPages() {
   // cleanup happening here in the destructor.
   AssertCanary();
   DEBUG_ASSERT(page_list_locked().HasNoPageRefOrMarker());
+  DEBUG_ASSERT(pending_child_range_updates_locked() == 0);
 
   if constexpr (EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED) {
     const uint32_t tracked_slots = continuous_attribution_tracker_locked().FetchCurrent();
@@ -1925,7 +1930,17 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
 
   // Note that due to a previous failed merge a hidden vmo could have a single child, which will
   // also result in just calling DropChildLocked. Only attempt to merge if exactly 2 children.
-  if (!is_hidden() || children_list_len_locked() != 2) {
+  //
+  // Additionally the merge must be skipped if there are any pending child range updates on this
+  // node. Such an update was recorded by an operation on this node (e.g. zero page deduplication or
+  // compression) that has since dropped our lock, and will later walk our children to remove any
+  // mappings to content it changed or freed. Merging would move our content into the remaining
+  // child, without updating its mappings, and detach the child from us, preventing the range update
+  // from finding it, leaving the child with a mapping to a page that may be freed. Leaving the
+  // hidden node with a single child is valid, it will just be an inefficient extra node in the tree
+  // until the remaining child goes away.
+  if (!is_hidden() || children_list_len_locked() != 2 ||
+      pending_child_range_updates_locked() != 0) {
     DropChildLocked(removed);
     // Things should be consistent after dropping the child.
     CONTINUOUS_ATTRIBUTION_VALIDATION_ASSERT(DebugValidateContinuousAttribution());
@@ -2003,6 +2018,7 @@ bool VmCowPages::MergeContentWithChildLocked() {
   DEBUG_ASSERT(page_source_type() == PageSourceType::Anonymous);
 
   DEBUG_ASSERT(children_list_len_locked() == 1);
+  DEBUG_ASSERT(pending_child_range_updates_locked() == 0);
 
   VmCowPages& child = children_list_.front();
   AssertHeld(child.lock_ref());

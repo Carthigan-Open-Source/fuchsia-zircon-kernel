@@ -286,6 +286,8 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   bool is_parent_hidden_locked() const TA_REQ(lock());
 
+  bool has_parent_locked() const TA_REQ(lock()) { return parent_locked() != nullptr; }
+
   bool has_no_children_locked() const TA_REQ(lock());
 
   bool is_discardable() const { return !!discardable_tracker_; }
@@ -1534,6 +1536,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   uint32_t children_list_len_locked() const TA_REQ(lock());
   void set_children_list_len_locked(uint32_t v) TA_REQ(lock());
+  uint32_t pending_child_range_updates_locked() const TA_REQ(lock());
   void set_reclamation_event_count_locked(uint64_t v) TA_REQ(lock());
   int64_t high_priority_count_locked() const TA_REQ(lock());
   void set_high_priority_count_locked(int64_t v) TA_REQ(lock());
@@ -1859,6 +1862,7 @@ AttributionTracker* rust_vm_cow_pages_continuous_attribution_tracker_locked(cons
 __PURE uint64_t rust_vm_cow_pages_heap_allocation_bytes_locked(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_children_list_len_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_children_list_len_locked(const VmCowPages* cow, uint32_t v);
+uint32_t rust_vm_cow_pages_pending_child_range_updates_locked(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_pinned_page_count_locked(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_reclamation_event_count_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_reclamation_event_count_locked(const VmCowPages* cow, uint64_t v);
@@ -2056,6 +2060,9 @@ inline uint32_t VmCowPages::children_list_len_locked() const {
 }
 inline void VmCowPages::set_children_list_len_locked(uint32_t v) {
   rust_vm_cow_pages_set_children_list_len_locked(this, v);
+}
+inline uint32_t VmCowPages::pending_child_range_updates_locked() const {
+  return rust_vm_cow_pages_pending_child_range_updates_locked(this);
 }
 inline uint64_t VmCowPages::size_locked() const { return rust_vm_cow_pages_size_locked(this); }
 inline uint64_t VmCowPages::parent_offset_locked() const {

@@ -44,7 +44,7 @@ use core::mem::{self, MaybeUninit};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::{cmp, debug_assert_matches};
 use debug::{dprintf, ltracef};
 use fbl::{
@@ -1237,9 +1237,12 @@ impl<'a> DeferredOps<'a> {
     /// can be specified, although only a single range that covers all of them will actually be
     /// invalidated later, and the requested ops must all be the same (a mix of `Unmap` and
     /// `UnmapZeroPage` can be given, with the entire operation upgraded to `Unmap`).
+    ///
+    /// `token` must be for the lock of `self_cow`.
     fn add_range(
         self: Pin<&mut Self>,
         self_cow: &VmCowPages,
+        token: &LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
         op: RangeChangeOp,
     ) {
@@ -1262,6 +1265,14 @@ impl<'a> DeferredOps<'a> {
                 range_op.range = range_op.range.cover(range);
             }
             None => {
+                // The lock of `self_cow` will be dropped before the range update is performed in
+                // `drop`. If `self_cow` is a hidden node then during that window it could be merged
+                // into its child, after which the range update would no longer be able to find the
+                // children that need to be updated. To prevent this, record the pending update so
+                // that any merge is skipped until the update is complete.
+                if self_cow.is_hidden() {
+                    self_cow.begin_pending_child_range_update_locked(token);
+                }
                 *this.range_op = Some(DeferredRangeOp { op, range });
             }
         }
@@ -1297,6 +1308,12 @@ impl PinnedDrop for DeferredOps<'_> {
                     range_op.range.len,
                     range_op.op,
                 );
+            }
+            // Now that the range update has completed, permit `self_cow` to be merged again. This
+            // must happen after the range update, but can happen before the pages are freed as
+            // any mappings to them have been removed.
+            if self_cow.is_hidden() {
+                self_cow.end_pending_child_range_update();
             }
         }
         // The pages must be freed *after* any range update is performed, but *before* dropping the
@@ -2527,7 +2544,13 @@ impl<'a> LookupCursor<'a> {
         };
 
         // Skip range change updates in the case where we're forking the singleton zero page so that
-        // can we use a more optimal unmap request ourselves.
+        // we can use a more optimal unmap request ourselves. However, if the zero content came from
+        // a hidden owner with a pending child range update (e.g. a concurrent `DedupZeroPage` whose
+        // deferred unmap has not yet run), mappings in `target` may still point to the old page
+        // rather than the shared zero page, so perform a full `Unmap` instead of `UnmapZeroPage`.
+        let (owner, owner_token) = self.owner_info.owner.locked_or(target, &self.token);
+        let unmap_zero_page = source == vm_get_zero_page()
+            && owner.pending_child_range_updates_locked(owner_token) == 0;
         // SAFETY: `page_transaction` was begun on `target` just above with no page list operation
         // since, `out_page` is an `OBJECT`-state page owned by this function that is in no page
         // queue, and per `# Safety` `deferred` was made for `target`.
@@ -2536,11 +2559,11 @@ impl<'a> LookupCursor<'a> {
                 self.as_mut().project().token,
                 &mut page_transaction,
                 VmPageOrMarker::from_page(out_page),
-                if source == vm_get_zero_page() { None } else { Some(deferred.as_mut()) },
+                if unmap_zero_page { None } else { Some(deferred.as_mut()) },
             )
         };
         debug_assert!(!old.is_page_or_ref());
-        if source == vm_get_zero_page() {
+        if unmap_zero_page {
             target.range_change_update_locked(
                 &self.token,
                 VmCowRange::new(offset, ::page::SIZE as u64),
@@ -3319,6 +3342,25 @@ struct VmCowPagesState {
     ///  * All other reads must use acquire semantics.
     ever_pinned: AtomicBool,
 
+    /// Number of `DeferredOps` that have recorded a child range update on this node that has not
+    /// yet completed. Only tracked for hidden nodes, as only hidden nodes can be merged into their
+    /// child. While non-zero, a hidden node must not be merged into its remaining child, and
+    /// children migrating pages or forking zero markers from this node must perform a full
+    /// synchronous unmap rather than assuming their mappings match the node's current slot.
+    ///
+    /// This value is an atomic so `DeferredOps::drop` can decrement it after
+    /// `RangeChangeUpdateCowChildren` completes without re-acquiring `lock()`.
+    ///
+    /// Access rules:
+    ///  * Increments (`begin_pending_child_range_update_locked`) use `Relaxed` ordering while
+    ///    holding `lock()`; releasing `lock()` makes the increment visible to subsequent lockers.
+    ///  * Decrements (`end_pending_child_range_update`) use `Release` ordering without holding
+    ///    `lock()`, strictly after `RangeChangeUpdateCowChildren` finishes.
+    ///  * Reads (`pending_child_range_updates_locked`) use `Acquire` ordering while holding
+    ///    `lock()`. Because all mutations are atomic RMWs, observing `0` synchronizes-with all
+    ///    completed child range updates.
+    pending_child_range_updates: AtomicU32,
+
     /// Size in bytes of this cow pages range. This will always be a multiple of the page size.
     size: KCell<u64, VmCowPagesLockClass>,
 
@@ -3515,7 +3557,7 @@ impl VmCowPages {
         // initialized via `rust_vm_cow_pages_state_init`. It lives as long as `self`: `canary`,
         // `options`, `pmm_alloc_flags`, `lock_order`, and `page_source` are immutable after
         // construction (until `rust_vm_cow_pages_destruct`), and all fields mutated after
-        // construction (`KCell` and `AtomicBool`) wrap `UnsafeCell`, so creating a shared
+        // construction (`KCell` and atomics) wrap `UnsafeCell`, so creating a shared
         // reference is sound.
         unsafe {
             bindings::cpp_vm_cow_pages_state(self.as_raw())
@@ -4790,8 +4832,13 @@ impl VmCowPages {
         // page transaction.
         //
         // If the new page is different from the original page, then we must remove the original
-        // page from any mappings that reference this node or its descendants.
-        let do_range_update = out_page != page;
+        // page from any mappings that reference this node or its descendants. We must also unmap
+        // if `page_owner` has a pending child range update (e.g. a concurrent
+        // `ReclaimPageForCompression` whose deferred unmap has not yet run), as `page` may have
+        // been freshly decompressed from a temporary reference while our mappings still point to
+        // the old page being reclaimed.
+        let do_range_update =
+            out_page != page || page_owner.pending_child_range_updates_locked(owner_token) != 0;
         // SAFETY: `page_transaction` was begun on `self` above under the lock `token` proves is
         // held, is still active, and no page list operation on `self` has been performed since: the
         // removal above was from the page list of `page_owner`, which per `# Safety` is not `self`.
@@ -4891,10 +4938,19 @@ impl VmCowPages {
             )
         };
 
+        // If `marker_owner` has a pending child range update (e.g. a concurrent `DedupZeroPage`
+        // whose deferred unmap has not yet run), mappings of `self` may still point to the old
+        // page rather than the shared zero page, so perform a full `Unmap` instead of
+        // `UnmapZeroPage`.
+        let op = if marker_owner.pending_child_range_updates_locked(owner_token) != 0 {
+            RangeChangeOp::Unmap
+        } else {
+            RangeChangeOp::UnmapZeroPage
+        };
         self.range_change_update_locked(
             token,
             VmCowRange::new(offset, ::page::SIZE as u64),
-            RangeChangeOp::UnmapZeroPage,
+            op,
             Some(deferred),
         );
 
@@ -8597,7 +8653,7 @@ impl VmCowPages {
         // perform deferred operations.
         if self.children_list_len_locked(token) != 0 || self.root_has_page_source() {
             if let Some(deferred) = deferred {
-                deferred.add_range(self, range, op);
+                deferred.add_range(self, token, range, op);
             } else {
                 // If the operation was RemoveWrite then, since children are copy-on-write and
                 // cannot have writable mappings, they do not require a deferred operation. This is
@@ -9198,6 +9254,8 @@ impl VmCowPages {
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
     ) {
+        debug_assert!(!self.has_parent_locked(token));
+        debug_assert!(self.has_no_children_locked(token));
         // No need to perform clean/invalidate if size is zero because there can be no pages.
         if self.size_locked(token) == 0 {
             return;
@@ -9847,6 +9905,33 @@ impl VmCowPages {
         token: &LockToken<'_, VmCowPagesLockClass>,
     ) -> bool {
         self.children_list_len_locked(token) == 0
+    }
+
+    /// See description on `pending_child_range_updates` for meaning.
+    #[inline]
+    fn pending_child_range_updates_locked(
+        &self,
+        _token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> u32 {
+        self.state().pending_child_range_updates.load(Ordering::Acquire)
+    }
+
+    /// Records that a `DeferredOps` for this hidden node has a child range update pending. Must be
+    /// balanced by a call to `end_pending_child_range_update`.
+    #[inline]
+    fn begin_pending_child_range_update_locked(&self, _token: &LockToken<'_, VmCowPagesLockClass>) {
+        debug_assert!(self.is_hidden());
+        let prev = self.state().pending_child_range_updates.fetch_add(1, Ordering::Relaxed);
+        assert!(prev < u32::MAX, "pending child range update overflow");
+    }
+
+    /// Records that a child range update previously registered with
+    /// `begin_pending_child_range_update_locked` has completed.
+    #[inline]
+    fn end_pending_child_range_update(&self) {
+        debug_assert!(self.is_hidden());
+        let prev = self.state().pending_child_range_updates.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev > 0);
     }
 
     /// See description on `pinned_page_count` for meaning.
@@ -10836,6 +10921,7 @@ unsafe extern "C" fn rust_vm_cow_pages_state_init(
         pager_stats_modified: KCell::new(false),
         life_cycle: KCell::new(LifeCycle::Init),
         ever_pinned: AtomicBool::new(false),
+        pending_child_range_updates: AtomicU32::new(0),
         size: KCell::new(size),
         parent_offset: KCell::new(0),
         parent_limit: KCell::new(0),
@@ -10908,6 +10994,19 @@ unsafe extern "C" fn rust_vm_cow_pages_set_children_list_len_locked(this: &VmCow
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let mut token = unsafe { LockToken::new() };
     this.set_children_list_len_locked(&mut token, v)
+}
+
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * The C++ caller must hold `lock()`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_pending_child_range_updates_locked(
+    this: &VmCowPages,
+) -> u32 {
+    // SAFETY: the C++ caller holds the lock (TA_REQ).
+    let token = unsafe { LockToken::new() };
+    this.pending_child_range_updates_locked(&token)
 }
 
 /// # Safety
