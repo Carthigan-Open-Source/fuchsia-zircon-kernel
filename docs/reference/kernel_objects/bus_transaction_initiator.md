@@ -23,13 +23,31 @@ transaction has the correct bus transaction ID).  If transactions affecting
 these addresses are issued with a different transaction ID, the transaction
 may fail and the issuing device may need a reset in order to continue functioning.
 
-A BTI manages a list of quarantined Pinned Memory Tokens (PMTs).  If a PMT was
-created from a BTI using [`zx_bti_pin()`], and the PMT's handle is released
-without [`zx_pmt_unpin()`] being called, the PMT will be quarantined.
-Quarantined PMTs will prevent their underlying physical memory from being
-released to the system for reuse, in order to prevent DMA to memory that has
-since been reallocated.  The quarantine may be cleared by invoking
-[`zx_bti_release_quarantine()`].
+A BTI tracks quarantined Pinned Memory Tokens (PMTs) and enters a fault state
+whenever a PMT created with [`zx_bti_pin()`] has its last handle closed without
+[`zx_pmt_unpin()`] being called first. On a hardware IOMMU enforcing translation
+(such as ARM SMMUv2 in enforced mode), a BTI also enters a fault state when the
+IOMMU observes a DMA translation or permission fault on the BTI's streams:
+
+- **Stub IOMMU:** closing the last handle of a PMT which was not unpinned
+  retains its underlying physical pages pinned until
+  [`zx_bti_release_quarantine()`] so rogue DMA cannot reach memory that has been
+  reallocated.
+- **Hardware IOMMU in passthru mode (ARM SMMUv2):** closing the last handle of a
+  PMT which was not unpinned switches the BTI's streams to fault mode and
+  returns the underlying physical pages to the system immediately; the BTI's
+  quarantine count still increases and new pins are refused until
+  [`zx_bti_release_quarantine()`].
+- **Hardware IOMMU enforcing per-page translation (such as ARM SMMUv2 in
+  enforced mode):** closing the last handle of a PMT which was not unpinned
+  immediately unmaps its IOVA range, invalidates the IOMMU TLB, and returns its
+  physical pages to the system; the BTI's other pins continue working, while the
+  BTI's quarantine count increases and new pins are refused until
+  [`zx_bti_release_quarantine()`].
+
+While a BTI is in this fault/quarantine state, subsequent [`zx_bti_pin()`] calls
+fail with `ZX_ERR_BAD_STATE` until the driver quiesces DMA on its hardware and
+calls [`zx_bti_release_quarantine()`] to clear the quarantine and fault state.
 
 TODO(teisenbe): Add details about failed transaction notification.
 
