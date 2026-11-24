@@ -1363,15 +1363,25 @@ impl VmAddressRegion {
             // hold the lock and just made it alive, so that cannot happen.
             let priority = self.memory_priority_locked(guard.token());
             vmar.common_canary().assert();
-            match vmar.as_ref() {
-                VmAddressRegionOrMapping::Mapping(downcast_mapping) => {
-                    downcast_mapping
-                        .set_memory_priority_locked::<false>(guard.as_mut().token_mut(), priority);
-                }
-                VmAddressRegionOrMapping::Region(downcast_vmar) => {
-                    let status = downcast_vmar
-                        .set_memory_priority_locked(guard.as_mut().token_mut(), priority);
-                    debug_assert!(status.is_ok(), "status: {}", Status::result_into_raw(status));
+            // A new child starts with `MemoryPriority::Default`, so only a High parent has anything
+            // to propagate.
+            if priority != MemoryPriority::Default {
+                match vmar.as_ref() {
+                    VmAddressRegionOrMapping::Mapping(downcast_mapping) => {
+                        downcast_mapping.set_memory_priority_locked::<false>(
+                            guard.as_mut().token_mut(),
+                            priority,
+                        );
+                    }
+                    VmAddressRegionOrMapping::Region(downcast_vmar) => {
+                        let status = downcast_vmar
+                            .set_memory_priority_locked(guard.as_mut().token_mut(), priority);
+                        debug_assert!(
+                            status.is_ok(),
+                            "status: {}",
+                            Status::result_into_raw(status)
+                        );
+                    }
                 }
             }
             (new_base, priority)
@@ -1647,9 +1657,11 @@ impl VmAddressRegion {
         }
 
         // Propagate any memory priority settings. This should only fail if not alive, but we hold
-        // the lock and just made it alive, so that cannot happen.
+        // the lock and just made it alive, so that cannot happen. The new mapping starts Default.
         let priority = self.memory_priority_locked(aspace_token);
-        vmar.set_memory_priority_locked::<false>(aspace_token, priority);
+        if priority != MemoryPriority::Default {
+            vmar.set_memory_priority_locked::<false>(aspace_token, priority);
+        }
 
         Ok(vmar.into())
     }
@@ -1718,9 +1730,12 @@ impl VmAddressRegion {
             return Err(Status::BAD_STATE);
         }
 
-        // Remove any applied memory priority.
-        let status = this.set_memory_priority_locked(aspace_token, MemoryPriority::Default);
-        debug_assert!(status.is_ok());
+        // Remove any applied memory priority. A zero high-priority count means that no region or
+        // mapping of this aspace is High, so there is nothing to remove.
+        if this.aspace().is_high_memory_priority() {
+            let status = this.set_memory_priority_locked(aspace_token, MemoryPriority::Default);
+            debug_assert!(status.is_ok());
+        }
 
         debug_assert!(this.lock_is_held());
         debug_assert!(this.region_lock_is_held());
@@ -1735,6 +1750,9 @@ impl VmAddressRegion {
             while !region_list::is_empty(&current, aspace_token) && child_region.is_none() {
                 // SAFETY: The list of `current` is not empty.
                 let child = unsafe { region_list::front(&current, aspace_token) };
+                // Check every child's canary, mapping or region: the priority walk above, which
+                // also checks them, does not run when nothing in the aspace is High.
+                child.common_canary().assert();
                 match child {
                     VmAddressRegionOrMapping::Mapping(mapping) => {
                         debug_assert!(child.lock_is_held());
@@ -1753,7 +1771,6 @@ impl VmAddressRegion {
                         }
                     }
                     VmAddressRegionOrMapping::Region(region) => {
-                        child.common_canary().assert();
                         child_region = Some(RefPtr::from_ref(region));
                     }
                 }

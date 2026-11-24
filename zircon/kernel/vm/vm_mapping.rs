@@ -2494,7 +2494,10 @@ impl VmMapping {
             };
         }
 
-        new_mapping.set_memory_priority_locked::<false>(aspace_token, old_priority);
+        // `new_mapping` starts Default.
+        if old_priority != MemoryPriority::Default {
+            new_mapping.set_memory_priority_locked::<false>(aspace_token, old_priority);
+        }
 
         VM_MAPPINGS_MERGED.add(1);
         Some(new_mapping)
