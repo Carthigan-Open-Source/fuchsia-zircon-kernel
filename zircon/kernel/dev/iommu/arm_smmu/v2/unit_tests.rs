@@ -1434,20 +1434,19 @@ pub fn test_smmu_v2_hardening() -> bool {
         check_eq!(s2cbr::Ipafar::read_from(&cb2_base).faddr(), 0);
 
         // Simulate a runtime fault on adopted `CB[1]` with `SS`, `Format`, and reserved bits set in
-        // `FSR`: `take_context_fault` + `handle_fault_locked` must mask the W1C ack with
-        // `Fsr::CLEAR_ALL`, clear `SCTLR.CFIE`, and preserve `BtiMode::Adopted` and `SMR[0]`.
+        // `FSR`: `print_common_context_irq_fault_details` + `handle_fault_locked` must mask the W1C
+        // ack with `Fsr::CLEAR_ALL`, clear `SCTLR.CFIE`, and preserve `BtiMode::Adopted` and
+        // `SMR[0]`.
         gr1::Cbfrsynra::from_value(0x0042).write_at(&gr1_base, 1);
         s1cbr::Far::from_value(0xbeef_1000).write_to(&cb1_base);
         s1cbr::Fsynr0::from_value(0x13).write_to(&cb1_base);
         s1cbr::Fsr::from_value(u32::MAX).write_to(&cb1_base);
-        let fault = {
+        {
             ksync::lock!(let mut bti_guard = adopted_bti.lock_lock());
-            let fault = smmu.take_context_fault(1);
+            smmu.print_common_context_irq_fault_details(1, None);
             adopted_bti.handle_fault_locked(&mut bti_guard);
             check_eq!(*bti_guard.mode(), BtiMode::Adopted);
-            fault
-        };
-        smmu.report_context_fault(1, &fault, None);
+        }
         check_eq!(gr0::Smr::read_at(&gr0_base, 0).valid(), 1);
         check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
         check_eq!(s1cbr::Sctlr::read_from(&cb1_base).cfie(), 0);

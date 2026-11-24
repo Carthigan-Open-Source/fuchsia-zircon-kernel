@@ -66,7 +66,6 @@ use fbl::{DoublyLinkedListContainable, DoublyLinkedListNode, Recyclable, UniqueP
 use kalloc::AllocError;
 use zx_status::Status;
 
-use crate::arm_smmu::common::utils::poll_until;
 use crate::arm_smmu::common::{
     ArmSmmuMode, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE, SmmuEnv, TlbInvalidator,
@@ -308,19 +307,8 @@ impl ContextBank {
     /// executes a `DeviceMemoryBarrier` (`dsb sy`).
     fn tlb_sync_invalidate_operation(cb_base: &SmmuMmio) {
         Tlbsync::from_value(0).write_to(cb_base);
-        // The wait is bounded, and starts once the hardware has been asked. Every caller is a
-        // thread holding only mutexes (context faults are handled by the fault worker, not in
-        // the interrupt handler), so the wait can behave: it spins for as long as the hardware
-        // normally takes, then sleeps with bounded backoff between polls, and if the hardware has
-        // still not answered after `POLL_TIMEOUT_NS` it panics. There is nothing else to do with
-        // an SMMU which has stopped answering: memory whose invalidation has not completed cannot
-        // be released.
-        if !poll_until(|| Tlbstatus::read_from(cb_base).sactive() == 0) {
-            panic!(
-                "SMMUv2 context bank at {:#x} : TLB sync did not complete (TLBSTATUS {:#x})",
-                cb_base.base(),
-                Tlbstatus::read_from(cb_base).reg_value()
-            );
+        while Tlbstatus::read_from(cb_base).sactive() != 0 {
+            SmmuEnv::yield_cpu();
         }
 
         // See Section 5.4.2 "TLB maintenance operation processing"'s SYNC assembly example. We

@@ -20,11 +20,11 @@ use crate::arm_smmu::common::{
     ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
     DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, MappedPin, MappingAllocation,
     PAGE_SIZE, PinnedVmoSource, RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex,
-    TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
+    SmmuRawSpinLock, TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
-use crate::arm_smmu::v2::smmu::{ReenableReason, SmmuV2, SmmuV2LockGuard};
+use crate::arm_smmu::v2::smmu::{SmmuV2, SmmuV2LockGuard};
 use crate::arm_smmu::v2::smmu_pmt::{SmmuPmtState, SmmuV2Pmt};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
@@ -72,11 +72,10 @@ use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
 ///
 /// Locks must be acquired from outermost to innermost in the following order:
 /// 1. `SmmuV2::lock` (`KMutex`)
-/// 2. `SmmuV2::fault_lock` (`KMutex`)
-/// 3. `SmmuV2Bti::pmt_lock` (`KMutex`, shared with child `SmmuV2Pmt` instances via
+/// 2. `SmmuV2Bti::pmt_lock` (`KMutex`, shared with child `SmmuV2Pmt` instances via
 ///    `SmmuV2BtiPmtLockClass`)
-/// 4. `SmmuV2Bti::lock` (`KMutex`)
-/// 5. `SmmuV2::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
+/// 3. `SmmuV2Bti::lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
+/// 4. `SmmuV2::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
 #[ksync::guarded]
 #[fbl::ref_counted]
 #[pin_data(PinnedDrop)]
@@ -118,12 +117,8 @@ pub struct SmmuV2Bti {
     #[guarded_by(pmt_lock)]
     pub(crate) aspace: Option<kalloc::Box<DeviceAspace>>,
 
-    /// Synchronizes BTI mode transitions, SMRG list updates, and Context Bank register ownership.
-    /// Every change of mode is made under this mutex, and changing mode can mean waiting for a TLB
-    /// invalidation to complete. Nothing takes it at interrupt level: the context fault interrupt
-    /// handler defers faults to `fault_worker`, which runs in thread context.
     #[mutex]
-    pub(crate) lock: KMutex<SmmuRawMutex>,
+    pub(crate) lock: KMutex<SmmuRawSpinLock>,
     /// Reference to the parent `SmmuV2`. Guarded by `lock` as an `Option<RefPtr<SmmuV2>>` so
     /// `on_end_of_life` can soundly clear the parent reference without `const_cast` or interior
     /// mutability outside the lock.
@@ -296,7 +291,7 @@ impl SmmuV2Bti {
         // and initialize a device address space in order to implement the bookkeeping
         // we need for mapping memory.
         //
-        // Note that we do not hold our lock during aspace initialization as we will need to
+        // Note that we cannot hold our spinlock during aspace initialization as we will need to
         // interact with the heap and the PMM in the process of doing so. Because we are in the
         // process of constructing this BTI instance, no other threads (nor any interrupt handlers)
         // can know about it yet; the first time another concurrent execution context could become
@@ -455,17 +450,17 @@ impl SmmuV2Bti {
         // write-without-read requests (`(perms & PERM_READ) == 0 && (perms & PERM_WRITE) != 0`)
         // would return `Err(Status::INVALID_ARGS)`.
 
-        // Hold our lock while we check to make sure we are in a state where
+        // Hold our spinlock while we check to make sure we are in a state where
         // mapping is possible. IOW - we should be in either Bypass or Translation
         // mode. If we are in something like fault mode, adopted mode, or shutdown mode,
         // we are likely to stay there for a long time (if not forever), and it is
         // worth it to make a quick check to be sure that there is a chance that this
         // request can succeed before going further.
         //
-        // After that, we drop `self.lock` while performing VMO contiguity checks (when
-        // needed in `Bypass` mode), page-table updates, and `SmmuV2Pmt` heap allocation,
-        // and then re-enter `self.lock` to re-validate our mode in case a context fault
-        // raced with us.
+        // After that, we drop `self.lock` (a spinlock, under which the heap cannot be
+        // used) while performing VMO contiguity checks (when needed in `Bypass` mode),
+        // page-table updates, and `SmmuV2Pmt` heap allocation, and then re-enter
+        // `self.lock` to re-validate our mode in case a context fault raced with us.
         let observed_mode = {
             ksync::lock!(let guard = self.lock_lock());
             let mode = *guard.mode();
@@ -545,7 +540,7 @@ impl SmmuV2Bti {
             };
             if mode_changed {
                 // The PMT never became active, so it still owns the mapping we just made. Give
-                // the mapping back now, while we hold `pmt_lock` (and after the lock above
+                // the mapping back now, while we hold `pmt_lock` (and after the spinlock above
                 // has been dropped, as TLB invalidation takes it). `SmmuV2Pmt::drop` takes no
                 // locks, so it cannot do this for us.
                 // SAFETY: `pmt` was created above with `self` as its owner, and `pmt_guard` holds
@@ -661,11 +656,8 @@ impl SmmuV2Bti {
 
         // `release_quarantine` should be idempotent. If we are already operating in
         // Bypass or Translation, there is nothing to do: in particular nothing to do to
-        // our context bank's fault interrupt, or to whatever fault the bank has recorded.
-        // Our device may have faulted a moment ago, with the fault worker yet to hear of
-        // it. This call cannot be an answer to that fault (nobody has been told of it),
-        // and must not throw it away: the worker finds it, and we enter our fault state
-        // then, as if the fault had come just after the call.
+        // our context bank's fault interrupt, or to whatever fault the bank has recorded
+        // that the interrupt handler has not yet serviced under our lock.
         if mode == BtiMode::Fault {
             // Reset our "quarantine" bookkeeping.
             *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
@@ -674,12 +666,10 @@ impl SmmuV2Bti {
             let res = self.set_mode_locked(&mut guard, target_mode);
             debug_assert!(res.is_ok());
 
-            // Listen to our context bank's interrupt again, first discarding what the bank
-            // recorded while we were in our fault state. Under the same hold of our lock
-            // as the change of mode: with the lock released in between, whatever looks at
-            // the bank's fault status then finds a fault recorded, by a BTI which is no
-            // longer in its fault state, and puts us straight back into it.
-            smmu.reenable_context_bank_irq_locked(self, &guard, ReenableReason::QuarantineReleased);
+            // Re-enable our context bank's fault interrupt, discarding what the bank
+            // recorded while we were in our fault state, under the same hold of our lock
+            // as the change of mode.
+            smmu.reenable_context_bank_irq_locked(self, &guard);
         }
 
         // The debug console can invalidate our stream match registers (`smmuv2 isids`), which
@@ -979,7 +969,7 @@ impl SmmuV2Bti {
                     *pmt_guard.quarantined_page_count() == 0
                 );
 
-                // Move our resources outside of our lock's scope so that they can
+                // Move our resources outside of our spinlock's scope so that they can
                 // return to the heap after the lock has been dropped.
                 while let Some(smrg) = guard.as_mut().smrg_list_mut().pop_front() {
                     local_smrgs.as_mut().push_back(smrg);
@@ -1153,8 +1143,7 @@ impl SmmuV2Bti {
         Ok(())
     }
 
-    /// Places this BTI into `Fault` mode under `guard` when the fault worker delivers a context
-    /// fault.
+    /// Handles a context bank fault interrupt under `guard`.
     pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>) {
         // TODO(johngro): Currently, the only thing for us to do here is to enter
         // "Fault" mode. Some day, we'd like to define a signal that we can raise on
@@ -1247,9 +1236,9 @@ impl SmmuV2Bti {
         // in `buffer`.
         //
         // The list ends with the last whole entry which fits, and the loops stop there. A fully
-        // wildcarded mask matches up to 32768 Stream IDs, and our callers (the fault report
-        // among them) hold the BTI's `lock`, so we do not iterate over entries which cannot be
-        // shown.
+        // wildcarded mask matches up to 32768 Stream IDs, and we can be called from the fault
+        // handler, at interrupt time with the BTI spinlock held, so we do not iterate over
+        // entries which cannot be shown.
         let mut pos = 0usize;
         let mut first = true;
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1300,6 +1289,7 @@ impl SmmuV2Bti {
             let unmapped =
                 pin.unmap(|mapping| self.release_mapping_locked(&mut pmt_guard, Some(mapping)));
 
+            ksync::lock!(let _guard = self.lock_lock());
             // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
             // `self.pmt_lock`.
             let state = *unsafe { pmt.guard_pmt_lock(pmt_guard.token()) }.state();
@@ -1320,8 +1310,8 @@ impl SmmuV2Bti {
             unmapped.into_vmo()
         };
 
-        // Drop the list's `RefPtr<SmmuV2Pmt>` outside `pmt_lock` so that if it was the
-        // last reference to `pmt`, we do not interact with the heap while a lock is held.
+        // Drop the list's `RefPtr<SmmuV2Pmt>` outside `pmt_lock` and `lock` so that if it was the
+        // last reference to `pmt`, we do not interact with the heap while a spinlock is held.
         drop(removed_pmt);
 
         // Now that the lock is dropped, if we took ownership of the PMO, we can let

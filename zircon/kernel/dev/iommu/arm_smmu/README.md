@@ -741,27 +741,14 @@ locations.
   in this context are allowed to perform the memory-related operations described
   above.  Blocking is not allowed, and mutexes cannot be obtained.
 
-Very little is done in IRQ context.  A context bank's fault interrupt handler
-masks its interrupt line, notes under `irq_lock` that the bank has a fault to
-deal with, and schedules the SMMU's fault worker (`SmmuWorker`, backed by
-Zircon's `QueueType::General` DPC queue).  The worker runs in thread context
-under `fault_lock`, puts the faulting BTI into `Fault` mode (which may rewrite
-the context bank's registers and wait for a TLB invalidation to complete), and
-logs the fault report after releasing the BTI's lock.  Hardware waits spin for
-as long as the hardware normally takes (100 microseconds), then sleep with
-bounded exponential backoff (50 microseconds up to 1 millisecond) between polls,
-and panic if the hardware has still not answered after 10 seconds.
-
-`irq_lock` is the only spinlock protecting per-instance SMMUv2 state, alongside
-the module-singleton `FaultBufferLock` spinlock held briefly while formatting
-and emitting a fault report.  (The global fault interrupt handler runs in IRQ
-context: it masks its line, reads and acknowledges the global fault status, and
-waits for nothing.)
+Because of the fact that operations need to be able to execute concurrently from
+both threaded context as well as IRQ context, spinlocks are used as the building
+block to satisfy many of the synchronization requirements, and *any* time that
+execution takes place in IRQ context.
 
 #### Smmu Locks
 
-The top level `SmmuV2` object contains four locks.  From outermost to innermost,
-they are:
+The top level `SmmuV2` object contains three locks.  They are:
 
 + The `SmmuV2InstanceLock`.  A singleton mutex used to protect the global
   collection of Smmus instances as they are created, and as users attempt to
@@ -772,12 +759,9 @@ they are:
   to a dispatcher instance, creating or destroying BTIs, and allocating
   SMRG/Context-Bank objects to use with BTIs are all operations which require
   holding the main SMMU lock.
-+ The `fault_lock`.  A mutex that serializes context-bank fault processing
-  (`process_context_faults_bounded`) across `fault_worker` turns and preserves a
-  round-robin scan cursor across bounded DPC slices.
-+ The `irq_lock`.  A spinlock which is used to protect IRQ vector state during
-  IRQ dispatch, association/disassociation, and fault-worker handoff.  See
-  [below](#the-irq-lock-and-context-bank-interrupts) for more details.
++ The `irq_lock`.  A spinlock which is used to protect state IRQ state during
+  IRQ dispatch.  See (below)[#the-irq-lock-and-context-bank-interrupts] for more
+  details.
 
 
 ##### The IRQ Lock and Context Bank Interrupts
@@ -801,56 +785,48 @@ the BTI to shutdown and become destroyed, it needs to remove its association,
 mask the interrupt, and synchronize with any interrupt dispatch which may be in
 flight.
 
-The `irq_lock` is used to synchronize these association/disassociation events
+The `irq_lock` is used synchronize these association/disassociation events
 against in-flight IRQ dispatch.  The main `SmmuV2` instance maintains a set of
 `ContextIrqVector` instances protected by the `irq_lock`.  In this structure,
 there is a `RefPtr` to the BTI instance which the interrupt targets, as well as
-flags: `enabled` (the line is unmasked for the associated BTI), `pending` (the
-handler has seen an interrupt which the fault worker has not picked up yet),
-`in_flight` (an interrupt has been taken for a BTI and has not been fully dealt
-with), and `in_flight_waiter` (a BTI shutdown under `SmmuV2::lock` is waiting on
-`in_flight_event` for `in_flight` to clear).
+a flag indicating whether or not an interrupt is in flight.
 
-If a BTI's lock needs to be held concurrently with `irq_lock`, the BTI lock must
-be held first.
+If a BTI's lock needs to be held concurrently with the singleton `irq_lock`, the
+BTI lock must be held first.
 
-During association, `irq_lock` is held while clearing any stale `pending` bit
-from a prior unassociated bank, recording a reference to the BTI in the
-`ContextIrqVector`, marking it `enabled`, and unmasking the interrupt.
+During association, the lock is held and the BTI records a reference to itself
+in the proper `ContextIrqVector`.  The interrupt is then unmasked and the
+`irq_lock` is dropped.
 
-During dispatch, `SmmuV2::handle_context_irq` holds `irq_lock` as it masks the
-interrupt and marks its `ContextIrqVector` as `pending` and, if there is an
-associated BTI, as `in_flight` (with `enabled = false`).  It then drops the lock
-and schedules `fault_worker`.  It takes no reference to the BTI and no BTI lock.
+During dispatch, `SmmuV2::handle_context_irq` will hold the `irq_lock` as it
+examines the interrupt's `ContextIrqVector` state.  It will take a local
+reference to any associated BTI, mark the interrupt as being in flight and mask
+the interrupt before dropping the lock.
 
-The fault worker (`SmmuV2::process_context_faults_bounded`) runs under
-`fault_lock` and processes at most `MAX_FAULTS_PER_DPC_TURN` (8) banks per DPC
-turn, starting from `fault_scan_cursor` so high-index banks cannot be starved.
-On each iteration a single `irq_lock` hold finalizes the previously delivered
-bank (`in_flight = false` when `!pending`, clearing `in_flight_waiter` so
-`in_flight_event` can be signaled once `irq_lock` drops) and pops the next
-pending bank along with a local reference to its BTI.  Outside `irq_lock`, the
-worker acquires the BTI's `lock`, verifies the BTI still owns that context bank,
-takes the fault registers, transitions the BTI into `Fault` mode, releases the
-BTI's `lock`, emits the fault report under `FaultBufferLock`, and drops its
-local BTI reference before the next `irq_lock` turn clears `in_flight`.  If the
-per-turn cap was reached or an earlier bank became `pending` again during the
-pass, `fault_worker_thunk` reschedules `fault_worker`.  The worker never takes
-the SMMU's main `lock`.
+Then, if there was an associated BTI instance, it will obtain the BTI instance's
+lock and dispatch the interrupt to it.  Once dispatch is complete and the BTI
+lock dropped, the IRQ handler drops its local BTI reference while the interrupt
+is still marked as in flight, then grabs the `irq_lock` one last time to record
+the interrupt as being no longer in flight before dropping the lock and being
+done.
 
-Finally, as a BTI shuts down, it removes its association and guarantees that
-there are no interrupts in flight anymore.  This is done under the SMMU's main
-`lock` (ensuring at most one waiter on `in_flight_event` at a time), without
-holding the BTI's `lock`.  After resetting `in_flight_event`, it holds
-`irq_lock` while clearing the BTI reference and `enabled`, masking the
-interrupt, and setting `in_flight_waiter = true` if `in_flight` is set.  Once
-`irq_lock` is dropped, if `in_flight` was set, the thread waits directly on
-`in_flight_event` until the fault worker signals completion.
+Finally, as a BTI shuts down, it needs to remove its association and guarantee
+that there are no interrupts in flight anymore.  It holds the `irq_lock` as it
+clears the reference to itself from the `ContextIrqVector` instance.  It also
+records whether the interrupt is in flight while it holds the lock.  After
+dropping the `irq_lock`, if the vector indicated that there was an interrupt in
+flight, the thread performing the shutdown will sleep for a small amount of time
+before grabbing the lock to observe whether the interrupt is still in flight or
+not.  When we finally observe the interrupt as no longer being in flight, we
+have synchronized with any in-flight interrupts, and have successfully removed
+the BTI association with the IRQ.
 
 #### BTI Locks
 
-The `SmmuV2Bti` object contains two locks, `lock` and `pmt_lock`, both mutexes.
-When both locks must be held, `pmt_lock` must be acquired first.
+The `SmmuV2Bti` object currently contains two locks, `lock` which is a
+spinlock, and `pmt_lock` which is a mutex.  When both locks must be held, the
+`pmt_lock` must be acquired first (also implied by the fact that the pmt lock
+is a mutex, while the main lock is a spinlock).
 
 ##### The main BTI `lock`
 
@@ -868,22 +844,17 @@ SMMU's `irq_lock`, the BTI's lock must be acquired first.  Currently, this only
 needs to happen while:
 
 1) Associating a new BTI with its context bank interrupt, and enabling it.
-2) Re-enabling the interrupt: when a BTI is released from its fault state
-   (without holding the SMMU's main `lock`; a release of a BTI which is not in
-   its fault state leaves the interrupt, and any fault the bank has recorded,
-   alone: the fault worker is yet to hear of that fault, and acts on it), and
-   after an interrupt for which the context bank had recorded no fault.
-3) Resetting `consecutive_no_fault` in `deliver_context_fault` when a real
-   fault is observed on the context bank.
+2) Re-enabling the interrupt when a BTI is released from its fault state (without
+   holding the SMMU's main `lock`; a release of a BTI which is not in its fault
+   state leaves the interrupt, and any fault the bank has recorded, alone).
 
 (Removing the association during shutdown is done under the SMMU's main lock and
 the `irq_lock`, without the BTI's lock.)
 
 Special care is taken during the shutdown sequence to ensure that there is no
-fault in flight after the BTI reference held by the IRQ registration has been
-cleared: the interrupt handler marks the bank's fault as in flight, the fault
-worker clears the mark when it has finished with the BTI, and a shutdown waits
-for that.
+interrupt in flight after the BTI reference held by the IRQ registration has
+been cleared, ensuring that the IRQ handler will never be left holding the final
+reference to the BTI resulting in an attempt to destroy the object at IRQ time.
 
 ##### The main BTI `pmt_lock`
 
@@ -925,7 +896,7 @@ lock.
 During successful BTI initialization, available SMRG and CB instances are
 identified, a BTI object is constructed, and ownership of the SMRG/CB registers
 is transferred to the newly created BTI object.  While the BTI exists, the
-SMRG/CB registers are owned by the BTI and protected by the BTI's main lock,
+SMRG/CB registers are owned by the BTI and protected by the BTI's main spinlock,
 which must be held any time that registers are to be accessed, including during
 context-bank specific IRQ handling.  At the end of the BTI's life, register
 ownership is logically transferred back to the SMMU instance making the hardware

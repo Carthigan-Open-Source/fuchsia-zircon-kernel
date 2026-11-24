@@ -38,7 +38,8 @@ pub(crate) use env::DRIVER_TEST_OOPS_BANNER;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use env::SmmuPage;
 pub(crate) use env::{
-    DRIVER_OOPS_BANNER, PinnedVmoSource, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock,
+    DRIVER_OOPS_BANNER, PinnedVmoSource, SmmuEnv, SmmuNoIrqSavePolicy, SmmuPinnedVmo, SmmuRawMutex,
+    SmmuRawSpinLock,
 };
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use page_cache::PageCache;
